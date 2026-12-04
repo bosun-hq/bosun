@@ -1,0 +1,85 @@
+name: build Android release bundle
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    environment: bosun-android-release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: longbridge/nsh
+          ref: 2f51d8611677c8a6bbad937b39756e8d0cc45350
+          path: .nsh/android-upstream
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        with:
+          packages: platforms;android-36 build-tools;35.0.0 ndk;27.1.12297006
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+          build-scan-publish: false
+      - name: Set up Native Shell and the Android Rust target
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-linux-android
+          nsh_install=$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")
+          curl -fsSLo "$nsh_install/nsh.tar.gz" \
+            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-x86_64.tar.gz
+          printf '9a7ac692f1c229df476be8ff83a3c5912d271453b644e313f02cb19d18696070  %s\n' \
+            "$nsh_install/nsh.tar.gz" | sha256sum --check
+          tar -xzf "$nsh_install/nsh.tar.gz" -C "$nsh_install"
+          echo "$nsh_install/nsh/bin" >> "$GITHUB_PATH"
+      - name: Install workspace dependencies
+        run: |
+          df -k "$GITHUB_WORKSPACE"
+          bun install --frozen-lockfile
+      - uses: ./.github/actions/verify-live-release-tag
+      - name: Build signed bundle
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          BOSUN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.BOSUN_ANDROID_KEYSTORE_PASSWORD }}
+          BOSUN_ANDROID_KEY_ALIAS: ${{ secrets.BOSUN_ANDROID_KEY_ALIAS }}
+          BOSUN_ANDROID_KEY_PASSWORD: ${{ secrets.BOSUN_ANDROID_KEY_PASSWORD }}
+          BOSUN_ANDROID_FIREBASE_CONFIG: ${{ vars.BOSUN_ANDROID_FIREBASE_CONFIG }}
+        run: |
+          umask 077
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          export BOSUN_ANDROID_NSH_SOURCE="$GITHUB_WORKSPACE/.nsh/android-upstream"
+          export BOSUN_ANDROID_KEYSTORE_FILE=$(mktemp "$RUNNER_TEMP/bosun-upload.XXXXXXXX")
+          trap 'rm -f -- "$BOSUN_ANDROID_KEYSTORE_FILE"' EXIT
+          test -n "$BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64"
+          printf '%s' "$BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$BOSUN_ANDROID_KEYSTORE_FILE"
+          unset BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64
+          BOSUN_ANDROID_VERSION_CODE=$(jq -er '.build | select(type == "number")' apps/client/nsh.json)
+          export BOSUN_ANDROID_VERSION_CODE
+          bundle="$RUNNER_TEMP/Bosun.aab"
+          bash scripts/package-android.sh release "$bundle"
+          unzip -Z1 "$bundle" | grep -E '^META-INF/[^/]+\.(RSA|EC)$' >/dev/null
+          jarsigner -verify "$bundle"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-android-${{ github.ref_name }}
+          path: ${{ runner.temp }}/Bosun.aab
+          if-no-files-found: error
+          overwrite: true

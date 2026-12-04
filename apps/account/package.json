@@ -1,0 +1,26 @@
+{
+  "name": "@bosun/account",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.28",
+    "@better-auth/passkey": "1.7.28",
+    "@better-upload/server": "3.0.20",
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*",
+    "aws4fetch": "1.0.20",
+    "better-auth": "1.7.28",
+    "drizzle-orm": "0.45.2"
+  },
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "drizzle-kit": "0.31.8"
+  }
+}

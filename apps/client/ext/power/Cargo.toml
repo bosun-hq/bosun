@@ -1,0 +1,16 @@
+[package]
+name = "bosun-power"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.97"
+
+[dependencies]
+nsh-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+bosun-credentials.workspace = true
+
+[build-dependencies]
+cc = "=1.11.3"

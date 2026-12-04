@@ -1,0 +1,50 @@
+name: Native release enrollment
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  enrollment:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: gate
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Verify macOS and iOS enrollment on the exact release source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          work="$(mktemp -d "$RUNNER_TEMP/bosun-enrollment.XXXXXXXX")"
+          trap 'rm -rf -- "$work"; df -k "$RUNNER_TEMP"' EXIT
+          df -k "$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$work/cargo"
+          curl --fail --silent --show-error --location --output "$work/nsh.tar.gz" \
+            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-arm64.tar.gz
+          printf 'ee1aed2a4d111fe90e6cceca4b9d5f834c9e11cfda525f8be984261a329c06de  %s\n' "$work/nsh.tar.gz" | shasum -a 256 -c
+          tar -xzf "$work/nsh.tar.gz" -C "$work"
+          export PATH="$work/nsh/bin:$PATH"
+          nsh --version | grep -Fx 'nsh 0.6.1 (2f51d86)'
+          (cd source && bun install --frozen-lockfile)
+          bun gate/scripts/verify-native-enrollment.ts source

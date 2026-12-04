@@ -1,0 +1,32 @@
+{
+  "name": "bosun",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "package:bosund": "bun scripts/package-bosund.ts",
+    "package:macos": "bun scripts/package-macos.ts",
+    "typecheck": "bun run --filter '*' typecheck && tsc -p tests/integration"
+  },
+  "packageManager": "bun@1.4.3",
+  "engines": {
+    "bun": ">=1.4.3"
+  },
+  "devDependencies": {
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*",
+    "@types/bun": "1.4.3",
+    "diff": "9.0.0",
+    "typescript": "6.0.3"
+  },
+  "dependencies": {
+    "@embedpdf/pdfium": "2.15.1",
+    "highlight.js": "11.11.1",
+    "lowlight": "3.3.0"
+  }
+}

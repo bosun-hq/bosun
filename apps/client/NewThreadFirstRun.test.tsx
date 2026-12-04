@@ -1,0 +1,153 @@
+// First run (#297, #302): runtimes in the composer before any project, discovered projects added
+// from the palette without a terminal, and the first send opening the thread page.
+import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
+
+const start = async (): Promise<App> => {
+  const app = await open("./testing/NewThreadFirstRunApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  await app.waitFor("id:new-thread-view");
+  return app;
+};
+const text = (app: App) => app.texts().join("\n");
+
+test("the machine's runtimes are in the composer before a project is chosen", async () => {
+  const app = await start();
+  expect(app.shows("id:runtime-pill >> text:Opus 5.5 中")).toBe(true);
+  expect(text(app)).toContain("Mac mini\n/\n选择项目");
+  await app.press("id:runtime-pill");
+  await app.waitFor("id:model-picker");
+  expect(app.shows("id:model-runtime:Claude Code")).toBe(true);
+  expect(app.shows("id:model-runtime:Codex")).toBe(true);
+  await app.press("id:model-runtime:Codex");
+  expect(app.shows("id:model-option:gpt-6.2-sol")).toBe(true);
+  await app.keyboard.press("escape");
+  // Nothing to run in yet: the send button stays off even with text.
+  await app.type("id:new-thread-input", "first task");
+  await expect(app.press("id:start-project-thread")).rejects.toThrow("disabled");
+  expect(app.shows("id:project:none")).toBe(false);
+});
+
+test("a discovered project is added from the palette and the first send opens its thread page", async () => {
+  const app = await start();
+  await app.press("id:location-pill");
+  await app.waitFor("id:project-picker");
+  const t = text(app);
+  for (const s of ["发现的项目", "fish", "honk", "添加"]) expect(t).toContain(s);
+  expect(t).not.toContain("bosun project add");
+  expect(t).not.toContain("终端");
+  expect(app.shows("id:add-project-open")).toBe(false);
+  // One machine has nothing to filter by.
+  expect(app.shows("id:machine-filter:all")).toBe(false);
+  expect(t).not.toContain("切换机器");
+  expect(app.shows("id:project-none-yet")).toBe(false);
+  await app.press("id:add-found:found:mini:~/Desktop/project/fish");
+  await app.waitFor("text:要在 fish 里做什么？");
+  expect(app.shows("id:project-picker")).toBe(false);
+  await app.type("id:new-thread-input", "first task");
+  await app.press("id:start-project-thread");
+  await app.waitFor("id:new-thread-view", { state: "gone" });
+  await app.waitFor("text:first task");
+  expect(app.shows("id:queued-note")).toBe(false);
+  await app.waitFor('text:{"machineId":"mini","projectId":"prj_fish","runtime":"claude","model":"claude-opus-5-5","effort":"medium","text":"first task"}');
+});
+
+test("the empty palette says nothing until the inventory is read, and a failed read is not 'no projects'", async () => {
+  const app = await start();
+  // Inventory has not arrived: neutral.
+  await app.keyboard.press("alt+i");
+  await app.press("id:location-pill");
+  await app.waitFor("id:project-picker");
+  expect(app.shows("id:project-none-yet")).toBe(false);
+  expect(app.shows("id:project-load-failed")).toBe(false);
+  // Read, and truly empty.
+  await app.keyboard.press("alt+r");
+  await app.keyboard.press("alt+e");
+  await app.waitFor("id:project-none-yet");
+  expect(app.shows("text:还没有项目")).toBe(true);
+  // The read fails: it says so, not that there are no projects.
+  await app.keyboard.press("alt+f");
+  await app.waitFor("id:project-load-failed");
+  expect(app.shows("id:project-none-yet")).toBe(false);
+  await app.keyboard.press("alt+r");
+  await app.waitFor("id:project-load-failed", { state: "gone" });
+  expect(app.shows("text:发现的项目")).toBe(true);
+});
+
+/** Nothing here can start a thread: the pill says so, offers nothing and sending stays off. */
+const expectNoRuntime = async (app: App) => {
+  expect(app.shows("id:runtime-pill >> text:无可用运行时")).toBe(true);
+  expect(text(app)).not.toContain("默认模型");
+  await expect(app.press("id:runtime-pill")).rejects.toThrow("disabled");
+  await expect(app.press("id:start-project-thread")).rejects.toThrow("disabled");
+};
+
+test("no usable runtime says so instead of offering one: no machine, a filtered machine, a chosen project", async () => {
+  const app = await open("./testing/NewThreadNoRuntimeApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  await app.waitFor("id:new-thread-view");
+  await app.type("id:new-thread-input", "first task");
+  // Neither machine can start anything, so none is previewed.
+  await expectNoRuntime(app);
+  // The palette's machine filter picks the machine: one with no runtime, then one failing its probe.
+  for (const [machine, name] of [["out", "Bare"], ["bad", "Failing"]] as const) {
+    await app.press("id:location-pill");
+    await app.waitFor("id:project-picker");
+    await app.press(`id:machine-filter:${machine}`);
+    await app.keyboard.press("escape");
+    expect(text(app)).toContain(`${name}\n/\n选择项目`);
+    await expectNoRuntime(app);
+  }
+  // A project there is chosen: the one with no runtime listed, and the one listing only a failing Codex.
+  for (const project of ["out/prj_quiet", "bad/prj_broken"]) {
+    await app.press("id:location-pill");
+    await app.waitFor("id:project-picker");
+    await app.press("id:machine-filter:all");
+    await app.press(`id:project:${project}`);
+    await expectNoRuntime(app);
+  }
+});
+
+test("a runtime whose login probe says signed out is still offered", async () => {
+  const app = await open("./testing/NewThreadSignedOutApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  await app.waitFor("id:new-thread-view");
+  expect(app.shows("id:runtime-pill >> text:无可用运行时")).toBe(false);
+  expect(app.shows("id:runtime-pill")).toBe(true);
+  expect(text(app)).toContain("Signed out\n/\n选择项目");
+});
+
+test("an empty machine filter says so, and a machine whose inventory has not arrived says nothing", async () => {
+  const app = await open("./testing/NewThreadPartialApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  await app.waitFor("id:new-thread-view");
+  await app.keyboard.press("alt+e");
+  await app.press("id:location-pill");
+  await app.waitFor("id:project-none-yet");
+  await app.press("id:machine-filter:dock");
+  await app.waitFor("id:project-none-here");
+  expect(app.shows("text:这台机器上没有项目")).toBe(true);
+  expect(app.shows("id:project-none-yet")).toBe(false);
+  // Only the first machine's inventory has arrived.
+  await app.keyboard.press("alt+p");
+  await app.press("id:machine-filter:all");
+  expect(app.shows("id:project-none-yet")).toBe(false);
+  await app.press("id:machine-filter:dock");
+  expect(app.shows("id:project-none-here")).toBe(false);
+  await app.press("id:machine-filter:mini");
+  await app.waitFor("id:project-none-here");
+  // Everything arrived, with candidates.
+  await app.keyboard.press("alt+r");
+  await app.waitFor("text:发现的项目");
+});
+
+test("a project registered from the palette stays chosen and shows that its machine has not listed it yet", async () => {
+  const app = await start();
+  await app.keyboard.press("alt+h");
+  await app.press("id:location-pill");
+  await app.waitFor("id:project-picker");
+  await app.press("id:add-found:found:mini:~/Desktop/project/fish");
+  await app.waitFor("text:要在 fish 里做什么？");
+  await app.waitFor("id:project-pending");
+  expect(app.shows("text:等待 Mac mini 确认登记")).toBe(true);
+  // The inventory lists it: the note goes and the choice stays.
+  await app.keyboard.press("alt+r");
+  await app.waitFor("id:project-pending", { state: "gone" });
+  expect(app.shows("text:要在 fish 里做什么？")).toBe(true);
+});

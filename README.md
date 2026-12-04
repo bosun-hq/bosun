@@ -1,0 +1,68 @@
+<p align="center"><img src="assets/brand/app-icon-macos.svg" alt="Bosun logo" width="80" height="80"></p>
+
+# Bosun
+
+**English** | [简体中文](README.zh-CN.md)
+
+Bosun is a native client for coding agents on your own machines. Run Claude Code, Codex, or DSH on a Mac or Linux machine, then continue the same conversation and approve actions from a macOS, Linux, iOS, or Android device.
+
+**Start with the [installation guide](docs/packaging.md) or the [Linux server guide](docs/linux-client.md#headless-servers).** Install the client on the device you use and the daemon on each machine that runs an agent.
+
+## Architecture
+
+| Component | Role |
+| --- | --- |
+| [Native client](apps/client/README.md) | Chats, approvals, files, and history on desktop and mobile |
+| [`bosund`](apps/bosund) and the `bosun` CLI | Run local agents, manage projects, and enroll the machine |
+| [Account service](apps/account/README.md) | Sign-in, device enrollment, and encrypted history and attachment storage |
+| [Live relay](deploy/relay/README.md) | Route encrypted traffic between enrolled devices over WebSockets |
+| [Push gateway](apps/push/README.md) | Deliver notifications to mobile devices |
+
+## Capabilities
+
+- **Work across machines.** Choose a project and agent runtime on a paired machine. Follow the thread from any enrolled client while the runtime stays on that machine.
+- **Review actions from your device.** A client-device signature authorizes approvals. Delegated work is limited by both the caller's permissions and the target machine's settings.
+- **Sync encrypted conversations and files.** Messages, tool output, attachments, and approvals are end-to-end encrypted. The services handle routing and account metadata. The [threat model](docs/threat-model.md) documents what services and endpoints can observe.
+- **Self-host the services.** Configure the [account service](apps/account/README.md) and [live relay](deploy/relay/README.md). For mobile notifications, see the [push gateway guide](apps/push/README.md).
+
+## Installation
+
+1. Install a client build for your device. See [GitHub Releases](https://github.com/bosun-hq/bosun/releases) for published builds and the [packaging guide](docs/packaging.md) to build from source.
+2. Install and sign in to a supported runtime on the machine where the agent will run. Install the [Bosun daemon](docs/packaging.md#daemon-artifact) on that machine.
+3. Sign in to the client. Run `bosun join` on the agent machine and approve it in the client under **Connect a machine**. Run `bosun status` on the machine to see the daemon and detected runtimes.
+
+For a headless Linux machine, follow the [server enrollment steps](docs/linux-client.md#headless-servers) over SSH.
+
+## Local development
+
+Install Bun 1.4.3 and run the checks from the repository root.
+
+```sh
+bun install --frozen-lockfile
+bun test
+bun run typecheck
+```
+
+The native app uses NSH 0.6.1. With the platform dependencies installed, run `nsh run apps/client` from the repository root on macOS. The [native client guide](apps/client/README.md) covers other targets and native tests. [NSH source and license](https://github.com/longbridge/nsh/blob/v0.6.1/README.md#license).
+
+## Releases
+
+[GitHub Actions CI](.github/workflows/ci.yml) runs checks on GitHub-hosted runners. The [release workflow](.github/workflows/release.yml) builds bundles only after a `vMAJOR.MINOR.PATCH` tag push passes validation. It produces a macOS ZIP, Linux DEB and tarball, signed iOS IPA, signed Android AAB, and daemon archives for macOS and Linux.
+
+The iOS job uploads the signed IPA to TestFlight. Google Play internal testing uses a separate manual workflow that uploads the AAB from the tag run. Set `BOSUN_PRODUCTION_RELAY_URL` in the release environments before tagging. See [release configuration and artifacts](docs/packaging.md#tag-release-candidates).
+
+The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-account` for Linux amd64 and arm64. Push a `relay-vMAJOR.MINOR.PATCH` tag to `bosun-hq/bosun` or run the workflow manually from its `main` branch. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
+
+## Documentation
+
+| Guide | Use it to |
+| --- | --- |
+| [Packaging and installation](docs/packaging.md) | Build, sign, install, and upgrade Bosun |
+| [Native client](apps/client/README.md) and [Linux](docs/linux-client.md) | Develop the client, run native tests, and pair Linux hosts |
+| [Account service](apps/account/README.md) and [relay](deploy/relay/README.md) | Deploy and operate your own services |
+| [Protocol](docs/protocol.md) and [threat model](docs/threat-model.md) | Understand encryption, device trust, and service visibility |
+| [Contributing](CONTRIBUTING.md) | Report issues and submit changes |
+
+## License
+
+Bosun is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own terms. See the [client notices](apps/client/assets/licenses/) and the [BIP-39 word list notice](packages/identity/src/bip39-english.LICENSE).

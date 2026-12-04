@@ -1,0 +1,17 @@
+// Headless: `nsh test NewThreadScratch.test.tsx`. Live-shaped new-thread page whose machines advertise (or not)
+// `scratchThreads: true` (§5.2.1). Host params: `machines` = "scratch" (default, one advertising machine), "plain" (one
+// machine without the capability) or "two" (a plain machine and an advertising one); `refuse=1` makes the writer answer a
+// project-less creation `unsupported_op`; `projects=1` registers one project on the first machine.
+import { host, mount } from "nsh";
+import type { Project } from "../src/data/projects";
+import type { Machine } from "../src/data/types";
+import { FirstRun, healthyMachine } from "./firstRun";
+
+const scratch: Machine = { ...healthyMachine, scratchThreads: true };
+const kind = String(host.params.machines ?? "scratch");
+const machines = kind === "plain" ? [healthyMachine] : kind === "two" ? [healthyMachine, { ...scratch, id: "dev", name: "dev-vm" }] : [scratch];
+const projects: Project[] = host.params.projects
+  ? [{ id: "prj_pay", machineId: "mini", name: "pay-gateway", remote: null, branch: null, runtimes: ["Claude Code", "Codex"], lastUsedAt: 1 }]
+  : [];
+
+mount(() => <FirstRun machines={machines} projects={projects} refuse={!!host.params.refuse} />);

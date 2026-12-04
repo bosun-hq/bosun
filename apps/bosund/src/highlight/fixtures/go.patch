@@ -1,0 +1,25 @@
+diff --git a/internal/relay/limit.go b/internal/relay/limit.go
+new file mode 100644
+--- /dev/null
++++ b/internal/relay/limit.go
+@@ -0,0 +1,12 @@
++package relay
++
++import "time"
++
++// Limit caps how often one device may append.
++type Limit struct {
++	Every time.Duration
++	Burst int
++}
++
++// Default allows 20 appends per second.
++var Default = Limit{Every: 50 * time.Millisecond, Burst: 20}
+diff --git a/internal/relay/old.go b/internal/relay/old.go
+deleted file mode 100644
+--- a/internal/relay/old.go
++++ /dev/null
+@@ -1,3 +0,0 @@
+-package relay
+-
+-const legacy = true

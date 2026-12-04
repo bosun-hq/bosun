@@ -1,0 +1,576 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, renameSync, truncateSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Keyring, openCommand } from "@bosun/identity";
+import { stageAccountSetting, type AccountSettingEnvelope } from "@bosun/identity/account-settings";
+import { LIMIT_ITEM, LIMIT_RESUME_TEXT, commandDigest, parseLimitRecord } from "@bosun/protocol";
+import { codexQuotaProbe } from "./adapters/codex/limits.ts";
+import { usageLimit } from "./adapters/failures.ts";
+import { FakeRuntimeAdapter } from "./adapters/fake.ts";
+import {
+  NativeSessionMissing, type AdapterConfig, type QuotaProbe, type RunOutcome, type RuntimeAdapter,
+  type StartRunInput, type StartRunResult,
+} from "./adapters/types.ts";
+import { fixture, relayUrl, TestClient, until, type Fixture } from "./testing/e2e.ts";
+import type { LimitClock } from "./thread-limit.ts";
+import type { AdapterFactory } from "./thread.ts";
+
+class Clock implements LimitClock {
+  private time = 1_800_000_000_000;
+  draws = 0;
+  private timers = new Map<symbol, { at: number; tick: () => void }>();
+  now = () => this.time;
+  random = () => { this.draws++; return 0.5; };
+  setTimer(delay: number, tick: () => void) {
+    const key = Symbol();
+    this.timers.set(key, { at: this.time + delay, tick });
+    return () => { this.timers.delete(key); };
+  }
+  jumpTo(time: number) {
+    this.time = time;
+    for (const [key, timer] of [...this.timers]) {
+      if (timer.at > time || !this.timers.delete(key)) continue;
+      timer.tick();
+    }
+  }
+}
+
+type Attempt = "complete" | "lost" | "refused" | "limited" | "hold";
+const route = { provider: "fixture", model: "test-model", mode: "read_only" } as const;
+const account = "acct_fixture";
+let f: Fixture | undefined;
+afterEach(async () => { await f?.cleanup(); f = undefined; });
+
+class Native {
+  runtime: RuntimeAdapter["runtime"] = "codex";
+  probe: QuotaProbe = { account, quota: { state: "available" } };
+  probeGate: Promise<QuotaProbe> | undefined;
+  probes = 0;
+  next: Attempt = "complete";
+  history = new Map<string, "complete" | "hold" | "limited">();
+  starts: StartRunInput[] = [];
+  opens: AdapterConfig[] = [];
+  finish: (() => void) | undefined;
+  missing = false;
+  rejectSession = false;
+  resetAt: number | null;
+
+  constructor(resetAt: number | null) { this.resetAt = resetAt; }
+
+  open: AdapterFactory = async (_thread, config) => {
+    this.opens.push(config);
+    if (this.missing && config.resume) throw new NativeSessionMissing();
+    const session = config.resume ?? (this.missing ? "replacement" : "native-session");
+    config.sink.nativeThread?.(session);
+    let active: string | null = null;
+    const emit = (input: StartRunInput, status: "running" | RunOutcome["status"], failure?: RunOutcome["failure"]) => {
+      config.sink.record({
+        kind: "run", item: input.run, run: input.run, status, ts: config.now!(),
+        native: { provider: this.runtime, thread: session, turn: "native-" + input.message.item },
+        data: { trigger: input.trigger, ...(input.resumes && { resumes: input.resumes }), ...(failure && { failure }) },
+      });
+    };
+    const start = (input: StartRunInput, attempt: Attempt): StartRunResult => {
+      if (attempt === "lost") return { ok: false, code: "runtime_error",
+        failure: { class: "transport_error", retryable: false, message: "handoff lost" } };
+      if (attempt === "refused") return { ok: false, code: "runtime_error" };
+      active = input.run;
+      if (!input.resumes) config.sink.record({
+        item: input.message.item, kind: "user_message", run: input.run, status: "completed", ts: config.now!(),
+        data: { text: input.message.text, delivery: input.delivery, origin: input.message.origin },
+      });
+      emit(input, "running");
+      const { promise: done, resolve } = Promise.withResolvers<RunOutcome>();
+      this.finish = () => {
+        active = null;
+        const status = attempt === "limited" ? "failed" : "completed";
+        const failure = attempt === "limited" ? usageLimit(account, { kind: "five_hour", bucket: "codex" }, this.resetAt) : undefined;
+        emit(input, status, failure);
+        resolve({ run: input.run, status, ...(failure && { failure }) });
+      };
+      if (attempt !== "hold") this.finish();
+      return { ok: true, done };
+    };
+    return {
+      runtime: this.runtime, route, runtimeGen: config.runtimeGen, steerSemantics: "same_turn",
+      nativeThreadId: session, get activeRunId() { return active; },
+      checkLimit: async () => { this.probes++; return this.probeGate ?? this.probe; },
+      startRun: async input => {
+        this.starts.push(input);
+        if (this.rejectSession && session === "native-session") {
+          return { ok: false, code: "runtime_error", sessionFailure: "session_size" };
+        }
+        return start(input, input.resumes ? this.next : input.message.text === "hit limit" ? "limited" : "complete");
+      },
+      adoptContinue: async input => {
+        const proof = this.history.get(input.message.item);
+        if (!proof) return null;
+        const adopted = start(input, proof);
+        return adopted.ok ? adopted : null;
+      },
+      async close() {},
+      async steer() { return { ok: false, code: "stale_run" }; },
+      async interrupt() { return { ok: false, code: "stale_run" }; },
+      async resolveApproval() { return { ok: false, code: "unknown_request" }; },
+      async answer() { return { ok: false, code: "stale_question" }; },
+    };
+  };
+}
+
+async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false) {
+  const clock = new Clock();
+  const native = new Native(reset ? clock.now() + 1_000 : null);
+  native.runtime = nativeRuntime;
+  const fx = f = await fixture({ signedRelay: scratch });
+  const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock });
+  const first = await start();
+  const thread = await fx.createThread(nativeRuntime, scratch ? { project: null } : {});
+  const send = (text: string) => fx.client.call({ op: "send", thread, text, delivery: "new" });
+  const paused = await send("hit limit");
+  const state = (store = first.store) => parseLimitRecord(store.item(thread, LIMIT_ITEM));
+  const command = () => ({ op: "limit_resume", thread, run: paused.run!, pauseId: state().data.pauseId, enabled: true, origin: "user" });
+  const req = command();
+  const resume = (fields: Record<string, unknown> = {}) => fx.client.call({ ...req, ...fields });
+  const restart = async () => {
+    await first.bosund.stop();
+    first.store.close();
+    return start();
+  };
+  return { fx, first, start, restart, native, thread, clock, paused, send, state, req, resume };
+}
+
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "signed manual resume refuses an over-budget or replaced scratch directory without a provider turn", async () => {
+    const t = await setup("codex", true, true);
+    const { store } = t.first;
+    const directory = store.thread(t.thread)!.cwd;
+    const file = join(directory, "sparse");
+    const before = t.native.starts.length;
+    writeFileSync(file, "");
+    truncateSync(file, 1_073_741_824);
+    expect(await t.resume({ now: true })).toMatchObject({ outcome: "rejected", reason: "unavailable" });
+    expect(t.native.starts).toHaveLength(before);
+    expect(t.state()?.status).toBe("waiting");
+    expect(store.limitRuntime(t.thread)?.handoff).toBeUndefined();
+
+    truncateSync(file, 0);
+    renameSync(directory, directory + "-retained");
+    mkdirSync(directory, { mode: 0o700 });
+    const probes = t.native.probes;
+    expect(await t.resume({ now: true })).toMatchObject({ outcome: "rejected", reason: "unavailable" });
+    expect(t.native.probes).toBe(probes);
+    expect(t.native.starts).toHaveLength(before);
+  },
+);
+
+test("signed pause operations force FIFO queue and continue on the saved session without a user message", async () => {
+  const t = await setup();
+  const original = t.state();
+  expect(original).toMatchObject({ run: t.paused.run, status: "waiting", data: { autoResume: false, postponed: 0 } });
+  expect(await t.resume({ pauseId: "stale" })).toMatchObject({ reason: "not_limited" });
+  expect(await t.resume({ now: true, enabled: false })).toMatchObject({ reason: "invalid" });
+  expect(await t.resume({ attempt: "attempt_1" })).toMatchObject({ reason: "invalid" });
+  const peer = new TestClient(t.fx.peer, () => t.fx.relay.port!, t.fx.machine, t.fx.client.list);
+  await peer.connect();
+  expect(await peer.call(t.req)).toMatchObject({ reason: "not_client" });
+  peer.disconnect();
+  expect(await t.fx.client.call({ op: "send", thread: t.thread, text: "steer", delivery: "steer", expectedRun: t.paused.run }))
+    .toMatchObject({ reason: "limited" });
+  const q1 = await t.send("queued A");
+  const q2 = await t.send("queued B");
+  expect(t.first.store.item(t.thread, q1.item!)?.data.delivery).toBe("queue");
+  expect(q2.disposition).toBe("queued");
+  expect(await t.fx.client.call({ op: "queue_edit", thread: t.thread, queuedItem: q1.item, promote: true, expectedRun: t.paused.run }))
+    .toMatchObject({ reason: "limited" });
+  t.native.next = "hold";
+  const continued = await t.resume({ now: true });
+  expect(continued).toMatchObject({ outcome: "accepted", disposition: "dispatched" });
+  expect(t.state().status).toBe("completed");
+  expect(t.native.starts[1]).toMatchObject({ run: continued.run, trigger: "limit_resume", resumes: t.paused.run, message: { text: LIMIT_RESUME_TEXT } });
+  expect(t.first.store.items(t.thread, "user_message")).toHaveLength(3);
+  expect(t.native.starts).toHaveLength(2);
+  t.native.finish!();
+  await until(() => t.native.starts.length === 4);
+  expect(t.native.starts.slice(2).map(x => x.message.text)).toEqual(["queued A", "queued B"]);
+  expect(t.native.opens).toHaveLength(1);
+});
+
+test("a persisted past schedule probes after restart and keeps the same jitter, route, and native session", async () => {
+  const t = await setup();
+  expect(await t.resume()).toMatchObject({ disposition: "applied" });
+  const plan = t.state().data.resumeAt!;
+  expect(plan).toBe(t.native.resetAt! + 45_000);
+  await t.first.bosund.stop();
+  t.first.store.close();
+  t.clock.jumpTo(plan + 1);
+  const second = await t.start();
+  expect(t.clock.draws).toBe(1);
+  expect(t.native.probes).toBe(0);
+  t.clock.jumpTo(plan + 1);
+  await until(() => t.state(second.store).status === "completed");
+  expect(t.native.probes).toBe(1);
+  expect(t.native.opens.at(-1)).toMatchObject({ resume: "native-session", continuationRoute: route, model: route.model });
+});
+
+test("offline disable wins over a due schedule after mailbox drain", async () => {
+  const t = await setup();
+  await t.resume();
+  const plan = t.state().data.resumeAt!;
+  await t.first.bosund.stop();
+  t.first.store.close();
+  const disable = await t.fx.client.command({ ...t.req, enabled: false });
+  t.clock.jumpTo(plan + 5);
+  const second = await t.start();
+  expect(await t.fx.client.result(disable)).toMatchObject({ disposition: "applied" });
+  t.clock.jumpTo(plan + 10);
+  expect(t.state(second.store).data).toMatchObject({ autoResume: false, resumeAt: null });
+  expect(t.native.probes).toBe(0);
+});
+
+test("limited and unknown Codex probes postpone at most three times and preserve paused queue", async () => {
+  const t = await setup();
+  await t.resume();
+  for (let n = 1; n <= 4; n++) {
+    const scheduled = t.state().data.resumeAt!;
+    t.native.probe = n === 1 ? { account, quota: { state: "limited", resetAt: scheduled + 60_000 } }
+      : { account, quota: { state: "unknown" } };
+    t.clock.jumpTo(scheduled);
+    await until(() => n < 4 ? t.state().data.postponed === n : !t.state().data.autoResume);
+    if (n === 2) expect(t.state().data.resumeAt).toBe(scheduled + 300_000);
+  }
+  expect(t.state().data).toMatchObject({ postponed: 3, resumeAt: null });
+  expect(t.native.starts).toHaveLength(1);
+  expect(t.first.store.items(t.thread, "notice").map(n => n.data.code)).toEqual([
+    "usage_limited", "limit_postponed", "limit_postponed", "limit_postponed", "limit_resume_stopped",
+  ]);
+});
+
+test("a confirmed Codex spend-control block stops the due continue even with available ordinary windows", async () => {
+  const t = await setup();
+  await t.resume();
+  const scheduled = t.state().data.resumeAt!;
+  const probe = codexQuotaProbe({
+    account: { account: { type: "chatgpt" }, userId: "fixture", workspaceRouting: { chatgptAccountId: "workspace" } },
+    rateLimits: { ordinaryUsageAllowed: true, rateLimitsByLimitId: {
+      codex: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: (scheduled + 3_600_000) / 1000 } },
+      other: { spendControlReached: true },
+    } },
+  }, t.state().data.window, scheduled);
+  // The harness uses a fixed account alias for this paused thread.
+  t.native.probe = { ...probe, account };
+  t.clock.jumpTo(scheduled);
+  await until(() => !t.state().data.autoResume);
+  expect(t.native.starts).toHaveLength(1);
+  expect(t.state().data).toMatchObject({ autoResume: false, resumeAt: null, resetAt: null });
+  expect(t.first.store.items(t.thread, "notice").at(-1)?.data.code).toBe("limit_resume_stopped");
+});
+
+test("unknown manual Codex probe replays the original result without probing again", async () => {
+  const t = await setup();
+  await t.resume();
+  const original = t.state().data;
+  t.native.probe = { account, quota: { state: "unknown" } };
+  const command = { ...t.req, now: true };
+  const id = await t.fx.client.command(command);
+  expect(await t.fx.client.result(id)).toMatchObject({ reason: "probe_unknown" });
+  t.native.probe = { account, quota: { state: "available" } };
+  await t.fx.client.command(command, { id });
+  await until(() => t.fx.relay.store.pending(t.fx.machine.device, Date.now()).length === 0);
+  expect(t.state().data).toEqual(original);
+  expect(t.native.probes).toBe(1);
+  expect(t.native.starts).toHaveLength(1);
+});
+
+test("no reset, account switch and definitive refusal have private results and preserve the pause", async () => {
+  const t = await setup("codex", false);
+  expect(await t.resume()).toMatchObject({ reason: "no_reset_time" });
+  t.native.probe = { account: "acct_other", quota: { state: "available" } };
+  expect(await t.resume({ now: true })).toMatchObject({ reason: "runtime_unavailable" });
+  t.native.probe = { account, quota: { state: "available" } };
+  t.native.next = "refused";
+  const before = t.state();
+  expect(await t.resume({ now: true })).toMatchObject({ reason: "runtime_error" });
+  expect(t.state()).toEqual(before);
+});
+
+for (const runtime of ["claude", "dsh"] as const) {
+  test(`${runtime} tries once per due schedule and publishes a new pause on another cutoff`, async () => {
+    const t = await setup(runtime);
+    t.native.probe = { account, quota: { state: "unknown" } };
+    await t.resume();
+    const scheduled = t.state().data.resumeAt!;
+    t.native.resetAt = scheduled + 120_000;
+    t.native.next = "limited";
+    t.clock.jumpTo(scheduled);
+    await until(() => t.state().data.pauseId !== t.req.pauseId);
+    expect(t.state().data).toMatchObject({ postponed: 1, autoResume: true, resumeAt: t.native.resetAt + 45_000 });
+    expect(t.native.starts).toHaveLength(2);
+    expect(await t.resume({ enabled: false })).toMatchObject({ reason: "not_limited" });
+  });
+}
+
+test("a lost handoff stops automatic sends, then later adopts matching native history without changing the replay", async () => {
+  const t = await setup();
+  t.native.next = "lost";
+  const request = { ...t.req, now: true };
+  const reply = await t.fx.client.call(request);
+  expect(reply).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  expect(t.state().data.dispatch).toEqual({ state: "unknown", run: reply.run! });
+  expect(await t.resume()).toMatchObject({ reason: "dispatch_unknown" });
+  t.clock.jumpTo(t.clock.now() + 60_000);
+  await until(() => t.native.probes >= 2);
+  expect(t.native.starts).toHaveLength(2);
+  t.native.history.set(t.native.starts[1]!.message.item, "complete");
+  const adopted = await t.resume({ now: true });
+  expect(adopted).toMatchObject({ disposition: "applied", run: reply.run });
+  expect(t.native.starts).toHaveLength(2);
+  await t.fx.client.command(request, { id: reply.id });
+  expect(t.first.store.ledger(t.fx.client.keys.device, reply.id)?.outcome).toBe("indeterminate:delivery_unknown");
+});
+
+test("a crash after native acceptance recovers the original run and pending signed command without another send", async () => {
+  const t = await setup();
+  const operation = { ...t.req, now: true };
+  const requestId = "cmd_interrupted";
+  const run = "run_confirmed";
+  const input: StartRunInput = {
+    run, trigger: "limit_resume", resumes: t.paused.run!, delivery: "new",
+    message: { item: crypto.randomUUID(), text: LIMIT_RESUME_TEXT, origin: "agent", from: t.thread },
+  };
+  const from = t.fx.client.keys.device;
+  t.first.store.atomic(() => {
+    const saved = t.first.store.limitRuntime(t.thread)!;
+    t.first.store.setLimitRuntime(t.thread, { ...saved, handoff: { input, pauseId: t.req.pauseId, command: { from, id: requestId } } });
+    t.first.store.recordProgress(from, requestId, commandDigest(operation), t.thread, {
+      kind: "handoff", accepted: { outcome: "accepted", disposition: "dispatched", run }, limit: { pauseId: t.req.pauseId, run },
+    }, t.clock.now());
+  });
+  t.native.history.set(input.message.item, "hold");
+  const second = await t.restart();
+  // The restart fixture waits for device-list sync. Native reconciliation follows it.
+  await until(() => t.state(second.store).status === "completed", 3000, "adopted native run");
+  expect(t.native.starts).toHaveLength(1);
+  await t.fx.client.command(operation, { id: requestId });
+  expect(await t.fx.client.result(requestId)).toMatchObject({ disposition: "dispatched", run });
+  expect((await t.fx.client.call({ op: "send", thread: t.thread, text: "queued after adoption", delivery: "queue" }))
+    .disposition).toBe("queued");
+  expect(t.native.starts).toHaveLength(1);
+  t.native.finish!();
+  await until(() => t.native.starts.length === 2);
+});
+
+test("a missing session never gets replaced for a pause, but ordinary messages recover verified context", async () => {
+  const t = await setup();
+  await t.resume();
+  t.native.missing = true;
+  const second = await t.restart();
+  t.clock.jumpTo(t.state(second.store).data.resumeAt!);
+  await until(() => !t.state(second.store).data.autoResume);
+  expect(t.state(second.store).status).toBe("waiting");
+  expect(second.store.items(t.thread, "error").at(-1)?.data.code).toBe("runtime_unavailable");
+  expect(t.native.opens.at(-1)?.resume).toBe("native-session");
+  const ordinary = await t.fx.createThread("codex");
+  await t.fx.client.call({ op: "send", thread: ordinary, text: "earlier context", delivery: "new" });
+  await second.bosund.stop();
+  second.store.close();
+  const third = await t.start();
+  await t.fx.client.call({ op: "send", thread: ordinary, text: "new request", delivery: "new" });
+  expect(t.native.starts.at(-1)?.recoveredContext).toContain("earlier context");
+  expect(third.store.items(ordinary, "notice").at(-1)).toMatchObject({
+    item: expect.stringMatching(/^itm_[a-z2-7]{26}$/),
+    data: { code: "session_restarted", reason: "resume_failed" },
+  });
+  expect(third.store.thread(ordinary)?.nativeThread).toBe("replacement");
+});
+
+test("a disable racing an asynchronous due probe prevents the handoff", async () => {
+  const t = await setup();
+  await t.resume();
+  const delayed = Promise.withResolvers<QuotaProbe>();
+  t.native.probeGate = delayed.promise;
+  t.clock.jumpTo(t.state().data.resumeAt!);
+  await until(() => t.native.probes === 1);
+  expect(await t.resume({ now: true })).toMatchObject({ reason: "busy" });
+  expect(await t.resume({ enabled: false })).toMatchObject({ disposition: "applied" });
+  delayed.resolve(t.native.probe);
+  await t.first.bosund.threads.get(t.thread)!.settleLimit();
+  expect(t.state().data).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
+  expect(t.native.starts).toHaveLength(1);
+});
+
+test("a manual limited probe updates the reset and schedule without using a postponement", async () => {
+  const t = await setup();
+  const resetAt = t.clock.now() + 500_000;
+  t.native.probe = { account, quota: { state: "limited", resetAt } };
+  expect(await t.resume({ now: true })).toMatchObject({ disposition: "applied" });
+  expect(t.state().data).toMatchObject({ autoResume: true, resetAt, resumeAt: resetAt + 45_000, postponed: 0 });
+  expect(t.native.starts).toHaveLength(1);
+});
+
+test("a signed manual continue received while bosund is offline waits for the mailbox barrier", async () => {
+  const t = await setup();
+  await t.first.bosund.stop();
+  t.first.store.close();
+  const id = await t.fx.client.command({ ...t.req, now: true });
+  expect(t.native.starts).toHaveLength(1);
+  const second = await t.start();
+  expect(await t.fx.client.result(id)).toMatchObject({ disposition: "dispatched" });
+  expect(t.state(second.store).status).toBe("completed");
+  expect(t.native.starts).toHaveLength(2);
+});
+
+test("a rewritten child pause reaches the offline parent through the signed task mailbox", async () => {
+  const fx = f = await fixture({ signedRelay: true });
+  const clock = new Clock();
+  clock.jumpTo(Date.now());
+  const native = new Native(clock.now() + 1_000);
+  const startTarget = () => fx.bosund({
+    machine: fx.peer, openAdapter: native.open, limitClock: clock,
+    taskMcp: {
+      targets: () => [], cap: () => "read_only",
+      admit: () => ({ state: "accepted", cap: "read_only" }),
+    },
+  });
+  let binding: NonNullable<AdapterConfig["taskMcp"]> | undefined;
+  const startParent = () => fx.bosund({
+    taskMcp: {
+      targets: () => [{
+        device: fx.peer.device, name: "target", online: true, lastSeen: 1,
+        projects: [{ id: fx.project.id, name: "fixture" }],
+        runtimes: [{ id: "codex", loggedIn: true, models: [], limited: false }], policy: "accept",
+      }],
+      cap: () => "auto",
+    },
+    openAdapter: async (_info, config) => {
+      binding = config.taskMcp;
+      return Object.assign(await FakeRuntimeAdapter.open(config), {
+        route: { provider: "claude", model: null, mode: "full_access" as const },
+      });
+    },
+  });
+  const targetClient = new TestClient(fx.client.keys, () => fx.relay.port!, fx.peer, fx.client.list, true);
+  try {
+    const target = await startTarget();
+    await targetClient.connect();
+    const parent = await startParent();
+    const thread = await fx.createThread("claude", { mode: "auto" });
+    expect(await fx.client.call({ op: "send", thread, text: "hold parent", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    const spawned = await binding!.call("spawn_task", {
+      target: fx.peer.device, project: fx.project.id, runtime: "codex", text: "hit limit",
+    }, 1, new AbortController().signal);
+    const response = JSON.parse(spawned.content[0]!.text) as { state: string; task: string; attempt: string };
+    expect(response.state).toBe("requested");
+    const { task, attempt } = response;
+    expect(task).toBeString();
+    expect(attempt).toBeString();
+    await until(() => target.bosund.subtasks.journal.target(attempt)?.state === "pending_policy", 3000, "task policy");
+    const row = target.bosund.subtasks.journal.target(attempt)!;
+    expect(await targetClient.call({
+      op: "task_decide", task, attempt, request: row.policyOffer!.data.request,
+      spawnDigest: row.policyOffer!.data.spawnDigest, decision: "accept",
+    })).toMatchObject({ outcome: "accepted" });
+    const paused = await fx.client.waitFor(thread, item => item.item === task && item.data.state === "paused", "parent paused card");
+    const child = row.childThread!;
+    const limit = parseLimitRecord(target.store.item(child, LIMIT_ITEM));
+    expect(paused).toMatchObject({ status: "waiting", data: { attempt, reason: "usage_limit", limit: limit.data } });
+    expect(limit.data).toMatchObject({ attempt, autoResume: false, resumeAt: null });
+    const status = await binding!.call("task_status", { tasks: [task] }, 2, new AbortController().signal);
+    expect(status.content[0]!.text).toContain('"state":"paused"');
+    expect(parent.store.items(thread, "notice").some(item => item.data.code === "task_result_delivered")).toBe(false);
+    await parent.bosund.stop();
+    parent.store.close();
+
+    expect(await targetClient.call({
+      op: "limit_resume", thread: child, attempt, pauseId: limit.data.pauseId, enabled: true, origin: "user",
+    })).toMatchObject({ outcome: "accepted", disposition: "applied" });
+    const updated = parseLimitRecord(target.store.item(child, LIMIT_ITEM));
+    expect(updated.data).toMatchObject({ pauseId: limit.data.pauseId, autoResume: true, resumeAt: native.resetAt! + 45_000 });
+    const pendingPaused = () => fx.relay.store.pending(fx.machine.device, Date.now(), fx.account).flatMap(({ envelope }) => {
+      const opened = openCommand(JSON.parse(envelope), { list: fx.client.list, me: fx.machine });
+      return opened.sender.device === fx.peer.device && opened.body.op === "task_ack" && opened.body.state === "paused" &&
+        opened.body.attempt === attempt ? [opened.body] : [];
+    });
+    await until(() => pendingPaused().length === 1, 3000, "updated signed pause queued for offline parent");
+    const queued = pendingPaused()[0]!;
+    expect(queued).toMatchObject({ task, attempt, state: "paused", reason: "usage_limit", limit: updated.data });
+
+    await target.bosund.stop();
+    target.store.close();
+    const drains = () => fx.logs.filter(line => line.startsWith("mailbox drained")).length;
+    const beforeRestart = drains();
+    const restartedTarget = await startTarget();
+    await until(() => drains() > beforeRestart, 3000, "restarted target mailbox drained");
+    expect(pendingPaused()).toEqual([queued]);
+    const restartedParent = await startParent();
+    await until(() => Bun.deepEquals(restartedParent.store.item(thread, task)?.data.limit, updated.data),
+      3000, "restarted parent applied the same pause");
+    expect(restartedParent.store.item(thread, task)?.data).toMatchObject({ state: "paused", limit: updated.data });
+    expect(restartedTarget.bosund.subtasks.journal.target(attempt)?.outcome?.limit).toEqual(updated.data);
+    expect(native.starts).toHaveLength(1);
+
+    native.next = "limited";
+    expect(await targetClient.call({
+      op: "limit_resume", thread: child, attempt, pauseId: updated.data.pauseId, enabled: true, now: true, origin: "user",
+    })).toMatchObject({ outcome: "accepted", disposition: "dispatched" });
+    const limitedAgain = parseLimitRecord(restartedTarget.store.item(child, LIMIT_ITEM));
+    expect(limitedAgain.data.pauseId).not.toBe(updated.data.pauseId);
+    await until(() => Bun.deepEquals(restartedParent.store.item(thread, task)?.data.limit, limitedAgain.data),
+      3000, "an immediately limited continuation is mirrored as a new pause");
+    expect(native.starts).toHaveLength(2);
+  } finally {
+    targetClient.disconnect();
+  }
+});
+
+test("a definite native rejection rolls over and sends the original turn once to the replacement", async () => {
+  const t = await setup();
+  const thread = await t.fx.createThread("codex");
+  await t.fx.client.call({ op: "send", thread, text: "prior turn", delivery: "new" });
+  t.native.rejectSession = true;
+  t.native.missing = true;
+  const result = await t.fx.client.call({ op: "send", thread, text: "next turn", delivery: "new" });
+  expect(result.disposition).toBe("dispatched");
+  const [rejected, retried] = t.native.starts.slice(-2);
+  expect(retried?.message.item).toBe(rejected?.message.item);
+  expect(retried?.run).toBe(rejected?.run);
+  expect(retried?.recoveredContext).toContain("prior turn");
+  expect(t.first.store.items(thread, "notice").at(-1)?.data.reason).toBe("session_size");
+});
+
+test("signed D3 catch-up arms new pauses within 12 hours and preserves existing schedules", async () => {
+  const fx = f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const { client } = fx;
+  const clock = new Clock();
+  const keys = new Keyring(fx.account);
+  keys.add(fx.accountMaterial);
+  let stored: AccountSettingEnvelope | undefined;
+  const setMode = async (value: string, n: number) => {
+    const envelope = await stageAccountSetting({ list: client.list, accountKeys: keys }, {
+      async update(_, stage) { return stored = stage(stored); },
+    }, client.keys, "settings.chat.usageLimit.onLimit", { value, hlc: { wall: clock.now(), n, dev: client.keys.device } });
+    client.ws!.send(JSON.stringify(envelope));
+    await until(() => client.inbox.some(m => m.t === "acct_stored" && m.rev === envelope.rev), 3000, "settings stored");
+  };
+  await setMode("auto", 0);
+
+  const horizon = 12 * 60 * 60_000;
+  const native = new Native(clock.now() + horizon);
+  const { store } = await fx.bosund({ openAdapter: native.open, limitClock: clock });
+  const hitLimit = async () => {
+    const thread = await fx.createThread("codex");
+    await client.call({ op: "send", thread, text: "hit limit", delivery: "new" });
+    await until(() => !!store.item(thread, LIMIT_ITEM), 3000, "usage-limit pause");
+    return thread;
+  };
+  const state = (thread: string) => parseLimitRecord(store.item(thread, LIMIT_ITEM)).data;
+  const first = await hitLimit();
+  expect(state(first)).toMatchObject({ autoResume: true, resumeAt: clock.now() + horizon + 45_000, postponed: 0 });
+  native.resetAt = clock.now() + horizon + 1;
+  expect(state(await hitLimit())).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
+  await setMode("ask", 1);
+  native.resetAt = clock.now() + 1000;
+  expect(state(await hitLimit())).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
+  expect(state(first).autoResume).toBe(true);
+  expect(clock.draws).toBe(1);
+});

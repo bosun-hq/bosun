@@ -1,0 +1,36 @@
+// The words of a subtask card that come from the record's own fields: why a task ended or waits (its `reason` code), and what
+// the queue says (§8.8). Pure, no UI imports. A code this build has no words for (of any shape) is hidden, never printed: a machine token is
+// not copy, and a record from a newer writer must not put one on a card.
+import type { SubtaskQueue } from "./types";
+
+const REASONS: Readonly<Record<string, string>> = {
+  target_revoked: "目标机器已移除",
+  start_breaker_open: "连续 3 次启动失败，已停止自动重试",
+  queue_full: "排队的子任务太多，腾出位置后会自动继续",
+  runtime_missing: "目标机器没有安装这个运行时",
+  runtime_logged_out: "目标机器上的运行时未登录",
+  runtime_unavailable: "目标机器上的运行时现在不可用",
+  worktree_missing: "子任务的工作树已不存在",
+  runtime_not_allowed: "目标机器不允许这个运行时",
+  native_start_refused: "运行时拒绝启动这个任务",
+  project_not_allowed: "目标机器不允许在这个项目里运行",
+  policy_rejected: "目标机器的策略拒绝了这个任务",
+  policy_changed: "目标机器的策略已变化，任务没有启动",
+  invalid_schema: "结果格式要求无效，任务没有启动",
+  too_large: "任务内容太大，没有发送",
+  expired: "任务已过期，没有启动",
+  usage_limit: "运行时用量已达上限",
+  superseded: "已被新的尝试取代",
+  denied: "被拒绝",
+  cancelled: "已取消",
+};
+
+/** The sentence for a record's `reason` code, or undefined for a code without words (it is not shown). */
+export function subtaskReasonText(reason: unknown): string | undefined {
+  return typeof reason === "string" && Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;
+}
+
+/** What the queue says about a waiting subtask: its place and the limit that holds it. */
+export function queuedText(queue: SubtaskQueue | undefined): string {
+  return queue ? `排在第 ${queue.position} 位，同时最多运行 ${queue.limit} 个子任务。` : "在排队，有空位后自动开始。";
+}

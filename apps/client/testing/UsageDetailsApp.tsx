@@ -1,0 +1,45 @@
+// For UsageDetails.test.tsx: the production usage page on the board fixture with the sidebar open and
+// one machine renamed to a long name, plus a button that prints where the 明细 table and the machine-name
+// and cost cells of its rows are. No native `bosun/*` module, so it runs headless.
+import { mount, signal, Text, View } from "nsh";
+import { FakeProjectSource } from "./fixtures/projects";
+import { AppShell } from "../src/AppShell";
+import { FakeDataSource } from "./fixtures/fake";
+import { usageBoardMachines } from "./fixtures/usageBoardFixtures";
+import { createStore } from "../src/store";
+import { frameOf } from "../src/ui/measure";
+
+const LONG_NAME = "示例 MacBook Pro 14 英寸（办公室工作站，长期在线，专用于构建与评审）";
+
+class BoardSource extends FakeDataSource {
+  override async machines() {
+    const machines = usageBoardMachines(await super.machines(), this.limits.now());
+    return machines.map(machine => machine.id === "mbp" ? { ...machine, name: LONG_NAME } : machine);
+  }
+}
+
+mount(() => {
+  const source = new BoardSource();
+  source.setConnection("connected");
+  const store = createStore(source);
+  store.view.set("usage");
+  store.sidebarOpen.set(true);
+  void store.load();
+  const out = signal("");
+  const measure = async () => {
+    const names = ["usage-detail:table", ...store.machines().flatMap(m => [`usage-detail:name:${m.id}`, `usage-detail:cost:${m.id}`])];
+    const frames = await Promise.all(names.map(async name => [name, await frameOf(name)] as const));
+    out.set(frames.map(([name, f]) => f ? `${name}=${Math.round(f.x)},${Math.round(f.y)},${Math.round(f.width)},${Math.round(f.height)}` : `${name}=none`).join(" "));
+  };
+  return (
+    <View class="flex-1">
+      <AppShell store={store} projectSource={new FakeProjectSource()} />
+      <View class="absolute bottom-1 left-1 flex-row gap-2">
+        <View role="button" testID="probe-measure" onPress={() => void measure()} class="bg-surface px-1">
+          <Text class="text-[10px]">measure</Text>
+        </View>
+        <Text testID="probe-out" class="text-[10px]">{out()}</Text>
+      </View>
+    </View>
+  );
+});

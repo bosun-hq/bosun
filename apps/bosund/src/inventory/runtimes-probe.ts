@@ -1,0 +1,479 @@
+// Runtime inventory and health checks (BOS-303). No check spends a model turn, and Bosun never runs a
+// runtime's own login commands (T3 Code / Orca, #126): it only reads what the runtime already exposes.
+// - Claude Code: account metadata from its global config and plan utilization from the SDK's
+//   local `get_usage` control request. No `claude auth status`.
+// - Codex: `codex app-server` → `account/read` (login, plan, account ids) and `account/rateLimits/read`,
+//   the protocol T3 Code reads too. No `codex login status` fallback.
+// Login state is information only: it never marks a runtime unhealthy or hides it.
+// - DSH: the existing credentials-file check (runtimes.ts); pay-as-you-go, no account or window.
+// Binaries are resolved exactly like the adapters resolve them (runtimes.ts `findBinary`).
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
+import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
+import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
+import { type Env, userHome } from "../config.ts";
+import { type Runner, runArgv } from "../exec.ts";
+import {
+  RUNTIMES,
+  type RuntimeId,
+  defaultExtraCandidates,
+  defaultExtraDirs,
+  findBinary,
+  parseVersion,
+  runtimeEnv,
+} from "../runtimes.ts";
+import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
+import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
+import { claudeUsageObservations, readClaudeUsage, type ClaudeUsageReader } from "./claude-usage.ts";
+import { normalizeModelCatalog, readClaudeModels, type ClaudeModelReader } from "./model-catalog.ts";
+import { codexProbeObservations, type RateLimitObservation } from "./ratelimits.ts";
+import { extractRateLimitWait } from "./runtime-quota-cadence.ts";
+import {
+  normalizeClaudeQuota, normalizeCodexQuota, normalizeCodexResetCredits,
+  type NativeCodexResetCredits, type NativeRuntimeQuota,
+} from "./runtime-quota-native.ts";
+import type { AccountRef, HealthCheck, ModelCatalogProblem, RuntimeInventory, RuntimeModel } from "./types.ts";
+
+/** What the probe learned about an account; `label` stays on this machine (AccountRegistry). */
+export interface ProbedAccount extends AccountRef {
+  label: string | null;
+}
+
+export interface ProbedRuntime extends Omit<RuntimeInventory, "accounts"> {
+  accounts: ProbedAccount[];
+}
+
+export interface ProbeResult {
+  runtimes: ProbedRuntime[];
+  rateLimits: RateLimitObservation[];
+  runtimeQuota: NativeRuntimeQuota;
+}
+
+/** Raw `account/read` + `account/rateLimits/read` results; injectable for tests. */
+export interface CodexAccountResponse {
+  account: unknown;
+  rateLimits: unknown;
+  models?: unknown;
+  catalogProblem?: ModelCatalogProblem;
+}
+export type CodexAccountReader = (binary: string, env: Env, timeoutMs: number,
+  mode?: "both" | "inventory" | "quota", expectedLocalAccount?: string) => Promise<CodexAccountResponse>;
+export type CodexResetCreditReader = (binary: string, env: Env, timeoutMs: number, now: () => number, expectedLocalAccount: string)
+  => Promise<(NativeCodexResetCredits & { account: string }) | null>;
+
+export interface ProbeOptions {
+  env?: Env;
+  nativeEnv?: Env;
+  run?: Runner;
+  extraDirs?: readonly string[];
+  extraCandidates?: Partial<Record<RuntimeId, readonly string[]>>;
+  timeoutMs?: number;
+  readCodexAccount?: CodexAccountReader;
+  readCodexResetCreditDetails?: CodexResetCreditReader;
+  readClaudeModels?: ClaudeModelReader;
+  readClaudeUsage?: ClaudeUsageReader;
+  now?: () => number;
+  /** The daemon drives background usage reads independently of catalog refresh. */
+  skipQuota?: boolean;
+}
+
+type Json = Record<string, unknown>;
+const obj = (v: unknown): Json | undefined =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Json) : undefined;
+const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
+const SAFE_LABEL = /^[A-Za-z0-9_.-]{1,40}$/;
+const safe = (v: unknown): string | null => {
+  const s = str(v);
+  return s && SAFE_LABEL.test(s) ? s : null;
+};
+
+function healthy(at: number): HealthCheck {
+  return { ok: true, checkedAt: at, failure: null };
+}
+
+function failed(at: number, failure: NonNullable<HealthCheck["failure"]>): HealthCheck {
+  return { ok: false, checkedAt: at, failure };
+}
+
+async function readCodexModelPages(server: Pick<AppServer, "request">): Promise<unknown[] | undefined> {
+  const models: unknown[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  // Scan past the 32-row wire limit so a later advertised default can still be retained.
+  // The account probe's deadline bounds the entire scan.
+  for (let page = 0; page < 8; page++) {
+    const { data, nextCursor } = await server.request("model/list", {
+      limit: 32, includeHidden: false, ...(cursor !== undefined && { cursor }),
+    });
+    if (!Array.isArray(data) || data.length > 32) return undefined;
+    models.push(...data);
+    if (nextCursor === null) break;
+    if (typeof nextCursor !== "string" || !nextCursor || cursors.has(nextCursor)) return undefined;
+    cursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return models;
+}
+
+/** Default Codex reader: one short-lived `codex app-server` over stdio. */
+export const readCodexAccountViaAppServer: CodexAccountReader = async (binary, env, timeoutMs, mode = "both", expectedLocalAccount) => {
+  let accountRevision = 0;
+  let catalogRevision = 0;
+  const server = new AppServer([binary, "app-server", "--listen", "stdio://", ...CODEX_NO_TELEMETRY_ARGS], userHome(env), env,
+    event => {
+      if (event.id !== undefined || event.method !== "account/updated") return;
+      accountRevision++;
+      // Codex 0.172 reports initial routing readiness for the same owner. The
+      // catalog still needs matching before/after identities; quota stays strict.
+      if (event.params.reason !== "workspaceRoutingReady") catalogRevision++;
+    }, () => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let quota: CodexAccountResponse | undefined;
+  let quotaRevision = 0;
+  let modelRevision = 0;
+  const changedAccount = (account: unknown = null): CodexAccountResponse =>
+    ({ account, rateLimits: null, catalogProblem: "account_changed" });
+  const timeout = new Promise<CodexAccountResponse>((resolve, reject) => {
+    timer = setTimeout(() => {
+      if (!quota) reject(new Error("codex app-server probe timed out"));
+      else if (mode === "quota") resolve(quotaRevision === accountRevision ? quota : { account: null, rateLimits: null });
+      else resolve(modelRevision === catalogRevision ? { ...quota, catalogProblem: "timeout" } : changedAccount());
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      (async (): Promise<CodexAccountResponse> => {
+        await server.initialize();
+        const revision = quotaRevision = accountRevision;
+        modelRevision = catalogRevision;
+        quota = mode === "inventory"
+          ? { account: await server.request("account/read", { refreshToken: false }), rateLimits: null }
+          : await readBoundCodexQuota(server, true, () => accountRevision !== revision, expectedLocalAccount, mode === "quota");
+        if (mode === "quota") return quota;
+        if (mode === "inventory" && modelRevision !== catalogRevision) return changedAccount(quota.account);
+        if (!obj(obj(quota.account)?.account)) return quota;
+        try {
+          const models = await readCodexModelPages(server);
+          const after = await server.request("account/read", { refreshToken: false });
+          const beforeAccount = obj(obj(quota.account)?.account);
+          const afterAccount = obj(after.account);
+          if (catalogRevision !== modelRevision || !afterAccount || codexIdentity(after) !== codexIdentity(quota.account)
+            || beforeAccount?.type !== afterAccount.type || beforeAccount?.email !== afterAccount.email) {
+            return changedAccount(after);
+          }
+          return models ? { ...quota, models } : { ...quota, catalogProblem: "invalid_response" };
+        } catch (error) {
+          return catalogRevision === modelRevision
+            ? { ...quota, catalogProblem: error instanceof RpcError ? "rpc_error" : "transport" }
+            : changedAccount();
+        }
+      })(),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    await server.close(true).catch(() => {});
+  }
+};
+
+/** Read fresh account and quota metadata through the same non-turn RPCs used by inventory. */
+export async function readCodexQuota(server: Pick<AppServer, "request">): Promise<CodexAccountResponse> {
+  const account = await server.request("account/read", { refreshToken: false });
+  const active = activeCodexAccount(account);
+  if (!active) return { account, rateLimits: null };
+  const rateLimits = await server.request("account/rateLimits/read", { excludeResetCreditDetails: true, supportsLunaReserve: false }).catch(() => null);
+  if (!rateLimits) return { account, rateLimits: null };
+  const after = await server.request("account/read", { refreshToken: false }).catch(() => null);
+  return activeCodexAccount(after) === active ? { account: after, rateLimits } : { account: after, rateLimits: null };
+}
+
+async function readBoundCodexQuota(server: Pick<AppServer, "request">, excludeResetCreditDetails: boolean,
+  accountChanged: () => boolean, expectedLocalAccount?: string, propagateRateLimit = false): Promise<CodexAccountResponse> {
+  const account = await server.request("account/read", { refreshToken: false });
+  const active = activeCodexAccount(account);
+  if (!active || (expectedLocalAccount !== undefined && active !== expectedLocalAccount) || accountChanged()) {
+    return { account, rateLimits: null };
+  }
+  const rateLimits = await server.request("account/rateLimits/read", { excludeResetCreditDetails, supportsLunaReserve: false }).catch((error: unknown) => {
+    if (propagateRateLimit && extractRateLimitWait(error, Date.now()).rateLimited) throw error;
+    return null;
+  });
+  if (!rateLimits) return { account, rateLimits: null };
+  // The response can assert the workspace, but it never identifies the user within that workspace.
+  const after = await server.request("account/read", { refreshToken: false }).catch(() => null);
+  if (accountChanged() || activeCodexAccount(after) !== active) return { account: after, rateLimits: null };
+  const summary = obj(rateLimits.rateLimitResetCredits);
+  // Some implementations can include details even on a count-only read. Drop them at the boundary.
+  return { account: after, rateLimits: excludeResetCreditDetails && summary
+    ? { ...rateLimits, rateLimitResetCredits: { availableCount: summary.availableCount } } : rateLimits };
+}
+
+async function readCodexResetCreditDetailsViaAppServer(binary: string, env: Env, timeoutMs: number, now: () => number, expectedLocalAccount: string) {
+  let accountRevision = 0;
+  const server = new AppServer([binary, "app-server", "--listen", "stdio://", ...CODEX_NO_TELEMETRY_ARGS], userHome(env), env,
+    event => { if (event.id === undefined && event.method === "account/updated") accountRevision++; }, () => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      (async () => {
+        await server.initialize();
+        const revision = accountRevision;
+        const snapshot = await readBoundCodexQuota(server, false, () => accountRevision !== revision, expectedLocalAccount);
+        const account = activeCodexAccount(snapshot.account);
+        const limits = boundCodexQuota(snapshot);
+        if (account !== expectedLocalAccount || !limits) return null;
+        const details = normalizeCodexResetCredits(limits, now());
+        return details ? { account, ...details } : null;
+      })(),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    await server.close(true).catch(() => {});
+  }
+}
+
+/** Use only for the authenticated on-demand command after admission in the writer. */
+export async function readCodexResetCreditDetails(options: ProbeOptions, expectedLocalAccount: string): Promise<(NativeCodexResetCredits & { account: string }) | null> {
+  const inherited = options.env ?? process.env;
+  const env = options.nativeEnv ?? inherited;
+  const binary = findBinary("codex", env, options.extraDirs ?? defaultExtraDirs(inherited),
+    (options.extraCandidates ?? defaultExtraCandidates(inherited)).codex ?? []);
+  if (binary === null) return null;
+  const result = await (options.readCodexResetCreditDetails ?? readCodexResetCreditDetailsViaAppServer)(
+    binary, env, Math.min(options.timeoutMs ?? 10_000, 10_000), options.now ?? Date.now, expectedLocalAccount,
+  ).catch(() => null);
+  return result?.account === expectedLocalAccount ? result : null;
+}
+
+export function activeCodexAccount(raw: unknown): string | null {
+  const identity = codexIdentity(raw);
+  const type = obj(obj(raw)?.account)?.type;
+  return identity && type === "chatgpt" ? accountId("codex", identity) : null;
+}
+
+export function matchedCodexQuota(response: CodexAccountResponse): Json | null {
+  if (!activeCodexAccount(response.account)) return null;
+  const limits = obj(response.rateLimits);
+  const workspace = str(obj(obj(response.account)?.workspaceRouting)?.chatgptAccountId);
+  const claimed = str(limits?.accountId);
+  return limits && (!claimed || claimed === workspace) ? limits : null;
+}
+
+function boundCodexQuota(response: CodexAccountResponse): Json | null {
+  if (!activeCodexAccount(response.account)) return null;
+  const limits = obj(response.rateLimits);
+  const workspace = str(obj(obj(response.account)?.workspaceRouting)?.chatgptAccountId);
+  const claimed = limits?.accountId;
+  return limits && (claimed === undefined || claimed === null || claimed === workspace) ? limits : null;
+}
+
+interface ClaudeOAuthAccount {
+  accountUuid?: string;
+  emailAddress?: string;
+}
+
+/** Only `oauthAccount.accountUuid` and `emailAddress` are kept from the Claude global config. */
+function readClaudeOAuthAccount(env: Env, configDirectory: string | undefined): ClaudeOAuthAccount {
+  const candidates = [
+    configDirectory ? join(configDirectory, ".claude.json") : null,
+    env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : null,
+    join(userHome(env), ".claude.json"),
+  ].filter((p): p is string => p !== null);
+  for (const path of candidates) {
+    try {
+      const account = obj(obj(JSON.parse(readFileSync(path, "utf8")))?.oauthAccount);
+      if (account) {
+        const out: ClaudeOAuthAccount = {};
+        const uuid = str(account.accountUuid);
+        const email = str(account.emailAddress);
+        if (uuid) out.accountUuid = uuid;
+        if (email) out.emailAddress = email;
+        return out;
+      }
+    } catch {
+      // try the next location
+    }
+  }
+  return {};
+}
+
+export async function probeClaude(_binary: string, inherited: Env, _run: Runner, _timeoutMs: number, policy?: ClaudeLaunchPolicy) {
+  // Read-only: the account Claude Code itself recorded. No CLI command is run (T3 Code / Orca, #126).
+  const env = claudeLaunchEnv(inherited, policy);
+  const oauth = readClaudeOAuthAccount(env, undefined);
+  // Claude Code's own record of the claude.ai account it is signed in to (the same record
+  // `claude auth status` reads). The plan is not recorded there, so it stays unknown.
+  if (!oauth.accountUuid) return { login: "unknown" as const, accounts: [] as ProbedAccount[], problem: null };
+  const account: ProbedAccount = {
+    id: accountId("claude", claudeAccountKey(oauth.accountUuid)),
+    runtime: "claude",
+    plan: null,
+    method: "claude.ai",
+    label: oauth.emailAddress ?? null,
+  };
+  return { login: "logged_in" as const, accounts: [account], problem: null };
+}
+
+function codexIdentity(raw: unknown): string | null {
+  const result = obj(raw);
+  const user = str(result?.userId);
+  const workspace = str(obj(result?.workspaceRouting)?.chatgptAccountId);
+  return user && workspace ? codexAccountKey(user, workspace) : null;
+}
+
+async function probeCodex(
+  binary: string,
+  env: Env,
+  timeoutMs: number,
+  read: CodexAccountReader,
+  now: () => number,
+  mode: "both" | "inventory" | "quota",
+  expectedLocalAccount?: string,
+) {
+  let response: CodexAccountResponse;
+  try {
+    response = await read(binary, env, timeoutMs, mode, expectedLocalAccount);
+  } catch (error) {
+    if (mode === "quota" && extractRateLimitWait(error, now()).rateLimited) throw error;
+    // The app-server did not answer: login state stays unknown. Bosun runs no login command of its own.
+    return { login: "unknown" as const, accounts: [], rateLimits: [], problem: "transport" as const };
+  }
+  const result = obj(response.account) ?? {};
+  const account = obj(result.account);
+  const catalogProblem = response.catalogProblem;
+  if (!account) return { login: catalogProblem === "account_changed" && !Object.hasOwn(result, "account")
+    ? "unknown" as const : "logged_out" as const, accounts: [], rateLimits: [], problem: null, catalogProblem };
+  const type = safe(account.type);
+  const models = normalizeModelCatalog(response.models, "codex");
+  const modelProblem = catalogProblem ?? (Array.isArray(response.models) && !models
+    ? response.models.every(row => obj(row)?.hidden === true) ? "empty" : "invalid_response"
+    : undefined);
+  const id = activeCodexAccount(result);
+  if (!id) return { login: "logged_in" as const, accounts: [], rateLimits: [], problem: null, models, catalogProblem: modelProblem };
+  const probed: ProbedAccount = {
+    id,
+    runtime: "codex",
+    plan: safe(account.planType),
+    method: type,
+    label: str(account.email) ?? (type === "apiKey" ? "API key" : null),
+  };
+  const limits = mode === "inventory" ? null : matchedCodexQuota(response);
+  const at = now();
+  const rateLimits = limits ? codexProbeObservations(probed.id, limits, at) : [];
+  const display = mode === "inventory" ? null : boundCodexQuota(response);
+  const hasQuota = display && (obj(display.rateLimits) || obj(display.rateLimitsByLimitId) ||
+    typeof display.ordinaryUsageAllowed === "boolean" || typeof display.spendControlReached === "boolean" ||
+    typeof obj(display.rateLimitResetCredits)?.availableCount === "number");
+  const runtimeQuota = hasQuota ? normalizeCodexQuota(probed.id, result, display, at) : undefined;
+  return { login: "logged_in" as const, accounts: [probed], rateLimits, runtimeQuota, problem: null, models, catalogProblem: modelProblem };
+}
+
+/** Read the subscribed runtime only, without catalog, login, or turn work. */
+export async function probeRuntimeQuota(
+  runtime: "claude" | "codex", binary: string, expected: ProbedAccount, options: ProbeOptions,
+): Promise<{ quota: NativeRuntimeQuota; rateLimits: RateLimitObservation[] } | undefined> {
+  const env = options.nativeEnv ?? options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  if (runtime === "codex") {
+    const result = await probeCodex(binary, env, timeoutMs, options.readCodexAccount ?? readCodexAccountViaAppServer, now, "quota", expected.id);
+    if (result.accounts[0]?.id !== expected.id || !result.runtimeQuota) return;
+    return { quota: { codex: result.runtimeQuota }, rateLimits: result.rateLimits };
+  }
+  if (!expected.label) return;
+  const verify = () => probeClaude(binary, env, options.run ?? runArgv, timeoutMs);
+  const matches = (account: ProbedAccount | undefined) => account?.id === expected.id && account.label === expected.label;
+  if (!matches((await verify()).accounts[0])) return;
+  const raw = await (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, expected.label);
+  if (!matches((await verify()).accounts[0])) return;
+  const at = now();
+  const claude = normalizeClaudeQuota(expected.id, raw, at);
+  if (!claude) return;
+  return { quota: { claude }, rateLimits: claudeUsageObservations(expected.id, raw, at) };
+}
+
+/** Locate each runtime, read its version, login and account, and run a health check. */
+export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeResult> {
+  const inheritedEnv = options.env ?? process.env;
+  const run = options.run ?? runArgv;
+  const extraDirs = options.extraDirs ?? defaultExtraDirs(inheritedEnv);
+  const extraCandidates = options.extraCandidates ?? defaultExtraCandidates(inheritedEnv);
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const read = options.readCodexAccount ?? readCodexAccountViaAppServer;
+  const readClaude = options.readClaudeModels ?? readClaudeModels;
+  const now = options.now ?? Date.now;
+  const rateLimits: RateLimitObservation[] = [];
+  const runtimeQuota: NativeRuntimeQuota = {};
+
+  const runtimes = await Promise.all(
+    RUNTIMES.map(async (spec): Promise<ProbedRuntime> => {
+      const env = spec.id === "dsh" ? inheritedEnv : options.nativeEnv ?? inheritedEnv;
+      const at = now();
+      const base = { id: spec.id, name: spec.name };
+      const binary = findBinary(spec.command, env, extraDirs, extraCandidates[spec.id] ?? []);
+      if (binary === null) {
+        return {
+          ...base, installed: false, path: null, version: null, login: "unknown", accounts: [],
+          health: failed(at, { class: "runtime_unavailable", retryable: false, message: "not installed" }),
+        };
+      }
+      const versionEnv = spec.id === "codex" ? env
+        : spec.id === "dsh" ? dshRuntimeLaunchEnv(env)
+        : scrubRuntimeLaunchEnv(runtimeEnv(env));
+      const versionRes = await run([binary, "--version"], { env: versionEnv, timeoutMs });
+      const version = versionRes.exitCode === 0 ? (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr)) : null;
+      if (versionRes.timedOut || versionRes.exitCode !== 0) {
+        return {
+          ...base, installed: true, path: binary, version: null, login: "unknown", accounts: [],
+          health: versionRes.timedOut
+            ? failed(at, { class: "transport_error", retryable: true, message: "--version timed out" })
+            : failed(at, { class: "runtime_unavailable", retryable: false, message: `--version exited with ${versionRes.exitCode}` }),
+        };
+      }
+
+      let login: RuntimeInventory["login"];
+      let accounts: ProbedAccount[] = [];
+      let models: RuntimeModel[] | undefined;
+      let catalogProblem: ModelCatalogProblem | undefined;
+      let problem: "transport" | null = null;
+      if (spec.id === "claude") {
+        ({ login, accounts, problem } = await probeClaude(binary, env, run, timeoutMs));
+        const active = accounts[0];
+        const usage = !options.skipQuota && active?.label
+          ? (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, active.label).catch(() => undefined)
+          : undefined;
+        const [catalog, snapshot] = await Promise.all([readClaude(binary, env, timeoutMs).catch(() => undefined), usage]);
+        models = normalizeModelCatalog(catalog, "claude");
+        if (active && usage) {
+          const current = await probeClaude(binary, env, run, timeoutMs);
+          if (current.accounts[0]?.id === active.id && current.accounts[0]?.label === active.label) {
+            const observedAt = now();
+            const normalized = normalizeClaudeQuota(active.id, snapshot, observedAt);
+            if (normalized) runtimeQuota.claude = normalized;
+            rateLimits.push(...claudeUsageObservations(active.id, snapshot, observedAt));
+          } else ({ login, accounts } = current);
+        }
+      } else if (spec.id === "codex") {
+        const codex = await probeCodex(binary, env, timeoutMs, read, now, options.skipQuota ? "inventory" : "both");
+        ({ login, accounts, problem, models, catalogProblem } = codex);
+        rateLimits.push(...codex.rateLimits);
+        if (codex.runtimeQuota) runtimeQuota.codex = codex.runtimeQuota;
+      } else {
+        const info = await spec
+          .login({ env, home: userHome(env), binary, run, timeoutMs })
+          .catch(() => ({ state: "unknown" as const }));
+        login = info.state;
+      }
+
+      // Health means the installed CLI runs (`--version` answered above). Login and account reads are
+      // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
+      void problem;
+      const health: HealthCheck = healthy(at);
+      return { ...base, installed: true, path: binary, version, login, accounts, health,
+        ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
+    }),
+  );
+  return { runtimes, rateLimits, runtimeQuota };
+}

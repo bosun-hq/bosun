@@ -1,0 +1,89 @@
+import type { MachineRemovalResult } from "../enrollment/device-removal";
+import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
+import type { MachineTaskPolicyPatch, PermissionCommand, PermissionMode, PermissionResult, Delivery, McpAuthResult, RuntimeBillingMode, RuntimeBillingRuntime, TerminalPolicyMode, WorkspaceCleanupAfter, WorkspaceAction, WorkspaceSelection } from "@bosun/protocol";
+import type { ScratchSource } from "../data/scratch";
+import type { DiffAttempt, LiveDiffReply, ReviewableChange } from "../data/live-diff-notes";
+import type { SecretDecision, SecretRequestBinding } from "../data/types";
+
+export type RuntimeMode = PermissionMode | "auto";
+export type PlanApprovalMode = RuntimeMode | PermissionMode | "approval-required";
+
+export type ThreadProject =
+  | ({ projectId: string } & WorkspaceSelection)
+  | { projectId: null; workspace?: never; base?: never };
+
+export type NewThread = {
+  machineId: string;
+  runtime: string;
+  model?: string;
+  effort?: string;
+  fast?: boolean;
+  mode?: RuntimeMode | PermissionMode;
+} & ThreadProject;
+
+/** Next-turn patch of an existing thread (§5.9); an omitted field keeps its current value. */
+export type ThreadSettings = { model?: string; effort?: string; fast?: boolean };
+
+export type ProjectThreadPrepared = { thread: string; item?: string };
+export type ProjectThreadResult = { thread: string; message: "accepted" | "unconfirmed" };
+export type NewThreadDescriptor = { thread: string; nonce: string };
+
+export type MessageInput = {
+  text: string;
+  attachments?: { id: string; name: string; mime: string; size: number; blob?: string; fileKey?: string; storageId?: string }[];
+  refs?: { ref: string }[];  // §5.2: `refs: [{ ref }]`, item ids only (labels stay local)
+};
+
+export type SendDelivery = { delivery: Exclude<Delivery, "steer"> } | { delivery: "steer"; expectedRun: string };
+
+export type QueueEdit =
+  | { text: string }
+  | { cancel: true }
+  | { retry: true }
+  | { promote: true; expectedRun: string };
+
+export type ApprovalOptions = { scope?: "once" | "session" | "project" | "machine" | "server_readonly"; mode?: PlanApprovalMode; feedback?: string;
+  /** The request and bind the person reviewed. The signed source reads the current record before sending and
+   * rejects with `bind_mismatch`, sending nothing, when either has changed (a batch pins them when it starts). */
+  expectedBinding?: { request: string; bind: string } };
+export type QuestionAnswer = Record<string, { selected: string[]; other: string | null; note: string | null }>;
+export type SecretDelivery = "use" | "runtime_login" | "file";
+
+export interface CommandActions {
+  revokeRememberedApproval?(machineId: string, rule: string): Promise<void>;
+  permission?(machineId: string, command: PermissionCommand): Promise<PermissionResult>;
+  restartSession?(thread: string): Promise<void>;
+  sessionRestartOffered?(thread: string, item: string): Promise<boolean>;
+  startMcpAuth?(machine: string, server: string): Promise<McpAuthResult>;
+  completeMcpAuth?(machine: string, server: string, request: string, state: string, code: string): Promise<void>;
+  setMcpTool?(machine: string, server: string, tool: string, setting: McpToolSetting): Promise<void>;
+  classifyMcpTool?(machine: string, server: string, tool: string, risk: McpRisk): Promise<void>;
+  revokeMcpRule?(machine: string, rule: string): Promise<void>;
+  subtaskDiffs?(parent: string, attempt: DiffAttempt): Promise<(ReviewableChange & { item: string })[]>;
+  sendDiffNotes?(reply: LiveDiffReply, isCurrent: () => boolean): Promise<void>;
+  createThread(input: NewThread): Promise<string>;
+  /** Lists and removes a machine's scratch directories with signed commands (§5.2.2, #586). */
+  scratch?: ScratchSource;
+  setPrivateNetwork?(machineId: string, enabled: boolean): Promise<void>;
+  /** Saves the machine's terminal preference. Observe the effective mode through verified discovery (§5.12). */
+  setTerminalPolicy?(machineId: string, mode: TerminalPolicyMode, ifRevision: number): Promise<void>;
+  setRuntimeBilling?(machineId: string, runtime: RuntimeBillingRuntime, mode: RuntimeBillingMode, ifRevision: number): Promise<void>;
+  machineStatus?(machineId: string): Promise<{ inventorySeq: number; lastSeenAt: number }>;
+  /** Revoke the exact enrolled machine after the user confirms. It may be offline. */
+  removeMachine?: ((machineId: string) => Promise<MachineRemovalResult>) | undefined;
+  renameMachine?(machineId: string, name: string, ifRevision: number): Promise<void>;
+  setMachineTaskPolicy?(machineId: string, patch: MachineTaskPolicyPatch, ifRevision: number): Promise<void>;
+  workspaceCleanupSettings?(machineId: string, after: WorkspaceCleanupAfter): Promise<void>;
+  workspaceAction?(machineId: string, action: WorkspaceAction): Promise<void>;
+  startProjectThread?(input: NewThread, text: string, onQueued?: () => void,
+    onPrepared?: (prepared: ProjectThreadPrepared) => void, attachments?: MessageInput["attachments"],
+    descriptor?: NewThreadDescriptor): Promise<ProjectThreadResult>;
+  promoteQueued(threadId: string, itemId: string): Promise<void>;
+  retryQueued(threadId: string, itemId: string): Promise<void>;
+  answer(threadId: string, itemId: string, answer: QuestionAnswer): Promise<void>;
+  provideSecret(threadId: string, itemId: string, value: string, delivery: SecretDelivery): Promise<void>;
+  declineSecret(threadId: string, itemId: string): Promise<void>;
+  canResolveChildSecret?(thread: string, item: string, expected: SecretRequestBinding): boolean;
+  resolveChildSecret?(thread: string, item: string, expected: SecretRequestBinding, decision: SecretDecision): Promise<void>;
+  deleteSecret(threadId: string, itemId: string): Promise<void>;
+}

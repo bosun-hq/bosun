@@ -1,0 +1,22 @@
+{
+  "name": "@bosun/crypto",
+  "license": "AGPL-3.0-only",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./better-upload": "./src/better-upload-client.ts",
+    "./blob-transfer": "./src/blob-transfer.ts",
+    "./s3-client": "./src/s3-client.ts",
+    "./vectors.json": "./vectors.json"
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

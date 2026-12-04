@@ -1,0 +1,27 @@
+// One leak of each kind the scan knows (no-raw-ids.test.ts reads this file as TSX; it is never compiled or run). A line that ends in
+// `// leak: kind …` must raise exactly those kinds; every other line must raise nothing.
+const template = `在 ${machine.name} 上运行，机器 ${thread.machineId}`; // leak: template
+const element = <Text>{row.machineId}</Text>; // leak: element
+const fallbackName = machine?.name ?? machineId; // leak: fallback
+const fallbackKey = store.machine(request.source)?.name ?? request.source; // leak: fallback
+const fallbackPlain = lookup(x) ?? thread.machineId; // leak: fallback
+const attribute = <Button label={project.projectId} />; // leak: attribute
+const accessibility = <View accessibilityLabel={device.deviceId} />; // leak: attribute
+const field = { label: machineId, key: machineId }; // leak: field
+const parts = item.target.split(" · "); // leak: target
+const fragment = String(machineId); // leak: fragment
+const slice = thread.id.slice(-4); // leak: fragment
+const itemField = `来自 ${source.item} 的记录`; // leak: template
+const sessionField = <Text>{row.session}</Text>; // leak: element
+
+// Not leaks: keys, URLs, test ids, comparisons, names and ids that are only compared or stored.
+const testId = <View testID={`thread:${thread.threadId}`} />;
+const mapKey = `${machine.id}|${account}`;
+const url = `bosun://thread/${thread.threadId}`;
+const equal = a.machineId === b.machineId;
+const chosen = pick.machineId ?? other.machineId;
+const named = machineLabel(machineId);
+const nameOnly = machine.name ?? "另一台机器";
+const store = { machine: machineId, thread: threadId };
+const split = line.split(" · ");
+const text = <Text>{machineName(machine, machineId)}</Text>;

@@ -1,0 +1,192 @@
+// Messages that wait for this turn to end, and messages just sent that the machine has not confirmed: drawn at the end of the conversation
+// as the user's own bubble (right-aligned, the same width, radius and text size as `UserRow`) with a dashed hairline border, no fill and
+// the description colour, so they read as "not part of the conversation yet". They are the timeline's footer: they scroll with it and keep
+// its bottom anchor. Under a queued bubble: ↑ 立即发送 (steers it into the running turn), 编辑 and 取消 (icons), quiet. Under a message that is
+// being sent the same-height line says 正在发送…: the bubble does not move when the machine confirms it.
+import { signal, Text, token, View } from "nsh";
+import { Input } from "nsh/base";
+import type { Attachment, QueuedMessage, ReferenceLink } from "../data/types";
+import type { Store } from "../store";
+import { Dot, Icon, IconButton, seriesColor } from "./kit";
+import { measured } from "./measure";
+import { MESSAGE_ACTION_HEIGHT, MessageAttachments } from "./Timeline";
+import { ReferenceChips } from "./References";
+
+/** A bubble taller than this many lines starts collapsed (and says 展开 only when its text really is cut). */
+export const COLLAPSE_LINES = 12;
+export const QUEUED_LINE_HEIGHT = 22;
+const LINE = QUEUED_LINE_HEIGHT;
+/** Visual height of the quiet icon buttons under a queued bubble; hit target is expanded via `QUEUED_ACTION_HIT_SLOP` to >= 28pt. */
+const ACTIONS = 18;
+export const QUEUED_ACTION_HIT_SLOP = { top: 6, bottom: 6, left: 5, right: 5 } as const;
+export const QUEUED_ACTION_HIT_HEIGHT = ACTIONS + QUEUED_ACTION_HIT_SLOP.top + QUEUED_ACTION_HIT_SLOP.bottom;
+
+function Bubble(props: { id: string; itemId: string; text: string; reply?: { runtime: string; label: string };
+  files?: Attachment[]; refs?: ReferenceLink[]; echo?: boolean; error?: string; store: Store; children?: import("nsh").JSX.Element }) {
+  const open = signal(false);
+  const lines = signal(0);
+  // The measured lines (what the layout wrapped), or the text's own line breaks where nothing is measured (a headless engine reports one line).
+  const cut = () => Boolean(props.text) && Math.max(lines(), props.text.split("\n").length) > COLLAPSE_LINES;
+  return (
+    <View ref={measured(`p5:queued-row:${props.id}`)} testID={`queued-row:${props.id}`} class="w-full items-end py-2.5">
+      <View class="items-end gap-1.5 max-w-[80%]">
+        <If when={props.reply}>
+          {(t) => (
+            <View class="min-w-0 flex-row items-center gap-1">
+              <Dot color={seriesColor(t().runtime)} />
+              <Text class="min-w-0 truncate text-xs text-subtitle">{t().label.replace("回复子任务 · ", "→ ")}</Text>
+            </View>
+          )}
+        </If>
+        <If when={props.text}>
+          <View ref={measured(`p5:queued-bubble:${props.id}`)} testID={`queued-bubble:${props.id}`} class="rounded-2xl border border-dashed border-hairline px-3.5 py-2.5">
+            {/* Inner clip sits inside the border+padding so a collapsed 12-line bubble never leaks a sliced 13th line into the bottom padding. */}
+            <View ref={measured(`p5:queued-clip:${props.id}`)} testID={`queued-clip:${props.id}`} class="overflow-hidden"
+              style={cut() && !open() ? { maxHeight: COLLAPSE_LINES * LINE } : undefined}>
+              <Text testID={`queued-text:${props.id}`} class="select-text text-sm leading-[22px] text-description"
+                onTextLayout={(e) => lines.set(e.lines.length)}>{props.text}</Text>
+            </View>
+          </View>
+        </If>
+        <If when={cut()}>
+          <View testID={`queued-more:${props.id}`} role="button" accessibilityLabel={open() ? "收起" : "展开"}
+            hitSlop={QUEUED_ACTION_HIT_SLOP} onPress={() => open.set(!open())} class="self-end">
+            <Text class="text-xs text-description">{open() ? "收起" : "展开"}</Text>
+          </View>
+        </If>
+        <If when={props.refs?.length ? props.refs : undefined}>
+          {(refs) => <ReferenceChips refs={refs()} store={props.store} right displayOnly={props.echo} />}
+        </If>
+        <If when={props.files?.length ? props.files : undefined}>
+          {(files) => <MessageAttachments item={() => ({ kind: "user", id: props.itemId, md: "", attachments: files() })} store={props.store} right />}
+        </If>
+        {/* Matches DesktopMessageFooter's exact height (24pt) and gap-1.5 so promoting/sending a queued bubble into UserRow causes zero vertical jump. */}
+        <View class="flex-row items-center justify-end gap-0.5" style={{ height: MESSAGE_ACTION_HEIGHT }}>{props.children}</View>
+        <If when={props.error}>
+          {(err) => <Text testID={`queued-error:${props.id}`} class="text-right text-xs text-danger">{err()}</Text>}
+        </If>
+      </View>
+    </View>
+  );
+}
+
+export function QueuedBubbles(props: { store: Store }) {
+  const s = props.store;
+  const editing = signal<{ id: string; text: string } | null>(null);
+  const pending = signal<ReadonlySet<string>>(new Set());
+  const itemErrors = signal<Readonly<Record<string, string>>>({});
+  const isPending = (id: string) => pending().has(id);
+  const hasPayload = (q: QueuedMessage) => Boolean(q.files?.length || q.refs?.length);
+  const setItemError = (id: string, message: string | null) => {
+    itemErrors.update((cur) => {
+      if (message === null) {
+        if (!(id in cur)) return cur;
+        const { [id]: _removed, ...rest } = cur;
+        return rest;
+      }
+      return { ...cur, [id]: message };
+    });
+  };
+  const runAction = (id: string, work: () => Promise<void>, errorText: string): Promise<boolean> => {
+    if (pending().has(id)) return Promise.resolve(false);
+    pending.update((cur) => new Set([...cur, id]));
+    setItemError(id, null);
+    return work().then(
+      () => true,
+      () => {
+        setItemError(id, errorText);
+        return false;
+      },
+    ).finally(() => {
+      pending.update((cur) => {
+        if (!cur.has(id)) return cur;
+        const next = new Set(cur);
+        next.delete(id);
+        return next;
+      });
+    });
+  };
+  const save = (item: QueuedMessage) => {
+    const e = editing();
+    if (!e || e.id !== item.id || isPending(item.id)) return;
+    const trimmed = e.text.trim();
+    // Never delete a queued message that carries files or references when text is cleared.
+    if (!trimmed && hasPayload(item)) return;
+    const action = trimmed
+      ? runAction(item.id, () => s.editQueued(item.id, trimmed), "保存失败，请重试")
+      : runAction(item.id, () => s.removeQueued(item.id), "取消失败，请重试");
+    void action.then((ok) => {
+      if (ok && editing()?.id === item.id) editing.set(null);
+    });
+  };
+  const count = () => s.queued().length + s.queuedEchoes().length;
+  return (
+    <If when={(!s.limits.gated() || s.readOnly()) && count() > 0}>
+      <View testID="queued" class="w-full max-w-[808px] self-center px-6">
+        <If when={count() > 1}>
+          <Text testID="queued-summary" class="pt-1 text-right text-xs text-description">{`排队 ${count()} 条，这一轮结束后依次发送`}</Text>
+        </If>
+        <Each of={s.queued()} key={(q) => q.id}>
+          {(q, i) => (
+            <If
+              when={!s.readOnly() && editing()?.id === q().id}
+              else={
+                <Bubble id={String(i())} itemId={q().id} text={q().text} reply={q().replyTo} files={q().files} refs={q().refs}
+                  error={itemErrors()[q().id]} store={s}>
+                  <If when={!s.readOnly()} else={<Text testID={`queued-readonly:${i()}`} class="text-xs text-helper">已排队 · 离线缓存</Text>}>
+                    <If when={s.working()}>
+                      <View ref={measured(`p5:queued-promote:${i()}`)} testID={`queued-promote:${i()}`} role="button" accessibilityLabel="立即发送"
+                        disabled={isPending(q().id)} accessibilityState={{ disabled: isPending(q().id) }}
+                        hitSlop={QUEUED_ACTION_HIT_SLOP}
+                        onPress={() => { if (!isPending(q().id)) void runAction(q().id, () => s.promoteQueued(q().id), "立即发送失败，请重试"); }}
+                        class="h-[18px] flex-row items-center gap-0.5 rounded-md px-1 hover:bg-fill-weak active:bg-fill"
+                        classList={{ "opacity-50": isPending(q().id) }}>
+                        <Icon name="arrowUp" size={12} color={token("description")} />
+                        <Text class="text-xs text-description">立即发送</Text>
+                      </View>
+                    </If>
+                    <IconButton testID={`queued-edit:${i()}`} icon="edit" label="编辑" quiet size={ACTIONS} hitSlop={QUEUED_ACTION_HIT_SLOP}
+                      disabled={isPending(q().id)}
+                      onPress={() => { setItemError(q().id, null); editing.set({ id: q().id, text: q().text }); }} />
+                    <IconButton testID={`queued-remove:${i()}`} icon="x" label="取消" quiet size={ACTIONS} hitSlop={QUEUED_ACTION_HIT_SLOP}
+                      disabled={isPending(q().id)}
+                      onPress={() => void runAction(q().id, () => s.removeQueued(q().id), "取消失败，请重试")} />
+                  </If>
+                </Bubble>
+              }
+            >
+              <View class="w-full items-end py-2.5">
+                <View class="w-[80%] gap-1.5">
+                  <View class="rounded-2xl border border-dashed border-hairline px-3.5 py-2.5">
+                    <Input testID={`queued-input:${i()}`} accessibilityLabel="编辑排队消息" multiline autoFocus
+                      disabled={isPending(q().id)}
+                      value={editing()?.text ?? ""} onChange={({ value }) => { setItemError(q().id, null); editing.set({ id: q().id, text: value }); }}
+                      class="min-h-[44px] text-sm leading-[22px] text-body" />
+                  </View>
+                  <View class="flex-row justify-end gap-1.5">
+                    <IconButton testID={`queued-cancel:${i()}`} icon="x" label="取消" quiet disabled={isPending(q().id)}
+                      onPress={() => { setItemError(q().id, null); editing.set(null); }} />
+                    <IconButton testID={`queued-save:${i()}`} icon="check" label="保存"
+                      disabled={isPending(q().id) || (!(editing()?.text ?? "").trim() && hasPayload(q()))}
+                      onPress={() => save(q())} />
+                  </View>
+                  <If when={itemErrors()[q().id]}>
+                    {(err) => <Text testID={`queued-error:${i()}`} class="text-right text-xs text-danger">{err()}</Text>}
+                  </If>
+                </View>
+              </View>
+            </If>
+          )}
+        </Each>
+        {/* Just sent: shown at once in the same bubble, replaced by the queued entry when the machine confirms it. */}
+        <Each of={s.queuedEchoes()} key={(q) => q.id}>
+          {(q, i) => (
+            <Bubble id={`s${i()}`} itemId={q().id} text={q().md} files={q().attachments} refs={q().refs} store={s} echo>
+              <Text testID={`queued-sending:${i()}`} class="text-xs text-description">正在发送…</Text>
+            </Bubble>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}

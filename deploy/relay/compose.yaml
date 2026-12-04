@@ -1,0 +1,21 @@
+services:
+  relay:
+    image: ${BOSUN_RELAY_IMAGE:?Set BOSUN_RELAY_IMAGE}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      BOSUN_ACCOUNT_ORIGIN: ${BOSUN_ACCOUNT_ORIGIN:?Set BOSUN_ACCOUNT_ORIGIN}
+      BOSUN_LIVE_RELAY_ORIGIN: ${BOSUN_LIVE_RELAY_ORIGIN:?Set BOSUN_LIVE_RELAY_ORIGIN}
+      BOSUN_RELAY_PUBLIC_KEYS_FILE: /etc/bosun/relay-public-keys.json
+    volumes:
+      - type: bind
+        source: ./relay-public-keys.json
+        target: /etc/bosun/relay-public-keys.json
+        read_only: true
+        bind:
+          create_host_path: false
+    stop_grace_period: 15s
+    restart: unless-stopped

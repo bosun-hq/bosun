@@ -1,0 +1,114 @@
+name: stage release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/verify-live-release-tag
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Verify the release version and main history
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: bun scripts/stage-release.ts check "$RELEASE_TAG"
+
+  enrollment:
+    needs: validate
+    uses: ./.github/workflows/native-enrollment-gate.yml
+    with:
+      source_sha: ${{ github.sha }}
+
+  linux:
+    needs: enrollment
+    uses: ./.github/workflows/package-linux.yml
+
+  macos:
+    needs: enrollment
+    uses: ./.github/workflows/sign-macos-release.yml
+
+  ios:
+    needs: enrollment
+    uses: ./.github/workflows/ios-release.yml
+
+  android:
+    needs: enrollment
+    uses: ./.github/workflows/package-android.yml
+
+  assemble:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Require artifact IDs from the build jobs
+        env:
+          LINUX_PACKAGES: ${{ needs.linux.outputs.packages-id }}
+          LINUX_DAEMON: ${{ needs.linux.outputs.daemon-id }}
+          MACOS_PACKAGES: ${{ needs.macos.outputs.packages-id }}
+          MACOS_DAEMON: ${{ needs.macos.outputs.daemon-id }}
+        run: |
+          for id in "$LINUX_PACKAGES" "$LINUX_DAEMON" "$MACOS_PACKAGES" "$MACOS_DAEMON"; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+          done
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ format('{0},{1},{2},{3}', needs.linux.outputs.packages-id, needs.linux.outputs.daemon-id, needs.macos.outputs.packages-id, needs.macos.outputs.daemon-id) }}
+          path: dist/downloaded
+      - uses: ./.github/actions/verify-live-release-tag
+      - name: Assemble and verify the release set
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          BOSUN_RELEASE_DISTRIBUTION_BASE_URL: ${{ vars.BOSUN_RELEASE_DISTRIBUTION_BASE_URL }}
+        run: |
+          mkdir -p dist/staging/daemons
+          mv dist/downloaded/linux-packages dist/staging/linux
+          mv dist/downloaded/macos-packages dist/staging/macos
+          for target in linux-x64 darwin-arm64; do
+            case "$target" in
+              linux-*) from=linux-daemon ;;
+              darwin-*) from=macos-daemon ;;
+            esac
+            for file in "bosun-$target" "bosun-$target.build.json"; do
+              mv "dist/downloaded/$from/$file" dist/staging/daemons/
+            done
+            chmod 0755 "dist/staging/daemons/bosun-$target"
+          done
+          bun --eval '
+            import { stageRelease } from "./scripts/stage-release";
+            await stageRelease(
+              process.env.RELEASE_TAG!, process.env.GITHUB_REPOSITORY!,
+              process.env.BOSUN_RELEASE_DISTRIBUTION_BASE_URL ?? "", "dist/staging", "dist/release",
+            );
+          '
+          cd dist/release
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-release-${{ github.ref_name }}
+          path: dist/release/
+          if-no-files-found: error
+          overwrite: true

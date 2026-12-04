@@ -1,0 +1,82 @@
+name: build Linux release packages
+
+on:
+  workflow_call:
+    outputs:
+      packages-id:
+        value: ${{ jobs.linux.outputs.packages-id }}
+      daemon-id:
+        value: ${{ jobs.linux.outputs.daemon-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    environment: bosun-release
+    outputs:
+      packages-id: ${{ steps.packages.outputs.artifact-id }}
+      daemon-id: ${{ steps.daemon.outputs.artifact-id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - uses: ./.github/actions/verify-live-release-tag
+      - run: bun install --frozen-lockfile
+      - name: Exercise packaging with local fixtures
+        run: bun test scripts/stage-release.test.ts scripts/package-bosund.test.ts
+      - name: Install the pinned Linux build toolchain
+        run: |
+          bash .github/scripts/install-apt-packages.sh clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev desktop-file-utils dpkg-dev
+          rustup toolchain install 1.97.0 --profile minimal
+          nsh_install="$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")"
+          curl -fsSLo "$nsh_install/nsh.tar.gz" \
+            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-x86_64.tar.gz
+          printf '9a7ac692f1c229df476be8ff83a3c5912d271453b644e313f02cb19d18696070  %s\n' \
+            "$nsh_install/nsh.tar.gz" | sha256sum --check
+          tar -xzf "$nsh_install/nsh.tar.gz" -C "$nsh_install"
+          echo "$nsh_install/nsh/bin" >> "$GITHUB_PATH"
+          echo "NSH_INSTALL=$nsh_install" >> "$GITHUB_ENV"
+      - name: Build and inspect Linux packages
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.0
+          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+        run: |
+          df -k "$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/bosun-cargo.XXXXXXXX")"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+          trap 'rm -rf -- "$CARGO_TARGET_DIR"; df -k "$RUNNER_TEMP"' EXIT
+          mkdir -p dist/release/daemons
+          bun scripts/package-linux.ts dist/release/linux
+          bun scripts/build-bosund.ts linux-x64 dist/release/daemons/bosun-linux-x64
+          dist/release/daemons/bosun-linux-x64 version
+          dpkg-deb --info dist/release/linux/*.deb
+          dpkg-deb --extract dist/release/linux/*.deb "$CARGO_TARGET_DIR/deb"
+          tar -xzf dist/release/linux/*.tar.gz -C "$CARGO_TARGET_DIR"
+          cmp "$CARGO_TARGET_DIR/Bosun/Bosun" "$CARGO_TARGET_DIR/deb/usr/bin/bosun-client"
+          diff -r "$CARGO_TARGET_DIR/Bosun/nsh" "$CARGO_TARGET_DIR/deb/usr/lib/bosun-client/nsh"
+      - name: Remove the downloaded NSH installation
+        if: always() && env.NSH_INSTALL != ''
+        run: rm -rf -- "$NSH_INSTALL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: packages
+        with:
+          name: linux-packages
+          path: dist/release/linux/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: daemon
+        with:
+          name: linux-daemon
+          path: dist/release/daemons/
+          if-no-files-found: error
+          overwrite: true

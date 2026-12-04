@@ -1,0 +1,117 @@
+import { expect, open, test } from "nsh/test";
+
+test("the live usage page shows reported quota while keeping unavailable data explicit", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1000, height: 900 });
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-history-unavailable");
+  expect(app.shows("text:暂无数据")).toBe(true);
+  expect(app.shows("id:tile-total")).toBe(false);
+  await app.press("id:usage-tab:tokens");
+  await app.waitFor("id:usage-history-unavailable");
+  expect(app.shows("id:usage-chart")).toBe(false);
+  expect(app.shows("text:演示数据")).toBe(false);
+
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("text:/剩余 75%/");
+  expect(app.shows("text:2 个账号")).toBe(true);
+  expect(app.shows("text:已达上限 · 剩余未知 · 重置时间未知")).toBe(true);
+  expect(app.shows("text:未登录")).toBe(true);
+  // An observation time shows only for an old or undated figure; a fresh one has no line.
+  expect(app.shows("text:更新时间未知")).toBe(true);
+  expect(app.shows("text:/更新于/")).toBe(false);
+  expect(app.shows("id:quota:Codex >> text:25%")).toBe(true);
+  expect(app.shows("text:未能确认登录状态")).toBe(true);
+  expect(app.shows("text:登录状态未知")).toBe(false);
+  expect(app.shows("text:当前额度未知")).toBe(false);
+  expect(app.shows("text:机器离线，当前额度不可用")).toBe(true);
+  expect(app.shows("text:尚未收到运行时清单")).toBe(true);
+  expect(app.shows("text:/剩余 (91|12|0)%/")).toBe(false);
+
+  await app.press("id:usage-machine");
+  await app.press("id:usage-machine:mini");
+  await app.waitFor("id:quota-machine:peer", { state: "gone" });
+  await app.press("id:usage-runtime");
+  await app.press("id:usage-runtime:Codex");
+  expect(app.shows("id:quota-runtime:Claude Code")).toBe(false);
+  expect(app.shows("text:/剩余 75%/")).toBe(true);
+
+  await app.press("id:fixture-disconnect");
+  await app.waitFor("text:在线状态未知，当前额度不可用");
+  expect(app.shows("text:/剩余 75%/")).toBe(false);
+  await app.press("id:fixture-remove-machine");
+  await app.waitFor("id:quota-machine:peer");
+  expect(app.shows("id:usage-machine >> text:所有机器")).toBe(true);
+});
+
+test("the shared usage page shows the current-account quota at phone width", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "ios", width: 390, height: 844 });
+  await app.press("id:toggle-sidebar");
+  await app.press("id:nav-usage");
+  await app.waitFor("id:sidebar", { state: "gone" });
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("text:/剩余 75%/");
+  expect(app.shows("id:quota-runtime:Codex")).toBe(true);
+});
+
+
+test("synced totals, token history and quota use the same account filter on desktop", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1000, height: 900 });
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-history-unavailable");
+  await app.press("id:fixture-usage-history");
+  await app.waitFor("id:tile-total >> text:US$5.50");
+  expect(app.shows("id:usage-history-partial")).toBe(true);
+  expect(app.shows("text:/缺少价格的请求计入 token/")).toBe(false);
+  expect(app.shows("id:usage-history-freshness")).toBe(false);
+  expect(app.shows("text:/UTC/")).toBe(false);
+
+  await app.press("id:usage-account");
+  await app.press("id:usage-account:use_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+  await app.waitFor("id:tile-total >> text:US$2.00");
+  expect(app.shows("text:/缺少价格的请求计入 token/")).toBe(false);
+  await app.press("id:usage-tab:tokens");
+  await app.waitFor("id:tile-tokens >> text:125");
+  await app.waitFor("id:usage-detail");
+  expect(app.shows("id:usage-detail:machine")).toBe(true);
+  await app.press("id:usage-detail:day");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("text:/剩余 75%/");
+  expect(app.shows("text:/剩余 25%/")).toBe(false);
+  await app.press("id:usage-account");
+  await app.press("id:usage-account:all");
+  await app.waitFor("text:/剩余 25%/");
+});
+
+test("iPhone displays synced token history in the shared usage view", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "ios", width: 390, height: 844 });
+  await app.press("id:toggle-sidebar");
+  await app.press("id:nav-usage");
+  await app.press("id:fixture-usage-history");
+  await app.press("id:usage-tab:tokens");
+  await app.waitFor("id:tile-tokens >> text:400");
+  expect(app.shows("id:usage-account")).toBe(true);
+  expect(app.shows("id:sidebar")).toBe(false);
+});
+
+test("model details: the cost view shows cost and its share (未定价 for an unpriced model), the token view tokens and theirs", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1440, height: 980 });
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-history-unavailable");
+  await app.press("id:fixture-usage-history");
+  const priced = "id:usage-detail:row:Codex/gpt-6.2-sol";
+  const unpriced = "id:usage-detail:row:Codex/gpt-5.5";
+  await app.waitFor(priced);
+  // 费用: the share is of the total cost (US$5.50 in the headline), and a model nobody priced has none.
+  expect(app.shows(`${priced} >> text:<US$0.01`)).toBe(true);
+  expect(app.shows(`${priced} >> text:<0.1%`)).toBe(true);
+  expect(app.shows(`${unpriced} >> text:未定价`)).toBe(true);
+  expect(app.shows(`${unpriced} >> text:—`)).toBe(true);
+  expect(app.shows("id:usage-detail >> text:费用")).toBe(true);
+  // token: the same rows, tokens and their share of the tokens; nothing priced, no 费用 column.
+  await app.press("id:usage-tab:tokens");
+  await app.waitFor("id:usage-tokens");
+  await app.waitFor(priced);
+  expect(app.shows(`${priced} >> text:31.3%`)).toBe(true);
+  expect(app.shows(`${unpriced} >> text:68.8%`)).toBe(true);
+  expect(app.shows("id:usage-tokens >> text:/US\\$|\\$|未定价|费用/")).toBe(false);
+});

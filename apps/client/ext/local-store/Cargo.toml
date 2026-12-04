@@ -1,0 +1,28 @@
+[package]
+name = "bosun-local-store"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.97"
+
+[dependencies]
+bosun-credentials.workspace = true
+nsh-core.workspace = true
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher", "functions"] }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation-sys = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+nsh-core = { workspace = true, features = ["declarations"] }

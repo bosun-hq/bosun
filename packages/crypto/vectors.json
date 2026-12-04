@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "jcs": [
+    {
+      "name": "decimals-and-exponents",
+      "inputJson": "{\"n\":[333333333.33333329,1E30,4.50,2e-3,1e-27,-0,1e-6,1e-7,1e21]}",
+      "canonical": "{\"n\":[333333333.3333333,1e+30,4.5,0.002,1e-27,0,0.000001,1e-7,1e+21]}"
+    },
+    {
+      "name": "utf16-order",
+      "inputJson": "{\"דּ\":7,\"😀\":6,\"€\":5,\"ö\":4,\"\\u0080\":3,\"1\":2,\"\\r\":1}",
+      "canonical": "{\"\\r\":1,\"1\":2,\"\":3,\"ö\":4,\"€\":5,\"😀\":6,\"דּ\":7}"
+    },
+    {
+      "name": "integer-like-keys-and-arrays",
+      "inputJson": "{\"2\":5,\"10\":6,\"a\":[{\"z\":\"\\u0001\",\"b\":\"a\\n\"},null,false]}",
+      "canonical": "{\"10\":6,\"2\":5,\"a\":[{\"b\":\"a\\n\",\"z\":\"\\u0001\"},null,false]}"
+    }
+  ],
+  "x25519": {
+    "source": "RFC 7748 section 6.1",
+    "alice": {
+      "secretKey": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+      "publicKey": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    },
+    "bob": {
+      "secretKey": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+      "publicKey": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    },
+    "sharedSecret": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+  },
+  "ed25519": {
+    "source": "RFC 8032 section 7.1 test 1",
+    "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "message": "",
+    "signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  },
+  "xchacha20poly1305": {
+    "source": "libsodium crypto_aead_xchacha20poly1305_ietf_encrypt",
+    "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "nonce": "000102030405060708090a0b0c0d0e0f1011121314151617",
+    "aad": "7b22736571223a317d",
+    "plaintext": "426f73756e2c20726561647920746f207361696c2e20f09f8c8a",
+    "ciphertext": "228df9fae781d242bfca1d55b4ab84c7158ccc2ef9e06246f04186e33d5239c5b2134066e0283b17cb4d"
+  },
+  "hkdfSha256": {
+    "source": "RFC 5869 appendix A.1",
+    "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "salt": "000102030405060708090a0b0c",
+    "info": "f0f1f2f3f4f5f6f7f8f9",
+    "length": 42,
+    "okm": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+  },
+  "sealedBox": {
+    "source": "libsodium crypto_box_easy with fixed ephemeral key; verified by crypto_box_seal_open",
+    "recipient": {
+      "secretKey": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+      "publicKey": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    },
+    "ephemeral": {
+      "secretKey": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "publicKey": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254"
+    },
+    "nonce": "af39ff70f0d5a6ebe9293f60a698d079faee76f55a8b8be1",
+    "plaintext": "426f73756e2c20726561647920746f207361696c2e20f09f8c8a",
+    "sealed": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625419d94b50cca401de7aa89f559994ce521bc1995cdcb6f920d3969408fe8ecbe98be233beeeb91a113cef"
+  },
+  "hashChain": {
+    "source": "Python hashlib SHA-256 and libsodium Ed25519; binary ciphertext and signatures",
+    "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "genesisHash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "records": [
+      {
+        "header": {
+          "v": 0,
+          "t": "rec",
+          "thread": "fixture-thread",
+          "epoch": 0,
+          "seq": 1,
+          "key": "k0",
+          "prev": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "author": "fixture-writer",
+          "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        "canonicalHeader": "{\"author\":\"fixture-writer\",\"epoch\":0,\"key\":\"k0\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"prev\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"seq\":1,\"t\":\"rec\",\"thread\":\"fixture-thread\",\"v\":0}",
+        "ciphertext": "ee24e7ae82ecc72334fa174b89775ac841cc76fc16fbfd75409bac41e63231a5c1",
+        "signingHash": "1deb26a3766354fa511db3757bb41c684e02d312fedcc8d87fa0924e25fcd965",
+        "signature": "eacc06fec7d349522f7a0df14e9f9f44ad83e7be41464ba2d7cc154128fccb0412eeebf8a9f71c0e4881d49a82665e8d7f390fa7d7e46eddad08e89d47238407",
+        "hash": "99df81d99d7d2581af2cc6bc9db070f12d16258b7f8992c1aa7633cd8749efa8"
+      },
+      {
+        "header": {
+          "v": 0,
+          "t": "rec",
+          "thread": "fixture-thread",
+          "epoch": 0,
+          "seq": 2,
+          "key": "k0",
+          "prev": "md-B2Z19JYGvLMa8nbBw8S0WJYt_iZLBqnYzzYdJ76g",
+          "author": "fixture-writer",
+          "nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+        },
+        "canonicalHeader": "{\"author\":\"fixture-writer\",\"epoch\":0,\"key\":\"k0\",\"nonce\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"prev\":\"md-B2Z19JYGvLMa8nbBw8S0WJYt_iZLBqnYzzYdJ76g\",\"seq\":2,\"t\":\"rec\",\"thread\":\"fixture-thread\",\"v\":0}",
+        "ciphertext": "d2c37c6112729b78bee98850d5f3736f3c6724868ab86b77a340ce7e98202e14e917",
+        "signingHash": "0b2029bedcce093d6ed81ab9c59cbf4464ca0bc1188077583eb687e7a2ec512b",
+        "signature": "3e1f9e1ce15369f4f89e03adfbe3bf99b65ab4b3087f5f764927f01ef4697f4e29f40c401a4116009f1fb2cbeac213ff367c5acec076ab3168783215dce0620d",
+        "hash": "250156dbe9eee5d283b467937df6221cc07bf79db332ee21a25d34a7de463200"
+      },
+      {
+        "header": {
+          "v": 0,
+          "t": "rec",
+          "thread": "fixture-thread",
+          "epoch": 1,
+          "seq": 1,
+          "key": "k1",
+          "prev": "JQFW2-nu5dKDtGeTffYiHMB7952zMu4hol00p95GMgA",
+          "author": "fixture-writer",
+          "nonce": "AgICAgICAgICAgICAgICAgICAgICAgIC"
+        },
+        "canonicalHeader": "{\"author\":\"fixture-writer\",\"epoch\":1,\"key\":\"k1\",\"nonce\":\"AgICAgICAgICAgICAgICAgICAgICAgIC\",\"prev\":\"JQFW2-nu5dKDtGeTffYiHMB7952zMu4hol00p95GMgA\",\"seq\":1,\"t\":\"rec\",\"thread\":\"fixture-thread\",\"v\":0}",
+        "ciphertext": "ddc3594d80003b2fdbcdcdcd8740b5d3c34d11434fae390a18b3a494e5e436ba9967e2",
+        "signingHash": "98b648e57e6cbf681d210d4e9819071994df8805d668770ffb2d355f682e5f88",
+        "signature": "2858da550f6c6336fd447b9498f9fe381d5827d4c66906423c37077fb78225e23eecdb9ec182e9dc386de1221dd8f8b9a774fcc2b25dc28d336e2a207885c602",
+        "hash": "2edf1ac3a2e000260f53f4cfeebf5839968b2f7c960419589f94a708d44164bc"
+      }
+    ]
+  }
+}

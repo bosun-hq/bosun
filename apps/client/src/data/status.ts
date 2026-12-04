@@ -1,0 +1,283 @@
+import { USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
+import type { AccountSnapshot, AccountWindow } from "./limits";
+import { formatLimitReset } from "./limitReset";
+import { clockText, pastClockText, resetText } from "./reset-time";
+import type { MachineQuota } from "./usage-quota";
+import { linkedChild } from "./pending-approvals";
+import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
+
+/** One window of a status account. `used` is null when the runtime reported the window (its reset, its observation) but no
+ * remaining share: the figures it does have are shown, and the percentage is left unknown, never guessed. */
+export type StatusWindow = Omit<AccountWindow, "used"> & { used: number | null };
+
+export type StatusAccount = Omit<AccountSnapshot, "windows"> & {
+  windows: StatusWindow[];
+  updatedAt: number | null;
+  stale?: boolean;
+  scheduledContinues?: { threadId: ThreadId; title: string; resumeAt: number }[];
+};
+
+export type StatusTask = {
+  threadId: ThreadId;
+  itemId?: string;
+  parentThreadId?: ThreadId;
+  subtaskItemId?: string;
+  title: string;
+  runtime: Runtime;
+  machineId: MachineId;
+  since: number;
+  waitingFor?: WaitingKind | "permission" | "reply";
+};
+
+export type StatusSnapshot = { accounts: StatusAccount[]; running: StatusTask[]; waiting: StatusTask[] };
+export const EMPTY_STATUS: StatusSnapshot = { accounts: [], running: [], waiting: [] };
+
+/** Build the status inventory from the same authenticated summaries as the thread index. */
+export function projectStatus(threads: ReadonlyMap<ThreadId, ThreadSummary>): StatusSnapshot {
+  const running: StatusTask[] = [];
+  const waiting: StatusTask[] = [];
+  const representedChildren = new Set<ThreadId>();
+  for (const parent of threads.values()) {
+    if (parent.writerRevoked || parent.historyUnavailable) continue;
+    for (const task of parent.subtasks) {
+      const parentWaiting = task.state === "waiting_approval" ? "approval" :
+        task.state === "waiting_input" ? "reply" : (task.state === "pending_policy" || task.state === "waiting_permission") ? "permission" : undefined;
+      if (!parentWaiting && task.state !== "running" && task.state !== "cancelling") continue;
+      const child = linkedChild(threads, parent, task);
+      if (child) representedChildren.add(child.id);
+      const waitingFor = child?.waiting[0] ?? parentWaiting;
+      const entry: StatusTask = {
+        threadId: child ? child.id : parent.id,
+        ...(!child && { itemId: task.id }),
+        parentThreadId: parent.id,
+        subtaskItemId: task.id,
+        title: task.title,
+        runtime: task.runtime === "Codex" || task.runtime === "DSH" ? task.runtime : "Claude Code",
+        machineId: task.machine,
+        since: task.updatedAt ?? parent.updatedAt,
+        ...(waitingFor && { waitingFor }),
+      };
+      (waitingFor ? waiting : running).push(entry);
+    }
+  }
+  for (const thread of threads.values()) {
+    if (thread.writerRevoked || thread.historyUnavailable || representedChildren.has(thread.id)) continue;
+    const { id, title, updatedAt, location, badge } = thread;
+    const entry = { threadId: id, title, since: updatedAt, runtime: location.runtime, machineId: location.machineId };
+    if (thread.waiting.length) waiting.push({ ...entry, waitingFor: thread.waiting[0]! });
+    else if (badge === "running") running.push(entry);
+  }
+  waiting.sort((a, b) => a.since - b.since);
+  return { accounts: [], running, waiting };
+}
+
+/**
+ * The reset to print for an account that is limited: the latest reset known to be ahead among its limited windows (the account is blocked until the last one lifts). A limited
+ * window with no reset (older daemons send an account-level entry like that) never hides another window's known one; null only
+ * when none is known. Words only: `limited.resetAt`, the figure auto-continue trusts, keeps its conservative meaning.
+ */
+export function limitedDisplayReset(windows: readonly { limited: boolean; resetAt: number | null }[], now?: number): number | null {
+  const known = windows.flatMap(window => window.limited && window.resetAt !== null && (now === undefined || window.resetAt > now) ? [window.resetAt] : []);
+  return known.length ? Math.max(...known) : null;
+}
+
+/** The reset a limited account's words show: the display figure when there is one, else the trusted one. */
+export const limitedResetAt = (limited: NonNullable<StatusAccount["limited"]>): number | null =>
+  limited.displayResetAt !== undefined && limited.displayResetAt !== null ? limited.displayResetAt : limited.resetAt;
+
+/** The status bar uses the active login reported by each machine, without guessing an account alias. */
+export function projectQuotaStatus(machines: readonly MachineQuota[], now?: number): StatusAccount[] {
+  return machines.flatMap(machine => (machine.runtimes ?? []).map(({ runtime, windows }) => {
+    // Conservative: the latest reset, and a limited window with none (null) beats every known one. This is what the composer
+    // strip hands to the continue logic; it must not become an earlier time than the block really lifts at.
+    const limited = windows.filter(window => window.limited)
+      .reduce<(typeof windows)[number] | null>((result, window) => !result ||
+        (window.resetAt ?? Infinity) > (result.resetAt ?? Infinity) ? window : result, null);
+    return {
+      account: `${machine.id}:${runtime}`,
+      label: "当前账号",
+      runtime,
+      machines: [machine.id],
+      billing: "window",
+      // A window with no remaining share is kept with `used: null` while its reset or its observation is known. One that has
+      // none of the three says nothing at all and is dropped, so an account with only such windows stays 额度未知.
+      windows: windows.filter(({ remaining, resetAt, observedAt }) => remaining !== null || resetAt !== null || observedAt !== undefined)
+        .map(({ window, remaining, resetAt, observedAt }) => ({
+          window, used: remaining === null ? null : 1 - remaining, resetAt, ...(observedAt !== undefined && { observedAt }),
+          lengthMin: window === "five_hour" ? 300 : window === "weekly" ? 10_080 : 0,
+        })),
+      limited: limited ? { window: limited.window, resetAt: limited.resetAt, displayResetAt: limitedDisplayReset(windows, now) } : null,
+      updatedAt: Math.max(0, ...windows.map(window => window.observedAt ?? 0)) || null,
+      // Every figure is observed and all of them are old: the bar greys out (额度未知 · 上次 hh:mm) instead of showing them as current.
+      // A limit with a reset still ahead stays a limit, and a figure with no observation time is not guessed to be old.
+      ...(now !== undefined && !limited && windows.length > 0 &&
+        windows.every(window => window.observedAt !== undefined && staleObservation(window.observedAt, now)) && { stale: true }),
+    } satisfies StatusAccount;
+  }));
+}
+
+/** The account as the continue logic and the reassign picker know it: only the windows that have a share. */
+export function knownWindows(account: StatusAccount): AccountSnapshot {
+  return { ...account, windows: account.windows.flatMap(window => window.used === null ? [] : [{ ...window, used: window.used }]) };
+}
+
+/** A reading older than USAGE_STALE_MS (#553), or so far ahead of the clock that it cannot be believed, or with no time at all. */
+export function staleObservation(at: number | null | undefined, now: number): boolean {
+  if (at == null || !Number.isFinite(at) || !Number.isFinite(now)) return true;
+  const age = now - at;
+  return age > USAGE_STALE_MS || age < -USAGE_CLOCK_SKEW_MS;
+}
+
+/** The age line under an account's rows: empty while its oldest figure is fresh, `更新于 hh:mm` once any is old or its time unknown. */
+export function quotaStaleLine(account: StatusAccount, now: number): string {
+  if (!account.windows.length) return "";
+  const times = account.windows.map((window) => window.observedAt ?? account.updatedAt);
+  const oldest = times.some((at) => at == null) ? null : Math.min(...(times as number[]));
+  // A window with no share has nothing else to say how old it is, so its update time is always shown.
+  return staleObservation(oldest, now) || account.windows.some((window) => window.used === null) ? quotaUpdatedText(oldest, now) : "";
+}
+
+export function quotaState(account: StatusAccount): "normal" | "warning" | "limited" | "unknown" {
+  if (account.stale) return "unknown";
+  if (account.limited) return "limited";
+  if ((account.billing === "window" && !account.windows.length) ||
+    (account.billing === "metered" && !account.spentToday)) return "unknown";
+  return account.windows.some((w) => w.used !== null && w.used >= 0.8) ? "warning" : "normal";
+}
+
+/** The most urgent account for the compact summary. The popover shows every account. */
+export function runtimeAccounts(accounts: StatusAccount[]): StatusAccount[] {
+  return (["Claude Code", "Codex", "DSH"] as const).flatMap((runtime) => {
+    const matching = accounts.filter((account) => account.runtime === runtime);
+    const weight = (a: StatusAccount) => {
+      if (quotaState(a) === "unknown") return -1;
+      if (a.limited) return 2;
+      return Math.max(0, ...a.windows.map((w) => w.used ?? 0));
+    };
+    return matching.length ? [matching.reduce((a, b) => weight(b) > weight(a) ? b : a)] : [];
+  });
+}
+
+/** `42%`; `—` for a share nobody reported (never 0% or 100%). */
+export const percent = (share: number | null) => share === null ? "—" : `${Math.round(share * 100)}%`;
+export { clockText };
+
+/** `12月4日 00:38 重置`, `重置时间未知`: the reset of a limited account, with the date once it is not today. */
+export function limitedResetText(account: Pick<StatusAccount, "limited">, now: number, zone?: string): string {
+  const at = account.limited ? limitedResetAt(account.limited) : null;
+  return at === null ? "重置时间未知" : `${resetText(at, now, zone)} 重置`;
+}
+
+/** The popover's line under a limited account and the bar's wide pill text. */
+export const limitedText = (account: Pick<StatusAccount, "limited">, now: number, zone?: string) =>
+  `已达上限 · ${limitedResetText(account, now, zone)}`;
+
+/**
+ * The popover's line under a limited account. A window row that already dates this same reset says it, so the line is just
+ * `已达上限`; with no row covering it (or no known reset) the line keeps its own time.
+ */
+export function limitedRowText(account: Pick<StatusAccount, "limited" | "windows">, now: number, zone?: string): string {
+  const at = account.limited ? limitedResetAt(account.limited) : null;
+  const covered = at !== null && account.windows.some((w) => w.resetAt === at && formatLimitReset(w.resetAt, now, zone === undefined ? {} : { timeZone: zone }).date !== null);
+  return covered ? "已达上限" : limitedText(account, now, zone);
+}
+
+/** One window's row in the popover: the share (`—` when none was reported) and `5 小时 · 2h48m`. */
+export function quotaWindowRow(window: StatusWindow, windowName: string, now: number): { percent: string; reset: string } {
+  return { percent: percent(window.used), reset: `${windowName} · ${resetIn(window.resetAt, now)}` };
+}
+
+/** The bar's grey `上次 14:02` for an account whose figures are old: the date joins once the reading is from an earlier day. */
+export const lastSeenText = (at: number, now: number, zone?: string) => `上次 ${pastClockText(at, now, zone)}`;
+
+export function quotaUpdatedText(at: number | null | undefined, now: number, zone?: string): string {
+  if (at == null || !Number.isFinite(at)) return "更新时间未知";
+  return `更新于 ${pastClockText(at, now, zone)}`;
+}
+
+/** The observation line for one figure on a surface the board draws without one (the composer strip):
+ * empty while the figure is fresh, the usual wording once it is old or its age is unknown. A time
+ * ahead of the clock by no more than the usual clock skew counts as fresh; a larger lead is not
+ * believed, so a badly skewed `observedAt` cannot hide a stale reading. */
+export function quotaStaleText(at: number | null | undefined, now: number): string {
+  const age = at == null ? null : now - at;
+  return age !== null && age <= USAGE_STALE_MS && age >= -USAGE_CLOCK_SKEW_MS ? "" : quotaUpdatedText(at, now);
+}
+
+/**
+ * The status bar's one duration format (Desktop-Statusbar): compact units, no spaces, the two largest
+ * units at most: `40s`, `12m`, `2h48m`, `4d6h`. A zero tail is dropped (`2h`, `4d`). Used by the bar,
+ * the quota popover's resets, the activity list's ages and the offline note, so they never disagree.
+ * The Usage page and the iPhone have their own formatters and do not use this one.
+ */
+export function compactSpan(ms: number): string {
+  if (!Number.isFinite(ms)) return "0s";
+  const seconds = Math.floor(Math.max(0, ms) / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours}h${minutes % 60}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 ? `${days}d${hours % 24}h` : `${days}d`;
+}
+
+/** Time to a window's reset, rounded up to a whole minute so it never reads 0m before the reset. */
+export function resetIn(at: number | null, now: number): string {
+  if (at === null || !Number.isFinite(at) || !Number.isFinite(now)) return "重置时间未知";
+  const minutes = Math.max(0, Math.ceil((at - now) / 60_000));
+  return minutes ? compactSpan(minutes * 60_000) : "待更新";
+}
+
+/** How long ago something happened, for the activity list: `刚刚` under a minute (the clock ticks once a minute, so no seconds), then `3m`, `2h5m`. */
+export const ageText = (since: number, now: number) => !(now - since >= 60_000) ? "刚刚" : compactSpan(now - since);
+
+/** The runtimes that have accounts, in the bar's order, each with its accounts and the newest update among them. */
+export function quotaBlocks(accounts: readonly StatusAccount[]): { runtime: Runtime; accounts: StatusAccount[]; updatedAt: number | null }[] {
+  return (["Claude Code", "Codex", "DSH"] as const).flatMap((runtime) => {
+    const own = accounts.filter((account) => account.runtime === runtime);
+    const times = own.flatMap((account) => account.updatedAt == null ? [] : [account.updatedAt]);
+    return own.length ? [{ runtime, accounts: own, updatedAt: times.length ? Math.max(...times) : null }] : [];
+  });
+}
+
+/** The row title of an account in the quota popover: its machines, then its name unless the source gave none (`当前账号`). */
+export function quotaRowLabel(account: StatusAccount, machineName: (id: MachineId) => string): string {
+  const machines = account.machines.map(machineName).join("、");
+  return account.label === "当前账号" || !account.label ? machines : `${machines} · ${account.label}`;
+}
+
+/** Tasks running on a machine, for the connection popover. */
+export const runningOn = (running: readonly StatusTask[], machineId: MachineId) =>
+  running.filter((task) => task.machineId === machineId).length;
+
+/**
+ * How long a machine has been away, `2h`: from the last signed message the directory saw from it (the verified contact, else its
+ * last published inventory), so it is "at least this long since we heard from it". Null while its presence is unknown (the relay is
+ * down: not offline, just not known), when no time is known, and under a minute or for a time ahead of the clock.
+ */
+export function offlineFor(machine: Pick<Machine, "online" | "presenceUnknown" | "lastSeenAt">, now: number): string | null {
+  if (machine.online || machine.presenceUnknown || machine.lastSeenAt == null) return null;
+  const away = now - machine.lastSeenAt;
+  return away >= 60_000 && Number.isFinite(away) ? compactSpan(away) : null;
+}
+
+/**
+ * The bar's note beside `2/3 台` when machines are offline: `dev-vm 离线 2h`, or `2 台离线` for several. Null when all are online
+ * and while presence is unknown: a dropped relay says so in its own chip and does not make every machine offline.
+ */
+export function offlineNote(machines: readonly Pick<Machine, "name" | "online" | "presenceUnknown" | "lastSeenAt">[], now: number): string | null {
+  const offline = machines.filter((machine) => !machine.online && !machine.presenceUnknown);
+  if (!offline.length) return null;
+  const [machine] = offline;
+  if (offline.length > 1 || !machine) return `${offline.length} 台离线`;
+  const away = offlineFor(machine, now);
+  return away ? `${machine.name} 离线 ${away}` : `${machine.name} 离线`;
+}
+
+/**
+ * The bar sits under the main area only, so `width` is the window minus the sidebar. `full` (both runtimes with weekly and reset, DSH,
+ * the offline note and the red relay chip, with a limited Claude pill) measures about 1090pt, so it starts at 1120pt; `short` drops
+ * weekly and reset, `no-dsh` drops DSH and the offline note, `numbers` is the board's narrow row.
+ */
+export const statusDensity = (width: number) => width >= 1120 ? "full" : width >= 960 ? "short" : width >= 780 ? "no-dsh" : "numbers";

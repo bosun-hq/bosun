@@ -1,0 +1,122 @@
+name: sign macOS release
+
+on:
+  workflow_call:
+    outputs:
+      packages-id:
+        value: ${{ jobs.macos.outputs.packages-id }}
+      daemon-id:
+        value: ${{ jobs.macos.outputs.daemon-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate-signing-ref:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/verify-live-release-tag
+      - name: Confirm the immutable tag points to reviewed main history
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          git rev-list --first-parent refs/remotes/origin/main > "$RUNNER_TEMP/bosun-main-history"
+          grep -Fxq -- "$GITHUB_SHA" "$RUNNER_TEMP/bosun-main-history"
+
+  macos:
+    needs: validate-signing-ref
+    environment: bosun-release-signing
+    runs-on: macos-26
+    timeout-minutes: 90
+    outputs:
+      packages-id: ${{ steps.packages.outputs.artifact-id }}
+      daemon-id: ${{ steps.daemon.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-live-release-tag
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Install the pinned macOS build tools
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.97.0 --profile minimal
+          tools="$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")"
+          curl --fail --silent --show-error --location --output "$tools/nsh.tar.gz" \
+            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-arm64.tar.gz
+          printf 'ee1aed2a4d111fe90e6cceca4b9d5f834c9e11cfda525f8be984261a329c06de  %s\n' "$tools/nsh.tar.gz" | shasum -a 256 -c
+          tar -xzf "$tools/nsh.tar.gz" -C "$tools"
+          printf '%s\n' "$tools/nsh/bin" >> "$GITHUB_PATH"
+          bash scripts/setup-ios-release-tools.sh --asc-only
+      - run: bun install --frozen-lockfile
+      - name: Build, sign and notarize the macOS packages
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.0
+          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_MACOS_SIGNING_IDENTITY: ${{ vars.BOSUN_MACOS_SIGNING_IDENTITY }}
+          BOSUN_MACOS_SIGNING_P12_B64: ${{ secrets.BOSUN_MACOS_SIGNING_P12_B64 }}
+          BOSUN_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.BOSUN_MACOS_SIGNING_P12_PASSWORD }}
+          BOSUN_MACOS_NOTARY_KEY_ID: ${{ vars.BOSUN_MACOS_NOTARY_KEY_ID }}
+          BOSUN_MACOS_NOTARY_ISSUER_ID: ${{ vars.BOSUN_MACOS_NOTARY_ISSUER_ID }}
+          BOSUN_MACOS_NOTARY_KEY_B64: ${{ secrets.BOSUN_MACOS_NOTARY_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          for variable in BOSUN_PRODUCTION_RELAY_URL BOSUN_MACOS_SIGNING_IDENTITY \
+            BOSUN_MACOS_SIGNING_P12_B64 BOSUN_MACOS_SIGNING_P12_PASSWORD BOSUN_MACOS_NOTARY_KEY_ID \
+            BOSUN_MACOS_NOTARY_ISSUER_ID BOSUN_MACOS_NOTARY_KEY_B64; do
+            [[ -n "${!variable:-}" ]] || { echo "::error::Set $variable in bosun-release-signing"; exit 1; }
+          done
+          umask 077
+          df -k "$RUNNER_TEMP"
+          signing="$(mktemp -d "$RUNNER_TEMP/bosun-signing.XXXXXXXX")"
+          keychain="$signing/release.keychain-db"
+          cleanup() {
+            if [[ -f "$keychain" ]]; then security delete-keychain "$keychain" || true; fi
+            rm -rf -- "$signing"
+            df -k "$RUNNER_TEMP"
+          }
+          trap cleanup EXIT
+          printf '%s' "$BOSUN_MACOS_SIGNING_P12_B64" | base64 -D > "$signing/identity.p12"
+          printf '%s' "$BOSUN_MACOS_SIGNING_P12_PASSWORD" > "$signing/identity-password"
+          printf '%s' "$BOSUN_MACOS_NOTARY_KEY_B64" | base64 -D > "$signing/notary.p8"
+          unset BOSUN_MACOS_SIGNING_P12_B64 BOSUN_MACOS_SIGNING_P12_PASSWORD BOSUN_MACOS_NOTARY_KEY_B64
+          openssl rand -hex 32 > "$signing/keychain-password"
+          ASC_BYPASS_KEYCHAIN=1 ASC_TELEMETRY_DISABLED=1 asc signing keychain install \
+            --identity "$signing/identity.p12" --identity-password-file "$signing/identity-password" \
+            --keychain "$keychain" --keychain-password-file "$signing/keychain-password" \
+            --add-to-search-list --confirm --output json > /dev/null
+          export BOSUN_MACOS_NOTARY_PROFILE=bosun-ci-notary BOSUN_MACOS_NOTARY_KEYCHAIN="$keychain"
+          xcrun notarytool store-credentials "$BOSUN_MACOS_NOTARY_PROFILE" --keychain "$keychain" \
+            --key "$signing/notary.p8" --key-id "$BOSUN_MACOS_NOTARY_KEY_ID" --issuer "$BOSUN_MACOS_NOTARY_ISSUER_ID"
+          rm -f -- "$signing/identity.p12" "$signing/identity-password" "$signing/keychain-password" "$signing/notary.p8"
+          umask 022
+          export CARGO_TARGET_DIR="$signing/cargo"
+          mkdir -p dist/release/daemons
+          bun scripts/package-macos-release.ts dist/release/macos
+          bun scripts/build-bosund.ts darwin-arm64 dist/release/daemons/bosun-darwin-arm64
+          dist/release/daemons/bosun-darwin-arm64 version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: packages
+        with:
+          name: macos-packages
+          path: dist/release/macos/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: daemon
+        with:
+          name: macos-daemon
+          path: dist/release/daemons/
+          if-no-files-found: error
+          overwrite: true

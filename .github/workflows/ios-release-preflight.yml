@@ -1,0 +1,56 @@
+name: iOS release preflight
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  packaging:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: macos-26
+    environment: bosun-ios-release
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Verify the release toolchain
+        run: bash release/scripts/setup-ios-release-tools.sh
+      - name: Verify the exact source and install workspace dependencies
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          bun install --frozen-lockfile
+      - name: Build the unsigned iPhoneOS app and widget
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BOSUN_IOS_UNSIGNED_SOURCE: ${{ github.workspace }}/source
+          BOSUN_IOS_UNSIGNED_CHANNEL: production
+          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+        run: |
+          set -euo pipefail
+          df -k "$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$BOSUN_IOS_TOOLS/cargo"
+          python3 -m unittest discover -s release/scripts -p 'test_package_ios_release.py' -v
+      - name: Clean the SDK test build and release tools
+        if: always()
+        run: |
+          if [[ "${BOSUN_IOS_TOOLS:-}" == "$RUNNER_TEMP"/bosun-ios-tools.* ]]; then
+            rm -rf -- "$BOSUN_IOS_TOOLS"
+          fi
+          df -k "$RUNNER_TEMP"

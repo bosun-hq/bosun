@@ -1,0 +1,12 @@
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -2,6 +2,7 @@
+   "name": "pay-core",
+-  "version": "1.4.2",
++  "version": "1.5.0",
+   "private": true,
++  "type": "module",
+   "scripts": {
+     "test": "bun test"
+   }

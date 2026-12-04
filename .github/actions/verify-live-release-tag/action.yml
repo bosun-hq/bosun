@@ -1,0 +1,45 @@
+name: Verify live release tag
+description: Confirm the release tag still points to its event commit on GitHub.
+inputs:
+  kind:
+    description: Release tag family (client or relay).
+    default: client
+  allow-dispatch:
+    description: Accept a manual workflow dispatched on a release tag.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Compare the live tag with the event SHA
+      uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+      env:
+        RELEASE_TAG_KIND: ${{ inputs.kind }}
+        RELEASE_ALLOW_DISPATCH: ${{ inputs.allow-dispatch }}
+      with:
+        debug: "false"
+        script: |
+          const { eventName, payload, ref, repo, sha } = context;
+          const clientRef = /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+          const relayRef = /^refs\/tags\/relay-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$/;
+          const releaseRef = process.env.RELEASE_TAG_KIND === 'relay' ? relayRef : clientRef;
+          const push = eventName === 'push' && payload.deleted === false && payload.ref === ref;
+          const dispatch = eventName === 'workflow_dispatch' && process.env.RELEASE_ALLOW_DISPATCH === 'true';
+          if (!releaseRef.test(ref) || (!push && !dispatch)) {
+            throw new Error('Expected a non-deletion push or permitted dispatch of a release tag.');
+          }
+
+          let object;
+          try {
+            const { data } = await github.rest.git.getRef({ ...repo, ref: ref.slice('refs/'.length) });
+            if (data.ref === ref) object = data.object;
+            // Lightweight tags point directly to commits. Peel annotated tags through the API.
+            for (let depth = 0; object?.type === 'tag' && depth < 16; depth++) {
+              const { data } = await github.rest.git.getTag({ ...repo, tag_sha: object.sha });
+              object = data.object;
+            }
+          } catch {
+            throw new Error('Could not resolve the live release tag.');
+          }
+          if (object?.type !== 'commit' || object.sha !== sha) {
+            throw new Error('The live release tag no longer points to the push commit.');
+          }

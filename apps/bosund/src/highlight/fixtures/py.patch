@@ -1,0 +1,18 @@
+diff --git a/pay_core/sign.py b/pay_core/sign.py
+index d8f4cbb..1ddbfbe 100644
+--- a/pay_core/sign.py
++++ b/pay_core/sign.py
+@@ -86,9 +86,11 @@ import hmac
+ 
+ def verify(request):
+     secret = load_secret()
+-    raw = request.body.decode("utf-8")
++    # Hash the bytes exactly as received.
++    raw = request.body
+     expected = hmac.new(secret, raw, "sha256").hexdigest()
+-    return expected == request.headers["X-Signature"]
++    given = request.headers.get("X-Signature", "")
++    return hmac.compare_digest(expected, given)
+ 
+ 
+ def other():

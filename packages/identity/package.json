@@ -1,0 +1,22 @@
+{
+  "name": "@bosun/identity",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./account-settings": "./src/account-settings.ts",
+    "./usage-pricing": "./src/usage-pricing.ts",
+    "./vectors.json": "./vectors.json"
+  },
+  "dependencies": {
+    "@bosun/crypto": "workspace:*",
+    "@bosun/protocol": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json",
+    "vectors": "bun scripts/vectors.ts"
+  }
+}

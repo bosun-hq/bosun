@@ -1,0 +1,2610 @@
+import { normalizePermissionMode, type PermissionMode } from "@bosun/protocol";
+import type { BindInput } from "./adapters/bind.ts";
+import type { RememberedApprovalAction } from "./remembered-approval.ts";
+import type { ApprovalPolicyRule } from "./approval-policy.ts";
+import { resolveSettings, type RunSettings } from "./thread-settings.ts";
+import { MODEL_EFFORTS, type ModelEffort, type RuntimeInventory, type RuntimeModel } from "./inventory/types.ts";
+import { RUNTIMES } from "./runtimes.ts";
+import { compareWorkspaces, describeWorkspace, type HandoffWorkspaceMatch } from "./handoff-workspace.ts";
+import type { CommandEnvelope } from "@bosun/protocol";
+import type { McpManagement } from "./mcp/management.ts";
+import { startMcpProxy } from "./mcp/proxy.ts";
+import { McpSession } from "./mcp/session.ts";
+// One thread on this (writer) machine: its writer, its runtime adapter and the bosund-held queue
+// (protocol §5.4). Commands arrive here authenticated, from a client device, and validated (bosund.ts).
+//
+// Dispatch (#113 items 6–7, #109 review):
+// - Preparing a dispatch (opening the adapter) does not lock the item: it stays pending and editable. Right
+//   before the durable `running` transition bosund re-checks the drain gate (no run starts before the current
+//   relay session's `mailbox_end`), that no run is active, and that the item is still pending.
+// - `running` with `data.dispatch = { state: "dispatching", run }` is the durable attempt. Then:
+//   - the adapter wrote the delivered `user_message` (`completed`): delivered;
+//   - a definitive refusal (`ok: false`): back to `pending` with `dispatch.state = "refused"`; the queue of
+//     this thread pauses until an explicit `queue_edit { retry }`;
+//   - anything else (no delivered record, a throw, or a restart while `running`): **delivery unknown**,
+//     `status: "waiting"` with `dispatch.state = "unknown"`. Never re-sent automatically; the client
+//     reconciles with `queue_edit { retry }` (same item id) or `{ cancel }`.
+// - `delivery: "new"` while a run is active is rejected `busy`; queuing is explicit (`delivery: "queue"`).
+//   A `new` that cannot start yet only because the mailbox is draining or older items wait keeps FIFO order.
+import { canonicalBytes, sha256, type BlobReference } from "@bosun/crypto";
+import { base32 } from "@bosun/identity";
+import {
+  checkSendNotAfterAdmission, formatArtifactReplyPrompt, isSendNotAfterExpired, readMessageVia, readSendNotAfter,
+  type ArtifactMessageVia, type FramePayload, type LimitState, type RecordBody, ProtocolError, resultReason,
+  userMessageItemId,
+} from "@bosun/protocol";
+import {
+  ARTIFACTS_MCP_NAME, ArtifactError, artifactTools, createArtifactMcpHandler, serveArtifactMcp,
+  type ArtifactIpcHandle, type ArtifactService,
+} from "./artifacts/index.ts";
+import type {
+  AdapterConfig, AdapterSink, BosunMode, CommandResult, DeltaFrame, NativeChildBinding, NativeChildSink, RunOutcome, RuntimeAdapter, SessionFailure, StartRunInput, StartRunResult, UserInput,
+} from "./adapters/types.ts";
+import { defaultNewId, dispatchRefusal, NativeImportUnavailable, NativeSessionMissing } from "./adapters/types.ts";
+import { type CommandBody, CommandError } from "./commands.ts";
+import type { SecretEndpoint, SecretService } from "./secrets/index.ts";
+import { serveSecretMcp } from "./secrets/mcp.ts";
+import { secretTools, toolResult } from "./secrets/tools.ts";
+import { RecallSession, type RecallAccess, type RecallCallBinding, type RecallSessionBinding } from "./recall/session.ts";
+import { isRecallTool, recallTools, type RecallGrant } from "./recall/tools.ts";
+import { TaskApproval } from "./subtasks/approval.ts";
+import { serveTaskMcp, type TaskMcp } from "./subtasks/mcp.ts";
+import type { TaskDeliverySession } from "./subtasks/journal.ts";
+import { TASK_TOOL_TIMEOUT_SEC, type TaskCaller, type TaskTools, type TaskToolsHost, type TaskResultSchema } from "./subtasks/tools.ts";
+import type { CommandDisposition, CommandProgress, DaemonStore, NativeSession, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
+import type { ThreadWriter } from "./writer.ts";
+import { ThreadLimit, type LimitClock, type LimitRuntimeState } from "./thread-limit.ts";
+import { evaluatePromptCache, sessionContext, type PromptCacheDiagnostics } from "./session-context.ts";
+import { effectiveMode } from "./adapters/mode.ts";
+import type { PreparedAttachments } from "./attachments.ts";
+import type { ClaudeNativeFork } from "./adapters/claude/native-fork.ts";
+import type { CodexForkRuntime, CodexImportedFork } from "./adapters/codex/reference-fork.ts";
+import type { RuntimeBillingAdapterLookup, RuntimeBillingAdmission, RuntimeBillingPreferences } from "./billing/preferences.ts";
+import { billingFailure, RuntimeBillingUnavailable, type PriorBillingSession } from "./billing/dispatch.ts";
+
+/** Opens the runtime adapter for a thread (`openClaudeAdapter` in production, a fake in tests). */
+export type AdapterFactory = {
+  (thread: ThreadInfo, config: AdapterConfig): Promise<RuntimeAdapter>;
+  permissionModeCap?(runtime: string): PermissionMode | undefined;
+  creationModeCap?(): BosunMode;
+  claudeNativeFork?(): Promise<ClaudeNativeFork | undefined>;
+  codexNativeFork?(): Promise<CodexForkRuntime | undefined>;
+  /** Publish only when the factory enforces billing on that runtime’s native requests. */
+  runtimeBillingState?: RuntimeBillingAdapterLookup;
+};
+
+export interface ThreadDeps {
+  store: DaemonStore;
+  secrets: () => SecretService | null;
+  artifacts?: ArtifactService;
+  artifactIpc?: ArtifactIpcHandle;
+  isArchived?: () => boolean | Promise<boolean>;
+  taskTools?: TaskTools;
+  recall?: RecallAccess;
+  mcp?: McpManagement;
+  openAdapter: AdapterFactory;
+  reserveProject?: () => Disposable | undefined;
+  checkProject?: () => Promise<void>;
+  billingPreferences?: RuntimeBillingPreferences;
+  importContext?: () => string | undefined;
+  importNativePending?: () => boolean;
+  importedCodexFork?: () => CodexImportedFork | undefined;
+  prepareImportedNative?: (message: Pick<UserInput, "item" | "from" | "origin">) => Promise<(() => boolean) | void>;
+  models?: () => readonly RuntimeModel[] | undefined;
+  runtimeTarget?: (runtime: string) => RuntimeInventory | undefined;
+  frame: (thread: string, body: FramePayload) => void;
+  nativeChild?: (binding: NativeChildBinding, writer: ThreadWriter) => NativeChildSink | undefined;
+  log: (line: string) => void;
+  now: () => number;
+  /** False while the mailbox is being drained after a (re)connect: no run starts before `mailbox_end` (§9, §8.1a). */
+  canWrite?: () => boolean;
+  canDispatch: () => boolean;
+  canDispatchTaskInput?: (attempt: string) => boolean;
+  taskResultSchema?: () => TaskResultSchema | undefined;
+  taskResultId?: (attempt: string) => string | undefined;
+  heartbeatMs: number;
+  defaultAutoResume?: (child: boolean) => boolean;
+  limitClock?: LimitClock;
+  quota?: AdapterSink["quota"];
+  claudeUsageAccount?: AdapterSink["claudeUsageAccount"];
+  prepareInput?: (input: UserInput) => Promise<PreparedAttachments | undefined>;
+  uploadAttachment?: (bytes: Uint8Array) => Promise<BlobReference>;
+  activeAttachmentSender?: (device: string) => boolean;
+  canResumeTask?(attempt: string, pauseId: string): boolean;
+  taskPaused?(run: string, limit: LimitState): void;
+  taskRun?(run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void;
+  taskRecord?(body: RecordBody, runtimeGen: string): void;
+  workspaceRun?(): void;
+  workspaceBlocked?(): boolean;
+  scratchAvailable?(checkBudget: boolean): boolean;
+  approvalRules?(generation: string): readonly ApprovalPolicyRule[];
+  approvalProjectRoot?: AdapterConfig["approvalProjectRoot"];
+  projectReadRoot?: AdapterConfig["projectReadRoot"];
+  rememberApproval?(authorization: CommandEnvelope, binding: BindInput & { verifiedCommand?: true }, session: string): string | undefined;
+  matchesRememberedApproval?(candidate: RememberedApprovalAction, session: string, generation: string): boolean;
+  expireApprovalSession?(session: string | null, generation: string): void;
+  taskAnswered?(run: string, runtimeGen: string, request: string, item: string): void;
+}
+
+/** How a command was applied; becomes the sealed `command_result` (§5.5). Rejections throw CommandError. */
+export type ApplyResult =
+  | { outcome: "accepted"; disposition: "queued" | "dispatched" | "applied"; item?: string; run?: string; thread?: string }
+  | { outcome: "indeterminate"; reason: "delivery_unknown"; item?: string; run?: string; thread?: string };
+
+export interface CommandContext {
+  id: string;
+  /** Authenticated sender (a client device). */
+  from: string;
+  /** This machine. */
+  to: string;
+  authorization?: CommandEnvelope;
+  persist(progress: CommandProgress): void;
+  reauthorize?(): void;
+}
+
+const PENDING_KINDS = ["approval_request", "question", "plan_review"] as const;
+const LIVE_RUN: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+const hasPriorTurnActivity = (session: NativeSession | null | undefined): boolean =>
+  Boolean(session && (session.turns > 0 || session.lastSuccessAt !== undefined));
+
+type Handoff = Extract<CommandProgress, { kind: "handoff" }>;
+type HandoffReceipt = {
+  epoch: number;
+  position: WriterPosition;
+  workspace: HandoffWorkspaceMatch;
+  method: "native" | "tagged_prefix";
+};
+
+type DispatchState = "dispatching" | "refused" | "unknown";
+const dispatchState = (b: RecordBody): DispatchState | undefined =>
+  (b.data.dispatch as { state?: DispatchState } | undefined)?.state;
+
+export class ThreadRuntime {
+  private adapter: RuntimeAdapter | null = null;
+
+  get portLaunch() { return this.adapter?.portLaunch; }
+  private opening: Promise<RuntimeAdapter> | null = null;
+  private closingIdleAdapter = false;
+  private secretMcp: ReturnType<typeof serveSecretMcp> | undefined;
+  private artifactMcp: ReturnType<typeof serveArtifactMcp> | undefined;
+  private artifactSessionToken: { token: string; revoke: () => void } | undefined;
+  private retiredSecretMcp: { endpoint: ReturnType<typeof serveSecretMcp>; expires: ReturnType<typeof setTimeout> } | undefined;
+  private recall: RecallSession | undefined;
+  private taskEndpoint: { refresh(): void; close(): void | Promise<void> } | undefined;
+  private taskSession: { run: string; native: string; mode: BosunMode; cancel: AbortController; call: TaskMcp["call"] } | undefined;
+  private mcpSession: McpSession | undefined;
+  private mcpProxies: ReturnType<typeof startMcpProxy>[] = [];
+  private readonly taskApproval: TaskApproval;
+  private readonly taskLimitInterrupts = new Set<string>();
+  private readonly interruptedRecallRuns = new Set<string>();
+  private secretSession: { nativeId: string; endpoint: SecretEndpoint } | undefined;
+  /** Item in its durable `running` transition / handoff: immutable (`already_dispatched`). */
+  private locked: string | null = null;
+  private fetchingQueued = false;
+  private starting: Promise<StartRunResult> | undefined;
+  private heartbeat: ReturnType<typeof setInterval> | undefined;
+  private folderRetry: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
+  private outputRevoked = false;
+  readonly sink: AdapterSink;
+  private readonly limit: ThreadLimit;
+  private readonly doneByRun = new Map<string, Promise<RunOutcome>>();
+  private readonly attachmentInputs = new Set<PreparedAttachments>();
+  private replacement: SessionReplacement | undefined;
+  private binding: NativeSession | undefined;
+  private readonly billingAdapters = new WeakMap<RuntimeAdapter, { admission: RuntimeBillingAdmission; closing?: Promise<void> }>();
+  private readonly acceptedContext = new Set<string>();
+  private runtimeEpochValue: number;
+  private taggedHandoff: { run: string; receipt: HandoffReceipt } | undefined;
+
+  constructor(
+    readonly info: ThreadInfo,
+    readonly writer: ThreadWriter,
+    private readonly deps: ThreadDeps,
+  ) {
+    const savedEpoch = deps.store.item(info.thread, "itm_thread")?.data.runtimeEpoch;
+    this.runtimeEpochValue = typeof savedEpoch === "number" && Number.isSafeInteger(savedEpoch) && savedEpoch >= 0 ? savedEpoch : 0;
+    this.taskApproval = new TaskApproval(writer, deps.now, () => this.runtimeEpoch);
+    this.limit = new ThreadLimit({
+      info, writer, store: deps.store, canDispatch: deps.canDispatch, log: deps.log,
+      ...(deps.defaultAutoResume && { defaultAutoResume: deps.defaultAutoResume }),
+      ...(deps.canResumeTask && { canResumeTask: deps.canResumeTask }),
+      ...(deps.taskPaused && { taskPaused: deps.taskPaused }),
+      attempt: () => {
+        const parent = deps.store.item(info.thread, "itm_thread")?.data.parent as { attempt?: unknown } | undefined;
+        return typeof parent?.attempt === "string" ? parent.attempt : undefined;
+      },
+      clock: deps.limitClock ?? {
+        now: deps.now, random: Math.random,
+        setTimer(delay, tick) {
+          const timer = setTimeout(tick, delay);
+          return () => clearTimeout(timer);
+        },
+      },
+      open: (saved) => this.ensureAdapter(saved),
+      settings: () => this.runSettings(),
+      start: (adapter, input) => this.startRun(adapter, input),
+      track: (adapter, result, run) => {
+        this.deps.taskRun?.(run, adapter.runtimeGen, "continued");
+        this.track(adapter, result.done);
+      },
+    });
+    this.sink = {
+      nativeChild: binding => {
+        const valid = () => !this.outputRevoked && !this.closed && this.deps.canWrite?.() !== false &&
+          this.adapter?.runtime === "codex" && this.adapter.runtimeGen === binding.generation &&
+          this.binding?.native === binding.parentSession;
+        if (!valid()) return;
+        const child = this.deps.nativeChild?.(binding, this.writer);
+        if (!child) return;
+        return {
+          thread: child.thread,
+          record: body => { if (valid()) child.record(body); },
+          frame: frame => { if (valid()) child.frame(frame); },
+        };
+      },
+      subagentRecord: (session, child) => {
+        const { store } = this.deps;
+        const matches = (body: RecordBody) => body.kind === "subagent" &&
+          body.native?.provider === "codex" && body.native.thread === session &&
+          body.data.origin === "native" && body.data.nativeChild === child;
+        const current = store.item(this.thread, "codex:child:" + child);
+        if (current && matches(current)) return current;
+        return store.items(this.thread, "subagent").findLast(body => matches(body) &&
+          body.item.startsWith("codex:") && !body.item.startsWith("codex:child:") &&
+          body.data.tool === "spawnAgent" && body.data.parent === session &&
+          (body.data.nativeChildren === undefined ||
+            (Array.isArray(body.data.nativeChildren) && body.data.nativeChildren.length === 1 && body.data.nativeChildren[0] === child)));
+      },
+      approvalWaiting: (item, bind) => {
+        const stored = this.deps.store.item(this.thread, item);
+        return stored?.kind === "approval_request" && stored.status === "waiting" && stored.data.bind === bind;
+      },
+      childProgress: event => {
+        if (this.outputRevoked || this.deps.canWrite?.() === false || this.adapter?.runtimeGen !== event.generation) return;
+        this.writer.progress?.observe(event);
+      },
+      ...(deps.quota && { quota: deps.quota }),
+      ...(deps.claudeUsageAccount && { claudeUsageAccount: deps.claudeUsageAccount }),
+      record: (body) => {
+        if (this.outputRevoked || this.deps.canWrite?.() === false) return;
+        if (body.kind === "run") {
+          const route = this.adapter?.route ?? { provider: this.info.runtime, model: this.info.model, mode: effectiveMode(this.info.mode, "auto") };
+          const generation = this.adapter?.runtimeGen;
+          const record = deps.workspaceRun && generation ? { ...body, data: { ...body.data, runtimeGen: generation } } : body;
+          const binding = this.binding;
+          if (body.status === "completed" && binding && this.acceptedContext.has(body.item) && !this.replacement) {
+            this.writer.atomic(() => {
+              this.limit.recordRun(record, route);
+              const { rejected: _rejected, ...confirmed } = binding;
+              const now = this.deps.now();
+              this.binding = {
+                ...confirmed, model: this.adapter?.route?.model ?? binding.model, position: this.writer.position(),
+                turns: binding.turns + 1, lastSuccessAt: now, lastActiveAt: now,
+                nearLimit: this.adapter?.rolloverReason?.(binding.turns + 1) === "session_size",
+              };
+              this.saveBinding(this.binding);
+            }, true);
+          } else this.limit.recordRun(record, route);
+          if (!LIVE_RUN.has(body.status)) this.acceptedContext.delete(body.item);
+          deps.workspaceRun?.();
+        } else {
+          const previous = body.kind === "user_message" && body.status === "completed"
+            ? this.deps.store.item(this.thread, body.item) : null;
+          if (previous && !Object.hasOwn(body.data, "via") && Object.hasOwn(previous.data, "via")) {
+            const via = readMessageVia(previous.data.via);
+            if (via) body = { ...body, data: { ...body.data, via } };
+          }
+          const gen = previous?.data.taskResultRuntimeGen;
+          const run = body.run;
+          const delivered = run && previous && run === (previous.data.dispatch as { run?: string } | undefined)?.run;
+          const tagged = body.kind === "user_message" && body.status === "completed" && this.taggedHandoff?.run === run
+            ? this.taggedHandoff : undefined;
+          if (run && (delivered || tagged) && this.adapter?.runtime !== "claude") {
+            this.acceptedContext.add(run);
+            const handoff = tagged?.receipt;
+            if (handoff) this.commitHandoff(handoff, () => {
+              if (this.replacement) this.commitReplacement(body);
+              else this.writer.write(body);
+            });
+            else if (this.replacement) this.commitReplacement(body);
+            else if (typeof gen === "string" && this.adapter?.runtimeGen === gen) {
+              this.writer.atomic(() => {
+                this.writer.write(body);
+                this.recordTaskResultReceipt(gen, body.item, run);
+              });
+            } else this.writer.write(body);
+          } else this.writer.write(body);
+        }
+        if (this.adapter) this.deps.taskRecord?.(body, this.adapter.runtimeGen);
+      },
+      nativeMessageAccepted: (run, item) => {
+        if (this.outputRevoked || this.deps.canWrite?.() === false) return;
+        const adapter = this.adapter;
+        if (adapter?.runtime !== "claude" || adapter.activeRunId !== run) return;
+        this.acceptedContext.add(run);
+        const handoff = this.taggedHandoff?.run === run ? this.taggedHandoff.receipt : undefined;
+        if (handoff) this.commitHandoff(handoff, () => this.commitReplacement());
+        else if (this.replacement) this.commitReplacement();
+        this.writer.atomic(() => this.recordTaskResultReceipt(adapter.runtimeGen, item, run));
+      },
+      frame: (f: DeltaFrame) => {
+        if (!this.outputRevoked) this.deps.frame(this.info.thread, { ...f });
+      },
+    };
+  }
+
+  get thread(): string {
+    return this.info.thread;
+  }
+
+  get runtimeEpoch(): number { return this.runtimeEpochValue; }
+
+  get activeRun(): string | null {
+    return this.adapter?.activeRunId ?? null;
+  }
+
+  get effectiveMode(): string {
+    return this.adapter?.route?.mode ?? this.info.mode;
+  }
+
+  /** For tests: the open adapter, if any. */
+  get currentAdapter(): RuntimeAdapter | null {
+    return this.adapter;
+  }
+
+  /** Strictly local, telemetry-free prompt cache warm/cold diagnostics for this thread's native session. */
+  promptCacheDiagnostics(runtime = this.info.runtime): PromptCacheDiagnostics {
+    const session = runtime === this.info.runtime && this.binding
+      ? this.binding
+      : this.deps.store.nativeSession(this.thread, runtime);
+    const cursorUnverifiable = Boolean(session?.position && !this.writer.verifies(session.position));
+    const replacement = this.replacement ?? this.deps.store.sessionReplacement(this.thread);
+    const replaced = Boolean(replacement && replacement.runtime === runtime);
+    return evaluatePromptCache(runtime, session, this.deps.now(), {
+      reusedSession: Boolean(session?.initialized && hasPriorTurnActivity(session) && !replaced),
+      replaced,
+      cursorUnverifiable,
+    });
+  }
+
+  /**
+   * After a bosund restart: legacy live runs without progress are cancelled; queue items caught in their handoff
+   * (`running`) become delivery-unknown (never re-sent automatically); threads with waiting cards open their
+   * adapter right away, which re-writes those cards as cancelled under the new `runtimeGen`.
+   */
+  async recover(interrupted = false): Promise<void> {
+    const { store, now } = this.deps;
+    await this.limit.recover();
+    const live = store.items(this.thread, "run").filter((r) => LIVE_RUN.has(r.status) && r.item !== this.limit.handoffRun);
+    for (const run of live) {
+      this.writer.write({ ...run, ts: now(), status: "cancelled", data: { ...run.data, endedAt: now(), reason: "server_restarted" } });
+    }
+    if (interrupted || live.length > 0) {
+      this.writer.write({
+        item: defaultNewId("ntc"), kind: "notice", ts: now(), status: "completed",
+        data: { level: "info", code: "server_restarted", text: interrupted ? "bosund restarted; the run was interrupted." : "bosund restarted; the run was cancelled." },
+      });
+    }
+    const replacement = store.sessionReplacement(this.thread);
+    const retry = replacement?.turn;
+    if (retry) {
+      const message = store.item(this.thread, retry.item);
+      if (message?.status === "running" && !retry.attempted) {
+        // The earlier provider definitively rejected the turn, and no retry
+        // intent reached the native boundary. Requeue it with its original run ID.
+        this.writer.write({ ...message, status: "pending", ts: now() });
+      } else {
+        if (message?.status === "running" && replacement.native) await this.reconcileReplacement(replacement, message);
+        store.durable(() => store.setSessionReplacement(this.thread, null));
+      }
+    }
+    for (const c of store.pendingThreadCommands(this.thread)) {
+      if (c.progress.kind !== "handoff") continue;
+      const persist = (progress: CommandProgress) => store.recordProgress(c.sender, c.id, c.digest, this.thread, progress, now());
+      if (replacement?.manual?.sender === c.sender && replacement.manual.id === c.id &&
+          replacement.generation === c.progress.restart) {
+        try { await this.restartSession({ id: c.id, from: c.sender, persist }, replacement); }
+        catch {
+          if (store.pendingCommand(c.sender, c.id)?.progress.kind !== "final") {
+            store.durable(() => {
+              store.setSessionReplacement(this.thread, null);
+              persist({ kind: "final", result: unknownDisposition({}) });
+            });
+          }
+        }
+        continue;
+      }
+      const result = this.recoverHandoff(c.progress);
+      const taskReferences = result.outcome === "accepted" ? c.progress.taskReferences : undefined;
+      persist({ kind: "final", result, ...(taskReferences && { taskReferences }) });
+    }
+    for (const m of store.items(this.thread, "user_message", "running")) this.markUnknown(m);
+    if (!this.limit.held && !store.sessionReplacement(this.thread) &&
+        PENDING_KINDS.some(k => store.items(this.thread, k, "waiting").length > 0)) {
+      try { await this.ensureAdapter(); }
+      catch (error) { if (!(error instanceof NativeSessionMissing)) throw error; }
+    }
+  }
+
+  settleMissingWorktree(): void {
+    const { store, now } = this.deps;
+    if (!store.log.head(this.thread)) {
+      store.setSessionReplacement(this.thread, null);
+      store.setLimitRuntime(this.thread, null);
+      return;
+    }
+    if (store.item(this.thread, "itm_worktree_missing")) return;
+    this.writer.atomic(() => {
+      for (const run of store.items(this.thread, "run").filter(item => LIVE_RUN.has(item.status))) {
+        this.writer.write({ ...run, ts: now(), status: "cancelled",
+          data: { ...run.data, endedAt: now(), reason: "worktree_missing" } });
+      }
+      for (const kind of [...PENDING_KINDS, "limit", "secret_request"] as const) {
+        for (const item of store.items(this.thread, kind, "waiting")) {
+          this.writer.write({ ...item, ts: now(), status: "cancelled",
+            data: { ...item.data, reason: "worktree_missing" } });
+        }
+      }
+      for (const command of store.pendingThreadCommands(this.thread)) {
+        if (command.progress.kind !== "handoff") continue;
+        const result = this.recoverHandoff(command.progress);
+        const taskReferences = result.outcome === "accepted" ? command.progress.taskReferences : undefined;
+        store.recordProgress(command.sender, command.id, command.digest, this.thread,
+          { kind: "final", result, ...(taskReferences && { taskReferences }) }, now());
+      }
+      for (const message of store.items(this.thread, "user_message", "running")) this.markUnknown(message);
+      for (const message of store.items(this.thread, "user_message", "pending")) {
+        this.writer.write({ ...message, ts: now(), status: "cancelled" });
+      }
+      store.setSessionReplacement(this.thread, null);
+      store.setLimitRuntime(this.thread, null);
+      this.writer.write({
+        item: "itm_worktree_missing", kind: "notice", ts: now(), status: "completed",
+        data: { level: "error", code: "worktree_missing", text: "The isolated worktree is missing." },
+      });
+    });
+  }
+
+  wake(): void {
+    this.expirePending();
+    this.limit.arm();
+    void this.dispatchNext();
+  }
+
+  private expirePending(): void {
+    if (this.closed || this.deps.canWrite?.() === false) return;
+    const now = this.deps.now();
+    for (const body of this.pendingQueue()) {
+      if (body.item === this.locked || body.data.taskFollowUp === true || dispatchState(body) === "refused") continue;
+      if (isSendNotAfterExpired(readSendNotAfter(body.data), now)) this.expireQueued(body);
+    }
+  }
+
+  private expireQueued(body: RecordBody, commit?: () => void): void {
+    const now = this.deps.now();
+    this.writer.atomic(() => {
+      if (this.deps.store.sessionReplacement(this.thread)?.turn?.item === body.item) {
+        this.deps.store.setSessionReplacement(this.thread, null);
+      }
+      this.writer.write({ ...body, ts: now, status: "cancelled", data: { ...body.data, reason: "expired" } }, commit);
+    }, true);
+  }
+
+  /** Store the handoff with its delivery claim before the native dispatcher can see it. */
+  queueTaskResult(
+    input: UserInput, runtimeGen: string, attempt: string, claim: () => boolean, session?: TaskDeliverySession,
+  ): boolean {
+    if (this.closed || this.adapter?.runtimeGen !== runtimeGen || this.adapter.isClosed ||
+        (session && !Bun.deepEquals(session, this.taskDeliverySession()))) return false;
+    const queued = this.writer.atomic(() => {
+      if (!claim()) return false;
+      const body = this.pendingBody(input, "queue", this.nextPosition());
+      const pending = { ...body, data: { ...body.data, taskResultRuntimeGen: runtimeGen, taskResultAttempt: attempt } };
+      this.checkMessageSize(pending);
+      this.writer.write(pending);
+      return true;
+    });
+    if (queued) this.wake();
+    return queued;
+  }
+
+  /** Reopen only the original native session for a result still unclaimed after a restart. */
+  async resumeTaskResultSession(session: TaskDeliverySession): Promise<string | false | undefined> {
+    const { store } = this.deps;
+    const matches = () => {
+      const binding = store.nativeSession(this.thread, this.info.runtime);
+      return !this.closed && this.runtimeEpoch === session.runtimeEpoch && !store.sessionReplacement(this.thread) &&
+        binding?.initialized && binding.native === session.native && binding.account === session.account && binding.state === session.state;
+    };
+    if (!matches()) return undefined;
+    if (!this.deps.canDispatch() || this.limit.held) return false;
+    let adapter: RuntimeAdapter;
+    try { adapter = await this.ensureAdapter(); }
+    catch (error) {
+      if (error instanceof NativeSessionMissing) return undefined;
+      throw error;
+    }
+    if (!this.deps.canDispatch()) return false;
+    if (this.adapter === adapter && !adapter.isClosed && matches() && Bun.deepEquals(session, this.taskDeliverySession())) {
+      return adapter.runtimeGen;
+    }
+    return undefined;
+  }
+
+  private taskDeliverySession(): TaskDeliverySession | undefined {
+    const binding = this.binding;
+    if (!binding || this.adapter?.nativeThreadId !== binding.native) return undefined;
+    return { native: binding.native, runtimeEpoch: this.runtimeEpoch, account: binding.account, state: binding.state };
+  }
+
+  private recordTaskResultReceipt(gen: string, item: string, run: string): void {
+    const attempt = this.deps.taskTools?.nativeReceipt(this.thread, gen, item, "delivered");
+    if (!attempt) return;
+    this.writeTaskReceipt(attempt, run);
+  }
+
+  private writeTaskReceipt(attempt: string, run: string): void {
+    const task = this.deps.taskResultId?.(attempt);
+    this.writer.write({
+      item: `ntc_task_result_${attempt}`, kind: "notice", run, ts: this.deps.now(), status: "completed",
+      data: { level: "info", code: "task_result_delivered", attempt,
+        ...(task ? { task } : { text: "The task result reached the parent agent." }) },
+    });
+  }
+
+  /** A subtask uses the same adapter and native acceptance records as client turns. */
+  async startTask(
+    input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, runtimeGen: string) => void,
+    delivery: "new" | "queue" = "new",
+  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true } | null> {
+    if (this.deps.store.sessionReplacement(this.thread)) return null;
+    let adapter: RuntimeAdapter;
+    try { adapter = await this.ensureAdapter(); } catch (error) {
+      if (error instanceof CommandError && (error.code === "not_readable" || error.code === "busy")) throw error;
+      return { refused: true };
+    }
+    const run = defaultNewId("run");
+    if (this.closed || this.locked !== null || adapter.activeRunId !== null || !this.deps.canDispatch() ||
+        !begin(run, adapter.runtimeGen)) return null;
+    this.locked = input.item;
+    try {
+      const settings = this.runSettings();
+      const startedRun = await this.startRun(adapter, {
+        run, trigger: delivery === "queue" ? "queue" : "user", delivery, message: input, ...(settings && { settings }),
+      });
+      if (!startedRun.ok) {
+        const current = this.deps.store.item(this.thread, input.item);
+        if (startedRun.failure?.class === "transport_error") {
+          if (current?.status === "running") this.markUnknown(current, run);
+          return null;
+        }
+        if (current?.status === "running") {
+          this.writer.write({ ...current, ts: this.deps.now(), status: "cancelled" });
+        }
+        const failure = startedRun.failure?.class;
+        return { refused: true,
+          ...((failure === "provider_error" || failure === "runtime_unavailable") && { failedStart: true }) };
+      }
+      started(run, adapter.runtimeGen);
+      this.track(adapter, startedRun.done, input.item);
+      this.locked = null;
+      return { run, runtimeGen: adapter.runtimeGen, outcome: await startedRun.done };
+    } catch {
+      const current = this.deps.store.item(this.thread, input.item);
+      if (current?.status === "running") this.markUnknown(current, run);
+      return null; // Native handoff may have started. The claim stays fenced.
+    } finally {
+      if (this.locked === input.item) this.locked = null;
+      this.wake();
+    }
+  }
+
+  nextTaskFollowUp(): RecordBody | undefined {
+    const head = this.pendingQueue()[0];
+    return head?.data.taskFollowUp === true ? head : undefined;
+  }
+
+  startTaskFollowUp(
+    body: RecordBody, begin: (run: string, gen: string) => boolean, started: (run: string, gen: string) => void,
+  ): ReturnType<ThreadRuntime["startTask"]> {
+    return this.startTask(toInput(body), (run, gen) => {
+      if (this.nextTaskFollowUp()?.item !== body.item) return false;
+      return this.writer.atomic(() => {
+        if (!begin(run, gen)) return false;
+        this.writer.write(this.dispatching(body, run));
+        return true;
+      });
+    }, started, "queue");
+  }
+
+  async startPeerFollowUp(
+    input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, gen: string) => void,
+  ): ReturnType<ThreadRuntime["startTask"]> {
+    const body = this.pendingBody(input, "queue", this.nextPosition());
+    body.data.taskFollowUp = true;
+    this.checkMessageSize(body);
+    return this.startTask(input, (run, gen) => {
+      return this.writer.atomic(() => {
+        if (!begin(run, gen)) return false;
+        this.writer.write(this.dispatching(body, run));
+        return true;
+      });
+    }, started, "queue");
+  }
+
+  discardTaskFollowUps(): void {
+    this.writer.atomic(() => {
+      for (const body of this.pendingQueue()) {
+        if (body.data.taskFollowUp === true) this.writer.write({ ...body, status: "cancelled", ts: this.deps.now() });
+      }
+    });
+  }
+
+  fenceTaskFollowUps(attempt: string): boolean {
+    const belongs = (body: RecordBody) => body.data.clientTaskAttempt === attempt || body.data.taskFollowUp === true;
+    this.writer.atomic(() => {
+      for (const body of this.pendingQueue().filter(belongs)) {
+        const state = dispatchState(body);
+        if (state === "dispatching" || state === "unknown") continue;
+        this.writer.write({ ...body, status: "cancelled", ts: this.deps.now() });
+      }
+    });
+    return !this.workspaceBusy && !this.pendingQueue().some(belongs);
+  }
+
+  cancelTaskLimit(run: string, attempt: string, pauseId: string): boolean {
+    const active = this.adapter?.activeRunId;
+    if (active && active !== run) {
+      if (!this.taskLimitInterrupts.has(active)) {
+        this.taskLimitInterrupts.add(active);
+        void this.adapter!.interrupt({ run: active }).catch(() => {}).finally(() => this.taskLimitInterrupts.delete(active));
+      }
+      return false;
+    }
+    return this.limit.cancelTask(run, attempt, pauseId);
+  }
+
+  async interruptTask(run: string, runtimeGen: string): Promise<boolean> {
+    const adapter = this.adapter;
+    if (adapter?.activeRunId !== run || adapter.runtimeGen !== runtimeGen) return false;
+    this.interruptedRecallRuns.add(run);
+    return (await adapter.interrupt({ run })).ok;
+  }
+
+  async settleLimit(): Promise<void> { await this.limit.settled(); }
+
+  private nativeImportFirstTurn(): boolean {
+    const { store } = this.deps;
+    const header = store.item(this.thread, "itm_thread");
+    return header?.data.runtime === this.info.runtime &&
+      (header.data.continuedFrom as { method?: string } | undefined)?.method === "native" &&
+      (store.nativeSession(this.thread, this.info.runtime)?.turns ?? 0) === 0;
+  }
+
+  private async ensureAdapter(saved?: LimitRuntimeState, replacement?: SessionReplacement, reconcile = false,
+    importAuthority?: () => boolean): Promise<RuntimeAdapter> {
+    using reservation = this.deps.reserveProject?.();
+    if (this.deps.workspaceBlocked?.()) throw new CommandError("closed");
+    if (this.deps.importNativePending?.()) throw new CommandError("unavailable");
+    await this.deps.checkProject?.();
+    if (this.deps.scratchAvailable?.(false) === false) throw new CommandError("unavailable");
+    if (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) throw new CommandError("unavailable");
+    if (this.info.runtime === "codex" && this.nativeImportFirstTurn() && !importAuthority?.()) throw new CommandError("unavailable");
+    if (this.adapter?.isClosed) this.evict(this.adapter);
+    if (this.adapter) return this.adapter;
+    if (this.closed) throw new CommandError("closed");
+    if (this.opening) return await this.opening;
+    const opening = this.opening = (async () => {
+      const { store } = this.deps;
+      const epoch = this.runtimeEpoch;
+      const previousPending = PENDING_KINDS.flatMap(k => store.items(this.thread, k, "waiting"));
+      const prior = store.nativeSession(this.thread, this.info.runtime);
+      const resume = saved ? saved.session : replacement
+        ? reconcile ? replacement.native : undefined
+        : prior ? prior.initialized ? prior.native : null : this.info.nativeThread;
+      const freshSession = !saved && !replacement && prior && !prior.initialized ? prior.native : undefined;
+      const settings = replacement?.settings ?? this.runSettings();
+      const model = saved ? saved.route.model : settings ? settings.model : this.info.model;
+      let native: string | undefined;
+      let opened: RuntimeAdapter | undefined;
+      let billing: RuntimeBillingAdmission | undefined;
+      let billingPending = false;
+      let account: string | null = null;
+      let state: string | null = null;
+      let endpointNative: string | undefined;
+      let recall: RecallSession | undefined;
+      const nativeFirstTurn = this.nativeImportFirstTurn();
+      const codexFork = nativeFirstTurn && this.info.runtime === "codex" ? this.deps.importedCodexFork?.() : undefined;
+      if (nativeFirstTurn && this.info.runtime === "codex" && (!codexFork || !resume || !prior || replacement || saved)) {
+        throw new NativeSessionMissing();
+      }
+      const config: AdapterConfig = {
+        thread: this.thread, cwd: this.info.cwd, ...(model && { model }), ...(resume && { resume }),
+        ...(freshSession && { freshSession }), ...(saved && { continuationRoute: saved.route }),
+        ...(!saved && resume && prior && !replacement && { expectedSession: {
+          account: prior.account, state: prior.state,
+          ...(this.info.runtime === "claude" && !nativeFirstTurn && { allowLegacyClaudeState: true }),
+          ...(codexFork && { codexFork }),
+        } }),
+        ...(reconcile && replacement?.state !== undefined && replacement.account !== undefined &&
+          { expectedSession: { account: replacement.account, state: replacement.state } }),
+        previousPending,
+        ...(!!store.item(this.thread, "itm_thread")?.data.parent && {
+          childThread: true, ceiling: effectiveMode(this.info.mode, "auto"),
+        }),
+        runtimeGen: defaultNewId("gen"),
+        sink: {
+          ...this.sink,
+          record: body => {
+            if (this.runtimeEpoch !== epoch) return;
+            const pending = PENDING_KINDS.some(kind => kind === body.kind);
+            this.sink.record(epoch && pending ? { ...body, data: { ...body.data, runtimeEpoch: epoch } } : body);
+          },
+          frame: frame => { if (this.runtimeEpoch === epoch) this.sink.frame(frame); },
+          nativeMessageAccepted: (run, item) => {
+            if (this.runtimeEpoch === epoch) this.sink.nativeMessageAccepted?.(run, item);
+          },
+          nativeThread: id => {
+            if (this.runtimeEpoch !== epoch) return;
+            native = id;
+            endpointNative ??= id;
+            if (endpointNative !== id) recall?.retire();
+            if (!opened || this.adapter !== opened || this.outputRevoked) return;
+            if (this.binding?.native !== id) {
+              this.closeSecretSession();
+              // Claude confirms its preallocated native ID after the run has already bound MCP.
+              if (this.taskSession?.native !== id) this.taskSession?.cancel.abort();
+            }
+            this.binding = {
+              ...(this.binding?.native === id ? this.binding : { account, state, model, position: null, turns: 0 }),
+              native: id, initialized: true,
+            };
+            if (!this.replacement) this.saveBinding(this.binding);
+          },
+        },
+        now: this.deps.now,
+      };
+      if (this.deps.projectReadRoot) config.projectReadRoot = this.deps.projectReadRoot;
+      if (this.deps.approvalProjectRoot) config.approvalProjectRoot = this.deps.approvalProjectRoot;
+      if (this.deps.uploadAttachment) config.uploadAttachment = this.deps.uploadAttachment;
+      if (this.deps.approvalRules) config.approvalRules = () => this.deps.approvalRules!(config.runtimeGen);
+      if (this.deps.rememberApproval) config.rememberApproval = this.deps.rememberApproval;
+      if (this.deps.matchesRememberedApproval) {
+        config.matchesRememberedApproval = (action, session) => this.deps.matchesRememberedApproval!(action, session, config.runtimeGen);
+      }
+      try {
+        billing = this.deps.billingPreferences?.admit(this.info.runtime);
+        if (!billing && prior && (Object.hasOwn(prior, "billing") || prior.billingPending)) {
+          throw new RuntimeBillingUnavailable();
+        }
+        if (billing) {
+          const admission = billing;
+          const freshPrior = !saved && !replacement && prior?.billingPending === true && prior.turns === 0 &&
+            !prior.handoffUncertain && !Object.hasOwn(prior, "billing");
+          let previous: PriorBillingSession | undefined = (replacement?.reason === "user_requested" && !reconcile) || freshPrior
+            ? undefined : replacement?.billing ? { account: replacement.account ?? null, billing: replacement.billing }
+            : prior ?? (resume ? { account: null } : undefined);
+          billingPending = previous === undefined && !reconcile;
+          config.billingMode = admission.mode;
+          if (admission.mode === "api_key" && config.expectedSession) delete config.expectedSession.account;
+          config.authorizeBilling = evidence => {
+            const binding = this.binding;
+            if (!opened || this.adapter !== opened || !binding || binding.native !== opened.nativeThreadId ||
+                this.closed || !this.deps.canDispatch() || this.deps.canWrite?.() === false) return false;
+            const verified = admission.verify(evidence, previous);
+            if (!verified || (verified.mode === "subscription" && binding.account !== verified.account)) return false;
+            const { billingPending: _billingPending, ...session } = binding;
+            const next = { ...session, billing: verified };
+            try {
+              // A replacement must leave the original session parked until native delivery
+              // is confirmed. Its own binding is durable in the replacement journal first.
+              store.durable(() => {
+                if (this.replacement) {
+                  const staged = store.sessionReplacement(this.thread);
+                  if (staged?.generation !== this.replacement.generation) throw new Error("Native session changed");
+                  store.setSessionReplacement(this.thread, { ...staged, billing: verified });
+                } else this.saveBinding(next);
+              });
+            } catch {
+              return false;
+            }
+            this.binding = next;
+            previous = next;
+            return true;
+          };
+        }
+        this.attachTaskMcp(config);
+        this.attachManagedMcp(config);
+        this.attachArtifactMcp(config);
+        const secrets = this.info.runtime !== "dsh" && this.deps.secrets();
+        const access = this.deps.recall;
+        if (secrets || access) {
+          const live = (): RecallSessionBinding | undefined => {
+            const adapter = this.adapter;
+            if (this.closed || this.outputRevoked || this.deps.canWrite?.() === false || !endpointNative ||
+                !adapter || adapter.isClosed || adapter.nativeSessionReady === false || adapter.nativeThreadId !== endpointNative ||
+                adapter.runtimeGen !== config.runtimeGen || this.runtimeEpoch !== epoch) return;
+            return { thread: this.thread, session: endpointNative, runtimeGen: config.runtimeGen, runtimeEpoch: epoch };
+          };
+          const job = (): RecallCallBinding | undefined => {
+            const binding = live();
+            const run = this.adapter?.activeRunId;
+            if (binding && run && !this.interruptedRecallRuns.has(run)) return { ...binding, run };
+          };
+          recall = access && new RecallSession(access, live, body => this.writer.write(body), this.deps.now);
+          this.recall = recall;
+          this.secretMcp = serveSecretMcp((name, args, signal) => {
+            if (recall && isRecallTool(name)) return recall.call(name, args, job, signal ?? new AbortController().signal);
+            return secrets ? this.callSecretTool(config.runtimeGen, name, args) : Promise.resolve(toolResult("Secret tool call rejected.", true));
+          }, [...(secrets ? secretTools : []), ...(recall ? recallTools : [])]);
+          config.secretMcp = this.secretMcp.connection;
+        }
+        opened = await this.deps.openAdapter(this.info, config);
+        account = billing?.mode === "api_key" ? null : await opened.activeAccount?.() ?? null;
+        state = opened.nativeStateKey ?? null;
+        const expected = config.expectedSession;
+        const migrated = expected?.allowLegacyClaudeState && expected.state !== null && opened.runtime === "claude" &&
+          resume && resume === (native ?? opened.nativeThreadId) && expected.state === opened.legacyNativeStateKey;
+        if (expected && ((expected.account !== undefined && expected.account !== account) ||
+            (expected.state !== state && !migrated))) {
+          throw new NativeSessionMissing();
+        }
+        if (billing?.mode !== "api_key" && replacement?.account !== undefined && replacement.account !== account) {
+          throw new CommandError("runtime_error");
+        }
+        const id = native ?? opened.nativeThreadId;
+        if (this.nativeImportFirstTurn() && (!resume || id !== resume || opened.nativeSessionReady === false)) {
+          throw new NativeSessionMissing();
+        }
+        if (opened.nativeSessionReady !== false && id) endpointNative ??= id;
+        if (billing && resume && id !== resume && !replacement) throw new RuntimeBillingUnavailable();
+        this.binding = id ? {
+          native: id, account, state, model: resume && prior?.native === id ? prior.model : model,
+          position: resume && prior?.native === id ? prior.position : null,
+          turns: resume && prior?.native === id ? prior.turns : 0,
+          initialized: opened.nativeSessionReady !== false,
+          ...(billingPending && { billingPending: true }),
+          ...(replacement?.billing && { billing: replacement.billing }),
+          ...(prior?.native === id && Object.hasOwn(prior, "billing") && { billing: prior.billing! }),
+          ...(resume && prior?.native === id && {
+            ...(prior.handoffUncertain && { handoffUncertain: true }),
+            ...(prior.rejected && { rejected: prior.rejected }),
+            ...(prior.lastSuccessAt !== undefined && { lastSuccessAt: prior.lastSuccessAt }),
+            ...(prior.lastActiveAt !== undefined && { lastActiveAt: prior.lastActiveAt }),
+            ...(prior.nearLimit && { nearLimit: true }),
+          }),
+        } : undefined;
+        if (this.closed) throw new CommandError("closed");
+        if (this.binding && !replacement) this.saveBinding(this.binding);
+        if (billing) {
+          const adapter = opened;
+          this.billingAdapters.set(adapter, { admission: billing });
+          billing.trackTeardown(() => {
+            if (adapter.isClosed) void this.closeNativeAdapter(adapter).catch(() => {});
+          });
+        }
+        this.adapter = opened;
+        this.replacement = replacement;
+        const cache = evaluatePromptCache(this.info.runtime, prior, this.deps.now(), {
+          reusedSession: Boolean(resume && prior?.native === id && hasPriorTurnActivity(prior) && !replacement),
+          replaced: Boolean(replacement),
+          cursorUnverifiable: Boolean(resume && prior?.native === id && prior.position && !this.writer.verifies(prior.position)),
+        });
+        this.deps.log(
+          `adapter open thread=${this.thread} runtime=${this.info.runtime} resume=${resume ? "yes" : "no"}` +
+          ` cache=${cache.status}` +
+          `${cache.coldReason ? ` cacheReason=${cache.coldReason}` : ""}` +
+          `${cache.idleMs !== null ? ` idleMs=${cache.idleMs}` : ""}`,
+        );
+        return opened;
+      } catch (error) {
+        this.closeManagedMcp();
+        if (opened) await opened.close();
+        billing?.release();
+        this.closeSecretMcp();
+        this.closeArtifactMcp();
+        this.closeTaskMcp();
+        this.deps.log(`adapter open failed thread=${this.thread} runtime=${this.info.runtime} error=${error instanceof Error ? error.name : "Error"}`);
+        if (error instanceof NativeImportUnavailable) throw new CommandError("unavailable");
+        if (error instanceof NativeSessionMissing && !saved) throw error;
+        if (error instanceof RuntimeBillingUnavailable) throw error;
+        throw new CommandError("runtime_unavailable");
+      }
+    })();
+    try { return await opening; }
+    finally { if (this.opening === opening) this.opening = null; }
+  }
+
+  private saveBinding(binding: NativeSession): void {
+    const { store } = this.deps;
+    const attempt = store.runtimeHandoff(this.thread)?.attempted;
+    store.setNativeSession(this.thread, this.info.runtime,
+      attempt === binding.native ? { ...binding, handoffUncertain: true } : binding);
+    this.info.nativeThread = binding.native;
+  }
+
+  private replacementNotice(generation: string): string {
+    const digest = sha256(canonicalBytes(["bosun/session-restarted/v0", this.thread, generation]));
+    return `itm_${base32(digest).slice(0, 26)}`;
+  }
+
+  private commitReplacement(body?: RecordBody, commit?: () => void): void {
+    const replacement = this.replacement;
+    const binding = this.binding;
+    if (!replacement || !binding) {
+      if (body) this.writer.write(body);
+      return;
+    }
+    const now = this.deps.now();
+    const updatedBinding: NativeSession = body !== undefined ? { ...binding, lastActiveAt: now } : binding;
+    this.writer.atomic(() => {
+      if (body) this.writer.write(body);
+      this.deps.store.setNativeSession(this.thread, replacement.runtime, updatedBinding);
+      this.writer.write({
+        kind: "notice", item: this.replacementNotice(replacement.generation), status: "completed", ts: now,
+        data: { level: "info", code: "session_restarted", reason: replacement.reason,
+          text: "Started a new native session to continue this thread." },
+      });
+      this.deps.store.setSessionReplacement(this.thread, null);
+      commit?.();
+    }, true);
+    this.binding = updatedBinding;
+    this.info.nativeThread = updatedBinding.native;
+    this.replacement = undefined;
+  }
+
+  private async reconcileReplacement(replacement: SessionReplacement, body: RecordBody): Promise<void> {
+    try {
+      const adapter = await this.ensureAdapter(undefined, replacement, true);
+      if (this.binding && await adapter.confirmsMessage?.(body.item)) {
+        const { dispatch: _dispatch, queue: _queue, ...data } = body.data;
+        this.commitReplacement({ ...body, status: "completed", ts: this.deps.now(), run: replacement.turn!.run, data });
+        if (adapter.releaseIdleWriter) await this.closeAdapter().catch(() => {});
+        return;
+      }
+    } catch { /* Unavailable or unverifiable native history leaves delivery unknown. */ }
+    await this.closeAdapter().catch(() => {});
+  }
+
+  private async closeAdapter(reason?: "runtime_switched"): Promise<void> {
+    const adapter = this.adapter;
+    if (!adapter) return;
+    this.evict(adapter, reason);
+    await this.closeNativeAdapter(adapter);
+  }
+
+  private closeNativeAdapter(adapter: RuntimeAdapter, terminateEnrollment = false): Promise<void> {
+    const close = () => terminateEnrollment && adapter.terminateEnrollment ? adapter.terminateEnrollment() : adapter.close();
+    const billing = this.billingAdapters.get(adapter);
+    if (!billing) return close();
+    return billing.closing ??= close().then(() => billing.admission.release());
+  }
+
+  private hasUnresolvedDelivery(): boolean {
+    return this.deps.store.items(this.thread, "user_message", "waiting").some(body => dispatchState(body) === "unknown");
+  }
+
+  /** Apply a writer-local route change at a turn boundary. A runtime's other sessions remain parked. */
+  async configureRuntime(runtime: string, model: string | null): Promise<void> {
+    if (this.closed || this.locked || this.opening || this.activeRun || this.limit.held ||
+        this.deps.canWrite?.() === false || this.deps.workspaceBlocked?.() ||
+        this.deps.store.sessionReplacement(this.thread) || this.hasUnresolvedDelivery()) throw new CommandError("busy");
+    const settings = this.runSettings();
+    if (runtime === this.info.runtime && model === (settings ? settings.model : this.info.model)) return;
+    if (!["codex", "claude", "dsh"].includes(runtime)) throw new CommandError("runtime_unavailable");
+    this.locked = "route";
+    try {
+      await this.closeAdapter();
+      const native = this.deps.store.nativeSession(this.thread, runtime)?.native ??
+        (runtime === this.info.runtime ? this.info.nativeThread : null);
+      const { store } = this.deps;
+      store.durable(() => {
+        store.setRuntimeRoute(this.thread, runtime, model, native);
+        store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {},
+          { model, effort: null, fast: false });
+      });
+      Object.assign(this.info, { runtime, model, nativeThread: native });
+    } finally {
+      this.locked = null;
+      this.wake();
+    }
+  }
+
+  private async switchRuntime(
+    cmd: Extract<CommandBody, { op: "thread_runtime_switch" }>, ctx: CommandContext,
+  ): Promise<ApplyResult> {
+    const { store } = this.deps;
+    if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
+    if (store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
+    if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
+    if (this.locked || this.opening || this.starting || this.activeRun) throw new CommandError("busy");
+    const epoch = this.runtimeEpoch;
+    if (cmd.expectedRuntimeEpoch !== epoch || !Number.isSafeInteger(epoch + 1)) throw new CommandError("stale_runtime");
+    if (cmd.runtime === this.info.runtime) throw new CommandError("same_runtime");
+    if (store.runtimeHandoff(this.thread)?.imported || this.nativeImportFirstTurn()) throw new CommandError("busy");
+    if (this.hasUnresolvedDelivery() || this.limit.deliveryUnknown || store.items(this.thread, "user_message", "running").length) {
+      return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
+    }
+    if (this.limit.held || store.sessionReplacement(this.thread)) throw new CommandError("busy");
+    if (!RUNTIMES.some(spec => spec.id === cmd.runtime) ||
+        (cmd.runtime === "dsh" && effectiveMode(this.info.mode, "auto") === "read_only")) {
+      throw new CommandError("unsupported_target");
+    }
+    const target = this.deps.runtimeTarget?.(cmd.runtime);
+    if (!target?.installed || target.login === "logged_out" ||
+        (!target.health.ok && target.health.failure?.class !== "unknown")) throw new CommandError("runtime_unavailable");
+    if ((cmd.effort !== undefined && !MODEL_EFFORTS.includes(cmd.effort as ModelEffort)) ||
+        (cmd.runtime === "dsh" && (cmd.effort !== undefined || cmd.fast === true))) throw new CommandError("unsupported_target");
+    let settings: RunSettings;
+    try {
+      const { effort, model, fast } = cmd;
+      settings = resolveSettings(target.models, {
+        ...(model !== undefined && { model }), ...(fast !== undefined && { fast }),
+        ...(effort !== undefined && { effort: effort as ModelEffort }),
+      });
+    } catch (error) {
+      if (error instanceof CommandError && error.code === "unsupported_setting") throw new CommandError("unsupported_target");
+      throw error;
+    }
+    const header = store.item(this.thread, "itm_thread");
+    if (header?.kind !== "thread") throw new CommandError("unknown_thread");
+    const result = { outcome: "accepted", disposition: "applied", thread: this.thread } as const;
+    this.locked = "runtime_switch";
+    try {
+      const source = await this.describeWorkspace(ctx.to);
+      if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
+      if (this.deps.canWrite?.() === false) throw new CommandError("not_target");
+      ctx.reauthorize?.();
+      const native = store.nativeSession(this.thread, cmd.runtime)?.native ?? null;
+      this.writer.atomic(() => {
+        this.writer.write({ ...header, data: { ...header.data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings } });
+        for (const kind of [...PENDING_KINDS, "secret_request"]) {
+          for (const waiting of store.items(this.thread, kind, "waiting")) {
+            this.writer.write({ ...waiting, ts: this.deps.now(), status: "cancelled",
+              data: { ...waiting.data, reason: "runtime_switched" } });
+          }
+        }
+        store.setRuntimeRoute(this.thread, cmd.runtime, settings.model, native);
+        store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, settings);
+        store.setRuntimeHandoff(this.thread, { epoch: epoch + 1, source });
+        ctx.persist({ kind: "final", result });
+      }, true);
+      // Eviction drops the endpoint before any await and therefore before the next dispatch.
+      this.runtimeEpochValue = epoch + 1;
+      const closing = this.closeAdapter("runtime_switched");
+      Object.assign(this.info, { runtime: cmd.runtime, model: settings.model, nativeThread: native });
+      this.acceptedContext.clear();
+      this.taggedHandoff = undefined;
+      await closing.catch(() => { this.deps.log(`retired adapter close failed thread=${this.thread}`); });
+      return result;
+    } finally {
+      this.locked = null;
+      this.wake();
+    }
+  }
+
+  private describeWorkspace(machine: string) {
+    return describeWorkspace(this.info, machine, this.deps.workspaceRun ? this.thread : this.info.project ?? this.thread);
+  }
+
+  private async restartSession(ctx: Pick<CommandContext, "id" | "from" | "persist">, prior?: SessionReplacement): Promise<ApplyResult> {
+    if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
+    if (this.closed || this.locked || this.opening || this.activeRun || this.limit.held || this.nativeImportFirstTurn() ||
+        (!prior && this.deps.store.sessionReplacement(this.thread))) throw new CommandError("busy");
+    if (this.hasUnresolvedDelivery() || this.deps.store.items(this.thread, "user_message", "running").length) {
+      return unknownDisposition({});
+    }
+    const applied = { outcome: "accepted", disposition: "applied" } as const;
+    const replacement: SessionReplacement = prior ?? {
+      generation: defaultNewId("gen"), runtime: this.info.runtime, reason: "user_requested",
+      manual: { sender: ctx.from, id: ctx.id },
+    };
+    this.locked = "restart";
+    try {
+      this.writer.atomic(() => {
+        this.deps.store.setSessionReplacement(this.thread, replacement);
+        ctx.persist({ kind: "handoff", accepted: applied, restart: replacement.generation });
+      }, true);
+      await this.closeAdapter();
+      await this.ensureAdapter(undefined, replacement);
+      if (!this.binding) throw new CommandError("runtime_error");
+      const handoff = this.deps.store.runtimeHandoff(this.thread);
+      const abandonImport = handoff?.imported && handoff.attempted !== undefined;
+      this.commitReplacement(undefined, () => {
+        if (abandonImport) this.deps.store.setRuntimeHandoff(this.thread, null);
+        for (const body of this.pendingQueue()) {
+          const dispatch = body.data.dispatch as Record<string, unknown> | undefined;
+          if (dispatch?.action !== "session_restart") continue;
+          const { action: _action, ...resolved } = dispatch;
+          this.writer.write({ ...body, ts: this.deps.now(), data: { ...body.data, dispatch: resolved } });
+        }
+        ctx.persist({ kind: "final", result: applied });
+      });
+      if (abandonImport) this.taggedHandoff = undefined;
+      if (this.adapter?.releaseIdleWriter) await this.closeAdapter().catch(() => {});
+      return applied;
+    } catch {
+      await this.closeAdapter().catch(() => {});
+      const rejected = { outcome: "rejected", reason: "runtime_error" } as const;
+      this.writer.atomic(() => {
+        this.deps.store.setSessionReplacement(this.thread, null);
+        ctx.persist({ kind: "final", result: rejected });
+      }, true);
+      throw new CommandError("runtime_error");
+    } finally {
+      this.locked = null;
+      this.wake();
+    }
+  }
+
+  private attachTaskMcp(config: AdapterConfig): void {
+    const tools = this.deps.taskTools;
+    const runtime = this.info.runtime;
+    if (this.closed || !tools || (runtime !== "claude" && runtime !== "codex" && runtime !== "dsh")) return;
+    const resultSchema = this.deps.taskResultSchema?.();
+    // Fence a failed resume even if the fallback shares the adapter generation for old approvals.
+    const live = new AbortController();
+    let endedRun: string | undefined;
+    const session = () => {
+      const adapter = this.adapter;
+      const run = adapter?.activeRunId;
+      const native = adapter?.nativeThreadId;
+      const adapterMode = adapter?.route?.mode;
+      const header = this.deps.store.item(this.thread, "itm_thread");
+      const mode = adapterMode && header?.data.parent
+        ? effectiveMode(adapterMode, effectiveMode(this.info.mode, "full_access")) : adapterMode;
+      if (this.closed || live.signal.aborted || adapter?.runtimeGen !== config.runtimeGen ||
+          adapter.isClosed || !run || run === endedRun || !native || !mode) {
+        return undefined;
+      }
+      if (this.taskSession?.run === run && this.taskSession.cancel.signal.aborted) return undefined;
+      if (this.taskSession?.run !== run || this.taskSession.native !== native || this.taskSession.mode !== mode) {
+        this.taskSession?.cancel.abort();
+        const cancel = new AbortController();
+        const deliverySession = this.taskDeliverySession();
+        const parentMeta = header?.data.parent && typeof header.data.parent === "object"
+          ? header.data.parent as { task?: unknown; attempt?: unknown } : undefined;
+        const caller: TaskCaller = {
+          thread: this.thread, run, mode, runtimeGen: config.runtimeGen,
+          ...(header?.data.parent ? { child: true } : {}),
+          ...(typeof parentMeta?.task === "string" && { task: parentMeta.task }),
+          ...(typeof parentMeta?.attempt === "string" && { attempt: parentMeta.attempt }),
+          ...(resultSchema !== undefined && { resultSchema }),
+          ...(deliverySession && { deliverySession }),
+          toolTimeoutSec: runtime === "dsh" ? Number.NaN : TASK_TOOL_TIMEOUT_SEC,
+          signal: AbortSignal.any([live.signal, cancel.signal]),
+          current: () => run !== endedRun && !this.closed && !adapter.isClosed && this.adapter === adapter &&
+            adapter.activeRunId === run && adapter.nativeThreadId === native && adapter.route?.mode === adapterMode,
+        };
+        this.taskSession = { run, native, mode, cancel, call: tools.bind(caller) };
+      }
+      return this.taskSession.call;
+    };
+    const call: TaskMcp["call"] = (name, args, id, signal) =>
+      session()?.(name, args, id, signal) ?? Promise.resolve(toolResult(JSON.stringify({ error: "declined" }), true));
+
+    const endpoint = runtime === "claude" ? undefined : serveTaskMcp(call, resultSchema);
+    config.taskMcp = {
+      call,
+      ...(resultSchema !== undefined && { resultSchema }),
+      turnEnded: run => {
+        if (live.signal.aborted) return;
+        endedRun = run;
+        if (this.taskSession?.run === run) this.taskSession.cancel.abort("turn_ended");
+      },
+      receipt: (run, receipt) => {
+        if (!live.signal.aborted && this.adapter?.runtimeGen === config.runtimeGen && this.adapter.activeRunId === run) {
+          const attempt = tools.receipt(this.thread, config.runtimeGen, run, receipt);
+          if (attempt) this.writeTaskReceipt(attempt, run);
+        }
+      },
+      ...(endpoint && { http: endpoint.http }),
+    };
+    this.taskEndpoint = {
+      refresh: () => { session(); },
+      close: () => {
+        live.abort();
+        return endpoint?.close();
+      },
+    };
+  }
+
+  authorizeTask: TaskToolsHost["authorize"] = (caller, action, details, commit) =>
+    this.taskApproval.request(caller, action, details, commit);
+
+  private attachManagedMcp(config: AdapterConfig): void {
+    this.closeManagedMcp();
+    const management = this.deps.mcp;
+    const project = this.info.project;
+    if (project === null || !management || (this.info.runtime !== "claude" && this.info.runtime !== "codex")) return;
+    const registrations = management.forProject(project);
+    if (!registrations.length) return;
+    const broker = new McpSession(management, this.writer, this.thread, () => {
+      const adapter = this.adapter;
+      if (this.closed || this.outputRevoked || this.deps.canWrite?.() === false || !adapter ||
+          adapter.isClosed || adapter.runtimeGen !== config.runtimeGen || !adapter.activeRunId || !adapter.nativeThreadId) return;
+      return {
+        runtimeGen: adapter.runtimeGen, run: adapter.activeRunId, session: adapter.nativeThreadId, runtimeEpoch: this.runtimeEpoch,
+        readOnly: !adapter.route || adapter.route.mode === "read_only",
+        project, workspace: this.info.cwd,
+        child: !!this.deps.store.item(this.thread, "itm_thread")?.data.parent,
+      };
+    }, this.deps.now);
+    this.mcpSession = broker;
+    const endpoints = new Map<string, string>();
+    for (const registration of registrations) {
+      const name = "bosun_" + registration.id;
+      if (endpoints.has(name)) continue;
+      const proxy = startMcpProxy({
+        endpoint: registration.endpoint!,
+        authorization: async () => {
+          const current = management.registration(registration.id);
+          if (!current || current.endpoint !== registration.endpoint || current.status === "disabled") throw new Error("MCP registration unavailable");
+          const authorization = await management.oauth.authorization(registration.id);
+          if (current.oauth && !authorization) throw new Error("MCP authorization unavailable");
+          return authorization;
+        },
+        allowTool: (tool, args, signal) => broker.allow(registration, tool, args, signal),
+      });
+      this.mcpProxies.push(proxy);
+      endpoints.set(name, proxy.url);
+    }
+    config.managedMcp = Object.fromEntries(endpoints);
+  }
+
+  private closeManagedMcp(reason?: "runtime_switched"): void {
+    this.mcpSession?.cancel(undefined, reason);
+    this.mcpSession = undefined;
+    for (const proxy of this.mcpProxies) proxy.close();
+    this.mcpProxies = [];
+  }
+
+  private attachArtifactMcp(config: AdapterConfig): void {
+    this.closeArtifactMcp();
+    const service = this.deps.artifacts;
+    if (this.closed || !service) return;
+    const live = () => {
+      const adapter = this.adapter;
+      return !this.closed && !this.outputRevoked && this.deps.canWrite?.() !== false &&
+        !!adapter && !adapter.isClosed && adapter.runtimeGen === config.runtimeGen;
+    };
+    const isReadOnly = () => {
+      const mode = this.adapter?.route?.mode ?? this.info.mode;
+      return mode === "read_only" || this.deps.store.isImportedThread(this.thread);
+    };
+    const callTool = createArtifactMcpHandler(service, () => {
+      if (!live()) return undefined;
+      return { thread: this.thread, readOnly: isReadOnly(), live };
+    });
+    if (this.info.runtime === "claude") {
+      // Claude calls the in-process SDK MCP server directly; avoid opening an unused loopback HTTP listener.
+      config.artifactMcp = {
+        name: ARTIFACTS_MCP_NAME,
+        url: "",
+        headers: { Authorization: "" },
+        tools: artifactTools,
+        callTool,
+      };
+    } else {
+      const endpoint = serveArtifactMcp(callTool);
+      this.artifactMcp = endpoint;
+      config.artifactMcp = endpoint.connection;
+    }
+    if (this.deps.artifactIpc) {
+      const issued = this.deps.artifactIpc.issueSessionToken(this.thread, live, isReadOnly);
+      this.artifactSessionToken = issued;
+      config.artifactEnv = {
+        BOSUN_THREAD_ID: this.thread,
+        BOSUN_ARTIFACT_URL: this.deps.artifactIpc.url,
+        BOSUN_ARTIFACT_TOKEN: issued.token,
+      };
+    }
+  }
+
+  private closeArtifactMcp(): void {
+    this.artifactSessionToken?.revoke();
+    this.artifactSessionToken = undefined;
+    const endpoint = this.artifactMcp;
+    this.artifactMcp = undefined;
+    if (endpoint) void endpoint.close(true);
+  }
+
+  mcpRuleBinding() {
+    const adapter = this.adapter;
+    const project = this.info.project;
+    if (project === null || !adapter || adapter.isClosed || !adapter.nativeThreadId || (!this.mcpSession && !this.recall?.sessionBinding()) ||
+        this.deps.store.item(this.thread, "itm_thread")?.data.parent) return;
+    return { thread: this.thread, session: adapter.nativeThreadId, runtimeGen: adapter.runtimeGen,
+      project, workspace: this.info.cwd };
+  }
+
+  hasMcpSession(session: string): boolean {
+    return this.mcpRuleBinding()?.session === session;
+  }
+
+  resolveMcpApproval(body: Record<string, unknown>, envelope: CommandEnvelope, commit: (item: string) => void): boolean {
+    if (typeof body.request === "string") this.checkBindingEpoch(body.request, body.bind);
+    const adapter = this.adapter;
+    const run = adapter?.activeRunId;
+    const resolved = this.mcpSession?.resolve(body, envelope, commit) ?? false;
+    if (resolved && adapter && run && body.decision === "decline" && typeof body.feedback === "string" && body.feedback.trim()) {
+      const text = body.feedback;
+      queueMicrotask(() => {
+        void adapter.steer({ expectedRun: run, message: {
+          item: userMessageItemId({ id: envelope.id, from: envelope.from, to: envelope.to }),
+          text, origin: "user", from: envelope.from,
+        } }).catch(() => {});
+      });
+    }
+    return resolved;
+  }
+
+  private closeTaskMcp(): void {
+    this.taskSession?.cancel.abort();
+    this.taskSession = undefined;
+    void this.taskEndpoint?.close();
+    this.taskEndpoint = undefined;
+  }
+
+  private async callSecretTool(runtimeGen: string, name: string, args: unknown) {
+    const adapter = this.adapter;
+    const secrets = this.deps.secrets();
+    const nativeId = adapter?.nativeThreadId;
+    if (this.closed || !secrets || adapter?.runtimeGen !== runtimeGen || !nativeId) {
+      return toolResult("Secret tool call rejected.", true);
+    }
+    if (this.secretSession?.nativeId !== nativeId) {
+      this.closeSecretSession();
+      const endpoint = secrets.attach({
+        thread: this.thread, session: nativeId, runtimeGen, runtime: adapter.runtime, runtimeEpoch: this.runtimeEpoch,
+      }, adapter.secretLogin);
+      this.secretSession = { nativeId, endpoint };
+    }
+    return this.secretSession.endpoint.callTool(name, args, this.activeRun);
+  }
+
+  private closeSecretSession(reason?: "runtime_switched"): void {
+    const session = this.secretSession;
+    this.secretSession = undefined;
+    try {
+      session?.endpoint.close(reason);
+    } catch {
+      this.deps.log(`secret cleanup failed thread=${this.thread}`);
+    }
+  }
+
+  private closeRetiredSecretMcp(): void {
+    const retired = this.retiredSecretMcp;
+    this.retiredSecretMcp = undefined;
+    if (retired) {
+      clearTimeout(retired.expires);
+      void retired.endpoint.close();
+    }
+  }
+
+  private closeSecretMcp(reason?: "runtime_switched"): void {
+    this.closeSecretSession(reason);
+    const endpoint = this.secretMcp;
+    this.secretMcp = undefined;
+    this.recall?.retire();
+    this.interruptedRecallRuns.clear();
+    if (endpoint && this.recall && !this.closed) {
+      this.closeRetiredSecretMcp();
+      // Keep one retired capability briefly so authenticated stale calls can receive a denial.
+      const expires = setTimeout(() => this.closeRetiredSecretMcp(), 60_000);
+      expires.unref();
+      this.retiredSecretMcp = { endpoint, expires };
+    } else if (endpoint) {
+      void endpoint.close(false);
+    }
+    this.recall = undefined;
+  }
+
+  grantRecall(body: RecallGrant, envelope: CommandEnvelope, commit: () => void): void {
+    if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
+    if (body.runtimeEpoch !== this.runtimeEpoch) throw new CommandError("stale_runtime");
+    if (!this.recall) throw new CommandError("runtime_unavailable");
+    this.recall.grant(body, envelope, commit);
+  }
+
+  /** A closed adapter (its runtime died or was force-stopped) is replaced by a new one on next use. */
+  private evict(adapter: RuntimeAdapter, reason?: "runtime_switched"): void {
+    if (this.adapter !== adapter) return;
+    this.adapter = null;
+    if (adapter.isClosed && this.billingAdapters.has(adapter)) void this.closeNativeAdapter(adapter).catch(() => {});
+    this.deps.expireApprovalSession?.(adapter.nativeThreadId, adapter.runtimeGen);
+    this.replacement = undefined;
+    this.binding = undefined;
+    this.closeManagedMcp(reason);
+    this.closeSecretMcp(reason);
+    this.closeArtifactMcp();
+    this.closeTaskMcp();
+    this.expireMcpSessionRules(adapter.runtimeGen);
+    this.deps.log(`adapter closed thread=${this.thread}; the next use opens a new generation`);
+  }
+
+  private expireMcpSessionRules(generation: string): void {
+    try {
+      this.deps.mcp?.rules.expireSession(this.thread, generation);
+    } catch {
+      // Ownership already ended. The capacity check can reclaim the rows later.
+      this.deps.log(`retired MCP rule cleanup failed thread=${this.thread}`);
+    }
+  }
+
+  private checked(adapter: RuntimeAdapter, res: CommandResult): void {
+    if (res.ok) return;
+    if (res.code === "closed") this.evict(adapter);
+    throw new CommandError(res.code, res.message ?? res.code);
+  }
+
+  private runSettings(): RunSettings | undefined {
+    return this.deps.store.threadSettings(this.thread)?.settings;
+  }
+
+  private async startRun(adapter: RuntimeAdapter, input: StartRunInput): Promise<StartRunResult> {
+    const binding = this.binding;
+    const { approvalProjectRoot, scratchAvailable } = this.deps;
+    const nativeFirstTurn = this.nativeImportFirstTurn();
+    const signedImportAuthority = approvalProjectRoot && adapter.runtime === "codex" && nativeFirstTurn ? input.canDispatch : undefined;
+    if (approvalProjectRoot && (signedImportAuthority ? signedImportAuthority() !== true : !approvalProjectRoot())) {
+      return { ok: false, code: "runtime_error" };
+    }
+    const guardDispatch = !!scratchAvailable || adapter.runtime === "codex" || (adapter.runtime === "claude" && nativeFirstTurn);
+    const managedApi = this.billingAdapters.get(adapter)?.admission.mode === "api_key";
+    const boundInput: StartRunInput = guardDispatch ? {
+      ...input,
+      ...(adapter.runtime === "codex" && !input.resumes && binding && !managedApi && { account: binding.account }),
+      canDispatch: () => {
+        if (scratchAvailable?.(true) === false) return "unavailable";
+        if (signedImportAuthority) return signedImportAuthority() === true && this.canDispatchHandoff(adapter, input);
+        if (!this.canDispatchHandoff(adapter, input)) return false;
+        return input.canDispatch?.() ?? true;
+      },
+    } : input;
+    const starting = this.startWithHandoff(adapter, boundInput);
+    this.starting = starting;
+    try {
+      return await starting;
+    } finally {
+      if (this.starting === starting) this.starting = undefined;
+    }
+  }
+
+  private async startWithHandoff(adapter: RuntimeAdapter, input: StartRunInput): Promise<StartRunResult> {
+    const { store } = this.deps;
+    if (this.deps.scratchAvailable?.(true) === false) return { ok: false, code: "unavailable" };
+    const handoff = store.runtimeHandoff(this.thread);
+    if (!handoff || input.resumes) return adapter.startRun(input);
+    const target = handoff.imported ? handoff.source : await this.describeWorkspace(this.writer.deviceId);
+    if (this.deps.scratchAvailable?.(false) === false) return { ok: false, code: "unavailable" };
+    if (!this.canDispatchHandoff(adapter, input) || this.runtimeEpoch !== handoff.epoch) return { ok: false, code: "closed" };
+    const native = adapter.nativeThreadId;
+    const binding = this.binding;
+    if (binding?.handoffUncertain || handoff.attempted === native || (handoff.imported && handoff.attempted !== undefined)) {
+      throw new CommandError("delivery_unknown");
+    }
+    const workspace = compareWorkspaces(handoff.source, target);
+    const position = this.writer.position();
+    const recoveredContext = handoff.imported ? this.deps.importContext?.() :
+      sessionContext(store, this.writer, adapter, binding?.position ?? null, { source: handoff.source, target, match: workspace });
+    if (!recoveredContext || !native) return { ok: false, code: "runtime_error" };
+    const cursorUnverifiable = Boolean(binding?.position && !this.writer.verifies(binding.position));
+    const cache = evaluatePromptCache(this.info.runtime, binding, this.deps.now(), {
+      reusedSession: Boolean(binding?.initialized && binding.native === native && hasPriorTurnActivity(binding)),
+      runtimeSwitched: !handoff.imported,
+      cursorUnverifiable,
+    });
+    if (cache.status === "cold") {
+      this.deps.log(
+        `context handoff thread=${this.thread} runtime=${this.info.runtime} cache=${cache.status}` +
+        `${cache.coldReason ? ` reason=${cache.coldReason}` : ""}` +
+        `${cache.idleMs !== null ? ` idleMs=${cache.idleMs}` : ""}` +
+        ` bytes=${Buffer.byteLength(recoveredContext)}`,
+      );
+    }
+    const receipt = { epoch: handoff.epoch, position, workspace } as const;
+    const saved = store.nativeSession(this.thread, this.info.runtime);
+    const parked = saved?.native === native ? saved : undefined;
+    const setAttempt = (attempted: boolean) => store.durable(() => {
+      store.setRuntimeHandoff(this.thread, attempted ? { ...handoff, attempted: native } : handoff);
+      if (parked) store.setNativeSession(this.thread, this.info.runtime, attempted ? { ...parked, handoffUncertain: true } : parked);
+    });
+    setAttempt(true);
+    if (adapter.injectHandoff && binding?.initialized && binding.native === native) {
+      const accepted = await adapter.injectHandoff(recoveredContext, input.account,
+        () => this.canDispatchHandoff(adapter, input) && this.runtimeEpoch === handoff.epoch &&
+          (!this.deps.scratchAvailable || !dispatchRefusal(input.canDispatch)));
+      if (accepted === "uncertain") throw new CommandError("delivery_unknown");
+      if (accepted === "accepted") {
+        if (this.adapter !== adapter || this.deps.canWrite?.() === false) throw new CommandError("delivery_unknown");
+        this.commitHandoff({ ...receipt, method: "native" });
+        if (!this.canDispatchHandoff(adapter, input)) return { ok: false, code: "closed" };
+        const { recoveredContext: _priorContext, ...turn } = input;
+        return adapter.startRun({ ...turn, requireNativeReceipt: true });
+      }
+      if (!this.canDispatchHandoff(adapter, input)) {
+        setAttempt(false);
+        return { ok: false, code: "closed" };
+      }
+    }
+    this.taggedHandoff = { run: input.run, receipt: { ...receipt, method: "tagged_prefix" } };
+    const result = await adapter.startRun({ ...input, recoveredContext, requireNativeReceipt: true });
+    if (!result.ok && result.failure?.class !== "transport_error" && store.runtimeHandoff(this.thread)?.epoch === receipt.epoch) {
+      setAttempt(false);
+      this.taggedHandoff = undefined;
+    }
+    return result;
+  }
+
+  private canDispatchHandoff(adapter: RuntimeAdapter, input: StartRunInput): boolean {
+    return !this.closed && this.deps.canDispatch() && this.deps.canWrite?.() !== false &&
+      this.adapter === adapter && !adapter.isClosed &&
+      this.deps.scratchAvailable?.(false) !== false &&
+      (!this.deps.approvalProjectRoot || !!this.deps.approvalProjectRoot()) &&
+      (input.message.origin !== "user" || this.deps.activeAttachmentSender?.(input.message.from) !== false);
+  }
+
+  private commitHandoff(receipt: HandoffReceipt, commit?: () => void): void {
+    if (this.deps.store.runtimeHandoff(this.thread)?.epoch !== receipt.epoch) {
+      commit?.();
+      return;
+    }
+    const binding = this.binding;
+    const item = `itm_${base32(sha256(canonicalBytes(["bosun/runtime-handoff/v0", this.thread, receipt.epoch]))).slice(0, 26)}`;
+    const now = this.deps.now();
+    this.writer.atomic(() => {
+      commit?.();
+      this.writer.write({
+        item, kind: "notice", status: "completed", ts: now,
+        data: { code: "runtime_handoff", level: receipt.workspace === "same" ? "info" : "warning",
+          runtimeEpoch: receipt.epoch, method: receipt.method, workspace: receipt.workspace },
+      });
+      this.deps.store.setRuntimeHandoff(this.thread, null);
+      if (binding) {
+        const { handoffUncertain: _uncertain, ...confirmed } = binding;
+        this.saveBinding({ ...confirmed, position: receipt.position, lastActiveAt: now });
+      }
+    }, true);
+    if (binding) {
+      const { handoffUncertain: _uncertain, ...confirmed } = binding;
+      this.binding = { ...confirmed, position: receipt.position, lastActiveAt: now };
+    }
+    this.taggedHandoff = undefined;
+  }
+
+  private async changeSettings(cmd: Extract<CommandBody, { op: "thread_settings" }>, ctx: CommandContext): Promise<ApplyResult> {
+    if (this.deps.store.isImportedThread(this.thread)) throw new CommandError("denied");
+    // Starting a native turn may yield before its first run record. Let its handoff settle so
+    // the notice can name that run when accepted, or the previous one if it was refused.
+    while (this.starting && !this.activeRun) await this.starting.catch(() => {});
+    if (this.closed || this.deps.canWrite?.() === false) throw new CommandError("busy");
+    const current = this.runSettings() ?? { model: this.info.model, effort: null, fast: false };
+    const next = resolveSettings(this.deps.models?.(), cmd, current);
+    const result = { outcome: "accepted", disposition: "applied" } as const;
+    if (current.model === next.model && current.effort === next.effort && current.fast === next.fast) return result;
+    // Both adapters apply overrides on native turn start while retaining their session.
+    if (this.info.runtime !== "codex" && this.info.runtime !== "claude") throw new CommandError("unsupported_setting");
+    const after = this.activeRun ?? this.deps.store.latestRun(this.thread);
+    const notice: RecordBody = {
+      kind: "notice", item: defaultNewId("ntc"), status: "completed", ts: this.deps.now(),
+      data: { code: "settings_changed", ...next, after },
+    };
+    if (this.writer.measure(notice) > this.writer.maxBytes) throw new CommandError("too_large");
+    this.writer.write(notice, () => {
+      this.deps.store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, next);
+      ctx.persist({ kind: "final", result });
+    });
+    return result;
+  }
+
+  // ── commands ───────────────────────────────────────────────────────────────
+
+  /** Apply one verified client command. Throws CommandError on rejection. */
+  async apply(cmd: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+    switch (cmd.op) {
+      case "session_restart":
+        return this.restartSession(ctx);
+      case "thread_settings":
+        return this.changeSettings(cmd, ctx);
+      case "thread_runtime_switch":
+        return this.switchRuntime(cmd, ctx);
+      case "limit_resume":
+        return this.limit.apply(cmd, ctx);
+      case "send":
+        return this.send(cmd, ctx);
+      case "artifact_reply":
+        return this.applyArtifactReply(cmd, ctx);
+      case "artifact_delete":
+        return this.applyArtifactDelete(cmd, ctx);
+      case "interrupt": {
+        const adapter = this.adapter;
+        if (!adapter || adapter.activeRunId !== cmd.run) throw new CommandError("stale_run");
+        if (this.taskSession?.run === cmd.run) this.taskSession.cancel.abort();
+        this.interruptedRecallRuns.add(cmd.run);
+        return this.nativeCommand(ctx, { outcome: "accepted", disposition: "applied", run: cmd.run },
+          () => adapter.interrupt({ run: cmd.run, force: cmd.force }), adapter);
+      }
+      case "queue_edit":
+        return this.queueEdit(cmd, ctx);
+      case "approve": {
+        this.checkBindingEpoch(cmd.request, cmd.bind);
+        const applied = { outcome: "accepted", disposition: "applied" } as const;
+        if (this.taskApproval.resolve(cmd, ctx.from, () => ctx.persist({ kind: "final", result: applied }))) return applied;
+        const adapter = this.adapter;
+        if (!adapter) throw new CommandError("unknown_request");
+        return this.nativeCommand(ctx, { outcome: "accepted", disposition: "applied" }, () => adapter.resolveApproval({
+          request: cmd.request, decision: cmd.decision, bind: cmd.bind, scope: cmd.scope, by: ctx.from,
+          ...(cmd.planHash !== undefined ? { planHash: cmd.planHash } : {}),
+          ...(cmd.mode !== undefined ? { mode: cmd.mode } : {}),
+          ...(cmd.feedback !== undefined ? { feedback: cmd.feedback } : {}),
+          ...(ctx.authorization && { authorization: ctx.authorization }),
+          ...(ctx.reauthorize && { reauthorize: () => {
+            try {
+              ctx.reauthorize!();
+            } catch (error) {
+              // The adapter has not sent the native reply. Record a definite refusal.
+              if (error instanceof ProtocolError || error instanceof CommandError) {
+                ctx.persist({ kind: "final", result: { outcome: "rejected", reason: resultReason(error.code) } });
+              }
+              throw error;
+            }
+          } }),
+        }), adapter);
+      }
+      case "answer": {
+        this.checkBindingEpoch(cmd.request, cmd.bind, cmd.item);
+        const adapter = this.adapter;
+        if (!adapter) throw new CommandError("stale_question");
+        const run = adapter.activeRunId;
+        const result = await this.nativeCommand(ctx, { outcome: "accepted", disposition: "applied", item: cmd.item }, () => adapter.answer({
+          item: cmd.item, request: cmd.request, bind: cmd.bind, answer: cmd.answer, origin: "user", by: ctx.from,
+        }), adapter);
+        if (result.outcome === "accepted" && run) this.deps.taskAnswered?.(run, adapter.runtimeGen, cmd.request, cmd.item);
+        return result;
+      }
+    }
+  }
+
+  private checkBindingEpoch(request: string, bind: unknown, item?: string) {
+    const { store } = this.deps;
+    const current = item ? store.item(this.thread, item)
+      : PENDING_KINDS.flatMap(kind => store.items(this.thread, kind)).find(body => body.data.request === request && body.data.bind === bind);
+    if (current && current.data.request === request && (current.data.runtimeEpoch ?? 0) !== this.runtimeEpoch) {
+      throw new CommandError(item ? "stale_question" : "bind_mismatch");
+    }
+  }
+
+  private async nativeCommand(ctx: CommandContext, accepted: ApplyResult, submit: () => Promise<CommandResult>, adapter: RuntimeAdapter): Promise<ApplyResult> {
+    ctx.persist({ kind: "handoff", accepted });
+    const result = await submit();
+    if (!result.ok) {
+      if (result.failure?.class === "transport_error") return unknownDisposition(accepted);
+      ctx.persist({ kind: "final", result: { outcome: "rejected", reason: resultReason(result.code) } });
+      this.checked(adapter, result);
+    }
+    ctx.persist({ kind: "final", result: accepted });
+    return accepted;
+  }
+
+  async applyTaskSend(
+    cmd: Pick<Extract<CommandBody, { op: "send" }>, "text" | "delivery" | "expectedRun" | "refs">,
+    ctx: CommandContext,
+    task: { parent: string; origin: "agent" | "user"; followUp: boolean; attemptFence?: string },
+  ): Promise<ApplyResult> {
+    if (cmd.delivery === "steer" && this.adapter?.runtime !== "codex") throw new CommandError("runtime_unavailable");
+    return this.send({ op: "send", thread: this.thread, ...cmd }, ctx, task);
+  }
+
+  private async applyArtifactReply(
+    cmd: Extract<CommandBody, { op: "artifact_reply" }>,
+    ctx: CommandContext,
+  ): Promise<ApplyResult> {
+    if (this.deps.store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
+    if ((await this.deps.isArchived?.()) || this.deps.store.item(this.thread, "itm_thread")?.data.archived === true) {
+      throw new CommandError("thread_archived");
+    }
+    const service = this.deps.artifacts;
+    if (!service) throw new CommandError("unavailable");
+    const artifact = service.get(this.thread, cmd.artifact);
+    if (!artifact) throw new CommandError("not_found");
+    if (artifact.state === "deleted") throw new CommandError("artifact_deleted");
+    if (!artifact.replies) throw new CommandError("invalid");
+    if (cmd.version > artifact.version) throw new CommandError("invalid");
+
+    let prompt: string;
+    try {
+      prompt = formatArtifactReplyPrompt({
+        title: artifact.title,
+        artifact: artifact.artifact,
+        version: cmd.version,
+        ...(cmd.text !== undefined && { text: cmd.text }),
+        ...(cmd.data !== undefined && { data: cmd.data }),
+      });
+    } catch (error) {
+      throw new CommandError(error instanceof ProtocolError ? error.code : "invalid");
+    }
+
+    const delivery =
+      this.activeRun !== null || this.locked !== null || this.pendingQueue().length > 0 || this.limit.waiting
+        ? "queue"
+        : "new";
+    const res = await this.send(
+      { op: "send", thread: this.thread, text: prompt, delivery },
+      ctx,
+      undefined,
+      { kind: "artifact", artifact: cmd.artifact, version: cmd.version },
+    );
+    return { ...res, thread: this.thread };
+  }
+
+  private applyArtifactDelete(
+    cmd: Extract<CommandBody, { op: "artifact_delete" }>,
+    ctx: CommandContext,
+  ): ApplyResult {
+    if (this.deps.store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
+    const service = this.deps.artifacts;
+    if (!service) throw new CommandError("unavailable");
+    const applied: ApplyResult = { outcome: "accepted", disposition: "applied", thread: this.thread, item: cmd.artifact };
+    try {
+      service.delete(this.thread, cmd.artifact, {
+        deletedBy: ctx.from,
+        commit: () => ctx.persist({ kind: "final", result: applied }),
+        allowUserDeleteInReadOnly: true,
+      });
+    } catch (error) {
+      if (error instanceof ArtifactError) {
+        throw new CommandError(error.code === "read_only" ? "read_only_thread" : error.code);
+      }
+      throw error;
+    }
+    return applied;
+  }
+
+  private async send(
+    cmd: Extract<CommandBody, { op: "send" }>, ctx: CommandContext,
+    task?: { parent: string; origin: "agent" | "user"; followUp: boolean; attemptFence?: string },
+    via?: ArtifactMessageVia,
+  ): Promise<ApplyResult> {
+    const item = userMessageItemId(ctx);
+    const existing = this.deps.store.item(this.thread, item);
+    if (existing) {
+      // Older databases may already contain a message without durable command progress.
+      const run = existing.run ?? (existing.data.dispatch as { run?: string } | undefined)?.run;
+      if (existing.status === "completed") {
+        return { outcome: "accepted", disposition: existing.data.delivery === "steer" ? "applied" : "dispatched", item, ...(run && { run }) };
+      }
+      if (existing.status === "running" || dispatchState(existing) === "unknown") return unknownDisposition({ item, ...(run && { run }) });
+      return { outcome: "accepted", disposition: "queued", item };
+    }
+    try { checkSendNotAfterAdmission(cmd.notAfter, this.deps.now()); }
+    catch (error) { throw new CommandError(error instanceof ProtocolError ? error.code : "invalid"); }
+    if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
+    if (this.limit.waiting && cmd.delivery === "steer") throw new CommandError("limited");
+    const delivery = this.limit.waiting ? "queue" : cmd.delivery;
+    const message: UserInput = {
+      item, text: cmd.text, origin: task ? task.origin : "user",
+      from: task?.origin === "agent" ? task.parent : ctx.from,
+      ...(cmd.attachments ? { attachments: cmd.attachments } : {}),
+      ...(cmd.refs ? { refs: cmd.refs } : {}),
+      ...(via ? { via } : {}),
+    };
+    const binding = {
+      ...(cmd.notAfter !== undefined && { notAfter: cmd.notAfter }),
+      ...(task?.followUp && { taskFollowUp: true }),
+      ...(task?.attemptFence && { clientTaskAttempt: task.attemptFence }),
+    };
+    const pending = this.pendingBody(message, delivery, this.nextPosition());
+    Object.assign(pending.data, binding);
+    this.checkMessageSize(pending);
+    if (cmd.delivery === "steer") {
+      return this.steer(pending, cmd.expectedRun!, ctx, false);
+    }
+    if (delivery === "new" && (this.activeRun !== null || this.locked !== null)) throw new CommandError("busy");
+    const prepared = message.attachments?.length ? await this.prepare(message) : undefined;
+    try {
+      this.requireAttachmentAuthority(prepared, ctx.from);
+      if (isSendNotAfterExpired(cmd.notAfter, this.deps.now())) throw new CommandError("expired");
+      if (delivery === "new" && this.pendingQueue().length === 0 && this.deps.canDispatch()) {
+        const res = await this.dispatch(message, "new", ctx, true, prepared, cmd.notAfter);
+        if (res) return res;
+      }
+      if (isSendNotAfterExpired(cmd.notAfter, this.deps.now())) throw new CommandError("expired");
+      const result = { outcome: "accepted", disposition: "queued", item } as const;
+      this.requireAttachmentAuthority(prepared, ctx.from);
+      const queuedBody = this.pendingBody(message, this.limit.waiting ? "queue" : delivery, this.nextPosition());
+      this.writer.write({ ...queuedBody, data: { ...queuedBody.data, ...binding } },
+        () => ctx.persist({ kind: "final", result }));
+      void this.dispatchNext();
+      return result;
+    } finally {
+      if (prepared && !prepared.retained) await prepared.release();
+    }
+  }
+
+  private prepare(message: UserInput) {
+    if (!this.deps.prepareInput) throw new CommandError("attachment_unavailable");
+    return this.deps.prepareInput(message);
+  }
+
+  private requireAttachmentAuthority(prepared: PreparedAttachments | undefined, device: string): void {
+    if (prepared && this.deps.activeAttachmentSender?.(device) === false) throw new CommandError("unauthorized");
+  }
+
+  private retain(prepared: PreparedAttachments | undefined, run: string): void {
+    if (!prepared) return;
+    const done = this.doneByRun.get(run);
+    if (!done) return;
+    prepared.retained = true;
+    this.attachmentInputs.add(prepared);
+    const cleanup = async () => {
+      await prepared.release();
+      this.attachmentInputs.delete(prepared);
+    };
+    void done.then(cleanup, cleanup);
+  }
+
+  private pendingBody(m: UserInput, delivery: "new" | "queue" | "steer", position: number): RecordBody {
+    return {
+      item: m.item, kind: "user_message", ts: this.deps.now(), status: "pending",
+      data: {
+        text: m.text, origin: m.origin, from: m.from, delivery, queue: { position },
+        ...(m.attachments ? { attachments: m.attachments } : {}),
+        ...(m.refs ? { refs: m.refs } : {}),
+        ...(m.via ? { via: m.via } : {}),
+      },
+    };
+  }
+
+  private nextPosition(): number {
+    return Math.max(0, ...this.pendingQueue().map(queuePosition)) + 1;
+  }
+
+  private checkMessageSize(body: RecordBody): void {
+    // Reserve the largest required fields from both adapter output and future queue/dispatch records.
+    // Native hints are optional, and writer.ts drops them before it can lose authoritative content.
+    const max = Number.MAX_SAFE_INTEGER;
+    const run = "r".repeat(128);
+    const message = toInput(body);
+    const fields = {
+      text: message.text, from: message.from, origin: message.origin,
+      attachments: message.attachments ?? [], refs: message.refs ?? [],
+      ...(message.via ? { via: message.via } : {}),
+    };
+    const base = { ...body, ts: max };
+    const hasDeadline = readSendNotAfter(body.data) !== undefined;
+    const queue = { ...fields, delivery: "queue", queue: { position: max },
+      ...(hasDeadline && { notAfter: max }),
+      ...(body.data.taskFollowUp === true && { taskFollowUp: true }),
+      ...(typeof body.data.clientTaskAttempt === "string" && { clientTaskAttempt: body.data.clientTaskAttempt }),
+    };
+    const versions: RecordBody[] = [
+      { ...base, status: "cancelled", data: { ...queue, ...(hasDeadline && { reason: "expired" }), dispatch: { state: "unknown", run, at: max } } },
+      { ...base, status: "pending", data: { ...queue, dispatch: { state: "refused", reason: "runtime_unavailable", at: max, action: "session_restart" } } },
+      { ...base, status: "running", data: { ...queue, dispatch: { state: "dispatching", run, at: max } } },
+      { ...base, run, status: "completed", data: { ...fields, delivery: "steer" } },
+    ];
+    if (versions.some((v) => this.writer.measure(v, true) > this.writer.maxBytes)) throw new CommandError("too_large");
+  }
+
+  private async queueEdit(cmd: Extract<CommandBody, { op: "queue_edit" }>, ctx: CommandContext): Promise<ApplyResult> {
+    const current = this.deps.store.item(this.thread, cmd.queuedItem);
+    if (!current || current.kind !== "user_message") throw new CommandError("unknown_item");
+    if (typeof current.data.taskResultRuntimeGen === "string") throw new CommandError("denied");
+    if (this.locked === cmd.queuedItem) throw new CommandError("already_dispatched");
+    const state = dispatchState(current);
+    const unknown = current.status === "waiting" && state === "unknown";
+    if (current.status === "cancelled") {
+      throw new CommandError(current.data.reason === "expired" ? "expired" : "cancelled");
+    }
+    if (current.status !== "pending" && !unknown) throw new CommandError("already_dispatched");
+    const now = this.deps.now();
+    if (isSendNotAfterExpired(readSendNotAfter(current.data), now)) {
+      if (unknown) {
+        if (cmd.action === "retry") throw new CommandError("expired");
+        if (cmd.action !== "cancel") throw new CommandError("already_dispatched");
+      } else {
+        this.expireQueued(current, () => ctx.persist({ kind: "final", result: { outcome: "rejected", reason: "expired" } }));
+        void this.dispatchNext();
+        throw new CommandError("expired");
+      }
+    }
+    const applied: ApplyResult = { outcome: "accepted", disposition: "applied", item: current.item };
+    const persist = () => ctx.persist({ kind: "final", result: applied });
+    switch (cmd.action) {
+      case "text": {
+        if (unknown) throw new CommandError("already_dispatched");
+        const next = { ...current, ts: now, data: { ...current.data, text: cmd.text } };
+        this.checkMessageSize(next);
+        this.writer.write(next, persist);
+        return applied;
+      }
+      case "cancel":
+        this.writer.atomic(() => {
+          if (this.deps.store.sessionReplacement(this.thread)?.turn?.item === current.item) {
+            this.deps.store.setSessionReplacement(this.thread, null);
+          }
+          this.writer.write({ ...current, ts: now, status: "cancelled" }, persist);
+        }, true);
+        void this.dispatchNext();
+        return applied;
+      case "retry": {
+        const { dispatch: _dropped, ...data } = current.data;
+        if (state === "refused" || unknown) this.writer.write({ ...current, ts: now, status: "pending", data }, persist);
+        else persist();
+        void this.dispatchNext();
+        return applied;
+      }
+      case "promote":
+        if (typeof current.data.clientTaskAttempt === "string") throw new CommandError("denied");
+        if (this.limit.waiting) throw new CommandError("limited");
+        if (unknown) throw new CommandError("already_dispatched");
+        this.checkMessageSize(current);
+        return this.steer(current, cmd.expectedRun, ctx, true);
+    }
+  }
+
+  private dispatching(body: RecordBody, run: string): RecordBody {
+    const at = this.deps.now();
+    return { ...body, ts: at, status: "running", data: { ...body.data, dispatch: { state: "dispatching", run, at } } };
+  }
+
+  private async steer(base: RecordBody, run: string, ctx: CommandContext, promote: boolean): Promise<ApplyResult> {
+    if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
+    if (this.limit.waiting) throw new CommandError("limited");
+    const adapter = this.adapter;
+    if (!adapter || adapter.activeRunId !== run) throw new CommandError("stale_run");
+    if (this.locked !== null) throw new CommandError("busy");
+    const item = base.item;
+    const accepted = { outcome: "accepted", disposition: "applied", item, run } as const;
+    const seed = this.dispatching(base, run);
+    const handoff = { kind: "handoff", accepted, seed } as const;
+    const recordIntent = () => ctx.persist(handoff);
+    const settle = (result: CommandDisposition) => () => ctx.persist({ kind: "final", result });
+    this.locked = item;
+    let prepared: PreparedAttachments | undefined;
+    try {
+      const input = toInput(base);
+      if (input.attachments?.length) prepared = await this.prepare(input);
+      this.requireAttachmentAuthority(prepared, ctx.from);
+      this.requireAttachmentAuthority(prepared, input.from);
+      if (this.closed || this.adapter !== adapter || adapter.activeRunId !== run) throw new CommandError("stale_run");
+      if (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) throw new CommandError("unavailable");
+      if (isSendNotAfterExpired(readSendNotAfter(base.data), this.deps.now())) {
+        if (promote) this.expireQueued(base, settle({ outcome: "rejected", reason: "expired" }));
+        throw new CommandError("expired");
+      }
+      // Keep a direct steer private until it is delivered or definitely needs reconciliation.
+      if (promote) this.writer.write(seed, recordIntent);
+      else recordIntent();
+      let result: CommandResult;
+      try {
+        const scratch = this.deps.scratchAvailable;
+        result = await adapter.steer({ expectedRun: run, message: prepared?.message ?? input,
+          ...(scratch && { canDispatch: () => scratch(true) || "unavailable" }),
+        });
+      } catch {
+        result = { ok: false, code: "runtime_error", failure: { class: "transport_error", retryable: false, message: "Delivery unknown" } };
+      }
+      const current = this.deps.store.item(this.thread, item);
+      if (current?.status === "completed") {
+        this.retain(prepared, run);
+        settle(accepted)();
+        return accepted;
+      }
+      if (!result.ok && result.failure?.class !== "transport_error") {
+        const reject = settle({ outcome: "rejected", reason: resultReason(result.code) });
+        if (promote) this.writer.write({ ...base, ts: this.deps.now() }, reject);
+        else reject();
+        this.checked(adapter, result);
+      }
+      const uncertain = unknownDisposition(accepted);
+      this.retain(prepared, run);
+      this.markUnknown(current ?? seed, run, settle(uncertain));
+      return uncertain;
+    } finally {
+      this.locked = null;
+      if (prepared && !prepared.retained) await prepared.release();
+      void this.dispatchNext();
+    }
+  }
+
+  /** Recover a durable native submission with or without an emitted authoritative user item. */
+  recoverHandoff(handoff: Handoff): CommandDisposition {
+    if (handoff.restart) return this.deps.store.item(this.thread, this.replacementNotice(handoff.restart))
+      ? handoff.accepted : unknownDisposition({});
+    if (handoff.limit) {
+      const run = this.deps.store.item(this.thread, handoff.limit.run);
+      return run?.data.trigger === "limit_resume" ? handoff.accepted : unknownDisposition(handoff.limit);
+    }
+    const item = handoff.accepted.item;
+    const current = item ? this.deps.store.item(this.thread, item) : null;
+    if (handoff.seed && current?.status === "completed") return handoff.accepted;
+    const retry = this.deps.store.sessionReplacement(this.thread)?.turn;
+    if (retry && !retry.attempted && retry.item === item && current?.status === "pending") {
+      return { outcome: "accepted", disposition: "queued", item, run: retry.run };
+    }
+    const seed = current ?? handoff.seed;
+    if (handoff.seed && seed?.kind === "user_message") this.markUnknown(seed, handoff.accepted.run);
+    return unknownDisposition(handoff.accepted);
+  }
+
+  // ── queue dispatch (§5.4) ──────────────────────────────────────────────────
+
+  private pendingQueue(): RecordBody[] {
+    return this.deps.store
+      .items(this.thread, "user_message", "pending")
+      .sort((a, b) => queuePosition(a) - queuePosition(b));
+  }
+
+  /** Dispatch boundary: when no run is active, the first pending item starts a run (unless the queue is paused). */
+  async dispatchNext(reopen = true): Promise<void> {
+    if (!this.closed && !this.locked && this.activeRun === null && this.adapter?.releaseIdleWriter) {
+      await this.adapter.releaseIdleWriter().catch(() => {
+        this.deps.log(`idle native writer release failed thread=${this.thread}`);
+      });
+    }
+    if (this.closed || this.limit.held || this.locked || this.fetchingQueued || this.folderRetry ||
+        this.activeRun !== null || !this.deps.canDispatch()) return;
+    let head = this.pendingQueue()[0];
+    while (head && head.data.taskFollowUp !== true && dispatchState(head) !== "refused") {
+      if (isSendNotAfterExpired(readSendNotAfter(head.data), this.deps.now())) {
+        this.expireQueued(head);
+        head = this.pendingQueue()[0];
+        continue;
+      }
+      break;
+    }
+    if (!head || head.data.taskFollowUp === true || dispatchState(head) === "refused") return; // paused until an explicit retry
+    const resultGen = head.data.taskResultRuntimeGen;
+    if (typeof resultGen === "string" && this.adapter?.runtimeGen !== resultGen) {
+      this.writer.write({ ...head, status: "cancelled", ts: this.deps.now() },
+        () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, head.item, "refused"));
+      void this.dispatchNext(reopen);
+      return;
+    }
+    const message = toInput(head);
+    let prepared: PreparedAttachments | undefined;
+    try {
+      if (message.attachments?.length) {
+        this.fetchingQueued = true;
+        try { prepared = await this.prepare(message); } finally { this.fetchingQueued = false; }
+      }
+      await this.dispatch(message, head.data.delivery === "new" ? "new" : "queue", undefined, reopen, prepared);
+    } catch (error) {
+      if (error instanceof CommandError && (error.code === "attachment_unavailable" || error.code === "unauthorized") && !this.locked) {
+        this.refuse(head.item, error.code);
+      } else {
+        this.deps.log(`dispatch error thread=${this.thread} error=${error instanceof Error ? error.name : "error"}`);
+      }
+    } finally {
+      if (prepared && !prepared.retained) await prepared.release();
+      if (message.attachments?.length && !this.closed && this.pendingQueue()[0]?.item !== head.item) void this.dispatchNext();
+    }
+  }
+
+  /** Hand one message to the runtime. A fresh command has not persisted an item yet. */
+  private async dispatch(message: UserInput, delivery: "new" | "queue", ctx?: CommandContext, reopen = true,
+    prepared?: PreparedAttachments, notAfter?: number): Promise<ApplyResult | null> {
+    this.requireAttachmentAuthority(prepared, message.from);
+    const { store } = this.deps;
+    const importedHandoff = store.runtimeHandoff(this.thread)?.imported === true;
+    const nativeFirstTurn = this.nativeImportFirstTurn();
+    const codexFirstTurn = nativeFirstTurn && this.info.runtime === "codex";
+    const reserved = store.sessionReplacement(this.thread);
+    const retry = reserved?.turn;
+    if (reserved && (!retry || retry.item !== message.item || retry.attempted)) return null;
+    let adapter: RuntimeAdapter | undefined;
+    const releaseUnusedImport = async () => {
+      if (adapter && this.adapter === adapter && !adapter.activeRunId && this.nativeImportFirstTurn()) {
+        await this.closeAdapter().catch(() => {});
+      }
+    };
+    let importAuthority: (() => boolean) | void = undefined;
+    let importAuthorityExpired = false;
+    const canDispatchImport = () => {
+      if (importAuthority?.() === false) importAuthorityExpired = true;
+      return !importAuthorityExpired;
+    };
+    let replace: SessionFailure | undefined = reserved && reserved.reason !== "user_requested" ? reserved.reason : undefined;
+    try {
+      if (nativeFirstTurn || this.deps.importNativePending?.()) {
+        if (this.locked !== null) return null;
+        this.locked = message.item;
+        try { importAuthority = await this.deps.prepareImportedNative?.(message); }
+        finally { this.locked = null; }
+      }
+      if (codexFirstTurn && !importAuthority) throw new CommandError("unavailable");
+      if (!reserved) {
+        adapter = await this.ensureAdapter(undefined, undefined, false, importAuthority ? canDispatchImport : undefined);
+        if (!nativeFirstTurn) replace = adapter.rolloverReason?.(this.binding?.turns ?? 0) ?? (this.binding?.nearLimit ? "session_size" : undefined);
+        if (this.binding && adapter.activeAccount && this.billingAdapters.get(adapter)?.admission.mode !== "api_key") {
+          const account = await adapter.activeAccount().catch(() => { throw new CommandError("runtime_unavailable"); });
+          if (account !== this.binding.account) throw new CommandError("runtime_unavailable");
+        }
+        if (nativeFirstTurn && this.deps.activeAttachmentSender?.(message.from) === false) throw new CommandError("unavailable");
+        if (!canDispatchImport()) throw new CommandError("unavailable");
+      }
+    } catch (error) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      if (error instanceof NativeSessionMissing && !nativeFirstTurn) {
+        replace = error.reason;
+      } else {
+        const reason = error instanceof CommandError ? error.code : "runtime_unavailable";
+        if (reason === "not_readable" || reason === "busy") {
+          if (ctx) throw error;
+          this.folderRetry ??= setTimeout(() => {
+            this.folderRetry = undefined;
+            this.wake();
+          }, 2_000).unref();
+          return null;
+        }
+        const billingUnavailable = error instanceof RuntimeBillingUnavailable;
+        const failedImport = !billingUnavailable && (importedHandoff || (nativeFirstTurn && reason !== "unavailable"));
+        if (ctx) throw failedImport ? new CommandError("runtime_error") : error;
+        const head = store.item(this.thread, message.item);
+        const resultGen = head?.data.taskResultRuntimeGen;
+        if (head?.status === "pending" && typeof resultGen === "string") {
+          this.writer.write({ ...head, status: "cancelled", ts: this.deps.now() },
+            () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, head.item, "refused"));
+        } else if (billingUnavailable) {
+          this.refuseBilling(message.item, defaultNewId("run"));
+        } else this.refuse(message.item, failedImport ? "runtime_error" : reason);
+        return null;
+      }
+    }
+    if (this.closed || this.limit.held || this.locked !== null || this.adapter !== (adapter ?? null) ||
+        !this.deps.canDispatch() || adapter?.activeRunId) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      return null;
+    }
+    const latest = this.pendingQueue()[0];
+    if (ctx ? latest !== undefined : latest?.item !== message.item || dispatchState(latest) === "refused") {
+      if (codexFirstTurn) await releaseUnusedImport();
+      return null;
+    }
+    const base = latest ?? (() => {
+      const body = this.pendingBody(message, delivery, this.nextPosition());
+      return notAfter !== undefined ? { ...body, data: { ...body.data, notAfter } } : body;
+    })();
+    const deadline = readSendNotAfter(base.data) ?? notAfter;
+    if (isSendNotAfterExpired(deadline, this.deps.now())) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      if (ctx) throw new CommandError("expired");
+      this.expireQueued(base);
+      void this.dispatchNext(reopen);
+      return null;
+    }
+    const clientAttempt = base.data.clientTaskAttempt;
+    if (typeof clientAttempt === "string" && !this.deps.canDispatchTaskInput?.(clientAttempt)) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      this.writer.write({ ...base, status: "cancelled", ts: this.deps.now() });
+      void this.dispatchNext(reopen);
+      return null;
+    }
+    const resultGen = base.data.taskResultRuntimeGen;
+    const resultAttempt = base.data.taskResultAttempt;
+    if (typeof resultGen === "string" && (replace || adapter?.runtimeGen !== resultGen ||
+        typeof resultAttempt !== "string" || !this.deps.taskTools?.mayInject(resultAttempt, this.taskDeliverySession()))) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      this.writer.write({ ...base, status: "cancelled", ts: this.deps.now() },
+        () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, base.item, "refused"));
+      void this.dispatchNext(reopen);
+      return null;
+    }
+    const input = { ...prepared?.message, ...toInput(base) };
+    try {
+      this.checkMessageSize(base);
+      this.requireAttachmentAuthority(prepared, input.from);
+    } catch (error) {
+      if (codexFirstTurn) await releaseUnusedImport();
+      throw error;
+    }
+    const item = input.item;
+    const run = retry?.run ?? defaultNewId("run");
+    const accepted = { outcome: "accepted", disposition: "dispatched", item, run } as const;
+    const queued = { outcome: "accepted", disposition: "queued", item } as const;
+    const attempt = this.dispatching(base, run);
+    const handoff = { kind: "handoff", accepted, seed: attempt } as const;
+    const settle = (result: CommandDisposition) => ctx ? () => ctx.persist({ kind: "final", result }) : undefined;
+    const settings = reserved?.settings ?? this.runSettings();
+    const reserve = (reason: SessionFailure): SessionReplacement => {
+      const binding = this.binding ?? store.nativeSession(this.thread, this.info.runtime);
+      return {
+        generation: defaultNewId("gen"), runtime: this.info.runtime, reason,
+        ...(binding && { account: binding.account }), ...(settings && { settings }), turn: { item, run, attempted: false },
+      };
+    };
+    let replacement = reserved ?? (replace ? reserve(replace) : undefined);
+    let retryClosed = false;
+    let advanceAfterExpiry = false;
+    let expiredBeforeStart = false;
+    let startAttempted = false;
+    this.locked = item;
+    try {
+      this.writer.atomic(() => {
+        this.writer.write(attempt, ctx ? () => ctx.persist(handoff) : undefined);
+        if (replacement) store.setSessionReplacement(this.thread, replacement);
+      }, true);
+      const start = (target: RuntimeAdapter) => {
+        const recoveredContext = nativeFirstTurn || typeof resultGen === "string" || store.runtimeHandoff(this.thread) ? undefined
+          : sessionContext(store, this.writer, target, this.binding?.position ?? null);
+        if (recoveredContext !== undefined) {
+          const cursorUnverifiable = Boolean(this.binding?.position && !this.writer.verifies(this.binding.position));
+          const cache = evaluatePromptCache(this.info.runtime, this.binding, this.deps.now(), {
+            reusedSession: Boolean(this.binding?.initialized && hasPriorTurnActivity(this.binding) && !replacement),
+            replaced: Boolean(replacement),
+            cursorUnverifiable,
+          });
+          if (cache.status === "cold" || replacement) {
+            this.deps.log(
+              `context recovery thread=${this.thread} runtime=${this.info.runtime} cache=${cache.status}` +
+              `${cache.coldReason ? ` reason=${cache.coldReason}` : ""}` +
+              `${replacement ? ` replacement=${replacement.reason}` : ""}` +
+              `${cache.idleMs !== null ? ` idleMs=${cache.idleMs}` : ""}` +
+              ` bytes=${Buffer.byteLength(recoveredContext)}`,
+            );
+          }
+        }
+        const requireNativeReceipt = typeof resultGen !== "string" &&
+          (!!replacement || this.binding?.initialized === true || recoveredContext !== undefined);
+        startAttempted = true;
+        return this.startRun(target, {
+          run, trigger: delivery === "new" ? "user" : "queue", delivery, message: input,
+          ...(settings && { settings }), ...(requireNativeReceipt && { requireNativeReceipt }),
+          ...(recoveredContext && { recoveredContext }),
+          ...(importAuthority && { canDispatch: canDispatchImport }),
+        }).catch(() => null);
+      };
+      const replaceAndStart = async (intent: SessionReplacement): Promise<StartRunResult | null> => {
+        try {
+          await this.closeAdapter();
+          adapter = await this.ensureAdapter(undefined, intent);
+        } catch (error) {
+          const code = error instanceof RuntimeBillingUnavailable
+            ? "runtime_unavailable" : this.deps.scratchAvailable && error instanceof CommandError && error.code === "unavailable"
+            ? "unavailable" : "runtime_error";
+          return { ok: false, code } as const;
+        }
+        if (this.closed || !this.deps.canDispatch() || this.deps.activeAttachmentSender?.(input.from) === false) {
+          return { ok: false, code: "runtime_error" } as const;
+        }
+        if (isSendNotAfterExpired(deadline, this.deps.now())) {
+          expiredBeforeStart = true;
+          return null;
+        }
+        const binding = this.binding;
+        const started = {
+          ...intent, turn: { item, run, attempted: true },
+          ...(binding && { native: binding.native, state: binding.state, account: binding.account }),
+        };
+        store.durable(() => store.setSessionReplacement(this.thread, started));
+        return start(adapter);
+      };
+      let res = replacement ? await replaceAndStart(replacement) : await start(adapter!);
+      const failedSession = res && !res.ok && !replacement && !resultGen && !importedHandoff && !nativeFirstTurn
+        ? res.sessionFailure ?? (res.ambiguousResumeRejection ? this.rememberResumeRejection(item, settings ? settings.model : this.info.model) : undefined) : undefined;
+      if (failedSession && !replacement &&
+          !this.closed && this.deps.canDispatch() && !adapter?.activeRunId &&
+          store.item(this.thread, item)?.status === "running") {
+        replacement = reserve(failedSession);
+        store.durable(() => store.setSessionReplacement(this.thread, replacement!));
+        res = await replaceAndStart(replacement);
+      }
+      const current = store.item(this.thread, item)!;
+      const pendingClaudeReceipt = res?.ok && adapter?.runtime === "claude" && typeof resultGen === "string" ? resultGen : undefined;
+      if (res?.ok && adapter) {
+        this.track(adapter, res.done, item, pendingClaudeReceipt);
+        this.retain(prepared, run);
+      }
+      if (current.status === "completed") {
+        if (typeof resultGen === "string" && !pendingClaudeReceipt) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, "uncertain");
+        settle(accepted)?.();
+        return accepted;
+      }
+      if (typeof resultGen === "string") {
+        const refused = res !== null && !res.ok && res.failure?.class !== "transport_error";
+        this.writer.write({ ...current, status: "cancelled", ts: this.deps.now() },
+          () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, refused ? "refused" : "uncertain"));
+        retryClosed = true;
+        return null;
+      }
+      if (expiredBeforeStart) {
+        if (codexFirstTurn) await releaseUnusedImport();
+        if (ctx) {
+          this.expireQueued(current, settle({ outcome: "rejected", reason: "expired" }));
+          throw new CommandError("expired");
+        }
+        this.expireQueued(current);
+        advanceAfterExpiry = true;
+        return null;
+      }
+      if (res && !res.ok && res.failure?.class === "usage_limit" && !codexFirstTurn) {
+        const { dispatch: _dispatch, ...data } = current.data;
+        this.writer.atomic(() => {
+          this.limit.recordRun({
+            kind: "run", item: run, run, status: "failed", ts: this.deps.now(), data: { failure: res.failure },
+          }, adapter?.route ?? { provider: this.info.runtime, model: this.info.model, mode: effectiveMode(this.info.mode, "auto") });
+          this.writer.write({ ...current, status: "pending", data }, settle(queued));
+        });
+        return queued;
+      }
+      if (res && !res.ok && res.failure?.class !== "transport_error") {
+        if (res.code === "runtime_unavailable") {
+          if (codexFirstTurn) await releaseUnusedImport();
+          if (ctx) {
+            this.refuse(item, res.code, settle({ outcome: "rejected", reason: res.code }));
+            throw new CommandError(res.code);
+          }
+          this.refuseBilling(item, run);
+          return null;
+        }
+        if (ctx && this.deps.scratchAvailable && res.code === "unavailable") {
+          this.refuse(item, "unavailable", settle({ outcome: "rejected", reason: "unavailable", item }));
+          throw new CommandError("unavailable");
+        }
+        if (importedHandoff || nativeFirstTurn) {
+          if (codexFirstTurn) await releaseUnusedImport();
+          const limit = codexFirstTurn && res.failure?.class === "usage_limit" ? res.failure : undefined;
+          const reason = importAuthorityExpired ? "unavailable" : limit ? "limited" : "runtime_error";
+          const refuse = () => this.refuse(item, reason, ctx ? () => ctx.persist({ kind: "final", result: {
+            outcome: "rejected", reason, item, run,
+          } }) : undefined);
+          if (limit) this.writer.atomic(() => {
+            // No turn exists to continue after a first-dispatch quota refusal.
+            // Only the original signed item can retry the verified fork.
+            this.writer.write({ kind: "run", item: run, run, status: "failed",
+              ts: this.deps.now(), data: { failure: limit } });
+            refuse();
+          }, true);
+          else refuse();
+          if (ctx) throw new CommandError(reason);
+          return null;
+        }
+        if (res.code === "closed" && adapter) this.evict(adapter);
+        if (res.code === "closed" && reopen && !replacement) {
+          // Release the item and the command loop before opening a new adapter. Cancels can win.
+          this.writer.write({ ...base, ts: this.deps.now() }, settle(queued));
+          retryClosed = true;
+        } else {
+          const reason = res.failure?.class === "runtime_unavailable" ? "runtime_unavailable" : res.code;
+          this.refuse(item, reason, settle(queued), !!replacement);
+        }
+        return queued;
+      }
+      const uncertain = unknownDisposition(accepted);
+      this.markUnknown(current, run, settle(uncertain));
+      return uncertain;
+    } finally {
+      if (codexFirstTurn && !startAttempted) await releaseUnusedImport();
+      if (replacement && store.item(this.thread, item)?.status !== "running") {
+        // Once dispatch has settled, never leave a second automatic retry armed.
+        const generation = replacement.generation;
+        if (store.sessionReplacement(this.thread)?.generation === generation) {
+          store.durable(() => store.setSessionReplacement(this.thread, null));
+        }
+        if (this.replacement?.generation === generation) await this.closeAdapter().catch(() => {});
+      }
+      this.locked = null;
+      if (advanceAfterExpiry) void this.dispatchNext(reopen);
+      else if (retryClosed) void this.dispatchNext(false);
+    }
+  }
+
+  private rememberResumeRejection(item: string, requestedModel: string | null): SessionFailure | undefined {
+    const binding = this.binding;
+    const model = requestedModel ?? this.adapter?.route?.model;
+    if (!binding?.account || !model) return;
+    const prior = binding.rejected;
+    this.binding = { ...binding, rejected: { model, item } };
+    this.saveBinding(this.binding);
+    if (prior && (prior.item === item || prior.model !== model) &&
+        this.deps.store.comparableSessionHealthy(this.thread, this.info.runtime, binding.account, model, this.deps.now() - 3_600_000)) {
+      return "resume_failed";
+    }
+  }
+
+  private refuseBilling(item: string, run: string): void {
+    this.writer.atomic(() => {
+      this.writer.write({ kind: "run", item: run, run, status: "failed", ts: this.deps.now(), data: { failure: billingFailure } });
+      this.refuse(item, "runtime_unavailable", undefined, true);
+    }, true);
+  }
+
+  /** Definitive pre-dispatch refusal: editable pending again, queue paused until an explicit retry. */
+  private refuse(item: string, reason: string, commit?: () => void, restart = false): void {
+    const current = this.deps.store.item(this.thread, item);
+    if (!current || (current.status !== "pending" && current.status !== "running")) return;
+    const dispatch = { state: "refused", reason: resultReason(reason), at: this.deps.now(),
+      ...(restart && { action: "session_restart" }) };
+    this.writer.write({ ...current, ts: this.deps.now(), status: "pending", data: { ...current.data, dispatch } }, () => {
+      if (this.deps.store.sessionReplacement(this.thread)?.turn?.item === item) {
+        this.deps.store.setSessionReplacement(this.thread, null);
+      }
+      commit?.();
+    });
+    this.deps.log(`dispatch refused thread=${this.thread} item=${item} reason=${reason}`);
+  }
+
+  /** The runtime may or may not have the message: lock it as delivery-unknown (never re-sent automatically). */
+  private markUnknown(body: RecordBody, run?: string, commit?: () => void): void {
+    if (body.status !== "running") return;
+    const prev = body.data.dispatch as Record<string, unknown> | undefined;
+    this.writer.write({
+      ...body, ts: this.deps.now(), status: "waiting",
+      data: { ...body.data, dispatch: { ...prev, state: "unknown", ...(run ? { run } : {}), at: this.deps.now() } },
+    }, commit);
+    this.deps.log(`delivery unknown thread=${this.thread} item=${body.item}`);
+  }
+
+  private track(adapter: RuntimeAdapter, done: Promise<RunOutcome>, item?: string, resultGen?: string): void {
+    const run = adapter.activeRunId;
+    if (run) this.doneByRun.set(run, done);
+    this.taskEndpoint?.refresh();
+    clearInterval(this.heartbeat);
+    if (run && this.deps.heartbeatMs > 0) {
+      this.heartbeat = setInterval(() => {
+        if (this.outputRevoked || this.adapter !== adapter || adapter.isClosed || adapter.activeRunId !== run) return;
+        this.deps.frame(this.thread, { kind: "heartbeat", run, state: "running" });
+      }, this.deps.heartbeatMs);
+    }
+    void done.then((outcome) => {
+      if (resultGen && item) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, "uncertain");
+      if (run) this.doneByRun.delete(run);
+      this.interruptedRecallRuns.delete(outcome.run);
+      this.mcpSession?.cancel(outcome.run);
+      if (this.taskSession?.run === outcome.run) this.taskSession.cancel.abort("turn_ended");
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+      if (this.outputRevoked || this.deps.canWrite?.() === false) return;
+      const msg = item ? this.deps.store.item(this.thread, item) : null;
+      if (msg && msg.status === "running" && this.locked !== item) this.markUnknown(msg);
+      this.deps.taskRun?.(outcome.run, adapter.runtimeGen, outcome);
+      this.deps.workspaceRun?.();
+      this.deps.log(`run ended thread=${this.thread} run=${outcome.run} status=${outcome.status}`);
+      void this.dispatchNext();
+    });
+  }
+
+  async setPermissionMode(requested: PermissionMode, ctx: CommandContext, authorize: () => void) {
+    const header = this.deps.store.item(this.thread, "itm_thread");
+    if (!header || this.closed || this.deps.canWrite?.() === false) {
+      throw new CommandError("busy");
+    }
+    if (this.info.runtime !== "claude" || header.data.parent) throw new CommandError("unsupported_setting");
+    const cap = this.deps.openAdapter.permissionModeCap?.(this.info.runtime);
+    if (!cap) throw new CommandError("unsupported_setting");
+    const adapter = this.adapter;
+    const canLiveSwitch = !!(adapter && !adapter.isClosed && adapter.setPermissionMode &&
+      !this.opening && !this.locked && !this.closingIdleAdapter && !this.fetchingQueued &&
+      !this.limit.resuming && !this.limit.held);
+    const hasPending = PENDING_KINDS.some(kind => this.deps.store.items(this.thread, kind, "waiting").length);
+    if (!canLiveSwitch && (this.workspaceBusy || hasPending)) {
+      throw new CommandError("busy");
+    }
+    const mode = normalizePermissionMode(effectiveMode(requested, cap))!;
+    const result = { outcome: "accepted", disposition: "applied", permissions: { mode } } as const;
+    // Authorize BEFORE mutating any adapter state or returning an accepted no-op.
+    authorize();
+    if (this.info.mode === mode) return result;
+    const previousMode = normalizePermissionMode(this.info.mode) ?? "read_only";
+    this.locked = ctx.id;
+    let liveSwitched = false;
+    try {
+      if (canLiveSwitch && adapter?.setPermissionMode) {
+        const applied = await adapter.setPermissionMode(mode);
+        if (!applied.ok) {
+          throw new CommandError(applied.code === "busy" ? "busy" : "unavailable", applied.message);
+        }
+        liveSwitched = true;
+      } else if (adapter) {
+        await this.closeNativeAdapter(adapter);
+        this.evict(adapter);
+      }
+      if (this.closed || this.deps.canWrite?.() === false || (liveSwitched && (this.adapter !== adapter || adapter?.isClosed))) {
+        throw new CommandError("busy");
+      }
+      // Re-verify authorization AFTER any await before writing/persisting the mode switch.
+      authorize();
+      this.writer.write({ ...header, ts: this.deps.now(), data: { ...header.data, mode } }, () => {
+        this.deps.store.setPermissionMode(this.thread, mode);
+        ctx.persist({ kind: "final", result });
+      });
+      this.info.mode = mode;
+      liveSwitched = false;
+    } catch (error) {
+      if (liveSwitched && adapter && !adapter.isClosed) {
+        let rolledBack = false;
+        if (!this.closed && this.adapter === adapter && adapter.setPermissionMode) {
+          try {
+            const reverted = await adapter.setPermissionMode(previousMode);
+            rolledBack = reverted.ok;
+          } catch {
+            rolledBack = false;
+          }
+        }
+        if (!rolledBack) {
+          await this.closeNativeAdapter(adapter).catch(() => {});
+          this.evict(adapter);
+        }
+      }
+      throw error;
+    } finally {
+      if (this.locked === ctx.id) this.locked = null;
+      void this.dispatchNext();
+    }
+    return result;
+  }
+
+  get projectRuntimeBusy(): boolean {
+    return this.activeRun !== null || !!(this.opening || this.locked || this.fetchingQueued || this.limit.resuming || this.doneByRun.size);
+  }
+
+  get workspaceBusy(): boolean {
+    return this.projectRuntimeBusy || this.closingIdleAdapter || this.limit.held;
+  }
+
+  async closeIdleWorkspaceAdapter(): Promise<void> {
+    if (this.workspaceBusy) throw new CommandError("busy");
+    const adapter = this.adapter;
+    if (adapter) {
+      this.closingIdleAdapter = true;
+      try {
+        await this.closeNativeAdapter(adapter);
+        this.evict(adapter);
+      } finally {
+        this.closingIdleAdapter = false;
+      }
+    }
+  }
+
+  async close({ revokeOutput = false, terminateEnrollment = false } = {}): Promise<void> {
+    this.outputRevoked ||= revokeOutput;
+    if (revokeOutput) this.writer.retire();
+    this.closed = true;
+    this.closeTaskMcp();
+    this.limit.close();
+    clearTimeout(this.folderRetry);
+    clearInterval(this.heartbeat);
+    const adapter = this.adapter ?? (this.opening ? await this.opening.catch(() => null) : null);
+    this.closeManagedMcp();
+    this.closeSecretMcp();
+    this.closeArtifactMcp();
+    this.closeRetiredSecretMcp();
+    if (adapter) {
+      this.expireMcpSessionRules(adapter.runtimeGen);
+      await this.closeNativeAdapter(adapter, terminateEnrollment);
+    }
+    await this.limit.settled();
+    await Promise.allSettled([...this.attachmentInputs].map(input => input.release()));
+  }
+}
+
+function unknownDisposition(ref: { item?: string; run?: string }): Extract<ApplyResult, { outcome: "indeterminate" }> {
+  return {
+    outcome: "indeterminate", reason: "delivery_unknown",
+    ...(ref.item && { item: ref.item }), ...(ref.run && { run: ref.run }),
+  };
+}
+
+function queuePosition(body: RecordBody): number {
+  const q = body.data.queue as { position?: unknown } | undefined;
+  return typeof q?.position === "number" ? q.position : 0;
+}
+
+function toInput(body: RecordBody): UserInput {
+  const d = body.data;
+  const via = readMessageVia(d.via);
+  return {
+    item: body.item,
+    text: String(d.text ?? ""),
+    origin: d.origin === "agent" ? "agent" : "user",
+    from: String(d.from ?? ""),
+    ...(Array.isArray(d.attachments) ? { attachments: d.attachments as UserInput["attachments"] & object } : {}),
+    ...(Array.isArray(d.refs) ? { refs: d.refs as { ref: string }[] } : {}),
+    ...(via ? { via } : {}),
+  };
+}
+
+export type { BosunMode };

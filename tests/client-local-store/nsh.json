@@ -1,0 +1,12 @@
+{
+  "name": "Bosun Local Store Smoke Test",
+  "id": "dev.bosun.local-store-smoke",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.6.1, <0.7",
+  "rust": ["../../apps/client/ext/local-store", "../../apps/client/ext/editor"],
+  "capabilities": {
+    "process": { "env": ["BOSUN_LOCAL_STORE_TEST_DIR", "BOSUN_LOCAL_STORE_TEST_URL"] },
+    "network": { "hosts": ["127.0.0.1"] }
+  }
+}

@@ -1,0 +1,205 @@
+// 限制 on live data (Usage-Limits board): per runtime, per window, one bar per reported account.
+// Each window is a block on the panel: its name and the remaining share on the left, a labelled
+// bar per account on the right, hairline dividers, no cards. A machine whose figures are missing says
+// so in one line in the same rhythm.
+import { computed, effect, Text, View } from "nsh";
+import { USAGE_STALE_MS } from "@bosun/identity";
+import { pct, windowLabel } from "../../data/limits";
+import { quotaGapMessage } from "../../data/loading-copy";
+import { resetText } from "../settings/machine-model";
+import { quotaUpdatedText } from "../../data/status";
+import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
+import { accountNumbers, quotaGroups, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
+import { SERIES } from "../../data/usageModel";
+import type { Store } from "../../store";
+import type { FishToken } from "../charts/fish/palette";
+import { fishColor } from "../charts/fish/style";
+import { runtimeToken } from "../charts/fish/runtimes";
+import { Button } from "../kit";
+import { createLoadPhase, SkeletonBar, SkeletonRows } from "../loadState";
+import { measured } from "../measure";
+import { notices, pace } from "./quotaPace";
+
+const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
+
+function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number }) {
+  const limit = () => props.row.limit;
+  const balance = () => {
+    const { remaining, limited } = limit();
+    const left = remaining === null ? "剩余未知" : `剩余 ${pct(remaining)}`;
+    return limited ? `已达上限 · ${left}` : left;
+  };
+  const reset = () => {
+    const at = limit().resetAt;
+    return at === null ? "重置时间未知" : resetText(at, props.now());
+  };
+  const low = () => limit().limited || (limit().remaining !== null && limit().remaining! < 0.15);
+  // The board has no observation line; one appears only when the figure is old or its age is unknown.
+  const stale = () => limit().observedAt == null || props.now() - limit().observedAt! > USAGE_STALE_MS;
+  const fillPct = () => Math.round(Math.max(0, Math.min(1, limit().remaining ?? 0)) * 100);
+  const paceRatio = () => pace(limit(), props.now());
+  return (
+    <View testID={props.row.key.startsWith("machine:") ? `quota-window:${props.row.window}` : `quota-account:${props.row.key}:${props.row.window}`} class="gap-2">
+      <View class="flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <Text class="min-w-0 shrink text-sm text-subtitle">{props.row.label}</Text>
+        <Text class={`shrink-0 text-sm ${low() ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>
+          {`${balance()} · ${reset()}`}
+        </Text>
+      </View>
+      <If when={limit().remaining !== null}>
+        <View ref={measured(`desk:live-quota-track:${props.row.window}`)} role="progressbar" accessibilityLabel={`${windowLabel(limit().window)} · ${balance()}`} class="relative h-2">
+          <View class="h-2 w-full overflow-hidden rounded-full bg-fill-weak">
+            <View ref={measured(`desk:live-quota-fill:${props.row.window}`)} class="h-2 rounded-full" style={{ backgroundColor: fishColor(props.token), width: `${fillPct()}%` }} />
+          </View>
+          <If when={paceRatio() !== null}>
+            <View ref={measured(`desk:live-quota-pace:${props.row.window}`)} testID={`quota-pace:${limit().window}`} class="absolute h-4 w-0.5 rounded-[1px] bg-title"
+              style={{ left: `${Math.round((paceRatio() ?? 0) * 100)}%`, marginLeft: (paceRatio() ?? 0) >= 0.98 ? -2 : 0, top: -4 }} />
+          </If>
+        </View>
+      </If>
+      <If when={stale()}><Text class="text-xs text-description">{quotaUpdatedText(limit().observedAt, props.now())}</Text></If>
+    </View>
+  );
+}
+
+/** One window of the runtime: its name and the mean remaining share on the left, a bar per account on the right. */
+function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => number; first: boolean }) {
+  const label = () => windowLabel(props.block.key as Parameters<typeof windowLabel>[0]);
+  return (
+    <View class="flex-row flex-wrap gap-x-8 gap-y-4 py-5" classList={{ "border-t border-hairline": !props.first }}>
+      <View class="w-[200px] max-w-full shrink-0 gap-0.5 px-1">
+        <Text class="text-sm font-semibold text-title">{label()}</Text>
+        <If when={props.block.remaining !== null}>
+          <View class="flex-row items-baseline gap-1.5">
+            <Text class="text-[32px] font-semibold leading-10 text-title" style={num}>{pct(props.block.remaining ?? 0)}</Text>
+            <Text class="text-xs text-description">剩余</Text>
+          </View>
+        </If>
+        <If when={props.block.limited}><Text testID={`quota-limited:${props.block.key}`} class="text-xs font-semibold text-warning-fg">有账号已达上限</Text></If>
+      </View>
+      <View class="min-w-0 flex-1 justify-center gap-3.5">
+        <Each of={props.block.bars} key={(r) => `${r.key}:${r.window}`}>
+          {(r) => <QuotaBar row={r()} token={props.token} now={props.now} />}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+export function LiveQuotaTab(props: { store: Store; account: () => string | null }) {
+  const store = props.store;
+  const limits = store.limits;
+  // Opening the Usage limits view triggers a live quota probe only when an online logged-in runtime lacks current quota.
+  let autoTriggered = false;
+  effect(() => {
+    if (store.connection() !== "connected") {
+      autoTriggered = false;
+      return;
+    }
+    if (!autoTriggered && hasMissingLiveQuota(store.machines(), limits.source.now())) {
+      autoTriggered = true;
+      void store.refreshQuota();
+    }
+  });
+  // The store's clock ticks while this tab is open. Also take the current time when a report
+  // arrives between ticks, so a just-observed window can be shown immediately.
+  const now = () => {
+    limits.now();
+    return limits.source.now();
+  };
+  const machines = computed(() => usageQuota(store.machines(), store.connection(), {
+    machineId: limits.usageMachine(),
+    runtime: limits.usageRuntime(),
+    account: props.account(),
+  }, now()));
+  const numbers = computed(() => accountNumbers(store.machines()));
+  const groups = computed(() => quotaGroups(machines(), SERIES.map(row => row.runtime), numbers()));
+  const paced = () => groups().some(group => group.windows.some(row => row.bars.some(bar => pace(bar.limit, now()) !== null)));
+  const line = "text-sm text-description";
+  const unreachable = () => machines().filter(machine => machine.state !== "reported");
+  const refresh = () => store.quotaRefresh();
+  const discoveryPhase = createLoadPhase(() => store.discoveryPending() && machines().some(m => m.state === "inventory_unknown"));
+  const showQuotaSkeleton = () => refresh().loading && (refresh().phase === "loading" || refresh().phase === "slow");
+  const retryQuota = () => {
+    limits.refreshUsage();
+    void store.refreshQuota({ manual: true });
+  };
+  return (
+    <View testID="usage-limits" class="gap-8">
+      <If when={paced()}>
+        <View class="flex-row items-center gap-2">
+          <View class="h-3.5 w-0.5 shrink-0 rounded-[1px] bg-title" />
+          <Text class="min-w-0 flex-1 text-sm text-description">竖线表示按时间均匀使用时，此刻应剩余的位置。条在竖线右边说明用得比节奏慢。</Text>
+        </View>
+      </If>
+      <If when={showQuotaSkeleton() && groups().every(g => g.windows.length === 0)}>
+        <SkeletonRows
+          testID="quota-loading"
+          rows={3}
+          label="正在获取额度…"
+          slow={refresh().phase === "slow"}
+          slowText="正在等待机器返回额度，已超过 10 秒…"
+        />
+      </If>
+      <Each of={groups()} key={group => group.runtime}>
+        {group => (
+          <View testID={`quota-runtime:${group().runtime}`} class="gap-1">
+            <View class="flex-row flex-wrap items-center gap-2 px-1">
+              <View class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: fishColor(runtimeToken(group().runtime)) }} />
+              <Text class="text-[15px] font-semibold leading-5 text-title">{group().runtime}</Text>
+              <If when={group().accounts > 0}>
+                <Text class="text-[13px] text-description">
+                  {group().shared ? `${group().machines.length} 台机器共用 ${group().accounts} 个账号` : `${group().accounts} 个账号`}
+                </Text>
+              </If>
+            </View>
+            <Each of={group().windows} key={row => row.key}>
+              {(row, index) => <WindowBlock block={row()} token={runtimeToken(group().runtime)} now={now} first={index() === 0} />}
+            </Each>
+            <Each of={group().gaps} key={entry => entry.machine}>
+              {entry => {
+                const gap = () => quotaGapMessage(entry().state, refresh(), now());
+                return (
+                  <View testID={`quota-gap:${group().runtime}:${entry().machine}`} class="flex-row flex-wrap items-center gap-2 px-1 py-2">
+                    <Text class={line}>{entry().machine}</Text>
+                    <If when={gap().loading && showQuotaSkeleton()}>
+                      <SkeletonBar testID={`quota-gap-skeleton:${group().runtime}:${entry().machine}`} width={96} height={8} />
+                    </If>
+                    <Text class={gap().retryable && refresh().error ? "text-sm text-danger" : line}>{gap().text}</Text>
+                    <If when={gap().retryable && store.connection() === "connected"}>
+                      <Button
+                        testID={`quota-retry:${group().runtime}:${entry().machine}`}
+                        label="重试"
+                        compact
+                        variant="secondary"
+                        disabled={refresh().loading}
+                        onPress={retryQuota}
+                      />
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        )}
+      </Each>
+      <Each of={unreachable()} key={machine => machine.id}>
+        {machine => (
+          <View testID={`quota-machine:${machine().id}`} class="flex-row flex-wrap items-center gap-2 px-1">
+            <Text class="text-[15px] font-semibold leading-5 text-title">{machine().name}</Text>
+            <Text class={line}>
+              {machine().state === "inventory_unknown" && discoveryPhase() !== "idle"
+                ? discoveryPhase() === "slow" ? "正在等待机器同步运行时清单，已超过 10 秒…" : "正在读取运行时清单…"
+                : notices[machine().state]}
+            </Text>
+          </View>
+        )}
+      </Each>
+      <If when={machines().length === 0}>
+        <Text class="text-sm text-description">
+          {store.connection() === "connected" ? "尚无可查看的机器" : "未连接，当前额度不可用"}
+        </Text>
+      </If>
+    </View>
+  );
+}

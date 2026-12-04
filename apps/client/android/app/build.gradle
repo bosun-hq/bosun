@@ -1,0 +1,181 @@
+import com.android.build.api.instrumentation.AsmClassVisitorFactory
+import com.android.build.api.instrumentation.ClassContext
+import com.android.build.api.instrumentation.ClassData
+import com.android.build.api.instrumentation.InstrumentationParameters
+import com.android.build.api.instrumentation.InstrumentationScope
+import groovy.json.JsonSlurper
+import groovy.transform.CompileStatic
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+import org.objectweb.asm.tree.MethodNode
+
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+// Firebase Common has no opt-out for its SDK heartbeat data. Keep the SDK's
+// operational Tasks and component graph intact while disabling collection and
+// both registration exports before the class is packaged in the app.
+@CompileStatic
+abstract class NoFirebaseHeartbeat implements AsmClassVisitorFactory<InstrumentationParameters.None> {
+    static final String TARGET = 'com.google.firebase.heartbeatinfo.DefaultHeartBeatController'
+    static final String TASK = 'Lcom/google/android/gms/tasks/Task;'
+    static final String HEARTBEAT = 'com/google/firebase/heartbeatinfo/HeartBeatInfo$HeartBeat'
+
+    @Override
+    boolean isInstrumentable(ClassData data) {
+        return data.className == TARGET
+    }
+
+    @Override
+    ClassVisitor createClassVisitor(ClassContext context, ClassVisitor next) {
+        return new HeartbeatVisitor(next)
+    }
+
+    @CompileStatic
+    static final class HeartbeatVisitor extends ClassVisitor {
+        private final Set<String> missing = ['registerHeartBeat', 'getHeartBeatsHeader', 'getHeartBeatCode'] as Set<String>
+
+        HeartbeatVisitor(ClassVisitor next) {
+            super(Opcodes.ASM9, next)
+        }
+
+        @Override
+        MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+            MethodVisitor next = super.visitMethod(access, name, descriptor, signature, exceptions)
+            boolean returnsCode = name == 'getHeartBeatCode'
+            if (!returnsCode && name != 'registerHeartBeat' && name != 'getHeartBeatsHeader') return next
+            String expected = returnsCode ? '(Ljava/lang/String;)L' + HEARTBEAT + ';' : '()' + TASK
+            int unsupported = Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE | Opcodes.ACC_ABSTRACT
+            if (next == null || !missing.remove(name) || descriptor != expected || (access & unsupported) != 0 ||
+                    (access & Opcodes.ACC_PUBLIC) == 0) {
+                throw new GradleException('Firebase Common heartbeat API changed')
+            }
+            return new MethodNode(Opcodes.ASM9, access, name, descriptor, signature, exceptions) {
+                @Override
+                void visitEnd() {
+                    instructions.clear()
+                    tryCatchBlocks.clear()
+                    localVariables?.clear()
+                    visibleLocalVariableAnnotations?.clear()
+                    invisibleLocalVariableAnnotations?.clear()
+                    if (returnsCode) {
+                        visitFieldInsn(Opcodes.GETSTATIC, HEARTBEAT, 'NONE', 'L' + HEARTBEAT + ';')
+                    } else {
+                        if (name == 'getHeartBeatsHeader') visitLdcInsn('')
+                        else visitInsn(Opcodes.ACONST_NULL)
+                        visitMethodInsn(Opcodes.INVOKESTATIC, 'com/google/android/gms/tasks/Tasks', 'forResult',
+                                '(Ljava/lang/Object;)' + TASK, false)
+                    }
+                    visitInsn(Opcodes.ARETURN)
+                    visitMaxs(1, returnsCode ? 2 : 1)
+                    accept(next)
+                }
+            }
+        }
+
+        @Override
+        void visitEnd() {
+            if (!missing.isEmpty()) throw new GradleException('Firebase Common heartbeat API changed')
+            super.visitEnd()
+        }
+    }
+}
+
+def metadata = new JsonSlurper().parse(rootProject.file('../nsh.json'))
+def androidInputs = providers.environmentVariable('BOSUN_ANDROID_INPUTS').orNull
+if (!androidInputs) {
+    throw new GradleException('Set BOSUN_ANDROID_INPUTS by running scripts/package-android.sh')
+}
+layout.buildDirectory.set(file("${androidInputs}/build"))
+
+def keystore = providers.environmentVariable('BOSUN_ANDROID_KEYSTORE_FILE').orNull
+def firebaseConfig = providers.environmentVariable('BOSUN_ANDROID_FIREBASE_CONFIG').orNull
+def firebase = null
+if (firebaseConfig) {
+    try {
+        firebase = new JsonSlurper().parseText(firebaseConfig)
+    } catch (Exception ignored) {
+        throw new GradleException('Invalid Android Firebase client configuration')
+    }
+    if (!(firebase instanceof Map) || firebase.keySet() != (['applicationId', 'apiKey', 'projectId', 'gcmSenderId'] as Set) ||
+            !(firebase.gcmSenderId instanceof String && firebase.gcmSenderId ==~ /[0-9]{1,20}/) ||
+            !(firebase.applicationId instanceof String && firebase.applicationId ==~ /1:[0-9]{1,20}:android:[a-f0-9]{8,64}/ &&
+                    firebase.applicationId.startsWith("1:${firebase.gcmSenderId}:android:")) ||
+            !(firebase.apiKey instanceof String && firebase.apiKey ==~ /[A-Za-z0-9_-]{20,128}/) ||
+            !(firebase.projectId instanceof String && firebase.projectId ==~ /[a-z][a-z0-9-]{4,29}/)) {
+        throw new GradleException('Invalid Android Firebase client configuration')
+    }
+}
+
+android {
+    namespace 'dev.bosun.client'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.bosun.client'
+        minSdk 26
+        targetSdk metadata.android.targetSdk
+        versionCode = providers.environmentVariable('BOSUN_ANDROID_VERSION_CODE').orElse(metadata.build.toString()).get().toInteger()
+        versionName metadata.version
+        ndk { abiFilters 'arm64-v8a' }
+        if (firebase != null) {
+            resValue 'string', 'google_app_id', firebase.applicationId
+            resValue 'string', 'google_api_key', firebase.apiKey
+            resValue 'string', 'project_id', firebase.projectId
+            resValue 'string', 'gcm_defaultSenderId', firebase.gcmSenderId
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDir rootProject.file('native/src/main/java')
+            java.srcDir file("${androidInputs}/java")
+            assets.srcDir file("${androidInputs}/assets")
+            jniLibs.srcDir file("${androidInputs}/jni")
+            res.srcDir file("${androidInputs}/res")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    signingConfigs {
+        if (keystore) {
+            upload {
+                storeFile file(keystore)
+                storePassword providers.environmentVariable('BOSUN_ANDROID_KEYSTORE_PASSWORD').get()
+                keyAlias providers.environmentVariable('BOSUN_ANDROID_KEY_ALIAS').get()
+                keyPassword providers.environmentVariable('BOSUN_ANDROID_KEY_PASSWORD').get()
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.dev'
+        }
+        release {
+            minifyEnabled false // JNI looks up the host and NSH bridge classes by name.
+            if (keystore) signingConfig signingConfigs.upload
+        }
+    }
+}
+
+dependencies {
+    implementation 'com.google.firebase:firebase-messaging:25.0.2'
+    implementation('com.google.firebase:firebase-common:22.0.1') {
+        version { strictly '22.0.1' }
+    }
+    implementation 'com.google.android.gms:play-services-tasks:18.4.0'
+    implementation 'com.google.android.gms:play-services-basement:18.9.0'
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.instrumentation.transformClassesWith(NoFirebaseHeartbeat, InstrumentationScope.ALL) { }
+    }
+}

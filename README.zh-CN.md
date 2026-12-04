@@ -1,0 +1,68 @@
+<p align="center"><img src="assets/brand/app-icon-macos.svg" alt="Bosun 标志" width="80" height="80"></p>
+
+# Bosun
+
+[English](README.md) | **简体中文**
+
+Bosun 是一款连接自己机器上编码 Agent 的原生客户端。在 Mac 或 Linux 机器上运行 Claude Code、Codex 或 DSH，用 macOS、Linux、iOS 或 Android 设备继续同一段对话并审批操作。
+
+**从[安装指南](docs/packaging.md)或 [Linux 服务器指南](docs/linux-client.md#headless-servers)开始。** 在常用设备上安装客户端，在每台运行 Agent 的机器上安装守护进程。
+
+## 架构
+
+| 组件 | 职责 |
+| --- | --- |
+| [原生客户端](apps/client/README.md) | 在桌面和移动设备上聊天、审批、查看文件与历史 |
+| [`bosund`](apps/bosund) 和 `bosun` CLI | 运行本机 Agent、管理项目和配对机器 |
+| [账号服务](apps/account/README.md) | 处理登录和设备注册，保存加密的历史记录和附件 |
+| [实时中继](deploy/relay/README.md) | 通过 WebSocket 在已注册设备之间转发密文 |
+| [推送网关](apps/push/README.md) | 向移动设备发送通知 |
+
+## 功能
+
+- **跨机器工作。** 在已配对的机器上选择项目和 Agent。在任意已注册客户端继续对话，Agent 仍在选定的机器上运行。
+- **在自己的设备上审批。** 审批由客户端设备签名。委派任务同时受调用方权限和目标机器设置限制。
+- **加密同步对话和文件。** 消息、工具输出、附件和审批内容端到端加密。服务处理路由和账号元数据。[威胁模型](docs/threat-model.md)说明服务和设备各自能看到的信息。
+- **自托管。** 可以自行部署[账号服务](apps/account/README.md)和[实时中继](deploy/relay/README.md)。需要移动端通知时，参阅[推送网关指南](apps/push/README.md)。
+
+## 安装
+
+1. 为常用设备安装客户端。已发布的安装包见 [GitHub Releases](https://github.com/bosun-hq/bosun/releases)，从源码构建见[打包指南](docs/packaging.md)。
+2. 在运行 Agent 的机器上安装支持的运行时并登录，然后安装 [Bosun 守护进程](docs/packaging.md#daemon-artifact)。
+3. 登录客户端，在 Agent 所在机器上执行 `bosun join`，然后在客户端的**连接机器**入口批准配对。在机器上运行 `bosun status` 可以查看守护进程和检测到的运行时。
+
+无桌面环境的 Linux 服务器可以通过 SSH 按[服务器配对指南](docs/linux-client.md#headless-servers)操作。
+
+## 本地开发
+
+安装 Bun 1.4.3，在仓库根目录运行以下命令。
+
+```sh
+bun install --frozen-lockfile
+bun test
+bun run typecheck
+```
+
+原生客户端使用 NSH 0.6.1。在 macOS 安装平台依赖后，可以从仓库根目录运行 `nsh run apps/client`。其他平台的依赖和原生测试命令见[客户端开发指南](apps/client/README.md)。[NSH 源码与许可证](https://github.com/longbridge/nsh/blob/v0.6.1/README.md#license)。
+
+## 发布
+
+[GitHub Actions CI](.github/workflows/ci.yml) 在 GitHub 托管 runner 上运行检查。推送 `vMAJOR.MINOR.PATCH` tag 并通过校验后，[发布工作流](.github/workflows/release.yml)会构建 macOS ZIP、Linux DEB 和 tarball、签名后的 iOS IPA 与 Android AAB，以及 macOS 和 Linux 守护进程归档。
+
+iOS job 会把签名的 IPA 上传到 TestFlight。Google Play 内测由单独的手动工作流上传 tag 构建生成的 AAB。打 tag 前需要在发布环境配置 `BOSUN_PRODUCTION_RELAY_URL`。具体配置和产物见[发布指南](docs/packaging.md#tag-release-candidates)。
+
+[服务端镜像工作流](.github/workflows/relay-image.yml)发布 Linux amd64 和 arm64 镜像 `ghcr.io/bosun-hq/bosun-relay` 与 `ghcr.io/bosun-hq/bosun-account`。在 `bosun-hq/bosun` 推送 `relay-vMAJOR.MINOR.PATCH` tag，或从该仓库的 `main` 手动运行工作流。首次发布涉及包可见性设置，见 [GHCR 发布说明](deploy/relay/README.md#publish-the-images)。
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [打包与安装](docs/packaging.md) | 构建、签名、安装和升级 Bosun |
+| [原生客户端](apps/client/README.md)和 [Linux 指南](docs/linux-client.md) | 客户端开发、原生测试和 Linux 配对 |
+| [账号服务](apps/account/README.md)和[中继服务](deploy/relay/README.md) | 自托管服务的部署与运维 |
+| [协议](docs/protocol.md)和[威胁模型](docs/threat-model.md) | 加密、设备信任和服务可见的数据 |
+| [贡献指南](CONTRIBUTING.md) | 报告问题和提交改动 |
+
+## 许可证
+
+Bosun 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅第 3 版，`AGPL-3.0-only`）。第三方组件保留各自的许可证条款。参见[客户端第三方声明](apps/client/assets/licenses/)和 [BIP-39 词表声明](packages/identity/src/bip39-english.LICENSE)。

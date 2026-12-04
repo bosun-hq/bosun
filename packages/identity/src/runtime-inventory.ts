@@ -1,0 +1,123 @@
+// BOS-303's machine runtime summary inside the encrypted §11.5 discovery body.
+export const RUNTIME_IDS = ["claude", "codex", "dsh"] as const;
+export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
+export const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ModelEffort = typeof MODEL_EFFORTS[number];
+
+export interface RuntimeModel {
+  id: string;
+  label: string;
+  description?: string;
+  default?: boolean;
+  efforts?: ModelEffort[];
+  defaultEffort?: ModelEffort;
+  fast?: boolean;
+}
+
+const NO_RESET_MAX_AGE_MS = 15 * 60_000;
+
+export interface RuntimeLimitSummary {
+  window: typeof LIMIT_WINDOWS[number];
+  remaining: number | null;
+  resetAt: number | null;
+  /** Expire a measurement even when the runtime gave no reset time. */
+  observedAt?: number;
+  limited: boolean;
+}
+
+export interface RuntimeSummary {
+  id: typeof RUNTIME_IDS[number];
+  version: string | null;
+  login: "logged_in" | "logged_out" | "unknown";
+  accountCount: number | null;
+  /** Result of the local availability probe, when the machine reports it. */
+  healthy?: boolean;
+  /** The daemon's DSH launch settings. Older reports may omit them. */
+  privacy?: { sessionLogUpload?: boolean; telemetry?: boolean };
+  /** Windows observed for this runtime's active account on this machine. */
+  limits: RuntimeLimitSummary[];
+  models?: RuntimeModel[];
+}
+
+/** The local probe can fall back to arbitrary CLI output. Publish only version numbers. */
+export function runtimeVersion(value: unknown): string | null {
+  return typeof value === "string" && /^\d{1,8}\.\d{1,8}(?:\.\d{1,8})?(?:-(?:alpha|beta|rc|dev|canary)(?:\.?\d{1,8}(?:\.\d{1,8}){0,4})?)?$/.test(value)
+    ? value : null;
+}
+
+export function runtimeLimitIsCurrent(limit: Pick<RuntimeLimitSummary, "resetAt" | "observedAt">, now: number): boolean {
+  if (limit.resetAt !== null) return Number.isSafeInteger(limit.resetAt) && limit.resetAt > now && limit.resetAt <= 8.64e15;
+  const at = limit.observedAt;
+  return typeof at === "number" && Number.isSafeInteger(at) && at > 0 && now >= at && now - at < NO_RESET_MAX_AGE_MS;
+}
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 32) return undefined;
+  const models: RuntimeModel[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const row = object(entry);
+    if (!row) return undefined;
+    const { id, label, description, default: isDefault, efforts, defaultEffort, fast } = row;
+    if (typeof id !== "string" || !id || seen.has(id) ||
+        typeof label !== "string" || label.length < 1 || label.length > 40 ||
+        (description !== undefined && (typeof description !== "string" || description.length > 80)) ||
+        (isDefault !== undefined && typeof isDefault !== "boolean") ||
+        (fast !== undefined && typeof fast !== "boolean")) return undefined;
+    const ordered = Array.isArray(efforts) ? MODEL_EFFORTS.filter(value => efforts.includes(value)) : [];
+    if (efforts !== undefined && (!Array.isArray(efforts) || !ordered.length ||
+        ordered.length !== efforts.length || ordered.some((value, i) => value !== efforts[i]))) return undefined;
+    const defaultValue = ordered.find(value => value === defaultEffort);
+    if (defaultEffort !== undefined && !defaultValue) return undefined;
+    seen.add(id);
+    models.push({ id, label, ...(description !== undefined && { description }),
+      ...(isDefault !== undefined && { default: isDefault }), ...(ordered.length && { efforts: ordered }),
+      ...(defaultValue && { defaultEffort: defaultValue }), ...(fast !== undefined && { fast }) });
+  }
+  return models.filter(model => model.default === true).length === 1 ? models : undefined;
+}
+
+export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
+  if (!Array.isArray(raw)) return null;
+  const rows = raw.map(object);
+  const runtimes = RUNTIME_IDS.flatMap<RuntimeSummary>(id => {
+    const row = rows.find(entry => entry?.id === id);
+    if (!row) return [];
+    const login = row.login === "logged_in" || row.login === "logged_out" || row.login === "unknown" ? row.login :
+      row.loggedIn === true ? "logged_in" : row.loggedIn === false ? "logged_out" : "unknown";
+    const accountCount = row.accountCount;
+    const count = typeof accountCount === "number" && Number.isSafeInteger(accountCount) &&
+      (login === "logged_in" ? accountCount > 0 : login === "logged_out" && accountCount === 0) ? accountCount : null;
+    const entries = Array.isArray(row.limits) && login === "logged_in" ? row.limits.map(object) : [];
+    const limits = LIMIT_WINDOWS.flatMap(window => {
+      const limit = entries.find(entry => entry?.window === window);
+      if (!limit) return [];
+      const { remaining, resetAt, limited, observedAt } = limit;
+      const ratio = typeof remaining === "number" && remaining >= 0 && remaining <= 1 ? remaining : null;
+      const reset = typeof resetAt === "number" && Number.isSafeInteger(resetAt) && resetAt > 0 && resetAt <= 8.64e15 ? resetAt : null;
+      const observed = typeof observedAt === "number" && Number.isSafeInteger(observedAt) &&
+        observedAt > 0 && observedAt <= 8.64e15;
+      return ratio !== null || limited === true ? [{
+        window, remaining: ratio, resetAt: reset, limited: limited === true, ...(observed && { observedAt }),
+      }] : [];
+    });
+    const privacy = id === "dsh" ? object(row.privacy) : undefined;
+    const sessionLogUpload = privacy?.sessionLogUpload;
+    const telemetry = privacy?.telemetry;
+    const models = readRuntimeModels(row.models);
+    return [{ id, version: runtimeVersion(row.version), login, accountCount: count, limits,
+      ...(models && { models }),
+      ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
+      ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
+        ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),
+        ...(typeof telemetry === "boolean" && { telemetry }),
+      } }),
+    }];
+  });
+  return raw.length > 0 && runtimes.length === 0 ? null : runtimes;
+}

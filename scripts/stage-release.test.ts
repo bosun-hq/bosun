@@ -1,0 +1,296 @@
+import { expect, test } from "bun:test";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sha256 } from "./bosund-artifact";
+import { releaseDirectory } from "./package-bosund";
+import { installedDesktop, normalizeDebModes } from "./package-linux";
+import { checkNativeRunner, git, stageOutput } from "./release-tools";
+import { checksumManifest, releaseNotes } from "./stage-release";
+
+const desktop = "[Desktop Entry]\nName=Bosun\nExec=Bosun %u\nIcon=dev.bosun.client\nMimeType=x-scheme-handler/bosun;\n";
+
+test("the Debian launcher preserves Bosun URL handling and uses the installed executable", () => {
+  expect(installedDesktop(desktop)).toBe(desktop.replace("Exec=Bosun", "Exec=/usr/bin/bosun-client"));
+  expect(() => installedDesktop(desktop.replace(" %u", ""))).toThrow("Unexpected NSH desktop entry.");
+});
+
+test("Debian staging normalizes package modes under a restrictive umask", () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-deb-modes-"));
+  const pkg = join(root, "deb");
+  const control = join(pkg, "DEBIAN");
+  const app = join(pkg, "usr/lib/bosun-client");
+  const runner = join(app, "Bosun");
+  const metadata = join(app, "app.json");
+  const outside = join(root, "outside");
+  const link = join(app, "link");
+  const mode = (path: string) => lstatSync(path).mode & 0o777;
+  try {
+    const previous = process.umask(0o077);
+    try {
+      mkdirSync(control, { recursive: true });
+      mkdirSync(app, { recursive: true });
+      writeFileSync(join(control, "control"), "Package: bosun-client\n");
+      writeFileSync(runner, "fixture executable", { mode: 0o755 });
+      writeFileSync(metadata, "{}");
+      writeFileSync(outside, "private fixture");
+      symlinkSync(outside, link);
+    } finally {
+      process.umask(previous);
+    }
+    expect(mode(control)).toBe(0o700);
+    expect(mode(metadata)).toBe(0o600);
+    normalizeDebModes(pkg);
+    for (const directory of [pkg, control, join(pkg, "usr"), join(pkg, "usr/lib"), app]) {
+      expect(mode(directory)).toBe(0o755);
+    }
+    expect(mode(join(control, "control"))).toBe(0o644);
+    expect(mode(metadata)).toBe(0o644);
+    expect(mode(runner)).toBe(0o755);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(mode(outside)).toBe(0o600);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("checksums sort by filename and reject symlinks and missing files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-checksums-"));
+  try {
+    for (const file of ["z.tar.gz", "a.deb"]) await Bun.write(join(root, file), file);
+    expect(await checksumManifest(root, ["z.tar.gz", "a.deb"])).toBe(
+      `${await sha256(join(root, "a.deb"))}  a.deb\n${await sha256(join(root, "z.tar.gz"))}  z.tar.gz\n`,
+    );
+    symlinkSync("a.deb", join(root, "copy.deb"));
+    await expect(checksumManifest(root, ["copy.deb"])).rejects.toThrow("Expected a nonempty file");
+    await expect(checksumManifest(root, ["missing"])).rejects.toThrow("Expected a nonempty file");
+    await expect(checkNativeRunner(join(root, "a.deb"))).rejects.toThrow("missing bosun/native");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("output staging rejects existing destinations and removes partial results", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-release-output-"));
+  const output = join(root, "output");
+  try {
+    await expect(stageOutput(output, async (staging) => {
+      await Bun.write(join(staging, "partial"), "partial");
+      throw new Error("test failure");
+    })).rejects.toThrow("test failure");
+    await stageOutput(output, async (staging) => {
+      await Bun.write(join(staging, "complete"), "complete");
+    });
+    await expect(stageOutput(output, async () => {})).rejects.toThrow("EEXIST");
+    expect(await Bun.file(join(output, "complete")).text()).toBe("complete");
+    expect(await Bun.file(join(output, "partial")).exists()).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a distribution directory requires HTTPS and a URL without credentials or parameters", () => {
+  expect(releaseDirectory("https://downloads.example.test/bosun/v1.2.3").href)
+    .toBe("https://downloads.example.test/bosun/v1.2.3/");
+  for (const value of ["", "http://example.test/", "https:///example.test/", "https://@example.test/",
+    "https://user:pass@example.test/", "https://example.test/?", "https://example.test/#"]) {
+    expect(() => releaseDirectory(value)).toThrow("credential-free HTTPS distribution directory");
+  }
+});
+
+test("the release tag gate checks the current GitHub ref and peels annotated tags", async () => {
+  const action = Bun.YAML.parse(await Bun.file(join(import.meta.dir,
+    "../.github/actions/verify-live-release-tag/action.yml")).text()) as {
+    runs: { steps: { with: { script: string } }[] };
+  };
+  const script = action.runs.steps[0]!.with.script;
+  const run = new Function("context", "github", "process", `return (async () => { ${script} })()`) as
+    (context: unknown, github: unknown, process: { env: Record<string, string> }) => Promise<void>;
+  const verify = (context: unknown, github: unknown, env: Record<string, string> = {}) =>
+    run(context, github, { env });
+  const ref = "refs/tags/v1.2.3";
+  const context = { eventName: "push", payload: { deleted: false, ref }, ref,
+    sha: "a".repeat(40), repo: { owner: "acme", repo: "app" } };
+  const commit = { type: "commit", sha: context.sha };
+  const outer = { type: "tag", sha: "b".repeat(40) };
+  const inner = { type: "tag", sha: "c".repeat(40) };
+  function github(object?: { type: string; sha: string }, tag = ref, returnedRef = tag) {
+    return { rest: { git: {
+      async getRef(args: { owner: string; repo: string; ref: string }) {
+        expect(args).toEqual({ ...context.repo, ref: tag.slice("refs/".length) });
+        if (!object) throw new Error("not found");
+        return { data: { ref: returnedRef, object } };
+      },
+      async getTag(args: { owner: string; repo: string; tag_sha: string }) {
+        expect([outer.sha, inner.sha]).toContain(args.tag_sha);
+        return { data: { object: args.tag_sha === outer.sha ? inner : commit } };
+      },
+    } } };
+  }
+  await verify(context, github(commit));
+  await verify(context, github(outer));
+  await expect(verify(context, github({ ...commit, sha: "d".repeat(40) }))).rejects.toThrow("no longer points");
+  await expect(verify(context, github(commit, ref, `${ref}-other`))).rejects.toThrow("no longer points");
+  await expect(verify(context, github())).rejects.toThrow("Could not resolve");
+  await expect(verify({ ...context, payload: { deleted: true, ref } }, {})).rejects.toThrow("non-deletion push");
+  const dispatch = { ...context, eventName: "workflow_dispatch", payload: {} };
+  await expect(verify(dispatch, {})).rejects.toThrow("permitted dispatch");
+  await verify(dispatch, github(commit), { RELEASE_ALLOW_DISPATCH: "true" });
+  const relayRef = "refs/tags/relay-v1.2.3-rc.1";
+  const relay = { ...context, ref: relayRef, payload: { deleted: false, ref: relayRef } };
+  await expect(verify(relay, {})).rejects.toThrow("of a release tag");
+  await verify(relay, github(commit, relayRef), { RELEASE_TAG_KIND: "relay" });
+});
+
+test("the release workflow verifies the tag with the action from the checked-out source", async () => {
+  const [release, signer] = await Promise.all(
+    [".github/workflows/release.yml", ".github/workflows/sign-macos-release.yml"]
+      .map(path => Bun.file(join(import.meta.dir, "..", path)).text()),
+  );
+  type Job = { uses?: string; steps?: { uses?: string }[] };
+  const workflow = Bun.YAML.parse(release!) as { jobs: Record<string, Job> };
+  const signingWorkflow = Bun.YAML.parse(signer!) as { jobs: Record<string, Job> };
+  expect(workflow.jobs.macos?.uses).toBe("./.github/workflows/sign-macos-release.yml");
+  for (const job of [workflow.jobs.validate, workflow.jobs.assemble, signingWorkflow.jobs["validate-signing-ref"], signingWorkflow.jobs.macos]) {
+    const uses = job?.steps?.map(step => step.uses);
+    const checkout = uses?.findIndex(ref => ref?.startsWith("actions/checkout@")) ?? -1;
+    const verification = uses?.indexOf("./.github/actions/verify-live-release-tag") ?? -1;
+    expect(checkout).toBeGreaterThanOrEqual(0);
+    expect(verification).toBeGreaterThan(checkout);
+  }
+});
+
+test("all four client bundles depend on validated tag pushes", async () => {
+  type Job = { needs?: string; uses?: string; if?: string };
+  type Workflow = { on: Record<string, unknown>; jobs: Record<string, Job> };
+  const readWorkflow = async (name: string) =>
+    Bun.YAML.parse(await Bun.file(join(import.meta.dir, "..", ".github", "workflows", name + ".yml")).text()) as Workflow;
+  const release = await readWorkflow("release");
+  expect(release.on).toEqual({ push: { tags: ["v*"] } });
+  const tagPush = "github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false";
+  expect(release.jobs.validate?.if).toBe(tagPush);
+  expect(release.jobs.enrollment?.needs).toBe("validate");
+  const builders = {
+    linux: "package-linux",
+    macos: "sign-macos-release",
+    ios: "ios-release",
+    android: "package-android",
+  };
+  for (const [platform, workflow] of Object.entries(builders)) {
+    expect(release.jobs[platform]).toEqual({ needs: "enrollment", uses: `./.github/workflows/${workflow}.yml` });
+    expect(Object.keys((await readWorkflow(workflow)).on)).toEqual(["workflow_call"]);
+  }
+  const publisher = await readWorkflow("release-android");
+  expect(Object.keys(publisher.on)).toEqual(["workflow_dispatch"]);
+  expect(publisher.jobs.internal?.needs).toBe("validate");
+});
+
+test("the workflow assembles a fixture using its reachable distribution directory and checksums the formula and desktop cask", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-release-fixture-"));
+  try {
+    for (const directory of ["scripts", "apps/client", "apps/bosund/src", "input/linux", "input/macos", "input/daemons"]) {
+      mkdirSync(join(root, directory), { recursive: true });
+    }
+    for (const file of ["bosund-artifact.ts", "package-bosund.ts", "release-tools.ts", "stage-release.ts"]) {
+      copyFileSync(join(import.meta.dir, file), join(root, "scripts", file));
+    }
+    await Bun.write(join(root, "apps/client/nsh.json"), JSON.stringify({ id: "dev.bosun.client", version: "1.2.3" }));
+    await Bun.write(join(root, "apps/bosund/src/version.ts"), 'export const VERSION = "1.2.3";');
+    const gitHere = (...args: string[]) => git(args, root);
+    gitHere("init", "--initial-branch=main");
+    gitHere("config", "user.name", "Fixture");
+    gitHere("config", "user.email", "fixture@example.invalid");
+    gitHere("config", "commit.gpgsign", "false");
+    gitHere("config", "tag.gpgsign", "false");
+    gitHere("config", "core.hooksPath", "/dev/null");
+    const commit = (message: string) => gitHere("commit", "--allow-empty", "-m", message);
+    commit("Previous release");
+    gitHere("tag", "v1.2.2");
+    commit("Update @user <text>");
+    gitHere("tag", "v1.2.3-rc.1");
+    commit("Prepare release");
+    gitHere("tag", "-a", "v1.2.3", "-m", "Bosun v1.2.3");
+    const head = gitHere("rev-parse", "HEAD");
+
+    const run = (...args: string[]) => Bun.spawnSync([process.execPath, "scripts/stage-release.ts", ...args], { cwd: root });
+    await Bun.write(join(root, "assemble.ts"), `
+      import { stageRelease } from "./scripts/stage-release";
+      const [url, output, status] = process.argv.slice(2);
+      globalThis.fetch = async (directory, options) => {
+        if (directory.href !== "https://downloads.example.test/bosun/v1.2.3/" ||
+            options.method !== "HEAD" || options.credentials !== "omit" ||
+            options.headers || options.redirect !== "error") throw new Error("Unexpected distribution request.");
+        return new Response(null, { status: Number(status) });
+      };
+      await stageRelease("v1.2.3", "bosun-hq/bosun", url, "input", output);
+    `);
+    const distributionBase = "https://downloads.example.test/bosun";
+    const distribution = `${distributionBase}/v1.2.3`;
+    const assemble = (output: string, status = "200", url = distributionBase) =>
+      Bun.spawnSync([process.execPath, "assemble.ts", url, output, status], { cwd: root });
+    gitHere("update-ref", "refs/remotes/origin/main", "HEAD~1");
+    expect(run("check", "v1.2.3").stderr.toString()).toContain("origin/main release line");
+    gitHere("update-ref", "refs/remotes/origin/main", head);
+    expect(run("check", "v1.2.3-rc.1").stderr.toString()).toContain("Expected a stable release tag");
+    expect(run("check", "v1.2.4").stderr.toString()).toContain("must match client");
+    commit("Untagged commit");
+    expect(run("check", "v1.2.3").stderr.toString()).toContain("does not resolve to the checked-out commit");
+    gitHere("checkout", "--detach", head);
+    expect(run("check", "v1.2.3").stdout.toString().trim()).toBe(head);
+    const firstNotes = releaseNotes("v1.2.2", gitHere("rev-parse", "v1.2.2"), "bosun-hq/bosun", root);
+    expect(firstNotes).toContain("Previous release");
+    expect(firstNotes).not.toContain("Compare ");
+
+    const files = [
+      "macos/bosun-client-1.2.3-macos-arm64.zip",
+      "linux/bosun-client-1.2.3-linux-x64.deb",
+      "linux/bosun-client-1.2.3-linux-x64.tar.gz",
+    ];
+    for (const file of files) await Bun.write(join(root, "input", file), file);
+    for (const target of ["darwin-arm64", "linux-x64"]) {
+      const binary = join(root, "input/daemons", `bosun-${target}`);
+      await Bun.write(binary, target);
+      chmodSync(binary, 0o755);
+      await Bun.write(`${binary}.build.json`, JSON.stringify({ target, version: "1.2.3", sha256: await sha256(binary) }));
+    }
+
+    expect(run("stage", "v1.2.3", "bosun-hq/bosun", "input", "local").exitCode).toBe(1);
+    expect(assemble("unconfigured", "200", "").stderr.toString()).toContain("credential-free HTTPS distribution directory");
+    for (const stale of ["v1.2.2", "v1.2.2//", "v1%2E2%2E2/", "v1.2.2%2F"]) {
+      expect(assemble("stale", "200", `${distributionBase}/${stale}`).stderr.toString())
+        .toContain("parent of the versioned directories");
+    }
+    expect(assemble("unreachable", "403").stderr.toString()).toContain("unauthenticated HTTPS HEAD");
+    expect(await Bun.file(join(root, "unreachable", "SHA256SUMS")).exists()).toBe(false);
+    const assembled = assemble("output", "200", `${distributionBase}///`);
+    expect(assembled.stderr.toString()).toBe("");
+    expect(assembled.exitCode).toBe(0);
+    const output = join(root, "output");
+    const notes = await Bun.file(join(output, "RELEASE_NOTES.md")).text();
+    expect(notes).toContain("Compare v1.2.2 and v1.2.3");
+    expect(notes).toContain("Update &#64;user &lt;text&gt;");
+    expect(notes).not.toContain("Previous release");
+    const formula = await Bun.file(join(output, "bosun.rb")).text();
+    expect(formula).toContain(`${distribution}/bosun-1.2.3-linux-x64.tar.gz`);
+    expect(formula).toContain(`${distribution}/bosun-1.2.3-darwin-arm64.tar.gz`);
+    const sums = (await Bun.file(join(output, "SHA256SUMS")).text()).trim().split("\n");
+    const zip = "bosun-client-1.2.3-macos-arm64.zip";
+    const cask = await Bun.file(join(output, "bosun-desktop.rb")).text();
+    expect(cask).toContain(`url "${distribution}/${zip}"`);
+    expect(cask).toContain(`sha256 "${await sha256(join(output, zip))}"`);
+    expect(cask).toContain("depends_on arch: :arm64");
+    expect(cask).toContain('app "Bosun.app"');
+    expect(sums).toHaveLength(8);
+    expect(sums).toContain(`${await sha256(join(output, "bosun.rb"))}  bosun.rb`);
+    for (const line of sums) {
+      const [sum, name] = line.split("  ");
+      expect(sum).toBe(await sha256(join(output, name!)));
+    }
+
+    rmSync(join(root, "input", files[0]!));
+    expect(assemble("missing").exitCode).toBe(1);
+    expect(await Bun.file(join(root, "missing", "SHA256SUMS")).exists()).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

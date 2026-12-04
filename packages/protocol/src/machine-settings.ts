@@ -1,0 +1,127 @@
+import { canonicalBytes } from "@bosun/crypto";
+import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
+import { isPolicyRevision, type TaskPolicyRule, type TaskPolicySummary } from "./task-policy.ts";
+import { ProtocolError } from "./validate.ts";
+
+export const MACHINE_SETTINGS_NETWORK_OPS: ReadonlySet<string> = new Set([
+  "machine_status_get", "machine_rename", "machine_task_policy_set",
+]);
+export const MACHINE_SETTINGS_TTL_MS = 300_000;
+export const MAX_MACHINE_TASK_POLICY_BYTES = 64 * 1024;
+
+const machineId = (value: unknown): value is string =>
+  typeof value === "string" && /^dev_[a-z2-7]{26}$/.test(value);
+const policyId = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
+const decision = (value: unknown): value is TaskPolicyRule["decision"] =>
+  value === "accept" || value === "ask" || value === "reject";
+const mode = (value: unknown): value is PermissionMode => PERMISSION_MODES.some(entry => entry === value);
+const modeOrNull = (value: unknown): value is PermissionMode | null => value === null || mode(value);
+const allowlist = (value: unknown): value is TaskPolicyRule["projects"] =>
+  value === "all" || (Array.isArray(value) && value.length <= 512 &&
+    value.every(policyId) && new Set(value).size === value.length);
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function only(value: Record<string, unknown>, ...fields: string[]): boolean {
+  return Object.keys(value).every(field => fields.includes(field));
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 &&
+    !/[\p{Cc}\u2028\u2029\p{Cs}]/u.test(value) && new TextEncoder().encode(value).length <= 128;
+}
+
+export interface MachineTaskPolicy {
+  revision: number;
+  cap: PermissionMode | null;
+  localCap: PermissionMode | null;
+  default: Omit<TaskPolicyRule, "maxMode"> & { maxMode: PermissionMode };
+  peers: TaskPolicySummary[];
+}
+
+export interface MachineSettings {
+  daemonVersion: string;
+  registeredProjects: number;
+  labelRevision: number;
+  nativeImportConsent?: boolean;
+  taskPolicy?: MachineTaskPolicy;
+}
+
+export type MachineTaskPolicyPatch =
+  | { cap: PermissionMode }
+  | { default: { decision?: TaskPolicyRule["decision"]; projects?: TaskPolicyRule["projects"] } }
+  | { peer: TaskPolicySummary };
+
+type Revisioned = { ifRevision: number; expiresAt: number };
+export type MachineSettingsCommand =
+  | { op: "machine_status_get"; expiresAt: number }
+  | ({ op: "machine_rename"; name: string } & Revisioned)
+  | ({ op: "machine_task_policy_set"; patch: MachineTaskPolicyPatch } & Revisioned)
+  | { op: "machine_remove"; machine: string; expiresAt: number };
+
+function peer(value: unknown): value is TaskPolicySummary {
+  return object(value) && only(value, "source", "decision") &&
+    machineId(value.source) && decision(value.decision);
+}
+
+function readPatch(value: unknown): MachineTaskPolicyPatch | undefined {
+  if (!object(value) || Object.keys(value).length !== 1) return;
+  if (mode(value.cap)) return { cap: value.cap };
+  if (peer(value.peer)) return { peer: value.peer };
+  const rule = value.default;
+  if (!object(rule) || !Object.keys(rule).length || !only(rule, "decision", "projects")) return;
+  if (Object.hasOwn(rule, "decision") && !decision(rule.decision)) return;
+  if (Object.hasOwn(rule, "projects") && !allowlist(rule.projects)) return;
+  return { default: { ...(decision(rule.decision) && { decision: rule.decision }),
+    ...(allowlist(rule.projects) && { projects: rule.projects }) } };
+}
+
+export function parseMachineSettingsCommand(body: Record<string, unknown>): MachineSettingsCommand {
+  const { op, expiresAt, ifRevision, machine } = body;
+  const invalid = () => new ProtocolError("invalid", "Invalid machine settings command");
+  if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) throw invalid();
+  const common = ["op", "ckpt", "expiresAt"];
+  if (op === "machine_status_get" && only(body, ...common)) return { op, expiresAt };
+  if (op === "machine_remove" && only(body, ...common, "machine") && machineId(machine)) return { op, machine, expiresAt };
+  if (!isPolicyRevision(ifRevision)) throw invalid();
+  if (op === "machine_rename" && only(body, ...common, "ifRevision", "name")) {
+    const name = typeof body.name === "string" ? body.name.trim() : undefined;
+    if (text(name)) return { op, name, ifRevision, expiresAt };
+  }
+  if (op === "machine_task_policy_set" && only(body, ...common, "ifRevision", "patch")) {
+    const patch = readPatch(body.patch);
+    if (patch) return { op, patch, ifRevision, expiresAt };
+  }
+  throw invalid();
+}
+
+export function checkMachineSettingsDeadline(expiresAt: number, now: number): void {
+  if (expiresAt <= now) throw new ProtocolError("expired", "Machine settings command expired");
+  if (expiresAt - now > MACHINE_SETTINGS_TTL_MS) throw new ProtocolError("invalid", "Machine settings deadline is too far ahead");
+}
+
+function readTaskPolicy(value: unknown): MachineTaskPolicy | undefined {
+  if (!object(value) || !only(value, "revision", "cap", "localCap", "default", "peers")) return;
+  const { revision, cap, localCap, default: rule, peers } = value;
+  if (!isPolicyRevision(revision) || !modeOrNull(cap) || !modeOrNull(localCap) ||
+      !object(rule) || !only(rule, "decision", "maxMode", "projects", "runtimes") ||
+      !decision(rule.decision) || !mode(rule.maxMode) || !allowlist(rule.projects) || !allowlist(rule.runtimes) ||
+      !Array.isArray(peers) || !peers.every(peer) ||
+      peers.some((entry, index) => index > 0 && entry.source <= peers[index - 1]!.source)) return;
+  const policy = { revision, cap, localCap, default: {
+    decision: rule.decision, maxMode: rule.maxMode, projects: rule.projects, runtimes: rule.runtimes,
+  }, peers };
+  if (canonicalBytes(policy).length <= MAX_MACHINE_TASK_POLICY_BYTES) return policy;
+}
+
+export function readMachineSettings(value: unknown): MachineSettings | undefined {
+  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "nativeImportConsent", "taskPolicy")) return;
+  const { daemonVersion, registeredProjects, labelRevision, nativeImportConsent } = value;
+  if (!text(daemonVersion) || !isPolicyRevision(registeredProjects) || !isPolicyRevision(labelRevision)) return;
+  const taskPolicy = readTaskPolicy(value.taskPolicy);
+  return { daemonVersion, registeredProjects, labelRevision,
+    ...(typeof nativeImportConsent === "boolean" && { nativeImportConsent }), ...(taskPolicy && { taskPolicy }) };
+}

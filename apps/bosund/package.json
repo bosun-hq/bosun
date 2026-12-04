@@ -1,0 +1,36 @@
+{
+  "name": "@bosun/bosund",
+  "license": "AGPL-3.0-only",
+  "version": "0.0.0",
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332",
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@pierre/diffs": "1.6.1",
+    "@pierre/highlights": "0.2.0",
+    "acorn": "8.15.0",
+    "ajv": "8.20.0",
+    "qrcode-generator": "2.0.4",
+    "re2js": "2.10.0",
+    "ws-node": "npm:ws@8.23.0",
+    "zod": "4.6.7"
+  },
+  "bin": {
+    "bosun": "./src/cli.ts"
+  },
+  "private": true,
+  "scripts": {
+    "bosun": "bun src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "bun run build:darwin-arm64 && bun run build:linux-x64",
+    "build:darwin-arm64": "bun ../../scripts/build-bosund.ts darwin-arm64",
+    "build:linux-x64": "bun ../../scripts/build-bosund.ts linux-x64"
+  },
+  "type": "module",
+  "devDependencies": {
+    "@types/ws-node": "npm:@types/ws@8.18.2"
+  }
+}

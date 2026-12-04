@@ -1,0 +1,131 @@
+name: iOS TestFlight release
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    uses: ./.github/workflows/ios-release-preflight.yml
+
+  signing-preflight:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
+    runs-on: macos-26
+    environment: bosun-ios-release
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release
+          persist-credentials: false
+      - name: Verify the signing tool
+        run: bash release/scripts/setup-ios-release-tools.sh --asc-only
+      - name: Check both App Store profiles and Xcode cache paths
+        timeout-minutes: 1
+        env:
+          ASC_BYPASS_KEYCHAIN: "1"
+          ASC_TELEMETRY_DISABLED: "1"
+          IOS_DIST_P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+          IOS_HOST_PROFILE_B64: ${{ secrets.IOS_HOST_PROFILE_B64 }}
+          IOS_WIDGET_PROFILE_B64: ${{ secrets.IOS_WIDGET_PROFILE_B64 }}
+        run: bash release/scripts/ios-release-signing.sh check
+      - name: Clean the signing tool
+        if: always()
+        run: |
+          if [[ "${BOSUN_IOS_TOOLS:-}" == "$RUNNER_TEMP"/bosun-ios-tools.* ]]; then
+            rm -rf -- "$BOSUN_IOS_TOOLS"
+          fi
+
+  testflight:
+    needs: [preflight, signing-preflight]
+    runs-on: macos-26
+    environment: bosun-ios-release
+    timeout-minutes: 90
+    env:
+      ASC_BYPASS_KEYCHAIN: "1"
+      ASC_TELEMETRY_DISABLED: "1"
+      SOURCE_SHA: ${{ github.sha }}
+      CHANNEL: production
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        name: Check out the reviewed packaging script
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release
+          persist-credentials: false
+      - uses: ./release/.github/actions/verify-live-release-tag
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        name: Check out the verified app source
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Verify the toolchain
+        run: bash release/scripts/setup-ios-release-tools.sh
+      - name: Install workspace dependencies
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          bun install --frozen-lockfile
+      - name: Allocate the next App Store Connect build number
+        id: build
+        env:
+          ASC_READ_ONLY: "1"
+          ASC_APP_ID: ${{ secrets.ASC_APP_ID || vars.ASC_APP_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          for name in ASC_APP_ID ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY_B64; do
+            [[ -n "${!name}" ]] || { echo "::error::Set $name in bosun-ios-release"; exit 1; }
+          done
+          [[ "$ASC_APP_ID" =~ ^[0-9]+$ ]]
+          version="${GITHUB_REF_NAME#v}"
+          build="$(asc builds next-build-number --app "$ASC_APP_ID" --version "$version" --platform IOS \
+            --initial-build-number 1 --output json | jq -er '.nextBuildNumber')"
+          [[ "$build" =~ ^[1-9][0-9]*$ ]]
+          echo "number=$build" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and sign the production IPA
+        env:
+          IOS_DIST_P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+          IOS_HOST_PROFILE_B64: ${{ secrets.IOS_HOST_PROFILE_B64 }}
+          IOS_WIDGET_PROFILE_B64: ${{ secrets.IOS_WIDGET_PROFILE_B64 }}
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+        run: bash release/scripts/ios-release-signing.sh package
+      - uses: ./release/.github/actions/verify-live-release-tag
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bosun-Codes-production-${{ env.VERSION }}-${{ steps.build.outputs.number }}.ipa
+          path: ${{ runner.temp }}/bosun-testflight/Bosun.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the production tag build to TestFlight
+        env:
+          ASC_APP_ID: ${{ secrets.ASC_APP_ID || vars.ASC_APP_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          asc publish testflight --app "$ASC_APP_ID" \
+            --ipa "$RUNNER_TEMP/bosun-testflight/Bosun.ipa" --upload-only --output json
+      - name: Clean the iOS tools and local IPA
+        if: always()
+        run: |
+          if [[ -n "$BOSUN_IOS_TOOLS" ]]; then rm -rf -- "$BOSUN_IOS_TOOLS"; fi
+          rm -rf -- "$RUNNER_TEMP/bosun-testflight"

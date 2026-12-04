@@ -1,0 +1,13 @@
+[package]
+name = "bosun-pdf-preview"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.97"
+
+[dependencies]
+nsh-core.workspace = true
+png = "=0.18.1"
+wasmi = { version = "=2.0.3", default-features = false, features = ["std", "stable", "validate", "auto-dispatch", "simd"] }
+zeroize.workspace = true

@@ -1,0 +1,22 @@
+{
+  "name": "@bosun/protocol",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@bosun/crypto": "workspace:*",
+    "diff": "9.0.0",
+    "markdown-it": "14.1.1"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "14.1.2"
+  }
+}

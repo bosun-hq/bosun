@@ -1,0 +1,11 @@
+node_modules/
+.nsh/
+dist/
+apps/.bosun-release-client-*/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Screenshots written locally by the apps/client *Screenshots / *Shots tests; never committed

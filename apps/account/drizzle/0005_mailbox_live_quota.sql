@@ -1,0 +1,1 @@
+CREATE INDEX "mailbox_live_quota" ON "mailbox" USING btree ("account","recipient","expires_at") WHERE "mailbox"."acked_at" IS NULL AND "mailbox"."revoked_at" IS NULL;

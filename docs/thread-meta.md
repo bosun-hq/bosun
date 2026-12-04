@@ -1,0 +1,24 @@
+# Thread metadata integration
+
+The metadata verifier follows [protocol sections 6–7](protocol.md#6-multi-writer-thread-state-meta). The device-authenticated relay verifies the client role and signature before storing the opaque envelope.
+
+## Proofs and snapshots
+
+The reader uses the current verified device list and retained client envelopes. The inline snapshot descriptor is `meta: { inline: [...] }`. Older snapshot arrays can still supply original signed envelopes. Folded legacy values supply no client proof. `stageThreadMetaProofs` applies the same thread, signature, role, field and key checks to live replay and snapshot proofs. Both paths retain signed sources awaiting an epoch or an eligible key grant. The native store commits snapshot proofs with its cursor and deduplicates by thread and signature. Projection rechecks authors against the current list, so revoking a client reveals the best remaining eligible value from either source.
+
+The snapshot reader can stage a decoded proof batch with `stageThreadMetaProofs` before atomically committing the snapshot. The relay retains the metadata log. A historical proof stays encrypted under its original key, so it can be projected after an eligible grant arrives. Pruning also needs to preserve deferred updates and the per-author fallback values required after revocation.
+
+## Validation and ordering
+
+- `meta` uses the closed §6 header, XChaCha20-Poly1305 with JCS header AAD, and Ed25519 over SHA-256 of JCS header followed by ciphertext. Known bodies use canonical UTF-8 JSON, closed field shapes, safe nonnegative integers and scalar Unicode strings.
+- `title` counts 200 Unicode code points. A draft has up to 65,536 UTF-8 text bytes, plus up to 32 references and 32 attachments within a combined 16 KiB canonical JSON budget. A reference is `{ ref, label? }` with a label up to 512 UTF-8 bytes. An attachment uses the §3.6 blob reference plus `id`, `name` and `mime`. Name and MIME are capped at 1,024 and 128 UTF-8 bytes respectively. Unknown metadata field names are ignored.
+- When the same author reuses an identical HLC for a field, the larger JCS value in UTF-16 lexical order wins. `readUpTo` compares `(epoch, seq)` first, then HLC only to break ties at the same position. It is monotone over the eligible set as updates arrive. A new device-list revocation removes that author's proofs from the eligible set, so the view can fall back to a previously verified value.
+- The reader accepts a known thread key whose `fromEpoch` is at most the applied head epoch. A client holding the next key waits for the corresponding epoch before publication resumes. After writer revocation, the reader checks cached keys against the signed cutoff and clients cannot publish new metadata for that thread. Readers defer values more than five minutes ahead of their clock. The desktop saves first eligibility for an exact `readUpTo` proof. Local clock rollback preserves that admission. Current author, key, and cutoff checks still apply.
+
+## Current client boundary
+
+`buildThreadMeta`, `authenticateThreadMeta`, `stageThreadMetaProofs` and `projectThreadMeta` are available from `@bosun/identity`. The desktop session exposes `writeMeta(thread, update)` and `threadMeta(thread)`. The view carries the newest active draft's source device and `retryAt` for callers that schedule a refresh. The caller supplies its HLC. A verified device socket negotiates resumption on a capable relay. Each metadata page commits the signed proofs and the hash-chain cursor before the client acknowledges it. The desktop displays the replay once the relay and client agree on the committed record and metadata heads. Older relays can still deliver live proofs. The explicit development option `requestMetaHistory` retains legacy replay for small fixture histories.
+
+`writeMeta` transfers the exact signed envelope to the durable publication journal. A matching relay receipt confirms delivery of that proof. The negotiated retired-key rejection records an exact failed edit and frees its outbox slot. A replacement edit needs a fresh signature from a new user action. On reconnect the journal retries the same bytes after the negotiated handoff and any required key rotation. The receipt and its stream position are reconciled separately from catch-up.
+
+The live desktop displays verified metadata as a view over the thread index and timeline. Refreshes follow retained proof commits, grants, applied epoch changes and verified device-list changes. The client also schedules a refresh for a proof deferred by the clock bound. The read position is a timeline marker only. A draft preview identifies its verified author as this device or by device ID suffix and leaves the local composer intact. Imported T3 history continues to use its original summary and read-only flow.

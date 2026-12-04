@@ -1,0 +1,19 @@
+{
+  "name": "@bosun/relay",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*",
+    "ws-node": "npm:ws@8.23.0"
+  },
+  "devDependencies": { "@types/ws-node": "npm:@types/ws@8.18.2" },
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

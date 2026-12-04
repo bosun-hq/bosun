@@ -1,0 +1,434 @@
+// New thread composition from Desktop-Model-Picker.png.
+import { cleanup, effect, Image, type InputRef, keymap, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
+import paperclip from "../../assets/icons/paperclip.svg";
+import { Dialog, Input, Sheet } from "nsh/base";
+import type { NewThread } from "../commands/types";
+import { pendingFromPickedFiles } from "../data/attachment-storage";
+import { buildLocalCommands, composerPlaceholder } from "../data/composer-menu";
+import { defaultWorkspaceForProject, DIRTY_WORKTREE_REASON, projectHasUncommittedChanges, type NewThreadWorkspaceChoice } from "../data/new-thread-workspace";
+import { projectKey, type Project } from "../data/projects";
+import { runtimeNames } from "../data/runtime-labels";
+import type { Machine, PendingAttachment, Runtime } from "../data/types";
+import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, type ModelCatalog, type ModelChoice } from "../models";
+import { threadTarget, type Picker } from "../projects/picker";
+import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../projects/scratch";
+import type { Store } from "../store";
+import { ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
+import { Button, Icon } from "./kit";
+import { measured } from "./measure";
+import { modalHeld } from "./modalGuard";
+import { AttachmentListTray, StorageUnavailableBanner } from "./media/Attachments";
+import { sendBlockedHint } from "./media/model";
+import { ModelPicker } from "./ModelPicker";
+import { MODE_ICON } from "./ModePicker";
+import { newThreadMode } from "../data/modePicker";
+import { MODE_LABEL } from "../data/permissions";
+import { createFirstMessageQueue, type LocalService } from "./local-service/service";
+import { ProjectPicker } from "./ProjectPicker";
+import { Spinner } from "./kit";
+
+export function createNewThreadState() {
+  return { draft: signal(""), models: signal<Record<string, ModelChoice>>({}), last: signal<ModelChoice | undefined>(undefined) };
+}
+
+export function NewThreadView(props: { store: Store; picker: Picker; state: ReturnType<typeof createNewThreadState>;
+  /** Explicit fixture/integration input, never a fabricated live model catalog. */
+  catalogs?: (machineId: string) => ModelCatalog[];
+  /** P3 local daemon startup status: shows thin >300ms banner & queues first send while starting. */
+  localService?: LocalService;
+  /** True while a host-level dialog covers this composer. */
+  covered?: () => boolean;
+}) {
+  const s = props.store;
+  const p = props.picker;
+  const state = props.state;
+  const composerAtBottom = signal(false);
+  let modelOpen = false;
+  let pointerDown = false;
+  let centerFrame: number | undefined;
+  const centerComposer = () => {
+    if (modelOpen || !composerAtBottom() || centerFrame !== undefined) return;
+    // The popover dismisses on pointer down. Keep the pressed control in
+    // place until NSH has handled the release and dispatched its press.
+    centerFrame = requestAnimationFrame(() => {
+      centerFrame = undefined;
+      if (!modelOpen && !pointerDown) composerAtBottom.set(false);
+    });
+  };
+  const modelOpenChanged = (open: boolean) => {
+    modelOpen = open;
+    if (open) composerAtBottom.set(true);
+    else centerComposer();
+  };
+  const releasePointer = () => {
+    pointerDown = false;
+    centerComposer();
+  };
+  cleanup(() => {
+    if (centerFrame !== undefined) cancelAnimationFrame(centerFrame);
+  });
+  const mobile = () => platform.os === "ios" || windowSize().width < 600;
+  cleanup(p.observe());
+  const chosen = (): Project | null => {
+    const c = p.choice();
+    return c?.kind === "project" ? c.project : null;
+  };
+  const workspaceOverrides = signal<Record<string, NewThreadWorkspaceChoice>>({});
+  const supportsWorktree = () => machine()?.worktreeWorkspace === true;
+  const workspaceChoice = (): NewThreadWorkspaceChoice => {
+    const project = chosen();
+    if (!project || !supportsWorktree()) return "shared";
+    const key = projectKey(project);
+    return workspaceOverrides()[key] ?? defaultWorkspaceForProject(project, supportsWorktree());
+  };
+  const toggleWorkspace = () => {
+    const project = chosen();
+    if (!project || !supportsWorktree()) return;
+    const key = projectKey(project);
+    const next: NewThreadWorkspaceChoice = workspaceChoice() === "worktree" ? "shared" : "worktree";
+    workspaceOverrides.update((cur) => ({ ...cur, [key]: next }));
+  };
+  const showWorktreeToggle = () => {
+    const project = chosen();
+    return !!project && supportsWorktree();
+  };
+  // The machine a thread would run on. Before a project is chosen the composer already shows that
+  // machine's runtimes: the palette's machine filter, else the first reachable machine that has one.
+  // That automatic pick is kept while the machine still has a runtime, so it never changes under the
+  // user when another machine goes offline or comes online. `auto` records it; reading never writes.
+  const auto = signal<string | null>(null);
+  effect(() => {
+    if (p.machineFilter() || chosen()) return;
+    const pick = previewMachine(s.machines(), null, untracked(auto))?.id ?? null;
+    if (pick !== untracked(auto)) auto.set(pick);
+  });
+  /** 无项目 (§5.2.1): the thread runs in a scratch directory of the machine that advertised it. */
+  const scratch = () => {
+    const c = p.choice();
+    return c?.kind === "none" ? c : null;
+  };
+  const machine = (): Machine | null => {
+    const project = chosen();
+    const none = scratch();
+    if (none?.machineId) return s.machine(none.machineId);
+    return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto());
+  };
+  /** The choice can be sent: a project, or 无项目 on a machine that still advertises scratch threads. */
+  const placed = () => !!chosen() || (!!scratch()?.machineId && advertisesScratch(machine()));
+  const available = (): Runtime[] => chosen()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
+  const catalogs = () => (props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()))
+    .map(c => ({ ...c, disabled: c.disabled || !available().includes(c.runtime) }));
+  const unavailable = () => modelCatalogLoading(machine(), s.discoveryPending()) ? "正在读取模型…" : "无可用运行时";
+  const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
+  // What was picked last, on any machine: choosing a project on another machine keeps it when that
+  // machine's catalog has the same runtime and model.
+  const remembered = (machineId: string) => stored(machineId) ?? carriedChoice(catalogs(), state.last());
+  const remember = (machineId: string, next: ModelChoice, explicitEffort?: boolean) => {
+    const preference = newThreadPreference(next, stored(machineId), explicitEffort);
+    state.models.update(saved => ({ ...saved, [machineId]: preference }));
+    // Only an effort the user picked travels to another machine; otherwise that model's default applies.
+    state.last.set(newThreadPreference(next, undefined, explicitEffort));
+    s.modelChoices.rememberMachine(machineId, preference);
+  };
+  /** The runtime and model a thread would start with; null when no runtime here can start one. Nothing is made up. */
+  const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  const queuedSend = createFirstMessageQueue();
+  const waitingUploadSend = signal<{ text: string } | null>(null);
+  const localStarting = () => {
+    const st = props.localService?.state().status;
+    return st === "starting" || st === "restarting";
+  };
+  const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
+  const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
+  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+    && placed() && !!selection() && hasPayload() && !uploadsBlocked();
+  const canSubmitOrQueue = () => ready() || (localStarting() && hasPayload() && !uploadsBlocked());
+
+  const attach = async () => {
+    const availability = await s.checkAttachmentStorage();
+    if (!availability.available) return;
+    const picked = await FilePicker.pickFiles({ multiple: true, maxSize: 50_000_000 }).catch(() => []);
+    if (!picked.length) return;
+    const list = await pendingFromPickedFiles(
+      picked.map((f) => ({ name: f.name, type: f.type, size: f.size, file: f.file })),
+    );
+    void s.addNewThreadAttachments(list, machine()?.id);
+  };
+
+  const dispatchMessage = async (text: string, attached: PendingAttachment[] = s.newThreadAttachments()) => {
+    const project = chosen();
+    const target = threadTarget(p.choice()!);
+    const selected = selection()!;
+    const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
+    if (!target.machine || !runtimeId) return;
+    const projectPart = target.project !== null
+      ? { projectId: target.project, ...(supportsWorktree() && workspaceChoice() === "worktree" && { workspace: "worktree" as const }) }
+      : { projectId: null };
+    const input: NewThread = {
+      machineId: target.machine, runtime: runtimeId, ...projectPart,
+      ...(selected.model && { model: selected.model }),
+      ...(selected.effort !== undefined && { effort: selected.effort }),
+      ...(selected.fast !== undefined && { fast: selected.fast }) };
+    remember(target.machine, selected);
+    const snapshot = attached.length > 0 ? [...attached] : undefined;
+    const started = s.startProjectThread(input, text, { machineId: target.machine, runtime: selected.runtime,
+      project: project ? p.displayName(project) : SCRATCH_LABEL, ...(!project && { scratch: true as const }),
+      path: project?.path ?? "", branch: project?.branch ?? "",
+      model: selected.model ?? "默认模型", mode: modeLabel() }, snapshot);
+    if (s.view() === "thread") {
+      state.draft.set("");
+      if (snapshot) s.clearNewThreadAttachments({ keepLocal: true });
+    }
+    await started.catch(() => {});
+  };
+
+  // Auto-send once all pending new-thread attachments finish encrypting & uploading.
+  // Clear the hold if uploads fail, attachments are emptied, or the user edits the draft.
+  effect(() => {
+    const held = waitingUploadSend();
+    const currentDraft = state.draft().trim();
+    const currentAttachments = s.newThreadAttachments();
+    if (!held) return;
+    if (s.failedNewThreadUploads() > 0 || currentAttachments.length === 0 || currentDraft !== held.text) {
+      waitingUploadSend.set(null);
+      return;
+    }
+    if (!s.newThreadUploadsOpen() && ready()) {
+      waitingUploadSend.set(null);
+      void dispatchMessage(held.text);
+    }
+  });
+
+  // P3.A.3: If the user typed and sent while local bosund was still starting, auto-send the moment it's ready!
+  effect(() => {
+    const pending = queuedSend.pending();
+    if (!pending) return;
+    if (s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && !s.newThreadUploadsOpen() && !uploadsBlocked()) {
+      const taken = untracked(() => queuedSend.take());
+      if (taken) void dispatchMessage(taken.text);
+    }
+  });
+
+  const submit = async () => {
+    const text = state.draft().trim();
+    const attached = s.newThreadAttachments();
+    if ((!text && attached.length === 0) || uploadsBlocked()) return;
+    menu.setComposing(false);
+    if (ready()) {
+      if (s.newThreadUploadsOpen()) {
+        waitingUploadSend.set({ text });
+        return;
+      }
+      await dispatchMessage(text, attached);
+      return;
+    }
+    if (localStarting()) {
+      queuedSend.enqueue(text);
+    }
+  };
+  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
+  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
+  const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
+  const locationLabel = () => {
+    const c = p.choice();
+    if (!c) return "选择项目";
+    if (c.kind === "none") return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
+    return `${p.displayName(c.project)}，${machine()?.name ?? ""}`;
+  };
+  let input: InputRef | undefined;
+  let cardRef: ViewRef | undefined;
+  const cardWidth = signal(0);
+  const modelOpenRequest = signal(0);
+  const localCommands = () => buildLocalCommands({
+    canModel: !!selection(),
+    canMode: false,
+    canNew: false,
+    stopState: "omit",
+    canTerminal: false,
+  });
+  // NewThread has no threadId yet so §5.6 fs.listTree is unavailable; only `/` local commands are offered here.
+  const menu = createComposerMenu({
+    draft: state.draft,
+    setDraft: (value) => state.draft.set(value),
+    getInput: () => input,
+    commands: localCommands,
+    onCommand: (id) => { if (id === "model") modelOpenRequest.update((n) => n + 1); },
+    covered: () => Boolean(props.covered?.()) || s.chatSettingsOpen() || p.open() || modalHeld(),
+    enterInsertsNewline: () => true,
+    testIDPrefix: "new-thread-menu",
+  });
+  const placeholder = () => composerPlaceholder({
+    kind: "new",
+    canMentionFiles: false,
+    canSlashCommands: menu.canSlashCommands(),
+  });
+  keymap.bind({ "mod+p": p.toggle, "mod+enter": () => { if (menu.composing() || menu.handleSubmitKey()) return; void submit(); } }, { when: "always" });
+  return (
+    <View testID="new-thread-view" class={`relative flex-1 items-center ${composerAtBottom() ? "justify-end pb-4" : "justify-center pt-1.5"} ${mobile() ? "px-4" : "px-8"}`}
+      onTouchStartCapture={() => { pointerDown = true; }} onTouchEndCapture={releasePointer} onTouchCancelCapture={releasePointer}>
+      <View class="w-full max-w-[600px] gap-5">
+        <View class="items-center pb-1">
+          <Text class="text-center text-2xl font-medium leading-8 text-title">{chosen() ? `要在 ${p.displayName(chosen()!)} 里做什么？` : "想做什么？"}</Text>
+        </View>
+        <View class="gap-2">
+          <View ref={(v) => { cardRef = v; }} onLayout={({ bounds }) => cardWidth.set(bounds.size.width)} class="rounded-2xl border border-border bg-surface">
+            <StorageUnavailableBanner store={s} />
+            <If when={s.newThreadAttachments().length > 0}>
+              <AttachmentListTray
+                testID="new-thread-attachments"
+                items={s.newThreadAttachments}
+                sending={() => !!waitingUploadSend()}
+                onRetry={(id) => void s.retryNewThreadAttachment(id, machine()?.id)}
+                onRemove={(id) => s.removeNewThreadAttachment(id)}
+              />
+            </If>
+            <View class="px-4 pb-2 pt-4">
+              <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
+                placeholder={placeholder()} value={state.draft()}
+                onChange={({ value }) => menu.onChange(value)}
+                onSelectionChange={menu.onSelectionChange}
+                onCaretMove={menu.onCaretMove}
+                onCompositionChange={({ composing }) => menu.setComposing(composing)}
+                onFocus={menu.onFocus}
+                onBlur={menu.onBlur}
+                onSubmit={() => { if (!menu.handleSubmitKey()) void submit(); }}
+                class="h-[40px] text-sm leading-5 text-body placeholder:text-helper" />
+            </View>
+            <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
+            <View class="flex-row items-center gap-1 px-3 pb-3">
+              <View
+                role="button"
+                testID="new-thread-attach"
+                accessibilityLabel="添加附件"
+                tooltip="添加附件"
+                onPress={() => void attach()}
+                focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+                class="h-8 w-8 shrink-0 items-center justify-center rounded-full hover:bg-fill-weak active:bg-fill"
+              >
+                <Image src={paperclip} style={{ width: 14, height: 14, tintColor: token("subtitle") }} />
+              </View>
+              <View class="min-w-0 flex-1" />
+              <If when={waitingUploadSend() && !uploadsBlocked()}>
+                <Text testID="new-thread-send-waiting" class="mr-1 min-w-0 shrink truncate text-xs text-description">
+                  附件上传完成后发送
+                </Text>
+              </If>
+              <If when={sendBlockedHint(s.failedNewThreadUploads())}>
+                {(hint) => (
+                  <Text testID="new-thread-send-blocked" class="mr-1 min-w-0 shrink truncate text-xs text-description">
+                    {hint()}
+                  </Text>
+                )}
+              </If>
+              {/* A machine with no usable runtime says so; no runtime is made up for it. */}
+              <If when={selection()} else={
+                <View testID="runtime-pill" role="button" disabled accessibilityLabel={`模型：${unavailable()}`}
+                  tooltip={catalogs().find(c => c.unavailable)?.unavailable} class="h-8 shrink-0 flex-row items-center px-2.5">
+                  <Text class="text-sm text-helper">{unavailable()}</Text>
+                </View>}>
+                {(value) => <ModelPicker testID="runtime-pill" machine={machine()?.name ?? "目标机器"} catalogs={catalogs()} value={value()}
+                  allowRuntimeDefault onOpenChange={modelOpenChanged} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
+                    const id = machine()?.id;
+                    if (id) remember(id, next, explicitEffort);
+                  }} />}
+              </If>
+              <View role="button" testID="start-project-thread" accessibilityLabel="发送" disabled={!canSubmitOrQueue()}
+                onPress={() => void submit()} class="h-8 w-8 shrink-0 items-center justify-center rounded-full focus:border-2 focus:border-primary"
+                classList={{ "bg-primary": canSubmitOrQueue(), "bg-fill-medium": !canSubmitOrQueue() }}>
+                <Icon name="arrowUp" size={16} color={token("primary-foreground")} />
+              </View>
+            </View>
+          </View>
+          <If when={props.localService?.banner()}>
+            {(b) => (
+              <View testID="local-startup-status" class="flex-row items-center justify-between gap-2 px-2">
+                <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                  <If when={b().kind === "starting"}><Spinner size={12} /></If>
+                  <Text
+                    testID="local-startup-status-text"
+                    class={`min-w-0 flex-1 text-xs leading-4 ${b().kind === "failed" ? "text-danger" : "text-description"}`}
+                  >
+                    {queuedSend.pending() && b().kind === "starting" ? `${b().text} 已暂存消息，就绪后自动发送` : b().text}
+                  </Text>
+                </View>
+                <If when={b().kind === "failed" && props.localService}>
+                  <Button
+                    testID="local-startup-retry"
+                    label="重试"
+                    compact
+                    variant="tertiary"
+                    disabled={props.localService!.busy()}
+                    onPress={() => void props.localService!.retry()}
+                  />
+                </If>
+              </View>
+            )}
+          </If>
+          <View ref={measured("desk:newthread-row")} class="flex-row items-start justify-between gap-2 px-1">
+            <View ref={measured("desk:newthread-loc")} role="button" testID="location-pill" accessibilityLabel={`位置：${locationLabel()}`}
+              accessibilityState={{ expanded: p.open() }} onPress={p.toggle} class="min-h-8 min-w-0 shrink flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl px-2 py-1 active:bg-fill-weak focus:bg-fill">
+              <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
+                <View class="shrink-0"><Icon name="monitor" size={13} color={token("description")} /></View>
+                <Text class="min-w-0 shrink text-xs text-description">{machine()?.name ?? "选择机器"}</Text>
+              </View>
+              <Text class="shrink-0 text-xs text-description">/</Text>
+              <View class="min-w-0 max-w-full shrink flex-row items-center gap-1.5">
+                <View class="shrink-0"><Icon name="folder" size={13} color={token("description")} /></View>
+                <Text class="min-w-0 shrink truncate text-xs text-description">{chosen() ? p.displayName(chosen()!) : p.choice()?.kind === "none" ? SCRATCH_LABEL : "选择项目"}</Text>
+              </View>
+            </View>
+            <View ref={measured("desk:newthread-mode")} accessible testID="new-thread-mode" accessibilityLabel={`运行模式：${modeLabel()}`} class="h-8 shrink-0 flex-row items-center gap-1 px-2">
+              <View class="shrink-0"><Icon name={startMode() ? MODE_ICON[startMode()!] : "shield"} size={13} color={token("description")} /></View><Text class="text-xs text-description">{modeLabel()}</Text>
+            </View>
+          </View>
+          <If when={showWorktreeToggle()}>
+            <View class="flex-row flex-wrap items-center gap-2 px-3">
+              <View
+                role="button"
+                testID="new-thread-workspace-toggle"
+                accessibilityLabel={`工作区：${workspaceChoice() === "worktree" ? "新工作树" : "当前目录"}`}
+                onPress={toggleWorkspace}
+                class="h-7 flex-row items-center gap-1.5 rounded-full bg-fill-weak px-2.5 hover:bg-fill active:bg-fill-medium"
+              >
+                <Icon name="branch" size={12} color={token("subtitle")} />
+                <Text class="text-xs font-medium text-subtitle">
+                  {workspaceChoice() === "worktree" ? "新工作树" : "当前目录"}
+                </Text>
+              </View>
+              <If when={workspaceChoice() === "worktree" && projectHasUncommittedChanges(chosen())}>
+                <Text testID="new-thread-worktree-reason" class="text-xs text-warning-fg">{DIRTY_WORKTREE_REASON}</Text>
+              </If>
+            </View>
+          </If>
+          <If when={placed() && !machine()?.online}>
+            <Text testID="queued-note" class="px-3 text-sm text-description">{s.canStartThread() && s.connection() !== "connected" ? "连接中继后可发送任务" : `${machine()?.name ?? ""} 离线，任务会在它上线后发送`}</Text>
+          </If>
+          {/* A project registered from the palette stays chosen while its machine has not listed it yet. */}
+          <If when={chosen() ? p.registration(chosen()!) : null}>
+            {(state) => <Text testID={`project-${state()}`} class="px-3 text-sm text-description">
+              {state() === "pending" ? `等待 ${machine()?.name ?? "机器"} 确认登记` : `${machine()?.name ?? "机器"} 还没有确认登记这个项目`}
+            </Text>}
+          </If>
+          {/* The machine stopped advertising scratch threads after it was chosen: nothing is sent to it. */}
+          <If when={scratch()?.machineId && !placed()}><Text testID="scratch-unsupported" class="px-3 text-sm text-description">{scratchUnsupportedText}</Text></If>
+        </View>
+      </View>
+      <If when={!mobile() && p.open() && !s.chatSettingsOpen()}>
+        <Dialog open accessibilityLabel="选择项目" onOpenChange={({ open }) => { if (!open) p.hide(); }}
+          backdropClass="bg-overlay"
+          style={{ width: Math.min(640, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 640) / 2), marginTop: Math.max(24, (windowSize().height - 560) / 2) }}>
+          <ProjectPicker picker={p} machines={s.machines()} />
+        </Dialog>
+      </If>
+      <If when={mobile()}>
+        <Sheet open={p.open()} side="bottom" closeOnSwipe accessibilityLabel="选择项目"
+          popupClass="rounded-t-2xl bg-surface" backdropClass="bg-overlay" onOpenChange={({ open }) => { if (!open) p.hide(); }}>
+          <View testID="project-sheet" class="pb-3">
+            <View class="flex-row items-center justify-between px-4 pt-3"><Text class="text-base font-medium text-title">选择项目</Text><Button testID="project-sheet-close" label="关闭" variant="tertiary" onPress={p.hide} /></View>
+            <If when={p.open()}>{() => <ProjectPicker picker={p} machines={s.machines()} sheet />}</If>
+          </View>
+        </Sheet>
+      </If>
+    </View>
+  );
+}

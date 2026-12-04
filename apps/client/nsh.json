@@ -1,0 +1,57 @@
+{
+  "name": "Bosun",
+  "id": "dev.bosun.client.dev",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.6.1, <0.7",
+  "appearance": "system",
+  "theme": "theme.json",
+  "rust": ["ext/secure-store", "ext/local-store", "ext/editor", "ext/pdf-preview", "ext/attachment-export", "ext/power", "ext/live-activity", "ext/private-websocket", "ext/preview", "ext/artifact-host"],
+  "features": ["websocket"],
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "share": true,
+    "host": ["bosun.android.activity", "bosun.android.fcm"],
+    "notifications": true,
+    "network": { "hosts": ["relay-staging.6ah33l.apps.douni.one"] },
+    "openUrl": { "schemes": ["http", "https", "mailto", "vscode", "cursor", "zed", "jetbrains-gateway"] },
+    "process": { "env": ["BOSUN_CLIENT_RELAY_URL", "BOSUN_CLIENT_ACCOUNT_URL", "BOSUN_CLIENT_LIVE_RELAY_URL"] },
+    "webview": { "hosts": ["127.0.0.1"] }
+  },
+  "schemes": ["bosun"],
+  "android": {
+    "targetSdk": 36,
+    "usesCleartextTraffic": false
+  },
+  "ios": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Connect directly to your paired Bosun machines on your local network.",
+      "NSPhotoLibraryAddUsageDescription": "Save shared images from Bosun to your photo library."
+    }
+  },
+  "macos": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Connect directly to your paired Bosun machines on your local network."
+    }
+  },
+  "window": {
+    "title": "Bosun",
+    "defaultSize": {
+      "width": 1440,
+      "height": 900
+    },
+    "minSize": {
+      "width": 960,
+      "height": 600
+    },
+    "titleBar": {
+      "style": "hidden",
+      "height": 48
+    }
+  },
+  "icon": {
+    "macos": "assets/brand/app-icon-macos.png"
+  }
+}

@@ -1,0 +1,134 @@
+name: server images
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/relay-image.yml"
+      - ".github/scripts/smoke-server-image.sh"
+      - "apps/relay/Containerfile*"
+      - "apps/account/Containerfile*"
+  push:
+    tags: ["relay-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Container image version. Only stable versions such as v1.2.3 can move latest."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        service: [relay, account]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: apps/${{ matrix.service }}/Containerfile
+          load: true
+          tags: bosun-${{ matrix.service }}:ci
+      - name: Smoke test the local image
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: bash .github/scripts/smoke-server-image.sh "$SERVICE" "bosun-$SERVICE:ci"
+
+  publish:
+    if: >-
+      github.repository == 'bosun-hq/bosun' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    environment: bosun-relay-release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/bosun-${{ matrix.service }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [relay, account]
+    concurrency:
+      group: publish-bosun-${{ matrix.service }}-image
+      cancel-in-progress: false
+    steps:
+      - name: Validate the image version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version="${GITHUB_REF_NAME#relay-}"
+          else
+            version="$INPUT_VERSION"
+          fi
+          if [[ ! "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || (( ${#version} > 128 )); then
+            echo "Expected an image version such as v1.2.3 or v1.2.3-rc.1." >&2
+            exit 1
+          fi
+          stable=false
+          if [[ "$version" != *-* ]]; then stable=true; fi
+          printf 'value=%s\nstable=%s\n' "$version" "$stable" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the live release tag
+        if: github.event_name == 'push'
+        uses: ./.github/actions/verify-live-release-tag
+        with:
+          kind: relay
+      - name: Require a commit from main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the image and runtime SBOM
+        id: image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: apps/${{ matrix.service }}/Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE_REPOSITORY }}:${{ steps.version.outputs.value }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          sbom: true
+          provenance: false
+      - name: Smoke test the published digest
+        env:
+          SERVICE: ${{ matrix.service }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          image="$IMAGE_REPOSITORY@$IMAGE_DIGEST"
+          docker pull --quiet "$image" >/dev/null
+          bash .github/scripts/smoke-server-image.sh "$SERVICE" "$image"
+      - name: Promote the verified stable digest to latest
+        if: steps.version.outputs.stable == 'true'
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          latest="$IMAGE_REPOSITORY:latest"
+          docker buildx imagetools create --tag "$latest" "$IMAGE_REPOSITORY@$IMAGE_DIGEST"
+          [[ "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$latest")" == "$IMAGE_DIGEST" ]]
+          printf 'Verified stable image digest: `%s`\n' "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"

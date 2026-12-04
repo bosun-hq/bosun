@@ -1,0 +1,36 @@
+[package]
+name = "bosun-android-runner"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.97"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22.1"
+chacha20poly1305 = "0.10.1"
+data-encoding = "2"
+ed25519-dalek = "2.2.0"
+getrandom = "0.4"
+hkdf = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+nsh-platform-android = { version = "=0.6.1", default-features = false, features = ["js", "websocket", "editor", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "svg"] }
+nsh-base = "=0.6.1"
+bosun-credentials = { path = "../../ext/credentials" }
+bosun-client-native = { path = "../../ext/secure-store" }
+bosun-local-store = { path = "../../ext/local-store" }
+bosun-editor = { path = "../../ext/editor" }
+bosun-pdf-preview = { path = "../../ext/pdf-preview" }
+bosun-attachment-export = { path = "../../ext/attachment-export" }
+bosun-power = { path = "../../ext/power" }
+bosun-live-activity = { path = "../../ext/live-activity" }
+bosun-private-websocket = { path = "../../ext/private-websocket" }

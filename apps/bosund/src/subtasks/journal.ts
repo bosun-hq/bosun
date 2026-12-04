@@ -1,0 +1,754 @@
+import type { Database } from "bun:sqlite";
+import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
+import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
+import type { ReferenceRecord } from "../refs/index.ts";
+import type { TaskReference } from "../refs/task-references.ts";
+import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
+
+export type StoredTaskPolicyRule = Omit<TaskPolicyRule, "maxMode"> & { maxMode: BosunMode };
+export type StoredTaskPolicy = { rule: StoredTaskPolicyRule; revision: number };
+
+export type AttemptId = { task: string; attempt: string };
+export interface ChildLaunch {
+  id: AttemptId;
+  childThread: string;
+  claim: string;
+}
+export interface ChildRun extends ChildLaunch {
+  run: string;
+  runtimeGen: string;
+}
+export type Pending = { approval: string } | { question: string };
+export type TerminalState = "not_started" | "done" | "failed" | "declined" | "cancelled";
+export type ActiveState = "running" | "waiting_approval" | "waiting_input";
+export type TargetState = "accepted" | "pending_policy" | "paused" | TerminalState | ActiveState;
+
+/** This is local input to the identity and task services. Transport seals childKey to the target. */
+export interface Spawn extends AttemptId, TaskOrchestrationSpawn {
+  parentThread: string;
+  parentRun: string;
+  target: string;
+  runtime: string;
+  project: string;
+  model?: string;
+  workspace?: "shared" | "worktree";
+  base?: string;
+  mode: BosunMode;
+  text: string;
+  refs: readonly TaskReference[];
+  attachments: readonly AttachmentMeta[];
+  childKey: { thread: string; nonce: string; key: string; secret: string };
+  notAfter: number;
+}
+
+export interface TaskAck extends AttemptId, TaskOrchestrationAck {
+  state: TargetState;
+  reason?: string;
+  run?: string;
+  result?: TaskJson;
+  failure?: Failure;
+  pending?: Pending;
+  limit?: LimitState;
+}
+
+export type ParentState = TaskState | "blocked" | "blocked_failed" | "queued";
+
+export type DependencyBinding = AttemptId & { resultDigest: string };
+
+export interface StagedSpawn {
+  spawn: Spawn;
+  dependencies: DependencyBinding[];
+  digest: string;
+}
+
+/** Machine-local identity of the originating native session. */
+export interface TaskDeliverySession {
+  native: string;
+  runtimeEpoch: number;
+  account: string | null;
+  state: string | null;
+}
+
+export interface Delegation {
+  input: Omit<Spawn, "notAfter" | "childKey" | keyof AttemptId | "parentThread" | "parentRun">;
+  number: number;
+  runtimeGen: string;
+  deliveryRun: string;
+  deliverySession?: TaskDeliverySession;
+  dependencies: readonly string[];
+  includeResults: boolean;
+  callerMode?: BosunMode;
+  peers?: readonly string[];
+}
+
+export interface PeerMessage {
+  id: string;
+  parentThread: string;
+  fromTask: string;
+  fromAttempt: string;
+  toTask: string;
+  toAttempt: string;
+  body: string;
+  bodyBytes: number;
+  createdAt: number;
+  deliveredAt: number | null;
+  readAt: number | null;
+}
+
+export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
+  parentThread: string;
+  parentRun: string;
+  target: string;
+  childThread: string;
+  spawnCommand: string;
+  state: ParentState;
+  delegation?: Delegation;
+  peers?: string[];
+  effectiveMode?: BosunMode;
+  blockedBy?: string[];
+  dependencyAttempts?: DependencyBinding[];
+  /** Exact task text staged in the sealed outbox, including any dependency results. */
+  sentText?: string;
+  staged?: StagedSpawn;
+  supersedes?: string;
+  retiring?: string;
+  pendingSpawn?: Spawn;
+  orchestrationVersion?: 1;
+  structured?: true;
+  queueSequence?: number;
+  queueApproved?: true;
+  automaticRetry?: true;
+  since: number;
+  requestedAt: number;
+  current: boolean;
+  cancelledAt?: number;
+  cancelSentAt?: number;
+  cancelReason?: string;
+  lastHeartbeat?: number;
+  lastRemoteHeartbeat?: number;
+  heartbeatBoots?: Record<string, { at: number; n: number }>;
+  activeState?: ActiveState;
+  proof?: "revoked" | "target_ack" | "unsent";
+  outcome?: TaskAck;
+}
+
+export interface TargetAttempt extends AttemptId {
+  parent: string;
+  state: TaskState;
+  spawn?: Spawn;
+  spawnDigest?: string;
+  isolated?: { base?: string };
+  orchestrationVersion?: 1;
+  returns?: TaskReturnSchema;
+  submissions?: Record<string, { digest: string; reply: SubmissionReply }>;
+  structuredResult?: { result: TaskJson };
+  terminalAt?: number;
+  childThread?: string;
+  parentThread?: string;
+  grantedRefs?: string[];
+  effectiveMode?: BosunMode;
+  policyOffer?: Extract<IncomingTaskRequest, { status: "pending" }>;
+  policyDirectory?: string;
+  policyApproval?: { revision: number; directory: string | null; client: string };
+  startClaim?: string;
+  /** Undefined for reservations written before the handoff fence was introduced. */
+  startHandoff?: boolean;
+  startPolicy?: { revision: number; directory: string };
+  cancellingAt?: number;
+  run?: string;
+  runtimeGen?: string;
+  question?: {
+    item: string;
+    request: string;
+    questions: unknown;
+  };
+  outcome?: TaskAck;
+}
+
+export type SubmissionReply = { accepted: true }
+  | { error: "too_large" | "result_invalid"; remaining: number }
+  | { error: "invalid" | "closed" | "result_attempts_exhausted" | "result_already_submitted" };
+
+/**
+ * Only machine-local data. Transport effects are sent through the device identity provider.
+ * Callers consume these in id order and acknowledge only after their durable side effect.
+ * A consumer retries with the same id, including for result injection into the parent queue.
+ */
+export type Effect =
+  | { kind: "card"; card: ParentAttempt }
+  | { kind: "spawn"; to: string; commandId: string; spawn: Spawn }
+  | { kind: "revoke"; commandId: string; id: AttemptId }
+  | { kind: "cancel"; to: string; id: AttemptId; reason: string }
+  | { kind: "ack"; to: string; ack: TaskAck; wire?: CommandEnvelope }
+  | ({ kind: "interrupt" } & ChildRun)
+  // #41: under the child writer lock, match the waiting limit by thread, attempt, run and pauseId.
+  // Persist status "cancelled", clear autoResume/resumeAt and the timer, then release the ack.
+  // The consumer must fence the matching resume handoff and treat an already applied effect as success.
+  | { kind: "cancel_limit"; id: AttemptId; childThread: string; run: string; pauseId: string }
+  | { kind: "result"; id: AttemptId; parentThread: string; parentRun: string; result: string }
+  | { kind: "send"; id: AttemptId; childThread: string; delivery: "new" | "queue" | "steer"; input: UserInput }
+  | { kind: "peer_message"; messageId: string; parentThread: string; from: AttemptId; to: AttemptId; childThread: string; wake: boolean }
+  | { kind: "peer_audit"; messageId: string; parentThread: string; from: AttemptId; to: AttemptId; bodyBytes: number; status: "queued" | "woken" | "delivered" };
+
+export type ChildAnswer = VerifiedAnswer & { childThread: string };
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS subtask_parent (
+  attempt TEXT PRIMARY KEY, task TEXT NOT NULL, current INTEGER NOT NULL, body TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS subtask_parent_current ON subtask_parent (task) WHERE current = 1;
+CREATE TABLE IF NOT EXISTS subtask_heartbeat_key (
+  attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL,
+  list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_heartbeat_clock (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1), at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_queue_clock (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sequence INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_target (
+  attempt TEXT PRIMARY KEY, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_reference (
+  attempt TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt, ref)
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_tombstone (
+  parent TEXT NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (parent, attempt)
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_result_claim (
+  attempt TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, parent_run TEXT NOT NULL,
+  runtime_gen TEXT NOT NULL, source TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_effect (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_policy (
+  source TEXT PRIMARY KEY, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_policy_state (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision INTEGER NOT NULL, inbox TEXT
+) STRICT;
+INSERT OR IGNORE INTO subtask_policy_state VALUES (1, 0, NULL);
+CREATE TABLE IF NOT EXISTS subtask_policy_caps (
+  slot INTEGER PRIMARY KEY CHECK (slot = 1),
+  account_cap TEXT, local_cap TEXT
+) STRICT;
+INSERT OR IGNORE INTO subtask_policy_caps VALUES (1, NULL, NULL);
+CREATE TABLE IF NOT EXISTS subtask_card_record (
+  id INTEGER PRIMARY KEY, body TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_command (
+  sender TEXT NOT NULL, command TEXT NOT NULL, digest TEXT NOT NULL,
+  body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (sender, command)
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_peer_messages (
+  id TEXT PRIMARY KEY,
+  parent_thread TEXT NOT NULL,
+  from_task TEXT NOT NULL,
+  from_attempt TEXT NOT NULL,
+  to_task TEXT NOT NULL,
+  to_attempt TEXT NOT NULL,
+  body TEXT NOT NULL,
+  body_bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  delivered_at INTEGER,
+  read_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS subtask_peer_messages_inbox
+  ON subtask_peer_messages (to_task, to_attempt, created_at, id);
+CREATE INDEX IF NOT EXISTS subtask_peer_messages_pending
+  ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL;
+`;
+
+export type DeliveryState = "claimed" | "delivered" | "refused" | "uncertain";
+type ClaimSource = "tool" | "native";
+
+export function taskOutcomeDigest(outcome: TaskAck | undefined): string {
+  if (!outcome) return commandDigest({});
+  const { state, reason, failure, result, resultFormat, resultOverflow } = outcome;
+  return commandDigest({ state, ...(reason !== undefined && { reason }), ...(failure && { failure }),
+    ...(result !== undefined && { result }), ...(resultFormat && { resultFormat }), ...(resultOverflow && { resultOverflow }) });
+}
+
+type BodyRow = { body: string };
+type PeerMessageRow = {
+  id: string;
+  parent_thread: string;
+  from_task: string;
+  from_attempt: string;
+  to_task: string;
+  to_attempt: string;
+  body: string;
+  body_bytes: number;
+  created_at: number;
+  delivered_at: number | null;
+  read_at: number | null;
+};
+const parse = <T>(row: BodyRow | null): T | null => row ? JSON.parse(row.body) as T : null;
+const toPeerMessage = (row: PeerMessageRow): PeerMessage => ({
+  id: row.id,
+  parentThread: row.parent_thread,
+  fromTask: row.from_task,
+  fromAttempt: row.from_attempt,
+  toTask: row.to_task,
+  toAttempt: row.to_attempt,
+  body: row.body,
+  bodyBytes: row.body_bytes,
+  createdAt: row.created_at,
+  deliveredAt: row.delivered_at,
+  readAt: row.read_at,
+});
+
+export class SubtaskJournal {
+  private readonly parentListeners = new Set<() => void>();
+  private readonly peerListeners = new Set<(message: PeerMessage) => void>();
+  private notifyQueued = false;
+
+  constructor(private readonly db: Database) {
+    db.run(SCHEMA);
+    this.atomic(() => {
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(subtask_result_claim)").all();
+      if (!columns.some(column => column.name === "state")) {
+        db.run(`
+          ALTER TABLE subtask_result_claim ADD COLUMN state TEXT NOT NULL DEFAULT 'uncertain';
+          ALTER TABLE subtask_result_claim ADD COLUMN receipt TEXT;
+          ALTER TABLE subtask_result_claim ADD COLUMN digest TEXT;
+          ALTER TABLE subtask_result_claim ADD COLUMN prior_refusal INTEGER NOT NULL DEFAULT 0;
+        `);
+      }
+      // No process which could verify receipt survives a daemon restart.
+      db.run("UPDATE subtask_result_claim SET state = 'uncertain' WHERE state = 'claimed'");
+    });
+    // #152 stored only the attempt and child thread in pending interrupts.
+    this.atomic(() => {
+      const legacy = db.query<BodyRow & { id: number }, []>(`
+        SELECT id, body FROM subtask_effect
+        WHERE json_extract(body, '$.kind') = 'interrupt' AND json_type(body, '$.claim') IS NULL
+      `).all();
+      for (const { id, body } of legacy) {
+        const effect = JSON.parse(body) as { kind: "interrupt"; id: AttemptId; childThread: string };
+        const row = this.target(effect.id.attempt);
+        if (row?.task === effect.id.task && row.childThread === effect.childThread &&
+          row.cancellingAt !== undefined && row.startClaim && row.run && row.runtimeGen) {
+          const scoped: Effect = { ...effect, claim: row.startClaim, run: row.run, runtimeGen: row.runtimeGen };
+          db.query("UPDATE subtask_effect SET body = ? WHERE id = ?").run(JSON.stringify(scoped), id);
+        } else {
+          this.finishEffect(id);
+        }
+      }
+    });
+  }
+
+  atomic<T>(work: () => T): T { return this.db.transaction(work).immediate(); }
+
+  parent(attempt: string): ParentAttempt | null {
+    return parse(this.db.query<BodyRow, [string]>("SELECT body FROM subtask_parent WHERE attempt = ?").get(attempt));
+  }
+
+  current(task: string): ParentAttempt | null {
+    return parse(this.db.query<BodyRow, [string]>("SELECT body FROM subtask_parent WHERE task = ? AND current = 1").get(task));
+  }
+
+  parentByChildThread(childThread: string): ParentAttempt | null {
+    return parse(this.db.query<BodyRow, [string]>(
+      "SELECT body FROM subtask_parent WHERE json_extract(body, '$.childThread') = ? ORDER BY current DESC, rowid DESC LIMIT 1",
+    ).get(childThread));
+  }
+
+  parents(): ParentAttempt[] {
+    return this.db.query<BodyRow, []>("SELECT body FROM subtask_parent ORDER BY rowid").all().map((row) => parse<ParentAttempt>(row)!);
+  }
+
+  nextQueueSequence(): number {
+    return this.db.query<{ sequence: number }, []>(`
+      INSERT INTO subtask_queue_clock VALUES (1, 1)
+      ON CONFLICT(singleton) DO UPDATE SET sequence = sequence + 1
+      RETURNING sequence
+    `).get()!.sequence;
+  }
+
+  saveHeartbeatKey(attempt: string, child: Spawn["childKey"], listSeq: number): void {
+    this.db.query("INSERT INTO subtask_heartbeat_key (attempt, thread, key, secret, list_seq) VALUES (?, ?, ?, ?, ?)")
+      .run(attempt, child.thread, child.key, child.secret, listSeq);
+  }
+
+  heartbeatKeys(): { attempt: string; target: string; thread: string; key: string; secret: string; listSeq: number }[] {
+    return this.db.query<{ attempt: string; target: string; thread: string; key: string; secret: string; listSeq: number }, []>(`
+      SELECT k.attempt, json_extract(p.body, '$.target') AS target, k.thread, k.key, k.secret, k.list_seq AS listSeq
+      FROM subtask_heartbeat_key k JOIN subtask_parent p ON p.attempt = k.attempt
+      WHERE k.retired = 0 AND p.current = 1
+        AND json_extract(p.body, '$.state') IN ('running', 'waiting_input', 'waiting_approval', 'stalled')
+    `).all();
+  }
+
+  retireHeartbeatKey(attempt: string): void {
+    this.db.query("UPDATE subtask_heartbeat_key SET retired = 1 WHERE attempt = ?").run(attempt);
+  }
+
+  heartbeatTime(wall: number): number {
+    this.db.query(`INSERT INTO subtask_heartbeat_clock VALUES (1, ?)
+      ON CONFLICT(singleton) DO UPDATE SET at = excluded.at WHERE excluded.at > at`).run(wall);
+    return this.db.query<{ at: number }, []>("SELECT at FROM subtask_heartbeat_clock WHERE singleton = 1").get()!.at;
+  }
+
+  onParentChange(listener: () => void): () => void {
+    this.parentListeners.add(listener);
+    return () => this.parentListeners.delete(listener);
+  }
+
+  putParent(row: ParentAttempt): void {
+    this.db.query(`
+      INSERT INTO subtask_parent VALUES (?, ?, ?, ?)
+      ON CONFLICT(attempt) DO UPDATE SET current = excluded.current, body = excluded.body
+    `).run(row.attempt, row.task, row.current ? 1 : 0, JSON.stringify(row));
+    if (this.parentListeners.size && !this.notifyQueued) {
+      this.notifyQueued = true;
+      // Re-read only after SQLite has committed (or rolled back) the enclosing transaction.
+      queueMicrotask(() => {
+        this.notifyQueued = false;
+        for (const listener of this.parentListeners) listener();
+      });
+    }
+  }
+
+  target(attempt: string): TargetAttempt | null {
+    return parse(this.db.query<BodyRow, [string]>("SELECT body FROM subtask_target WHERE attempt = ?").get(attempt));
+  }
+
+  targets(): TargetAttempt[] {
+    return this.db.query<BodyRow, []>("SELECT body FROM subtask_target ORDER BY rowid").all().map((row) => parse<TargetAttempt>(row)!);
+  }
+
+  putTarget(row: TargetAttempt): void {
+    this.db.query(`
+      INSERT INTO subtask_target VALUES (?, ?)
+      ON CONFLICT(attempt) DO UPDATE SET body = excluded.body
+    `).run(row.attempt, JSON.stringify(row));
+  }
+
+  reference(attempt: string, ref: string): ReferenceRecord | null {
+    return parse(this.db.query<BodyRow, [string, string]>(
+      "SELECT body FROM subtask_reference WHERE attempt = ? AND ref = ?",
+    ).get(attempt, ref));
+  }
+
+  saveReferences(attempt: string, references: readonly TaskReference[]): void {
+    for (const { ref, record } of references) {
+      if (record) this.db.query("INSERT OR IGNORE INTO subtask_reference VALUES (?, ?, ?)")
+        .run(attempt, ref, JSON.stringify(record));
+    }
+  }
+
+  tombstoned(parent: string, attempt: string, now: number): boolean {
+    return this.db.query<{ valid: number }, [string, string, number]>(
+      "SELECT 1 AS valid FROM subtask_tombstone WHERE parent = ? AND attempt = ? AND expires >= ?",
+    ).get(parent, attempt, now) !== null;
+  }
+
+  tombstone(parent: string, attempt: string, expires: number): void {
+    this.db.query(`
+      INSERT INTO subtask_tombstone VALUES (?, ?, ?)
+      ON CONFLICT(parent, attempt) DO UPDATE SET expires = MAX(expires, excluded.expires)
+    `).run(parent, attempt, expires);
+  }
+
+  pruneTombstones(now: number): void {
+    this.db.query("DELETE FROM subtask_tombstone WHERE expires < ?").run(now);
+  }
+
+  resultDelivery(attempt: string): DeliveryState | undefined {
+    return this.db.query<{ state: DeliveryState }, [string]>(
+      "SELECT state FROM subtask_result_claim WHERE attempt = ?",
+    ).get(attempt)?.state;
+  }
+
+  /** A definite refusal allows the other path once. A restart or ambiguity never does. */
+  claimResult(row: ParentAttempt, source: ClaimSource, receipt: string, runtimeGen: string, run: string): boolean {
+    const modern = row.orchestrationVersion === 1;
+    if (!row.current || (modern
+      ? !["done", "failed", "cancelled", "declined", "not_started"].includes(row.state)
+      : row.state !== "done" || row.outcome?.result === undefined)) return false;
+    const digest = !modern ? commandDigest({ result: row.outcome!.result })
+      : row.breaker?.state === "open" ? commandDigest({ state: "failed", reason: "start_breaker_open" })
+        : taskOutcomeDigest(row.outcome);
+    return this.db.query(`
+      INSERT INTO subtask_result_claim (attempt, parent_thread, parent_run, runtime_gen, source, state, receipt, digest)
+      VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)
+      ON CONFLICT(attempt) DO UPDATE SET source = excluded.source, state = 'claimed', prior_refusal = 1,
+        receipt = excluded.receipt, parent_run = excluded.parent_run, runtime_gen = excluded.runtime_gen
+      WHERE state = 'refused' AND prior_refusal = 0 AND source <> excluded.source AND digest = excluded.digest
+    `).run(row.attempt, row.parentThread, run, runtimeGen, source, receipt, digest).changes === 1;
+  }
+
+  finishResult(
+    source: ClaimSource, receipt: string, thread: string, runtimeGen: string, state: Exclude<DeliveryState, "claimed">,
+    run?: string,
+  ): string | undefined {
+    return this.db.query<{ attempt: string }, [DeliveryState, ClaimSource, string, string, string, string | null, string | null]>(`
+      UPDATE subtask_result_claim SET state = ?
+      WHERE source = ? AND receipt = ? AND parent_thread = ? AND runtime_gen = ?
+        AND state = 'claimed' AND (? IS NULL OR parent_run = ?)
+      RETURNING attempt
+    `).get(state, source, receipt, thread, runtimeGen, run ?? null, run ?? null)?.attempt;
+  }
+
+  emit(effect: Effect): void {
+    this.db.query("INSERT INTO subtask_effect (body) VALUES (?)").run(JSON.stringify(effect));
+  }
+
+  effects(limit = 100, after = 0): Array<{ id: number; effect: Effect }> {
+    return this.db.query<BodyRow & { id: number }, [number, number]>(
+      "SELECT id, body FROM subtask_effect WHERE id > ? ORDER BY id LIMIT ?",
+    ).all(after, Math.max(0, Math.min(limit, 500))).map((row) => ({ id: row.id, effect: parse<Effect>(row)! }));
+  }
+
+  finishEffect(id: number): void { this.db.query("DELETE FROM subtask_effect WHERE id = ?").run(id); }
+
+  finishRevoke(spawnCommand: string): void {
+    this.db.query(`
+      DELETE FROM subtask_effect WHERE json_extract(body, '$.kind') = 'revoke'
+        AND json_extract(body, '$.commandId') = ?
+    `).run(spawnCommand);
+  }
+
+  acks(): Array<{ id: number; effect: Extract<Effect, { kind: "ack" }> }> {
+    return this.db.query<BodyRow & { id: number }, []>(`
+      SELECT a.id, a.body FROM subtask_effect a
+      WHERE json_extract(a.body, '$.kind') = 'ack' AND NOT EXISTS (
+        SELECT 1 FROM subtask_effect e
+        WHERE e.id < a.id AND json_extract(e.body, '$.kind') = 'cancel_limit'
+          AND json_extract(e.body, '$.id.attempt') = json_extract(a.body, '$.ack.attempt')
+      )
+      ORDER BY a.id LIMIT 100
+    `).all().map(row => ({ id: row.id, effect: parse<Extract<Effect, { kind: "ack" }>>(row)! }));
+  }
+
+  sealAck(id: number, effect: Extract<Effect, { kind: "ack" }>): void {
+    this.db.query("UPDATE subtask_effect SET body = ? WHERE id = ?").run(JSON.stringify(effect), id);
+  }
+
+  finishAck(command: string): void {
+    this.db.query("DELETE FROM subtask_effect WHERE json_extract(body, '$.wire.id') = ?").run(command);
+  }
+
+  dropRevokedParentEffects(attempt: string): void {
+    this.db.query(`
+      DELETE FROM subtask_effect WHERE (
+        json_extract(body, '$.kind') IN ('revoke', 'cancel') AND json_extract(body, '$.id.attempt') = ?1
+      ) OR (json_extract(body, '$.kind') = 'card' AND json_extract(body, '$.card.attempt') = ?1
+      ) OR (json_extract(body, '$.kind') = 'spawn' AND json_extract(body, '$.spawn.attempt') = ?1)
+    `).run(attempt);
+  }
+
+  dropSends(attempt: string): void {
+    this.db.query(`
+      DELETE FROM subtask_effect
+      WHERE json_extract(body, '$.kind') = 'send' AND json_extract(body, '$.id.attempt') = ?
+    `).run(attempt);
+  }
+
+  policy(source: string): StoredTaskPolicyRule | null {
+    // The provisional branch stored the revision with each rule. Keep those rules on upgrade.
+    return parse<StoredTaskPolicy>(this.db.query<BodyRow, [string]>(
+      "SELECT body FROM subtask_policy WHERE source = ?",
+    ).get(source))?.rule ?? null;
+  }
+
+  policyRevision(): number {
+    return this.db.query<{ revision: number }, []>("SELECT revision FROM subtask_policy_state").get()!.revision;
+  }
+
+  policyCaps(): { account_cap: PermissionMode | null; local_cap: PermissionMode | null } {
+    return this.db.query<{ account_cap: PermissionMode | null; local_cap: PermissionMode | null }, []>(
+      "SELECT account_cap, local_cap FROM subtask_policy_caps WHERE slot = 1",
+    ).get()!;
+  }
+
+  setAccountPolicyCap(mode: PermissionMode): void {
+    this.db.query("UPDATE subtask_policy_caps SET account_cap = ? WHERE slot = 1").run(mode);
+  }
+
+  syncLocalPolicyCap(mode: PermissionMode | null): void {
+    this.db.transaction(() => {
+      if (this.policyCaps().local_cap === mode) return;
+      const revision = this.policyRevision() + 1;
+      if (!Number.isSafeInteger(revision)) throw new Error("task policy revision exhausted");
+      this.db.query("UPDATE subtask_policy_caps SET local_cap = ? WHERE slot = 1").run(mode);
+      this.db.query("UPDATE subtask_policy_state SET revision = ?").run(revision);
+    })();
+  }
+
+  setPolicy(source: string, policy: StoredTaskPolicy): void {
+    this.db.query(`INSERT INTO subtask_policy VALUES (?, ?) ON CONFLICT(source) DO UPDATE SET body = excluded.body`)
+      .run(source, JSON.stringify(policy));
+    this.db.query("UPDATE subtask_policy_state SET revision = ?").run(policy.revision);
+  }
+
+  incomingThread(): string | null {
+    return this.db.query<{ inbox: string | null }, []>("SELECT inbox FROM subtask_policy_state").get()!.inbox;
+  }
+
+  setIncomingThread(thread: string): void {
+    this.db.query("UPDATE subtask_policy_state SET inbox = ?").run(thread);
+  }
+
+  emitCard(card: IncomingTaskRequest): void {
+    this.db.query("INSERT INTO subtask_card_record (body) VALUES (?)").run(JSON.stringify(card));
+  }
+
+  nextCard(): { id: number; card: IncomingTaskRequest } | null {
+    const row = this.db.query<BodyRow & { id: number }, []>(
+      "SELECT id, body FROM subtask_card_record ORDER BY id LIMIT 1",
+    ).get();
+    return row && { id: row.id, card: parse<IncomingTaskRequest>(row)! };
+  }
+
+  finishCard(id: number): void {
+    this.db.query("DELETE FROM subtask_card_record WHERE id = ?").run(id);
+  }
+
+  policySources(): string[] {
+    return this.db.query<{ source: string }, []>("SELECT source FROM subtask_policy ORDER BY source").all().map(row => row.source);
+  }
+
+  command(sender: string, id: string): { digest: string; result: CommandResultBody } | null {
+    const row = this.db.query<BodyRow & { digest: string }, [string, string]>(
+      "SELECT digest, body FROM subtask_command WHERE sender = ? AND command = ?",
+    ).get(sender, id);
+    return row && { digest: row.digest, result: parse<CommandResultBody>(row)! };
+  }
+
+  putCommand(sender: string, id: string, digest: string, result: CommandResultBody): void {
+    this.db.query("INSERT INTO subtask_command VALUES (?, ?, ?, ?, ?)")
+      .run(sender, id, digest, JSON.stringify(result), result.at);
+  }
+
+  pruneCommands(before: number): void { this.db.query("DELETE FROM subtask_command WHERE at < ?").run(before); }
+
+  onPeerMessage(listener: (message: PeerMessage) => void): () => void {
+    this.peerListeners.add(listener);
+    return () => this.peerListeners.delete(listener);
+  }
+
+  insertPeerMessage(message: PeerMessage): void {
+    this.db.query(`
+      INSERT INTO subtask_peer_messages
+        (id, parent_thread, from_task, from_attempt, to_task, to_attempt, body, body_bytes, created_at, delivered_at, read_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      message.id, message.parentThread, message.fromTask, message.fromAttempt,
+      message.toTask, message.toAttempt, message.body, message.bodyBytes,
+      message.createdAt, message.deliveredAt, message.readAt,
+    );
+    if (this.peerListeners.size) {
+      const id = message.id;
+      queueMicrotask(() => {
+        // Re-read after commit so rolled-back transactions never trigger listeners.
+        const persisted = this.peerMessage(id);
+        if (!persisted) return;
+        for (const listener of this.peerListeners) listener(persisted);
+      });
+    }
+  }
+
+  peerMessage(id: string): PeerMessage | null {
+    const row = this.db.query<PeerMessageRow, [string]>(
+      "SELECT * FROM subtask_peer_messages WHERE id = ?",
+    ).get(id);
+    return row ? toPeerMessage(row) : null;
+  }
+
+  peerInbox(
+    toTask: string,
+    toAttempt: string,
+    options: { unreadOnly?: boolean; undeliveredOnly?: boolean; limit?: number } = {},
+  ): PeerMessage[] {
+    const limit = Math.max(1, Math.min(options.limit ?? 64, 256));
+    const filter = options.undeliveredOnly
+      ? "AND delivered_at IS NULL"
+      : options.unreadOnly
+        ? "AND read_at IS NULL AND delivered_at IS NULL"
+        : "";
+    return this.db.query<PeerMessageRow, [string, string, number]>(`
+      SELECT * FROM subtask_peer_messages
+      WHERE to_task = ? AND to_attempt = ? ${filter}
+      ORDER BY created_at ASC, rowid ASC
+      LIMIT ?
+    `).all(toTask, toAttempt, limit).map(toPeerMessage);
+  }
+
+  peerMessagesForParent(parentThread: string, limit = 128): PeerMessage[] {
+    return this.db.query<PeerMessageRow, [string, number]>(`
+      SELECT * FROM subtask_peer_messages
+      WHERE parent_thread = ?
+      ORDER BY created_at ASC, rowid ASC
+      LIMIT ?
+    `).all(parentThread, Math.max(1, Math.min(limit, 512))).map(toPeerMessage);
+  }
+
+  markPeerMessagesDelivered(
+    toTask: string,
+    toAttempt: string,
+    ids: readonly string[],
+    at: number,
+    markRead = true,
+  ): number {
+    if (!ids.length) return 0;
+    const stmt = markRead
+      ? this.db.query(`
+          UPDATE subtask_peer_messages
+          SET delivered_at = COALESCE(delivered_at, ?), read_at = COALESCE(read_at, ?)
+          WHERE id = ? AND to_task = ? AND to_attempt = ?
+        `)
+      : this.db.query(
+          "UPDATE subtask_peer_messages SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND to_task = ? AND to_attempt = ?",
+        );
+    let updated = 0;
+    for (const id of ids) {
+      updated += (markRead ? stmt.run(at, at, id, toTask, toAttempt) : stmt.run(at, id, toTask, toAttempt)).changes;
+    }
+    return updated;
+  }
+
+  unmarkPeerMessagesDelivered(toTask: string, toAttempt: string, ids: readonly string[]): number {
+    if (!ids.length) return 0;
+    const stmt = this.db.query(`
+      UPDATE subtask_peer_messages
+      SET delivered_at = NULL, read_at = NULL
+      WHERE id = ? AND to_task = ? AND to_attempt = ?
+    `);
+    let updated = 0;
+    for (const id of ids) updated += stmt.run(id, toTask, toAttempt).changes;
+    return updated;
+  }
+
+  markPeerMessagesRead(toTask: string, toAttempt: string, ids: readonly string[], at: number): number {
+    if (!ids.length) return 0;
+    const stmt = this.db.query(`
+      UPDATE subtask_peer_messages
+      SET delivered_at = COALESCE(delivered_at, ?), read_at = COALESCE(read_at, ?)
+      WHERE id = ? AND to_task = ? AND to_attempt = ?
+    `);
+    let updated = 0;
+    for (const id of ids) updated += stmt.run(at, at, id, toTask, toAttempt).changes;
+    return updated;
+  }
+
+  countPeerMessagesFrom(fromTask: string, fromAttempt: string, toTask?: string): number {
+    if (toTask !== undefined) {
+      return this.db.query<{ count: number }, [string, string, string]>(
+        "SELECT COUNT(*) AS count FROM subtask_peer_messages WHERE from_task = ? AND from_attempt = ? AND to_task = ?",
+      ).get(fromTask, fromAttempt, toTask)!.count;
+    }
+    return this.db.query<{ count: number }, [string, string]>(
+      "SELECT COUNT(*) AS count FROM subtask_peer_messages WHERE from_task = ? AND from_attempt = ?",
+    ).get(fromTask, fromAttempt)!.count;
+  }
+
+  countPeerInboxUnread(toTask: string, toAttempt: string): number {
+    return this.db.query<{ count: number }, [string, string]>(
+      "SELECT COUNT(*) AS count FROM subtask_peer_messages WHERE to_task = ? AND to_attempt = ? AND read_at IS NULL AND delivered_at IS NULL",
+    ).get(toTask, toAttempt)!.count;
+  }
+}

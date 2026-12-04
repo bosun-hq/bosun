@@ -1,0 +1,3 @@
+[test]
+# NSH UI tests (`*.test.tsx` importing "nsh/test") run under `nsh test`, not `bun test`.
+pathIgnorePatterns = ["apps/client/**", "tests/client-local-store/**"]

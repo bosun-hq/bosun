@@ -1,0 +1,97 @@
+name: publish Android internal test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Stage release workflow run ID for this version tag
+        type: string
+        required: true
+      draft:
+        description: Leave the release as a draft in Play Console
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: bosun-play-internal
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-live-release-tag
+        with:
+          allow-dispatch: "true"
+      - name: Verify the bundle run belongs to this tag
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        env:
+          RELEASE_RUN_ID: ${{ inputs.run-id }}
+        with:
+          script: |
+            const runId = process.env.RELEASE_RUN_ID;
+            if (!/^[1-9][0-9]*$/.test(runId)) throw new Error('Enter a stage release run ID.');
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: runId,
+            });
+            if (run.path !== '.github/workflows/release.yml' || run.event !== 'push' ||
+                run.head_sha !== context.sha || run.status !== 'completed') {
+              throw new Error('Select a completed stage release run for the selected tag.');
+            }
+
+  internal:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: bosun-android-release
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bosun-android-${{ github.ref_name }}
+          path: ${{ runner.temp }}/bosun-android
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Native Shell
+        run: |
+          nsh_install=$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")
+          curl -fsSLo "$nsh_install/nsh.tar.gz" \
+            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-x86_64.tar.gz
+          printf '9a7ac692f1c229df476be8ff83a3c5912d271453b644e313f02cb19d18696070  %s\n' \
+            "$nsh_install/nsh.tar.gz" | sha256sum --check
+          tar -xzf "$nsh_install/nsh.tar.gz" -C "$nsh_install"
+          echo "$nsh_install/nsh/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/verify-live-release-tag
+        with:
+          allow-dispatch: "true"
+      - name: Upload to Google Play internal testing
+        env:
+          BOSUN_PLAY_SERVICE_ACCOUNT: ${{ secrets.BOSUN_PLAY_SERVICE_ACCOUNT }}
+          BOSUN_PLAY_DRAFT: ${{ inputs.draft }}
+        run: |
+          umask 077
+          NSH_PLAY_CREDENTIALS=$(mktemp "$RUNNER_TEMP/bosun-play.XXXXXXXX")
+          export NSH_PLAY_CREDENTIALS
+          trap 'rm -f -- "$NSH_PLAY_CREDENTIALS"' EXIT
+          test -n "$BOSUN_PLAY_SERVICE_ACCOUNT"
+          printf '%s' "$BOSUN_PLAY_SERVICE_ACCOUNT" > "$NSH_PLAY_CREDENTIALS"
+          unset BOSUN_PLAY_SERVICE_ACCOUNT
+          mode=--draft
+          if [[ "$BOSUN_PLAY_DRAFT" == false ]]; then mode=--active; fi
+          bash scripts/publish-android.sh "$RUNNER_TEMP/bosun-android/Bosun.aab" "$mode"

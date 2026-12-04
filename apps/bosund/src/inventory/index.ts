@@ -1,0 +1,378 @@
+// Runtime inventory, usage and rate limits for one machine (BOS-303, BOS-701 bosund part).
+//
+// Discovery projects a minimized summary from this machine-local service.
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"; // Atomic, mode-0600 cache replacement.
+import { dirname, join, resolve } from "node:path";
+import { shiftUsageDay, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS } from "@bosun/identity";
+import { codexStateHome } from "../adapters/codex/launch.ts";
+import type { ClaudeUsageAccount, QuotaSnapshot } from "../adapters/types.ts";
+import { type Env, userHome } from "../config.ts";
+import { inventoryFailureCode } from "../log-fields.ts";
+import type { RuntimeId } from "../runtimes.ts";
+import { VERSION } from "../version.ts";
+import { AccountRegistry } from "./accounts.ts";
+import { RateLimitBook } from "./ratelimits.ts";
+import { type ProbeOptions, type ProbedRuntime, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
+import { extractRateLimitWait, type QuotaProbeOutcome } from "./runtime-quota-cadence.ts";
+import { currentClaudeQuota, freshQuotaTime, type CurrentRuntimeQuota } from "./runtime-quota-state.ts";
+import { normalizeClaudeQuotaEvent, type NativeClaudeQuotaWindow, type NativeRuntimeQuota } from "./runtime-quota-native.ts";
+import type { LocalUsageHistory } from "./usage-summary.ts";
+import { type ScanStats, UsageStore, type UsageSources } from "./usage-store.ts";
+import {
+  INVENTORY_SNAPSHOT_VERSION,
+  type InventorySnapshot,
+  type ModelCatalogProblem,
+  type RateLimitState,
+  type RuntimeInventory,
+} from "./types.ts";
+
+export * from "./types.ts";
+export { accountId } from "./accounts.ts";
+export { PRICES, PRICING_AS_OF, normalizeModel, requestCost } from "./pricing.ts";
+export { RateLimitBook, mapWindow } from "./ratelimits.ts";
+export { parseResetTime } from "./reset-text.ts";
+export { probeRuntimes } from "./runtimes-probe.ts";
+export { UsageStore } from "./usage-store.ts";
+export type { ScanStats, UsageSources } from "./usage-store.ts";
+
+export interface InventoryPaths {
+  /** SQLite usage store (offsets and aggregates). */
+  usageDb: string;
+  /** Latest rate-limit book. */
+  rateLimits: string;
+  /** Local account labels (0600). */
+  accounts: string;
+}
+
+export function inventoryPaths(bosunHome: string): InventoryPaths {
+  return {
+    usageDb: join(bosunHome, "usage.db"),
+    rateLimits: join(bosunHome, "ratelimits.json"),
+    accounts: join(bosunHome, "accounts.json"),
+  };
+}
+
+/** Read-only native history roots, including custom profiles and archived Codex sessions. */
+export function defaultUsageSources(env: Env = process.env): UsageSources {
+  const home = userHome(env);
+  const claudeDirs = new Set([join(home, ".claude")]);
+  if (env.CLAUDE_CONFIG_DIR) claudeDirs.add(resolve(env.CLAUDE_CONFIG_DIR));
+  const codexHome = codexStateHome(env);
+  return {
+    claudeProjects: [...claudeDirs].map(dir => join(dir, "projects")),
+    codexSessions: [join(codexHome, "sessions"), join(codexHome, "archived_sessions")],
+  };
+}
+
+export interface InventoryServiceOptions {
+  /** Null keeps everything in memory (tests). */
+  paths: InventoryPaths | null;
+  env?: Env;
+  sources?: UsageSources;
+  probe?: ProbeOptions;
+  timeZone?: string;
+  now?: () => number;
+  onPersistenceError?: (code: ReturnType<typeof inventoryFailureCode>) => void;
+  onCodexCatalogProblem?: (problem: ModelCatalogProblem, keptLastGood: boolean) => void;
+}
+
+const RATE_LIMIT_MAX_AGE_MS = 14 * 86_400_000;
+const LIVE_CLAUDE_QUOTA_CAP = 64;
+
+export class InventoryService {
+  private runtimes: ProbedRuntime[] = [];
+  private nativeQuota: NativeRuntimeQuota = {};
+  private readonly claudeWindows = new Map<string, NativeClaudeQuotaWindow>();
+  private codexAccountGeneration = 0;
+  private claudeAccountGeneration = 0;
+  private readonly book: RateLimitBook;
+  private readonly accounts: AccountRegistry;
+  private readonly usage: UsageStore;
+  private readonly now: () => number;
+  private readonly sources: UsageSources;
+  private scanning: Promise<ScanStats> | null = null;
+  private closed = false;
+
+  constructor(private readonly options: InventoryServiceOptions) {
+    this.now = options.now ?? Date.now;
+    this.sources = options.sources ?? defaultUsageSources(options.env);
+    const paths = options.paths;
+    if (paths) mkdirSync(dirname(paths.usageDb), { recursive: true, mode: 0o700 });
+    let saved: RateLimitState[] = [];
+    if (paths && existsSync(paths.rateLimits)) {
+      try {
+        saved = JSON.parse(readFileSync(paths.rateLimits, "utf8")) as RateLimitState[];
+      } catch {
+        saved = [];
+      }
+    }
+    this.book = new RateLimitBook(Array.isArray(saved) ? saved : []);
+    this.accounts = new AccountRegistry(paths?.accounts ?? null);
+    this.usage = new UsageStore(paths?.usageDb ?? ":memory:", options.timeZone ? { timeZone: options.timeZone } : {});
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const scanning = this.scanning;
+    if (scanning) {
+      const close = () => this.usage.close();
+      void scanning.then(close, close);
+    } else this.usage.close();
+  }
+
+  /** Probe Claude Code, Codex and DSH. Labels go to the local registry only. */
+  async refreshRuntimes(skipQuota = false): Promise<RuntimeInventory[]> {
+    const result = await probeRuntimes({ ...this.probeOptions(), skipQuota });
+    if (this.closed) return [];
+    const codex = this.accountFor("codex");
+    const claude = this.accountFor("claude");
+    const previous = this.runtimes.find(runtime => runtime.id === "codex");
+    const current = result.runtimes.find(runtime => runtime.id === "codex");
+    const problem = current?.catalogProblem;
+    if (current && problem) {
+      if (problem !== "empty" && problem !== "account_changed" &&
+          current.login === "logged_in" && codex !== "unknown" && current.accounts[0]?.id === codex &&
+          previous?.path === current.path && previous.version === current.version && previous.models) {
+        current.models = previous.models;
+      }
+      if (problem !== previous?.catalogProblem || !!current.models !== !!previous.models) {
+        this.options.onCodexCatalogProblem?.(problem, !!current.models);
+      }
+    }
+    this.runtimes = result.runtimes;
+    if (this.accountFor("codex") !== codex) {
+      this.codexAccountGeneration++;
+      delete this.nativeQuota.codex;
+    }
+    if (this.accountFor("claude") !== claude) {
+      this.claudeAccountGeneration++;
+      this.claudeWindows.clear();
+      delete this.nativeQuota.claude;
+    }
+    if (!skipQuota) this.nativeQuota = result.runtimeQuota;
+    const at = this.now();
+    for (const runtime of result.runtimes) {
+      const active = runtime.accounts[0];
+      if (active) {
+        if (runtime.id === "codex") this.usage.noteCodexAccount(active.id);
+        if (!skipQuota) this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
+      }
+      for (const account of runtime.accounts) {
+        try {
+          this.accounts.note(account.id, account.runtime, account.label, account.plan, at);
+        } catch (error) {
+          this.options.onPersistenceError?.(inventoryFailureCode(error));
+        }
+      }
+    }
+    for (const obs of result.rateLimits) this.book.observe(obs);
+    this.saveRateLimits();
+    return this.inventory();
+  }
+
+  /** Incremental scan of the session logs; concurrent calls share one scan. */
+  async scanUsage(): Promise<ScanStats> {
+    this.scanning ??= (async () => {
+      try {
+        const stats = await this.usage.scan(this.sources);
+        for (const obs of stats.rateLimits) this.book.observe(obs);
+        this.saveRateLimits();
+        return stats;
+      } finally {
+        this.scanning = null;
+      }
+    })();
+    return this.scanning;
+  }
+
+  async refreshUsage(): Promise<LocalUsageHistory | undefined> {
+    await this.scanUsage();
+    if (this.closed) return undefined;
+    const at = this.now();
+    const through = this.usage.day(at);
+    const from = shiftUsageDay(through, 1 - USAGE_DAYS);
+    const extendedFrom = shiftUsageDay(through, 1 - USAGE_EXTENDED_DAYS);
+    const hourThrough = Math.floor(at / USAGE_HOUR_MS) * USAGE_HOUR_MS;
+    const hourFrom = hourThrough - (USAGE_HOURS - 1) * USAGE_HOUR_MS;
+    return {
+      at, from, through, rows: this.usage.rows({ sinceDay: extendedFrom, untilDay: through }),
+      publicModels: {
+        days: this.usage.rows({ sinceDay: extendedFrom, untilDay: through, publicModels: true }),
+        hours: this.usage.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough, publicModels: true }),
+      },
+      extended: { from: extendedFrom, hourFrom, hourThrough,
+        rows: this.usage.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough }),
+        ...(this.usage.hasLegacyDailyRows(this.usage.day(hourFrom), through) && { hoursIncomplete: true }) },
+    };
+  }
+
+  noteClaudeUsageAccount(binding: ClaudeUsageAccount): void {
+    if (this.closed) return;
+    try {
+      this.usage.noteClaudeUsageAccount(binding);
+    } catch (error) {
+      this.options.onPersistenceError?.(inventoryFailureCode(error));
+    }
+  }
+
+  /** The account a runtime currently uses on this machine, or "unknown" before the first probe. */
+  accountFor(runtime: RuntimeId): string {
+    return this.runtimes.find((r) => r.id === runtime)?.accounts[0]?.id ?? "unknown";
+  }
+
+  private quotaLogin(runtime: "claude" | "codex"): ProbedRuntime | undefined {
+    const active = this.runtimes.find(row => row.id === runtime);
+    const account = active?.accounts[0];
+    if (active?.path && active.login === "logged_in" &&
+        (runtime === "claude" ? account?.method === "claude.ai" && account.label : account?.method === "chatgpt")) return active;
+  }
+
+  canProbeRuntimeQuota(runtime: "claude" | "codex"): boolean {
+    return !this.closed && !!this.quotaLogin(runtime);
+  }
+
+  async refreshRuntimeQuotaDetailed(runtime: "claude" | "codex", connected: () => boolean): Promise<QuotaProbeOutcome> {
+    const active = this.quotaLogin(runtime);
+    const expected = active?.accounts[0];
+    if (!active?.path || !expected || !connected()) return { ok: false };
+    const generation = () => runtime === "codex" ? this.codexAccountGeneration : this.claudeAccountGeneration;
+    const before = generation();
+    let result: Awaited<ReturnType<typeof probeRuntimeQuota>>;
+    try {
+      result = await probeRuntimeQuota(runtime, active.path, expected, this.probeOptions());
+    } catch (error) {
+      const limit = extractRateLimitWait(error, this.now());
+      return { ok: false, ...(limit.rateLimited && { rateLimited: true }), ...(limit.retryAfterMs !== null && { retryAfterMs: limit.retryAfterMs }) };
+    }
+    if (this.closed || !connected() || generation() !== before || this.quotaLogin(runtime)?.accounts[0]?.id !== expected.id) {
+      return { ok: false };
+    }
+    const legacy = result?.rateLimits ?? [];
+    this.book.replaceProbeWindows(runtime, expected.id, legacy);
+    for (const observation of legacy) this.book.observe(observation);
+    this.saveRateLimits();
+    if (!result) return { ok: false };
+    this.nativeQuota = { ...this.nativeQuota, ...result.quota };
+    return { ok: true };
+  }
+
+  async refreshRuntimeQuota(runtime: "claude" | "codex", connected: () => boolean): Promise<boolean> {
+    return (await this.refreshRuntimeQuotaDetailed(runtime, connected)).ok;
+  }
+
+  /** Non-persistent, account-bound observations for advisory displays. */
+  runtimeQuota(now = this.now()): CurrentRuntimeQuota {
+    if (this.closed) return {};
+    const currentCodex = this.currentCodexQuota(now);
+    const account = this.accountFor("claude");
+    const currentClaude = account === "unknown" ? undefined : currentClaudeQuota(account, this.nativeQuota.claude, this.claudeWindows.values(), now);
+    return { ...(currentCodex && { codex: currentCodex }), ...(currentClaude && { claude: currentClaude }) };
+  }
+
+  private currentCodexQuota(now: number) {
+    const codex = this.nativeQuota.codex;
+    if (!codex || codex.account !== this.accountFor("codex") || !freshQuotaTime(codex.observedAt, now)) return;
+    const liveSpendBlock = this.book.list(now).some(row => row.account === codex.account &&
+      row.native === "spend_control" && row.at >= codex.observedAt && row.limited);
+    return liveSpendBlock ? { ...codex, spendControlReached: true, access: "blocked" as const } : codex;
+  }
+
+  codexQuotaGeneration(): number {
+    return this.codexAccountGeneration;
+  }
+
+  readCodexResetCreditDetails(expectedLocalAccount: string): ReturnType<typeof readCodexResetCreditDetails> {
+    return this.closed ? Promise.resolve(null) : readCodexResetCreditDetails(this.probeOptions(), expectedLocalAccount);
+  }
+
+  private probeOptions(): ProbeOptions {
+    return { ...(this.options.env && { env: this.options.env }), now: this.now, ...this.options.probe };
+  }
+
+  private observeClaudeQuota(snapshot: QuotaSnapshot): void {
+    const account = this.accountFor("claude");
+    if (account === "unknown" || snapshot.account !== account) return;
+    const event = normalizeClaudeQuotaEvent(snapshot);
+    const now = this.now();
+    if (!event || !freshQuotaTime(event.observedAt, now)) return;
+    const previous = this.claudeWindows.get(event.id);
+    if (previous && previous.observedAt > event.observedAt) return;
+    // Keep only the active account's recent, bounded in-memory events.
+    for (const [id, window] of this.claudeWindows) {
+      if (!freshQuotaTime(window.observedAt, now) || (window.resetAt !== null && window.resetAt <= now)) {
+        this.claudeWindows.delete(id);
+      }
+    }
+    if (!previous && this.claudeWindows.size >= LIVE_CLAUDE_QUOTA_CAP) return;
+    this.claudeWindows.set(event.id, event);
+  }
+
+  /**
+   * `AdapterSink.quota` for every adapter: Claude `rate_limit_event`, Codex `account/rateLimits/updated`.
+   * The account is the one the runtime is logged in with.
+   */
+  quotaSink(): (snapshot: QuotaSnapshot) => void {
+    return (snapshot) => {
+      if (this.closed) return;
+      const account = snapshot.account ?? (snapshot.runtime === "codex" ? null : this.accountFor(snapshot.runtime));
+      if (snapshot.runtime === "claude") this.observeClaudeQuota(snapshot);
+      if (account && this.book.observeQuota(account, snapshot)) this.saveRateLimits();
+    };
+  }
+
+  /**
+   * A run failed with a limit message and no structured reset. Only the reset time is parsed from
+   * `text`; the text is not stored. Returns the reset time (epoch ms) or null.
+   */
+  noteLimitText(runtime: RuntimeId, text: string, options: { native?: string; timeZone?: string } = {}): number | null {
+    const resetAt = this.book.observeLimitText(this.accountFor(runtime), runtime, text, this.now(), options);
+    this.saveRateLimits();
+    return resetAt;
+  }
+
+  rateLimits(): RateLimitState[] {
+    return this.book.list(this.now()).filter(limit =>
+      limit.runtime !== "codex" || this.usage.hasCodexAccount(limit.account));
+  }
+
+  /** Runtimes without local labels. Health reports the binary probe; quotas are separate. */
+  inventory(): RuntimeInventory[] {
+    return this.runtimes.map(({ accounts, ...runtime }) => ({
+      ...runtime,
+      accounts: accounts.map(({ label: _label, ...ref }) => ref),
+    }));
+  }
+
+  /** The object to seal into the machine's encrypted inventory (pending the #116 contract). */
+  snapshot(options: { usageSinceDay?: string; includeUsage?: boolean } = {}): InventorySnapshot {
+    const now = this.now();
+    return {
+      kind: "inventory",
+      v: INVENTORY_SNAPSHOT_VERSION,
+      updatedAt: now,
+      bosunVersion: VERSION,
+      runtimes: this.inventory(),
+      rateLimits: this.book.list(now),
+      accountLimits: this.book.accountLimits(now),
+      usage:
+        options.includeUsage === false
+          ? null
+          : this.usage.snapshot(options.usageSinceDay ? { sinceDay: options.usageSinceDay } : {}),
+    };
+  }
+
+  private saveRateLimits(): void {
+    const file = this.options.paths?.rateLimits;
+    this.book.prune(this.now(), RATE_LIMIT_MAX_AGE_MS);
+    if (!file || this.closed) return;
+    const staging = `${file}.${crypto.randomUUID()}.tmp`;
+    try {
+      writeFileSync(staging, `${JSON.stringify(this.book.toJSON())}\n`, { flag: "wx", mode: 0o600 });
+      renameSync(staging, file);
+    } catch (error) {
+      try { rmSync(staging, { force: true }); } catch { /* A failed cache write is retried with the next update. */ }
+      this.options.onPersistenceError?.(inventoryFailureCode(error));
+    }
+  }
+}

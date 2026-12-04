@@ -1,0 +1,54 @@
+// The iPhone new-thread page on the fake source: a start action that records the input it was given (shown in `created-input`),
+// the fake machines' modes and project inventory. `caps=none|read_only`, `projects=none`, `bare=1` (no project inventory at all).
+import { host, mount, signal, Text, View } from "nsh";
+import { NavPage, NavStack } from "nsh/base";
+import type { CommandActions } from "../src/commands/types";
+import { createFakePermissions } from "../src/data/fakePermissions";
+import type { ProjectSource } from "../src/data/projects";
+import type { DataSource } from "../src/data/source";
+import { createStore } from "../src/store";
+import type { MobileEnv } from "../src/ui/mobile/env";
+import { MobileShell } from "../src/ui/mobile/MobileShell";
+import { createMobileNav } from "../src/ui/mobile/nav";
+import { NewThreadScreen } from "../src/ui/mobile/NewThreadScreen";
+import { ProjectModelSource } from "./fixtures/projectModels";
+import { FakeProjectSource } from "./fixtures/projects";
+import { TouchProbe } from "./touchProbe";
+
+mount(() => {
+  const created = signal("");
+  const permissions = createFakePermissions(["mac-mini", "dev-vm", "mbp"]);
+  if (host.params.caps === "none") for (const id of ["mac-mini", "dev-vm", "mbp"]) permissions.setCaps(id, null);
+  if (host.params.caps === "read_only") {
+    for (const id of ["mac-mini", "dev-vm", "mbp"]) permissions.setCaps(id, { modes: ["read_only"], scopes: ["once"], rules: false, cap: "read_only" });
+  }
+  async function unavailable(): Promise<never> { throw new Error("unused fixture action"); }
+  const commandActions: CommandActions = {
+    createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,
+    answer: unavailable, provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
+    async startProjectThread(input, text, onQueued, onPrepared) {
+      created.set(JSON.stringify({ ...input, text }));
+      onPrepared?.({ thread: "fixture-thread" });
+      onQueued?.();
+      return { thread: "fixture-thread", message: "unconfirmed" };
+    },
+  };
+  const source: DataSource = Object.assign(new ProjectModelSource({ permissions, connectDelayMs: 0 }), { commandActions });
+  const store = createStore(source);
+  void store.load();
+  const projects: ProjectSource | undefined = host.params.bare ? undefined
+    : host.params.projects === "none" ? { async projects() { return []; } } : new FakeProjectSource();
+  const record = <Text testID="created-input" class="absolute opacity-0">{created()}</Text>;
+  if (host.params.bare) {
+    // No project inventory: the page alone, as a window without a project source shows it.
+    const nav = createMobileNav();
+    const env: MobileEnv = { store, nav, now: Date.now, bottomInset: () => 0 };
+    return (
+      <View class="flex-1 bg-background pt-12">
+        <NavStack state={nav.stack} class="min-h-0 flex-1">{() => <NavPage headerVisible={false} class="min-h-0 flex-1"><NewThreadScreen env={env} /></NavPage>}</NavStack>
+        {record}<TouchProbe />
+      </View>
+    );
+  }
+  return <><MobileShell store={store} projectSource={projects} /><TouchProbe />{record}</>;
+});
