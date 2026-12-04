@@ -117,6 +117,8 @@ export type SubtaskSummary = {
   usagePause?: AttemptPause;
   /** The runtime of the dispatching thread's run that sent the task (not the task's own `runtime`). */
   dispatchedBy?: Runtime;
+  /** One line of the newest summary the verified task record carries (its `result.summary`, else `summary`), shortened. */
+  latest?: string;
 };
 
 export type ThreadSummary = {

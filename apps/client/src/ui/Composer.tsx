@@ -5,9 +5,11 @@ import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type In
 import { Input } from "nsh/base";
 import { pendingFromPickedFiles } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
+import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
 import { ComposerMentionChips, ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
+import { createDispatchPicker, DispatchPickerPopup } from "./DispatchPicker";
 import { Button, Chip, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
 import { LimitIcon } from "./limits/parts";
 import { LimitQueueChips, LimitStrip, limitPlaceholder } from "./limits/Strip";
@@ -257,12 +259,20 @@ export function Composer(props: {
   };
   const canNewThread = () => !s.source.readOnly && (!!props.onNewThread || !props.secondary);
   const canTerminal = () => platform.os !== "ios" && (props.canTerminal ? props.canTerminal() : s.terminalEntry());
+  /** 派给另一台机器: a committed, writable, non-scratch thread whose writer advertises `taskOrchestrationV1`. */
+  const canDispatch = () => {
+    const id = s.selectedId();
+    return !!id && !id.startsWith("local:") && canDispatchFromThread({
+      writer: machine(), writable: !s.readOnly(), scratch: !!location()?.scratch,
+    });
+  };
   const localCommands = () => buildLocalCommands({
     canModel: !!location() && !!(props.modelPicker?.onSelect || s.canChangeSettings()),
     canMode: !!s.modePicker()?.canChange,
     canNew: canNewThread(),
     stopState: s.working() ? "running" : "idle",
     canTerminal: canTerminal(),
+    canDispatch: canDispatch(),
   });
   const runLocalCommand = (id: LocalCommandId) => {
     switch (id) {
@@ -273,12 +283,25 @@ export function Composer(props: {
         else s.view.set("new");
         break;
       case "stop": void s.interrupt(); break;
+      case "dispatch": if (canDispatch()) dispatch.open(); break;
       case "terminal":
         if (props.onToggleTerminal) props.onToggleTerminal();
         else batch(() => { s.split.restoreMain(); s.toggleTerminal(); });
         break;
     }
   };
+  /** A dialog, drawer, find bar or covering pane is over this composer: its menus are not drawn and take no keys. */
+  const covered = () =>
+    Boolean(props.covered?.()) ||
+    s.chatSettingsOpen() ||
+    s.findOpen() ||
+    s.approvalReviewOpen() ||
+    s.lightbox() !== null ||
+    s.preview() !== null ||
+    s.chartFullscreen() !== null ||
+    s.threadDeleteRequest() !== null ||
+    (!props.secondary && s.split.layout().open && s.split.expanded()) ||
+    modalHeld();
   const menu = createComposerMenu({
     draft,
     setDraft: (value) => draft.set(value),
@@ -302,22 +325,37 @@ export function Composer(props: {
     },
     commands: localCommands,
     onCommand: runLocalCommand,
-    covered: () =>
-      Boolean(props.covered?.()) ||
-      s.chatSettingsOpen() ||
-      s.findOpen() ||
-      s.approvalReviewOpen() ||
-      s.lightbox() !== null ||
-      s.preview() !== null ||
-      s.chartFullscreen() !== null ||
-      s.threadDeleteRequest() !== null ||
-      (!props.secondary && s.split.layout().open && s.split.expanded()) ||
-      modalHeld(),
+    covered,
     enterInsertsNewline: commandEnter,
     testIDPrefix: props.secondary ? "split-composer-menu" : "composer-menu",
   });
+  const dispatch = createDispatchPicker({
+    targets: () => {
+      const source = location()?.machineId;
+      if (!source) return [];
+      const projects = s.source.projectSource;
+      return dispatchTargets({
+        source, machines: s.machines(), projects: s.registeredProjects(),
+        inventoryReady: (id) => s.registeredProjectsLoaded() && (projects?.inventoryReady?.(id) ?? true),
+      });
+    },
+    onPick: (choice) => {
+      const next = dispatchDraft(draft(), choice);
+      draft.set(next.text);
+      input?.setSelection(next.cursor);
+      input?.focus();
+    },
+    composing: () => menu.composing(),
+    covered,
+  });
+  // The thread changed or stopped allowing it: the menu goes with it.
+  effect(() => {
+    void s.selectedId();
+    if (!canDispatch()) dispatch.close();
+  });
   const modEnter = () => {
     if (menu.composing()) return;
+    if (dispatch.handleSubmitKey()) return;
     if (commandEnter() && menu.handleSubmitKey()) return;
     (commandEnter() ? primary : alternate)();
   };
@@ -430,7 +468,7 @@ export function Composer(props: {
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => menu.setComposing(composing)}
-            onSubmit={() => { if (!menu.handleSubmitKey()) primary(); }}
+            onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); }}
             onContentSizeChange={({ size }) => height.set(Math.min(176, Math.max(44, size.height)))}
@@ -439,6 +477,7 @@ export function Composer(props: {
           />
         </View>
         <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
+        <DispatchPickerPopup picker={dispatch} anchorRef={() => cardRef} width={cardWidth} />
         <View class="flex-row items-center gap-1 px-2.5 pb-2.5 pt-1">
           <View class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
           <ModePicker store={s} compact={props.compact} openRequest={modeOpenRequest} />

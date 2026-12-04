@@ -345,7 +345,7 @@ test("#1022: 确认批准 stays off for a file change whose diff was never opene
   await app.wait(200);
   expect(app.enabled("id:approval-batch-confirm-all")).toBe(false);
   await app.press("id:approval-batch-diff-toggle:itm_f4");
-  await app.waitFor("id:approval-batch-confirm-all", { state: "enabled" }).catch(() => undefined);
+  for (let i = 0; i < 20 && !app.enabled("id:approval-batch-confirm-all"); i++) await app.wait(100);
   await app.wait(300);
   expect(app.enabled("id:approval-batch-confirm-all")).toBe(true);
 });

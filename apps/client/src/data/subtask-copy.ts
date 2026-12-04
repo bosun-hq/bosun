@@ -1,7 +1,7 @@
 // The words of a subtask card that come from the record's own fields: why a task ended or waits (its `reason` code), and what
 // the queue says (§8.8). Pure, no UI imports. A code this build has no words for (of any shape) is hidden, never printed: a machine token is
 // not copy, and a record from a newer writer must not put one on a card.
-import type { SubtaskQueue } from "./types";
+import type { SubtaskQueue, SubtaskState } from "./types";
 
 const REASONS: Readonly<Record<string, string>> = {
   target_revoked: "目标机器已移除",
@@ -34,3 +34,28 @@ export function subtaskReasonText(reason: unknown): string | undefined {
 export function queuedText(queue: SubtaskQueue | undefined): string {
   return queue ? `排在第 ${queue.position} 位，同时最多运行 ${queue.limit} 个子任务。` : "在排队，有空位后自动开始。";
 }
+
+/** The words for each subtask state, as the task card's badge says them (Desktop-Subtask-States). Every surface that names a
+ * subtask's state (the card in the thread, the 任务 view) reads this one table, so the same state never reads two ways. */
+export const SUBTASK_STATE_LABEL: Readonly<Record<SubtaskState, string>> = {
+  accepted: "已送达",
+  sending: "发送中",
+  not_delivered: "未送达",
+  waiting_permission: "等你允许",
+  blocked: "等待前置任务",
+  queued: "排队中",
+  blocked_failed: "前置任务失败",
+  pending_policy: "等你允许",
+  not_started: "未启动",
+  running: "运行中",
+  waiting_approval: "等你批准",
+  waiting_input: "等你回复",
+  stalled: "失联",
+  cancelling: "正在取消",
+  done: "完成",
+  failed: "失败",
+  declined: "已拒绝",
+  cancelled: "已取消",
+  paused: "已暂停",
+  unknown: "状态未知",
+};

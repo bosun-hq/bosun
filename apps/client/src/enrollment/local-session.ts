@@ -462,6 +462,7 @@ export interface NativeLocalSessionDeps {
   startupTimeoutMs?: number;
   rasterizePdf?: PdfRasterizer;
   previewPlatform?: InteractivePreviewPlatform;
+  publishPlatform?: (vault: import("../data/artifact-publish").PublishVault, account: string, device: string) => NonNullable<ConstructorParameters<typeof LiveSession>[0]["publishPlatform"]>;
   artifactPlatform?: { host?: ArtifactHostModule & { close?(): void }; storage?: ArtifactStorageStore };
 }
 
@@ -695,6 +696,7 @@ export async function openNativeLocalSession(
     ...(deps.rasterizePdf && { rasterizePdf: deps.rasterizePdf }),
     url: LOCAL_RELAY_URL,
     allowInsecureLoopback: true,
+    ...(deps.publishPlatform && { publishPlatform: deps.publishPlatform(deps.secureStore, identity.account, identity.deviceId) }),
     blobFetch: createLocalSocketBlobFetch(deps.bridge, socketPath),
     ...(deps.previewPlatform && { previewPlatform: deps.previewPlatform }),
     ...(deps.artifactPlatform && { artifactPlatform: deps.artifactPlatform }),

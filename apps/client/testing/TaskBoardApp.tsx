@@ -1,0 +1,102 @@
+// Test app for TaskBoard.test.tsx: the production app shell over the fake source, with synthetic task cards added to the t-pay
+// thread and one incoming request whose parent thread this client does not have. Synthetic fixtures only.
+//   port=0     the source has no stop / cancel port
+//   cancel     what the cancel port answers: applied (default) | stale | closed | busy | unknown | ...
+//   readonly=1 the source is read-only
+//   empty=1    no threads and no inbox
+//   ended=N    add N finished cards (for 显示更多)
+// Every port call is printed in `fixture-calls`; `go-offline` drops the connection.
+import { host, mount, signal, Text, View } from "nsh";
+import { AppShell } from "../src/AppShell";
+import type { IncomingTaskSource } from "../src/data/incoming-tasks";
+import type { ProjectSource } from "../src/data/projects";
+import { summarize, timelineItem } from "../src/data/record-view";
+import type { TaskCommandOutcome } from "../src/data/subtask-actions";
+import { createStore } from "../src/store";
+import { FakeDataSource } from "./fixtures/fake";
+import { incoming, taskRecord } from "./task-card-fixtures";
+
+const params = host.params as Record<string, string | undefined>;
+
+/** Cards on t-pay: the board's three groups, an offline target (mbp) and a summary line. */
+const CARDS: { id: string; state: string; machine?: string; extra?: Record<string, unknown> }[] = [
+  { id: "approval", state: "waiting_approval", extra: { pending: { approval: "itm_none" } } },
+  { id: "queued", state: "queued", extra: { queue: { reason: "fan_out", position: 2, limit: 4 } } },
+  { id: "undelivered", state: "not_delivered", machine: "mbp" },
+  { id: "future", state: "teleporting" },
+  { id: "running", state: "running", extra: { summary: "Synthetic step 3 of 5: running the checks" } },
+  { id: "done", state: "done", extra: { result: { summary: "Synthetic result: 12 checks passed" } } },
+  { id: "failed", state: "failed", extra: { reason: "runtime_logged_out" } },
+];
+const ENDED = Number(params.ended ?? 0);
+
+const records = () => [
+  ...CARDS.map(({ id, state, machine, extra }, index) => ({
+    ...taskRecord(state, { task: `tsk_${id}`, attempt: `tsk_${id}.a1`, title: `Board ${id}`,
+      target: { machine: machine ?? "dev-vm", project: "pay-core", runtime: "codex" }, ...extra }),
+    item: `b_${id}`, ts: 1_000 + index,
+  })),
+  ...Array.from({ length: ENDED }, (_, index) => ({
+    ...taskRecord("done", { task: `tsk_old${index}`, attempt: `tsk_old${index}.a1`, title: `Board old ${index}` }),
+    item: `b_old${index}`, ts: 10 + index,
+  })),
+];
+
+mount(() => {
+  const calls = signal<string[]>([]);
+  const record = (line: string) => calls.set([...calls(), line]);
+  const inbox = (): IncomingTaskSource => {
+    const entries = params.empty ? [] : [incoming({ target: "dev-vm", source: "mbp", task: "tsk_far", attempt: "tsk_far.a1",
+      request: "req_far", textPreview: "Synthetic request from another machine", expiresAt: Date.now() + 2 * 3_600_000 })];
+    return { snapshot: () => entries, decide: async () => "not_sent" };
+  };
+  class Source extends FakeDataSource {
+    override async threads() {
+      return (await super.threads()).map(thread => {
+        if (thread.id !== "t-pay") return thread;
+        const projected = summarize(thread.id, thread.location.machineId, records()).subtasks;
+        const byId = new Map(projected.map(task => [task.id, task]));
+        return { ...thread, subtasks: thread.subtasks.map(task => byId.get(task.id) ?? task) };
+      });
+    }
+
+    override async machines() {
+      return (await super.machines()).map(machine => ({ ...machine, taskOrchestrationV1: true as const }));
+    }
+  }
+  const fake = new Source({
+    connectDelayMs: 0, empty: !!params.empty, incomingTasks: inbox,
+    timelineFixture: (thread, items) => thread === "t-pay" ? [...items, ...records().map(record => timelineItem(record)!)] : items,
+  });
+  const answer = async (name: string): Promise<TaskCommandOutcome> => ({ kind: name } as TaskCommandOutcome);
+  const source = Object.assign(fake, {
+    ...(params.readonly ? { readOnly: true } : {}),
+    ...(params.port === "0" ? {} : {
+      subtaskCommands: {
+        async cancel(parent: string, binding: { item: string; task: string; attempt: string }) {
+          record(`cancel ${parent} ${binding.task} ${binding.attempt}`);
+          return answer(params.cancel ?? "applied");
+        },
+        async reopen(parent: string, binding: { item: string; task: string; attempt: string; chain: string }) {
+          record(`reopen ${parent} ${binding.task} ${binding.attempt} ${binding.chain}`);
+          return answer("applied");
+        },
+      },
+    }),
+  });
+  const store = createStore(source);
+  void store.load();
+  const projectSource: ProjectSource = { projects: async () => [] };
+  return (
+    <View class="flex-1">
+      <AppShell store={store} projectSource={projectSource} />
+      <If when={!params.screenshot}>
+        <Text testID="fixture-calls" class="absolute bottom-0 left-0 text-[10px]">{calls().join("|")}</Text>
+        <Text testID="fixture-view" class="absolute bottom-0 left-24 text-[10px]">{`${store.view()}:${store.selectedId() ?? ""}`}</Text>
+        <View role="button" testID="go-offline" onPress={() => fake.setConnection("offline")} class="absolute bottom-0 right-0 bg-surface px-1">
+          <Text class="text-[10px]">offline</Text>
+        </View>
+      </If>
+    </View>
+  );
+});

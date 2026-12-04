@@ -31,3 +31,16 @@ export function targetPlace(
   if (/^prj_/.test(place)) return projectLabel({ machineId, project: place, path: "" }, registered);
   return place.startsWith("/") ? shortPath(place, homeOf(machineId)) : place;
 }
+
+/** States after which the target no longer matters to the card: the attempt has its outcome. */
+const SETTLED_STATES: ReadonlySet<string> = new Set(["done", "failed", "cancelled", "declined", "not_started"]);
+
+/** The card's line when the machine running an unfinished subtask is offline in the verified directory: `执行机离线`, with the last
+ * contact when the directory has one. An unknown machine or an unknown presence says nothing; a settled attempt says nothing. */
+export function targetOfflineNote(
+  state: string,
+  machine: { online: boolean; presenceUnknown?: boolean; lastSeen?: string } | null | undefined,
+): string | undefined {
+  if (!machine || machine.online || machine.presenceUnknown === true || SETTLED_STATES.has(state)) return undefined;
+  return machine.lastSeen ? `执行机离线 · 最后在线 ${machine.lastSeen}` : "执行机离线";
+}

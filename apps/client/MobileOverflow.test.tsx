@@ -242,11 +242,11 @@ for (const width of WIDTHS) {
       return out;
     };
     const before = read();
-    const demo-linux = before["touch:device:demo-linux"]!;
-    expect(demo-linux).toBeDefined();
-    expect(right(demo-linux)).toBeLessThanOrEqual(width + EPS);
+    const demoLinux = before["touch:device:demo-linux"]!;
+    expect(demoLinux).toBeDefined();
+    expect(right(demoLinux)).toBeLessThanOrEqual(width + EPS);
     // Detail must not be crushed into a 4-line narrow vertical column beside status.
-    expect(demo-linux.h).toBeLessThanOrEqual(84 + EPS);
+    expect(demoLinux.h).toBeLessThanOrEqual(84 + EPS);
     await app.press("id:device:mini");
     await app.waitFor("id:device-action:remove");
     await app.press("id:device-action:remove");

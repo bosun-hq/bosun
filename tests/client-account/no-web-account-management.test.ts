@@ -31,6 +31,7 @@ const allowedOpeners: Record<string, string> = {
   "src/ui/links.ts": "links in thread text the person clicked",
   "src/ui/PullRequests.tsx": "pull-request links on GitHub",
   "src/ui/ArtifactPanel.tsx": "links in a previewed artifact",
+  "src/ui/ArtifactPublish.tsx": "the address of a site the person just published",
   "src/ui/FilePanel.tsx": "links in a previewed file",
   "src/ui/SplitPane.tsx": "links in a split-pane message",
   "src/ui/cards/SecretCard.tsx": "the link a machine's secret card asks the person to open",

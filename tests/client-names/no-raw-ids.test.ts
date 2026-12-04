@@ -26,6 +26,12 @@ type Hit = { kind: Kind; node: ts.Node };
 const ALLOWED: Record<string, string> = {
   "ui/TerminalPanel.tsx: template: `bosun terminal allow ${location()?.projectId ?? \"<项目 ID>\"} --device ${props.store.terminalClientId ?? \"<设备 ID>\"}`":
     "a command line for the person to copy into a terminal; the ids are the point, and the panel says so",
+  "data/dispatch-targets.ts: template: `执行机：${choice.machine.name}（target: ${choice.machine.id}）`":
+    "the 派给另一台机器 instruction the person sends to the parent agent: the exact `spawn_task` argument beside its name, since names may repeat (an unnamed machine reads 另一台机器); the agent dispatches by id",
+  "data/dispatch-targets.ts: template: `运行器：${choice.runtime.name}（runtime: ${choice.runtime.id}）`":
+    "the 派给另一台机器 instruction the person sends to the parent agent: the exact `spawn_task` argument beside its name, since names may repeat (an unnamed machine reads 另一台机器); the agent dispatches by id",
+  "data/dispatch-targets.ts: template: `项目：${choice.project.name}（project: ${choice.project.id}）`":
+    "the 派给另一台机器 instruction the person sends to the parent agent: the exact `spawn_task` argument beside its name, since names may repeat (an unnamed machine reads 另一台机器); the agent dispatches by id",
   "data/subtask-target.ts: target: target.split(\" · \")":
     "the one place that reads a target line: `targetParts` and `targetWho` turn its machine into a name before anything shows it",
   "data/children.ts: target: i.target.split(\" · \")":

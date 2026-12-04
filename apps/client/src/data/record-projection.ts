@@ -743,8 +743,9 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const status = index.status as Pick<ThreadSummary, "badge" | "waiting" | "subtasks" | "usagePause"> | undefined;
     if (!status || !Array.isArray(status.subtasks) ||
         (index.usageLimits !== 1 && status.subtasks.some(task => task.state === "paused")) ||
-        // An older build cached subtask states, names and breakers in another shape (queued as running, task ids as titles): read them again.
-        (index.subtaskView !== 1 && status.subtasks.length > 0)) {
+        // An older build cached subtask states, names and breakers in another shape (queued as running, task ids as titles), or
+        // without the `latest` preview (marker 1): read them again.
+        (index.subtaskView !== 2 && status.subtasks.length > 0)) {
       return this.summarize(header, await this.readRows(summary.id));
     }
     if (index.usageLimits === 1) return { ...summary, ...status };
@@ -920,7 +921,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       // The full offline list can be read from encrypted headers without loading timelines.
       header = { ...header, header: { ...object(header.header), cachedIndex: {
         title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }),
-        ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 1,
+        ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2,
         activityLastRun: this.terminalRun(header, rows, bodies),
         status: { badge, waiting, subtasks, ...(usagePause && { usagePause }) },
       } } };

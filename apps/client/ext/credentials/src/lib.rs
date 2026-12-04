@@ -38,6 +38,7 @@ pub enum Credential<'a> {
     PendingEnrollment(&'a str),
     /// Signed-out local-mode client keys, isolated from cloud enrollment credentials.
     LocalModeDevice(&'a str),
+    WebsitePublish(&'a str),
     Notification,
     /// Host-owned keys such as the SQLCipher key. Never accepted by the TSX API.
     Host(&'a str),
@@ -55,6 +56,7 @@ impl Credential<'_> {
             | Self::RecoveryRotationJournal(_)
             | Self::PendingEnrollment(_) => ("dev.bosun.device-keys", "dev.bosun.dev.device-keys", "dev.bosun.staging.device-keys"),
             Self::LocalModeDevice(_) => ("dev.bosun.local-device-keys", "dev.bosun.dev.local-device-keys", "dev.bosun.staging.local-device-keys"),
+            Self::WebsitePublish(_) => ("dev.bosun.website-publish", "dev.bosun.dev.website-publish", "dev.bosun.staging.website-publish"),
             Self::Notification => ("dev.bosun.notifications", "dev.bosun.dev.notifications", "dev.bosun.staging.notifications"),
             Self::Host(_) => ("dev.bosun.host-only", "dev.bosun.dev.host-only", "dev.bosun.staging.host-only"),
         };
@@ -72,7 +74,7 @@ impl<'a> Credential<'a> {
             Self::RemovalJournal(key)
             | Self::RecoveryRotationJournal(key)
             | Self::PendingEnrollment(key)
-            | Self::LocalModeDevice(key) => key,
+            | Self::LocalModeDevice(key) | Self::WebsitePublish(key) => key,
             Self::Notification => "notification-key",
             Self::Host(key) => key,
         }

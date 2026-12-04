@@ -27,12 +27,13 @@ import { AppearancePage } from "./AppearancePage";
 import { GeneralPage } from "./GeneralPage";
 import { PrivacyPage } from "./PrivacyPage";
 import { StoragePage } from "./StoragePage";
+import { PublishPage } from "./PublishPage";
 import { ImportPage } from "./ImportPage";
 import { ProjectsPage } from "./ProjectsPage";
 import { RuntimesPage } from "./RuntimesPage";
 import { createAppearance, type Appearance } from "../../appearance";
 
-export type SettingsSection = "general" | "appearance" | "notifications" | "chat" | "machines" | "projects" | "runtimes" | "permissions" | "account" | "privacy" | "storage" | "import" | "about";
+export type SettingsSection = "general" | "appearance" | "notifications" | "chat" | "machines" | "projects" | "runtimes" | "permissions" | "account" | "privacy" | "storage" | "publish" | "import" | "about";
 type NavItem = { id: SettingsSection; label: string; icon: SettingsIconName; group: number };
 const navigation: NavItem[] = [
   { id: "general", label: "通用", icon: "settings", group: 0 },
@@ -46,6 +47,7 @@ const navigation: NavItem[] = [
   { id: "account", label: "账号与设备", icon: "user", group: 2 },
   { id: "privacy", label: "隐私与加密", icon: "privacy", group: 2 },
   { id: "storage", label: "存储", icon: "server", group: 2 },
+  { id: "publish", label: "发布网站", icon: "globe", group: 2 },
   { id: "import", label: "从 T3 导入", icon: "download", group: 2 },
   { id: "about", label: "关于", icon: "info", group: 3 },
 ];
@@ -90,7 +92,9 @@ export function SettingsPage(props: SettingsPageProps) {
   const serviceClose = closeGuard({ active: servicePage, close: props.close });
   // 权限 exists only while a machine advertises rules (or the host supplies its body); with none it is not in the navigation at all.
   const permissionsAvailable = () => ruleMachines(props.store.permissionCaps, props.store.machines()).length > 0;
-  const items = () => navigation.filter(item => item.id !== "permissions" || permissionsAvailable() || !!props.pages?.permissions);
+  // 发布网站 is a page of this Mac's publish key: only where a publish port exists (the macOS live client).
+  const items = () => navigation.filter(item => (item.id !== "permissions" || permissionsAvailable() || !!props.pages?.permissions)
+    && (item.id !== "publish" || !!props.store.source.artifactPublisher));
   effect(() => { if (page() === "permissions" && props.store.machines().length > 0 && !permissionsAvailable() && !props.pages?.permissions) page.set("chat"); });
   const title = () => navigation.find(item => item.id === page())?.label ?? "设置";
   const matches = (label: string) => label.toLowerCase().includes(search().trim().toLowerCase());
@@ -259,6 +263,7 @@ export function SettingsPage(props: SettingsPageProps) {
           </If>
           <If when={page() === "privacy"}><PrivacyPage store={props.store} relay={props.account?.relay} /></If>
           <If when={page() === "storage"}><StoragePage store={props.store} /></If>
+          <If when={page() === "publish"}><PublishPage store={props.store} /></If>
           <If when={page() === "about"}><AboutPage /></If>
           <If when={props.pages?.[page()]}>{render => render()()}</If>
         </View>

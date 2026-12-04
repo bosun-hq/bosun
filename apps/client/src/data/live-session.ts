@@ -3,7 +3,9 @@ import { LiveGitHubPreviews } from "./github-previews";
 import type { GitHubTarget } from "@bosun/protocol";
 import { AccountSettingsSubscription } from "@bosun/identity/account-settings";
 import { isStorageId } from "@bosun/crypto";
-import { verifyArtifactPlaintext, type ArtifactHostModule, type ArtifactStorageStore } from "./artifacts";
+import { createArtifactPublishPort, type PublishVault } from "./artifact-publish";
+import { hereNowPublisher, type PublishRequest } from "./here-now";
+import { verifyArtifactPlaintext, type ArtifactSourcePort, type ArtifactHostModule, type ArtifactStorageStore } from "./artifacts";
 import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { LOCAL_RELAY_URL } from "../net/dual-path-socket";
 import {
@@ -50,6 +52,7 @@ type Options = Pick<RelayConnectionOptions, "url" | "liveRelayUrl" | "token" | "
   store: ProjectionStore & Partial<ChatSettingsBridge>;
   rasterizePdf?: PdfRasterizer;
   previewPlatform?: InteractivePreviewPlatform;
+  publishPlatform?: { vault: PublishVault; request: PublishRequest; scope: string };
   artifactPlatform?: { host?: ArtifactHostModule; storage?: ArtifactStorageStore };
   blobFetch?: typeof fetch;
   metadataCompactionRows?: number;
@@ -93,6 +96,7 @@ export class LiveSession {
   private readonly identity: ClientIdentityPort;
   private readonly onJoinAnnouncement: Options["onJoinAnnouncement"];
   private readonly projection: RecordProjection;
+  private readonly publishLifetime = new AbortController();
   private readonly artifactPlatform?: Options["artifactPlatform"];
   private readonly unsubscribeArtifacts?: () => void;
   private readonly githubPreviews: LiveGitHubPreviews;
@@ -148,7 +152,7 @@ export class LiveSession {
   }
 
   constructor(options: Options) {
-    const { identity, store, rasterizePdf, previewPlatform, artifactPlatform, blobFetch, metadataCompactionRows, onJoinAnnouncement, localTerminalAccess, desktopProjectPicker, nativeHistoryConsent, ...transport } = options;
+    const { identity, store, rasterizePdf, previewPlatform, artifactPlatform, publishPlatform, blobFetch, metadataCompactionRows, onJoinAnnouncement, localTerminalAccess, desktopProjectPicker, nativeHistoryConsent, ...transport } = options;
     this.identity = identity;
     this.artifactPlatform = artifactPlatform;
     this.compactionRows = metadataCompactionRows ?? META_COMPACTION_ROWS;
@@ -529,6 +533,65 @@ export class LiveSession {
     };
     const files = new LiveFilePreviews(identity, this.commands, () => this.relay.connection(), rasterizePdf);
     const chatSettings = settings && sqliteChatSettings(settings, identity.account);
+    const checkArtifact = async (thread: string, artifact: Parameters<ArtifactSourcePort["loadBytes"]>[1]) => {
+      const record = await projection.record(thread, artifact.artifact);
+      if (!record || record.kind !== "artifact") throw new ProtocolError("not_found", "未找到对应产物");
+      const parsed = parseArtifactRecord(record);
+      if (parsed.data.state !== "active") throw new ProtocolError("artifact_deleted", "该产物已被删除");
+      if (
+        parsed.data.version !== artifact.version ||
+        parsed.data.bytes !== artifact.bytes ||
+        parsed.data.sha256 !== artifact.sha256 ||
+        parsed.data.blob !== artifact.blob ||
+        parsed.data.fileKey !== artifact.fileKey ||
+        parsed.data.storageId !== artifact.storageId
+      ) {
+        throw new ProtocolError("stale", "产物版本已更新，请重新加载");
+      }
+      return parsed.data;
+    };
+    const loadArtifactBytes: ArtifactSourcePort["loadBytes"] = async (thread, artifact) => {
+      try {
+        const data = await checkArtifact(thread, artifact);
+        let plaintext: Uint8Array;
+        if (data.storageId !== undefined) {
+          if (!isStorageId(data.storageId) || !this.userS3.knowsStorageId(data.storageId)) {
+            throw new ProtocolError("unsupported_storage", "需要更新 Bosun 或检查外部 S3 存储配置");
+          }
+          plaintext = await this.userS3.downloadBlob({
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+            storageId: data.storageId,
+          });
+        } else {
+          plaintext = await this.blobs.download(thread, {
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+          });
+        }
+        if (projection.isDeleted(thread)) throw new ProtocolError("not_found", "会话已删除");
+        if (!verifyArtifactPlaintext(plaintext, data.sha256)) {
+          throw new ProtocolError("unavailable", "产物内容校验失败");
+        }
+        return plaintext;
+      } catch (error) {
+        if (error instanceof ProtocolError) throw error;
+        throw new ProtocolError("unavailable", "产物内容已过期或校验失败");
+      }
+    };
+    const artifactPublisher = publishPlatform && createArtifactPublishPort({
+      ...publishPlatform,
+      publisher: hereNowPublisher({ ...publishPlatform, signal: this.publishLifetime.signal }),
+      load: loadArtifactBytes,
+      check: async (thread, artifact) => {
+        const data = await checkArtifact(thread, artifact);
+        if (projection.isDeleted(thread) || data.artifactKind !== artifact.artifactKind || data.entry !== artifact.entry)
+          throw new ProtocolError("stale", "产物版本已更新，请重新加载");
+      },
+      signal: this.publishLifetime.signal,
+    });
     this.source = new SignedCommandDataSource({
       accountId: identity.account,
       storage: this.userS3,
@@ -790,50 +853,8 @@ export class LiveSession {
       },
       artifactAccount: identity.account,
       ...(artifactPlatform && { artifactPlatform }),
-      loadArtifactBytes: async (thread, artifact) => {
-        try {
-          const record = await projection.record(thread, artifact.artifact);
-          if (!record || record.kind !== "artifact") throw new ProtocolError("not_found", "未找到对应产物");
-          const parsed = parseArtifactRecord(record);
-          if (parsed.data.state !== "active") throw new ProtocolError("artifact_deleted", "该产物已被删除");
-          if (
-            parsed.data.version !== artifact.version ||
-            parsed.data.bytes !== artifact.bytes ||
-            parsed.data.sha256 !== artifact.sha256 ||
-            parsed.data.blob !== artifact.blob ||
-            parsed.data.fileKey !== artifact.fileKey ||
-            parsed.data.storageId !== artifact.storageId
-          ) {
-            throw new ProtocolError("stale", "产物版本已更新，请重新加载");
-          }
-          let plaintext: Uint8Array;
-          if (parsed.data.storageId !== undefined) {
-            if (!isStorageId(parsed.data.storageId) || !this.userS3.knowsStorageId(parsed.data.storageId)) {
-              throw new ProtocolError("unsupported_storage", "需要更新 Bosun 或检查外部 S3 存储配置");
-            }
-            plaintext = await this.userS3.downloadBlob({
-              size: parsed.data.bytes,
-              blob: parsed.data.blob,
-              fileKey: parsed.data.fileKey,
-              storageId: parsed.data.storageId,
-            });
-          } else {
-            plaintext = await this.blobs.download(thread, {
-              size: parsed.data.bytes,
-              blob: parsed.data.blob,
-              fileKey: parsed.data.fileKey,
-            });
-          }
-          if (projection.isDeleted(thread)) throw new ProtocolError("not_found", "会话已删除");
-          if (!verifyArtifactPlaintext(plaintext, parsed.data.sha256)) {
-            throw new ProtocolError("unavailable", "产物内容校验失败");
-          }
-          return plaintext;
-        } catch (error) {
-          if (error instanceof ProtocolError) throw error;
-          throw new ProtocolError("unavailable", "产物内容已过期或校验失败");
-        }
-      },
+      loadArtifactBytes,
+      ...(artifactPublisher && { artifactPublisher }),
       fetchFile: unsupported,
       previewSource: unsupported,
       createReference: unsupported,
@@ -1079,6 +1100,7 @@ export class LiveSession {
   setRelayForeground(foreground: boolean): void { this.relay.setForeground(foreground); }
 
   stop(): void {
+    this.publishLifetime.abort();
     this.rejectPendingSettingAcks("Session stopped before storage setting acknowledgement");
     this.compactionRequests.clear();
     clearTimeout(this.compactionTimer);

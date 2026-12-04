@@ -138,6 +138,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   get permissions() { return this.source.permissions; }
   get permissionDefaults() { return this.source.permissionDefaults; }
   get usageLimitSettings() { return this.source.usageLimitSettings; }
+  get artifactPublisher() { return this.source.artifactPublisher; }
   get storage() { return this.source.storage; }
   attachmentStorageAvailability() { return this.source.attachmentStorageAvailability?.() ?? { available: true as const, backend: "server" as const }; }
   checkAttachmentStorage() { return this.source.checkAttachmentStorage?.() ?? Promise.resolve(this.attachmentStorageAvailability()); }

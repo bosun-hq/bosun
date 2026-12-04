@@ -76,7 +76,7 @@ export function DetailsPopover(props: { store: Store; area: () => number }) {
 }
 
 const pageTitle: Record<Page, string> = {
-  thread: "", import: "导入 T3 历史", usage: "用量", machines: "机器与设备", new: "新线程",
+  thread: "", import: "导入 T3 历史", usage: "用量", machines: "机器与设备", tasks: "任务", new: "新线程",
 };
 
 /** The breadcrumb of the open thread: its project and its title. A thread that is still being

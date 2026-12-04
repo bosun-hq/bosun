@@ -451,6 +451,14 @@ export function headerModelSettings(runtime: Runtime, data: RecordBody["data"]):
   }
 }
 
+/** The task list's preview of a summary: its first non-empty line, at most 140 characters. */
+export const LATEST_PREVIEW_CHARS = 140;
+function latestLine(summary: string): string {
+  const line = summary.split(/\r?\n/).map(part => part.trim()).find(Boolean) ?? "";
+  const chars = [...line];
+  return chars.length > LATEST_PREVIEW_CHARS ? `${chars.slice(0, LATEST_PREVIEW_CHARS - 1).join("")}…` : line;
+}
+
 /** `labelOf` says which runtime, model and effort wrote a record (data/run-labels.ts), for the parts of the summary that name one
  * per record (a subagent's runtime, the runtime that dispatched a task). Without it, which is only for callers that have no
  * log positions, the thread's own runtime stands in. */
@@ -471,13 +479,14 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
     const { id: itemId, title, machineId, state, task, attempt, childThreadId, dependsOn, blockedBy, supersedes, breaker } = taskItem(body);
     const canLinkChild = childThreadId && (body.data.attempt === undefined || attempt !== undefined);
     const usagePause = state === "paused" && attempt ? attemptPause(id, body, attempt) : undefined;
+    const latest = latestLine(text(object(body.data.result).summary) || text(body.data.summary));
     return {
       id: itemId, title, machine: machineId, runtime: runtime(object(body.data.target).runtime), state, updatedAt: body.ts,
       ...(task && { task }), ...(attempt && { attempt }), ...(canLinkChild && { childThreadId }),
       ...(usagePause && { usagePause }),
       ...(labelOf?.(body).runtime && { dispatchedBy: labelOf(body).runtime }),
       ...(dependsOn && { dependsOn }), ...(blockedBy && { blockedBy }), ...(supersedes && { supersedes }),
-      ...(breaker && { breaker }),
+      ...(breaker && { breaker }), ...(latest && { latest }),
     };
   });
   const blockerLabels = {

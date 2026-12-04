@@ -167,7 +167,8 @@ export type SendPlan = {
 /** Which way up and down are colored (a setting): red up / green down by default. */
 export type UpDown = "red-up" | "green-up";
 
-export type View = "thread" | "import" | "usage" | "machines" | "new";
+/** `tasks` is the 任务 view (ui/TaskBoard): every verified task across threads, by state. */
+export type View = "thread" | "import" | "usage" | "machines" | "tasks" | "new";
 
 /** Local presentation only. Never written to the verified ledger or plaintext storage. */
 export type FirstMessage = {

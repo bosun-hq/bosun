@@ -31,6 +31,7 @@ import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
 import { DetailsPopover, ImportView, inspectorOpen, MachinesView, ThreadView, TopBar } from "./ui/ThreadView";
 import { UsageView } from "./ui/usage/UsageView";
+import { TaskBoard } from "./ui/TaskBoard";
 import type { Appearance } from "./appearance";
 import type { WindowTitlePreference } from "./windowTitle";
 
@@ -273,6 +274,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
                   <If when={store.view() === "import"}><ImportView store={store} /></If>
                   <If when={store.view() === "usage"}><UsageView store={store} /></If>
                   <If when={store.view() === "machines"}><MachinesView store={store} onAddMachine={props.enrollment?.addMachine} /></If>
+                  <If when={store.view() === "tasks"}><TaskBoard store={store} /></If>
                   <If when={store.screen() === "new"}>
                     <If when={picker} else={<View testID="new-thread-view" class="p-6">
                       <Text class="text-sm text-description">等待同步已登记的项目。</Text>

@@ -28,9 +28,9 @@ export type HighlightSegment = {
   match: boolean;
 };
 
-export type LocalCommandId = "model" | "mode" | "new" | "stop" | "terminal";
+export type LocalCommandId = "model" | "mode" | "new" | "stop" | "terminal" | "dispatch";
 
-export type LocalCommandIcon = "asterisk" | "shield" | "edit" | "stopCircle" | "terminal";
+export type LocalCommandIcon = "asterisk" | "shield" | "edit" | "stopCircle" | "terminal" | "server";
 
 export type LocalCommand = {
   id: LocalCommandId;
@@ -53,6 +53,8 @@ export type LocalCommandCapabilities = {
   stopState?: "running" | "idle" | "omit";
   /** Desktop threads with terminal entry only; never true on iOS or NewThread. */
   canTerminal: boolean;
+  /** 派给另一台机器: only a writable, non-scratch thread whose writer advertises `taskOrchestrationV1` (data/dispatch-targets). */
+  canDispatch?: boolean;
 };
 
 export type FilteredCommand = {
@@ -709,6 +711,9 @@ export function buildLocalCommands(caps: LocalCommandCapabilities): LocalCommand
   }
   if (caps.canTerminal) {
     list.push({ id: "terminal", name: "terminal", command: "/terminal", description: "打开或关闭底部终端", icon: "terminal" });
+  }
+  if (caps.canDispatch) {
+    list.push({ id: "dispatch", name: "dispatch", command: "/dispatch", description: "派给另一台机器", icon: "server" });
   }
   return list;
 }

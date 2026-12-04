@@ -33,6 +33,8 @@ import { PlainCodeBlock } from "./Code";
 import { Button, Dot, Icon, IconButton, ink, Spinner } from "./kit";
 import { openExternalLink } from "./links";
 import { Bullets, DangerButton, Glyph, Modal } from "./settings/AccountPage";
+import { createArtifactPublishing, PublishDialog } from "./ArtifactPublish";
+import { publishOffered } from "../data/publish-flow";
 
 type LoadedState =
   | { kind: "loading" }
@@ -235,6 +237,9 @@ function ArtifactToolbarActions(props: {
   isActive: () => boolean;
   canExport: () => boolean;
   canDelete: () => boolean;
+  /** 发布网站 (desktop only): absent or false draws no button at all. */
+  canPublish?: () => boolean;
+  onPublish?: () => void;
   menuOpen: () => boolean;
   onMenuOpenChange: (open: boolean) => void;
   onToggleSource: () => void;
@@ -245,6 +250,9 @@ function ArtifactToolbarActions(props: {
   const mobileBtnSize = props.mobile ? 40 : undefined;
   return (
     <View class="shrink-0 flex-row items-center gap-1">
+      <If when={props.canPublish?.() && props.onPublish}>
+        <Button testID="artifact-publish" label="发布网站" variant="tertiary" compact onPress={() => props.onPublish?.()} />
+      </If>
       <If when={props.canToggleSource()}>
         <IconButton
           testID="artifact-toggle-source"
@@ -740,6 +748,17 @@ export function ArtifactPanel(props: {
 
   const canExport = () => props.store.canExportArtifact && item()?.state === "active";
 
+  // 发布网站: desktop only, and only with a publish port (the macOS live client); the flow outlives this panel.
+  const activeItem = () => { const cur = item(); return cur?.state === "active" ? cur : undefined; };
+  const publishing = createArtifactPublishing({
+    port: () => props.store.source.artifactPublisher,
+    thread: props.threadId,
+    artifact: activeItem,
+  });
+  const canPublish = () => !props.mobile && publishOffered({
+    port: !!props.store.source.artifactPublisher, readOnly: props.store.readOnly(), artifact: item(),
+  });
+
   const handleRefresh = () => {
     exportNotice.set(null);
     reloadTick.update((n) => n + 1);
@@ -858,6 +877,8 @@ export function ArtifactPanel(props: {
               isActive={() => item()?.state === "active"}
               canExport={canExport}
               canDelete={canDelete}
+              canPublish={canPublish}
+              onPublish={publishing.press}
               menuOpen={menuOpen}
               onMenuOpenChange={menuOpen.set}
               onToggleSource={handleToggleSource}
@@ -928,6 +949,17 @@ export function ArtifactPanel(props: {
             </If>
           )}
         </If>
+      </If>
+
+      <If when={publishing.open() && canPublish() ? publishing.controller() : undefined}>
+        {(controller) => (
+          <PublishDialog
+            controller={controller()}
+            artifact={activeItem}
+            close={publishing.close}
+            openSettings={() => props.store.openSettingsSection("publish")}
+          />
+        )}
       </If>
 
       <If when={activeDeleteItem()}>

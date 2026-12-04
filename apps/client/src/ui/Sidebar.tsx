@@ -5,7 +5,7 @@
 // with its presence dot (`sidebarGroup.ts`): the machine is never written after the name, so a name only
 // truncates by the sidebar's width. Thread rows carry the runtime tile with its activity dot, as the board draws
 // them; there is no 从 T3 导入 section (the user's decision, #352): imported threads sit in their project group.
-import { type JSX, keymap, Scroll, type Signal, signal, Text, View } from "nsh";
+import { computed, type JSX, keymap, Scroll, type Signal, signal, Text, View } from "nsh";
 import { asGroup } from "./a11y";
 import { Input, Tooltip } from "nsh/base";
 import { importedAt, importedTimeLabel, importMarks, importSource, isImported } from "../data/t3";
@@ -23,6 +23,8 @@ import { SidebarHeader } from "./WindowChrome";
 import { archivedHeading, threadMenuProgress } from "../data/thread-actions";
 import { ThreadMenu } from "./ThreadMenu";
 import { SubtaskMenu } from "./SubtaskMenu";
+import { storeTaskBoard } from "./TaskBoard";
+import { taskBoardNeedsYou } from "../data/task-board";
 
 function Section(props: { title: string; first?: boolean; tone?: "warning"; testID?: string }) {
   return (
@@ -320,6 +322,8 @@ function SidebarFooter(props: {
   onSettings?: () => void;
 }) {
   const s = props.store;
+  /** Cards that wait for a person's decision (in their thread or the inbox): the 任务 button's dot. */
+  const tasksWaiting = computed(() => taskBoardNeedsYou(storeTaskBoard(s, Date.now())));
   return (
     <View ref={measured("desk:sidebar-footer")} testID="sidebar-footer" class="h-[30px] shrink-0 flex-row items-center gap-1">
       <View testID="connection" class="min-w-0 flex-1 flex-row items-center gap-1.5 pl-2">
@@ -334,6 +338,10 @@ function SidebarFooter(props: {
       </View>
       <View ref={measured("desk:sidebar-footer-btn")} class="shrink-0">
         <IconButton testID="nav-machines" size={28} icon="monitor" label={`机器与设备，${props.online()} 台在线，共 ${s.machines().length} 台`} onPress={props.onMachines ?? s.openMachines} />
+      </View>
+      <View class="shrink-0">
+        <IconButton testID="nav-tasks" size={28} icon="list" label={tasksWaiting() ? `任务，${tasksWaiting()} 个等你处理` : "任务"} onPress={() => s.view.set("tasks")} />
+        <If when={tasksWaiting() > 0}><View testID="tasks-attention" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warning" /></If>
       </View>
       <View class="shrink-0">
         <IconButton testID="nav-usage" size={28} icon="usage" label={s.lowLimit() ? `用量，${s.lowLimit()!.runtime.replace(" Code", "")} ${s.lowLimit()!.window}额度剩余 ${Math.round(s.lowLimit()!.remaining * 100)}%` : "用量"} onPress={() => s.view.set("usage")} />

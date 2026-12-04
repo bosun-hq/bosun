@@ -82,6 +82,7 @@ export interface DataSource extends ServerDiscoverySource {
   /** Extra actions exposed by the signed source once the live session is composed. */
   readonly commandActions?: CommandActions;
   /** Internal E2E encrypted artifact download, signed reply, and signed delete operations. */
+  readonly artifactPublisher?: import("./artifact-publish").ArtifactPublishPort | undefined;
   readonly artifacts?: ArtifactSourcePort | undefined;
   readonly projectSource?: ProjectSource | undefined;
   readonly permissionDefaults?: {

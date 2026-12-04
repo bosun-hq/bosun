@@ -10,7 +10,8 @@ import { cardMarkdown } from "./markdown";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { openMessageLink } from "./links";
 import type { Store } from "../store";
-import { targetParts as parts, targetPlace as placeOf } from "../data/subtask-target";
+import { targetOfflineNote, targetParts as parts, targetPlace as placeOf } from "../data/subtask-target";
+import { SUBTASK_STATE_LABEL } from "../data/subtask-copy";
 import { type PressEntry, type SubtaskControl, type TaskAction, taskActionProgress } from "../data/subtask-actions";
 import type { QuestionAnswer, SubtaskActivity, SubtaskContext, SubtaskItem, SubtaskState } from "../data/types";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion } from "../data/subtask-records";
@@ -31,27 +32,27 @@ import { PausedSubtaskCard } from "./limits/PausedCard";
 type Look = { label: string; tone: Tone; ring: Tone; foot: boolean };
 
 export const subtaskLook: Record<SubtaskState, Look> = {
-  accepted: { label: "已送达", tone: "neutral", ring: "neutral", foot: false },
-  sending: { label: "发送中", tone: "neutral", ring: "neutral", foot: false },
-  not_delivered: { label: "未送达", tone: "neutral", ring: "neutral", foot: false },
-  waiting_permission: { label: "等你允许", tone: "warning", ring: "warning", foot: false },
-  blocked: { label: "等待前置任务", tone: "neutral", ring: "neutral", foot: false },
-  queued: { label: "排队中", tone: "neutral", ring: "neutral", foot: false },
-  blocked_failed: { label: "前置任务失败", tone: "danger", ring: "danger", foot: false },
-  pending_policy: { label: "等你允许", tone: "warning", ring: "warning", foot: false },
-  not_started: { label: "未启动", tone: "warning", ring: "warning", foot: false },
-  running: { label: "运行中", tone: "success", ring: "neutral", foot: true },
-  waiting_approval: { label: "等你批准", tone: "warning", ring: "warning", foot: true },
-  waiting_input: { label: "等你回复", tone: "info", ring: "info", foot: true },
-  stalled: { label: "失联", tone: "muted", ring: "neutral", foot: true },
-  cancelling: { label: "正在取消", tone: "neutral", ring: "neutral", foot: true },
-  done: { label: "完成", tone: "success", ring: "neutral", foot: true },
-  failed: { label: "失败", tone: "danger", ring: "danger", foot: true },
-  declined: { label: "已拒绝", tone: "muted", ring: "neutral", foot: true },
-  cancelled: { label: "已取消", tone: "muted", ring: "neutral", foot: false },
+  accepted: { label: SUBTASK_STATE_LABEL.accepted, tone: "neutral", ring: "neutral", foot: false },
+  sending: { label: SUBTASK_STATE_LABEL.sending, tone: "neutral", ring: "neutral", foot: false },
+  not_delivered: { label: SUBTASK_STATE_LABEL.not_delivered, tone: "neutral", ring: "neutral", foot: false },
+  waiting_permission: { label: SUBTASK_STATE_LABEL.waiting_permission, tone: "warning", ring: "warning", foot: false },
+  blocked: { label: SUBTASK_STATE_LABEL.blocked, tone: "neutral", ring: "neutral", foot: false },
+  queued: { label: SUBTASK_STATE_LABEL.queued, tone: "neutral", ring: "neutral", foot: false },
+  blocked_failed: { label: SUBTASK_STATE_LABEL.blocked_failed, tone: "danger", ring: "danger", foot: false },
+  pending_policy: { label: SUBTASK_STATE_LABEL.pending_policy, tone: "warning", ring: "warning", foot: false },
+  not_started: { label: SUBTASK_STATE_LABEL.not_started, tone: "warning", ring: "warning", foot: false },
+  running: { label: SUBTASK_STATE_LABEL.running, tone: "success", ring: "neutral", foot: true },
+  waiting_approval: { label: SUBTASK_STATE_LABEL.waiting_approval, tone: "warning", ring: "warning", foot: true },
+  waiting_input: { label: SUBTASK_STATE_LABEL.waiting_input, tone: "info", ring: "info", foot: true },
+  stalled: { label: SUBTASK_STATE_LABEL.stalled, tone: "muted", ring: "neutral", foot: true },
+  cancelling: { label: SUBTASK_STATE_LABEL.cancelling, tone: "neutral", ring: "neutral", foot: true },
+  done: { label: SUBTASK_STATE_LABEL.done, tone: "success", ring: "neutral", foot: true },
+  failed: { label: SUBTASK_STATE_LABEL.failed, tone: "danger", ring: "danger", foot: true },
+  declined: { label: SUBTASK_STATE_LABEL.declined, tone: "muted", ring: "neutral", foot: true },
+  cancelled: { label: SUBTASK_STATE_LABEL.cancelled, tone: "muted", ring: "neutral", foot: false },
   // Drawn by ./limits/PausedCard (C1–C3).
-  paused: { label: "已暂停", tone: "warning", ring: "warning", foot: true },
-  unknown: { label: "状态未知", tone: "muted", ring: "neutral", foot: false },
+  paused: { label: SUBTASK_STATE_LABEL.paused, tone: "warning", ring: "warning", foot: true },
+  unknown: { label: SUBTASK_STATE_LABEL.unknown, tone: "muted", ring: "neutral", foot: false },
 };
 
 /** 停止 is the light pill, 重新打开 the dark one, 取消 the plain one (Desktop-Subtask-States). */
@@ -587,6 +588,9 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
         } : null}
     >
       <Text class="text-sm font-medium text-title">{props.item().title}</Text>
+      <If when={targetOfflineNote(props.item().state, props.store.machine(props.item().machineId || target().machine))}>
+        {(note) => <Text testID={`subtask-target-offline:${id()}`} class="text-xs text-description">{note()}</Text>}
+      </If>
 
       <If
         when={props.item().state === "waiting_approval"}

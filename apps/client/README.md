@@ -103,6 +103,8 @@ nsh test CodeBlock.test.tsx    # code blocks in messages: language header, copy,
 nsh test CodeHighlight.test.ts # src/ui/code-highlight.ts: labels, tags, incremental tokenising of a streamed block, remembered finished blocks, the 50 KB cap
 nsh test CodeBlockShots.test.tsx --target macos # screenshots/claude-ui-578-markdown/*.png (before and after, light and dark)
 nsh test TaskCards.test.tsx    # subtask cards: every state draws only buttons with a handler (testing/SubtaskStatesApp.tsx), signed inline answer, incoming-task inbox
+nsh test TaskBoard.test.tsx    # 任务 view: sidebar entry and its dot, 待处理 / 执行中 / 已结束 with each card's own state words, a press back to the parent thread or the inbox, 停止 / 取消 only where the signed command exists, offline target, 显示更多 (testing/TaskBoardApp.tsx); the projection is tests/client-task-board
+nsh test TaskBoardScreenshots.test.tsx --target macos # screenshots/task-board/*.png, wide and narrow, light and dark, and the empty view (headless: smoke test only)
 nsh test SubagentModel.test.ts # native subagent records (Claude, Codex) as cards, their tagged transcript kept out of the thread's derivations, store view and the panel tab (no UI)
 nsh test SubagentCards.test.tsx # subagent cards in the timeline, approvals inside the card, nothing loose, footer and its time (probe/SubagentProbe.tsx)
 nsh test SubagentGroups.test.ts # parallel subagents as data (#578): unknown is never running, settled states latch, the fold of one run's siblings, headline / verdict / early alert, clock and tokens only from the records, child order, a card's lines (no UI)

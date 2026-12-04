@@ -2,7 +2,8 @@ import { createFencedArtifactHost, createNativeArtifactStorage, nativeArtifactHo
 import { nativePreviewHost } from "../net/native-preview-host";
 import { liveActivity } from "bosun/live-activity";
 import { localStore } from "bosun/local-store";
-import { localPair, secureStore } from "bosun/native";
+import { nativePublishPlatform } from "./native-publish";
+import { accountHttp, localPair, secureStore } from "bosun/native";
 import { host, Notifications, platform } from "nsh";
 import { Application } from "nsh/desktop";
 import { LiveSession } from "../data/live-session";
@@ -129,6 +130,7 @@ export function nativeEnrollment(
       const artifactStorage = createNativeArtifactStorage(store);
       const live = new LiveSession({
         removeMachine,
+        ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform(accountHttp, guard(secureStore), identity.account, identity.deviceId) }),
         identity, store, rasterizePdf, url: relay.socketUrl, allowInsecureLoopback: !android, onJoinAnnouncement,
         previewPlatform: { host: nativePreviewHost },
         artifactPlatform: { host: artifactHostSession, storage: artifactStorage },
@@ -203,6 +205,7 @@ export function nativeEnrollment(
           secureStore,
           localStore,
           channel,
+          ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform.bind(null, accountHttp) }),
           rasterizePdf,
           previewPlatform: { host: nativePreviewHost },
           artifactPlatform: { host: createFencedArtifactHost(), storage: createNativeArtifactStorage(localStore) },

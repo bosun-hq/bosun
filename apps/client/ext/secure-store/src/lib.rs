@@ -129,6 +129,13 @@ fn device_credential(key: &str) -> Result<Credential<'_>, String> {
         {
             Ok(Credential::RecoveryRotationJournal(key))
         }
+        _ if key.strip_prefix("website-publish:here.now:")
+            .and_then(|value| value.split_once(':'))
+            .is_some_and(|(scope, suffix)| {
+                let digest = |value: &str| value.len() == 43 &&
+                    value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+                digest(scope) && (suffix == "credential" || digest(suffix))
+            }) => Ok(Credential::WebsitePublish(key)),
         _ => Err("Unsupported device credential".to_owned()),
     }
 }
