@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, fix/linux-client-smoke]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
@@ -120,6 +120,9 @@ jobs:
           df -k "$cargo_dir"
       - name: Run Bosun under Xvfb and D-Bus
         timeout-minutes: 74
+        env:
+          RUST_BACKTRACE: "1"
+          G_MESSAGES_DEBUG: all
         run: bash scripts/linux-client-smoke.sh
       - name: Remove the job-local build and toolchain files
         if: always()
