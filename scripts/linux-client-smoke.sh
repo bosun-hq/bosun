@@ -27,8 +27,8 @@ if [[ "${1:-}" == "session" ]]; then
         --object-path /org/freedesktop/Notifications \
         --method org.freedesktop.Notifications.GetServerInformation >/dev/null
       printf 'Linux smoke: build the GTK test runner and test the primary backend\n'
-      (cd apps/client && nsh test ./.smoke/LinuxNative.test.tsx --target linux --filter "Linux native primary")
-      (cd apps/client && nsh test EnrollmentNativeAccount.test.tsx --target linux)
+      (cd apps/client && PATH="$BOSUN_LINUX_SMOKE_TMP/bin:$PATH" nsh test ./.smoke/LinuxNative.test.tsx --target linux --filter "Linux native primary")
+      (cd apps/client && PATH="$BOSUN_LINUX_SMOKE_TMP/bin:$PATH" nsh test EnrollmentNativeAccount.test.tsx --target linux)
 
       gdbus call --session --dest org.freedesktop.secrets \
         --object-path /org/freedesktop/secrets --method org.freedesktop.Secret.Service.Lock \
@@ -36,7 +36,7 @@ if [[ "${1:-}" == "session" ]]; then
       env BOSUN_TEST_LINUX_CREDENTIAL_CASE=locked bash "$0" check
       ;;
     native-fallback)
-      (cd apps/client && nsh test ./.smoke/LinuxNative.test.tsx --target linux --filter "Linux native fallback")
+      (cd apps/client && PATH="$BOSUN_LINUX_SMOKE_TMP/bin:$PATH" nsh test ./.smoke/LinuxNative.test.tsx --target linux --filter "Linux native fallback")
       ;;
     uninitialized|restored-service)
       # A fresh provider is available, but it has no default collection yet.
@@ -95,6 +95,38 @@ if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
   printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR"
   df -k "$CARGO_TARGET_DIR"
 fi
+
+# NSH 0.6.1 sends the bundle in one frame and its development client still
+# uses tungstenite's 16 MiB default. Backport the upstream development-only
+# frame limit; release hosts do not use this transport.
+dev_crate="$scratch/nsh-dev-0.6.1"
+dev_archive="$scratch/nsh-dev-0.6.1.crate"
+curl --fail --location --silent --show-error --retry 3 \
+  https://static.crates.io/crates/nsh-dev/nsh-dev-0.6.1.crate --output "$dev_archive"
+printf '%s  %s\n' 5a5a74aadf76568a5ee98a2d96e429e93c99bec736d54172bdc734a68cbe5bd0 "$dev_archive" | sha256sum --check
+tar -xzf "$dev_archive" -C "$scratch"
+patch --batch --forward "$dev_crate/src/client.rs" <<'PATCH'
+--- client.rs
++++ client.rs
+@@ -170 +170,4 @@
+-                    match tungstenite::connect(url.as_str()) {
++                    let config = tungstenite::protocol::WebSocketConfig::default()
++                        .max_frame_size(Some(64 << 20));
++                    match tungstenite::client::connect_with_config(
++                        url.as_str(), Some(config), 3) {
+PATCH
+
+# NSH invokes Cargo itself to build the development host. Pass the patch via
+# that invocation without editing the caller's Cargo configuration or cache.
+export BOSUN_SMOKE_CARGO="$(command -v cargo)"
+export BOSUN_SMOKE_CARGO_CONFIG="$scratch/cargo-patch.toml"
+printf '[patch.crates-io]\nnsh-dev = { path = "%s" }\n' "$dev_crate" > "$BOSUN_SMOKE_CARGO_CONFIG"
+mkdir "$scratch/bin"
+cat > "$scratch/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+exec "$BOSUN_SMOKE_CARGO" --config "$BOSUN_SMOKE_CARGO_CONFIG" "$@"
+CARGO
+chmod +x "$scratch/bin/cargo"
 
 export BOSUN_LINUX_SMOKE_TMP="$scratch"
 export XDG_RUNTIME_DIR="$scratch/runtime"

@@ -120,16 +120,7 @@ jobs:
           df -k "$cargo_dir"
       - name: Run Bosun under Xvfb and D-Bus
         timeout-minutes: 74
-        env:
-          RUST_BACKTRACE: "1"
-          NSH_VERBOSE: "1"
-        run: |
-          result=0
-          bash scripts/linux-client-smoke.sh || result=$?
-          if ((result != 0)); then
-            sudo dmesg --level=err,warn | tail -60 || true
-          fi
-          exit "$result"
+        run: bash scripts/linux-client-smoke.sh
       - name: Remove the job-local build and toolchain files
         if: always()
         timeout-minutes: 3
