@@ -12,8 +12,11 @@ scripted demo data. `CachedApp.tsx` opens the local development cache. `LiveApp.
 
 Screenshots are not committed. The `screenshots/` directory is git-ignored; the `*Screenshots.test.tsx` and `*Shots.test.tsx` tests below write their PNGs there on a real window (`--target macos`) and only smoke-test headless.
 
+NSH 0.6.1 sends the debug bundle in one WebSocket frame, so desktop development needs the wrapper to raise the host's 16 MiB frame limit. Packaged apps are unaffected.
+
+From `apps/client`, use `../../scripts/nsh-dev-frame-limit.sh nsh run App.tsx --target macos` (use `--target linux` on Linux). For desktop tests, use the same prefix, for example `../../scripts/nsh-dev-frame-limit.sh nsh test LiveApp.test.tsx --target macos`.
+
 ```sh
-nsh run apps/client            # from the repo root: opens the app in an AppKit window
 cd apps/client
 nsh check                      # type check
 nsh test App.test.tsx          # UI tests, headless (~1.4 s)
@@ -226,7 +229,7 @@ port, which NSH grants on every port), and the client accepts `ws://` only on
 loopback. From `apps/client`:
 
 ```sh
-BOSUN_CLIENT_ACCOUNT_URL=ws://127.0.0.1:8787/ws nsh run App.tsx --target macos
+BOSUN_CLIENT_ACCOUNT_URL=ws://127.0.0.1:8787/ws ../../scripts/nsh-dev-frame-limit.sh nsh run App.tsx --target macos
 ```
 
 Use the port your account service listens on; the URL must be the canonical
@@ -269,7 +272,7 @@ Use `BOSUN_DEV_JOIN=1` with `BOSUN_CLIENT_ACCOUNT` to show a public join request
 Expose those variables in the local manifest for development joins. The same explicit opt-in permits
 `ws://` only on loopback. An already joined client uses its pinned native identity.
 
-From `apps/client`, run `nsh run LiveApp.tsx --target macos`. New Thread lists registered projects
+From `apps/client`, run `../../scripts/nsh-dev-frame-limit.sh nsh run LiveApp.tsx --target macos`. New Thread lists registered projects
 and their available runtimes from verified encrypted inventory in both live entries. Directories
 a machine discovered (recent Claude Code and Codex sessions) are listed under 发现的项目; 添加
 registers one on that machine and chooses it, with no terminal step. The composer shows the

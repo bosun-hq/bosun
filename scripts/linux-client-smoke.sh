@@ -60,11 +60,6 @@ if [[ "${1:-}" == "check" ]]; then
   exit
 fi
 
-case "$(nsh --version)" in
-  "nsh 0.6.1 "*) ;;
-  *) echo "Linux native smoke requires NSH 0.6.1" >&2; exit 1 ;;
-esac
-
 smoke_deadline=$((SECONDS + 70 * 60))
 run_phase() {
   local limit=$1
@@ -96,37 +91,8 @@ if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
   df -k "$CARGO_TARGET_DIR"
 fi
 
-# NSH 0.6.1 sends the bundle in one frame and its development client still
-# uses tungstenite's 16 MiB default. Backport the upstream development-only
-# frame limit; release hosts do not use this transport.
-dev_crate="$scratch/nsh-dev-0.6.1"
-dev_archive="$scratch/nsh-dev-0.6.1.crate"
-curl --fail --location --silent --show-error --retry 3 \
-  https://static.crates.io/crates/nsh-dev/nsh-dev-0.6.1.crate --output "$dev_archive"
-printf '%s  %s\n' 5a5a74aadf76568a5ee98a2d96e429e93c99bec736d54172bdc734a68cbe5bd0 "$dev_archive" | sha256sum --check
-tar -xzf "$dev_archive" -C "$scratch"
-patch --batch --forward "$dev_crate/src/client.rs" <<'PATCH'
---- client.rs
-+++ client.rs
-@@ -170 +170,4 @@
--                    match tungstenite::connect(url.as_str()) {
-+                    let config = tungstenite::protocol::WebSocketConfig::default()
-+                        .max_frame_size(Some(64 << 20));
-+                    match tungstenite::client::connect_with_config(
-+                        url.as_str(), Some(config), 3) {
-PATCH
-
-# NSH invokes Cargo itself to build the development host. Pass the patch via
-# that invocation without editing the caller's Cargo configuration or cache.
-export BOSUN_SMOKE_CARGO="$(command -v cargo)"
-export BOSUN_SMOKE_CARGO_CONFIG="$scratch/cargo-patch.toml"
-printf '[patch.crates-io]\nnsh-dev = { path = "%s" }\n' "$dev_crate" > "$BOSUN_SMOKE_CARGO_CONFIG"
-mkdir "$scratch/bin"
-cat > "$scratch/bin/cargo" <<'CARGO'
-#!/usr/bin/env bash
-exec "$BOSUN_SMOKE_CARGO" --config "$BOSUN_SMOKE_CARGO_CONFIG" "$@"
-CARGO
-chmod +x "$scratch/bin/cargo"
+bash "$repo/scripts/nsh-dev-frame-limit.sh" --prepare "$scratch"
+export BOSUN_NSH_CARGO_PATH="$PATH"
 
 export BOSUN_LINUX_SMOKE_TMP="$scratch"
 export XDG_RUNTIME_DIR="$scratch/runtime"
