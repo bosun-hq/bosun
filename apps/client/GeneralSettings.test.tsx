@@ -12,6 +12,7 @@ test("通用 lists the bound shortcuts as rows with keycaps and nothing unbound"
   for (const [id, keys] of [
     ["search", "⌘ K"], ["new-thread", "⌘ N"], ["find", "⌘ F"], ["file-search", "⌘ ⇧ F"], ["sidebar", "⌘ B"], ["split", "⌘ \\"], ["model", "⌘ ."],
     ["settings", "⌘ ,"], ["alternate-send", "⌘ Enter"], ["prompts", "⌥ ↑ / ⌥ ↓"],
+    ["send", "Enter"], ["newline", "⇧ Enter"], ["close-split", "⌘ W"], ["terminal", "⌘ J"], ["project-picker", "⌘ P"],
   ]) {
     expect(app.shows(`id:shortcut:${id}`)).toBe(true);
     expect(app.texts()).toContain(keys);
@@ -22,6 +23,28 @@ test("通用 lists the bound shortcuts as rows with keycaps and nothing unbound"
   // Keep-awake and the default editor have no working operation here: no controls.
   expect(app.shows("id:keep-awake")).toBe(false);
   expect(app.shows("text:默认编辑器")).toBe(false);
+});
+
+test("通用 shows the sending keys of the chosen send shortcut", async () => {
+  const app = await settings("chat");
+  await app.waitFor("id:chat-setting:sendShortcut");
+  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:chat-setting:sendShortcut:command_enter");
+  await app.press("id:settings-nav:general");
+  await app.waitFor("id:settings-general-page");
+  // ⌘↵ sends, Return breaks the line, and the other way of sending moves to ⇧⌘↵.
+  expect(app.texts()).toContain("⌘ Enter");
+  expect(app.texts()).toContain("Enter");
+  expect(app.texts()).toContain("⌘ ⇧ Enter");
+  expect(app.texts()).not.toContain("⇧ Enter");
+});
+
+test("通用 keeps the project picker shortcut available in a short window", async () => {
+  const app = await settings("general", { height: 480 });
+  await app.waitFor("id:settings-general-page");
+  await app.scroll("id:chat-settings-scroll", 1200);
+  expect(app.shows("id:shortcut:project-picker")).toBe(true);
+  expect(app.texts()).toContain("⌘ P");
 });
 
 test("通用 uses Ctrl and Alt off Apple platforms", async () => {

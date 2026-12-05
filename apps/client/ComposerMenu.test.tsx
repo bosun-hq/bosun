@@ -312,6 +312,39 @@ test("R5-H3: command_enter mod+enter routes through menu, and plain Enter insert
   expect(app.value("id:new-thread-input")).toBe("");
 });
 
+test("NewThread: Return accepts a matching command without sending", async () => {
+  const app = await open("./testing/ComposerMenuApp.tsx", desktop);
+  await app.waitFor("id:composer");
+  await app.press("id:new-thread");
+  await app.waitFor("id:new-thread-input");
+  if (app.shows("id:project-picker")) await app.keyboard.press("escape");
+  await app.type("id:new-thread-input", "/mod");
+  await app.waitFor("id:new-thread-menu-cmd:model");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:model-picker");
+  expect(app.value("id:new-thread-input")).toBe("");
+  expect(app.shows("id:new-thread-view")).toBe(true);
+});
+
+test("NewThread: Return breaks the line in command-Enter mode", async () => {
+  const app = await open("./testing/ComposerMenuApp.tsx", desktop);
+  await app.waitFor("id:composer");
+  // With ⌘↵ chosen, Return breaks the line and nothing is sent.
+  await app.press("id:settings");
+  await app.waitFor("id:chat-setting:sendShortcut");
+  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:chat-setting:sendShortcut:command_enter");
+  await app.press("id:chat-settings-close");
+  await app.press("id:new-thread");
+  await app.waitFor("id:new-thread-input");
+  if (app.shows("id:project-picker")) await app.keyboard.press("escape");
+  await app.clear("id:new-thread-input");
+  await app.type("id:new-thread-input", "draft");
+  await app.submit("id:new-thread-input");
+  await app.waitUntil(() => app.value("id:new-thread-input") === "draft\n");
+  expect(app.shows("id:new-thread-view")).toBe(true);
+});
+
 test("R5-H3 mobile: mod+enter selects open @ menu item instead of sending", async () => {
   const app = await open("./testing/ComposerMenuApp.tsx", phone);
   await app.waitFor("id:thread:t-pay");

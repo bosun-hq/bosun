@@ -246,6 +246,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     stopState: "omit",
     canTerminal: false,
   });
+  // Return follows the chat preference, as in a thread: it sends, or with ⌘↵ chosen it breaks the line and ⌘↵ sends.
+  const enterSends = () => platform.desktop && s.preferences.state().value.device.sendShortcut !== "command_enter";
   // NewThread has no threadId yet so §5.6 fs.listTree is unavailable; only `/` local commands are offered here.
   const menu = createComposerMenu({
     draft: state.draft,
@@ -254,7 +256,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     commands: localCommands,
     onCommand: (id) => { if (id === "model") modelOpenRequest.update((n) => n + 1); },
     covered: () => Boolean(props.covered?.()) || s.chatSettingsOpen() || p.open() || modalHeld(),
-    enterInsertsNewline: () => true,
+    enterInsertsNewline: () => !enterSends(),
     testIDPrefix: "new-thread-menu",
   });
   const placeholder = () => composerPlaceholder({
@@ -285,6 +287,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
             <View class="px-4 pb-2 pt-4">
               <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
                 placeholder={placeholder()} value={state.draft()}
+                submitBehavior={enterSends() ? "submit" : "newline"}
                 onChange={({ value }) => menu.onChange(value)}
                 onSelectionChange={menu.onSelectionChange}
                 onCaretMove={menu.onCaretMove}

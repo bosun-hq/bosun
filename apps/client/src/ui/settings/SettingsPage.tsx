@@ -254,7 +254,7 @@ export function SettingsPage(props: SettingsPageProps) {
             <If when={props.notifier}>{notifier => <NotificationSettings store={props.store} notifier={notifier()} />}</If>
           </If>
           <If when={page() === "import"}><ImportPage store={props.store} /></If>
-          <If when={page() === "general"}><GeneralPage /></If>
+          <If when={page() === "general"}><GeneralPage store={props.store} /></If>
           <If when={page() === "appearance"}><AppearancePage appearance={appearance} /></If>
           <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject} /></If>
           <If when={page() === "runtimes"}><RuntimesPage store={props.store} /></If>

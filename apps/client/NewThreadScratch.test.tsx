@@ -4,8 +4,8 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
-const start = async (params: Record<string, string> = {}): Promise<App> => {
-  const app = await open("./testing/NewThreadScratchApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, host: { params } });
+const start = async (params: Record<string, string> = {}, width = 1440): Promise<App> => {
+  const app = await open("./testing/NewThreadScratchApp.tsx", { platform: "macos", width, height: 900, clock: {}, host: { params } });
   await app.waitFor("id:new-thread-view");
   return app;
 };
@@ -36,6 +36,49 @@ test("an advertising machine offers 无项目 and the first send is a project-le
   // names of a loaded thread are covered below from a real header.
   expect(app.shows("id:topbar >> text:临时目录")).toBe(true);
   expect(text(app)).not.toContain("prj_");
+});
+
+for (const shortcut of ["enter", "mod+enter", "command_enter"] as const) {
+  test(`The new-thread task sends with ${shortcut}`, async () => {
+    const app = await start();
+    await app.press("id:location-pill");
+    await app.waitFor("id:project-picker");
+    await app.press("id:project:none");
+    if (shortcut === "command_enter") {
+      await app.press("id:settings");
+      await app.press("id:chat-setting:sendShortcut");
+      await app.press("id:chat-setting:sendShortcut:command_enter");
+      await app.press("id:chat-settings-close");
+    }
+    await app.type("id:new-thread-input", "scratch task");
+    if (shortcut === "enter") {
+      await app.keyboard.press("shift+enter");
+      expect(app.value("id:new-thread-input")).toBe("scratch task\n");
+      await app.keyboard.press("enter");
+    } else {
+      await app.keyboard.press("mod+enter");
+    }
+    await app.waitFor("id:new-thread-view", { state: "gone" });
+    await app.waitFor('text:{"machineId":"mini","runtime":"claude","projectId":null,"model":"claude-opus-5-5","effort":"medium","text":"scratch task"}');
+  });
+}
+
+test("Return sends an unmatched slash command on a narrow Mac window", async () => {
+  const app = await start({ projects: "1" }, 590);
+  await app.type("id:new-thread-input", "/code-review");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:new-thread-view", { state: "gone" });
+  await app.waitFor("text:/code-review");
+});
+
+test("Return in the project picker leaves the new-thread draft unsent", async () => {
+  const app = await start({ projects: "1" });
+  await app.type("id:new-thread-input", "scratch task");
+  await app.keyboard.press("mod+p");
+  await app.waitFor("id:project-picker");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:new-thread-view")).toBe(true);
+  expect(app.value("id:new-thread-input")).toBe("scratch task");
 });
 
 test("⌥⌘N chooses 无项目 from the keyboard", async () => {
