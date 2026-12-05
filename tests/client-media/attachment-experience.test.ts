@@ -16,6 +16,7 @@ import {
   ATTACHMENT_MAX_IMAGE_BYTES,
   classifyReadAttachmentError,
   classifyUploadError,
+  pastedFileEntries,
   pendingFromPickedFiles,
 } from "../../apps/client/src/data/attachment-storage";
 import {
@@ -219,6 +220,21 @@ describe("P2.6-A: Explicit Chinese error classification & file validation", () =
     expect(list[1]).toMatchObject({ status: "failed", error: "文件太大（文件上限 50 MB）" });
     expect(list[2]).toMatchObject({ status: "failed", error: "无法读取文件" });
     expect(list[3]).toMatchObject({ status: "uploading", progress: 0 });
+  });
+
+  test("pasted files become the same entries as picked ones, named after their type when the clipboard gave no name", async () => {
+    const shot = new File([new Uint8Array([1, 2, 3])], "", { type: "image/png" });
+    const named = new File([new Uint8Array([4, 5])], "  notes.txt ", { type: "text/plain" });
+    const svg = new Blob([new Uint8Array([6])], { type: "image/svg+xml" });
+    const bare = new Blob([new Uint8Array([7])]);
+    const entries = pastedFileEntries([shot, named, svg, bare]);
+    expect(entries.map((e) => e.name)).toEqual(["image.png", "notes.txt", "image.svg", "image"]);
+    expect(entries[0]).toMatchObject({ type: "image/png", size: 3, file: shot });
+    // Pasted files go through the same size caps as picked ones.
+    const huge = { ...entries[1]!, size: ATTACHMENT_MAX_FILE_BYTES + 1 };
+    const list = await pendingFromPickedFiles([entries[1]!, huge], 1000);
+    expect(list[0]).toMatchObject({ name: "notes.txt", status: "uploading" });
+    expect(list[1]).toMatchObject({ status: "failed", error: "文件太大（文件上限 50 MB）" });
   });
 
   test("exportVerifiedAttachment maps split ProtocolError codes and sanitizes filenames", async () => {

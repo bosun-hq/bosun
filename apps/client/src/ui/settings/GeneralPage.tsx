@@ -11,6 +11,7 @@ export function shortcuts(): { id: string; label: string; keys: string }[] {
   const alt = apple ? "⌥" : "Alt";
   const shift = apple ? "⇧" : "Shift";
   return [
+    { id: "search", label: "搜索线程、消息和命令", keys: `${mod} K` },
     { id: "new-thread", label: "新线程", keys: `${mod} N` },
     { id: "find", label: "在当前线程中查找", keys: `${mod} F` },
     { id: "file-search", label: "在文件中搜索", keys: `${mod} ${shift} F` },

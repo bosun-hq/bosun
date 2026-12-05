@@ -1,15 +1,19 @@
-// What a person can do with one thread from its "…" menu: archive and unarchive (a signed `archived` metadata edit,
-// protocol §6, any active client may sign it) and, only where the thread's writer offers it, permanent deletion. Pure
+// What a person can do with one thread from its "…" menu: rename it (a signed `title` edit), pin and unpin it (a signed
+// `pinned` edit), archive and unarchive it (a signed `archived` edit; protocol §6, any active client may sign them) and, only
+// where the thread's writer offers it, permanent deletion. Pure
 // TypeScript with no UI imports, so `bun test` covers it from tests/client-thread-actions.
 //
 // Archiving is reversible and needs no confirmation. Deletion is the signed `thread_delete` command (§5.2.4, #731); its
 // entry is drawn only for a thread whose writer machine advertises `threadDeletion: true` in its signed inventory.
 
-export type ThreadMenuEntryId = "archive" | "unarchive" | "delete";
+export type ThreadMenuEntryId = "rename" | "pin" | "unpin" | "archive" | "unarchive" | "delete";
 
 export type ThreadMenuEntry = { id: ThreadMenuEntryId; label: string; danger?: true; disabled?: true };
 
 export const threadMenuLabels: Record<ThreadMenuEntryId, string> = {
+  rename: "重命名",
+  pin: "置顶",
+  unpin: "取消置顶",
   archive: "归档",
   unarchive: "取消归档",
   delete: "删除线程",
@@ -19,8 +23,16 @@ export const threadMenuLabels: Record<ThreadMenuEntryId, string> = {
  * the thread has no menu at all (no control is drawn for an operation the source cannot perform). Archiving is a signed
  * edit the relay must take, so while this client is not connected its entry is drawn but disabled: the sidebar footer
  * already says why. */
-export function threadMenuEntries(input: { archived: boolean; canArchive: boolean; canDelete: boolean; connected: boolean }): ThreadMenuEntry[] {
+export function threadMenuEntries(input: {
+  archived: boolean; canArchive: boolean; canDelete: boolean; connected: boolean;
+  /** Rename and pin are the same kind of signed edit as archive; a thread that cannot take one (imported history for a
+   * title, a revoked writer, a read-only source) leaves them out. Absent means not offered. */
+  pinned?: boolean; canPin?: boolean; canRename?: boolean;
+}): ThreadMenuEntry[] {
   const entries: ThreadMenuEntry[] = [];
+  const edit = (entry: ThreadMenuEntry): ThreadMenuEntry => input.connected ? entry : { ...entry, disabled: true };
+  if (input.canRename) entries.push(edit({ id: "rename", label: threadMenuLabels.rename }));
+  if (input.canPin) entries.push(edit(input.pinned ? { id: "unpin", label: threadMenuLabels.unpin } : { id: "pin", label: threadMenuLabels.pin }));
   if (input.canArchive) {
     const entry: ThreadMenuEntry = input.archived ? { id: "unarchive", label: threadMenuLabels.unarchive } : { id: "archive", label: threadMenuLabels.archive };
     entries.push(input.connected ? entry : { ...entry, disabled: true });
@@ -31,8 +43,45 @@ export function threadMenuEntries(input: { archived: boolean; canArchive: boolea
 
 /** What an entry says while its signed edit is in flight. */
 export function threadMenuProgress(id: ThreadMenuEntryId): string {
-  return id === "archive" ? "正在归档…" : id === "unarchive" ? "正在取消归档…" : "正在删除…";
+  switch (id) {
+    case "rename": return "正在重命名…";
+    case "pin": return "正在置顶…";
+    case "unpin": return "正在取消置顶…";
+    case "archive": return "正在归档…";
+    case "unarchive": return "正在取消归档…";
+    default: return "正在删除…";
+  }
 }
+
+/** The edit a pin entry makes: the new value of the `pinned` field. */
+export function pinnedTarget(id: "pin" | "unpin"): boolean {
+  return id === "pin";
+}
+
+/** §6: a `title` is at most 200 Unicode code points (not UTF-16 units: an emoji counts once). */
+export const TITLE_MAX = 200;
+
+export function titleLength(text: string): number {
+  return [...text].length;
+}
+
+/** What the rename dialog would save: the trimmed text, or why it cannot be saved. An empty title is not a rename (the
+ * thread keeps its name), and one equal to `current` sends nothing. */
+export function titleEdit(input: string, current?: string): { ok: true; title: string } | { ok: false; reason: "empty" | "too_long" | "unchanged" } {
+  const title = input.trim();
+  if (!title) return { ok: false, reason: "empty" };
+  if (titleLength(title) > TITLE_MAX) return { ok: false, reason: "too_long" };
+  if (current !== undefined && title === current.trim()) return { ok: false, reason: "unchanged" };
+  return { ok: true, title };
+}
+
+/** The counter under the rename field: shown only near the limit, so a short title has nothing to read. */
+export function titleCounter(input: string): string | undefined {
+  const length = titleLength(input.trim());
+  return length > TITLE_MAX - 20 ? `${length} / ${TITLE_MAX}` : undefined;
+}
+
+export const TITLE_TOO_LONG = `标题最多 ${TITLE_MAX} 个字`;
 
 /** The edit a menu entry makes: the new value of the `archived` field. */
 export function archivedTarget(id: "archive" | "unarchive"): boolean {
@@ -63,6 +112,9 @@ export function threadActionFailure(error: unknown): string {
 export function shouldSendArchive(input: { current: boolean | undefined; target: boolean; busy: boolean; pending?: boolean | undefined }): boolean {
   return !input.busy && input.pending !== input.target && (input.current ?? false) !== input.target;
 }
+
+/** The same rule for a pin: one edit in flight per thread, nothing sent for the value the thread already shows. */
+export const shouldSendPin = shouldSendArchive;
 
 /** A queued edit shows as pending until the relay returns it. After this long without the echo the person is told the
  * edit is still queued (it stays in the durable outbox and goes out when the connection allows). */

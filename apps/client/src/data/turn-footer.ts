@@ -25,7 +25,7 @@ export function turnFooters(items: readonly TimelineItem[]): TurnFooters {
     last = undefined;
   };
   for (const item of items) {
-    if (item.kind === "user") {
+    if (item.kind === "user" || item.kind === "task_result") {
       if (!item.steer && !item.subagent) close();
     } else if (item.kind === "assistant" && !item.subagent) {
       if (last && last.run !== undefined && item.run !== undefined && last.run !== item.run) close();

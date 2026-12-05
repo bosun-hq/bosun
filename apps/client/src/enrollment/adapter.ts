@@ -3,7 +3,7 @@ import type { AccountData } from "./account-data";
 import type { DataSource } from "../data/source";
 import type { AccountDetails } from "./account";
 import { linuxCredentialProblem, localProblem } from "./diagnostics";
-import { classifyEnrollmentError, problemMessage, unknownMessage } from "./errors";
+import { classifyEnrollmentError, problemMessage, ungrantedHostMessage, unknownMessage } from "./errors";
 import type { LocalAccountAttachment, LocalMachinePort, LocalOnlySession } from "./local-mode";
 import type { StagingLocalServicePort } from "./staging-local-service";
 
@@ -141,6 +141,9 @@ const errorMessages = {
   server: problemMessage("server"),
   rate_limited: problemMessage("rate_limited"),
   blocked: problemMessage("blocked"),
+  // A denial for an account host this build's network capability does not name (a development run pointed at another
+  // service): not a version problem. `enrollmentMessage` names the host when the failure carries it.
+  host_not_granted: ungrantedHostMessage(),
   invalid_code: problemMessage("invalid_code"),
   code_attempts: problemMessage("code_attempts"),
   invalid_email: problemMessage("invalid_email"),
@@ -178,13 +181,16 @@ const errorMessages = {
 
 export type EnrollmentError = keyof typeof errorMessages;
 export class EnrollmentFailure extends Error {
-  /** `cause` is the transport or server error behind it, kept for the app log only. `afterMs` is a wait the server gave. */
-  constructor(readonly code: EnrollmentError, options?: { cause?: unknown; afterMs?: number }) {
+  /** `cause` is the transport or server error behind it, kept for the app log only. `afterMs` is a wait the server gave.
+   * `host` is the account host this build was configured with, for `host_not_granted` only. */
+  constructor(readonly code: EnrollmentError, options?: { cause?: unknown; afterMs?: number; host?: string }) {
     super(code, options && "cause" in options ? { cause: options.cause } : undefined);
     this.name = "EnrollmentFailure";
     if (options?.afterMs !== undefined) this.afterMs = options.afterMs;
+    if (code === "host_not_granted" && options?.host !== undefined) this.host = options.host;
   }
   readonly afterMs?: number;
+  readonly host?: string;
 }
 
 // Never pass transport diagnostics or server-provided text to the UI or notifications. The cause of
@@ -193,10 +199,15 @@ export function enrollmentError(error: unknown): EnrollmentError {
   return enrollmentProblem(error).code;
 }
 
-/** The code to show, and the wait the server asked for when the code is `rate_limited`. */
-export function enrollmentProblem(error: unknown): { code: EnrollmentError; afterMs?: number } {
+/** The code to show, the wait the server asked for when the code is `rate_limited`, and the configured host when it is
+ * `host_not_granted`. */
+export function enrollmentProblem(error: unknown): { code: EnrollmentError; afterMs?: number; host?: string } {
   if (error instanceof EnrollmentFailure && Object.hasOwn(errorMessages, error.code)) {
-    return { code: error.code, ...(error.afterMs !== undefined && { afterMs: error.afterMs }) };
+    return {
+      code: error.code,
+      ...(error.afterMs !== undefined && { afterMs: error.afterMs }),
+      ...(error.host !== undefined && { host: error.host }),
+    };
   }
   if (error instanceof ProtocolError && error.code === "revoked_device") return { code: "revoked_device" };
   if (error instanceof Error && error.message === "IOS_KEYCHAIN_UNCONFIGURED") {
@@ -209,9 +220,11 @@ export function enrollmentProblem(error: unknown): { code: EnrollmentError; afte
   return problem.kind === "unknown" ? { code: "failed" } : { code: problem.kind, ...(problem.afterMs !== undefined && { afterMs: problem.afterMs }) };
 }
 
-/** `afterMs` only changes `rate_limited`, and only when the server gave a wait. */
-export function enrollmentMessage(error: EnrollmentError, afterMs?: number): string {
-  return error === "rate_limited" ? problemMessage("rate_limited", afterMs) : errorMessages[error];
+/** `afterMs` only changes `rate_limited`, and only when the server gave a wait; `host` only `host_not_granted`. */
+export function enrollmentMessage(error: EnrollmentError, afterMs?: number, host?: string): string {
+  if (error === "rate_limited") return problemMessage("rate_limited", afterMs);
+  if (error === "host_not_granted") return ungrantedHostMessage(host);
+  return errorMessages[error];
 }
 
 export const unavailableEnrollment: EnrollmentAdapter = {

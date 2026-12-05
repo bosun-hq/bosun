@@ -3,10 +3,14 @@
 // Inputs are the verified thread summaries (each parent's `subtasks`, projected from its signed `task` records), the incoming-task
 // inbox (§8.6 `task_request` cards this client can decrypt), the machine directory and the time. A card is keyed by its parent
 // thread and stable task ID (the timeline item when a record has no task ID), and shows only the current attempt. An inbox
-// entry joins the parent's card when the parent thread's writer is the request's source and the task and attempt are the same;
-// a request whose parent thread this client does not have is a card of its own. A card's state is always the record's own:
-// the group only decides where it sits, and the words are the ones the subtask card uses (data/subtask-copy). A state this
-// build does not know is never drawn as running.
+// entry joins the parent's card when the parent thread's writer is the request's source, the target and task are the same and
+// the attempt is the parent's (or the parent's record names no attempt). The parent and the target write their records in
+// threads that sync on their own, so the inbox can be ahead of the parent: a request for a later attempt than the parent has
+// recorded (a retry, or a reassign once the recorded attempt has ended) is shown on the parent's card, as that attempt, until
+// the parent catches up; a request for an earlier attempt is history. A request whose parent thread this client does not
+// have is a card of its own, and becomes the parent's card when the parent arrives: one task is one card in every order.
+// A card's state is otherwise the record's own: the group only decides where it sits, and the words are the ones the subtask
+// card uses (data/subtask-copy). A state this build does not know is never drawn as running.
 //
 // The result does not depend on the order of the inputs, so two clients with the same records draw the same cards.
 // Pure, no UI imports: the root `bun test` covers it (tests/client-task-board).
@@ -34,6 +38,13 @@ export function taskGroup(state: SubtaskState): TaskGroup {
 /** States that wait for a person's decision: an approval, an answer, or admission on the target. */
 const NEEDS_YOU: ReadonlySet<SubtaskState> = new Set(["waiting_approval", "waiting_input", "pending_policy", "waiting_permission"]);
 
+/** States in which the target's admission decision is the open question: a joined inbox request decides whether the card
+ * waits for you. Once the target has acknowledged anything past admission, a request still shown as pending is stale. */
+const ADMISSION: ReadonlySet<SubtaskState> = new Set(["sending", "not_delivered", "pending_policy", "waiting_permission"]);
+
+/** States in which the recorded attempt can no longer be the live one, so a later attempt on another machine may replace it. */
+const retired = (state: SubtaskState) => taskGroup(state) === "ended" || state === "cancelling";
+
 /** The colour family of the 6px status dot. The words carry the state; the dot only repeats it. */
 export type TaskDot = "attention" | "progress" | "ok" | "failed" | "idle" | "ended";
 
@@ -56,8 +67,10 @@ export type TaskCard = {
    * `["", source, task]` for an inbox request without its parent thread here. */
   key: string;
   group: TaskGroup;
-  /** The record's state; null for a card that is only an inbox request (its words are in `label`). */
+  /** The record's state; null for a card that is only an inbox request (its words are in `label`), including a parent's card
+   * whose inbox request is for a later attempt than the parent has recorded (`parent.subtask` is then the earlier attempt). */
   state: SubtaskState | null;
+  /** The state of the inbox request shown on this card, when there is one. */
   offer?: OfferState;
   /** The state as words, exactly as the subtask card or the inbox card says it. */
   label: string;
@@ -163,73 +176,90 @@ export function taskBoard(input: {
     if (!seen || preferEntry(entry, seen, now)) entries.set(key, entry);
   }
 
-  // A parent's card for an inbox entry: the parent thread is written by the request's source, and its task names the same task.
-  // Task IDs are unique per source; were two parents to match, the smallest thread ID takes it, whatever the input order.
+  // A parent's card for an inbox entry: the parent thread is written by the request's source, and its task names the same task
+  // (on the same target, or, for a later attempt, on any target once the recorded attempt has ended). Task IDs are unique per
+  // source; were two parents to match, the smallest thread ID takes it, whatever the input order.
   const parentOf = new Map<string, string>();
+  const parentOfTask = new Map<string, string>();
+  const smallest = (map: Map<string, string>, match: string, key: string) => {
+    const seen = map.get(match);
+    if (!seen || compareText(key, seen) < 0) map.set(match, key);
+  };
   for (const [key, { parent, subtask }] of current) {
     if (!subtask.task) continue;
-    const match = JSON.stringify([parent.location.machineId, subtask.machine, subtask.task]);
-    const seen = parentOf.get(match);
-    if (!seen || compareText(key, seen) < 0) parentOf.set(match, key);
+    smallest(parentOf, JSON.stringify([parent.location.machineId, subtask.machine, subtask.task]), key);
+    smallest(parentOfTask, JSON.stringify([parent.location.machineId, subtask.task]), key);
   }
+
+  /** Of two entries for one card, the later attempt, then the one `preferEntry` shows. */
+  const pick = (map: Map<string, IncomingTaskEntry>, key: string, entry: IncomingTaskEntry) => {
+    const seen = map.get(key);
+    const { task, attempt } = entry.request;
+    const a = attemptNumber(task, attempt), b = seen ? attemptNumber(seen.request.task, seen.request.attempt) : -1;
+    if (!seen || a > b || (a === b && preferEntry(entry, seen, now))) map.set(key, entry);
+  };
 
   const cards: TaskCard[] = [];
   const joined = new Map<string, IncomingTaskEntry>();
+  const ahead = new Map<string, IncomingTaskEntry>();
   const standalone = new Map<string, IncomingTaskEntry>();
   for (const entry of entries.values()) {
     const { source, target, task, attempt } = entry.request;
-    const key = parentOf.get(JSON.stringify([source, target, task]));
+    const exact = parentOf.get(JSON.stringify([source, target, task]));
+    let key = exact;
+    if (!key) {
+      // A reassign: the parent's record still names the earlier attempt on another machine. Only an attempt that has ended
+      // gives its card to a later one elsewhere, so another machine's request can never hide a live attempt's card.
+      const other = parentOfTask.get(JSON.stringify([source, task]));
+      const subtask = other ? current.get(other)!.subtask : undefined;
+      const recorded = subtask ? attemptNumber(subtask.task, subtask.attempt) : 0;
+      if (subtask && recorded > 0 && retired(subtask.state) && attemptNumber(task, attempt) > recorded) key = other;
+    }
     if (key) {
       const subtask = current.get(key)!.subtask;
-      // Only the parent's current attempt joins its card, and an older request is history. A newer one (the parent's record
-      // has not caught up yet) is shown on its own below, so a request that waits for a decision is never hidden.
-      if (subtask.attempt === attempt) { joined.set(key, entry); continue; }
-      if (attemptNumber(task, attempt) <= attemptNumber(subtask.task, subtask.attempt)) continue;
+      // The parent's current attempt joins its card (as does any attempt, on the same target, when the record names none).
+      // A later attempt is the card's current attempt until the parent's record catches up; an earlier one is history.
+      if (subtask.attempt === attempt || (exact && !subtask.attempt)) pick(joined, key, entry);
+      else if (attemptNumber(task, attempt) > attemptNumber(subtask.task, subtask.attempt)) pick(ahead, key, entry);
+      continue;
     }
-    const own = JSON.stringify(["", source, task]);
-    const seen = standalone.get(own);
-    if (!seen || attemptNumber(task, attempt) > attemptNumber(task, seen.request.attempt) ||
-        (attemptNumber(task, attempt) === attemptNumber(task, seen.request.attempt) && preferEntry(entry, seen, now))) {
-      standalone.set(own, entry);
-    }
+    pick(standalone, JSON.stringify(["", source, task]), entry);
   }
 
   for (const [key, { parent, subtask }] of current) {
+    const parentRef = { threadId: parent.id, title: parent.title, itemId: subtask.id, machineId: parent.location.machineId, subtask };
+    const later = ahead.get(key);
+    if (later) {
+      cards.push({ ...offerCard(key, later, now, machines), title: subtask.title, parent: parentRef });
+      continue;
+    }
     const entry = joined.get(key);
     const offer = entry && offerOf(entry, now);
     const child = linkedChild(byId, parent, subtask);
+    // Admission is decided once the joined request is no longer waiting: the card says so and stops waiting for you, even
+    // while the parent's record has not caught up. A request that still waits only counts while the record waits for admission.
+    const admitted = offer !== undefined && offer !== "waiting" && (subtask.state === "pending_policy" || subtask.state === "waiting_permission");
+    const offerWaits = offer === "waiting" && ADMISSION.has(subtask.state);
     cards.push({
       key, group: taskGroup(subtask.state), state: subtask.state,
-      label: Object.hasOwn(SUBTASK_STATE_LABEL, subtask.state) ? SUBTASK_STATE_LABEL[subtask.state] : SUBTASK_STATE_LABEL.unknown,
-      dot: Object.hasOwn(DOT, subtask.state) ? DOT[subtask.state] : "idle",
-      needsYou: NEEDS_YOU.has(subtask.state) || offer === "waiting",
+      label: admitted ? OFFER_LABEL[offer] : Object.hasOwn(SUBTASK_STATE_LABEL, subtask.state) ? SUBTASK_STATE_LABEL[subtask.state] : SUBTASK_STATE_LABEL.unknown,
+      dot: admitted ? OFFER_DOT[offer] : Object.hasOwn(DOT, subtask.state) ? DOT[subtask.state] : "idle",
+      needsYou: !admitted && (NEEDS_YOU.has(subtask.state) || offerWaits),
       title: subtask.title,
       ...(subtask.task && { task: subtask.task }), ...(subtask.attempt && { attempt: subtask.attempt }),
       machineId: subtask.machine, runtime: subtask.runtime,
       targetOffline: presenceOffline(machines, subtask.machine),
-      parent: { threadId: parent.id, title: parent.title, itemId: subtask.id, machineId: parent.location.machineId, subtask },
+      parent: parentRef,
       ...(child && { childThreadId: child.id }),
       ...(entry && { incoming: entry.request }),
+      ...(offer && { offer }),
       ...(subtask.latest && { latest: subtask.latest }),
       ...(subtask.updatedAt !== undefined && { updatedAt: subtask.updatedAt }),
-      ...(offer === "waiting" && { expiresAt: entry!.request.expiresAt }),
+      ...(offerWaits && { expiresAt: entry!.request.expiresAt }),
     });
   }
 
-  for (const [key, entry] of standalone) {
-    const offer = offerOf(entry, now);
-    const request = entry.request;
-    cards.push({
-      key, group: OFFER_GROUP[offer], state: null, offer, label: OFFER_LABEL[offer], dot: OFFER_DOT[offer],
-      needsYou: offer === "waiting",
-      title: request.textPreview, task: request.task, attempt: request.attempt,
-      machineId: request.target, runtime: RUNTIME_NAME[request.runtime],
-      targetOffline: presenceOffline(machines, request.target),
-      incoming: request,
-      ...(entry.state === "resolved" && { updatedAt: entry.at }),
-      ...(offer === "waiting" && { expiresAt: request.expiresAt }),
-    });
-  }
+  for (const [key, entry] of standalone) cards.push(offerCard(key, entry, now, machines));
 
   const board: TaskBoard = { pending: [], active: [], ended: [] };
   for (const card of cards) board[card.group].push(card);
@@ -240,6 +270,22 @@ export function taskBoard(input: {
 }
 
 const RUNTIME_NAME: Readonly<Record<IncomingTask["runtime"], string>> = { claude: "Claude Code", codex: "Codex", dsh: "DSH" };
+
+/** A card that is the inbox request's own words: one without its parent here, or one ahead of the parent's record. */
+function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines: ReadonlyMap<MachineId, Machine>): TaskCard {
+  const offer = offerOf(entry, now);
+  const request = entry.request;
+  return {
+    key, group: OFFER_GROUP[offer], state: null, offer, label: OFFER_LABEL[offer], dot: OFFER_DOT[offer],
+    needsYou: offer === "waiting",
+    title: request.textPreview, task: request.task, attempt: request.attempt,
+    machineId: request.target, runtime: RUNTIME_NAME[request.runtime],
+    targetOffline: presenceOffline(machines, request.target),
+    incoming: request,
+    ...(entry.state === "resolved" && { updatedAt: entry.at }),
+    ...(offer === "waiting" && { expiresAt: request.expiresAt }),
+  };
+}
 
 /** A waiting inbox request has no time of its own: it sorts as if it changed now (by its deadline among its peers). */
 const sortTime = (card: TaskCard) => card.updatedAt ?? (card.expiresAt !== undefined ? Number.MAX_SAFE_INTEGER - card.expiresAt : 0);
@@ -255,4 +301,14 @@ function byAttentionThenTime(a: TaskCard, b: TaskCard): number {
 /** How many cards wait for a person: the dot on the sidebar's 任务 button. */
 export function taskBoardNeedsYou(board: TaskBoard): number {
   return board.pending.filter((card) => card.needsYou).length;
+}
+
+/** The next time the board changes on its own (the earliest deadline of a waiting inbox request), or null when nothing on it
+ * changes with time. A view that reads the board recomputes it then, and not on a polling timer. */
+export function nextTaskBoardChange(board: TaskBoard, now: number): number | null {
+  let next = Infinity;
+  for (const card of [...board.pending, ...board.active, ...board.ended]) {
+    if (card.expiresAt !== undefined && card.expiresAt > now && card.expiresAt < next) next = card.expiresAt;
+  }
+  return Number.isFinite(next) ? next : null;
 }

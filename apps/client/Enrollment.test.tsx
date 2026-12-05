@@ -441,6 +441,31 @@ test("copy does not check saved and returning to recovery preserves the same gro
   expect(app.shows("id:onboarding-ready")).toBe(false);
 });
 
+test("recovery groups survive input methods: full-width typing, a composition, and the whole code pasted", async () => {
+  const app = await fixture("first");
+  await app.press("id:enrollment-sign-in");
+  await app.waitFor("id:recovery-code");
+  await app.press("id:recovery-saved-checkbox");
+  await app.press("id:enrollment-saved");
+  await app.waitFor("id:recovery-group-3");
+  // A composition in progress leaves the field alone; ending it commits nothing here.
+  await app.compose("id:recovery-group-3", "jiu");
+  expect(app.value("id:recovery-group-3")).toBe("");
+  await app.compose("id:recovery-group-3", "");
+  // Full-width letters and digits, as a Chinese input method's full-width mode types them, become ASCII.
+  await app.type("id:recovery-group-3", "９ｐｒａ");
+  expect(app.value("id:recovery-group-3")).toBe("9pra");
+  // The whole recovery code pasted into either field keeps that field's own group.
+  await app.paste("id:recovery-group-6", { text: " 7QK4-M2XD-9PRA-H3VN-B8ZE-T6WC-J1YF-5GLS\n" });
+  await app.waitUntil(() => app.value("id:recovery-group-6") === "T6WC");
+  await app.clear("id:recovery-group-3");
+  await app.paste("id:recovery-group-3", { text: "7QK4 M2XD 9PRA H3VN B8ZE T6WC J1YF 5GLS" });
+  await app.waitUntil(() => app.value("id:recovery-group-3") === "9PRA");
+  await app.press("id:enrollment-confirm-secret");
+  await app.waitFor("id:timeline");
+  expect(app.shows("id:enrollment-error")).toBe(false);
+});
+
 test("six-digit paste auto-submits and resend is gated by the cooldown", async () => {
   const app = await fixture("otp");
   await app.waitFor("id:enrollment-email");

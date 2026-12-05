@@ -118,14 +118,17 @@ export function parseTaskActionInput(tool: unknown, input: unknown) {
 }
 const descriptions: Record<ToolName, string> = {
   list_targets: "List verified machines, runtimes and projects available for delegation.",
-  spawn_task: "Delegate a task asynchronously. Completion wakes you. Yield and do not poll.",
-  spawn_tasks: "Delegate a validated batch of tasks with optional intra-batch dependsOn DAG edges and scoped peer whitelists.",
-  task_status: "Read the current attempts of tasks in this thread. Use a bounded wait only if you need a foreground result.",
+  spawn_task: "Delegate a task asynchronously. Do not wait for it in this turn: finish your reply and end the turn. " +
+    "The outcome arrives later as a new message that starts with [result of <task>]. Do not poll.",
+  spawn_tasks: "Delegate a validated batch of tasks with optional intra-batch dependsOn DAG edges and scoped peer whitelists. " +
+    "End your turn after spawning; each outcome arrives later as a new [result of <task>] message.",
+  task_status: "Read the current attempts of tasks in this thread. Use a bounded wait only if you need a foreground result; " +
+    "otherwise end your turn, and each outcome arrives as a new message.",
   send_to_task: "Send a follow-up to a child task.",
   send_to_peer: "Send a data-only async message to a sibling task explicitly whitelisted in peers by the parent.",
   read_peer_inbox: "Read peer messages queued for this child attempt. Optionally mark as read or wait briefly for a peer reply.",
   cancel_task: "Cancel the current attempt of a child task.",
-  retry_task: "Start a new attempt of a child task with the original input.",
+  retry_task: "Start a new attempt of a child task with the original input. End your turn; its outcome arrives as a new message.",
   read_ref: "Read a reference authorized for this thread.",
 };
 

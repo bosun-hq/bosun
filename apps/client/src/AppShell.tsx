@@ -25,7 +25,7 @@ import { createNewThreadState, NewThreadView } from "./ui/NewThread";
 import { measured } from "./ui/measure";
 import { NotificationBanners } from "./ui/Notifications";
 import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
-import { ThreadDeleteDialog } from "./ui/ThreadMenu";
+import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
 import { connectSplit, SplitPane } from "./ui/SplitPane";
 import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
@@ -220,6 +220,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
               onSignIn={props.onSignIn}
               localThreads={props.localThreads}
               returnToAccount={props.returnToAccount}
+              appearance={props.appearance}
             />
           </If>
           <View class="relative min-w-0 flex-1">
@@ -332,6 +333,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
       <MediaLayer store={store} />
       {/* The one delete confirmation: it outlives the row or top-bar menu that asked for it. */}
       <ThreadDeleteDialog store={store} />
+      <ThreadRenameDialog store={store} />
     </View>
   );
 }

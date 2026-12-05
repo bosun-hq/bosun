@@ -87,7 +87,7 @@ function SignInDialog(props: {
             <Button testID="enrollment-sas-match" label={busy() ? "等待批准…" : "数字相同"} variant="primary" onPress={() => flow.compare(true)} disabled={busy()} />
           </Actions>
         </>}</If>
-        <If when={flow.task.error()}>{(code) => <ErrorText code={code()} afterMs={flow.task.retryAfter()} />}</If>
+        <If when={flow.task.error()}>{(code) => <ErrorText code={code()} afterMs={flow.task.retryAfter()} host={flow.task.host()} />}</If>
         <If when={flow.task.error() === "local_unreadable"}>
           <Button testID="enrollment-discard-local" label="清除并继续" onPress={flow.discardLocal} />
         </If>

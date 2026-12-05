@@ -42,6 +42,7 @@ import { QuoteSelection, ReferenceChips } from "./References";
 import { SubagentCard } from "./SubagentCard";
 import { SubagentGroup } from "./SubagentGroup";
 import { SubtaskCard } from "./SubtaskCard";
+import { TaskResultRow } from "./TaskResultRow";
 import { mobileCard } from "./mobile/cards/registry";
 
 /** A worklog row is a file-change card (rows of changed files) when it carries files. */
@@ -866,6 +867,7 @@ export function TimelineRow(props: {
       <If when={card()} else={<>
         <If when={as(held(), "brief")}>{(b) => <BriefRow item={keep(b)} store={s} />}</If>
         <If when={as(held(), "user")}>{(u) => <UserRow item={keep(u)} store={s} phone={props.phone} rowHovered={rowHovered} onMessageMenu={props.onMessageMenu} />}</If>
+        <If when={as(held(), "task_result")}>{(r) => <TaskResultRow item={keep(r)} store={s} phone={props.phone} />}</If>
         <If when={as(held(), "assistant")}>{(a) => <AssistantRow item={keep(a)} store={s} phone={props.phone} rowHovered={rowHovered} onMessageMenu={props.onMessageMenu} />}</If>
         <If when={as(held(), "working")}><WorkingMark /></If>
         <If when={fileChanges(held())}>{(w) => <FileChanges item={keep(w)} store={s} secondary={narrow()} />}</If>

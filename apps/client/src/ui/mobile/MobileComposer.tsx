@@ -75,7 +75,7 @@ export function QueuedRows(props: { store: Store; readOnly?: boolean }) {
                 <View class="flex-row items-center pl-4" classList={{ "pr-4": !!props.readOnly }} style={{ minHeight: TOUCH }}>
                   <Text class="w-5 shrink-0 text-[13px] text-description">{String(i() + 1)}</Text>
                   <Text ref={measured(`row:queued-text:${i()}`)} testID={`queued-text:${i()}`} class="min-w-0 flex-1 truncate text-[15px] text-body">{queueRowText(q().text, files()?.length, q().refs?.length)}</Text>
-                  <If when={!props.readOnly} else={<Text class="shrink-0 text-[13px] text-helper">已排队</Text>}>
+                  <If when={!props.readOnly && !q().taskResult} else={<Text class="shrink-0 text-[13px] text-helper">{q().taskResult ? "子任务结果" : "已排队"}</Text>}>
                     <View ref={touch(`queued-remove:${i()}`)} role="button" testID={`queued-remove:${i()}`} accessibilityLabel="取消这条排队"
                       onPress={() => void s.removeQueued(q().id)} class="shrink-0 items-center justify-center" style={{ width: TOUCH, height: TOUCH }}>
                       <Icon name="x" size={16} color={ink.subtitle} />

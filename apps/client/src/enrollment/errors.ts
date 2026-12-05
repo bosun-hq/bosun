@@ -1,7 +1,10 @@
 // What a failed sign-in, join or recovery step means for the person, decided in one place and in plain
 // code (no nsh, no adapter), so every dialog explains the same cause the same way and the table is
 // covered by bun tests. The wording is this client's own: nothing the server, the network layer or the
-// runtime said is ever put on screen, and a message never carries an address, a code, a token or a URL.
+// runtime said is ever put on screen, and a message never carries an address, a code, a token or a URL —
+// with one exception: `ungrantedHostMessage` names the account host this build was configured with (never
+// one a server or an error supplied), so a development run pointed at another service says which host its
+// network capability is missing.
 import { ProtocolError } from "@bosun/protocol";
 
 /** `unknown` is the last resort: an error this client cannot place. */
@@ -65,6 +68,15 @@ export function problemMessage(kind: KnownProblem, afterMs?: number): string {
     case "account_disabled": return "这个账号已被停用。";
     case "fixture_only": return "这个环境只允许测试邮箱登录。";
   }
+}
+
+/** The configured account host is not in this build's network capability (`capabilities.network.hosts`): the build
+ * cannot reach it at all, which updating to a release of the same configuration does not change. */
+export function ungrantedHostMessage(host?: string): string {
+  const name = host && /^[A-Za-z0-9.:[\]-]{1,260}$/.test(host) ? host : "";
+  return name
+    ? `此版本的网络权限不包含 ${name}，无法连接账号服务。`
+    : "此版本的网络权限不包含所配置的账号服务地址，无法连接。";
 }
 
 const knownKinds = new Set<string>([
@@ -167,6 +179,8 @@ function kindOf(error: unknown, depth = 0): { kind: ProblemKind; afterMs?: numbe
   const { name, code, message } = found;
   // This client's own failure: its code says what it is, and its message is just the code.
   if (name === "EnrollmentFailure") {
+    // A host this build does not grant is a denial too: callers that only ask "may this build reach it" see `blocked`.
+    if (code === "host_not_granted") return { kind: "blocked" };
     const wait = (error as { afterMs?: unknown }).afterMs;
     const kind = knownKinds.has(code) ? code as KnownProblem : "unknown";
     return kind === "rate_limited" && typeof wait === "number" ? { kind, afterMs: wait } : { kind };

@@ -1814,6 +1814,7 @@ export class Bosund {
       const interrupted = rt.writer.progress?.recover(this.now()) ?? false;
       this.secrets?.recoverPrevious(store.items(rt.thread, "secret_request").map(record => ({ thread: rt.thread, record })));
       await rt.recover(interrupted);
+      this.reopenUnsentTaskResults(rt);
       this.recoveryFailed.delete(rt.thread);
       complete = true;
     } catch (error) {
@@ -3842,6 +3843,36 @@ export class Bosund {
     this.wakeTasks();
   }
 
+  /** A redelivered result needs a fresh queue item: the unsent one stays cancelled in the log. */
+  private taskResultItem(thread: string, attempt: string): string {
+    const base = "itm_task_result_" + attempt;
+    let item = base;
+    for (let n = 2; this.opts.store.item(thread, item); n++) item = base + "_" + n;
+    return item;
+  }
+
+  /**
+   * A restart turns every open native result claim uncertain. When the queued result never left the queue (no
+   * dispatch was ever recorded), the runtime cannot have it: release the claim and deliver the outcome again.
+   * Anything that reached a dispatch boundary keeps its uncertain or delivered state.
+   */
+  private reopenUnsentTaskResults(rt: ThreadRuntime): void {
+    const tasks = this.subtasks;
+    for (const { attempt, receipt } of tasks.journal.settledNativeResults(rt.thread)) {
+      const row = tasks.journal.parent(attempt);
+      const message = this.opts.store.item(rt.thread, receipt);
+      if (!row?.current || !row.delegation || message?.kind !== "user_message" ||
+          message.data.taskResultAttempt !== attempt || Object.hasOwn(message.data, "dispatch") ||
+          (message.status !== "pending" && message.status !== "cancelled")) continue;
+      rt.writer.atomic(() => {
+        if (message.status === "pending") rt.writer.write({ ...message, ts: this.now(), status: "cancelled" });
+        if (tasks.journal.releaseNativeResult(attempt, receipt)) tasks.redeliverOutcome(attempt);
+      });
+      this.log(`task result redelivery thread=${rt.thread} attempt=${attempt}`);
+    }
+    this.wakeTasks();
+  }
+
   private pumpTasks(tasks: Subtasks): void {
     if (this.relay && (!this.identityReady || this.devPage)) return;
     tasks.advanceQueue();
@@ -3895,7 +3926,7 @@ export class Bosund {
             const row = tasks.journal.parent(effect.id.attempt);
             if (row?.current && this.taskTools?.waitingFor(row)) continue;
             if (!row?.current || !row.delegation) break;
-            const item = "itm_task_result_" + row.attempt;
+            const item = this.taskResultItem(row.parentThread, row.attempt);
             const { runtimeGen, deliveryRun, deliverySession } = row.delegation;
             const runtime = this.threads.get(row.parentThread);
             if (runtime && !this.taskWriterReady(row.parentThread)) continue;

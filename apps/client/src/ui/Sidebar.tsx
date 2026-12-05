@@ -17,13 +17,14 @@ import { createLoadPhase, SkeletonRows } from "./loadState";
 import { measured } from "./measure";
 import { type GroupHeader, groupHeader, groupPresence, machineStatus } from "./sidebarGroup";
 import { rowLabel, subtaskRowDetail, type ThreadActivity, threadActivity } from "../data/sidebar-rows";
-import { SearchResults, useMessageSearch } from "./Search";
+import { PaletteResults, useCommandPalette } from "./Search";
+import type { Appearance } from "../appearance";
 import { ThreadLimitIndicator } from "./limits/SidebarIndicator";
 import { SidebarHeader } from "./WindowChrome";
 import { archivedHeading, threadMenuProgress } from "../data/thread-actions";
 import { ThreadMenu } from "./ThreadMenu";
 import { SubtaskMenu } from "./SubtaskMenu";
-import { storeTaskBoard } from "./TaskBoard";
+import { useStoreTaskBoard } from "./TaskBoard";
 import { taskBoardNeedsYou } from "../data/task-board";
 
 function Section(props: { title: string; first?: boolean; tone?: "warning"; testID?: string }) {
@@ -64,9 +65,9 @@ function archiveDetail(s: Store, t: ThreadSummary, fallback: string | undefined)
   return s.threadFailure().has(t.id) ? "未同步" : fallback;
 }
 
-/** The row's "…" menu, only for a source that can archive or delete: no operation, no control. */
+/** The row's "…" menu, only for a source that can rename, pin, archive or delete: no operation, no control. */
 function rowMenu(s: Store, t: ThreadSummary, idPrefix: string) {
-  if (!s.canArchive() && !s.canDelete(t.id)) return undefined;
+  if (!s.canArchive() && !s.canDelete(t.id) && !s.canPin(t.id) && !s.canRename(t.id)) return undefined;
   return (state: { open: Signal<boolean>; onFocusChange: (focused: boolean) => void }) =>
     <ThreadMenu store={s} id={t.id} archived={!!t.archived} name={t.title} variant="row" idPrefix={idPrefix} open={state.open} onFocusChange={state.onFocusChange} />;
 }
@@ -322,8 +323,10 @@ function SidebarFooter(props: {
   onSettings?: () => void;
 }) {
   const s = props.store;
-  /** Cards that wait for a person's decision (in their thread or the inbox): the 任务 button's dot. */
-  const tasksWaiting = computed(() => taskBoardNeedsYou(storeTaskBoard(s, Date.now())));
+  /** Cards that wait for a person's decision (in their thread or the inbox): the 任务 button's dot. It goes out when the last
+   * of them is decided or when a waiting request passes its deadline (the board's own timer, not a poll). */
+  const tasksBoard = useStoreTaskBoard(s);
+  const tasksWaiting = computed(() => taskBoardNeedsYou(tasksBoard()));
   return (
     <View ref={measured("desk:sidebar-footer")} testID="sidebar-footer" class="h-[30px] shrink-0 flex-row items-center gap-1">
       <View testID="connection" class="min-w-0 flex-1 flex-row items-center gap-1.5 pl-2">
@@ -359,7 +362,7 @@ export const SIDEBAR_WIDTH = 280;
 export type LocalThreadNavigation = { store: Store; open(id: string): void };
 
 export function Sidebar(props: { store: Store; /** Registered projects: those without a thread yet still get their label. */ registered?: () => Project[]; onNewThread?: () => void; onNewProject: () => void; onSettings?: () => void; onMachines?: () => void; onSignIn?: () => void; settingsOpen?: boolean;
-  localThreads?: LocalThreadNavigation; returnToAccount?: () => void }) {
+  localThreads?: LocalThreadNavigation; returnToAccount?: () => void; /** ⌘K's 切换外观 commands; without it they are not listed. */ appearance?: Appearance }) {
   const s = props.store;
   const online = () => s.machines().filter((m) => m.online).length;
   const machine = (id: string) => s.machine(id);
@@ -377,7 +380,12 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
     s.search.set("");
     s.searchOpen.set(false);
   };
-  const matches = useMessageSearch(s, s.search, () => null, s.includeArchived);
+  const palette = useCommandPalette(s, {
+    appearance: props.appearance,
+    onNewThread: props.onNewThread,
+    onSettings: props.onSettings,
+    onMachines: props.onMachines,
+  }, closeSearch);
   const threadsPhase = createLoadPhase(() => !s.threadsLoaded() && s.threadsLoading() && groups().length === 0);
   const reconnectPhase = createLoadPhase(() => s.connection() === "connecting" || s.connection() === "reconnecting");
   keymap.bind("mod+n", () => { if (!s.chatSettingsOpen()) s.view.set("new"); }, { when: "always" });
@@ -389,11 +397,11 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
         <Button testID="return-to-account-threads" compact variant="tertiary" label="返回账号线程" onPress={props.returnToAccount} />
       </If>
       <View class="flex-row items-center gap-1">
-        <View role="button" testID="search-toggle" accessibilityLabel="搜索 ⌘K"
+        <View role="button" testID="search-toggle" accessibilityLabel="搜索线程、消息和命令 ⌘K"
           onPress={() => s.searchOpen() ? closeSearch() : openSearch()}
           class="h-8 min-w-0 flex-1 flex-row items-center gap-2 rounded-full bg-fill-weak px-3">
           <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
-          <Text class="min-w-0 flex-1 truncate text-sm text-description">搜索</Text>
+          <Text class="min-w-0 flex-1 truncate text-sm text-description">搜索线程、消息和命令</Text>
           <Text class="shrink-0 text-xs text-description">⌘K</Text>
         </View>
         <View class="shrink-0"><IconButton testID="new-project" icon="folder" label="新建项目" onPress={props.onNewProject} /></View>
@@ -405,15 +413,14 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
           <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
           <Input
             testID="search"
-            accessibilityLabel="搜索线程"
-            placeholder="搜索线程或消息"
+            accessibilityLabel="搜索线程、消息和命令"
+            placeholder="搜索线程、消息和命令"
             autoFocus
             value={s.search()}
             onChange={({ value }) => s.search.set(value)}
-            onSubmit={() => {
-              const hit = matches.hits()[0];
-              if (hit) { closeSearch(); void s.revealMatch(hit); }
-            }}
+            onCompositionChange={({ composing }) => palette.composing.set(composing)}
+            onBlur={() => palette.composing.set(false)}
+            onSubmit={palette.submit}
             autoCorrect={false}
             class="min-w-0 flex-1 text-[13px] text-body placeholder:text-helper"
           />
@@ -423,19 +430,18 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
         </View>
       </If>
 
-      <Scroll {...asGroup} accessibilityLabel="线程" class="flex-1" contentClass="gap-px pb-2">
-        <If when={s.search().trim()}>
-          <View class="flex-row items-center justify-between">
-            <Section title="匹配消息" first />
+      {/* ⌘K: while the overlay is open its list (threads, commands, messages) takes the tree's place; the tree stays mounted. */}
+      <If when={s.searchOpen()}>
+        <Scroll {...asGroup} ref={palette.viewportRef} accessibilityLabel="搜索结果" class="flex-1" contentClass="gap-px pb-2">
+          <PaletteResults store={s} palette={palette} archivedToggle={
             <Button testID="search-archived" compact variant="tertiary"
               label={s.includeArchived() ? "已包含归档" : "包含归档"}
               onPress={() => s.includeArchived.update((include) => !include)} />
-          </View>
-          <SearchResults store={s} search={matches} global onPick={(hit) => {
-            closeSearch();
-            void s.revealMatch(hit);
-          }} />
-        </If>
+          } />
+        </Scroll>
+      </If>
+      <Scroll {...asGroup} accessibilityLabel="线程" class="flex-1" contentClass="gap-px pb-2"
+        classList={{ hidden: s.searchOpen() }}>
         <If when={s.waiting().length > 0 && !s.search()}>
           <Section testID="waiting-header" title={`等你处理 · ${s.waiting().length}`} tone="warning" first />
           <Each of={s.waiting()} key={(a) => a.key}>

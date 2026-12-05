@@ -116,12 +116,12 @@ test("brand row: machines, usage with a low-limit dot, ⌘N and ⌘K", async () 
   await app.press("id:settings-back");
   await app.keyboard.press("mod+n");
   await app.waitFor("id:new-thread-view");
-  // ⌘K opens search; it filters the tree by title.
+  // ⌘K opens search; it lists threads by title (CommandPalette.test.tsx covers its commands and keys).
   await app.keyboard.press("mod+k");
   await app.waitFor("id:search");
   await app.type("id:search", "berth");
-  expect(app.shows("id:thread:t-berth")).toBe(true);
-  expect(app.shows("id:thread:t-pay")).toBe(false);
+  expect(app.shows("id:palette:thread:t-berth")).toBe(true);
+  expect(app.shows("id:palette:thread:t-pay")).toBe(false);
   await app.press("id:search-toggle");
   expect(app.shows("id:search")).toBe(false);
   expect(app.shows("id:thread:t-pay")).toBe(true);

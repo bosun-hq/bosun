@@ -3,7 +3,7 @@
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
 import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
-import { pendingFromPickedFiles } from "../data/attachment-storage";
+import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { UnconfirmedComposerSend, type Store } from "../store";
@@ -228,16 +228,26 @@ export function Composer(props: {
     }
     return text;
   };
+  /** Picked or pasted files become chips and start uploading at once; the store holds the count, `pendingFromPickedFiles` the size caps. */
+  const attachEntries = async (entries: readonly PickedFileEntry[]) => {
+    if (!entries.length) return;
+    void s.addAttachments(await pendingFromPickedFiles(entries));
+  };
   /** 添加附件: check storage availability BEFORE opening the picker; picked files start uploading at once. */
   const attach = async () => {
     const availability = await s.checkAttachmentStorage();
     if (!availability.available) return;
     const picked = await Picker.pickFiles({ multiple: true, maxSize: 50_000_000 }).catch(() => []);
-    if (!picked.length) return;
-    const list = await pendingFromPickedFiles(
-      picked.map((f) => ({ name: f.name, type: f.type, size: f.size, file: f.file })),
-    );
-    void s.addAttachments(list);
+    await attachEntries(picked.map((f) => ({ name: f.name, type: f.type, size: f.size, file: f.file })));
+  };
+  /** Files pasted with their bytes (a screenshot, a copied image) are attached as picked ones are, after the same storage
+   * check; the pasted text goes in as text, as before. Files copied in Finder arrive only as `file:` URLs, which this app
+   * has no filesystem grant to read: those stay with the picker. */
+  const pasted = async (files: readonly File[]) => {
+    if (!files.length) return;
+    const availability = await s.checkAttachmentStorage();
+    if (!availability.available) return;
+    await attachEntries(pastedFileEntries(files));
   };
   const submit = (alternate = false) => {
     const text = take(alternate ? !queuesByDefault() : queuesByDefault());
@@ -468,6 +478,7 @@ export function Composer(props: {
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => menu.setComposing(composing)}
+            onPaste={(event) => void pasted(event.files)}
             onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); }}

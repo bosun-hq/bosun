@@ -2,6 +2,7 @@ import { cleanup, Clipboard, signal, Text, token, View, windowSize, type JSX } f
 import { Checkbox, Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
 import { describeError } from "../../enrollment/diagnostics";
+import { recoveryGroupInput } from "../../enrollment/recovery-group";
 import type { Onboarding } from "./Onboarding";
 import { Button, Icon, ink } from "../kit";
 import { Actions, DialogTitle, LogoTile, SecretField } from "./parts";
@@ -195,10 +196,29 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
   // The groups live in the flow, so "返回查看" and coming back keeps them; the flow clears them with the code they belong to.
   const third = () => props.form.drafts().third;
   const sixth = () => props.form.drafts().sixth;
-  const submit = () => props.form.confirmGroups(third(), sixth());
+  const fieldOf = (group: number) => group === 3 ? "third" as const : "sixth" as const;
+  // While an input method composes, the field keeps what it committed as it is: cleaning it then would rewrite the
+  // text under the composition and lose characters. It is cleaned when the composition ends, and again on submit.
+  const composing = signal<"third" | "sixth" | null>(null);
+  const clean = (field: "third" | "sixth") => {
+    const value = props.form.drafts()[field];
+    const next = recoveryGroupInput(value, field === "third" ? 3 : 6);
+    if (next !== value) props.form.setDraft(field, next);
+    return next;
+  };
+  // What is compared is what the field shows once cleaned: both are cleaned and written back first.
+  const submit = () => {
+    composing.set(null);
+    props.form.confirmGroups(clean("third"), clean("sixth"));
+  };
   const edit = (field: "third" | "sixth", value: string) => {
-    props.form.setDraft(field, value.replace(/[^a-zA-Z0-9]/g, "").slice(0, 4));
+    props.form.setDraft(field, composing() === field ? value : recoveryGroupInput(value, field === "third" ? 3 : 6));
     if (props.form.task.error()) props.form.task.error.set(null);
+  };
+  const compose = (field: "third" | "sixth", active: boolean) => {
+    if (active) { composing.set(field); return; }
+    if (composing() === field) composing.set(null);
+    clean(field);
   };
   return (
     <View>
@@ -214,8 +234,10 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
             <Text class="text-xs font-semibold text-subtitle">第 {group()} 组</Text>
             <FieldFrame><Input testID={`recovery-group-${group()}`} accessibilityLabel={`第 ${group()} 组`}
               value={group() === 3 ? third() : sixth()} autoFocus={group() === 3}
-              onChange={({ value }) => edit(group() === 3 ? "third" : "sixth", value)}
-              onSubmit={submit} autoCorrect={false} autoCapitalize="none" disabled={props.form.task.busy()}
+              onChange={({ value }) => edit(fieldOf(group()), value)}
+              onCompositionChange={({ composing: active }) => compose(fieldOf(group()), active)}
+              onSubmit={submit} keyboardType="url" autoCorrect={false} autoCapitalize="none" autoComplete="off"
+              disabled={props.form.task.busy()}
               focusStyle={fieldFocus()}
               class="h-[38px] rounded-[10px] border border-input bg-surface px-3 font-mono text-sm text-title" /></FieldFrame>
           </View>

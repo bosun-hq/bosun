@@ -10,14 +10,14 @@ test("通用 lists the bound shortcuts as rows with keycaps and nothing unbound"
   await app.waitFor("id:settings-general-page");
   expect(app.shows("text:快捷键")).toBe(true);
   for (const [id, keys] of [
-    ["new-thread", "⌘ N"], ["find", "⌘ F"], ["file-search", "⌘ ⇧ F"], ["sidebar", "⌘ B"], ["split", "⌘ \\"], ["model", "⌘ ."],
+    ["search", "⌘ K"], ["new-thread", "⌘ N"], ["find", "⌘ F"], ["file-search", "⌘ ⇧ F"], ["sidebar", "⌘ B"], ["split", "⌘ \\"], ["model", "⌘ ."],
     ["settings", "⌘ ,"], ["alternate-send", "⌘ Enter"], ["prompts", "⌥ ↑ / ⌥ ↓"],
   ]) {
     expect(app.shows(`id:shortcut:${id}`)).toBe(true);
     expect(app.texts()).toContain(keys);
   }
-  // ⌘K search is not bound anywhere, so it is not listed.
-  expect(app.texts().join("\n")).not.toContain("⌘ K");
+  // ⌘K searches threads, messages and commands.
+  expect(app.shows("text:搜索线程、消息和命令")).toBe(true);
   expect(app.texts().join("\n")).not.toMatch(unwired);
   // Keep-awake and the default editor have no working operation here: no controls.
   expect(app.shows("id:keep-awake")).toBe(false);

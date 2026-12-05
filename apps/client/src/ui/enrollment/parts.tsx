@@ -27,10 +27,10 @@ export function Body(props: { children: JSX.Element }) {
   return <Text class="text-sm leading-5 text-description">{props.children}</Text>;
 }
 
-export function ErrorText(props: { code: EnrollmentError; afterMs?: number }) {
+export function ErrorText(props: { code: EnrollmentError; afterMs?: number; host?: string }) {
   return (
     <Text testID="enrollment-error" class="rounded-lg bg-warning-bg px-3 py-2 text-sm leading-5 text-warning-fg">
-      {enrollmentMessage(props.code, props.afterMs)}
+      {enrollmentMessage(props.code, props.afterMs, props.host)}
     </Text>
   );
 }

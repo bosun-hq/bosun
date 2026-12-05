@@ -2121,6 +2121,23 @@ test("a second signed client resumes the device-labeled draft save and clear acr
       3000, "cleared remote draft preview");
     expect(reader.overlay()).toEqual({ title: "Shared thread" });
     expect((await reader.live.threadMeta(thread)).fields[`draft:${author.device}`]?.value).toBeNull();
+
+    // Rename, pin and the read position are signed edits from one client that the other client sees.
+    const read = (await writer.live.source.timeline(thread, 1))[0]?.position ?? { epoch: 0, seq: 1 };
+    await writer.live.source.setThreadTitle!(thread, "Renamed thread");
+    await writer.live.source.setThreadPinned!(thread, true);
+    await writer.live.source.setThreadReadUpTo!(thread, { epoch: read.epoch, seq: read.seq });
+    await until(() => reader.overlay()?.title === "Renamed thread" && reader.overlay()?.pinned === true &&
+      reader.overlay()?.readUpTo?.seq === read.seq, 3000, "rename, pin and read position");
+    expect(reader.overlay()).toEqual({ title: "Renamed thread", pinned: true, readUpTo: { epoch: read.epoch, seq: read.seq } });
+    // The same or an older position is never signed again: the field only moves forward.
+    const signed = head();
+    await writer.live.source.setThreadReadUpTo!(thread, { epoch: read.epoch, seq: read.seq });
+    await writer.live.source.setThreadReadUpTo!(thread, { epoch: read.epoch, seq: Math.max(0, read.seq - 1) });
+    expect(head()).toEqual(signed);
+    // A title over 200 code points is refused before anything is signed.
+    await expect(writer.live.source.setThreadTitle!(thread, "字".repeat(201))).rejects.toMatchObject({ code: "too_large" });
+    expect(head()).toEqual(signed);
   } finally {
     for (const close of cleanup.reverse()) close();
     await f.cleanup();

@@ -109,7 +109,7 @@ export function ConfirmRecoveryPage(props: { form: Flow }) {
   const busy = props.form.task.busy;
   const submit = () => props.form.confirmGroups(third(), sixth());
   const edit = (field: "third" | "sixth", value: string) => {
-    props.form.setDraft(field, cleanGroup(value));
+    props.form.setDraft(field, cleanGroup(value, field === "third" ? 3 : 6));
     if (props.form.task.error()) props.form.task.error.set(null);
   };
   return (
@@ -131,7 +131,7 @@ export function ConfirmRecoveryPage(props: { form: Flow }) {
               mono capitalize="characters" disabled={busy()} />
           </View>
         </View>
-        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} />}</If>
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <View class="flex-row gap-2.5">
           <PillButton testID="recovery-review" label="返回查看" grow disabled={busy()} onPress={props.form.reviewRecovery} />
           <PillButton testID="enrollment-confirm-secret" label="确认" variant="primary" grow disabled={busy()} onPress={submit} />

@@ -5,10 +5,15 @@
 //   readonly=1 the source is read-only
 //   empty=1    no threads and no inbox
 //   ended=N    add N finished cards (for 显示更多)
-// Every port call is printed in `fixture-calls`; `go-offline` drops the connection.
+//   offer=1    only the inbox request waits for you (no approval or question card)
+//   expire=MS  the inbox request's deadline, from now (default 2 h)
+//   kind=plan  the child's approval of tsk_approval is a plan review (default: a tool approval)
+//   approval=0 the source has no signed subtask approval port
+// Every port call is printed in `fixture-calls`; `go-offline` drops the connection. The inbox decision resolves its request.
 import { host, mount, signal, Text, View } from "nsh";
 import { AppShell } from "../src/AppShell";
-import type { IncomingTaskSource } from "../src/data/incoming-tasks";
+import type { IncomingTaskEntry, IncomingTaskSource } from "../src/data/incoming-tasks";
+import type { SubtaskApproval } from "../src/data/subtask-records";
 import type { ProjectSource } from "../src/data/projects";
 import { summarize, timelineItem } from "../src/data/record-view";
 import type { TaskCommandOutcome } from "../src/data/subtask-actions";
@@ -21,6 +26,7 @@ const params = host.params as Record<string, string | undefined>;
 /** Cards on t-pay: the board's three groups, an offline target (mbp) and a summary line. */
 const CARDS: { id: string; state: string; machine?: string; extra?: Record<string, unknown> }[] = [
   { id: "approval", state: "waiting_approval", extra: { pending: { approval: "itm_none" } } },
+  { id: "question", state: "waiting_input", extra: { pending: { question: "itm_q" } } },
   { id: "queued", state: "queued", extra: { queue: { reason: "fan_out", position: 2, limit: 4 } } },
   { id: "undelivered", state: "not_delivered", machine: "mbp" },
   { id: "future", state: "teleporting" },
@@ -29,9 +35,10 @@ const CARDS: { id: string; state: string; machine?: string; extra?: Record<strin
   { id: "failed", state: "failed", extra: { reason: "runtime_logged_out" } },
 ];
 const ENDED = Number(params.ended ?? 0);
+const WAITING = new Set(["approval", "question"]);
 
 const records = () => [
-  ...CARDS.map(({ id, state, machine, extra }, index) => ({
+  ...CARDS.filter(({ id }) => !params.offer || !WAITING.has(id)).map(({ id, state, machine, extra }, index) => ({
     ...taskRecord(state, { task: `tsk_${id}`, attempt: `tsk_${id}.a1`, title: `Board ${id}`,
       target: { machine: machine ?? "dev-vm", project: "pay-core", runtime: "codex" }, ...extra }),
     item: `b_${id}`, ts: 1_000 + index,
@@ -45,10 +52,21 @@ const records = () => [
 mount(() => {
   const calls = signal<string[]>([]);
   const record = (line: string) => calls.set([...calls(), line]);
-  const inbox = (): IncomingTaskSource => {
-    const entries = params.empty ? [] : [incoming({ target: "dev-vm", source: "mbp", task: "tsk_far", attempt: "tsk_far.a1",
-      request: "req_far", textPreview: "Synthetic request from another machine", expiresAt: Date.now() + 2 * 3_600_000 })];
-    return { snapshot: () => entries, decide: async () => "not_sent" };
+  const inbox = (changed: () => void): IncomingTaskSource => {
+    let entries: IncomingTaskEntry[] = params.empty ? [] : [incoming({ target: "dev-vm", source: "mbp", task: "tsk_far", attempt: "tsk_far.a1",
+      request: "req_far", textPreview: "Synthetic request from another machine", expiresAt: Date.now() + Number(params.expire ?? 2 * 3_600_000) })];
+    return {
+      snapshot: () => entries,
+      async decide({ request, decision, remember }) {
+        record(`decide ${decision} ${request.request} ${remember}`);
+        // The target confirms and re-writes the request as resolved.
+        entries = entries.map((entry) => entry.request.request === request.request
+          ? { request: entry.request, state: "resolved", decision, decidedBy: "this-device", at: Date.now(), availability: "ready", canRemember: false }
+          : entry);
+        changed();
+        return "confirmed";
+      },
+    };
   };
   class Source extends FakeDataSource {
     override async threads() {
@@ -66,10 +84,28 @@ mount(() => {
   }
   const fake = new Source({
     connectDelayMs: 0, empty: !!params.empty, incomingTasks: inbox,
-    timelineFixture: (thread, items) => thread === "t-pay" ? [...items, ...records().map(record => timelineItem(record)!)] : items,
+    timelineFixture: (thread, items) => {
+      const base = params.offer ? items.filter(item => item.kind !== "subtask" ||
+        (item.state !== "waiting_approval" && item.state !== "waiting_input")) : items;
+      return thread === "t-pay" ? [...base, ...records().map(record => timelineItem(record)!)] : base;
+    },
   });
   const answer = async (name: string): Promise<TaskCommandOutcome> => ({ kind: name } as TaskCommandOutcome);
-  const source = Object.assign(fake, {
+  const attempt = "tsk_approval.a1";
+  const approvals = params.approval === "0" ? {} : {
+    async subtaskApproval(parent: string, item: string): Promise<SubtaskApproval | undefined> {
+      if (parent !== "t-pay" || item !== "b_approval") return;
+      return params.kind === "plan"
+        ? { kind: "plan_review", child: "t-pay-child", machine: "dev-vm", attempt, item: "itm_plan", request: "req_plan", bind: "bind_plan",
+            planHash: "hash_plan", markdown: "Synthetic plan: inspect the callback.", modes: ["read_only"] }
+        : { kind: "approval_request", child: "t-pay-child", machine: "dev-vm", attempt, item: "itm_ap", request: "req_ap", bind: "bind_ap",
+            detail: "pytest tests/test_board.py -x", approve: true, decline: true };
+    },
+    async decideSubtaskApproval(parent: string, item: string, review: SubtaskApproval, decision: "approve_once" | "decline") {
+      record(`${decision} ${parent} ${item} ${review.item} ${review.bind}`);
+    },
+  };
+  const source = Object.assign(fake, approvals, {
     ...(params.readonly ? { readOnly: true } : {}),
     ...(params.port === "0" ? {} : {
       subtaskCommands: {

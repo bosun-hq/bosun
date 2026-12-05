@@ -84,8 +84,8 @@ export function WarningCard(props: { children: JSX.Element; testID?: string; rol
 }
 
 /** What went wrong, in this client's own fixed wording (never a server's text). */
-export function ErrorCard(props: { code: EnrollmentError; afterMs?: number }) {
-  return <WarningCard testID="enrollment-error" role="alert">{enrollmentMessage(props.code, props.afterMs)}</WarningCard>;
+export function ErrorCard(props: { code: EnrollmentError; afterMs?: number; host?: string }) {
+  return <WarningCard testID="enrollment-error" role="alert">{enrollmentMessage(props.code, props.afterMs, props.host)}</WarningCard>;
 }
 
 /** A plain text button, 44pt tall (返回登录, 取消请求, 换个邮箱). */

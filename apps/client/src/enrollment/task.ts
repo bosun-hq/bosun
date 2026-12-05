@@ -8,6 +8,8 @@ export function enrollmentTask() {
   const error = signal<EnrollmentError | null>(null);
   /** The wait the server asked for, with a `rate_limited` error; never a guess. */
   const retryAfter = signal<number | undefined>(undefined);
+  /** The configured account host this build may not reach, with a `host_not_granted` error. */
+  const host = signal<string | undefined>(undefined);
   let current: AbortController | undefined;
   let disposed = false;
 
@@ -18,6 +20,7 @@ export function enrollmentTask() {
     busy.set(false);
     error.set(null);
     retryAfter.set(undefined);
+    host.set(undefined);
   }
 
   cleanup(() => {
@@ -32,14 +35,16 @@ export function enrollmentTask() {
     busy.set(true);
     error.set(null);
     retryAfter.set(undefined);
+    host.set(undefined);
     try {
       await work(operation.signal);
     } catch (cause) {
       if (current === operation) {
         logEnrollmentError("task", cause);
-        const { code, afterMs } = enrollmentProblem(cause);
+        const { code, afterMs, host: denied } = enrollmentProblem(cause);
         failed?.(code);
         retryAfter.set(afterMs);
+        host.set(denied);
         error.set(code);
       }
     } finally {
@@ -50,5 +55,5 @@ export function enrollmentTask() {
     }
   }
 
-  return { busy, error, retryAfter, cancel, run };
+  return { busy, error, retryAfter, host, cancel, run };
 }

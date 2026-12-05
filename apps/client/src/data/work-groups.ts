@@ -207,7 +207,7 @@ export function workGrouper() {
       first = false;
     };
     for (const item of rows) {
-      if (item.kind === "user") close(false);
+      if (item.kind === "user" || item.kind === "task_result") close(false);
       result.push(item);
       if (item.kind === "worklog" && item.files) parts.push(item);
     }

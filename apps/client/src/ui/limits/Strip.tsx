@@ -108,7 +108,7 @@ export function LimitStrip(props: { store: Store }) {
 
 /** A queued message as the board draws it: a plain pill. The cancel button shows while the pointer is
  * on the chip (always on touch screens, which have no hover). */
-function QueueChip(props: { testID: string; onRemove: () => void; children: JSX.Element }) {
+function QueueChip(props: { testID: string; onRemove?: () => void; children: JSX.Element }) {
   const hover = signal(false);
   return (
     <View
@@ -119,7 +119,7 @@ function QueueChip(props: { testID: string; onRemove: () => void; children: JSX.
       classList={{ "pr-1": hover() || !platform.desktop, "pr-2.5": !hover() && platform.desktop }}
     >
       {props.children}
-      <If when={hover() || !platform.desktop}>
+      <If when={props.onRemove && (hover() || !platform.desktop)}>
         <View role="button" accessibilityLabel="取消这条排队" onPress={props.onRemove} class="h-5 w-5 shrink-0 items-center justify-center rounded-full active:bg-fill">
           <Icon name="x" size={12} color={ink.subtitle} />
         </View>
@@ -135,9 +135,9 @@ export function LimitQueueChips(props: { store: Store }) {
     <View testID="limit-queue" class="flex-row flex-wrap gap-1.5 px-3 pt-2.5">
       <Each of={s.queued()} key={(q: QueuedMessage) => q.id}>
         {(q, i) => (
-          <QueueChip testID={`limit-queued:${i()}`} onRemove={() => void s.removeQueued(q().id)}>
+          <QueueChip testID={`limit-queued:${i()}`} onRemove={q().taskResult ? undefined : () => void s.removeQueued(q().id)}>
             <Text class="min-w-0 max-w-[280px] shrink truncate text-xs font-medium text-subtitle">
-              {[`排队 ${i() + 1}`, q().replyTo?.label, q().text].filter(Boolean).join(" · ")}
+              {q().taskResult ? "子任务结果 · 等待交给 agent" : [`排队 ${i() + 1}`, q().replyTo?.label, q().text].filter(Boolean).join(" · ")}
             </Text>
           </QueueChip>
         )}

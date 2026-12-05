@@ -111,6 +111,8 @@ test("stages the default client with the pinned Developer ID and verifies both r
       expect(await Bun.file(join(cwd!, "App.tsx")).text()).toContain(`mountClient("${production}");`);
       const scoped = await Bun.file(join(cwd!, "nsh.json")).json();
       expect(scoped.capabilities).toEqual({ ...manifest.capabilities, network: { hosts: ["release.example.test"] } });
+      expect(scoped.capabilities.network.hosts).not.toContain("127.0.0.1");
+      expect(scoped.capabilities.network.hosts).not.toContain("localhost");
       expect(await Bun.file(join(client, "nsh.json")).json()).toEqual(manifest);
     }
     if (argv[0] === "/usr/bin/codesign") {
@@ -203,6 +205,29 @@ test("a signed staging app fixes the endpoint and selects isolated native and NS
     process: { env: [] },
   });
   expect(calls.find(argv => argv.includes("--sign"))).toContain(`-r=designated => ${stagingRequirement}`);
+});
+
+test("a signed staging app grants only its relay host even though the development manifest grants loopback", async () => {
+  const endpoint = "wss://relay-staging.example.test/ws";
+  const live = "wss://relay-staging.example.test:8443";
+  expect(manifest.capabilities.network.hosts).toContain("127.0.0.1");
+  const app = await packageMacos(repo, false, pin, async (argv, cwd, env) => {
+    const output = await mockRun(argv, cwd, env);
+    if (argv[0] === "nsh") {
+      // NSH writes the development manifest's capabilities, loopback included, into the packaged sidecar.
+      const resources = join(argv[argv.indexOf("--out") + 1]!, "Bosun Staging.app", "Contents", "Resources", "nsh");
+      await Bun.write(join(resources, "capabilities.json"), JSON.stringify(manifest.capabilities));
+      await Bun.write(join(resources, "app.json"), JSON.stringify({ id: `${appId}.staging`, capabilities: manifest.capabilities }));
+    }
+    return argv[1] === "--display" ? `designated => ${requirement.replace(appId, `${appId}.staging`)}\n` : output;
+  }, endpoint, live);
+  const resources = join(app, "Contents", "Resources", "nsh");
+  for (const file of ["capabilities.json", "app.json"]) {
+    const json = await Bun.file(join(resources, file)).json();
+    const capabilities = file === "app.json" ? json.capabilities : json;
+    expect(capabilities.network).toEqual({ hosts: ["relay-staging.example.test"] });
+    expect(capabilities.process).toEqual({ env: [] });
+  }
 });
 
 test("the staging packager rejects the production relay before signing", async () => {

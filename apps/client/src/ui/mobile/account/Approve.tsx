@@ -157,7 +157,7 @@ export function ApproveDeviceSheet(props: { env: MobileEnv; request: string }) {
           </View>
         </>}</If>
         <If when={failure()}>{(code) => <>
-          <WarningCard testID="approve-error" role="alert">{enrollmentMessage(code(), flow.task.retryAfter())}</WarningCard>
+          <WarningCard testID="approve-error" role="alert">{enrollmentMessage(code(), flow.task.retryAfter(), flow.task.host())}</WarningCard>
           <View class="flex-row"><PillButton testID="approve-done" label="完成" variant="primary" grow onPress={close} /></View>
         </>}</If>
       </View>

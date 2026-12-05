@@ -185,7 +185,7 @@ export function MachineDialogs(props: { flow: Sponsor; linuxInstall?: LinuxDaemo
     <>
       <If when={f.panel()?.kind === "add-machine"}>
         <LinkDialog id="add-machine" title="添加其他设备" height={240} close={close} footer={cancel}>
-          <If when={f.task.error()}>{(code) => <View class="pb-3"><ErrorText code={code()} afterMs={f.task.retryAfter()} /></View>}</If>
+          <If when={f.task.error()}>{(code) => <View class="pb-3"><ErrorText code={code()} afterMs={f.task.retryAfter()} host={f.task.host()} /></View>}</If>
           <ChoiceRow icon="laptop" label="另一台 Mac 或 iPhone">
             <Button testID="pair-other-mac" label="了解" compact onPress={() => f.show("other-mac")} />
           </ChoiceRow>

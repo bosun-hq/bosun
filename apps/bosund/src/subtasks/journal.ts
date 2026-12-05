@@ -493,6 +493,25 @@ export class SubtaskJournal {
     `).get(state, source, receipt, thread, runtimeGen, run ?? null, run ?? null)?.attempt;
   }
 
+  /** Native result claims in a thread that no live process can still settle. */
+  settledNativeResults(thread: string): Array<{ attempt: string; receipt: string }> {
+    return this.db.query<{ attempt: string; receipt: string }, [string]>(`
+      SELECT attempt, receipt FROM subtask_result_claim
+      WHERE parent_thread = ? AND source = 'native' AND receipt IS NOT NULL AND state IN ('uncertain', 'refused')
+    `).all(thread);
+  }
+
+  /**
+   * Forget a native claim once its queued message is proven never handed to the runtime (still pending, or
+   * cancelled, without any dispatch). The caller re-emits the result, which claims and queues it afresh.
+   */
+  releaseNativeResult(attempt: string, receipt: string): boolean {
+    return this.db.query(`
+      DELETE FROM subtask_result_claim
+      WHERE attempt = ? AND source = 'native' AND receipt = ? AND state IN ('uncertain', 'refused')
+    `).run(attempt, receipt).changes === 1;
+  }
+
   emit(effect: Effect): void {
     this.db.query("INSERT INTO subtask_effect (body) VALUES (?)").run(JSON.stringify(effect));
   }

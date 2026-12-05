@@ -141,6 +141,16 @@ export type PickedFileEntry = {
   file: Blob | null;
 };
 
+/** Files pasted into a composer (a screenshot, an image copied from a page): the same entries as picked files,
+ * named after their type when the clipboard gave no name. */
+export function pastedFileEntries(files: readonly Blob[]): PickedFileEntry[] {
+  return files.map((file) => {
+    const name = typeof (file as { name?: unknown }).name === "string" ? (file as File).name.trim() : "";
+    const ext = file.type.startsWith("image/") ? file.type.slice("image/".length).split(/[+;]/)[0] : "";
+    return { name: name || (ext ? `image.${ext}` : "image"), type: file.type, size: file.size, file };
+  });
+}
+
 /**
  * Converts picked/pasted/dropped files into PendingAttachments with explicit per-file size validation
  * and verified local blob thumbnails for images.

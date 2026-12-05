@@ -142,6 +142,16 @@ function recordOrder(a: Position, b: Position): number {
   return a.epoch - b.epoch || a.seq - b.seq || comparePosition(a, b);
 }
 
+/** The log position of the thread's latest completed assistant message (not a subagent's), for the unread dot. */
+function resultAt(rows: ReadonlyMap<string, Row>): { resultAt?: { epoch: number; seq: number } } {
+  let latest: Row | undefined;
+  for (const row of rows.values()) {
+    if (row.item.kind !== "assistant_message" || row.item.status !== "completed" || isSubagentRecord(row.item)) continue;
+    if (!latest || row.epoch > latest.epoch || (row.epoch === latest.epoch && row.seq > latest.seq)) latest = row;
+  }
+  return latest ? { resultAt: { epoch: latest.epoch, seq: latest.seq } } : {};
+}
+
 function ordered(rows: ReadonlyMap<string, Row>): RecordBody[] {
   return [...rows.values()]
     .sort(recordOrder)
@@ -917,10 +927,10 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const bodies = ordered(rows);
     const summary = this.summarize(header, rows, bodies);
     if (records.size) {
-      const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, usagePause, writerSettings } = summary;
+      const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, usagePause, writerSettings, resultAt } = summary;
       // The full offline list can be read from encrypted headers without loading timelines.
       header = { ...header, header: { ...object(header.header), cachedIndex: {
-        title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }),
+        title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }), ...(resultAt && { resultAt }),
         ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2,
         activityLastRun: this.terminalRun(header, rows, bodies),
         status: { badge, waiting, subtasks, ...(usagePause && { usagePause }) },
@@ -1185,7 +1195,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         return recordOrder(row, handoff && !savedStart && !seeded ? handoff : start) > 0;
       }
       : undefined, body => labelAt(labels, rows.has(body.item) ? firstPoint(rows.get(body.item)!) : undefined)),
-      ...(labels.length && { runLabels: labels }), archived, unread };
+      ...(labels.length && { runLabels: labels }), archived, unread, ...resultAt(rows) };
     if (bodies.some(body => body.kind === "thread")) return summary;
     const cached = summarizeCachedThread(header);
     if (cached.imported === undefined) {

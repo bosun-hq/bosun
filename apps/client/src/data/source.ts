@@ -1,7 +1,7 @@
 import type { PrCheckoutResult } from "@bosun/protocol";
 import type { ArtifactSourcePort } from "./artifacts";
 import type { GitHubPreviewSource } from "./github-previews";
-import type { MetaDraft } from "@bosun/protocol";
+import type { MetaDraft, ReadPosition } from "@bosun/protocol";
 import type { PermissionMode } from "@bosun/protocol";
 import type { TerminalTransport } from "./terminal";
 import type { PrDiff, PrDiffTarget, TimelineSource } from "@bosun/protocol";
@@ -194,6 +194,13 @@ export interface DataSource extends ServerDiscoverySource {
   /** Signs the `archived` metadata field (§6) of a thread. It resolves when the edit is queued for the relay; the new
    * value reaches the UI as a `thread-meta` event once the relay returns the signed edit. Absent: no archive control. */
   setThreadArchived?: ((threadId: ThreadId, archived: boolean) => Promise<void>) | undefined;
+  /** Signs the `pinned` field (§6) the same way. Absent: no 置顶 entry. */
+  setThreadPinned?: ((threadId: ThreadId, pinned: boolean) => Promise<void>) | undefined;
+  /** Signs the `title` field (§6): at most 200 code points, already trimmed. Absent: no 重命名 entry. */
+  setThreadTitle?: ((threadId: ThreadId, title: string) => Promise<void>) | undefined;
+  /** Signs the `readUpTo` field (§6) after the person saw the thread's latest result. The relay merges it by max, so an
+   * older position never moves the account's back. Absent: the read position is shown but never written. */
+  setThreadReadUpTo?: ((threadId: ThreadId, position: ReadPosition) => Promise<void>) | undefined;
   /** Permanently deletes a thread with the signed `thread_delete` command after the person confirmed (§5.2.4, #731). The
    * thread menu draws 删除线程 only for a thread whose writer machine advertises `threadDeletion: true` and only while this
    * port exists; the route checks the capability again when it is invoked. `unknown_thread` is never a success. */

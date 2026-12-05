@@ -13,7 +13,7 @@ import type { Store } from "../store";
 import { targetOfflineNote, targetParts as parts, targetPlace as placeOf } from "../data/subtask-target";
 import { SUBTASK_STATE_LABEL } from "../data/subtask-copy";
 import { type PressEntry, type SubtaskControl, type TaskAction, taskActionProgress } from "../data/subtask-actions";
-import type { QuestionAnswer, SubtaskActivity, SubtaskContext, SubtaskItem, SubtaskState } from "../data/types";
+import type { QuestionAnswer, SubtaskActivity, SubtaskContext, SubtaskItem, SubtaskState, ThreadId } from "../data/types";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion } from "../data/subtask-records";
 import type { PlanApprovalMode } from "../commands/types";
 import { dwell } from "./cards/approvalChoices";
@@ -117,51 +117,36 @@ export function SubtaskCard(props: { item: () => SubtaskItem; store: Store; cove
  * is already decided is refused (`unknown_request`), so only the first one stands. */
 export const approvalTiming = { settleMs: 30_000 };
 
-/** Everything a subtask card reads and does: the desktop card and the iPhone card (./mobile/cards) draw it. */
-export function createSubtaskModel(props: { item: () => SubtaskItem; store: Store; covered?: () => boolean }) {
-  const { store } = props;
-  const covered = () => Boolean(props.covered?.());
-  const child = computed(() => {
-    const id = props.item().childThreadId;
-    return id ? store.threads().find(thread => thread.id === id) : undefined;
-  });
-  const question = signal<SubtaskQuestion | undefined>(undefined);
+/** The child's approval a subtask card reviews and decides, for one parent thread: read from the source, held for the dwell
+ * when it appears or is re-written, pressed only through the decision guard, and signed for exactly the approval that was seen.
+ * The card in the thread and the 任务 view's row both use this one model, so neither asks less of the person than the other. */
+export function createSubtaskApprovalReview(o: {
+  item: () => { id: string; attempt?: string; state: SubtaskState };
+  /** The parent thread whose task record this is; null while there is none to read from. */
+  parent: () => ThreadId | null;
+  store: Store;
+  covered: () => boolean;
+  /** Anything else whose change should re-read the approval (the card's child thread). */
+  watch?: () => unknown;
+  /** The parent takes no decision (the card in the thread: the open thread is read-only). */
+  readOnly?: () => boolean;
+  send: (itemId: string, reviewed: SubtaskApproval, decision: "approve_once" | "decline", options?: SubtaskApprovalOptions) => Promise<void>;
+}) {
+  const { store, covered } = o;
   const approval = signal<SubtaskApproval | undefined>(undefined);
   const approvalError = signal(false);
   const approving = signal(false);
   const submittedApproval = signal<string | undefined>(undefined);
   const currentApproval = () => {
     const value = approval();
-    return value?.attempt === props.item().attempt && props.item().state === "waiting_approval" ? value : undefined;
-  };
-  const sending = signal(false);
-  const context = signal<SubtaskContext | undefined>(undefined);
-  const contextOpen = signal(false);
-  const contextLoading = signal(false);
-  const activity = signal<SubtaskActivity | undefined>(undefined);
-  const canInspectContext = () => props.item().contextAvailable || props.item().childThreadId;
-  const questionView = () => {
-    const pending = question();
-    if (!pending || pending.attempt !== props.item().attempt || props.item().state !== "waiting_input") return;
-    return { ...pending.item, id: JSON.stringify([props.item().id, pending.child, pending.item.id, pending.request, pending.bind]) };
+    return value?.attempt === o.item().attempt && o.item().state === "waiting_approval" ? value : undefined;
   };
   effect(() => {
-    const item = props.item();
-    const parent = store.loadedId();
-    const read = store.source.subtaskQuestion?.bind(store.source);
-    if (!read || !parent || item.state !== "waiting_input" || store.readOnly()) return;
-    child();
-    store.connection();
-    let active = true;
-    void read(parent, item.id).then(value => { if (active) question.set(value); }, () => { if (active) question.set(undefined); });
-    return () => { active = false; };
-  });
-  effect(() => {
-    const item = props.item();
-    const parent = store.loadedId();
+    const item = o.item();
+    const parent = o.parent();
     const read = store.source.subtaskApproval?.bind(store.source);
-    if (!read || !parent || item.state !== "waiting_approval" || store.readOnly()) return;
-    child();
+    if (!read || !parent || item.state !== "waiting_approval" || (o.readOnly ?? store.readOnly)()) return;
+    o.watch?.();
     store.connection();
     let active = true;
     void read(parent, item.id).then(value => { if (active) approval.set(value); }, () => { if (active) approval.set(undefined); });
@@ -190,7 +175,7 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
   // Press protection of the decision buttons (批准一次, 拒绝, the plan's): off while the card has just appeared, been re-written or moved,
   // and a press decides only with its press-down on that button of this approval (decisionGuard.ts).
   const decide = decisionGuard({
-    key: () => { const value = currentApproval(); return value ? approvalKey(value) : `${props.item().id}|${props.item().attempt}|${props.item().state}`; },
+    key: () => { const value = currentApproval(); return value ? approvalKey(value) : `${o.item().id}|${o.item().attempt}|${o.item().state}`; },
     delayMs: () => dwell.reviewMs,
   });
   const approvalDisabled = (value: SubtaskApproval) =>
@@ -201,7 +186,7 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
     if (!current || !reviewed || approvalKey(current) !== approvalKey(value) || approvalKey(reviewed) !== approvalKey(value) || approvalDisabled(value)) return;
     approving.set(true);
     approvalError.set(false);
-    void store.decideSubtaskApproval(props.item().id, reviewed, decision, options).then(() => {
+    void o.send(o.item().id, reviewed, decision, options).then(() => {
       const key = approvalKey(value);
       submittedApproval.set(key);
       // The controls never stay off for good: if the verified record has not moved by now, they come back and the card says
@@ -215,6 +200,44 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
       }, approvalTiming.settleMs);
     }, () => approvalError.set(true)).finally(() => approving.set(false));
   };
+  return { approval, approvalError, approving, submittedApproval, currentApproval, decide, approvalDisabled, sendApproval };
+}
+
+/** Everything a subtask card reads and does: the desktop card and the iPhone card (./mobile/cards) draw it. */
+export function createSubtaskModel(props: { item: () => SubtaskItem; store: Store; covered?: () => boolean }) {
+  const { store } = props;
+  const covered = () => Boolean(props.covered?.());
+  const child = computed(() => {
+    const id = props.item().childThreadId;
+    return id ? store.threads().find(thread => thread.id === id) : undefined;
+  });
+  const question = signal<SubtaskQuestion | undefined>(undefined);
+  const sending = signal(false);
+  const context = signal<SubtaskContext | undefined>(undefined);
+  const contextOpen = signal(false);
+  const contextLoading = signal(false);
+  const activity = signal<SubtaskActivity | undefined>(undefined);
+  const canInspectContext = () => props.item().contextAvailable || props.item().childThreadId;
+  const questionView = () => {
+    const pending = question();
+    if (!pending || pending.attempt !== props.item().attempt || props.item().state !== "waiting_input") return;
+    return { ...pending.item, id: JSON.stringify([props.item().id, pending.child, pending.item.id, pending.request, pending.bind]) };
+  };
+  effect(() => {
+    const item = props.item();
+    const parent = store.loadedId();
+    const read = store.source.subtaskQuestion?.bind(store.source);
+    if (!read || !parent || item.state !== "waiting_input" || store.readOnly()) return;
+    child();
+    store.connection();
+    let active = true;
+    void read(parent, item.id).then(value => { if (active) question.set(value); }, () => { if (active) question.set(undefined); });
+    return () => { active = false; };
+  });
+  // The approval is read and decided for the loaded parent thread: the card is in its timeline.
+  const { approval, approvalError, approving, submittedApproval, currentApproval, decide, approvalDisabled, sendApproval } =
+    createSubtaskApprovalReview({ item: props.item, parent: () => store.loadedId(), store, covered, watch: child,
+      send: store.decideSubtaskApproval });
   effect(() => {
     const item = props.item();
     const parent = store.loadedId();
@@ -379,7 +402,7 @@ export function SubtaskFileChangeBlock(props: {
   );
 }
 
-function SubtaskApprovalToolView(props: {
+export function SubtaskApprovalToolView(props: {
   id: () => string;
   value: () => Extract<SubtaskApproval, { kind: "approval_request" }>;
   detailCmd: ReturnType<typeof createCommandLock>;

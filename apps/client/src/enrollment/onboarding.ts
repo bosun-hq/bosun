@@ -354,6 +354,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     verified = undefined;
     task.error.set(null);
     task.retryAfter.set(undefined);
+    task.host.set(undefined);
     const pending = attaching;
     pending?.abort.abort();
     try {
@@ -370,10 +371,11 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     // An iOS device with a push registration retains its identity until the signed clear is acknowledged.
     try { await details.signOut(); }
     catch (error) {
-      const { code, afterMs } = enrollmentProblem(error);
+      const { code, afterMs, host } = enrollmentProblem(error);
       retain = code === "push_unregister";
       if (retain) verified = account;
       task.retryAfter.set(afterMs);
+      task.host.set(host);
       task.error.set(code);
       throw error;
     } finally {

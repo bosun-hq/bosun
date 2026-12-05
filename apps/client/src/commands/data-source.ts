@@ -755,6 +755,9 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   /** The writer validates against its catalog and applies the patch from the thread's next turn. */
   get publishDraft() { return this.source.publishDraft; }
   get setThreadArchived() { return this.source.setThreadArchived; }
+  get setThreadPinned() { return this.source.setThreadPinned; }
+  get setThreadTitle() { return this.source.setThreadTitle; }
+  get setThreadReadUpTo() { return this.source.setThreadReadUpTo; }
   get accountThreadDeletion() { return this.source.accountThreadDeletion; }
 
   /**

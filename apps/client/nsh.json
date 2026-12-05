@@ -15,7 +15,7 @@
     "share": true,
     "host": ["bosun.android.activity", "bosun.android.fcm"],
     "notifications": true,
-    "network": { "hosts": ["relay-staging.6ah33l.apps.douni.one"] },
+    "network": { "hosts": ["relay-staging.6ah33l.apps.douni.one", "127.0.0.1", "localhost"] },
     "openUrl": { "schemes": ["http", "https", "mailto", "vscode", "cursor", "zed", "jetbrains-gateway"] },
     "process": { "env": ["BOSUN_CLIENT_RELAY_URL", "BOSUN_CLIENT_ACCOUNT_URL", "BOSUN_CLIENT_LIVE_RELAY_URL"] },
     "webview": { "hosts": ["127.0.0.1"] }

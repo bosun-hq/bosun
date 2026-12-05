@@ -94,10 +94,10 @@ test("global search includes archived titles and messages only after enabling th
   await app.type("id:search", "历史");
   await app.waitFor("id:match:active:match");
   expect(app.shows("id:match:archived:match")).toBe(false);
-  expect(app.shows("id:thread:archived")).toBe(false);
+  expect(app.shows("id:palette:thread:archived")).toBe(false);
   await app.press("id:search-archived");
   await app.waitFor("id:match:archived:match");
-  expect(app.shows("id:thread:archived")).toBe(true);
+  expect(app.shows("id:palette:thread:archived")).toBe(true);
 });
 
 test("an empty local database shows an empty state and no demo threads", async () => {

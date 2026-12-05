@@ -5,7 +5,7 @@ import type { RecordBody } from "@bosun/protocol";
 import type { IncomingTask, IncomingTaskEntry } from "../../apps/client/src/data/incoming-tasks";
 import { summarize } from "../../apps/client/src/data/record-view";
 import { SUBTASK_STATE_LABEL } from "../../apps/client/src/data/subtask-copy";
-import { attemptNumber, taskBoard, taskBoardNeedsYou, taskGroup, type TaskBoard } from "../../apps/client/src/data/task-board";
+import { attemptNumber, nextTaskBoardChange, taskBoard, taskBoardNeedsYou, taskGroup, type TaskBoard } from "../../apps/client/src/data/task-board";
 import type { Machine, SubtaskState, ThreadSummary } from "../../apps/client/src/data/types";
 
 const MAC = "dev_mac";
@@ -196,9 +196,9 @@ describe("the inbox", () => {
     const old = taskBoard({ threads: [later], incoming: [pending(request("tsk_in", 1))], now: NOW });
     expect([...old.pending, ...old.active, ...old.ended]).toHaveLength(1);
     expect(old.active[0]!.incoming).toBeUndefined();
-    // A newer attempt the parent has not recorded yet is shown on its own, so the decision is not hidden.
+    // A newer attempt the parent has not recorded yet is the parent's card, as that attempt, so the decision is not hidden.
     const ahead = taskBoard({ threads: [parent()], incoming: [pending(request("tsk_in", 2))], now: NOW });
-    expect(ahead.pending.map((c) => [c.state, c.attempt])).toEqual([[null, "tsk_in.a2"], ["pending_policy", "tsk_in.a1"]]);
+    expect(ahead.pending.map((c) => [c.key, c.state, c.attempt, c.needsYou])).toEqual([[JSON.stringify(["thr_p", "tsk_in"]), null, "tsk_in.a2", true]]);
   });
 
   test("a request whose parent thread this client does not have is a card of its own", () => {
@@ -224,6 +224,99 @@ describe("the inbox", () => {
       resolved(request("tsk_r", 1), "decline"), pending(request("tsk_r", 2)),
     ] });
     expect([...board.pending, ...board.ended]).toMatchObject([{ attempt: "tsk_r.a2", offer: "waiting" }]);
+  });
+});
+
+describe("one card while the parent and the inbox sync on their own", () => {
+  const all = (board: TaskBoard) => [...board.pending, ...board.active, ...board.ended];
+  const parentKey = JSON.stringify(["thr_p", "tsk_r"]);
+  const noAttempt = (body: RecordBody): RecordBody => ({ ...body, data: { ...body.data, attempt: undefined } });
+
+  test("the inbox first, then the parent: one card at every step, in either input order", () => {
+    const offer = pending(request("tsk_r"));
+    const alone = taskBoard({ threads: [], incoming: [offer], machines, now: NOW });
+    expect(all(alone)).toMatchObject([{ key: JSON.stringify(["", MAC, "tsk_r"]), offer: "waiting", needsYou: true }]);
+    for (const [wire, state] of [["requested", "sending"], ["not_delivered", "not_delivered"], ["pending_policy", "pending_policy"]]) {
+      const parent = thread("thr_p", MAC, [task("tsk_r", wire!)]);
+      const one = taskBoard({ threads: [parent], incoming: [offer], machines, now: NOW });
+      const two = taskBoard({ threads: [parent], incoming: [offer], machines: [...machines].reverse(), now: NOW });
+      expect(two).toEqual(one);
+      expect(all(one)).toMatchObject([{ key: parentKey, state, needsYou: true, incoming: { request: "req_tsk_r_1" }, expiresAt: NOW + 60_000 }]);
+      expect(taskBoardNeedsYou(one)).toBe(1);
+    }
+  });
+
+  test("a retry the parent has not recorded yet is the parent's card, as the new attempt, until the record catches up", () => {
+    const failed = thread("thr_p", MAC, [task("tsk_r", "not_started", { attempt: 1, ts: 40 })]);
+    const behind = taskBoard({ threads: [failed], incoming: [resolved(request("tsk_r", 1), "accept"), pending(request("tsk_r", 2))], machines, now: NOW });
+    expect(all(behind)).toHaveLength(1);
+    expect(behind.pending[0]).toMatchObject({ key: parentKey, state: null, offer: "waiting", label: "等你允许", attempt: "tsk_r.a2",
+      needsYou: true, title: "Task tsk_r", machineId: VM, parent: { threadId: "thr_p", itemId: "itm_tsk_r" }, incoming: { attempt: "tsk_r.a2" } });
+    // The parent's record of the new attempt joins the same card.
+    const caught = thread("thr_p", MAC, [task("tsk_r", "pending_policy", { attempt: 2, ts: 50 })]);
+    const after = taskBoard({ threads: [caught], incoming: [resolved(request("tsk_r", 1), "accept"), pending(request("tsk_r", 2))], machines, now: NOW });
+    expect(all(after)).toMatchObject([{ key: parentKey, state: "pending_policy", attempt: "tsk_r.a2", needsYou: true }]);
+  });
+
+  test("a reassign to another machine joins the card only once the recorded attempt has ended", () => {
+    const other = { target: "dev_other" };
+    const cancelled = thread("thr_p", MAC, [task("tsk_r", "cancelled", { attempt: 1 })]);
+    const moved = taskBoard({ threads: [cancelled], incoming: [pending(request("tsk_r", 2, other))], now: NOW });
+    expect(all(moved)).toMatchObject([{ key: parentKey, state: null, attempt: "tsk_r.a2", machineId: "dev_other", needsYou: true }]);
+    // A live attempt keeps its card: another machine's request for a later attempt cannot hide it.
+    const running = thread("thr_p", MAC, [task("tsk_r", "running", { attempt: 1 })]);
+    const live = taskBoard({ threads: [running], incoming: [pending(request("tsk_r", 2, other))], now: NOW });
+    expect(all(live).map((c) => [c.key, c.state])).toEqual([[JSON.stringify(["", MAC, "tsk_r"]), null], [parentKey, "running"]]);
+    // The same attempt on another machine is a different request, not this task's.
+    const same = taskBoard({ threads: [cancelled], incoming: [pending(request("tsk_r", 1, other))], now: NOW });
+    expect(all(same)).toHaveLength(2);
+  });
+
+  test("a parent's record that names no attempt joins a request on its own target", () => {
+    const parent = thread("thr_p", MAC, [noAttempt(task("tsk_r", "pending_policy"))]);
+    const board = taskBoard({ threads: [parent], incoming: [pending(request("tsk_r"))], now: NOW });
+    expect(all(board)).toMatchObject([{ key: parentKey, state: "pending_policy", needsYou: true, incoming: { request: "req_tsk_r_1" } }]);
+    const elsewhere = taskBoard({ threads: [parent], incoming: [pending(request("tsk_r", 1, { target: "dev_other" }))], now: NOW });
+    expect(all(elsewhere)).toHaveLength(2);
+  });
+});
+
+describe("what waits for you", () => {
+  const parentKey = JSON.stringify(["thr_p", "tsk_r"]);
+
+  test("a decided request stops waiting even while the parent's record still says 等你允许", () => {
+    const parent = thread("thr_p", MAC, [task("tsk_r", "pending_policy")]);
+    for (const [entry, label] of [[resolved(request("tsk_r"), "accept"), "已接单"], [resolved(request("tsk_r"), "decline"), "已拒绝"],
+      [pending(request("tsk_r", 1, { expiresAt: NOW - 1 })), "已过期"]] as const) {
+      const board = taskBoard({ threads: [parent], incoming: [entry], now: NOW });
+      expect(board.pending).toMatchObject([{ key: parentKey, state: "pending_policy", label, needsYou: false }]);
+      expect(board.pending[0]!.expiresAt).toBeUndefined();
+      expect(taskBoardNeedsYou(board)).toBe(0);
+    }
+  });
+
+  test("a request still shown as pending does not wait once the record is past admission", () => {
+    const parent = thread("thr_p", MAC, [task("tsk_r", "running")]);
+    const board = taskBoard({ threads: [parent], incoming: [pending(request("tsk_r"))], now: NOW });
+    expect(board.active).toMatchObject([{ key: parentKey, state: "running", needsYou: false }]);
+    expect(taskBoardNeedsYou(board)).toBe(0);
+    expect(nextTaskBoardChange(board, NOW)).toBeNull();
+  });
+
+  test("the board says when it next changes on its own, and a request past its deadline no longer waits", () => {
+    const parent = thread("thr_p", MAC, [task("tsk_r", "pending_policy")]);
+    const incoming = [pending(request("tsk_r", 1, { expiresAt: NOW + 5_000 })), pending(request("tsk_far", 1, { expiresAt: NOW + 9_000 }))];
+    const before = taskBoard({ threads: [parent], incoming, now: NOW });
+    expect(taskBoardNeedsYou(before)).toBe(2);
+    expect(nextTaskBoardChange(before, NOW)).toBe(NOW + 5_000);
+    const first = taskBoard({ threads: [parent], incoming, now: NOW + 5_000 });
+    expect(taskBoardNeedsYou(first)).toBe(1);
+    expect(nextTaskBoardChange(first, NOW + 5_000)).toBe(NOW + 9_000);
+    const both = taskBoard({ threads: [parent], incoming, now: NOW + 9_000 });
+    expect(taskBoardNeedsYou(both)).toBe(0);
+    expect(nextTaskBoardChange(both, NOW + 9_000)).toBeNull();
+    // Records that wait for an approval have no deadline of their own.
+    expect(nextTaskBoardChange(taskBoard({ threads: [thread("thr_p", MAC, [task("tsk_a", "waiting_approval")])], now: NOW }), NOW)).toBeNull();
   });
 });
 

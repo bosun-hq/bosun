@@ -857,6 +857,23 @@ test("cold sidebar exposes persisted status and unread without loading history",
   expect(await new RecordProjection(disk).threads()).toMatchObject([{ id: f.id, badge: null, waiting: [] }]);
 });
 
+test("the latest completed assistant result has a log position, live and in the cold index (unread dot)", async () => {
+  const f = fixture();
+  const disk = new Store();
+  const projection = new RecordProjection(disk);
+  const answer = body("itm_a1", "assistant_message", "completed", { text: "完成" });
+  const streaming = body("itm_a2", "assistant_message", "running", { text: "进行中" });
+  await projection.applyHistory([f.header, answer, streaming].map(row => f.rec(row).envelope), f.context);
+  const [live] = await projection.threads();
+  expect(live?.resultAt).toEqual({ epoch: 0, seq: 2 });
+  expect((await new RecordProjection(disk).threads())[0]?.resultAt).toEqual({ epoch: 0, seq: 2 });
+  expect((await (await CachedDataSource.open(disk))!.threads())[0]?.resultAt).toEqual({ epoch: 0, seq: 2 });
+
+  // The streamed message completes later in the log: the position moves to it.
+  await projection.applyRecord(f.rec({ ...streaming, status: "completed" }).envelope, f.context);
+  expect((await new RecordProjection(disk).threads())[0]?.resultAt).toEqual({ epoch: 0, seq: 4 });
+});
+
 test("a seeded item retains its snapshot array slot after a later signed update", async () => {
   const f = fixture();
   const disk = new Store();

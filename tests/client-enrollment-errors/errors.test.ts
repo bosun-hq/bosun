@@ -186,12 +186,34 @@ describe("the account service as the sign-in sees it", () => {
     provisioningRelay("wss://account.example.test/ws", async (url) => respond(url));
   const outcome = (run: () => Promise<unknown>) => run().then(() => null, (error: unknown) => enrollmentProblem(error));
 
-  test("a host the build may not contact says so on every attempt, and keeps no URL in the message", async () => {
+  test("a host the build's manifest does not name says which host, on every attempt, and no URL", async () => {
     let calls = 0;
     const denied = relay(() => { calls++; throw code("ERR_ACCESS_DENIED", "network request to `https://account.example.test` is not granted"); });
-    for (let attempt = 0; attempt < 3; attempt++) expect(await outcome(() => denied.sendCode("person@example.test", signal()))).toEqual({ code: "blocked" });
+    const expected = { code: "host_not_granted", host: "account.example.test" };
+    for (let attempt = 0; attempt < 3; attempt++) expect(await outcome(() => denied.sendCode("person@example.test", signal()))).toEqual(expected);
     expect(calls).toBe(3);
-    expect(await outcome(() => denied.signIn("person@example.test", "123456", signal()))).toEqual({ code: "blocked" });
+    expect(await outcome(() => denied.signIn("person@example.test", "123456", signal()))).toEqual(expected);
+    const message = enrollmentMessage("host_not_granted", undefined, "account.example.test");
+    expect(message).toBe("此版本的网络权限不包含 account.example.test，无法连接账号服务。");
+    expect(message).not.toContain("更新");
+    expect(message).not.toMatch(/[a-z]+:\/\//);
+    // A port-qualified development endpoint is named with its port.
+    const local = provisioningRelay("ws://127.0.0.9:8787/ws", async () => { throw code("ERR_ACCESS_DENIED"); });
+    expect(await outcome(() => local.sendCode("a@b.test", signal()))).toEqual({ code: "host_not_granted", host: "127.0.0.9:8787" });
+  });
+
+  test("a denial for a host the build does name is still the version wording", async () => {
+    // The default staging relay and loopback are in the development manifest (nsh.json `capabilities.network.hosts`).
+    for (const endpoint of ["wss://relay-staging.6ah33l.apps.douni.one/ws", "ws://127.0.0.1:8787/ws", "ws://localhost:9/ws"]) {
+      const denied = provisioningRelay(endpoint, async () => { throw code("ERR_ACCESS_DENIED", "not granted"); });
+      expect(await outcome(() => denied.sendCode("a@b.test", signal()))).toEqual({ code: "blocked" });
+    }
+    expect(enrollmentMessage("blocked")).toBe(copy.blocked);
+    // Without a host, the ungranted wording stays accurate and names none.
+    expect(enrollmentMessage("host_not_granted")).toBe("此版本的网络权限不包含所配置的账号服务地址，无法连接。");
+    expect(enrollmentMessage("host_not_granted", undefined, "evil host/with spaces")).toBe("此版本的网络权限不包含所配置的账号服务地址，无法连接。");
+    // Callers asking only "may this build reach it" still see a denial.
+    expect(classifyEnrollmentError(new EnrollmentFailure("host_not_granted", { host: "x.test" })).kind).toBe("blocked");
   });
 
   test("a network failure and a timeout are 'cannot reach'", async () => {
@@ -263,7 +285,10 @@ describe("the account service as the sign-in sees it", () => {
 
   test("the health check reports a blocked host instead of 'unknown', and still reports an unreachable one as unknown", async () => {
     const blocked = relay(() => { throw code("ERR_ACCESS_DENIED"); });
-    expect(await blocked.health(signal()).then(() => null, (error: unknown) => enrollmentProblem(error))).toEqual({ code: "blocked" });
+    expect(await blocked.health(signal()).then(() => null, (error: unknown) => enrollmentProblem(error)))
+      .toEqual({ code: "host_not_granted", host: "account.example.test" });
+    const granted = provisioningRelay("wss://relay-staging.6ah33l.apps.douni.one/ws", async () => { throw code("ERR_ACCESS_DENIED"); });
+    expect(await granted.health(signal()).then(() => null, (error: unknown) => enrollmentProblem(error))).toEqual({ code: "blocked" });
     expect(await relay(() => { throw new TypeError("fetch failed"); }).health(signal())).toBe("unknown");
     expect(await relay(() => new Response("ok", { status: 200 })).health(signal())).toBe("ready");
   });
@@ -402,5 +427,23 @@ describe("the app log", () => {
     const line = describeError(Object.assign(new Error("m"), { name: "x@y.test", code: "host.example.test" }));
     expect(line).not.toContain("y.test");
     expect(line).not.toContain("example");
+  });
+});
+
+describe("the build's network grant", () => {
+  test("a host entry without a port grants every port; one with a port grants that port only", async () => {
+    const { grantsEndpoint } = await import("../../apps/client/src/enrollment/network-grant");
+    const hosts = ["relay.example.test", "127.0.0.1", "localhost", "pinned.example.test:8443"];
+    expect(grantsEndpoint(new URL("ws://127.0.0.1:8787/ws"), hosts)).toBe(true);
+    expect(grantsEndpoint(new URL("ws://LOCALHOST:1/ws"), hosts)).toBe(true);
+    expect(grantsEndpoint(new URL("wss://relay.example.test/ws"), hosts)).toBe(true);
+    expect(grantsEndpoint(new URL("wss://pinned.example.test:8443/ws"), hosts)).toBe(true);
+    expect(grantsEndpoint(new URL("wss://pinned.example.test/ws"), hosts)).toBe(false);
+    expect(grantsEndpoint(new URL("ws://127.0.0.2:8787/ws"), hosts)).toBe(false);
+    expect(grantsEndpoint(new URL("wss://sub.relay.example.test/ws"), hosts)).toBe(false);
+    // The development manifest itself: the default staging relay and loopback.
+    expect(grantsEndpoint(new URL("ws://127.0.0.1:8787/ws"))).toBe(true);
+    expect(grantsEndpoint(new URL("ws://localhost:8787/ws"))).toBe(true);
+    expect(grantsEndpoint(new URL("wss://account.example.test/ws"))).toBe(false);
   });
 });

@@ -915,6 +915,14 @@ export class Subtasks {
     return this.journal.peerInbox(row.task, row.attempt, { undeliveredOnly: true });
   }
 
+  /** Deliver a current attempt's final outcome again after its earlier native handoff was proven unsent. */
+  redeliverOutcome(attempt: string): boolean {
+    const row = this.journal.parent(attempt);
+    if (!row?.current || !row.delegation) return false;
+    this.emitOutcome(row);
+    return true;
+  }
+
   private emitOutcome(row: ParentAttempt): void {
     this.journal.emit({
       kind: "result", id: idOf(row), parentThread: row.parentThread, parentRun: row.parentRun,

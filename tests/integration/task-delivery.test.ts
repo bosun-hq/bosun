@@ -161,3 +161,130 @@ test("an unclaimed remote result resumes the same native session after the paren
     await f.cleanup();
   }
 }, 15_000);
+
+const localTaskOptions = (f: Awaited<ReturnType<typeof fixture>>) => ({
+  targets: () => [{
+    device: f.machine.device, name: "fixture", online: true, lastSeen: 1,
+    projects: [{ id: f.project.id, name: "fixture" }],
+    runtimes: [{ id: "codex", loggedIn: true, models: [], limited: false }], policy: "accept" as const,
+  }],
+  cap: () => "auto" as const,
+  admit: () => ({ state: "accepted" as const, cap: "auto" as const }),
+});
+
+test("a result queued behind a busy parent turn is delivered once after a daemon restart", async () => {
+  const f = await fixture({ signedRelay: true });
+  const releaseParent = Promise.withResolvers<void>();
+  let mcp: AdapterConfig["taskMcp"];
+  const provider = fakeQueryFn(async (q, index) => {
+    const message = (await q.nextInput())!;
+    const session = (q.options.resume ?? q.options.sessionId)!;
+    q.emit(sdk.init(session));
+    if (index === 0) await releaseParent.promise;
+    else q.emit(sdk.assistant("reply", [sdk.text("received: " + message.message.content)], { session }));
+    q.emit({ ...sdk.result({ uuids: [message.uuid!] }), session_id: session });
+  });
+  const options = {
+    taskMcp: localTaskOptions(f),
+    openAdapter: async (info: { runtime: string }, config: AdapterConfig) => {
+      if (info.runtime !== "claude") return FakeRuntimeAdapter.open(config);
+      mcp = config.taskMcp;
+      return openClaudeAdapter({ ...config, mode: "full_access", modeCap: "full_access", query: provider.fn });
+    },
+  };
+  try {
+    const source = await f.bosund(options);
+    const thread = await f.createThread("claude", { mode: "auto" });
+    expect(await f.client.call({ op: "send", thread, text: "parent", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+    await until(() => !!source.store.nativeSession(thread, "claude")?.initialized, 3000, "initialized native session");
+    const native = source.store.nativeSession(thread, "claude")!.native;
+    const spawned = await mcp!.call("spawn_task", {
+      target: f.machine.device, project: f.project.id, runtime: "codex", text: "fixture child",
+    }, 1, new AbortController().signal);
+    const { task, attempt } = JSON.parse(spawned.content[0]!.text);
+    await f.client.waitFor(thread, item => item.item === task && item.data.state === "done", "terminal child result");
+    const item = "itm_task_result_" + attempt;
+    await until(() => source.bosund.subtasks.journal.resultDelivery(attempt) === "claimed", 3000, "native delivery claim");
+    expect(source.store.item(thread, item)?.status).toBe("pending");
+    expect(source.bosund.threads.get(thread)?.activeRun).toBeTruthy();
+    // The parent turn never ends before the daemon goes away.
+    await source.bosund.stop();
+    source.store.close();
+
+    const recovered = await f.bosund(options);
+    await f.client.waitFor(thread, body => body.data.code === "task_result_delivered", "result delivered after restart");
+    expect(provider.calls.at(-1)?.options.resume).toBe(native);
+    expect(recovered.store.item(thread, item)?.status).toBe("cancelled");
+    // The runtime's delivered record carries no binding fields; the item id names the result.
+    const delivered = recovered.store.items(thread, "user_message", "completed")
+      .filter(body => body.item.startsWith(item));
+    expect(delivered.map(body => body.item)).toEqual([item + "_2"]);
+    expect(delivered[0]!.data.text).toBe(`[result of ${task}]\necho: fixture child`);
+    expect(recovered.bosund.subtasks.journal.resultDelivery(attempt)).toBe("delivered");
+    expect(recovered.store.items(thread, "notice").filter(body => body.data.code === "task_result_delivered")).toHaveLength(1);
+
+    // A second restart finds the claim delivered and never hands the result over again.
+    await recovered.bosund.stop();
+    recovered.store.close();
+    const again = await f.bosund(options);
+    await Bun.sleep(300);
+    expect(again.bosund.subtasks.journal.resultDelivery(attempt)).toBe("delivered");
+    expect(again.store.items(thread, "user_message").filter(body => body.item.startsWith(item))
+      .map(body => body.status).sort()).toEqual(["cancelled", "completed"]);
+  } finally {
+    releaseParent.resolve();
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("a result already handed to the runtime stays uncertain across a restart and is not sent again", async () => {
+  const f = await fixture({ signedRelay: true });
+  const hold = Promise.withResolvers<void>();
+  const releaseParent = Promise.withResolvers<void>();
+  let mcp: AdapterConfig["taskMcp"];
+  const provider = fakeQueryFn(async (q, index) => {
+    const message = (await q.nextInput())!;
+    const session = (q.options.resume ?? q.options.sessionId)!;
+    q.emit(sdk.init(session));
+    if (index === 0) await releaseParent.promise;
+    else await hold.promise; // The result turn never reports receipt.
+    q.emit({ ...sdk.result({ uuids: [message.uuid!] }), session_id: session });
+  });
+  const options = {
+    taskMcp: localTaskOptions(f),
+    openAdapter: async (info: { runtime: string }, config: AdapterConfig) => {
+      if (info.runtime !== "claude") return FakeRuntimeAdapter.open(config);
+      mcp = config.taskMcp;
+      return openClaudeAdapter({ ...config, mode: "full_access", modeCap: "full_access", query: provider.fn });
+    },
+  };
+  try {
+    const source = await f.bosund(options);
+    const thread = await f.createThread("claude", { mode: "auto" });
+    expect(await f.client.call({ op: "send", thread, text: "parent", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+    await until(() => !!source.bosund.threads.get(thread)?.activeRun, 3000, "parent turn running");
+    const spawned = await mcp!.call("spawn_task", {
+      target: f.machine.device, project: f.project.id, runtime: "codex", text: "fixture child",
+    }, 1, new AbortController().signal);
+    const { attempt } = JSON.parse(spawned.content[0]!.text);
+    const item = "itm_task_result_" + attempt;
+    await until(() => source.bosund.subtasks.journal.resultDelivery(attempt) === "claimed", 3000, "native delivery claim");
+    releaseParent.resolve();
+    await until(() => provider.calls.length === 2, 3000, "result turn started");
+    await until(() => source.store.item(thread, item)?.status !== "pending", 3000, "result handed to the runtime");
+    expect(source.bosund.subtasks.journal.resultDelivery(attempt)).toBe("claimed");
+    await source.bosund.stop();
+    source.store.close();
+
+    const recovered = await f.bosund(options);
+    await until(() => recovered.bosund.threads.get(thread) !== undefined, 3000, "thread reopened");
+    await Bun.sleep(500);
+    expect(recovered.bosund.subtasks.journal.resultDelivery(attempt)).toBe("uncertain");
+    expect(provider.calls).toHaveLength(2);
+    expect(recovered.store.items(thread, "user_message").filter(body => body.item.startsWith(item))).toHaveLength(1);
+  } finally {
+    releaseParent.resolve();
+    hold.resolve();
+    await f.cleanup();
+  }
+}, 20_000);

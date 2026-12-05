@@ -18,7 +18,7 @@ import {
   type AttachmentStorageAvailability,
 } from "./attachment-storage";
 import { authenticateThreadMeta, isDeviceId, newThread, verifyMetadataCheckpoint, type CutoffItem, type ThreadMetaView } from "@bosun/identity";
-import { equalMetaCursor, HlcClock, isTerminalEnvelopeId, normalizePermissionMode, parseArtifactRecord, parseMetaCheckpoint, parseMetaEnvelope, ProtocolError, type MetaDraft, type MetaStreamCursor, type MetaUpdate } from "@bosun/protocol";
+import { compareReadPosition, equalMetaCursor, HlcClock, isTerminalEnvelopeId, normalizePermissionMode, parseArtifactRecord, parseMetaCheckpoint, parseMetaEnvelope, ProtocolError, type MetaDraft, type MetaStreamCursor, type MetaUpdate, type ReadPosition } from "@bosun/protocol";
 import { CommandClient } from "../commands/client";
 import { FirstMessageJournal } from "../commands/first-message-journal";
 import { ImportContinuation } from "../commands/import-continuation";
@@ -676,7 +676,12 @@ export class LiveSession {
       deviceLabel: (device) => device === identity.deviceId ? "这台 Mac" : undefined,
       connection: () => this.relay.connection(),
       accountThreadDeletion: () => this.relay.supportsThreadDeletion(),
-      ...((sync || this.legacyMetadata) && { setThreadArchived: (thread: string, archived: boolean) => this.setArchived(thread, archived) }),
+      ...((sync || this.legacyMetadata) && {
+        setThreadArchived: (thread: string, archived: boolean) => this.setArchived(thread, archived),
+        setThreadPinned: (thread: string, pinned: boolean) => this.setPinned(thread, pinned),
+        setThreadTitle: (thread: string, title: string) => this.setTitle(thread, title),
+        setThreadReadUpTo: (thread: string, position: ReadPosition) => this.setReadUpTo(thread, position),
+      }),
       ...(sync && {
         publishDraft: (thread, draft) => this.publishDraft(thread, draft),
         metadataEdits: {
@@ -1014,6 +1019,34 @@ export class LiveSession {
     const clock = new HlcClock(this.identity.deviceId);
     if (fields.archived) clock.observe(fields.archived.hlc);
     await this.writeMeta(thread, { field: "archived", value: archived, hlc: clock.tick() });
+  }
+
+  /** Pin or unpin: a signed `pinned` edit, clocked past the visible value exactly as `setArchived`. */
+  private async setPinned(thread: string, pinned: boolean): Promise<void> {
+    const { fields } = await this.projection.threadMeta(this.identity.recordContext(thread));
+    const clock = new HlcClock(this.identity.deviceId);
+    if (fields.pinned) clock.observe(fields.pinned.hlc);
+    await this.writeMeta(thread, { field: "pinned", value: pinned, hlc: clock.tick() });
+  }
+
+  /** Rename: a signed `title` edit. The caller trims; the 200 code point bound of §6 is checked again here. */
+  private async setTitle(thread: string, title: string): Promise<void> {
+    if (!title || [...title].length > 200) throw new ProtocolError("too_large", "Title exceeds the metadata limit");
+    const { fields } = await this.projection.threadMeta(this.identity.recordContext(thread));
+    const clock = new HlcClock(this.identity.deviceId);
+    if (fields.title) clock.observe(fields.title.hlc);
+    await this.writeMeta(thread, { field: "title", value: title, hlc: clock.tick() });
+  }
+
+  /** The read position: a signed `readUpTo` edit. Nothing is signed for a position at or behind the verified one, since
+   * the field merges by max (§6) and such an edit could never show. */
+  private async setReadUpTo(thread: string, position: ReadPosition): Promise<void> {
+    const { fields } = await this.projection.threadMeta(this.identity.recordContext(thread));
+    const visible = fields.readUpTo;
+    if (visible && compareReadPosition(position, visible.value as ReadPosition) <= 0) return;
+    const clock = new HlcClock(this.identity.deviceId);
+    if (visible) clock.observe(visible.hlc);
+    await this.writeMeta(thread, { field: "readUpTo", value: { epoch: position.epoch, seq: position.seq }, hlc: clock.tick() });
   }
 
   private async publishDraft(thread: string, value: MetaDraft | null): Promise<void> {

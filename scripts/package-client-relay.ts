@@ -1,6 +1,7 @@
 // NSH 0.6.1 resolves capabilities, assets and native modules relative to its entry.
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { isRelayLoopback } from "@bosun/protocol";
 import { defaultStagingRelayUrl } from "../packages/identity/src/staging-relay-default";
 
 export function productionRelayEndpoint(value = process.env.BOSUN_PRODUCTION_RELAY_URL): URL {
@@ -15,10 +16,17 @@ export function productionRelayEndpoint(value = process.env.BOSUN_PRODUCTION_REL
 
 const buildDirectories = new Set([".nsh", "dist", "node_modules", "screenshots", "target"]);
 
-/** Give NSH a private copy of the entry and manifest for this invocation. */
-export async function withProductionClient<T>(
+/** The development manifest's network hosts without the loopback entries it carries for local account services
+ * (`BOSUN_CLIENT_ACCOUNT_URL=ws://127.0.0.1:…/ws`): what a packaged build that keeps the development hosts may reach. */
+export function packagedNetworkHosts(hosts: readonly string[]): string[] {
+  return hosts.filter(host => !isRelayLoopback(host.replace(/:\d+$/, "").toLowerCase()));
+}
+
+/** Give NSH a private copy of the client with its manifest's network hosts replaced (and, given `endpoint`, the
+ * entry fixed to it) for this invocation. */
+async function withScopedClient<T>(
   client: string,
-  endpoint: URL,
+  scope: { hosts: (hosts: readonly string[]) => string[]; endpoint?: URL },
   build: (directory: string) => T | Promise<T>,
 ): Promise<T> {
   // A sibling of apps/client preserves workspace import resolution. The directory
@@ -28,14 +36,31 @@ export async function withProductionClient<T>(
     cpSync(client, directory, { recursive: true, filter: path => !buildDirectories.has(basename(path)) });
     const manifestPath = join(directory, "nsh.json");
     const manifest = await Bun.file(manifestPath).json();
-    manifest.capabilities.network = { hosts: [endpoint.hostname] };
+    manifest.capabilities.network = { hosts: scope.hosts(manifest.capabilities.network?.hosts ?? []) };
     await Bun.write(manifestPath, JSON.stringify(manifest));
-    await Bun.write(join(directory, "App.tsx"),
-      `import { mountClient } from "./ClientApp";\nmountClient(${JSON.stringify(endpoint.href)});\n`);
+    if (scope.endpoint) {
+      await Bun.write(join(directory, "App.tsx"),
+        `import { mountClient } from "./ClientApp";\nmountClient(${JSON.stringify(scope.endpoint.href)});\n`);
+    }
     return await build(directory);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+/** Give NSH a private copy of the entry and manifest for this invocation: the release relay is the only host. */
+export function withProductionClient<T>(
+  client: string,
+  endpoint: URL,
+  build: (directory: string) => T | Promise<T>,
+): Promise<T> {
+  return withScopedClient(client, { hosts: () => [endpoint.hostname], endpoint }, build);
+}
+
+/** Give NSH a private copy of the development client for a staging package built from it (the Linux staging package):
+ * the development entry and hosts, without the loopback hosts only local development uses. */
+export function withStagingClient<T>(client: string, build: (directory: string) => T | Promise<T>): Promise<T> {
+  return withScopedClient(client, { hosts: packagedNetworkHosts }, build);
 }
 
 if (import.meta.main) {

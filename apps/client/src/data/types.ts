@@ -137,8 +137,11 @@ export type ThreadSummary = {
   promptTitled?: true;
   archived?: boolean;
   pinned?: boolean;
-  /** Observational. The desk does not use this to issue or clear read receipts. */
+  /** The account's verified read position (§6 `readUpTo`). The open thread moves it when its latest result is seen. */
   readUpTo?: ReadPosition;
+  /** Where the latest completed assistant message of the thread sits in its log (data/read-position.ts): past `readUpTo`, the
+   * row says 新结果. Absent for a source that does not know positions. */
+  resultAt?: ReadPosition;
   syncedDraft?: { device: string; text: string; refs: number; attachments: number };
   writerRevoked?: true;
   historyUnavailable?: true;
@@ -796,6 +799,25 @@ export type TokenizedDiff = {
   lines: DiffLine[];
 };
 
+/**
+ * A finished subtask's outcome handed to this thread's agent (its writer queues it as an agent-origin message). It is not
+ * the user's prompt: no quote, retry, prompt navigation or title. `task` comes from the `[result of tsk_…]` line, `childThreadId`
+ * from the message's sender, so the row can name the subtask from the thread's own subtask records.
+ */
+export type TaskResultItem = {
+  kind: "task_result";
+  id: string;
+  /** The result text without its `[result of …]` line. */
+  md: string;
+  task?: string;
+  attempt?: string;
+  childThreadId?: ThreadId;
+  run?: string;
+  ts?: number;
+  /** Joined the running turn instead of starting one. */
+  steer?: boolean;
+};
+
 export type BriefItem = { kind: "brief"; id: string; md: string; source: string; at: string;
   /** The runtime of the run that sent it, when the store knows it (a subagent's brief); a task's brief reads it from the source thread's subtask row. */
   runtime?: string } &
@@ -887,6 +909,7 @@ export type ArtifactItem = {
 type TimelineBody =
   | BriefItem
   | UserItem
+  | TaskResultItem
   | AssistantItem
   | WorkLogItem
   | ApprovalItem
@@ -917,7 +940,10 @@ export type ReplyTarget = { subtaskId: string; label: string; runtime: string };
 /** A message waiting for the running turn to end; `replyTo` keeps a child reply's recipient. */
 export type QueuedMessage = { id: string; text: string; replyTo?: ReplyTarget; attachments?: PendingAttachment[]; refs?: ReferenceLink[];
   /** The files and images the writer holds with this queued message, as a sent message shows them. */
-  files?: Attachment[] };
+  files?: Attachment[];
+  /** A subtask's result waiting for the agent, not the user's message: the writer accepts no edit, cancel or promote for it.
+   * `unknown`: it was handed over but its receipt was never confirmed (never sent again). */
+  taskResult?: { task?: string; childThreadId?: ThreadId; unknown?: boolean } };
 
 export type PullRequestRef = { repo: string; number: number };
 export type PullRequestCheck = { name: string; state: "passed" | "failed" | "pending" | "skipped" };

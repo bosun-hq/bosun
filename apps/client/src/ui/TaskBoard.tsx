@@ -1,17 +1,28 @@
 // The 任务 view: every task this client can verify, one row each, in three groups (待处理, 执行中, 已结束). The rows are
 // data/task-board's cards; nothing here decides a state. A row opens its parent thread at the task's card (or the inbox, for a
-// request whose parent thread is not here). Approvals, answers and admission decisions are made there, never on this view.
+// request whose parent thread is not here).
 // 停止 / 取消 / 重新打开 are the subtask card's signed commands (`store.subtaskControls`, `store.runSubtaskControl`): a row draws
 // them only when they exist, and they change nothing here until the writer's verified record does.
+// A row that waits for you can be handled here with the same signed commands and the same review as where they are made
+// otherwise: a waiting inbox request is accepted or declined once (the inbox's `task_decide`, never `remember`), and a child's
+// tool approval is approved once or declined with the subtask card's own review (the approval shown in full, the dwell and the
+// press guard: `createSubtaskApprovalReview`). A question or a plan is answered in its thread: the row has one button to it.
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { asGroup } from "./a11y";
+import { currentIncomingTask, incomingReviewKey, type IncomingTask, type TaskDecision } from "../data/incoming-tasks";
 import { pastClockText } from "../data/reset-time";
 import { taskActionProgress, type SubtaskControl } from "../data/subtask-actions";
-import { ENDED_PAGE, taskBoard, type TaskBoard as Board, type TaskCard, type TaskDot } from "../data/task-board";
-import { formatOfferExpiry } from "./incomingTasksModel";
+import { hasSubtaskFilePatch } from "../data/subtask-records";
+import { ENDED_PAGE, nextTaskBoardChange, taskBoard, type TaskBoard as Board, type TaskCard, type TaskDot } from "../data/task-board";
+import type { SubtaskSummary, ThreadId } from "../data/types";
+import { projectLabel } from "../projects/label";
+import { createCommandLock } from "./cards/commandLock";
+import { decisionGuard } from "./decisionGuard";
+import { formatOfferExpiry, offerMetaLine, offerNotes } from "./incomingTasksModel";
 import type { Store } from "../store";
 import { Badge, Button, Dot } from "./kit";
 import { createLoadPhase, SkeletonRows } from "./loadState";
+import { approvalKey, createSubtaskApprovalReview, SubtaskApprovalToolView } from "./SubtaskCard";
 
 const DOT_CLASS: Readonly<Record<TaskDot, string>> = {
   attention: "bg-warning",
@@ -37,6 +48,24 @@ export function storeTaskBoard(store: Store, now: number): Board {
   return taskBoard({ threads: store.threads(), incoming: store.incomingTasks?.entries() ?? [], machines: store.machines(), now });
 }
 
+/** The board, recomputed when its records change and again when its next deadline passes (a waiting inbox request expires),
+ * by one timer set for that moment, never a polling one. `now` is read on every recompute; a reactive `now` also recomputes it. */
+export function useStoreTaskBoard(store: Store, now: () => number = Date.now): () => Board {
+  const deadline = signal(0);
+  const board = computed(() => {
+    deadline();
+    return storeTaskBoard(store, now());
+  });
+  effect(() => {
+    const at = now();
+    const next = nextTaskBoardChange(board(), at);
+    if (next === null) return;
+    const timer = setTimeout(() => deadline.update((n) => n + 1), Math.min(Math.max(0, next - at), 2_147_483_647));
+    return () => clearTimeout(timer);
+  });
+  return board;
+}
+
 /** A stable test and accessibility handle for a row. */
 const rowId = (card: TaskCard) => {
   if (!card.parent) return `incoming:${card.task}`;
@@ -46,8 +75,11 @@ const rowId = (card: TaskCard) => {
 export function TaskBoard(props: { store: Store; now?: () => number }) {
   const s = props.store;
   const clock = props.now ? undefined : useClock();
-  const now = () => props.now?.() ?? clock!();
-  const board = computed(() => storeTaskBoard(s, now()));
+  // The clock only moves the relative words; the time itself is read fresh, so a deadline's recompute is never late.
+  const now = () => props.now?.() ?? (clock!(), Date.now());
+  const board = useStoreTaskBoard(s, now);
+  // A request is decided here for itself, never under the inbox's focus on one attempt.
+  s.clearIncomingFocus();
   const total = () => board().pending.length + board().active.length + board().ended.length;
   const loading = createLoadPhase(() => !s.threadsLoaded() && s.threadsLoading() && total() === 0);
   const showAllEnded = signal(false);
@@ -151,6 +183,16 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
   const held = () => press()?.phase === "busy" || press()?.phase === "applied";
   const shownControls = () => press()?.phase === "failed" && press()?.retry === false ? [] : controls();
   const label = () => [card().title, card().label, card().targetOffline ? `${machine()} 离线` : "", meta(), when()].filter(Boolean).join("，");
+  /** What this row lets you do about a card that waits for you, where the signed command exists and the session can send it. */
+  const decision = (): "offer" | "approval" | "question" | null => {
+    const c = card();
+    if (!c.needsYou || s.source.readOnly || s.connection() !== "connected") return null;
+    if (c.offer === "waiting" && c.incoming && s.incomingTasks) return "offer";
+    if (!c.parent || c.state === null) return null;
+    if (c.state === "waiting_input") return "question";
+    if (c.state === "waiting_approval" && s.taskBoardApprovalReady(c.parent.threadId)) return "approval";
+    return null;
+  };
   return (
     <View testID={`task-row:${id()}`} class="gap-2 px-4 py-3" classList={{ "border-t border-hairline": !props.first }}>
       <View role="link" testID={`task-open:${id()}`} accessibilityLabel={label()} onPress={open}
@@ -191,6 +233,106 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
           </If>
         </View>
       </If>
+      <If when={decision() === "offer" ? card().incoming : undefined}>
+        {(request) => (
+          <Each of={[request()]} key={(r) => incomingReviewKey(r)}>
+            {(r) => <OfferDecision id={id()} request={r()} runtime={card().runtime} store={s} now={props.now} />}
+          </Each>
+        )}
+      </If>
+      <If when={decision() === "approval" ? card().parent : undefined}>
+        {(parent) => (
+          <Each of={[parent()]} key={(p) => JSON.stringify([p.threadId, p.itemId])}>
+            {(p) => <ApprovalDecision id={id()} parent={p().threadId} subtask={() => card().parent?.subtask ?? p().subtask} store={s} open={open} />}
+          </Each>
+        )}
+      </If>
+      <If when={decision() === "question"}>
+        <View class="flex-row items-center">
+          <Button testID={`task-answer:${id()}`} label="去回复" variant="secondary" compact onPress={open} />
+        </View>
+      </If>
+    </View>
+  );
+}
+
+/** 接单 / 拒绝 on a waiting inbox request: the inbox's own decision (`incomingTasks.decide`, once, never `remember`), for the
+ * exact request shown, with the inbox card's project and mode, its press guard and its words about what happened. */
+function OfferDecision(props: { id: string; request: IncomingTask; runtime: string; store: Store; now: () => number }) {
+  const s = props.store;
+  const inbox = s.incomingTasks!;
+  const request = props.request;
+  const entry = () => currentIncomingTask(inbox.entries(), request, props.now());
+  const ready = () => !!entry() && inbox.availability(request).ready;
+  const status = () => inbox.status(request);
+  const sendingPhase = createLoadPhase(() => status() === "sending");
+  const decide = decisionGuard({ key: () => `${incomingReviewKey(request)}|${!!entry()}|${ready()}` });
+  const disabled = () => decide.locked() || !ready();
+  const press = (decision: TaskDecision) =>
+    decide.press(decision, () => { if (ready()) void inbox.decide(request, decision, false); }, decision === "decline" ? { narrow: true } : undefined);
+  const acceptPress = press("accept"), declinePress = press("decline");
+  const meta = () => offerMetaLine(request, {
+    projectName: projectLabel({ machineId: request.target, project: request.project, path: "" }, s.registeredProjects()),
+    runtimeName: props.runtime || undefined, target: s.machine(request.target), resolved: false, pending: true, now: props.now(),
+  });
+  const notes = () => {
+    const current = entry();
+    return current ? offerNotes({
+      id: `task:${props.id}`, entry: current, pending: true, ready: ready(), status: status(), slowSending: sendingPhase() === "slow",
+      readOnly: s.source.readOnly === true, online: s.connection() === "connected" && s.source.connection() === "connected",
+      focusValid: true, targetName: s.machineLabel(request.target), now: props.now(), machines: s.machines(),
+    }) : [];
+  };
+  return (
+    <View testID={`task-offer:${props.id}`} class="gap-1.5">
+      <Text testID={`task-offer-meta:${props.id}`} class="text-xs text-description">{meta()}</Text>
+      <View ref={decide.rowRef} onLayout={decide.onLayout} class="flex-row items-center gap-2">
+        <Button testID={`task-accept:${props.id}`} label="接单" variant="secondary" compact disabled={disabled()} press={acceptPress} />
+        <Button testID={`task-decline:${props.id}`} label="拒绝" variant="tertiary" compact disabled={disabled()} press={declinePress} />
+      </View>
+      <Each of={notes()} key={(note) => note.testID}>
+        {(note) => <Text testID={note().testID} class={note().tone === "warning" ? "text-xs text-warning-fg" : "text-xs text-description"}>{note().text}</Text>}
+      </Each>
+    </View>
+  );
+}
+
+/** 批准一次 / 拒绝 on a child's tool approval: the subtask card's review (`createSubtaskApprovalReview`) over the parent's
+ * current record, the approval shown in full (`SubtaskApprovalToolView`, its command lock included) and signed through
+ * `store.decideTaskBoardApproval` — the card's command, scope once. A plan review has one button to its card instead. */
+function ApprovalDecision(props: { id: string; parent: ThreadId; subtask: () => SubtaskSummary; store: Store; open: () => void }) {
+  const s = props.store;
+  const unfolded = signal(false);
+  const review = createSubtaskApprovalReview({
+    item: props.subtask, parent: () => props.parent, store: s, covered: () => false,
+    readOnly: () => !s.taskBoardApprovalReady(props.parent),
+    send: (itemId, reviewed, decision) => s.decideTaskBoardApproval(props.parent, itemId, reviewed, decision),
+  });
+  const tool = () => {
+    const value = review.currentApproval();
+    return value?.kind === "approval_request" ? value : undefined;
+  };
+  const plan = () => review.currentApproval()?.kind === "plan_review";
+  const detailCmd = createCommandLock({
+    active: () => !!tool() && !hasSubtaskFilePatch(tool()),
+    text: () => tool()?.detail ?? "",
+    identity: () => { const value = tool(); return value ? approvalKey(value) : props.subtask().id; },
+    unfolded,
+    setUnfolded: unfolded.set,
+  });
+  const cardId = () => `task:${props.id}`;
+  return (
+    <View testID={`task-approval:${props.id}`} class="gap-1.5">
+      <If when={tool()}>
+        {(value) => <SubtaskApprovalToolView id={cardId} value={value} detailCmd={detailCmd} detailUnfolded={unfolded}
+          decide={review.decide} approvalDisabled={review.approvalDisabled} sendApproval={review.sendApproval} />}
+      </If>
+      <If when={plan()}>
+        <View class="flex-row items-center">
+          <Button testID={`task-review-plan:${props.id}`} label="去审阅计划" variant="secondary" compact onPress={props.open} />
+        </View>
+      </If>
+      <If when={review.approvalError()}><Text testID={`task-approval-error:${props.id}`} class="text-xs text-danger">未确认审批决定。请等待子任务同步。</Text></If>
     </View>
   );
 }

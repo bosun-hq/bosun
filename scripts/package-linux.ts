@@ -2,7 +2,7 @@
 import { chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { appId, checkNativeRunner, checkNsh, client, clientVersion, command, git, stageOutput, stableTag } from "./release-tools";
-import { productionRelayEndpoint, withProductionClient } from "./package-client-relay";
+import { productionRelayEndpoint, withProductionClient, withStagingClient } from "./package-client-relay";
 
 const executable = "Bosun";
 
@@ -52,7 +52,7 @@ async function packageLinux(output: string, qa: boolean): Promise<void> {
     const build = (cwd: string) => command(["nsh", "package", "--target", "linux", "--id", id, "--out", work, "--icon",
       "assets/brand/app-icon-macos.png"], { cwd, env });
     if (production) await withProductionClient(client, production, build);
-    else build(client);
+    else await withStagingClient(client, build);
     const payload = join(work, executable);
     const runner = join(payload, executable);
     const elf = Buffer.from(await Bun.file(runner).slice(0, 20).arrayBuffer());

@@ -181,6 +181,8 @@ export class ThreadRuntime {
   /** Item in its durable `running` transition / handoff: immutable (`already_dispatched`). */
   private locked: string | null = null;
   private fetchingQueued = false;
+  /** `run item` pairs whose automatic result steer the runtime definitely refused; they wait for the turn to end. */
+  private readonly resultSteerRefused = new Set<string>();
   private starting: Promise<StartRunResult> | undefined;
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private folderRetry: ReturnType<typeof setTimeout> | undefined;
@@ -2010,6 +2012,60 @@ export class ThreadRuntime {
     }
   }
 
+  /**
+   * Hand a claimed task result to the active turn instead of waiting for it to end. Only Codex joins a steered
+   * message to the running turn (`same_turn`); Claude would cut the reply short. The item is written as
+   * `dispatching` before the native call, so a crash leaves it delivery-unknown and the claim uncertain. A definite
+   * refusal returns it to the queue under the same claim, where the next run picks it up as before.
+   */
+  private steerTaskResult(): void {
+    const adapter = this.adapter;
+    const run = adapter?.activeRunId;
+    if (!adapter || !run || adapter.runtime !== "codex" || adapter.isClosed || this.closed || this.locked !== null ||
+        this.fetchingQueued || this.limit.held || this.limit.waiting || !this.deps.canDispatch() ||
+        this.deps.store.sessionReplacement(this.thread) || this.deps.scratchAvailable?.(true) === false ||
+        (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot())) return;
+    const gen = adapter.runtimeGen;
+    const base = this.pendingQueue().find(body => body.data.taskResultRuntimeGen === gen &&
+      dispatchState(body) === undefined && !this.resultSteerRefused.has(run + " " + body.item));
+    const attempt = base?.data.taskResultAttempt;
+    if (!base || typeof attempt !== "string" || !this.deps.taskTools?.mayInject(attempt, this.taskDeliverySession())) return;
+    const message = toInput(base);
+    if (message.attachments?.length || isSendNotAfterExpired(readSendNotAfter(base.data), this.deps.now())) return;
+    try { this.checkMessageSize(base); } catch { return; }
+    const item = base.item;
+    const seed = this.dispatching(base, run);
+    this.locked = item;
+    this.writer.write(seed);
+    const scratch = this.deps.scratchAvailable;
+    void (async () => {
+      let result: CommandResult;
+      try {
+        result = await adapter.steer({ expectedRun: run, message,
+          ...(scratch && { canDispatch: () => scratch(true) || "unavailable" }),
+        });
+      } catch {
+        result = { ok: false, code: "runtime_error", failure: { class: "transport_error", retryable: false, message: "Delivery unknown" } };
+      }
+      const current = this.deps.store.item(this.thread, item);
+      if (current?.status === "completed") {
+        // The receipt is recorded with the delivered item; this only settles a claim left without one.
+        this.deps.taskTools?.nativeReceipt(this.thread, gen, item, "uncertain");
+      } else if (current?.status === "running" && !result.ok && result.failure?.class !== "transport_error") {
+        this.resultSteerRefused.add(run + " " + item);
+        this.writer.write({ ...base, ts: this.deps.now() });
+        if (result.code === "closed") this.evict(adapter);
+      } else if (current) {
+        this.markUnknown(current, run, () => this.deps.taskTools?.nativeReceipt(this.thread, gen, item, "uncertain"));
+      }
+    })().catch(() => {
+      this.deps.log(`task result steer error thread=${this.thread}`);
+    }).finally(() => {
+      if (this.locked === item) this.locked = null;
+      void this.dispatchNext();
+    });
+  }
+
   /** Recover a durable native submission with or without an emitted authoritative user item. */
   recoverHandoff(handoff: Handoff): CommandDisposition {
     if (handoff.restart) return this.deps.store.item(this.thread, this.replacementNotice(handoff.restart))
@@ -2045,8 +2101,10 @@ export class ThreadRuntime {
         this.deps.log(`idle native writer release failed thread=${this.thread}`);
       });
     }
+    if (this.activeRun !== null) this.steerTaskResult();
     if (this.closed || this.limit.held || this.locked || this.fetchingQueued || this.folderRetry ||
         this.activeRun !== null || !this.deps.canDispatch()) return;
+    this.resultSteerRefused.clear();
     let head = this.pendingQueue()[0];
     while (head && head.data.taskFollowUp !== true && dispatchState(head) !== "refused") {
       if (isSendNotAfterExpired(readSendNotAfter(head.data), this.deps.now())) {

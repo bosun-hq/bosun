@@ -56,6 +56,8 @@ const ALLOWED: Record<string, string> = {
     "copies a byte buffer of the port request",
   "data/live-development-ports.ts: fragment: request.slice(0, end)":
     "cuts a byte buffer of the port request",
+  "data/record-view.ts: fragment: item.slice(TASK_RESULT_ITEM.length)":
+    "the attempt a delivered subtask result belongs to, read from its item name: a key on the timeline item, not text",
   "limitStore.ts: fragment: id.slice(4)":
     "strips the `run:` prefix off a key this file made itself",
   "data/approval-batch.ts: fragment: id.slice(0, 6)":

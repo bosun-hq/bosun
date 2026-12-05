@@ -10,6 +10,7 @@ import { EnrollmentFailure } from "./adapter";
 import { classifyEnrollmentError, closeKind, HttpFailure, isCancelled, isNetworkDenial, knownMessages, retryAfterMs } from "./errors";
 import type { FirstDeviceBinding, ProvisioningSocket } from "./first-device";
 import { readNativeAccountCookie, requestNativeAccount } from "./native-account-http";
+import { grantsEndpoint } from "./network-grant";
 import { loginMethodsClient } from "./native-login-methods";
 
 const failed = () => new EnrollmentFailure("failed");
@@ -19,10 +20,15 @@ const lost = () => new EnrollmentFailure("network");
 /** What a failed transport call means: the host is not allowed for this build, the service answered
  * with a redirect it must not follow (an unexpected response), or it was not reached. The original
  * error stays as the cause, for the app log only. A cancelled call is passed through unchanged. */
-function transportFailure(error: unknown): unknown {
+function transportFailure(error: unknown, endpoint: URL): unknown {
   if (isCancelled(error)) return error;
-  // The denied operation was a network request, so a denial here concerns the network capability.
-  if (isNetworkDenial(error, true)) return new EnrollmentFailure("blocked", { cause: error });
+  // The denied operation was a network request, so a denial here concerns the network capability. When this build's
+  // manifest does not name the account host at all, the person is told which host is missing instead of "update Bosun".
+  if (isNetworkDenial(error, true)) {
+    return grantsEndpoint(endpoint)
+      ? new EnrollmentFailure("blocked", { cause: error })
+      : new EnrollmentFailure("host_not_granted", { cause: error, host: endpoint.host });
+  }
   const message = error instanceof Error ? error.message : "";
   return new EnrollmentFailure(/redirect/i.test(message) ? "server" : "network", { cause: error });
 }
@@ -144,12 +150,12 @@ export function provisioningRelay(
   rawRequest: (url: string, options?: RequestInit) => Promise<Response> = fetch,
   openSocket = (url: string) => new WebSocket(url),
 ) {
-  const request = async (target: string, options?: RequestInit): Promise<Response> => {
-    try { return await requestNativeAccount(rawRequest, target, options); } catch (error) { throw transportFailure(error); }
-  };
   const url = new URL(endpoint);
   if ((url.protocol !== "wss:" && !(url.protocol === "ws:" && isRelayLoopback(url.hostname))) ||
       url.username || url.password || url.search || url.hash) throw failed();
+  const request = async (target: string, options?: RequestInit): Promise<Response> => {
+    try { return await requestNativeAccount(rawRequest, target, options); } catch (error) { throw transportFailure(error, url); }
+  };
   if (url.pathname === "/") url.pathname = "/ws";
   const socketUrl = url.toString();
   const origin = url.origin.replace(/^ws/, "http");
@@ -225,7 +231,7 @@ export function provisioningRelay(
     const seed = recovery ? device.root.seed : device.sign.seed;
     signal.throwIfAborted();
     let ws: ReturnType<typeof openSocket>;
-    try { ws = openSocket(socketUrl); } catch (error) { throw transportFailure(error); }
+    try { ws = openSocket(socketUrl); } catch (error) { throw transportFailure(error, url); }
     let receive: ((message: RelayMessage) => void) | undefined;
     let fail: ((error?: unknown) => void) | undefined;
     let opened: (() => void) | undefined;
@@ -438,6 +444,7 @@ export function provisioningRelay(
     } catch (error) {
       signal.throwIfAborted();
       // Not reachable is "unknown"; a host this build may not contact is a different answer.
+      if (error instanceof EnrollmentFailure && error.code === "host_not_granted") throw error;
       if (classifyEnrollmentError(error).kind === "blocked") throw new EnrollmentFailure("blocked", { cause: error });
     }
     return "unknown";

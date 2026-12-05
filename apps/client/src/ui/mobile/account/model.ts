@@ -1,6 +1,7 @@
 // The pure parts of the iPhone account pages (Mobile-Account-Flow): what the person typed is checked here, and
 // what the flows give is turned into the strings the pages draw. Nothing here reads or keeps a secret.
 import type { EnrollmentError } from "../../../enrollment/adapter";
+import { recoveryGroupInput } from "../../../enrollment/recovery-group";
 
 /** The same address check as the desktop sign-in form. */
 export const isEmail = (value: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
@@ -33,8 +34,9 @@ export function approvalSheetDirty(step: ApprovalStep["kind"]): boolean {
   return step === "sas" || step === "client" || step === "machine";
 }
 
-/** The recovery-group field takes four letters or digits. */
-export const cleanGroup = (value: string): string => value.replace(/[^a-zA-Z0-9]/g, "").slice(0, 4);
+/** The recovery-group field takes four letters or digits: full-width ones become ASCII, separators go, and the whole
+ * recovery code pasted gives group `group` (`recoveryGroupInput`). */
+export const cleanGroup = (value: string, group = 1): string => recoveryGroupInput(value, group);
 
 /** What the sponsor flow shows in the approval sheet, from its panel. */
 export type ApprovalStep =

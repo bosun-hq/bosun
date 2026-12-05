@@ -85,7 +85,8 @@ class IOSReleaseTest(unittest.TestCase):
             resources.mkdir()
             runtime = resources / "capabilities.json"
             manifest = resources / "app.json"
-            runtime.write_text('{"clipboard":true,"network":{"hosts":["production.invalid"]},"process":{"env":["ENDPOINT"]}}')
+            # The development manifest also grants loopback for local account services; staging never keeps it.
+            runtime.write_text('{"clipboard":true,"network":{"hosts":["production.invalid","127.0.0.1","localhost"]},"process":{"env":["ENDPOINT"]}}')
             manifest.write_text(json.dumps({"id": release.BUNDLE_ID}))
             release.restrict_staging_capabilities(app, release.BUNDLE_ID)
             expected = {"network": {"hosts": ["relay-staging.6ah33l.apps.douni.one"]}, "process": {"env": []}}

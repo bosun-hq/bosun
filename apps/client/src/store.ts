@@ -17,12 +17,13 @@ import { isOpaqueId } from "./data/threadTitle";
 import { LIVE_SUBTASK, topLevelThreads } from "./data/thread-tree";
 import { attention, pendingApprovalsInTree, waitingLabel, waitingThreadIds, type Attention } from "./data/pending-approvals";
 export { attention, waitingLabel, type Attention };
-import { ARCHIVE_ECHO_TIMEOUT_MS, ARCHIVE_SLOW, ARCHIVE_UNCERTAIN, archiveWaiting, shouldSendArchive, threadActionFailure, threadDeleteMessages, type ThreadDeleteOutcome } from "./data/thread-actions";
+import { ARCHIVE_ECHO_TIMEOUT_MS, ARCHIVE_SLOW, ARCHIVE_UNCERTAIN, archiveWaiting, shouldSendArchive, shouldSendPin, threadActionFailure, threadDeleteMessages, TITLE_TOO_LONG, titleEdit, type ThreadDeleteOutcome } from "./data/thread-actions";
+import { hasNewResult, markerPosition, readEdit, seesLatest, type ReadPosition } from "./data/read-position";
 import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
 import type { ModelChoice } from "./models";
 // UI state over a DataSource: the snapshot of the open thread, kept current by the source's
 // events. Streaming deltas are merged once per frame (QuickJS has no JIT).
-import { batch, Clipboard, computed, effect, Image, platform, type Signal, signal, untracked } from "nsh";
+import { batch, Clipboard, computed, effect, Image, lifecycle, platform, type Signal, signal, Storage, untracked } from "nsh";
 import type { ApprovalOptions, NewThread, PlanApprovalMode, ProjectThreadResult, QuestionAnswer as SignedQuestionAnswer } from "./commands/types";
 import { CommandNotSubmittedError, CommandOutcomeError } from "./commands/client";
 import { composerSendNotice } from "./commands/send-errors";
@@ -298,6 +299,9 @@ function mergeRecord(records: TimelineRecord[], entry: TimelineRecord) {
   return next;
 }
 
+/** Where this device keeps the time it began tracking unread results (data/read-position.ts). */
+const UNREAD_SINCE_KEY = "bosun.unread.since";
+
 export function createStore(source: DataSource, editors?: Editors, directory?: StoreDirectory,
   repository = source.chatSettings, attachmentExporter = directory?.attachmentExporter) {
   const preferences = directory?.preferences ?? createPreferences(repository);
@@ -308,6 +312,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const discoveryPending = signal(source.projectSource?.discoveryPending?.() ?? false);
   const threadIndex = directory?.threadIndex ?? signal<ThreadSummary[]>([]);
   const metadata = signal<ReadonlyMap<ThreadId, ThreadMetadata>>(new Map());
+  /** Pin and title edits this client signed that the relay has not returned yet: shown at once over the verified value,
+   * dropped when the relay returns it (or when the edit fails, which puts the verified value back). */
+  const pendingEdits = signal<ReadonlyMap<ThreadId, { pinned?: boolean; title?: string }>>(new Map());
   /** The registered project inventory, fed by the window: it names the projects a live thread
    * summary only knows by id. */
   const registeredProjects = signal<readonly Project[]>([]);
@@ -323,13 +330,41 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return title === thread.title ? thread : { ...thread, title };
   };
   const present = (thread: ThreadSummary): ThreadSummary => {
-    const fields = metadata().get(thread.id);
+    const verified = metadata().get(thread.id);
+    const edit = pendingEdits().get(thread.id);
+    const fields = edit ? { ...verified, ...edit } : verified;
     // The verified archive and pin overlays supersede an imported header's flags (§5.5); its title and source stay.
     if (isImported(thread)) return titled(named(fields ? { ...thread, ...(fields.archived !== undefined && { archived: fields.archived }), ...(fields.pinned !== undefined && { pinned: fields.pinned }) } : thread));
     if (!fields) return titled(named(thread));
     // A title set on another device is a title the thread was given, not one taken from its prompt.
     const { promptTitled, ...own } = thread;
     return titled(named({ ...(fields.title ? own : thread), ...fields }));
+  };
+  /** The thread on screen, whose result is being read: its row never says 新结果. Wired once `view` exists. */
+  const onScreen = signal<{ is: (id: ThreadId) => boolean } | null>(null);
+  /** No new result for a read-only source, a revoked writer (nobody may sign its read position) or imported history. A
+   * subtask's child session takes no command but its result is the subtask's, so it is not excluded. */
+  const readableMeta = (thread: ThreadSummary) => !source.readOnly && !thread.writerRevoked && !isImported(thread);
+  /** 新结果 from data: the latest completed result is past the account's verified read position (data/read-position.ts).
+   * Running and waiting keep their badge; a source that drew the badge itself (a fixture) keeps it. */
+  /** When this device began tracking unread results (kept on the device): a thread nobody has read yet shows 新结果 only
+   * for a change after it. Until it is read from storage nothing never-read is new. */
+  const unreadSince = signal<number>(Number.POSITIVE_INFINITY);
+  void Storage.getItem(UNREAD_SINCE_KEY).then((value) => {
+    const stored = Number(value);
+    if (Number.isSafeInteger(stored) && stored > 0) { unreadSince.set(stored); return; }
+    const now = Date.now();
+    unreadSince.set(now);
+    void Storage.setItem(UNREAD_SINCE_KEY, String(now)).catch(() => {});
+  }).catch(() => { unreadSince.set(Date.now()); });
+  const unread = (thread: ThreadSummary): ThreadSummary => {
+    if (thread.badge !== null || thread.resultAt === undefined) return thread;
+    const fresh = hasNewResult({
+      resultAt: thread.resultAt, readUpTo: thread.readUpTo, open: !!onScreen()?.is(thread.id),
+      imported: isImported(thread), readOnly: !readableMeta(thread),
+      since: unreadSince(), updatedAt: thread.updatedAt,
+    });
+    return fresh ? { ...thread, badge: "new_result" } : thread;
   };
   const firstMessages = signal<ReadonlyMap<string, FirstMessage>>(new Map());
   const firstMessageAliases = new Map<string, string>();
@@ -352,7 +387,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     });
     const ids = new Set(indexed.map(thread => thread.id));
     return [...[...firstMessages().values()].filter(entry => !ids.has(entry.threadId ?? entry.localId))
-      .map(entry => named({ ...entry.summary, id: entry.threadId ?? entry.localId })), ...indexed];
+      .map(entry => named({ ...entry.summary, id: entry.threadId ?? entry.localId })), ...indexed.map(unread)];
   });
   const search = signal("");
   const searchOpen = signal(false);
@@ -838,8 +873,24 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   });
   // The sidebar row of the open thread reads the same name as its breadcrumb. Nothing is read for a thread with a title.
   openTitle.set({ of: (thread) => thread.id === selectedId() ? openPrompt() || undefined : undefined });
+  onScreen.set({ is: (id) => id === selectedId() && view() === "thread" });
+  /** Read positions this client signed, by thread: the next edit must go past them (one edit per new result). */
+  const readSent = new Map<ThreadId, ReadPosition>();
+  /** The account's read position when the open thread was opened: 已读至此 stays there while the person reads on, even
+   * after their reading moves the position itself. */
+  const readAtOpen = signal<ReadPosition | undefined>(undefined);
+  let readAtOpenFor: ThreadId | null = null;
+  effect(() => {
+    const id = selectedId();
+    const thread = summary();
+    if (!id || thread?.id !== id) return;
+    if (readAtOpenFor !== id || (untracked(readAtOpen) === undefined && !readSent.has(id) && thread.readUpTo)) {
+      readAtOpenFor = id;
+      readAtOpen.set(thread.readUpTo);
+    }
+  });
   const readThroughItem = computed(() => {
-    const position = summary()?.readUpTo;
+    const position = markerPosition(readAtOpen(), summary()?.resultAt);
     if (!position || loadedId() !== selectedId()) return undefined;
     return windowState().records.findLast(({ position: item, tentative }) =>
       !tentative && item.epoch === position.epoch && item.seq === position.seq)?.item.id;
@@ -935,6 +986,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     focus: incomingFocus,
     viewing: (request) => {
       const focus = incomingFocus();
+      // The 任务 view shows every request of the inbox it decides (never one attempt's focus, which belongs to the inbox).
+      if (view() === "tasks") return !focus;
       return (view() === "machines" || incomingSurfaceOpen()) && (!focus || (currentIncomingFocus(focus) && matchesIncomingTaskScope(request, focus)));
     },
   });
@@ -1077,6 +1130,24 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       connected: connection() === "connected",
     });
   };
+  /** Whether the 任务 view may decide a child's approval of this parent's task: the source has the signed approval ports, the
+   * parent thread takes commands, the connection is up and the 任务 view is the one shown. The in-thread card's own gate is
+   * `withCard`; this is the same check for a parent that is not the open thread. */
+  const taskBoardApprovalReady = (parent: ThreadId): boolean => {
+    const thread = threads().find((t) => t.id === parent);
+    return !!thread && !!source.subtaskApproval && !!source.decideSubtaskApproval && !threadReadOnly(source, thread) &&
+      connection() === "connected" && view() === "tasks";
+  };
+  /** The 任务 view's decision on a child's approval: the card's signed command (`source.decideSubtaskApproval`, scope once),
+   * for the parent's current verified record of that task and attempt. A press that was gated is not a decision. */
+  const decideTaskBoardApproval = async (parent: ThreadId, itemId: string, approval: SubtaskApproval, decision: "approve_once" | "decline") => {
+    const subtask = threads().find((t) => t.id === parent)?.subtasks.find((t) => t.id === itemId);
+    if (!taskBoardApprovalReady(parent) || approval.kind !== "approval_request" ||
+        subtask?.state !== "waiting_approval" || subtask.attempt !== approval.attempt) {
+      throw Object.assign(new Error("not_sent"), { code: "not_sent" });
+    }
+    await source.decideSubtaskApproval!(parent, itemId, approval, decision);
+  };
   /** What a press on one subtask's control did, while the subtask is still the attempt and state it was pressed for. */
   const subtaskPresses = signal<ReadonlyMap<string, PressEntry>>(new Map());
   const pressId = (parent: ThreadId, item: string) => JSON.stringify([parent, item]);
@@ -1172,6 +1243,80 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     } finally {
       holdThread(id, false);
     }
+  };
+  /** Pin and rename are the same signed edit as archive (§6), offered on a thread that can take one: not on a read-only
+   * source or a thread whose writer was revoked (nobody may publish its metadata), and a title not on imported history,
+   * which keeps its original name. */
+  const editable = (id: ThreadId) => {
+    const thread = threads().find((t) => t.id === id);
+    return thread && !source.readOnly && !thread.writerRevoked ? thread : undefined;
+  };
+  const canPin = (id: ThreadId) => !!source.setThreadPinned && !!editable(id);
+  const canRename = (id: ThreadId) => {
+    const thread = source.setThreadTitle && editable(id);
+    return !!thread && !isImported(thread);
+  };
+  const setEdit = (id: ThreadId, edit: { pinned?: boolean; title?: string }, keep: boolean) => pendingEdits.update((current) => {
+    const next = new Map(current);
+    const merged = { ...current.get(id) };
+    for (const key of Object.keys(edit) as ("pinned" | "title")[]) {
+      if (keep) Object.assign(merged, { [key]: edit[key] });
+      else if (merged[key] === edit[key]) delete merged[key];
+    }
+    if (Object.keys(merged).length) next.set(id, merged); else next.delete(id);
+    return next;
+  });
+  /** An edit is settled once the verified metadata shows the value it asked for. */
+  const settledEdits = () => {
+    for (const [id, edit] of pendingEdits()) {
+      const verified = metadata().get(id);
+      if (edit.pinned !== undefined && verified?.pinned === edit.pinned) setEdit(id, { pinned: edit.pinned }, false);
+      if (edit.title !== undefined && verified?.title === edit.title) setEdit(id, { title: edit.title }, false);
+    }
+  };
+  /** Shows the edit at once and signs it; a refusal takes it back and says why in the menu. Resolves true when queued. */
+  const signEdit = async (id: ThreadId, edit: { pinned: boolean } | { title: string }, send: () => Promise<void>): Promise<boolean> => {
+    batch(() => { holdThread(id, true); setFailure(id, null); setEdit(id, edit, true); });
+    try {
+      await send();
+      setTimeout(() => {
+        const left = pendingEdits().get(id);
+        if (!disposed && left && Object.entries(edit).every(([key, value]) => left[key as keyof typeof left] === value)) setFailure(id, ARCHIVE_SLOW);
+      }, ARCHIVE_ECHO_TIMEOUT_MS);
+      return true;
+    } catch (error) {
+      batch(() => { setEdit(id, edit, false); setFailure(id, threadActionFailure(error)); });
+      return false;
+    } finally {
+      holdThread(id, false);
+    }
+  };
+  /** Pin or unpin, once at a time per thread. */
+  const setPinned = (id: ThreadId, pinned: boolean): Promise<boolean> => {
+    const write = source.setThreadPinned;
+    const current = threads().find((t) => t.id === id)?.pinned;
+    if (!write || !canPin(id) || !shouldSendPin({ current, target: pinned, busy: threadBusy().has(id) })) return Promise.resolve(false);
+    return signEdit(id, { pinned }, () => write.call(source, id, pinned));
+  };
+  /** The rename dialog, one for the window like the delete confirmation (a row's menu can unmount under it). */
+  const threadRenameRequest = signal<{ id: ThreadId; title: string } | null>(null);
+  const requestThreadRename = (id: ThreadId) => {
+    const thread = threads().find((t) => t.id === id);
+    if (!thread || !canRename(id)) return;
+    // The field starts from the name the row shows (also one taken from the first prompt), never from a placeholder.
+    threadRenameRequest.set({ id, title: hasOwnTitle(thread.title, thread.id) ? thread.title : "" });
+  };
+  /** Signs the new title. Resolves null when it was queued (or there was nothing to change), else the words to show. */
+  const renameThread = async (id: ThreadId, input: string): Promise<string | null> => {
+    const write = source.setThreadTitle;
+    const thread = threads().find((t) => t.id === id);
+    if (!write || !thread || !canRename(id)) return threadActionFailure(null);
+    if (threadBusy().has(id)) return null;
+    // A name taken from the first prompt is no title yet: saving it as it reads makes it the thread's own.
+    const edit = titleEdit(input, thread.promptTitled || !hasOwnTitle(thread.title, thread.id) ? "" : thread.title);
+    if (!edit.ok) return edit.reason === "too_long" ? TITLE_TOO_LONG : null;
+    const queued = await signEdit(id, { title: edit.title }, () => write.call(source, id, edit.title));
+    return queued ? null : threadFailure().get(id) ?? threadActionFailure(null);
   };
   /** Permanent deletion after the person confirmed. The source's answer is shown as it is; only a deleted (or already
    * gone) thread leaves this client's list, and the open thread is closed with it. */
@@ -1492,11 +1637,16 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           return updated;
         });
         settledArchives();
+        settledEdits();
         break;
-      case "metadata-outcome-unknown":
+      case "metadata-outcome-unknown": {
         // A refused or uncertain edit never echoes: say so instead of leaving the row pending.
         if (archivePending().has(e.threadId)) batch(() => { setPending(e.threadId, null); setFailure(e.threadId, ARCHIVE_UNCERTAIN); });
+        // An optimistic pin or title goes back to the verified value.
+        const edit = pendingEdits().get(e.threadId);
+        if (edit) batch(() => { setEdit(e.threadId, edit, false); setFailure(e.threadId, ARCHIVE_UNCERTAIN); });
         break;
+      }
       case "item": {
         const accepted = ledger.event(e.threadId, e.item, e.seq);
         if (!accepted) break;
@@ -2966,6 +3116,32 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       { working: working(), older: span.older, newer: span.newer }, hidden)));
     return thinking(folded) ? [...folded, workingRow] : folded;
   });
+  // The read position (§6 `readUpTo`) moves when the person has seen the open thread's latest result: the app is in front,
+  // the thread is on screen and its list is at the end. One edit per new result (data/read-position.ts); a failed edit is
+  // tried again after a pause, never in a loop.
+  const appActive = () => lifecycle() === "active";
+  const readRetry = signal(0);
+  effect(() => {
+    readRetry();
+    const id = selectedId();
+    const thread = summary();
+    const write = source.setThreadReadUpTo;
+    if (!write || !id || thread?.id !== id || !readableMeta(thread)) return;
+    const seen = seesLatest({
+      active: appActive(), threadView: view() === "thread", loaded: loadedId() === id, hasNewer: windowState().newer,
+      lastVisible: viewport().last, rowCount: displayItems().length,
+    });
+    const position = readEdit({ seen, resultAt: thread.resultAt, readUpTo: thread.readUpTo, sent: readSent.get(id) });
+    if (!position) return;
+    readSent.set(id, position);
+    untracked(() => write.call(source, id, position)).catch(() => {
+      setTimeout(() => {
+        if (disposed || readSent.get(id) !== position) return;
+        readSent.delete(id);
+        readRetry.update((n) => n + 1);
+      }, ARCHIVE_ECHO_TIMEOUT_MS);
+    });
+  });
   // The tool runs of the current turn while the thread works (data/tool-run.ts); the same value until they change, so a
   // streamed frame wakes no run.
   let currentRuns: LiveRuns = NO_LIVE_RUNS;
@@ -3308,6 +3484,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     canArchive,
     canDelete,
     subtaskControls: subtaskControlsFor,
+    taskBoardApprovalReady,
+    decideTaskBoardApproval,
     subtaskPress,
     runSubtaskControl,
     threadBusy,
@@ -3317,6 +3495,12 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     requestThreadDelete,
     clearThreadFailure: (id: ThreadId) => setFailure(id, null),
     setArchived,
+    canPin,
+    canRename,
+    setPinned,
+    threadRenameRequest,
+    requestThreadRename,
+    renameThread,
     deleteThread,
     t3Reports,
     t3ReportState,

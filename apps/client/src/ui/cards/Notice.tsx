@@ -54,10 +54,11 @@ function NoticeCard(props: { item: () => NoticeItem; store: Store }) {
   // The queue belongs to the selected thread; a read-only view cannot change it.
   const action = () => {
     const a = props.item().action;
-    return a && !s.readOnly() && s.queued().length > 0 ? a : null;
+    return a && !s.readOnly() && s.queued().some(q => !q.taskResult) ? a : null;
   };
   const cancelQueued = async () => {
-    for (const q of s.queued()) await s.removeQueued(q.id);
+    // A subtask's result is not the user's to cancel; the writer refuses it.
+    for (const q of s.queued()) if (!q.taskResult) await s.removeQueued(q.id);
   };
   return (
     <View testID={`notice:${props.item().id}`} class={`flex-row items-start gap-2.5 rounded-xl px-3.5 py-2.5 ${t().bg}`}>

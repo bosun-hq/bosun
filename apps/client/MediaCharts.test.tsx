@@ -109,6 +109,18 @@ test("composer chips: states, a failed upload blocks sending until retried, remo
   expect(app.shows("id:file:pa-5")).toBe(true);
 });
 
+test("desktop composer: a pasted image becomes an attachment chip; pasted text still goes in as text", async () => {
+  const app = await start("t-media");
+  expect(app.shows("id:composer-attachments")).toBe(false);
+  await app.paste("id:composer", { files: ["./testing/fixtures/callback-checklist.png"] });
+  await app.waitFor("id:composer-attachments");
+  expect(app.shows("id:composer-attachments >> text:callback-checklist.png")).toBe(true);
+  expect(app.value("id:composer")).toBe("");
+  await app.paste("id:composer", { text: "签名校验失败" });
+  expect(app.value("id:composer")).toBe("签名校验失败");
+  expect(app.count("id:composer-attachments >> text:callback-checklist.png")).toBe(1);
+});
+
 test("files: cards by type, a text preview whose selected lines become a quote, pulling a large file", async () => {
   const app = await start("t-media");
   expect(app.shows("id:file:f-zip >> text:ZIP")).toBe(true);

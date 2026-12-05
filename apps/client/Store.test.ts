@@ -174,9 +174,12 @@ test("verified metadata overlays the live summary and leaves the local draft and
   try {
     await store.load();
     await store.select("t-sync");
+    const selected = store.summary()!;
+    const [record] = await source.timeline(selected.id, 1);
+    const resultAt = { ...record!.position, seq: record!.position.seq + 1 };
+    source.notify?.({ type: "thread", summary: { ...selected, resultAt }, seq: 100 });
     const original = store.summary()!;
     const imported = store.threads().find(thread => thread.imported !== undefined)!;
-    const [record] = await source.timeline(original.id, 1);
     store.draft.set("Keep this local text");
     const metadata = {
       title: "Verified title", pinned: true, archived: true, readUpTo: record!.position,
@@ -197,7 +200,7 @@ test("verified metadata overlays the live summary and leaves the local draft and
     expect(store.summary()?.title).toBe("Verified title");
     source.notify?.({ type: "thread-meta", threadId: original.id, metadata: null });
     expect(store.summary()).toEqual(original);
-    expect(store.readThroughItem()).toBe(undefined);
+    expect(store.readThroughItem()).toBe(record!.item.id);
     expect(store.draft()).toBe("Keep this local text");
   } finally {
     store.dispose();
@@ -274,6 +277,8 @@ test("the read marker waits for an applied assistant record, including a streami
     await store.select(threadId);
     const [latest] = await source.timeline(threadId, 1);
     const position = { epoch: latest!.position.epoch, seq: latest!.position.seq + 1 };
+    const resultAt = { ...position, seq: position.seq + 1 };
+    source.notify?.({ type: "thread", summary: { ...store.summary()!, resultAt }, seq: 99 });
     source.notify?.({ type: "thread-meta", threadId, metadata: { readUpTo: position } });
 
     const item = { id: "streamed-reply", kind: "assistant" as const, md: "partial", streaming: true };

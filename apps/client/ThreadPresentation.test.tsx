@@ -29,7 +29,7 @@ test("Desktop-Thread board state keeps work records collapsed and both task stat
   await app.press("id:worklog:pay-w1");
   await app.waitFor("text:380 KB · 4,812 行");
   await app.press("id:worklog:pay-w1");
-  expect(app.shows("text:380 KB · 4,812 行")).toBe(false);
+  await app.waitFor("text:380 KB · 4,812 行", { state: "gone" });
   await app.scroll("id:timeline", 2000);
 });
 

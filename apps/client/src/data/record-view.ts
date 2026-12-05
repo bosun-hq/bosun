@@ -347,6 +347,28 @@ export function timelineItem(body: RecordBody, context?: RecordWriterContext): T
   return item && subagent ? { ...item, subagent } : item;
 }
 
+const TASK_RESULT_ITEM = "itm_task_result_";
+const TASK_RESULT_HEADER = /^\[result of (tsk_[^\]\s]+)\][^\n]*(?:\n|$)/;
+
+/**
+ * A subtask outcome the writer handed to this thread's agent. The writer names the item `itm_task_result_<attempt>` (a
+ * redelivery adds `_<n>`), sends it as the child thread (`origin: "agent"`) and starts its text with `[result of <task>]`.
+ */
+export function taskResultOf(body: RecordBody): { task?: string; attempt?: string; childThreadId?: string; md: string } | undefined {
+  const { item, kind, data } = body;
+  if (kind !== "user_message" || !item.startsWith(TASK_RESULT_ITEM) || data.origin !== "agent") return;
+  const raw = text(data.text);
+  const header = TASK_RESULT_HEADER.exec(raw);
+  const bound = typeof data.taskResultAttempt === "string" ? data.taskResultAttempt : undefined;
+  const attempt = bound ?? item.slice(TASK_RESULT_ITEM.length).replace(/_\d+$/, "");
+  return {
+    ...(header && { task: header[1] }),
+    ...(attempt && { attempt }),
+    ...(typeof data.from === "string" && data.from && { childThreadId: data.from }),
+    md: header ? raw.slice(header[0].length) : raw,
+  };
+}
+
 function projectedItem(body: RecordBody, context?: RecordWriterContext): TimelineItem | undefined {
   const { item: id, data, kind, status } = body;
   if (kind === "notice" && id === PR_SNAPSHOT_ITEM) return;
@@ -354,6 +376,12 @@ function projectedItem(body: RecordBody, context?: RecordWriterContext): Timelin
   switch (kind) {
     case "user_message": {
       if (status !== "completed") return;
+      const result = taskResultOf(body);
+      if (result) {
+        return { kind: "task_result", id, ...result, steer: data.delivery === "steer",
+          ...(body.run && { run: body.run }),
+          ...(typeof body.ts === "number" && Number.isFinite(body.ts) && body.ts > 0 && { ts: body.ts }) };
+      }
       const via = readMessageVia(data.via);
       return { kind: "user", id, md: text(data.text), ...(links && { refs: links }), steer: data.delivery === "steer",
         ...(body.run && { run: body.run }),
@@ -430,6 +458,12 @@ export function pendingQueue(items: Iterable<RecordBody>): QueuedMessage[] {
   return [...items].filter(row => row.kind === "user_message" && !isSubagentRecord(row) && (row.status === "pending" || row.status === "waiting"))
     .sort((a, b) => Number(object(a.data.queue).position ?? 0) - Number(object(b.data.queue).position ?? 0))
     .map(row => {
+      const result = taskResultOf(row);
+      if (result) {
+        return { id: row.item, text: result.md, taskResult: {
+          ...(result.task && { task: result.task }), ...(result.childThreadId && { childThreadId: result.childThreadId }),
+          ...(row.status === "waiting" && { unknown: true }) } };
+      }
       const files = sentAttachments(row.data);
       const links = refs(row.data);
       return { id: row.item, text: text(row.data.text), ...(files.length && { files }), ...(links && { refs: links }) };
@@ -521,7 +555,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
     ...items.flatMap(body => body.kind === "task" ? [taskRelationship(body, taskItem(body).state)] : []),
     ...nativeRelationships(items, writer, labelOf ? body => labelOf(body).runtime ?? "" : locationRuntime),
   ];
-  const firstPrompt = text(messages.find(r => r.kind === "user_message")?.data.text);
+  const firstPrompt = text(messages.find(r => r.kind === "user_message" && !taskResultOf(r))?.data.text);
   const prompted = namedByPrompt({ title: text(data.title), firstPrompt, id });
   return {
     ...provenance, ...projectedContinuation(canonical, id, writer),

@@ -217,15 +217,35 @@ The live and demo entries use the same `DataSource` interface.
 
 Development builds default to `wss://relay-staging.6ah33l.apps.douni.one/ws`.
 Production builds require `BOSUN_PRODUCTION_RELAY_URL` at packaging time. The
-packager embeds the configured WebSocket URL and inserts its hostname into the
-packaged NSH network allowlist.
-Set `BOSUN_CLIENT_ACCOUNT_URL` and `BOSUN_CLIENT_LIVE_RELAY_URL` for a split
-deployment, and add both exact hostnames to `capabilities.network.hosts` in
-the manifest before running or packaging desktop or iOS. The client matches
-the account-advertised relay origin against this configuration. Existing
-combined deployments can still set `BOSUN_CLIENT_RELAY_URL`. A custom account
-selected in Settings needs a build configured for both of its origins before
-using split direct terminal or port access.
+packager embeds the configured WebSocket URL and replaces the packaged NSH
+network allowlist with its hostname alone.
+
+To run against a local account service, no manifest edit is needed: the
+development `nsh.json` grants `127.0.0.1` and `localhost` (entries without a
+port, which NSH grants on every port), and the client accepts `ws://` only on
+loopback. From `apps/client`:
+
+```sh
+BOSUN_CLIENT_ACCOUNT_URL=ws://127.0.0.1:8787/ws nsh run App.tsx --target macos
+```
+
+Use the port your account service listens on; the URL must be the canonical
+`ws://host:port/ws`. Packages never keep the loopback grant: release builds
+(`scripts/package-client-relay.ts`) and signed macOS and iOS staging builds grant
+only their relay host, and the Linux staging package (`scripts/package-linux.ts --staging`)
+drops the loopback entries (`scripts/package-client-relay.test.ts`,
+`scripts/package-macos.test.ts`). If the configured account host is missing
+from the build's allowlist, sign-in says so and names the host
+(此版本的网络权限不包含 …) instead of asking for an update.
+
+For a split deployment on other hosts, set `BOSUN_CLIENT_ACCOUNT_URL` and
+`BOSUN_CLIENT_LIVE_RELAY_URL` and add both exact hostnames to
+`capabilities.network.hosts` in the manifest before running or packaging
+desktop or iOS. The client matches the account-advertised relay origin against
+this configuration. Existing combined deployments can still set
+`BOSUN_CLIENT_RELAY_URL`. A custom account selected in Settings needs a build
+configured for both of its origins before using split direct terminal or port
+access.
 For live attachments, also allow the exact HTTPS object-store hostnames in the relay's presigned GET URLs.
 The client signs the relay challenge with its pinned device key. For a token-mode development relay, also allow
 `BOSUN_SHARED_TOKEN_RELAY` and `BOSUN_CLIENT_RELAY_TOKEN` and set them in the

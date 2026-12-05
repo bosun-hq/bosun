@@ -48,7 +48,7 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
             <Field testID="enrollment-email" label="邮箱" value={email()} onChange={(next) => props.form.setDraft("email", next)} onSubmit={submit} autoFocus
               placeholder="you@example.com" keyboardType="email-address" autoComplete="email" disabled={busy()} />
           </If>
-          <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} />}</If>
+          <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
           <If when={props.email} else={
             <Wide testID="enrollment-sign-in" label={busy() ? "正在登录…" : "登录"} primary disabled={busy()} onPress={() => props.form.signIn()} />
           }>
@@ -186,7 +186,7 @@ export function VerificationPage(props: { form: Flow; email: string; resendAt: n
               onComplete={({ value }) => { if (!busy()) props.form.signIn(value); }} />
           </View>
         </View>
-        <If when={props.form.task.error()}>{(error) => <ErrorCard code={error()} afterMs={props.form.task.retryAfter()} />}</If>
+        <If when={props.form.task.error()}>{(error) => <ErrorCard code={error()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <View class="flex-row flex-wrap items-center justify-center">
           <Text class="text-[13px] text-description">没收到?</Text>
           <TextButton testID="enrollment-resend" label="重新发送" disabled={busy() || left() > 0} onPress={props.form.resendSignInCode} />

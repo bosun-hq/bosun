@@ -33,7 +33,7 @@ export function ChoosePage(props: { form: Flow; sponsorOnline: boolean }) {
       <View class="gap-3.5">
         <PageTitle>加入已有账号</PageTitle>
         <Lead>{props.sponsorOnline ? "使用在线的可信设备批准这次登录，或使用你的恢复码。" : "当前没有在线的可信设备。你可以使用恢复码加入。"}</Lead>
-        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} />}</If>
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <Group>
           <If when={props.sponsorOnline} else={<>{recover}<Divider />{approve}</>}>{approve}<Divider />{recover}</If>
         </Group>
@@ -62,7 +62,7 @@ export function RecoveryInputPage(props: { form: Flow }) {
         <Field testID="recovery-input" label="恢复码" value={value()} onChange={(next) => props.form.setDraft("recovery", next)} onSubmit={submit} autoFocus mono capitalize="characters"
           masked={!shown()} disabled={busy()}
           trailing={<HeaderButton icon={shown() ? "eyeOff" : "eye"} label={shown() ? "隐藏恢复码" : "显示恢复码"} testID="recovery-input-toggle" onPress={() => shown.set(!shown())} />} />
-        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} />}</If>
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <View class="flex-row gap-2.5">
           <Half testID="enrollment-back" label="返回" onPress={props.form.back} disabled={busy()} />
           <Half testID="enrollment-confirm-secret" label="恢复账号" primary onPress={submit} disabled={busy() || !value().trim()} />
@@ -98,7 +98,7 @@ export function ComparePage(props: { form: Flow; sas: string; expiresAt: number 
           <BigDigits sas={props.sas} testID="enrollment-sas" />
           <Countdown deadline={props.expiresAt} testID="enrollment-sas-expiry" />
         </DigitsCard>
-        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} />}</If>
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <View class="flex-row gap-2.5">
           <Half testID="enrollment-sas-mismatch" label="数字不同" onPress={() => props.form.compare(false)} disabled={busy()} />
           <Half testID="enrollment-sas-match" label={busy() ? "等待批准…" : "数字相同"} primary onPress={() => props.form.compare(true)} disabled={busy()} />

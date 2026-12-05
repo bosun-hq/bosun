@@ -74,7 +74,7 @@ function rotationKind(error: unknown): LoginMethodsFailureKind {
     case "invalid_code": case "code_attempts": return "invalid_code";
     case "invalid_email": return "invalid_email";
     case "account_disabled": case "disabled": return "forbidden";
-    case "network": case "blocked": return "offline";
+    case "network": case "blocked": case "host_not_granted": return "offline";
     default: return "unknown";
   }
 }

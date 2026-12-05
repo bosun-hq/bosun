@@ -14,7 +14,7 @@ export function AccountPanels(props: { account: VerifiedEnrollment; flow: Sponso
   const f = props.flow;
   const busy = f.task.busy;
   const close = () => f.show(null);
-  const error = () => <If when={f.task.error()}>{(code) => <ErrorText code={code()} afterMs={f.task.retryAfter()} />}</If>;
+  const error = () => <If when={f.task.error()}>{(code) => <ErrorText code={code()} afterMs={f.task.retryAfter()} host={f.task.host()} />}</If>;
   const sas = () => {
     const current = f.panel();
     return current?.kind === "sas" ? current : null;

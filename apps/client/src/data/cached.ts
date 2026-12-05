@@ -32,6 +32,13 @@ const object = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown) => typeof value === "string" ? value : "";
 const runtime = (value: unknown): Runtime => value === "codex" || value === "Codex" ? "Codex" : value === "dsh" || value === "DSH" ? "DSH" : "Claude Code";
 
+/** A cached `{ epoch, seq }`, or nothing when the index predates it or holds something else. */
+function readPosition(value: unknown): { epoch: number; seq: number } | undefined {
+  const { epoch, seq } = object(value);
+  return Number.isSafeInteger(epoch) && Number.isSafeInteger(seq) && (epoch as number) >= 0 && (seq as number) >= 0
+    ? { epoch: epoch as number, seq: seq as number } : undefined;
+}
+
 export function summarizeCachedThread({ id, machineId, projectId, header, archived, unread = 0 }: StoredThread, canonicalHeader = header): ThreadSummary {
   const { cachedIndex, runtimeEvents, ...h } = object(header);
   const index = object(cachedIndex);
@@ -56,6 +63,7 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   const updatedAt = index.updatedAt ?? h.updatedAt;
   const messageCount = index.messageCount ?? h.messageCount;
   const badge = index.badge === "waiting_approval" || index.badge === "running" ? index.badge : null;
+  const resultAt = readPosition(index.resultAt);
   const path = text(location.path ?? project.path);
   const parentId = parentThreadId(data);
   const lineage = relationshipHeader(canonicalHeader);
@@ -78,7 +86,7 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
     },
     updatedAt: Math.max(typeof updatedAt === "number" ? updatedAt : 0,
       provenance.imported?.data.importedFrom.updatedAt ?? 0),
-    badge, unread, messageCount: typeof messageCount === "number" ? messageCount : 0,
+    badge, unread, messageCount: typeof messageCount === "number" ? messageCount : 0, ...(resultAt && { resultAt }),
     waiting: badge === "waiting_approval" ? ["approval"] : [], subtasks: [], ...(lineage && { relationshipHeader: lineage }),
   };
 }

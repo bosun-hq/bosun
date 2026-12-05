@@ -148,7 +148,7 @@ export function liveRuns(items: readonly TimelineItem[], working: boolean): Live
   let trailing: string | null = null;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;
-    if ((item.kind === "user" && !item.steer) || item.kind === "brief") break;
+    if (((item.kind === "user" || item.kind === "task_result") && !item.steer) || item.kind === "brief") break;
     if (item.kind === "tools" || (item.kind === "worklog" && item.calls)) {
       trailing ??= item.id;
       ids.add(item.id);
