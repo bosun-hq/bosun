@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
-import { queueActionError } from "../../apps/client/src/data/queue-copy";
+import { queueActionError, queuedResultText } from "../../apps/client/src/data/queue-copy";
+import { subtaskStateText } from "../../apps/client/src/data/subtask-copy";
 import { pendingQueue, summarize, taskResultOf, timelineItem } from "../../apps/client/src/data/record-view";
 import { turnFooters } from "../../apps/client/src/data/turn-footer";
 
@@ -69,4 +70,44 @@ test("a rejected queue action says why", () => {
   expect(queueActionError("promote", rejected("toString"))).toBe("立即发送失败，请重试");
   expect(queueActionError("edit", new Error("network"))).toBe("保存失败，请重试");
   expect(queueActionError("cancel", undefined)).toBe("取消失败，请重试");
+});
+
+test("a refused queued message is marked, so the results behind it can say why they wait", () => {
+  const refused = { item: "itm_q1", kind: "user_message", ts: 1, status: "pending",
+    data: { text: "部署到预发", origin: "user", from: "dev_mac", delivery: "queue", queue: { position: 1 },
+      dispatch: { state: "refused", reason: "runtime_unavailable", at: 2 } } } as RecordBody;
+  const { run: _run, ...queued } = result({ status: "pending" }, { taskResultRuntimeGen: "gen_1", queue: { position: 2 } });
+  expect(pendingQueue([refused, queued])).toEqual([
+    { id: "itm_q1", text: "部署到预发", refused: true },
+    { id: "itm_task_result_" + ATTEMPT, text: "## 结论\n签名错误来自编码。", taskResult: { task: TASK, childThreadId: CHILD } },
+  ]);
+});
+
+test("a waiting result says what it waits for", () => {
+  const base = { title: "查签名", limited: false, behindRefused: false, working: false };
+  expect(queuedResultText(base)).toBe("子任务「查签名」的结果已返回，正在交给 agent");
+  expect(queuedResultText({ ...base, working: true })).toBe("子任务「查签名」的结果已返回，这一轮结束后交给 agent");
+  expect(queuedResultText({ ...base, working: true, waiting: "approval" }))
+    .toBe("子任务「查签名」的结果已返回，这一轮在等你批准，处理后交给 agent");
+  expect(queuedResultText({ ...base, working: true, waiting: "question" }))
+    .toBe("子任务「查签名」的结果已返回，这一轮在等你回答，处理后交给 agent");
+  expect(queuedResultText({ ...base, working: true, behindRefused: true }))
+    .toBe("子任务「查签名」的结果排在一条没发出的消息后面，重试或删除那条消息后交给 agent");
+  expect(queuedResultText({ ...base, limited: true, behindRefused: true }))
+    .toBe("子任务「查签名」的结果已返回，已达用量上限，重置后交给 agent");
+  expect(queuedResultText({ ...base, limited: true, machine: { name: "办公室 Mac", online: false } }))
+    .toBe("子任务「查签名」的结果已返回，办公室 Mac 离线，恢复连接后交给 agent");
+  // Unknown presence is not offline.
+  expect(queuedResultText({ ...base, machine: { name: "办公室 Mac", online: false, presenceUnknown: true } }))
+    .toBe("子任务「查签名」的结果已返回，正在交给 agent");
+  expect(queuedResultText({ limited: true, behindRefused: false, working: true, unknown: true }))
+    .toBe("子任务的结果已交给 agent，未收到确认，不会重复发送");
+});
+
+test("a blocked subtask says what it waits for", () => {
+  expect(subtaskStateText({ state: "blocked", blockedBy: ["tsk_a", "tsk_b"] })).toBe("等待 2 个前置任务");
+  expect(subtaskStateText({ state: "blocked", supersedes: "tsk_a.a1" })).toBe("等待上次尝试结束");
+  expect(subtaskStateText({ state: "blocked" })).toBe("等待前置任务");
+  expect(subtaskStateText({ state: "blocked_failed", blockedBy: ["tsk_a"] })).toBe("前置任务失败");
+  expect(subtaskStateText({ state: "something_new" as never })).toBe("状态未知");
 });

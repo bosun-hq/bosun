@@ -118,7 +118,9 @@ function record({ threadId, itemId, item: raw, ...position }: StoredRecord, writ
       ? { kind: "user", id: itemId, md }
       : { kind: "assistant", id: itemId, md, streaming: false };
   }
-  return { threadId, position: timelinePosition({ ...position, itemId }), item, seq: 0 };
+  const ts = stored.ts;
+  return { threadId, position: timelinePosition({ ...position, itemId }), item, seq: 0,
+    ...(typeof ts === "number" && Number.isFinite(ts) && ts > 0 && { ts }) };
 }
 
 export class CachedHistory {

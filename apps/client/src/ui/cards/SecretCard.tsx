@@ -17,6 +17,7 @@ import { Badge, Button, Icon, IconButton, ink, TaskCard, type Tone } from "../ki
 import { measured } from "../measure";
 import { Indicator, Origin } from "./parts";
 import { openExternalLink, parseWebUrl } from "../web-url";
+import { cardFocus } from "../waitingWalk";
 
 export const CHILD_SECRET_WAIT = "此子会话无法填写或拒绝密钥请求。";
 export const CHILD_SECRET_FAILED = "未能确认密钥请求的处理结果。";
@@ -265,6 +266,7 @@ export function SecretCard(props: { item: () => SecretItem; store: Store }) {
   return (
     <TaskCard
       testID={`secret:${id()}`}
+      focusRequest={st() === "waiting" && canResolve() ? cardFocus(s, id) : undefined}
       label={`需要密钥：${childBlocked() ? "无法在此回答" : look[st()].text}`}
       ring={st() === "waiting" && !historical() ? "info" : "neutral"}
       icon="key"

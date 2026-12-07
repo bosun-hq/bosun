@@ -11,7 +11,7 @@ import { SafeMarkdown } from "./SafeMarkdown";
 import { openMessageLink } from "./links";
 import type { Store } from "../store";
 import { targetOfflineNote, targetParts as parts, targetPlace as placeOf } from "../data/subtask-target";
-import { SUBTASK_STATE_LABEL } from "../data/subtask-copy";
+import { SUBTASK_STATE_LABEL, subtaskStateText } from "../data/subtask-copy";
 import { type PressEntry, type SubtaskControl, type TaskAction, taskActionProgress } from "../data/subtask-actions";
 import type { QuestionAnswer, SubtaskActivity, SubtaskContext, SubtaskItem, SubtaskState, ThreadId } from "../data/types";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion } from "../data/subtask-records";
@@ -344,9 +344,7 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
   };
   const badgeText = () => {
     const item = props.item();
-    if (item.state === "blocked" && blockers().length) return `等待 ${blockers().length} 个前置任务`;
-    if (item.state === "blocked" && item.supersedes) return "等待上次尝试结束";
-    return look().label;
+    return item.state === "blocked" ? subtaskStateText(item) : look().label;
   };
   const parentMachine = () => {
     const machineId = props.store.summary()?.location.machineId;

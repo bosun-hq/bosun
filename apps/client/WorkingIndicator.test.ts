@@ -119,6 +119,37 @@ test("the sent message shows at once as pending with the working row and stop; i
   } finally { f.restore(); }
 });
 
+test("the run's last progress follows what it shows: records, streamed text, and nothing once it ends", async () => {
+  const f = await fixture();
+  try {
+    const { store, source, emit } = f;
+    expect(store.quietRunSince()).toBeNull();
+    void store.submit("跑一下全量测试").catch(() => {});
+    source.sends[0]!.resolve();
+    await tick();
+    emit.item({ kind: "user", id: "msg_1", md: "跑一下全量测试", meta: "来自这台 Mac · 10:02" });
+    // No run yet: nothing can be quiet.
+    expect(store.quietRunSince()).toBeNull();
+    emit.turn("run_1");
+    const started = store.quietRunSince();
+    expect(started).not.toBeNull();
+    expect(started!).toBeLessThanOrEqual(Date.now());
+    await tick();
+    // A new record the timeline shows is progress.
+    emit.item({ kind: "assistant", id: "reply", md: "", streaming: true });
+    const recorded = store.quietRunSince();
+    expect(recorded!).toBeGreaterThan(started!);
+    await tick();
+    // So is streamed text.
+    emit.delta("reply", "我先看一下");
+    expect(store.quietRunSince()!).toBeGreaterThan(recorded!);
+    // The run ends: the line has nothing to say.
+    emit.item({ kind: "assistant", id: "reply", md: "我先看一下。", streaming: false });
+    emit.turn(null);
+    expect(store.quietRunSince()).toBeNull();
+  } finally { f.restore(); }
+});
+
 test("a reply that never records the id is still matched by its text, once", async () => {
   const fake = new FakeDataSource({ connectDelayMs: 0, tokensPerSecond: 200 });
   const store = createStore(fake);

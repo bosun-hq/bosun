@@ -9,7 +9,7 @@
 // row has the keyboard focus, and never signs. Rules for what takes part: src/data/approval-batch.ts.
 // The thread shows several waiting requests as one open card and a row each (approvalQueue.ts); 查看 opens the
 // request's card there. The two never share a decision: a row decides nothing, and this bar signs per request.
-import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { cleanup, computed, effect, platform, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import {
   approvalSummary, type BatchEntry, type BatchGroup, batchGroups, batchKey, batchOutcome, type BatchOutcome, batchSnapshot,
   failureReason, foldCommand, samePin, shortId,
@@ -25,6 +25,7 @@ import { ApprovalCommand } from "./ApprovalCommand";
 import { dwell } from "./approvalChoices";
 import { showApproval } from "./approvalQueue";
 import { Kbd } from "./parts";
+import { bindShortcut, shortcutHint } from "../shortcuts";
 
 type Snapshot = ReturnType<typeof batchSnapshot<BatchOwner>>;
 type Run = { key: string; ids: string[]; done: number };
@@ -364,18 +365,19 @@ export function ApprovalBatchBar(props: { store: Store; right?: Store; compact?:
     }
   };
 
-  // ⇧⌘⏎ opens the confirmation of the batch whose row has the focus, never signs, and does nothing when no batch
-  // has it. It is re-bound after the send shortcut's own binding (AppShell) so the newest binding for the chord is
-  // this one; a text field with focus keeps the key.
+  // ⇧⌘⏎ opens the confirmation of the batch whose row has the focus and never signs. It is bound only while a row of a
+  // batch has the focus, so with none focused the key is the send shortcut's (AppShell); while one has it, it is re-bound
+  // after the send shortcut's own binding so the newest binding for the chord is this one. A text field with focus keeps
+  // the key.
   effect(() => {
-    if (main.chatSettingsOpen() || !groups().length) return;
+    if (main.chatSettingsOpen() || !groups().length || !focusedGroup()) return;
     main.preferences.state();
-    return keymap.bind("mod+shift+enter", () => {
-      const group = focusedGroup();
+    return bindShortcut("approve-batch", () => {
+      const group = untracked(focusedGroup);
       if (group) open(group);
-    }, { when: "notEditing" });
+    });
   });
-  const hint = () => platform.os === "macos" || platform.os === "ios" ? "⇧⌘↵" : keymap.label("mod+shift+enter");
+  const hint = () => shortcutHint("approve-batch");
 
   return (
     <If when={groups().length > 0 || confirm() || run() || failure()}>

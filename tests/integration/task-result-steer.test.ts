@@ -43,7 +43,7 @@ async function busyParent(steer?: Steer) {
     target: f.machine.device, project: f.project.id, runtime: "codex", text: "fixture child",
   }, 1, new AbortController().signal);
   const { task, attempt } = JSON.parse(spawned.content[0]!.text) as { task: string; attempt: string };
-  return { f, bosund, store, thread, run, task, attempt, item: "itm_task_result_" + attempt, parent: () => parent! };
+  return { f, bosund, store, thread, run, task, attempt, item: "itm_task_result_" + attempt, parent: () => parent!, mcp: () => mcp! };
 }
 
 test("a Codex parent's running turn receives a finished child's result without waiting for the turn to end", async () => {
@@ -96,6 +96,32 @@ test("a result steer lost in transport is delivery-unknown and never sent again"
     await Bun.sleep(100);
     expect(parent().delivered.filter(message => message.item === item)).toEqual([]);
     expect(store.items(thread, "notice").filter(body => body.data.code === "task_result_delivered")).toEqual([]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("several results reach a running Codex turn one after another, each under its own claim", async () => {
+  const { f, bosund, store, thread, run, attempt, item, parent, mcp } = await busyParent();
+  try {
+    let call = 1;
+    const attempts = [attempt];
+    await until(() => bosund.subtasks.journal.resultDelivery(attempt) === "delivered", 3000, "first result delivered");
+    for (const text of ["second child", "third child"]) {
+      expect(bosund.threads.get(thread)?.activeRun).toBe(run);
+      const spawned = await mcp().call("spawn_task", {
+        target: f.machine.device, project: f.project.id, runtime: "codex", text,
+      }, ++call, new AbortController().signal);
+      attempts.push(JSON.parse(spawned.content[0]!.text).attempt);
+    }
+    await until(() => attempts.every(id => bosund.subtasks.journal.resultDelivery(id) === "delivered"), 3000, "every result delivered");
+    const items = attempts.map(id => store.item(thread, "itm_task_result_" + id)!);
+    for (const body of items) expect(body).toMatchObject({ status: "completed", run, data: { delivery: "steer", origin: "agent" } });
+    expect(items[0]!.item).toBe(item);
+    expect(parent().starts).toHaveLength(1);
+    expect(parent().delivered.filter(message => message.origin === "agent").map(message => message.item))
+      .toEqual(items.map(body => body.item));
+    expect(bosund.threads.get(thread)?.activeRun).toBe(run);
   } finally {
     await f.cleanup();
   }

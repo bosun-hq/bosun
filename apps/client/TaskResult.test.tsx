@@ -7,7 +7,8 @@ const TITLE = "定位 SignatureMismatch 的根因，给出最小修复 diff，�
 test("a queued subtask result is a quiet line without the user's queue actions", async () => {
   const app = await open("./testing/TaskResultApp.tsx", { platform: "macos", width: 960, height: 900, clock: {} });
   await app.waitFor("id:queued-result:1");
-  expect(app.texts()).toContain(`子任务「${TITLE}」的结果已返回，这一轮结束后交给 agent`);
+  // The thread's turn waits on an approval of its own, so the line says what the result waits for.
+  expect(app.texts()).toContain(`子任务「${TITLE}」的结果已返回，这一轮在等你批准，处理后交给 agent`);
   // The writer accepts no edit, cancel or promote for a result: none is offered.
   expect(app.shows("id:queued-promote:1")).toBe(false);
   expect(app.shows("id:queued-edit:1")).toBe(false);

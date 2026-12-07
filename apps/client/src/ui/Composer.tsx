@@ -21,6 +21,7 @@ import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
+import { compositionTracker } from "./ime";
 
 /** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
  * the input is empty, send otherwise (disabled while there is nothing to send). The two icons cross-fade
@@ -377,6 +378,7 @@ export function Composer(props: {
     limit: limitPlaceholder(s),
   });
   const shortcuts = { modEnter, modShiftEnter };
+  const composition = compositionTracker();
   if (!props.secondary) s.composerShortcut.main = shortcuts;
   const focusQueue = () => { s.composerShortcut.right = props.secondary ? shortcuts : undefined };
   const blurQueue = () => { if (s.composerShortcut.right === shortcuts) s.composerShortcut.right = undefined };
@@ -477,11 +479,11 @@ export function Composer(props: {
             onChange={({ value }) => menu.onChange(value)}
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
-            onCompositionChange={({ composing }) => menu.setComposing(composing)}
+            onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
             onPaste={(event) => void pasted(event.files)}
             onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
-            onBlur={() => { blurQueue(); menu.onBlur(); }}
+            onBlur={() => { blurQueue(); menu.onBlur(); composition(false); }}
             onContentSizeChange={({ size }) => height.set(Math.min(176, Math.max(44, size.height)))}
             class="text-sm leading-[22px] text-body placeholder:text-helper"
             style={{ height: height() }}

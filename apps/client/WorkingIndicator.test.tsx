@@ -90,6 +90,42 @@ test("after Send, before any token: the echo, the working line and stop; after t
   expect(app.shows("id:working")).toBe(false);
 });
 
+test("a run that shows nothing for five minutes says so in one quiet line, and the line goes with the next output", async () => {
+  const app = await start();
+  await app.type("id:composer", "跑一下全量测试");
+  await app.submit("id:composer");
+  await app.press("id:probe-accept");
+  await app.waitFor("id:working");
+  await app.wait(4 * 60_000 + 50_000);
+  expect(app.shows("id:quiet-run")).toBe(false);
+  await app.wait(10_000);
+  await app.waitFor("id:quiet-run >> text:已 5 分钟没有新的输出");
+  // It offers nothing: stop is the one it always was.
+  expect(app.shows("id:interrupt")).toBe(true);
+  await app.wait(60_000);
+  await app.waitFor("id:quiet-run >> text:已 6 分钟没有新的输出");
+  await app.press("id:probe-token");
+  await app.waitFor("id:quiet-run", { state: "gone" });
+  await app.press("id:probe-end");
+  await app.waitFor("id:interrupt", { state: "gone" });
+  await app.wait(6 * 60_000);
+  expect(app.shows("id:quiet-run")).toBe(false);
+});
+
+test("the phone shows the same quiet line", async () => {
+  const app = await open("./testing/WorkingApp.tsx", { platform: "ios", width: 390, height: 844, clock: {} });
+  await app.waitFor("id:thread:t-sync");
+  await app.press("id:thread:t-sync");
+  await app.waitFor("id:composer");
+  await app.type("id:composer", "跑一下全量测试");
+  await app.press("id:send");
+  await app.press("id:probe-accept");
+  await app.wait(5 * 60_000);
+  await app.waitFor("id:quiet-run >> text:已 5 分钟没有新的输出");
+  await app.press("id:probe-token");
+  await app.waitFor("id:quiet-run", { state: "gone" });
+});
+
 test("one slot: send or stop, never both; typing during a run flips stop to send and clearing flips back", async () => {
   const app = await start();
   const only = (shown: "send" | "interrupt") => {

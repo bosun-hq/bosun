@@ -160,6 +160,8 @@ function collabChildStatus(item: JsonObject, state?: JsonObject): ChildProgressS
 
 interface Dispatch {
   message: UserInput;
+  /** Further messages sent in the same `turn/start` input, each recorded under its own item. */
+  batch?: UserInput[];
   input: JsonObject[];
   delivery: "new" | "queue" | "steer";
   start?: Pick<Run, "id" | "trigger" | "resolveDone" | "resumes" | "account">;
@@ -193,6 +195,7 @@ interface PendingQuestion {
 class CodexAdapter implements RuntimeAdapter {
   readonly runtime = "codex" as const;
   readonly steerSemantics = "same_turn" as const;
+  readonly batchInput = true;
   readonly runtimeGen: string;
   private readonly now: () => number;
   private readonly newId: (prefix: string) => string;
@@ -533,13 +536,13 @@ class CodexAdapter implements RuntimeAdapter {
     return { ok: true as const, done };
   }
 
-  async startRun({ run, trigger, delivery, message, resumes, account, canDispatch, recoveredContext, settings }: StartRunInput): Promise<StartRunResult> {
+  async startRun({ run, trigger, delivery, message, batch, resumes, account, canDispatch, recoveredContext, settings }: StartRunInput): Promise<StartRunResult> {
     if (this.closed || this.closing) return { ok: false, code: "closed" };
     if (this.options.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.current || this.submitting) return { ok: false, code: "busy" };
     const { promise: done, resolve: resolveDone } = Promise.withResolvers<RunOutcome>();
     const start = { id: run, trigger, resolveDone, ...(resumes && { resumes }), account: this.account };
-    const submission = this.prepareDispatch(message, delivery, start, undefined, recoveredContext);
+    const submission = this.prepareDispatch(message, delivery, start, undefined, recoveredContext, batch);
     if (!submission) return { ok: false, code: "runtime_error", message: "Invalid or duplicate Codex input" };
     submission.settings = settings;
     let dispatchAttempted = false;
@@ -624,17 +627,24 @@ class CodexAdapter implements RuntimeAdapter {
     }
   }
 
-  private prepareDispatch(message: UserInput, delivery: Dispatch["delivery"], start?: Dispatch["start"], turn?: string, recoveredContext?: string): Dispatch | undefined {
-    if (!id(message.item) || !id(message.from) || /[\r\n\[\]]/.test(message.from)
-      || (message.origin !== "user" && message.origin !== "agent") || this.dispatches.has(message.item)) return;
-    const header = start?.resumes ? null : provenanceHeader(message, this.options.childThread ?? false);
-    const references = taskReferenceHint(message, !!(this.options.childThread && this.taskMcpHttp));
-    const text = [recoveredContext, header, message.text, attachmentPaths(message), references].filter(Boolean).join("\n");
-    const input = [
-      { type: "text", text, text_elements: [] },
-      ...(message.images ?? []).map(({ path }) => ({ type: "localImage", path })),
-    ];
-    return { message: structuredClone(message), input, delivery, ...(turn && { turn }), ...(start && { start }), ...(start?.resumes && { early: [] }) };
+  private prepareDispatch(message: UserInput, delivery: Dispatch["delivery"], start?: Dispatch["start"], turn?: string,
+    recoveredContext?: string, batch: readonly UserInput[] = []): Dispatch | undefined {
+    const messages = [message, ...batch];
+    if (new Set(messages.map(entry => entry.item)).size !== messages.length || messages.some(entry =>
+      !id(entry.item) || !id(entry.from) || /[\r\n\[\]]/.test(entry.from)
+      || (entry.origin !== "user" && entry.origin !== "agent") || this.dispatches.has(entry.item))) return;
+    // A batch is one native user message with one text part per Bosun message, in order.
+    const input = messages.flatMap((entry, index) => {
+      const header = start?.resumes ? null : provenanceHeader(entry, this.options.childThread ?? false);
+      const references = taskReferenceHint(entry, !!(this.options.childThread && this.taskMcpHttp));
+      const text = [index === 0 && recoveredContext, header, entry.text, attachmentPaths(entry), references].filter(Boolean).join("\n");
+      return [
+        { type: "text", text, text_elements: [] },
+        ...(entry.images ?? []).map(({ path }) => ({ type: "localImage", path })),
+      ];
+    });
+    return { message: structuredClone(message), input, delivery, ...(batch.length > 0 && { batch: structuredClone([...batch]) }),
+      ...(turn && { turn }), ...(start && { start }), ...(start?.resumes && { early: [] }) };
   }
 
   private async dispatch(submission: Dispatch, expectedTurn?: string, canDispatch?: StartRunInput["canDispatch"]): Promise<void> {
@@ -1799,12 +1809,14 @@ class CodexAdapter implements RuntimeAdapter {
     if (dispatch.start?.resumes || !dispatch.accepted || !dispatch.turn || (dispatch.emitted && dispatch.emittedNativeItem === dispatch.nativeItem)) return;
     // Emit promptly on acceptance. If Codex hasn't echoed the item yet, clientUserMessageId
     // remains the stable deduplication key and the native echo adds its item id.
-    const { message, delivery, turn, nativeItem } = dispatch;
-    this.record("user_message", message.item, "completed", {
-      text: message.text, origin: message.origin, from: message.from, delivery,
-      attachments: message.attachments ?? [], refs: message.refs ?? [],
-      ...(message.via ? { via: message.via } : {}),
-    }, this.native(turn, nativeItem));
+    const { message, batch, delivery, turn, nativeItem } = dispatch;
+    for (const entry of [message, ...batch ?? []]) {
+      this.record("user_message", entry.item, "completed", {
+        text: entry.text, origin: entry.origin, from: entry.from, delivery,
+        attachments: entry.attachments ?? [], refs: entry.refs ?? [],
+        ...(entry.via ? { via: entry.via } : {}),
+      }, this.native(turn, nativeItem));
+    }
     dispatch.emitted = true;
     if (nativeItem !== undefined) dispatch.emittedNativeItem = nativeItem;
   }

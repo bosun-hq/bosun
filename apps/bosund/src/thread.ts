@@ -144,6 +144,9 @@ export interface CommandContext {
 
 const PENDING_KINDS = ["approval_request", "question", "plan_review"] as const;
 const LIVE_RUN: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+/** Queued task results joined to one parent turn, at most this many and this much text. */
+const RESULT_BATCH_MAX = 8;
+const RESULT_BATCH_BYTES = 512 * 1024;
 const hasPriorTurnActivity = (session: NativeSession | null | undefined): boolean =>
   Boolean(session && (session.turns > 0 || session.lastSuccessAt !== undefined));
 
@@ -183,6 +186,8 @@ export class ThreadRuntime {
   private fetchingQueued = false;
   /** `run item` pairs whose automatic result steer the runtime definitely refused; they wait for the turn to end. */
   private readonly resultSteerRefused = new Set<string>();
+  /** Results queued behind a reply, by run: the run's end settles any claim their answer did not. */
+  private readonly queuedResults = new Map<string, { gen: string; items: string[] }>();
   private starting: Promise<StartRunResult> | undefined;
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private folderRetry: ReturnType<typeof setTimeout> | undefined;
@@ -329,6 +334,9 @@ export class ThreadRuntime {
         if (handoff) this.commitHandoff(handoff, () => this.commitReplacement());
         else if (this.replacement) this.commitReplacement();
         this.writer.atomic(() => this.recordTaskResultReceipt(adapter.runtimeGen, item, run));
+      },
+      awaitingBackground: () => {
+        if (!this.closed) void this.dispatchNext();
       },
       frame: (f: DeltaFrame) => {
         if (!this.outputRevoked) this.deps.frame(this.info.thread, { ...f });
@@ -589,7 +597,7 @@ export class ThreadRuntime {
           ...((failure === "provider_error" || failure === "runtime_unavailable") && { failedStart: true }) };
       }
       started(run, adapter.runtimeGen);
-      this.track(adapter, startedRun.done, input.item);
+      this.track(adapter, startedRun.done, [input.item]);
       this.locked = null;
       return { run, runtimeGen: adapter.runtimeGen, outcome: await startedRun.done };
     } catch {
@@ -2013,20 +2021,25 @@ export class ThreadRuntime {
   }
 
   /**
-   * Hand a claimed task result to the active turn instead of waiting for it to end. Only Codex joins a steered
-   * message to the running turn (`same_turn`); Claude would cut the reply short. The item is written as
-   * `dispatching` before the native call, so a crash leaves it delivery-unknown and the claim uncertain. A definite
-   * refusal returns it to the queue under the same claim, where the next run picks it up as before.
+   * Hand a claimed task result to the active turn instead of waiting for it to end. Codex joins a steered
+   * message to the running turn (`same_turn`). A Claude steer would cut the reply short, so Claude takes a result
+   * only once its reply has ended and the run stays open for native background work alone: the result is queued
+   * behind that reply, and the answer to it is the receipt. The item is written as `dispatching` before the native
+   * call, so a crash leaves it delivery-unknown and the claim uncertain. A definite refusal returns it to the
+   * queue under the same claim, where the next run picks it up as before.
    */
   private steerTaskResult(): void {
     const adapter = this.adapter;
     const run = adapter?.activeRunId;
-    if (!adapter || !run || adapter.runtime !== "codex" || adapter.isClosed || this.closed || this.locked !== null ||
+    const behind = adapter?.runtime === "claude" && adapter.awaitingBackground === true;
+    if (!adapter || !run || (adapter.runtime !== "codex" && !behind) || adapter.isClosed || this.closed || this.locked !== null ||
         this.fetchingQueued || this.limit.held || this.limit.waiting || !this.deps.canDispatch() ||
         this.deps.store.sessionReplacement(this.thread) || this.deps.scratchAvailable?.(true) === false ||
         (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot())) return;
     const gen = adapter.runtimeGen;
-    const base = this.pendingQueue().find(body => body.data.taskResultRuntimeGen === gen &&
+    const queue = this.pendingQueue();
+    // Behind a Claude reply the result starts the session's next turn, so it never passes a user's queued message.
+    const base = (behind ? queue.slice(0, 1) : queue).find(body => body.data.taskResultRuntimeGen === gen &&
       dispatchState(body) === undefined && !this.resultSteerRefused.has(run + " " + body.item));
     const attempt = base?.data.taskResultAttempt;
     if (!base || typeof attempt !== "string" || !this.deps.taskTools?.mayInject(attempt, this.taskDeliverySession())) return;
@@ -2041,14 +2054,18 @@ export class ThreadRuntime {
     void (async () => {
       let result: CommandResult;
       try {
-        result = await adapter.steer({ expectedRun: run, message,
+        result = await adapter.steer({ expectedRun: run, message, ...(behind && { behind }),
           ...(scratch && { canDispatch: () => scratch(true) || "unavailable" }),
         });
       } catch {
         result = { ok: false, code: "runtime_error", failure: { class: "transport_error", retryable: false, message: "Delivery unknown" } };
       }
       const current = this.deps.store.item(this.thread, item);
-      if (current?.status === "completed") {
+      if (current?.status === "completed" && behind && adapter.activeRunId === run) {
+        const queued = this.queuedResults.get(run) ?? { gen, items: [] };
+        queued.items.push(item);
+        this.queuedResults.set(run, queued);
+      } else if (current?.status === "completed") {
         // The receipt is recorded with the delivered item; this only settles a claim left without one.
         this.deps.taskTools?.nativeReceipt(this.thread, gen, item, "uncertain");
       } else if (current?.status === "running" && !result.ok && result.failure?.class !== "transport_error") {
@@ -2275,6 +2292,11 @@ export class ThreadRuntime {
       };
     };
     let replacement = reserved ?? (replace ? reserve(replace) : undefined);
+    // Task results queued back to back reach the parent in this one turn, in queue order. The batch is fixed
+    // when it is written as dispatching; a result queued later waits for a steer or the next run.
+    const batch = typeof resultGen === "string" && !ctx && !prepared && adapter?.batchInput && !replacement &&
+      !nativeFirstTurn && !store.runtimeHandoff(this.thread) ? this.resultBatch(base, resultGen) : [];
+    const items = [item, ...batch.map(body => body.item)];
     let retryClosed = false;
     let advanceAfterExpiry = false;
     let expiredBeforeStart = false;
@@ -2283,6 +2305,7 @@ export class ThreadRuntime {
     try {
       this.writer.atomic(() => {
         this.writer.write(attempt, ctx ? () => ctx.persist(handoff) : undefined);
+        for (const body of batch) this.writer.write(this.dispatching(body, run));
         if (replacement) store.setSessionReplacement(this.thread, replacement);
       }, true);
       const start = (target: RuntimeAdapter) => {
@@ -2310,6 +2333,7 @@ export class ThreadRuntime {
         startAttempted = true;
         return this.startRun(target, {
           run, trigger: delivery === "new" ? "user" : "queue", delivery, message: input,
+          ...(batch.length > 0 && { batch: batch.map(toInput) }),
           ...(settings && { settings }), ...(requireNativeReceipt && { requireNativeReceipt }),
           ...(recoveredContext && { recoveredContext }),
           ...(importAuthority && { canDispatch: canDispatchImport }),
@@ -2353,18 +2377,30 @@ export class ThreadRuntime {
       const current = store.item(this.thread, item)!;
       const pendingClaudeReceipt = res?.ok && adapter?.runtime === "claude" && typeof resultGen === "string" ? resultGen : undefined;
       if (res?.ok && adapter) {
-        this.track(adapter, res.done, item, pendingClaudeReceipt);
+        this.track(adapter, res.done, items, pendingClaudeReceipt);
         this.retain(prepared, run);
       }
       if (current.status === "completed") {
         if (typeof resultGen === "string" && !pendingClaudeReceipt) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, "uncertain");
+        if (typeof resultGen === "string") for (const body of batch) {
+          const joined = store.item(this.thread, body.item);
+          // The runtime records every message of a batch with the first; one it did not is delivery-unknown.
+          if (joined?.status === "running") {
+            this.markUnknown(joined, run, () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, body.item, "uncertain"));
+          } else if (!pendingClaudeReceipt) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, body.item, "uncertain");
+        }
         settle(accepted)?.();
         return accepted;
       }
       if (typeof resultGen === "string") {
         const refused = res !== null && !res.ok && res.failure?.class !== "transport_error";
-        this.writer.write({ ...current, status: "cancelled", ts: this.deps.now() },
-          () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, refused ? "refused" : "uncertain"));
+        this.writer.atomic(() => {
+          for (const body of [current, ...batch.map(joined => store.item(this.thread, joined.item))]) {
+            if (body?.status !== "running") continue;
+            this.writer.write({ ...body, status: "cancelled", ts: this.deps.now() },
+              () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, body.item, refused ? "refused" : "uncertain"));
+          }
+        });
         retryClosed = true;
         return null;
       }
@@ -2450,6 +2486,28 @@ export class ThreadRuntime {
     }
   }
 
+  /**
+   * The task results queued directly behind `head` that may join its turn: same runtime generation, still claimed
+   * for this session, never dispatched, not expired, text only. The batch stops at the first message that does
+   * not qualify, so a user's queued message keeps its place and is never joined to results.
+   */
+  private resultBatch(head: RecordBody, gen: string): RecordBody[] {
+    const batch: RecordBody[] = [];
+    let bytes = Buffer.byteLength(String(head.data.text ?? ""));
+    const now = this.deps.now();
+    for (const body of this.pendingQueue().filter(body => queuePosition(body) > queuePosition(head))) {
+      const attempt = body.data.taskResultAttempt;
+      bytes += Buffer.byteLength(String(body.data.text ?? ""));
+      if (batch.length + 1 >= RESULT_BATCH_MAX || bytes > RESULT_BATCH_BYTES || body.data.taskResultRuntimeGen !== gen ||
+          typeof attempt !== "string" || dispatchState(body) !== undefined || body.data.taskFollowUp === true ||
+          toInput(body).attachments?.length || isSendNotAfterExpired(readSendNotAfter(body.data), now) ||
+          !this.deps.taskTools?.mayInject(attempt, this.taskDeliverySession())) break;
+      try { this.checkMessageSize(body); } catch { break; }
+      batch.push(body);
+    }
+    return batch;
+  }
+
   private rememberResumeRejection(item: string, requestedModel: string | null): SessionFailure | undefined {
     const binding = this.binding;
     const model = requestedModel ?? this.adapter?.route?.model;
@@ -2496,7 +2554,7 @@ export class ThreadRuntime {
     this.deps.log(`delivery unknown thread=${this.thread} item=${body.item}`);
   }
 
-  private track(adapter: RuntimeAdapter, done: Promise<RunOutcome>, item?: string, resultGen?: string): void {
+  private track(adapter: RuntimeAdapter, done: Promise<RunOutcome>, items: readonly string[] = [], resultGen?: string): void {
     const run = adapter.activeRunId;
     if (run) this.doneByRun.set(run, done);
     this.taskEndpoint?.refresh();
@@ -2508,7 +2566,10 @@ export class ThreadRuntime {
       }, this.deps.heartbeatMs);
     }
     void done.then((outcome) => {
-      if (resultGen && item) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, "uncertain");
+      if (resultGen) for (const item of items) this.deps.taskTools?.nativeReceipt(this.thread, resultGen, item, "uncertain");
+      const queued = this.queuedResults.get(outcome.run);
+      this.queuedResults.delete(outcome.run);
+      for (const item of queued?.items ?? []) this.deps.taskTools?.nativeReceipt(this.thread, queued!.gen, item, "uncertain");
       if (run) this.doneByRun.delete(run);
       this.interruptedRecallRuns.delete(outcome.run);
       this.mcpSession?.cancel(outcome.run);
@@ -2516,8 +2577,10 @@ export class ThreadRuntime {
       clearInterval(this.heartbeat);
       this.heartbeat = undefined;
       if (this.outputRevoked || this.deps.canWrite?.() === false) return;
-      const msg = item ? this.deps.store.item(this.thread, item) : null;
-      if (msg && msg.status === "running" && this.locked !== item) this.markUnknown(msg);
+      for (const item of items) {
+        const msg = this.deps.store.item(this.thread, item);
+        if (msg && msg.status === "running" && this.locked !== item) this.markUnknown(msg);
+      }
       this.deps.taskRun?.(outcome.run, adapter.runtimeGen, outcome);
       this.deps.workspaceRun?.();
       this.deps.log(`run ended thread=${this.thread} run=${outcome.run} status=${outcome.status}`);

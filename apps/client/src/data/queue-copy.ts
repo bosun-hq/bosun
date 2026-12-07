@@ -1,5 +1,8 @@
 // What the queue says when the machine refuses an action on a queued message (`queue_edit`, protocol §5.4). The writer's reason
-// names what went wrong; an unknown reason keeps the action's plain "失败，请重试".
+// names what went wrong; an unknown reason keeps the action's plain "失败，请重试". Also what a subtask result waiting in the
+// queue says it waits for.
+import { waitingLabel } from "./pending-approvals";
+import type { WaitingKind } from "./types";
 
 export type QueueAction = "promote" | "edit" | "cancel";
 
@@ -31,4 +34,35 @@ export function queueActionError(action: QueueAction, error: unknown): string {
   const text = reason !== undefined && Object.hasOwn(byReason, reason) ? byReason[reason] : undefined;
   if (typeof text === "string") return text;
   return text?.[action] ?? fallback[action];
+}
+
+/** What the thread shows about a subtask result that waits in its queue. */
+export type QueuedResultWait = {
+  /** The subtask card's title, when the thread has it. */
+  title?: string;
+  /** Handed over without a confirmed receipt: never sent again. */
+  unknown?: boolean;
+  /** The thread's machine, when the directory knows it. */
+  machine?: { name: string; online: boolean; presenceUnknown?: boolean } | null;
+  /** The thread is paused at a usage limit. */
+  limited: boolean;
+  /** A message ahead of it in the queue was refused and holds the queue. */
+  behindRefused: boolean;
+  /** A run is active. */
+  working: boolean;
+  /** What the active run waits for from you, if anything. */
+  waiting?: WaitingKind;
+};
+
+/** One line for a waiting subtask result: what will happen to it, and what it waits for when the thread shows why. */
+export function queuedResultText(wait: QueuedResultWait): string {
+  const who = wait.title ? `子任务「${wait.title}」` : "子任务";
+  if (wait.unknown) return `${who}的结果已交给 agent，未收到确认，不会重复发送`;
+  const machine = wait.machine;
+  if (machine && !machine.online && machine.presenceUnknown !== true) return `${who}的结果已返回，${machine.name} 离线，恢复连接后交给 agent`;
+  if (wait.limited) return `${who}的结果已返回，已达用量上限，重置后交给 agent`;
+  if (wait.behindRefused) return `${who}的结果排在一条没发出的消息后面，重试或删除那条消息后交给 agent`;
+  if (!wait.working) return `${who}的结果已返回，正在交给 agent`;
+  return wait.waiting ? `${who}的结果已返回，这一轮在等你${waitingLabel[wait.waiting]}，处理后交给 agent`
+    : `${who}的结果已返回，这一轮结束后交给 agent`;
 }

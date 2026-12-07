@@ -4,7 +4,7 @@
 // marks the rows in view, and an orange dot follows a prompt that has something waiting after it.
 // Hover shows who / where / when, the first two lines and the references; a click jumps there and
 // highlights the message for a moment. ⌥↑ / ⌥↓ move between prompts.
-import { computed, effect, keymap, type ListRef, signal, Text, View } from "nsh";
+import { computed, effect, type ListRef, signal, Text, View } from "nsh";
 import { Tooltip } from "nsh/base";
 import { splitRefs } from "../data/messageText";
 import type { TimelineItem } from "../data/types";
@@ -12,6 +12,7 @@ import type { Store } from "../store";
 import { Chip } from "./kit";
 import { measured } from "./measure";
 import { targetWho } from "../data/subtask-target";
+import { bindShortcut } from "./shortcuts";
 
 /** The timeline column's width (808pt, centred); the rail lives in the gutter left of it. */
 export const COLUMN_WIDTH = 808;
@@ -146,8 +147,9 @@ export function PromptNav(props: { store: Store; list: () => ListRef | undefined
   effect(() => {
     if (s.chatSettingsOpen()) return;
     const when = composerEmpty() ? "always" : undefined;
-    const unbind = keymap.bind({ "alt+up": up, "alt+down": down }, when ? { when } : undefined);
-    return unbind;
+    const unbindUp = bindShortcut("prompt-previous", up, { when: when ?? "default" });
+    const unbindDown = bindShortcut("prompt-next", down, { when: when ?? "default" });
+    return () => { unbindUp(); unbindDown(); };
   });
 
   return (

@@ -1,5 +1,5 @@
 // The app's window content, over the store of the source the entry opened. It never builds a source of its own.
-import { announce, batch, cleanup, effect, keymap, lifecycle, platform, signal, Text, untracked, View } from "nsh";
+import { announce, batch, cleanup, effect, lifecycle, platform, signal, Text, untracked, View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { pointerWatch } from "./ui/decisionGuard";
 import type { ProjectSource } from "./data/projects";
@@ -17,6 +17,7 @@ import type { LocalService } from "./ui/local-service/service";
 import type { SettingsAccount } from "./ui/settings/AccountPage";
 import { DiffReview } from "./ui/DiffReview";
 import { closePolicy } from "./ui/closePolicy";
+import { bindShortcut } from "./ui/shortcuts";
 import { modalHeld } from "./ui/modalGuard";
 import { Button } from "./ui/kit";
 import { MediaLayer } from "./ui/media/MediaLayer";
@@ -84,10 +85,10 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   const addProject = () => newProject.set(true);
   const closeNewProject = () => { newProjectClosedAt = Date.now(); newProject.set(false); };
   // Esc closes the dialog first; the same press must not also close Settings behind it.
-  effect(() => { if (settings()) return keymap.bind("escape", () => { if (!newProject() && Date.now() - newProjectClosedAt > 100) closeSettings(); }, { when: "always" }); });
+  effect(() => { if (settings()) return bindShortcut("dismiss", () => { if (!newProject() && Date.now() - newProjectClosedAt > 100) closeSettings(); }); });
   // A folder pick in flight keeps the dialog: its result must land where the person can read it.
   let newProjectBusy = false;
-  effect(() => { if (newProject()) return keymap.bind("escape", () => { if (closePolicy({ dirty: false, via: "escape", busy: newProjectBusy }) === "close") closeNewProject(); }, { when: "always" }); });
+  effect(() => { if (newProject()) return bindShortcut("dismiss", () => { if (closePolicy({ dirty: false, via: "escape", busy: newProjectBusy }) === "close") closeNewProject(); }); });
   cleanup(() => store.chatSettingsOpen.set(false));
   void store.split.restore();
   const right = createStore(store.source, store.editors, store);
@@ -172,35 +173,38 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
     // While the panel fills the main area the thread's composer is out of sight: ⌘↵ never sends its draft.
     return expanded() ? store.composerShortcut.right : store.composerShortcut.right ?? store.composerShortcut.main;
   };
-  keymap.bind("mod+b", () => store.sidebarOpen.update(open => !open), { when: "always" });
-  keymap.bind("mod+,", () => showSettings(settings() ? null : "chat"), { when: "always" });
-  keymap.bind("mod+enter", () => activeComposer()?.modEnter(), { when: "always" });
+  bindShortcut("sidebar", () => store.sidebarOpen.update(open => !open));
+  bindShortcut("settings", () => showSettings(settings() ? null : "chat"));
+  // ⌘↵ is the send key with ⌘↵ chosen and the other way of sending without it (data/shortcuts.ts): one binding, made once,
+  // and the composer's `modEnter` decides which by the preference. Bound once so it stays older than the new-thread page's own.
+  bindShortcut("send", () => activeComposer()?.modEnter(), { prefs: { commandEnter: true } });
   effect(() => {
     if (platform.desktop && store.preferences.state().value.device.sendShortcut === "command_enter") {
-      return keymap.bind("mod+shift+enter", () => activeComposer()?.modShiftEnter(), { when: "always" });
+      return bindShortcut("alternate-send", () => activeComposer()?.modShiftEnter(), { prefs: { commandEnter: true } });
     }
   });
-  keymap.bind("mod+f", () => {
+  bindShortcut("find", () => {
     if (store.chatSettingsOpen() || store.screen() !== "thread") return;
     // The find bar belongs to the thread column: bring it back before opening it.
     store.split.restoreMain();
     store.search.set("");
     store.searchOpen.set(false);
     store.findOpen.update(open => !open);
-  }, { when: "always" });
-  keymap.bind("mod+\\", () => {
+  });
+  bindShortcut("split", () => {
     if (!store.chatSettingsOpen() && store.view() === "thread") store.split.toggle();
-  }, { when: "always" });
+  });
   // ⌘J toggles the bottom terminal, like the top-bar button; nothing else opens it.
-  keymap.bind("mod+j", () => {
+  bindShortcut("terminal", () => {
     if (!store.chatSettingsOpen() && store.screen() === "thread" && platform.os !== "ios") {
       // The bottom panel sits under the thread column: bring the column back first.
       store.split.restoreMain();
       store.toggleTerminal();
     }
-  }, { when: "always" });
+  });
+  // ⌘W closes the right pane while it is open and does nothing else here: it never stops a run, archives or deletes.
   effect(() => {
-    if (open() && !store.chatSettingsOpen()) return keymap.bind("mod+w", () => store.split.close(), { when: "always" });
+    if (open() && !store.chatSettingsOpen()) return bindShortcut("close-split", () => store.split.close());
   });
 
   return (

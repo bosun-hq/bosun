@@ -84,6 +84,8 @@ export interface AdapterSink {
   nativeThread?(id: string): void;
   /** Native evidence that the runtime consumed this exact starting user message. */
   nativeMessageAccepted?(run: string, item: string): void;
+  /** The active run's model reply ended and only native background work keeps the run open (`awaitingBackground`). */
+  awaitingBackground?(run: string): void;
   quota?(snapshot: QuotaSnapshot): void;
   claudeUsageAccount?(binding: ClaudeUsageAccount): void;
 }
@@ -149,6 +151,12 @@ export interface StartRunInput {
   requireNativeReceipt?: boolean;
   delivery: Extract<Delivery, "new" | "queue">;
   message: UserInput;
+  /**
+   * Further queued messages the runtime receives in the same turn, after `message` and in this order. Each keeps
+   * its own `user_message` record and the same delivery evidence as `message`. Only sent to an adapter with
+   * `batchInput`.
+   */
+  batch?: readonly UserInput[];
 }
 
 export interface SteerInput {
@@ -156,6 +164,11 @@ export interface SteerInput {
   expectedRun: string;
   message: UserInput;
   canDispatch?: StartRunInput["canDispatch"];
+  /**
+   * Queue the message behind the model's current reply instead of interrupting it. Used while the run is
+   * `awaitingBackground`, where an interrupt would also stop that background work.
+   */
+  behind?: boolean;
 }
 
 export function dispatchRefusal(check: StartRunInput["canDispatch"]): "closed" | "unavailable" | undefined {
@@ -286,6 +299,13 @@ export interface RuntimeAdapter {
   terminateEnrollment?(): Promise<void>;
   /** `done` settles once, after the terminal `run` record. */
   startRun(input: StartRunInput): Promise<StartRunResult>;
+  /** Accepts `StartRunInput.batch`: several queued messages delivered as one native turn. */
+  readonly batchInput?: boolean;
+  /**
+   * The active run's model reply has ended, but the runtime keeps the run open until native background work
+   * (an agent or a workflow) finishes. A message steered `behind` reaches the session without stopping it.
+   */
+  readonly awaitingBackground?: boolean;
   readonly route?: RuntimeRoute;
   /** Writer-local namespace, for example an isolated native state directory. */
   readonly nativeStateKey?: string | undefined;

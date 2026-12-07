@@ -343,6 +343,14 @@ instance per live data source. Signing and encryption secrets stay in native cre
 
 ## Behaviour
 
+- **Keyboard shortcuts**: every app-level key is one entry of `src/data/shortcuts.ts` (label, chord, where it applies,
+  whether it fires in a text field, whether it repeats). Views bind through `ui/shortcuts.ts`, and 设置 › 通用, the ⌘K
+  command rows and the hints in labels read the same entries, so a key shown anywhere is the key bound. Keys of a popup
+  (a menu's arrows, Return, Tab, Esc) stay in the popup and are declared beside the actions, so `bun test
+  tests/client-shortcuts` finds two keys that can be live together. Esc closes one layer per press; nothing that sends,
+  answers, approves or closes runs while an input method is composing; no action repeats while its key is held. ⇧⌘A
+  (Ctrl+Shift+A) opens the next item waiting for you (approvals and questions, then plans, then the rest, oldest first)
+  and focuses its card without deciding anything.
 - **Sidebar** (Main.dc.html, canvas v31): 272pt with a right hairline. Below the window-controls
   row sits the brand row (logo, Bosun, 机器与设备 / 用量 / 设置; 用量 gets an orange dot when a
   limit is below 15 %), then 新线程 ⌘N and search ⌘K. One tree follows: 等你处理 (approvals and

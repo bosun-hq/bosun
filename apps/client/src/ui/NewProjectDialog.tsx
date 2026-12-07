@@ -15,6 +15,7 @@ import { addErrorText, offlineText, type Picker } from "../projects/picker";
 import { closePolicy } from "./closePolicy";
 import { Button, Icon } from "./kit";
 import { MachineFilter, Tile } from "./ProjectPicker";
+import { compositionTracker, imeComposing } from "./ime";
 
 function Candidate(props: { picker: Picker; row: CandidateRow; machine: Machine | null; selected: boolean; onHover: () => void; onControlFocus: (focused: boolean) => void }) {
   const p = props.picker;
@@ -110,10 +111,13 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
     batch(() => { machineId.set(id); highlight.set(0); folder.set(null); });
     probeLocal();
   };
+  const composition = compositionTracker();
   cleanup(keymap.bind({
     up: () => highlight.set(moveHighlight(highlight(), -1, flat().length)),
     down: () => highlight.set(moveHighlight(highlight(), 1, flat().length)),
     enter: () => {
+      // The Return that ends a composition in the search field belongs to the input method.
+      if (imeComposing()) return;
       const target = enterTarget({ choosing: choosing(), controlFocused: controlFocused(), highlighted: current()?.found ?? null, machines: props.machines });
       if (target) void p?.addNew(target);
     },
@@ -142,7 +146,8 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
           <View class="mt-2 h-[44px] flex-row items-center gap-3 border-y border-hairline px-4">
             <View class="shrink-0"><Icon name="search" size={16} color={token("helper")} /></View>
             <Input testID="new-project-search" accessibilityLabel="搜索项目" placeholder="搜索项目、路径或机器" autoFocus autoCorrect={false}
-              value={query()} onChange={({ value }) => setQuery(value)} class="min-w-0 flex-1 text-base text-body placeholder:text-helper" />
+              value={query()} onChange={({ value }) => setQuery(value)} class="min-w-0 flex-1 text-base text-body placeholder:text-helper"
+              onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)} />
           </View>
           <If when={props.machines.length > 1}>
             <View class="px-4 pb-1 pt-3"><MachineFilter value={machineId} onSelect={setMachine} machines={props.machines} /></View>

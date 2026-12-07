@@ -5,12 +5,13 @@ import type { Store } from "../store";
 import { isImported } from "../data/t3";
 import { IconButton } from "./kit";
 import { ThreadMenu } from "./ThreadMenu";
+import { shortcutHint } from "./shortcuts";
 
 export function WindowNav(props: { store: Store; brand?: boolean; onBack?: () => void }) {
   const s = props.store;
   return <View desktop={{ windowDrag: true }} class="h-12 flex-row items-center gap-1"
     style={{ paddingLeft: platform.os === "macos" ? Math.max(80, titleBar().left + 8) : 8 }}>
-    <IconButton testID="toggle-sidebar" icon="panelLeft" label={s.sidebarOpen() ? "隐藏侧边栏 ⌘B" : "显示侧边栏 ⌘B"}
+    <IconButton testID="toggle-sidebar" icon="panelLeft" label={`${s.sidebarOpen() ? "隐藏侧边栏" : "显示侧边栏"} ${shortcutHint("sidebar")}`}
       toggle pressed={s.sidebarOpen()} onPress={() => s.sidebarOpen.update(value => !value)} />
     <If when={props.brand}><>
       <Text class="ml-2 shrink-0 text-[15px] font-semibold leading-5 text-title">Bosun</Text>
@@ -60,7 +61,7 @@ export function ChromeBar(props: { store: Store; children?: JSX.Element; onBack?
         <IconButton testID="toggle-terminal" icon="panelBottom" label="底部面板" toggle pressed={thread() && s.terminalOpen()}
           disabled={!thread() || s.readOnly()} onPress={() => batch(() => { s.split.restoreMain(); s.toggleTerminal(); })} />
       </If>
-      <IconButton testID="toggle-split" icon="panelRight" label={"右侧面板 ⌘\\"} toggle pressed={thread() && s.split.layout().open}
+      <IconButton testID="toggle-split" icon="panelRight" label={`右侧面板 ${shortcutHint("split")}`} toggle pressed={thread() && s.split.layout().open}
         disabled={!thread()} onPress={s.split.toggle} />
     </View></If>
   </View>;

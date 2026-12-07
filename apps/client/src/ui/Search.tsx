@@ -9,6 +9,8 @@ import {
   messageKey, moveSelection, paletteSections, type PaletteCommandId, type PaletteRow, type PaletteState, selectableKeys, settleSelection,
 } from "../data/command-palette";
 import { Icon, IconButton, ink } from "./kit";
+import { compositionTracker } from "./ime";
+import { goToNextWaiting } from "./waitingWalk";
 
 const RESULT_LIMIT = 50;
 
@@ -93,6 +95,7 @@ export function ThreadFind(props: { store: Store }) {
   const s = props.store;
   const query = signal("");
   const search = useMessageSearch(s, query, s.selectedId);
+  const composition = compositionTracker();
   const move = (direction: -1 | 1) => {
     const results = search.hits();
     const index = results.findIndex((result) => result.itemId === s.match()?.itemId);
@@ -105,7 +108,8 @@ export function ThreadFind(props: { store: Store }) {
         <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
         <Input testID="thread-find" accessibilityLabel="在线程中查找" placeholder="在线程中查找"
           class="min-w-0 flex-1 text-sm text-body" autoFocus autoCorrect={false}
-          value={query()} onChange={({ value }) => query.set(value)} onSubmit={() => move(1)} />
+          value={query()} onChange={({ value }) => query.set(value)} onSubmit={() => move(1)}
+          onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)} />
         <View class="shrink-0"><IconButton icon="chevronLeft" label="上一条匹配" onPress={() => move(-1)} /></View>
         <View class="shrink-0"><IconButton icon="chevronRight" label="下一条匹配" onPress={() => move(1)} /></View>
         <View class="shrink-0"><IconButton icon="x" label="关闭查找" onPress={() => s.findOpen.set(false)} /></View>
@@ -194,11 +198,8 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
   });
   const command = (id: PaletteCommandId) => {
     switch (id) {
-      case "next-waiting": {
-        const first = s.waiting()[0];
-        if (first) void (first.key === first.threadId ? s.select(first.threadId) : s.openSubtaskTab(first.threadId, first.key));
-        return;
-      }
+      // The same walk as its key: the next waiting item in order, focused, never decided (ui/waitingWalk.ts).
+      case "next-waiting": return goToNextWaiting(s);
       case "new-thread": return host.onNewThread ? host.onNewThread() : s.view.set("new");
       case "tasks": return s.view.set("tasks");
       case "machines": return host.onMachines ? host.onMachines() : s.openMachines();

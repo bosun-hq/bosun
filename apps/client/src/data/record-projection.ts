@@ -982,8 +982,10 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       // A synthetic stream ending or a snapshot seed is not a completed live reply.
       const replyCompleted = !row.seed && row.item.kind === "assistant_message" && row.item.status === "completed" &&
         !isSubagentRecord(row.item);
+      const ts = row.item.ts;
       this.emit({ type: "item", threadId: id, position: timelinePosition(row), item,
-        seq: state.rev, ...(replyCompleted && { replyCompleted: true }) });
+        seq: state.rev, ...(replyCompleted && { replyCompleted: true }),
+        ...(typeof ts === "number" && Number.isFinite(ts) && ts > 0 && { ts }) });
     }
     const run = this.run(state);
     if (!run) this.endStream(state);

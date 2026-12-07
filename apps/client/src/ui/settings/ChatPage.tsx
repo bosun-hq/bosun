@@ -3,10 +3,13 @@ import type { Store } from "../../store";
 import type { WindowTitlePreference } from "../../windowTitle";
 import { UsageLimitSettings } from "../limits/Settings";
 import { Choice, Section, SettingRow, Toggle } from "./parts";
+import { shortcutHint, shortcutKeys } from "../shortcuts";
 
 export function ChatPage(props: { store: Store; windowTitle?: WindowTitlePreference }) {
   const { state, actions } = props.store.preferences;
   const device = () => state().value.device;
+  /** The sending keys of the chosen send shortcut, as the registry binds them. */
+  const sending = () => ({ commandEnter: device().sendShortcut === "command_enter" });
   const account = () => state().value.account;
   const deviceDisabled = () => !state().ready.device || state().busy.device;
   const accountDisabled = () => !actions?.hasAccount || !state().ready.account || state().busy.account;
@@ -17,9 +20,9 @@ export function ChatPage(props: { store: Store; windowTitle?: WindowTitlePrefere
     </If>
     <Section title="输入框">
       <If when={platform.desktop}>
-        <SettingRow label="发送快捷键" detail={device().sendShortcut === "command_enter" ? "⌘↵ 发送，↵ 换行" : "↵ 发送，⇧↵ 换行"}>
+        <SettingRow label="发送快捷键" detail={`${shortcutHint("send", sending())} 发送，${shortcutHint("newline", sending())} 换行`}>
           <Choice id="chat-setting:sendShortcut" label="发送快捷键" value={device().sendShortcut} disabled={deviceDisabled()}
-            options={[{ value: "enter", label: "Enter 发送" }, { value: "command_enter", label: "⌘ Enter 发送" }]}
+            options={[{ value: "enter", label: "Enter 发送" }, { value: "command_enter", label: `${shortcutKeys("send", { commandEnter: true })} 发送` }]}
             onChange={sendShortcut => void actions?.setDevice({ sendShortcut })} />
         </SettingRow>
       </If>
@@ -29,7 +32,7 @@ export function ChatPage(props: { store: Store; windowTitle?: WindowTitlePrefere
       </SettingRow>
     </Section>
     <Section title="回复生成中再发消息">
-      <SettingRow label="默认行为" detail={`插话会让当前回复立刻参考新消息；排队会等这轮结束再发。按 ${device().sendShortcut === "command_enter" ? "⇧⌘↵" : "⌘↵"} 对单条消息用另一种。`}>
+      <SettingRow label="默认行为" detail={`插话会让当前回复立刻参考新消息；排队会等这轮结束再发。按 ${shortcutHint("alternate-send", sending())} 对单条消息用另一种。`}>
         <Choice id="chat-setting:duringRun" label="默认行为" value={account().duringRun} disabled={accountDisabled()}
           options={[{ value: "steer", label: "插话" }, { value: "queue", label: "排队" }]}
           onChange={duringRun => void actions?.setAccount({ duringRun })} />

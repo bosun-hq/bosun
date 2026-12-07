@@ -291,8 +291,9 @@ interface RunState {
   trigger: StartRunInput["trigger"];
   /** uuids of pushed user messages the runtime has not answered with a `result` yet. */
   unanswered: string[];
-  firstMessageReceipt?: { uuid: string; item: string };
-  strict?: { body?: RecordBody; acknowledge(accepted: boolean): void; confirmed: boolean; resumed: boolean };
+  /** The first pushed message and the item ids it carries (several when a batch shares one native message). */
+  firstMessageReceipt?: { uuid: string; items: readonly string[] };
+  strict?: { bodies?: RecordBody[]; acknowledge(accepted: boolean): void; confirmed: boolean; resumed: boolean };
   sessionFailure?: SessionFailure;
   ambiguousResumeRejection?: true;
   /** Input closed or interrupt requested: steers are `stale_run` from here on. */
@@ -320,6 +321,12 @@ interface RunState {
   nativePlanChecks: Set<string>;
   tasks: Map<string, string>;
   backgroundKinds: Map<string, "Background command" | "Monitor">;
+  /** Live native background work other than shells and monitors (agents, workflows), from the latest level signal. */
+  backgroundWork: Set<string>;
+  /** Stop reason of the latest main-thread model message; cleared when the next one starts. */
+  modelStop?: string;
+  /** Messages queued behind a reply, by native uuid: their receipt is the result that answers them. */
+  queuedReceipts: Map<string, string>;
   /** New inner records written per subagent item (the 500 cap). */
   inner: Map<string, number>;
   declined: Set<string>;
@@ -332,6 +339,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
   private readonly orchestration = taskGuidance();
   readonly runtime = "claude" as const;
   readonly steerSemantics = "truncate_reply" as const;
+  readonly batchInput = true;
   readonly runtimeGen: string;
 
   private readonly sink: AdapterSink;
@@ -396,6 +404,21 @@ export class ClaudeAdapter implements RuntimeAdapter {
 
   get activeRunId(): string | null {
     return this.current && !this.current.finished ? this.current.id : this.adopted?.run ?? null;
+  }
+
+  /**
+   * Claude Code writes a turn's result only once background agents and workflows have finished, so the run
+   * stays open after the model's reply ended. A background shell does not hold the result.
+   */
+  get awaitingBackground(): boolean {
+    const r = this.current;
+    return !!r && !r.finished && !r.ending && !r.interruptRequested && r.backgroundWork.size > 0 &&
+      (r.modelStop === "end_turn" || r.modelStop === "stop_sequence") &&
+      ![...this.pending.values()].some(p => p.run === r);
+  }
+
+  private noteAwaitingBackground(r: RunState, before: boolean): void {
+    if (!before && this.current === r && this.awaitingBackground) this.sink.awaitingBackground?.(r.id);
   }
 
   get route() {
@@ -476,7 +499,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
           claudeStateHome(claudeLaunchEnv(this.config.env ?? process.env, this.config.launchPolicy)));
       if (occupied) return { ok: false, code: "busy", message: "Close this session in the terminal before resuming it in Bosun" };
     }
-    const images = await this.readImages(input.message);
+    const images = await this.readImages(input.message, ...(input.batch ?? []));
     if (!images.ok) return images;
     // Re-check after the await: another start or close may have won.
     if (this.closed) return { ok: false, code: "closed" };
@@ -541,6 +564,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       tools: new Map(),
       tasks: new Map(),
       backgroundKinds: new Map(),
+      backgroundWork: new Set(),
+      queuedReceipts: new Map(),
       inner: new Map(),
       declined: new Set(),
       pendingUploads: [],
@@ -576,7 +601,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       }
     }
     this.current = r;
-    this.deliver(r, input.message, images.blocks, input.delivery, undefined);
+    this.deliver(r, input.message, images.blocks, input.delivery, undefined, input.batch);
     if (!continuation && !strict) this.writeRun(r, "running", {});
     try {
       r.query ??= this.queryFn({ prompt: r.input, options: this.options(r) });
@@ -621,12 +646,13 @@ export class ClaudeAdapter implements RuntimeAdapter {
       } catch { /* No evidence authorizes this input. */ }
     }
     if (stale() !== r) return { ok: false, code: "stale_run" };
+    if (input.behind && !this.awaitingBackground) return { ok: false, code: "busy" };
     const refusal = dispatchRefusal(input.canDispatch);
     if (refusal) return { ok: false, code: refusal };
     if (authorizeBilling && (!evidence || !authorizeBilling(evidence))) {
       return { ok: false, code: "runtime_unavailable", failure: billingFailure };
     }
-    this.deliver(r, input.message, images.blocks, "steer", "now");
+    this.deliver(r, input.message, images.blocks, "steer", input.behind ? "later" : "now");
     return { ok: true };
   }
 
@@ -926,18 +952,26 @@ export class ClaudeAdapter implements RuntimeAdapter {
     };
   }
 
-  /** Push one user message into the run's input and write its `user_message` record. */
+  /**
+   * Push one user message into the run's input and write its `user_message` record. A batch joins further
+   * messages to the same native message; each still gets its own record and receipt.
+   */
   private deliver(
     r: RunState,
     m: UserInput,
     images: ImageBlock[],
     delivery: "new" | "queue" | "steer",
-    priority: "now" | undefined,
+    priority: "now" | "later" | undefined,
+    batch: readonly UserInput[] = [],
   ): void {
     const continuation = !priority && r.continuation;
-    const header = continuation ? null : provenanceHeader(m, this.config.childThread ?? false);
-    const references = taskReferenceHint(m, !!(this.config.childThread && this.config.taskMcp && this.orchestration));
-    const text = [!priority && r.recoveredContext, header, m.text, attachmentPaths(m), references].filter(Boolean).join("\n\n");
+    const part = (message: UserInput) => {
+      const header = continuation ? null : provenanceHeader(message, this.config.childThread ?? false);
+      const references = taskReferenceHint(message, !!(this.config.childThread && this.config.taskMcp && this.orchestration));
+      return [header, message.text, attachmentPaths(message), references].filter(Boolean).join("\n\n");
+    };
+    const messages = [m, ...batch];
+    const text = [!priority && r.recoveredContext, ...messages.map(part)].filter(Boolean).join("\n\n");
     const strict = !priority && r.strict;
     const uuid = continuation ? continuation.item as ReturnType<typeof crypto.randomUUID>
       : strict ? nativeMessageId(m.item) : crypto.randomUUID();
@@ -955,29 +989,34 @@ export class ClaudeAdapter implements RuntimeAdapter {
       ...(priority ? { priority } : {}),
       ...((continuation || strict) && { client_composed: true }),
     };
-    if (!priority && !continuation) r.firstMessageReceipt = { uuid, item: m.item };
+    if (!priority && !continuation) r.firstMessageReceipt = { uuid, items: messages.map(message => message.item) };
+    if (priority === "later") {
+      r.queuedReceipts.set(uuid, m.item);
+      delete r.modelStop;
+    }
     r.unanswered.push(uuid);
     r.input.push(sdkMessage);
     if (continuation) return;
-    const body = {
-      item: m.item, kind: "user_message" as const, status: "completed" as const, run: r.id, ts: this.now(),
+    const bodies = messages.map(message => ({
+      item: message.item, kind: "user_message" as const, status: "completed" as const, run: r.id, ts: this.now(),
       data: {
-        text: m.text, origin: m.origin, from: m.from, delivery,
-        ...(m.attachments?.length ? { attachments: m.attachments } : {}),
-        ...(m.refs?.length ? { refs: m.refs } : {}),
-        ...(m.via ? { via: m.via } : {}),
+        text: message.text, origin: message.origin, from: message.from, delivery,
+        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+        ...(message.refs?.length ? { refs: message.refs } : {}),
+        ...(message.via ? { via: message.via } : {}),
       },
-    };
-    if (!priority && r.strict) r.strict.body = body;
-    else this.put(r, m.item, "user_message", "completed", body.data);
+    }));
+    if (!priority && r.strict) r.strict.bodies = bodies;
+    else for (const body of bodies) this.put(r, body.item, "user_message", "completed", body.data);
   }
 
   private confirmStrict(r: RunState) {
     const strict = r.strict;
-    if (!strict?.body || strict.confirmed) return;
-    const { item, data } = strict.body;
-    this.put(r, item, "user_message", "completed", data);
-    this.sink.nativeMessageAccepted?.(r.id, item);
+    if (!strict?.bodies || strict.confirmed) return;
+    for (const { item, data } of strict.bodies) {
+      this.put(r, item, "user_message", "completed", data);
+      this.sink.nativeMessageAccepted?.(r.id, item);
+    }
     delete r.firstMessageReceipt;
     strict.confirmed = true;
     this.writeRun(r, "running", {});
@@ -985,9 +1024,9 @@ export class ClaudeAdapter implements RuntimeAdapter {
   }
 
   /** Read the writer-resolved local images for one delivery (never persisted). */
-  private async readImages(m: UserInput): Promise<{ ok: true; blocks: ImageBlock[] } | { ok: false; code: "runtime_error"; message: string }> {
+  private async readImages(...messages: UserInput[]): Promise<{ ok: true; blocks: ImageBlock[] } | { ok: false; code: "runtime_error"; message: string }> {
     const blocks: ImageBlock[] = [];
-    for (const img of m.images ?? []) {
+    for (const img of messages.flatMap(m => m.images ?? [])) {
       try {
         const data = await Bun.file(img.path).bytes();
         blocks.push({ type: "image", source: { type: "base64", media_type: img.mime, data: Buffer.from(data).toString("base64") } });
@@ -1201,7 +1240,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
     if (!r.strict && receipt && ((m.type === "user" && m.uuid === receipt.uuid) ||
         ((reply || m.type === "result") && Array.isArray(m.user_message_uuids) && m.user_message_uuids.includes(receipt.uuid)) ||
         ((reply || success) && m.user_message_uuid === receipt.uuid))) {
-      this.sink.nativeMessageAccepted?.(r.id, receipt.item);
+      for (const item of receipt.items) this.sink.nativeMessageAccepted?.(r.id, item);
       delete r.firstMessageReceipt;
     }
     switch (m.type) {
@@ -1263,14 +1302,19 @@ export class ClaudeAdapter implements RuntimeAdapter {
           trigger: m.compact_metadata.trigger,
         });
         return;
-      case "background_tasks_changed":
+      case "background_tasks_changed": {
         if (!Array.isArray(m.tasks)) return;
+        const before = this.awaitingBackground;
+        r.backgroundWork = new Set();
         for (const task of m.tasks) {
           if (!task || task.ambient) continue;
           const name = r.backgroundKinds.get(task.task_id) ?? this.backgroundKind(task.task_type);
           if (name) this.backgroundProgress(r, task.task_id, name);
+          else if (task.subagent_type !== "main-session") r.backgroundWork.add(task.task_id);
         }
+        this.noteAwaitingBackground(r, before);
         return;
+      }
       case "task_started": {
         const name = this.backgroundKind(m.task_type, m.tool_use_id ? r.tools.get(m.tool_use_id)?.name : undefined);
         if (name) {
@@ -1387,7 +1431,16 @@ export class ClaudeAdapter implements RuntimeAdapter {
       case "message_start":
         if (r.streamMessage !== event.message.id) this.flushFinalThinking(r);
         r.streamMessage = event.message.id;
+        delete r.modelStop;
         return;
+      case "message_delta": {
+        const stop = event.delta.stop_reason;
+        if (typeof stop !== "string") return;
+        const before = this.awaitingBackground;
+        r.modelStop = stop;
+        this.noteAwaitingBackground(r, before);
+        return;
+      }
       case "content_block_start": {
         const block = event.content_block;
         if (!r.streamMessage || (block.type !== "text" && block.type !== "thinking" && block.type !== "redacted_thinking")) return;
@@ -1722,7 +1775,13 @@ export class ClaudeAdapter implements RuntimeAdapter {
     // Mark the user messages this result answered; older CLIs omit the uuids (answer the oldest).
     const answered = "user_message_uuids" in m && Array.isArray(m.user_message_uuids) ? m.user_message_uuids : null;
     if (answered && answered.length > 0) r.unanswered = r.unanswered.filter((id) => !answered.includes(id));
-    else r.unanswered.shift();
+    const oldest = answered?.length ? undefined : r.unanswered.shift();
+    for (const id of oldest === undefined ? answered ?? [] : [oldest]) {
+      const item = r.queuedReceipts.get(id);
+      if (item === undefined) continue;
+      r.queuedReceipts.delete(id);
+      this.sink.nativeMessageAccepted?.(r.id, item);
+    }
     if (r.unanswered.length === 0 || r.interruptRequested || m.is_error) {
       this.config.taskMcp?.turnEnded?.(r.id);
       r.ending = true;

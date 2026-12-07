@@ -2423,6 +2423,32 @@ for await (const line of input) {
   }
 });
 
+test("refuses to queue behind a Claude reply while the model is still writing", async () => {
+  const received = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const t = setup(async q => {
+    await q.nextInput();
+    received.resolve();
+    await finish.promise;
+    q.emit(sdk.result());
+  });
+  try {
+    const started = await t.adapter.startRun({ run: "run_1", trigger: "user", delivery: "new", message: user() });
+    expect(started.ok).toBe(true);
+    await received.promise;
+    expect(await t.adapter.steer({ expectedRun: "run_1", message: user("itm_result"), behind: true }))
+      .toMatchObject({ ok: false, code: "busy" });
+    expect(t.calls[0]!.inputs).toHaveLength(1);
+    if (started.ok) {
+      finish.resolve();
+      await started.done;
+    }
+  } finally {
+    finish.resolve();
+    await t.adapter.close();
+  }
+});
+
 test("billing refusal from the initialized Claude query never releases a prompt", async () => {
   const proof = Promise.withResolvers<void>();
   const waiting = Promise.withResolvers<void>();

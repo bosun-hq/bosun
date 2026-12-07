@@ -1,6 +1,6 @@
 // The design's shared vocabulary (Desktop-Thread / Desktop-Subtask-States boards, canvas v25):
 // `.btn`, `.icon-btn`, `.badge`, `.task`, `.task-foot` and `.chip`, in theme.json's tokens.
-import { Image, type JSX, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
+import { effect, Image, type JSX, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
 import { asGroup } from "./a11y";
 import type { PressProps } from "./decisionGuard";
 import arrowUp from "../../assets/icons/arrow-up.svg";
@@ -425,10 +425,27 @@ export function TaskCard(props: {
   children: JSX.Element;
   /** `active` is a color: the card is shown beside the thread, so the footer says so in that color. */
   foot?: { label: string; meta?: string | JSX.Element; onPress?: () => void; testID?: string; active?: string } | null;
+  /** The card takes the keyboard focus when `at` turns non-zero ("下一个等你处理的事项" asked for it), then calls `done`. The
+   * focused card body presses nothing: its buttons act only once the person moves the focus onto them. */
+  focusRequest?: { at: () => number; done: () => void };
 }) {
   let body: ViewRef | undefined;
+  let card: ViewRef | undefined;
+  // Once asked, the card stays focusable while it is shown, so the focus it took is not dropped when the request is cleared.
+  const focusable = signal(false);
+  effect(() => {
+    if (!props.focusRequest?.at()) return;
+    focusable.set(true);
+    requestAnimationFrame(() => {
+      card?.focus();
+      props.focusRequest?.done();
+    });
+  });
   return (
     <View {...asGroup}
+      ref={(ref) => { card = ref; }}
+      focusable={focusable() ? true : undefined}
+      focusVisibleStyle={props.focusRequest ? { outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") } : undefined}
       testID={props.testID}
       accessibilityLabel={props.label}
       class={`overflow-hidden rounded-2xl border bg-surface shadow-xs ${ringClass[props.ring]}`}

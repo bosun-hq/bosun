@@ -71,7 +71,7 @@ function Probes() {
   return (
     <View class="flex-1">
       {platform.os === "ios" ? <MobileShell store={store} projectSource={projects} /> : <AppShell store={store} projectSource={projects} />}
-      <View class="absolute bottom-1 left-1 right-1 flex-row flex-wrap gap-2">
+      <View class={`flex-row flex-wrap gap-2 ${platform.os === "ios" ? "px-1" : "absolute bottom-1 left-1 right-1"}`}>
         {press("probe-accept", async () => {
           const held = source.held;
           if (!held) return;

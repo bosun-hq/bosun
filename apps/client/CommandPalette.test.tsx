@@ -28,6 +28,7 @@ test("an empty query lists recent threads and the commands this window can run, 
   expect(app.shows("text:命令")).toBe(true);
   expect(app.shows("id:palette:command:next-waiting >> text:下一个等你处理的事项")).toBe(true);
   expect(app.shows("id:palette:command:new-thread >> text:⌘ N")).toBe(true);
+  expect(app.shows("id:palette:command:next-waiting >> text:⌘ ⇧ A")).toBe(true);
   expect(app.shows("id:palette:command:settings >> text:⌘ ,")).toBe(true);
   expect(app.shows("id:palette:command:toggle-sidebar >> text:隐藏侧边栏")).toBe(true);
   expect(app.shows("id:palette:command:toggle-split >> text:⌘ \\")).toBe(true);
@@ -120,16 +121,20 @@ test("Enter that commits an input method composition does not run a row", async 
   await app.waitFor("id:task-board");
 });
 
-test("下一个等你处理的事项 opens the first row of 等你处理", async () => {
+test("下一个等你处理的事项 opens the oldest waiting approval or question first, then the next one", async () => {
   const app = await start();
   await palette(app, "berth");
   await app.waitFor("id:palette:thread:t-berth");
   await app.press("id:palette:thread:t-berth");
   await app.waitFor("id:topbar >> text:重构 berth worker 运行时");
+  // The demo's oldest request of the first kinds is 签名测试补全's question.
   await palette(app, "next");
   await app.waitFor("id:palette:command:next-waiting");
   await app.submit("id:search");
-  await app.waitFor("id:topbar >> text:支付回调偶发 500");
+  await app.waitFor("id:topbar >> text:签名测试补全");
+  // The command and the key share one walk: the key goes on with the next one.
+  await app.keyboard.press("mod+shift+a");
+  await app.waitFor("id:topbar >> text:重构 berth worker 运行时");
 });
 
 test("a narrow window keeps the overlay usable", async () => {

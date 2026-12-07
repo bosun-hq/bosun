@@ -8,6 +8,7 @@ import { threadDisplayTitle } from "../../data/threadTitle";
 import { openPr } from "../PullRequests";
 import { DraftRecovery } from "../Composer";
 import { MediaLayer } from "../media/MediaLayer";
+import { QuietRun } from "../QuietRun";
 import { PreviewSources, ReferencePreview } from "../References";
 import { ImportedHistoryBar, threadCrumb } from "../ThreadView";
 import type { MobileEnv } from "./env";
@@ -118,6 +119,7 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
         onList={(ref) => { list = ref; }} onScrollOffset={(offset) => scrolled.set(headerEdgeOffset(offset))} />
       <PreviewSources store={s} />
       <ReferencePreview store={s} />
+      <QuietRun store={s} phone />
       <ApprovalReviewBar store={s} mobile />
       <MobileApprovalBatchBar store={s} />
       <If when={s.readOnly()} else={<MobileComposer env={env} thread={id} onSent={latest} />}>

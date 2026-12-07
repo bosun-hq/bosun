@@ -5,6 +5,7 @@ import { Dialog, Popover, Sheet } from "nsh/base";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
 import { Button, Icon } from "./kit";
 import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker";
+import { bindShortcut } from "./shortcuts";
 
 export type ModelPickerProps = {
   testID?: string;
@@ -127,7 +128,7 @@ export function ModelPicker(props: ModelPickerProps) {
     const effort = model.efforts[Math.max(0, Math.min(model.efforts.length - 1, at + step))];
     if (effort) select({ ...choice, effort: effort.id }, effort.id !== choice.effort);
   };
-  if (props.shortcut !== false) keymap.bind({ "mod+.": toggle }, { when: "always" });
+  if (props.shortcut !== false) bindShortcut("model", toggle);
   // The desktop board is 640pt wide; smaller windows use the same options in a sheet.
   const narrow = () => platform.os === "ios" || windowSize().width < 600;
   const Trigger = () => <View role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel={`模型：${label()}`}

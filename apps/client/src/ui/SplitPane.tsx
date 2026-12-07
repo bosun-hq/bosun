@@ -12,6 +12,7 @@ import { DiffReview } from "./DiffReview";
 import { PrPanel } from "./pr-panel/PrPanel";
 import { PreviewFrame } from "./PreviewFrame";
 import { PreviewSources, ReferencePreview } from "./References";
+import { QuietRun } from "./QuietRun";
 import { RunProgress } from "./RunProgress";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { Button, Dot, Icon, IconButton, seriesColor } from "./kit";
@@ -21,6 +22,7 @@ import { SubagentSession } from "./SubagentSession";
 import { TerminalSetup, TerminalView } from "./TerminalPanel";
 import { TimelinePaging, TimelineViewport } from "./ThreadView";
 import { openExternalLink } from "./links";
+import { shortcutHint } from "./shortcuts";
 
 function TabButton(props: { tab: SplitTab; store: Store }) {
   const split = props.store.split;
@@ -105,10 +107,12 @@ function SplitTimeline(props: { main: Store; right: Store; id: string; nativeCar
       <ReferencePreview store={s} />
       <If when={!props.nativeCard && s.readOnlyChild()}>
         <RunProgress store={s} />
+        <QuietRun store={s} />
         <Text testID="split-subtask-read-only" class="px-4 py-2 text-xs text-description">只读子会话 · 在原聊天的子任务卡片回复</Text>
       </If>
       <If when={!props.nativeCard && !s.readOnly()} else={<If when={s.unresolvedDrafts().length > 0}><DraftRecovery store={s} /></If>}>
         <View testID="split-composer" class="pb-3 pt-1">
+          <QuietRun store={s} />
           <Composer
             store={s}
             compact
@@ -196,7 +200,7 @@ export function SplitPane(props: { main: Store; right: Store; drawer?: boolean; 
           <IconButton testID="split-expand" icon={split.expanded() ? "minimize2" : "maximize2"} label={split.expanded() ? "还原右栏" : "展开右栏"}
             size={26} quiet onPress={split.toggleExpanded} />
         </If>
-        <IconButton testID="split-hide" icon="x" label="关闭右栏 ⌘\\" size={26} quiet onPress={split.hide} />
+        <IconButton testID="split-hide" icon="x" label={`关闭右栏 ${shortcutHint("split")}`} size={26} quiet onPress={split.hide} />
       </View>
       <If when={!split.launcher()} else={<Launcher store={main} />}>
       <If when={ready()} else={

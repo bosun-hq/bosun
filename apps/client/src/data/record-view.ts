@@ -466,7 +466,8 @@ export function pendingQueue(items: Iterable<RecordBody>): QueuedMessage[] {
       }
       const files = sentAttachments(row.data);
       const links = refs(row.data);
-      return { id: row.item, text: text(row.data.text), ...(files.length && { files }), ...(links && { refs: links }) };
+      return { id: row.item, text: text(row.data.text), ...(files.length && { files }), ...(links && { refs: links }),
+        ...(object(row.data.dispatch).state === "refused" && { refused: true as const }) };
     });
 }
 

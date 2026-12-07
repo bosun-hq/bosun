@@ -5,6 +5,8 @@
 // Matching is deterministic: the query is lower-cased and split on whitespace, and every word must occur (as a substring)
 // in one of the row's fields. Threads match on title, project and machine name; commands on their Chinese label and a
 // few English or Chinese keywords ("task", "settings", "new"). No network, no clock: the same input gives the same rows.
+// A command's shortcut is the registry's (data/shortcuts.ts): the key shown is the key bound.
+import { shortcutText, type ShortcutActionId } from "./shortcuts";
 
 export type PaletteThread = {
   id: string;
@@ -98,17 +100,19 @@ export function matchThreads(state: Pick<PaletteState, "query" | "includeArchive
 
 /** The commands this window can run now, in their fixed order, with their bound shortcut where one exists. */
 export function availableCommands(state: PaletteState): PaletteCommand[] {
-  const m = state.mod;
+  // The palette is told the platform by its command key: "⌘" on Apple platforms, "Ctrl" elsewhere.
+  const os = state.mod === "⌘" ? "macos" : "linux";
+  const key = (id: ShortcutActionId) => shortcutText(id, os);
   const list: (PaletteCommand | false)[] = [
-    state.waiting && { id: "next-waiting", label: "下一个等你处理的事项", keywords: ["next", "waiting", "attention", "inbox", "等你处理", "待处理"] },
-    { id: "new-thread", label: "新建线程", keywords: ["new", "thread", "create", "新线程", "会话"], shortcut: `${m} N` },
+    state.waiting && { id: "next-waiting", label: "下一个等你处理的事项", keywords: ["next", "waiting", "attention", "inbox", "等你处理", "待处理"], shortcut: key("next-waiting") },
+    { id: "new-thread", label: "新建线程", keywords: ["new", "thread", "create", "新线程", "会话"], shortcut: key("new-thread") },
     { id: "tasks", label: "打开任务", keywords: ["task", "tasks", "board", "任务"] },
     { id: "machines", label: "机器与设备", keywords: ["machine", "machines", "device", "devices", "机器", "设备"] },
     { id: "usage", label: "用量", keywords: ["usage", "limit", "limits", "quota", "额度"] },
-    { id: "settings", label: "设置", keywords: ["settings", "preferences", "prefs", "options"], shortcut: `${m} ,` },
-    { id: "toggle-sidebar", label: state.sidebarOpen ? "隐藏侧边栏" : "显示侧边栏", keywords: ["sidebar", "toggle", "侧栏", "侧边栏"], shortcut: `${m} B` },
-    state.threadOpen && { id: "toggle-split", label: state.splitOpen ? "隐藏右侧面板" : "显示右侧面板", keywords: ["split", "panel", "right", "toggle", "右栏"], shortcut: `${m} \\` },
-    state.threadOpen && state.terminalAvailable && { id: "toggle-terminal", label: state.terminalOpen ? "关闭终端" : "打开终端", keywords: ["terminal", "console", "shell", "toggle", "终端"], shortcut: `${m} J` },
+    { id: "settings", label: "设置", keywords: ["settings", "preferences", "prefs", "options"], shortcut: key("settings") },
+    { id: "toggle-sidebar", label: state.sidebarOpen ? "隐藏侧边栏" : "显示侧边栏", keywords: ["sidebar", "toggle", "侧栏", "侧边栏"], shortcut: key("sidebar") },
+    state.threadOpen && { id: "toggle-split", label: state.splitOpen ? "隐藏右侧面板" : "显示右侧面板", keywords: ["split", "panel", "right", "toggle", "右栏"], shortcut: key("split") },
+    state.threadOpen && state.terminalAvailable && { id: "toggle-terminal", label: state.terminalOpen ? "关闭终端" : "打开终端", keywords: ["terminal", "console", "shell", "toggle", "终端"], shortcut: key("terminal") },
     state.appearance !== null && state.appearance !== "light" && { id: "appearance-light", label: "切换外观：浅色", keywords: ["appearance", "theme", "light", "外观", "主题"] },
     state.appearance !== null && state.appearance !== "dark" && { id: "appearance-dark", label: "切换外观：深色", keywords: ["appearance", "theme", "dark", "外观", "主题"] },
     state.appearance !== null && state.appearance !== "system" && { id: "appearance-system", label: "切换外观：跟随系统", keywords: ["appearance", "theme", "system", "auto", "外观", "主题"] },

@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, platform, untracked, UrlScheme } from "nsh";
+import { cleanup, effect, platform, untracked, UrlScheme } from "nsh";
 import { currentWindow } from "nsh/desktop";
 import { localStore } from "bosun/local-store";
 import { attachmentExport } from "bosun/attachment-export";
@@ -17,6 +17,9 @@ import { createStore, type Store } from "./src/store";
 import { PrPanel } from "./src/ui/pr-panel/PrPanel";
 import { createAppearance } from "./src/appearance";
 import { bindWindowTitle, createWindowTitlePreference } from "./src/windowTitle";
+import { bindShortcut } from "./src/ui/shortcuts";
+import { windowEscapeTarget } from "./src/data/shortcuts";
+import { goToNextWaiting } from "./src/ui/waitingWalk";
 
 export function createDesktopStore(source: DataSource, options: {
   fixture?: boolean; chatSettings?: ChatSettingsRepository; attachmentExporter?: AttachmentExporter;
@@ -51,25 +54,36 @@ export function Desktop(props: { settingsAccount?: SettingsAccount; source: Data
       notifier.dispose();
     };
   });
-  keymap.bind("mod+k", () => {
+  bindShortcut("search", () => {
     if (store.chatSettingsOpen()) return;
     store.sidebarOpen.set(true);
     store.findOpen.set(false);
     store.searchOpen.set(true);
-  }, { when: "always" });
-  keymap.bind("mod+f", () => {
+  });
+  bindShortcut("find", () => {
     if (store.chatSettingsOpen()) return;
     if (store.view() === "thread" && store.loadedId()) {
       store.search.set("");
       store.searchOpen.set(false);
       store.findOpen.set(true);
     }
-  }, { when: "always" });
-  keymap.bind("escape", () => {
-    store.findOpen.set(false);
-    store.search.set("");
-    store.searchOpen.set(false);
-  }, { when: "always" });
+  });
+  // Opens the next item waiting for the person and focuses its card; it never decides anything (ui/waitingWalk.ts).
+  bindShortcut("next-waiting", () => {
+    if (!store.chatSettingsOpen()) goToNextWaiting(store);
+  });
+  // Esc closes ⌘K's overlay or the find bar, one per press, and is bound only while one of them is open: bound when it
+  // opens, it is newer than the layers below it (the details card), so they keep their own Esc until it is closed.
+  const layers = () => ({ search: store.searchOpen(), find: store.findOpen() });
+  effect(() => {
+    if (!windowEscapeTarget(layers())) return;
+    return bindShortcut("dismiss", () => {
+      const target = untracked(() => windowEscapeTarget(layers()));
+      store.search.set("");
+      if (target === "search") store.searchOpen.set(false);
+      else if (target === "find") store.findOpen.set(false);
+    });
+  });
   const mobile = ios || android;
   if (mobile) store.sidebarOpen.set(false);
   // A source that reads GitHub previews shows a PR as the shell's own page (MobileShell's opener). Only the cached, offline source has

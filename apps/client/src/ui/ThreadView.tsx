@@ -21,6 +21,7 @@ import { Composer, DraftRecovery } from "./Composer";
 import { DetailsPanel } from "./DetailsPanel";
 import { IncomingTasks } from "./IncomingTasks";
 import { PromptNav } from "./PromptNav";
+import { QuietRun } from "./QuietRun";
 import { RunProgress } from "./RunProgress";
 
 import { DETAILS_INSET, DETAILS_WIDTH, detailsMaxHeight } from "../data/detailsLayout";
@@ -31,6 +32,9 @@ import { measured } from "./measure";
 import { ThreadFind } from "./Search";
 import { PreviewSources, ReferencePreview } from "./References";
 import { TimelineRow } from "./Timeline";
+import { bindShortcut } from "./shortcuts";
+import { detailsHoldsEscape } from "../data/shortcuts";
+import { useWaitingFocus } from "./waitingWalk";
 
 export const inspectorOpen = (store: Store) =>
   !isImported(store.summary()) && !store.diffReview() && store.split.detailsOpen();
@@ -42,12 +46,16 @@ export const inspectorOpen = (store: Store) =>
  * Beside the column nothing is behind it but the reserved margin, so there is no scrim. It is mounted inside the
  * box that holds the thread panel, so it sits 12pt from the panel's own top and right edge: with the right panel
  * docked it stays on the thread panel, and it stops above the panel's bottom edge (above the bottom terminal too,
- * which is a sibling below that box). `area` is the height of that box. */
+ * which is a sibling below that box). `area` is the height of that box. The card is the outermost layer Esc closes: while
+ * the find bar or ⌘K's overlay is open, Esc is theirs (Desktop.tsx) and the card keeps no binding. */
 export function DetailsPopover(props: { store: Store; area: () => number }) {
   const s = props.store;
   const panelH = signal(0);
   const overlay = () => s.detailsCard.mode() === "overlay";
-  effect(() => keymap.bind("escape", s.detailsCard.hide, { when: "always" }));
+  effect(() => {
+    if (!detailsHoldsEscape({ search: s.searchOpen(), find: s.findOpen() })) return;
+    return bindShortcut("dismiss", s.detailsCard.hide);
+  });
   const available = () => detailsMaxHeight({ area: props.area(), mode: s.detailsCard.mode(), composerDock: s.detailsCard.composerDock() });
   return (
     <>
@@ -119,6 +127,8 @@ export function TimelineViewport(props: {
   nativeApprovals?: { parent: Store; card: string } | undefined;
 }) {
   const s = props.store;
+  // "下一个等你处理的事项" asked for this thread's waiting card: scroll to it and focus it.
+  useWaitingFocus(s);
   const items = () => {
     const approvals = props.nativeApprovals;
     return approvals
@@ -306,11 +316,13 @@ export function ThreadView(props: { store: Store; right?: Store; splitDocked?: b
       </View>
       <If when={s.readOnlyChild()}>
         <RunProgress store={s} />
+        <QuietRun store={s} />
         <Text class="mx-4 py-2 text-xs text-description">只读子会话 · 在原聊天的子任务卡片回复</Text>
       </If>
       <If when={s.readOnly()} else={
         <View testID="composer-dock" ref={measured("composer-dock")} class="pb-4 pt-1" onLayout={(e) => s.detailsCard.composerDock.set(e.bounds.size.height)}>
           <RunProgress store={s} />
+          <QuietRun store={s} />
           <If when={s.summary()?.continuedFrom}>
             {(source) => (
               <View class="w-full max-w-[808px] flex-row items-center gap-2 self-center px-6 pb-2">

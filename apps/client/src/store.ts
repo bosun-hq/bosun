@@ -75,7 +75,8 @@ import type { Project } from "./data/projects";
 import { filterToolRows } from "./data/toolDisplay";
 import { disambiguatedName, projectLabel } from "./projects/label";
 import { advertisesScratch, scratchGroupKey, scratchRefusal } from "./projects/scratch";
-import { progressView, type RunProgress } from "./data/progress";
+import { progressView, subtaskItem, type RunProgress } from "./data/progress";
+import { lastProgressAt } from "./data/quiet-run";
 import { withPullRequests } from "./data/pull-requests";
 import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
 import { importedAt, isImported, resolveImportedResume, type ContinueMethod, type ContinueResult } from "./data/t3";
@@ -648,6 +649,13 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   let opening: OpenEvents | null = null;
   // The turn id comes from thread metadata, even when its assistant row is outside the window.
   const activeRun = signal<string | null>(null);
+  /** When this client first saw the open thread's active run (for a run whose start no record states). */
+  const runSeen = signal<{ thread: ThreadId; run: string; at: number } | null>(null);
+  const setActiveRun = (thread: ThreadId, run: string | null) => {
+    const seen = runSeen();
+    if (run && (seen?.thread !== thread || seen.run !== run)) runSeen.set({ thread, run, at: Date.now() });
+    activeRun.set(run);
+  };
   const generating = computed(() => activeRun() !== null);
   // The running turn's start, subagents and background tasks, when the source publishes them (#379).
   const published = signal<RunProgress | null>(null);
@@ -954,6 +962,48 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** The pill above the composer: null while idle, or when the source states no start time. */
   const runProgress = computed(() => generating()
     ? progressView(published(), summary()?.subtasks ?? [], !mobile) : null);
+  // When the open thread's active run last showed something new, for the line that says it has been quiet (data/quiet-run.ts).
+  // Live updates count from when they arrived (a new or changed record the timeline shows, streamed text or thinking, a changed
+  // subagent); a thread opened mid-run starts from the record times it loads. All are wall-clock times read when they happen,
+  // never a timer that adds up, so time asleep or in the background is counted.
+  const progressMark = signal<{ thread: ThreadId; run: string; at: number } | null>(null);
+  const markProgress = (thread: ThreadId) => {
+    const run = activeRun();
+    if (run && thread === selectedId() && thread === loadedId()) progressMark.set({ thread, run, at: Date.now() });
+  };
+  /** Since when the active run has shown nothing new, or null while no run is active or it waits on something with a surface
+   * of its own: the person (an approval, question, plan review or secret), a usage limit, or a lost connection (nothing can
+   * arrive then). A subtask or subagent still at work counts as progress by its own latest change. */
+  const quietRunSince = computed((): number | null => {
+    const run = activeRun();
+    const thread = loadedId();
+    if (!run || !thread || thread !== selectedId() || !settled() || connection() !== "connected") return null;
+    const snapshot = summary();
+    // Progress published for another run (or one that ended) says nothing about this one.
+    const shown = published();
+    const progress = shown && shown.endedAt === undefined && (!shown.runId || shown.runId === run) ? shown : null;
+    if ((snapshot?.waiting.length ?? 0) > 0 || progress?.waiting || limits.gated()) return null;
+    const tasks = snapshot?.subtasks ?? [];
+    // The subtasks still in flight: with a turn start no update reaches, `subtaskItem` keeps only those.
+    const live = tasks.flatMap((task) => subtaskItem(task, Number.POSITIVE_INFINITY) ?? []);
+    if (live.some((task) => task.state === "waiting")) return null;
+    const now = Date.now();
+    // Nothing before the run started counts. Without a published start, the run counts from when this client first saw it.
+    const seen = runSeen();
+    const start = lastProgressAt([progress?.startedAt], now) ?? (seen?.thread === thread && seen.run === run ? seen.at : null);
+    if (start === null) return null;
+    const mark = progressMark();
+    const children = [
+      ...tasks.map((task) => task.updatedAt),
+      ...live.map((task) => task.childThreadId ? threads().find((t) => t.id === task.childThreadId)?.updatedAt : undefined),
+    ];
+    const own = [...(progress?.subagents ?? []), ...(progress?.background ?? [])]
+      .flatMap((item) => [item.spawnedAt, item.startedAt, item.endedAt]);
+    return lastProgressAt([
+      start, ...windowState().records.map((record) => record.ts), ...children, ...own,
+      mark?.thread === thread && mark.run === run ? mark.at : undefined,
+    ], now);
+  });
   const readOnlyChild = computed(() => readOnlyChildOf(source, summary()));
   const readOnly = computed(() => threadReadOnly(source, summary()));
   /** Approval and plan decisions in a delegated child use the child's own signed, once-only request. */
@@ -1477,7 +1527,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   };
 
   const syncActivity = (id: ThreadId) => {
-    activeRun.set(ledger.metadata(id, "run") ?? null);
+    setActiveRun(id, ledger.metadata(id, "run") ?? null);
     published.set(null);
     queued.set(ledger.metadata(id, "queued") ?? []);
   };
@@ -1675,8 +1725,13 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           }
           if (opening) opening.records.set(e.item.id, e);
           else {
+            const version = (record?: TimelineRecord) => record && `${record.position.epoch}:${record.position.seq}`;
+            const before = version(windowState().records.find((record) => record.item.id === e.item.id));
             updateWindow(e);
             pruneEchoes();
+            // A record the timeline now shows in a version it did not show before is progress; one sent again as it was is not.
+            const after = version(windowState().records.find((record) => record.item.id === e.item.id));
+            if (after !== undefined && after !== before) markProgress(e.threadId);
           }
         });
         break;
@@ -1684,12 +1739,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       case "delta":
         endAwait(e.threadId);
         if (e.threadId !== selectedId() || !liveItems().has(e.itemId)) break;
+        markProgress(e.threadId);
         pending.set(e.itemId, (pending.get(e.itemId) ?? "") + e.text);
         scheduleFlush();
         break;
       case "reasoning":
         endAwait(e.threadId);
         if (e.threadId !== selectedId()) break;
+        markProgress(e.threadId);
         // Frames carry the whole text so far: the latest one in a frame wins.
         pendingReasoning.set(e.itemId, { text: e.text, streaming: e.streaming, ...(e.ms !== undefined && { ms: e.ms }) });
         scheduleFlush();
@@ -1698,7 +1755,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         if (e.run !== null) runStarted(e.threadId);
         else if (awaiting().get(awaitKey(e.threadId) ?? "")?.started) endAwait(e.threadId);
         if (ledger.updateMetadata(e.threadId, "run", e.run, e.seq) && e.threadId === selectedId()) {
-          activeRun.set(e.run);
+          setActiveRun(e.threadId, e.run);
           // A finished or interrupted turn leaves no reasoning running.
           if (e.run === null) {
             batch(() => {
@@ -1710,7 +1767,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         }
         break;
       case "progress":
-        if (e.threadId === selectedId()) published.set(e.progress);
+        if (e.threadId === selectedId()) {
+          // A subagent or background task that starts, ends or changes state is progress; the same list again is not.
+          const states = (progress: RunProgress | null) => [...(progress?.subagents ?? []), ...(progress?.background ?? [])]
+            .map((item) => `${item.id}:${item.state}`).join("\n");
+          const changed = states(published()) !== states(e.progress);
+          published.set(e.progress);
+          if (changed) markProgress(e.threadId);
+        }
         break;
       case "pull-requests":
         if (e.threadId === selectedId()) {
@@ -2621,6 +2685,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (!sameIds(attachments().map((a) => a.id), p.attachmentIds)) return "发送后改了附件，消息没有发送，请重新发送";
     // The subtask is looked up in the thread's state, not in the loaded window of its timeline.
     if (p.replyTo && !summary()?.subtasks.some((t) => t.id === p.replyTo!.subtaskId)) return "要回复的子任务已不在这个线程，消息没有发送";
+    // A steer goes into the running turn or not at all: a usage limit that paused the turn meanwhile does not queue it instead.
+    if (p.mode === "steer" && limits.gated()) return "要插话的那一轮已因用量上限暂停，消息没有发送";
     return null;
   };
   /** Settles a message held for its uploads: sends it as planned once every chip is encrypted. A
@@ -3568,6 +3634,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     revealMatch,
     generating,
     runProgress,
+    quietRunSince,
     queued,
     details,
     serverTarget,

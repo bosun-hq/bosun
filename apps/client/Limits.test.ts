@@ -322,6 +322,29 @@ test("a child reply whose upload finishes while limited keeps its destination an
   expect(s.queued()).toEqual([]);
 });
 
+test("a steer held for its upload is not queued instead when a usage limit pauses its turn", async () => {
+  const source = new FakeDataSource({ connectDelayMs: 0, tokensPerSecond: 20, limits: { start: START } });
+  const s = createStore(source);
+  await s.load();
+  await s.select("t-sync");
+  for (const a of s.attachments()) s.removeAttachment(a.id);
+  await s.submit("先跑测试");
+  await until(() => s.generating());
+  s.draft.set("插一句");
+  await s.addAttachments([{ id: "held-steer-file", name: "example.txt", bytes: 10, kind: "file", status: "uploading" }]);
+  await s.sendWhenUploaded("插一句", false);
+  expect(s.waitingSend()?.mode).toBe("steer");
+  source.limits.exhaust("cx-1", "primary", T.today19);
+  await until(() => s.waitingSend() === null);
+  // The person decides again: nothing went into the queue or the turn, and the text and the file are still in the composer.
+  expect(s.heldNotice()).toBe("要插话的那一轮已因用量上限暂停，消息没有发送");
+  expect(s.queued()).toEqual([]);
+  expect(userTexts(s)).not.toContain("插一句");
+  expect(s.draft()).toBe("插一句");
+  expect(s.attachments().map((a) => a.id)).toEqual(["held-steer-file"]);
+  s.dispose();
+});
+
 test("the strip's observation wording: empty while a reading is fresh, the usual line once it is old or undated", () => {
   const now = limitClockStart();
   expect(quotaStaleText(now - 5 * 60_000, now)).toBe("");

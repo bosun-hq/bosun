@@ -10,6 +10,9 @@ import { addErrorText, discoveredKey, groupMembers, offlineText, projectInitials
 import { Button, Dot, Icon } from "./kit";
 import { measured } from "./measure";
 import { machineName } from "../data/machine-name";
+import { chordOf } from "../data/shortcuts";
+import { compositionTracker, imeComposing } from "./ime";
+import { shortcutHint } from "./shortcuts";
 
 function Kbd(props: { text: string; strong?: boolean }) {
   return <Text class={`w-6 shrink-0 text-right font-mono text-xs ${props.strong ? "text-description" : "text-helper"}`}>{props.text}</Text>;
@@ -214,6 +217,7 @@ export function MachineFilter(props: { value: () => string | null; onSelect: (id
 }
 
 function AddForm(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[] }) {
+  const composition = compositionTracker();
   const p = props.picker;
   return (
     <View testID="add-project" class="gap-2 p-3">
@@ -252,6 +256,8 @@ function AddForm(props: { picker: Picker; machines: { id: string; name: string; 
             p.addPath.set(value);
             p.addError.set(null);
           }}
+          onCompositionChange={({ composing }) => composition(composing)}
+          onBlur={() => composition(false)}
           class="min-w-0 flex-1 font-mono text-sm text-body placeholder:text-helper focus:bg-fill-weak"
         />
       </View>
@@ -272,6 +278,7 @@ function AddForm(props: { picker: Picker; machines: { id: string; name: string; 
 }
 
 function PickerBrowse(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[]; sheet?: boolean }) {
+  const composition = compositionTracker();
   const p = props.picker;
   const noneOption: PickerOption = { kind: "none", key: "none" };
   const nameOf = (id: string) => machineName(props.machines.find(m => m.id === id), id);
@@ -287,6 +294,8 @@ function PickerBrowse(props: { picker: Picker; machines: { id: string; name: str
           autoCorrect={false}
           value={p.query()}
           onChange={({ value }) => p.setQuery(value)}
+          onCompositionChange={({ composing }) => composition(composing)}
+          onBlur={() => composition(false)}
           class="min-w-0 flex-1 text-base text-body placeholder:text-helper"
         />
       </View>
@@ -303,7 +312,7 @@ function PickerBrowse(props: { picker: Picker; machines: { id: string; name: str
           <Option picker={p} option={noneOption} testID="project:none" label="无项目">
             <Tile />
             <Text class="flex-1 text-sm font-medium text-title">无项目</Text>
-            <If when={!props.sheet}><Text class="font-mono text-xs text-helper">⌥⌘N</Text></If>
+            <If when={!props.sheet}><Text class="font-mono text-xs text-helper">{shortcutHint("scratch")}</Text></If>
           </Option>
         </If>
         <Each of={p.rows()} key={(r) => r.key}>
@@ -350,19 +359,21 @@ function PickerBrowse(props: { picker: Picker; machines: { id: string; name: str
 
 export function ProjectPicker(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[]; sheet?: boolean }) {
   const p = props.picker;
-  if (props.sheet) keymap.bind({ escape: () => p.adding() ? p.cancelAdding() : p.hide() }, { when: "always" });
+  // While an input method is composing in the search or path field, its keys (↑↓, Return, Tab, Esc) are the input method's.
+  const free = (run: () => void) => () => { if (!imeComposing()) run(); };
+  if (props.sheet) keymap.bind({ escape: free(() => p.adding() ? p.cancelAdding() : p.hide()) }, { when: "always" });
   if (!props.sheet) keymap.bind(
     {
-      up: () => p.move(-1),
-      down: () => p.move(1),
-      enter: () => (p.adding() ? void p.submitAdd() : p.activate(p.current())),
-      escape: () => (p.adding() ? p.cancelAdding() : p.hide()),
-      tab: () => {
+      up: free(() => p.move(-1)),
+      down: free(() => p.move(1)),
+      enter: free(() => (p.adding() ? void p.submitAdd() : p.activate(p.current()))),
+      escape: free(() => (p.adding() ? p.cancelAdding() : p.hide())),
+      tab: free(() => {
         if (p.adding() || props.machines.length < 2) return;
         const ids: (string | null)[] = [null, ...props.machines.map(m => m.id)];
         p.setMachine(ids[(ids.indexOf(p.machineFilter()) + 1) % ids.length]!);
-      },
-      "alt+mod+n": p.chooseScratch,
+      }),
+      [chordOf("scratch")]: p.chooseScratch,
       ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`mod+${i + 1}`, () => p.shortcut(i + 1)])),
     },
     { when: "always" },

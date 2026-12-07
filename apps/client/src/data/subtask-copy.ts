@@ -1,7 +1,7 @@
 // The words of a subtask card that come from the record's own fields: why a task ended or waits (its `reason` code), and what
 // the queue says (§8.8). Pure, no UI imports. A code this build has no words for (of any shape) is hidden, never printed: a machine token is
 // not copy, and a record from a newer writer must not put one on a card.
-import type { SubtaskQueue, SubtaskState } from "./types";
+import type { SubtaskQueue, SubtaskState, SubtaskSummary } from "./types";
 
 const REASONS: Readonly<Record<string, string>> = {
   target_revoked: "目标机器已移除",
@@ -33,6 +33,14 @@ export function subtaskReasonText(reason: unknown): string | undefined {
 /** What the queue says about a waiting subtask: its place and the limit that holds it. */
 export function queuedText(queue: SubtaskQueue | undefined): string {
   return queue ? `排在第 ${queue.position} 位，同时最多运行 ${queue.limit} 个子任务。` : "在排队，有空位后自动开始。";
+}
+
+/** A state's words with what it waits for, when the record says: a blocked attempt waits for its predecessors, or for the attempt
+ * it replaces to end. The subtask card's badge and the 任务 view's card both say it this way. */
+export function subtaskStateText(item: Pick<SubtaskSummary, "state" | "blockedBy" | "supersedes">): string {
+  if (item.state === "blocked" && item.blockedBy?.length) return `等待 ${item.blockedBy.length} 个前置任务`;
+  if (item.state === "blocked" && item.supersedes) return "等待上次尝试结束";
+  return Object.hasOwn(SUBTASK_STATE_LABEL, item.state) ? SUBTASK_STATE_LABEL[item.state] : SUBTASK_STATE_LABEL.unknown;
 }
 
 /** The words for each subtask state, as the task card's badge says them (Desktop-Subtask-States). Every surface that names a

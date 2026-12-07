@@ -1,5 +1,5 @@
 // New thread composition from Desktop-Model-Picker.png.
-import { cleanup, effect, Image, type InputRef, keymap, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, effect, Image, type InputRef, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import paperclip from "../../assets/icons/paperclip.svg";
 import { Dialog, Input, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
@@ -25,6 +25,8 @@ import { newThreadMode } from "../data/modePicker";
 import { MODE_LABEL } from "../data/permissions";
 import { createFirstMessageQueue, type LocalService } from "./local-service/service";
 import { ProjectPicker } from "./ProjectPicker";
+import { compositionTracker } from "./ime";
+import { bindShortcut } from "./shortcuts";
 import { Spinner } from "./kit";
 
 export function createNewThreadState() {
@@ -264,7 +266,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     canMentionFiles: false,
     canSlashCommands: menu.canSlashCommands(),
   });
-  keymap.bind({ "mod+p": p.toggle, "mod+enter": () => { if (menu.composing() || menu.handleSubmitKey()) return; void submit(); } }, { when: "always" });
+  bindShortcut("project-picker", p.toggle);
+  // ⌘↵ sends from this page with either preference: it is the send key with ⌘↵ chosen, and this page has no other way of sending.
+  bindShortcut("send", () => { if (menu.composing() || menu.handleSubmitKey()) return; void submit(); }, { prefs: { commandEnter: true } });
+  const composition = compositionTracker();
   return (
     <View testID="new-thread-view" class={`relative flex-1 items-center ${composerAtBottom() ? "justify-end pb-4" : "justify-center pt-1.5"} ${mobile() ? "px-4" : "px-8"}`}
       onTouchStartCapture={() => { pointerDown = true; }} onTouchEndCapture={releasePointer} onTouchCancelCapture={releasePointer}>
@@ -291,9 +296,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onChange={({ value }) => menu.onChange(value)}
                 onSelectionChange={menu.onSelectionChange}
                 onCaretMove={menu.onCaretMove}
-                onCompositionChange={({ composing }) => menu.setComposing(composing)}
+                onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
                 onFocus={menu.onFocus}
-                onBlur={menu.onBlur}
+                onBlur={() => { menu.onBlur(); composition(false); }}
                 onSubmit={() => { if (!menu.handleSubmitKey()) void submit(); }}
                 class="h-[40px] text-sm leading-5 text-body placeholder:text-helper" />
             </View>

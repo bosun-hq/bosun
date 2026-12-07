@@ -13,6 +13,7 @@ test("通用 lists the bound shortcuts as rows with keycaps and nothing unbound"
     ["search", "⌘ K"], ["new-thread", "⌘ N"], ["find", "⌘ F"], ["file-search", "⌘ ⇧ F"], ["sidebar", "⌘ B"], ["split", "⌘ \\"], ["model", "⌘ ."],
     ["settings", "⌘ ,"], ["alternate-send", "⌘ Enter"], ["prompts", "⌥ ↑ / ⌥ ↓"],
     ["send", "Enter"], ["newline", "⇧ Enter"], ["close-split", "⌘ W"], ["terminal", "⌘ J"], ["project-picker", "⌘ P"],
+    ["next-waiting", "⌘ ⇧ A"], ["settings-search", "⌘ F"], ["scratch", "⌘ ⌥ N"],
   ]) {
     expect(app.shows(`id:shortcut:${id}`)).toBe(true);
     expect(app.texts()).toContain(keys);
@@ -53,6 +54,7 @@ test("通用 uses Ctrl and Alt off Apple platforms", async () => {
   expect(app.texts()).toContain("Ctrl N");
   expect(app.texts()).toContain("Alt ↑ / Alt ↓");
   expect(app.texts()).toContain("Ctrl Shift F");
+  expect(app.texts()).toContain("Ctrl Shift A");
 });
 
 test("外观 changes the colour scheme through Appearance and keeps it on the device", async () => {

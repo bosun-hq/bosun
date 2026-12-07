@@ -5,7 +5,7 @@
 // with its presence dot (`sidebarGroup.ts`): the machine is never written after the name, so a name only
 // truncates by the sidebar's width. Thread rows carry the runtime tile with its activity dot, as the board draws
 // them; there is no 从 T3 导入 section (the user's decision, #352): imported threads sit in their project group.
-import { computed, type JSX, keymap, Scroll, type Signal, signal, Text, View } from "nsh";
+import { computed, type JSX, Scroll, type Signal, signal, Text, View } from "nsh";
 import { asGroup } from "./a11y";
 import { Input, Tooltip } from "nsh/base";
 import { importedAt, importedTimeLabel, importMarks, importSource, isImported } from "../data/t3";
@@ -18,6 +18,8 @@ import { measured } from "./measure";
 import { type GroupHeader, groupHeader, groupPresence, machineStatus } from "./sidebarGroup";
 import { rowLabel, subtaskRowDetail, type ThreadActivity, threadActivity } from "../data/sidebar-rows";
 import { PaletteResults, useCommandPalette } from "./Search";
+import { compositionTracker } from "./ime";
+import { bindShortcut, shortcutHint } from "./shortcuts";
 import type { Appearance } from "../appearance";
 import { ThreadLimitIndicator } from "./limits/SidebarIndicator";
 import { SidebarHeader } from "./WindowChrome";
@@ -388,7 +390,8 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
   }, closeSearch);
   const threadsPhase = createLoadPhase(() => !s.threadsLoaded() && s.threadsLoading() && groups().length === 0);
   const reconnectPhase = createLoadPhase(() => s.connection() === "connecting" || s.connection() === "reconnecting");
-  keymap.bind("mod+n", () => { if (!s.chatSettingsOpen()) s.view.set("new"); }, { when: "always" });
+  bindShortcut("new-thread", () => { if (!s.chatSettingsOpen()) s.view.set("new"); });
+  const composition = compositionTracker();
 
   return (
     <View ref={measured("desk:sidebar-root")} testID="sidebar" class="w-[280px] gap-3 border-r border-hairline px-3">
@@ -397,15 +400,15 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
         <Button testID="return-to-account-threads" compact variant="tertiary" label="返回账号线程" onPress={props.returnToAccount} />
       </If>
       <View class="flex-row items-center gap-1">
-        <View role="button" testID="search-toggle" accessibilityLabel="搜索线程、消息和命令 ⌘K"
+        <View role="button" testID="search-toggle" accessibilityLabel={`搜索线程、消息和命令 ${shortcutHint("search")}`}
           onPress={() => s.searchOpen() ? closeSearch() : openSearch()}
           class="h-8 min-w-0 flex-1 flex-row items-center gap-2 rounded-full bg-fill-weak px-3">
           <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
           <Text class="min-w-0 flex-1 truncate text-sm text-description">搜索线程、消息和命令</Text>
-          <Text class="shrink-0 text-xs text-description">⌘K</Text>
+          <Text class="shrink-0 text-xs text-description">{shortcutHint("search")}</Text>
         </View>
         <View class="shrink-0"><IconButton testID="new-project" icon="folder" label="新建项目" onPress={props.onNewProject} /></View>
-        <View class="shrink-0"><IconButton testID="new-thread" icon="edit" label="新线程 ⌘N" onPress={() => props.onNewThread ? props.onNewThread() : s.view.set("new")} /></View>
+        <View class="shrink-0"><IconButton testID="new-thread" icon="edit" label={`新线程 ${shortcutHint("new-thread")}`} onPress={() => props.onNewThread ? props.onNewThread() : s.view.set("new")} /></View>
       </View>
 
       <If when={s.searchOpen()}>
@@ -418,8 +421,8 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
             autoFocus
             value={s.search()}
             onChange={({ value }) => s.search.set(value)}
-            onCompositionChange={({ composing }) => palette.composing.set(composing)}
-            onBlur={() => palette.composing.set(false)}
+            onCompositionChange={({ composing }) => { palette.composing.set(composing); composition(composing); }}
+            onBlur={() => { palette.composing.set(false); composition(false); }}
             onSubmit={palette.submit}
             autoCorrect={false}
             class="min-w-0 flex-1 text-[13px] text-body placeholder:text-helper"

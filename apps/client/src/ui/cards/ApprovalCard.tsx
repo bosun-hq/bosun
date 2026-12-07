@@ -11,8 +11,9 @@
 // The keys are armed by a Tab or a click onto one of its buttons, not by focusing the card body. ⏎ is the focused
 // button's own press, except while a confirmation is open, where it confirms it (shown on 确认).
 // The card never takes the keyboard focus by itself (it must not pull it from what the person is typing in): it has it
-// after a click or a Tab only. A text that is cut says how much is not shown, and a remembered scope cannot be confirmed
-// before its whole action is expanded. Several waiting requests are one open card and one row each (approvalQueue.ts).
+// after a click or a Tab, or when the person pressed "下一个等你处理的事项", which focuses the card body and arms nothing.
+// A text that is cut says how much is not shown, and a remembered scope cannot be confirmed before its whole action is
+// expanded. Several waiting requests are one open card and one row each (approvalQueue.ts).
 // An MCP tool can be declined with feedback, which the agent gets as the user's reply.
 // A card that has just appeared (opened by 显示, the next after a decision) and a request that was just re-written hold their
 // decision controls for 500 ms (reviewedFrame.ts) and again whenever the card moves under the pointer (../decisionGuard.ts); a decline, with words or not, signs the same reviewed request
@@ -48,6 +49,7 @@ import { heldKeyGuard } from "./heldKey";
 import { decisionGuard } from "../decisionGuard";
 import { approvalGuardKey, reviewedFrame } from "./reviewedFrame";
 import { BusyRing, ChoiceButton, Kbd, Origin, RawData, ShieldGlyph } from "./parts";
+import { cardFocus } from "../waitingWalk";
 
 export { offeredScopes };
 
@@ -578,8 +580,17 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
   const focused = () => DECISION_KINDS.has(focusKind());
   const inCard = () => focusKind() !== "";
   const hint = (key: string) => focused() ? key : undefined;
-  // The card itself has the focus (Tab then goes to 批准一次). Focus is the person's own (a click or a Tab); never ours.
+  // The card itself has the focus (Tab then goes to 批准一次). Focus is the person's own (a click, a Tab, or the key that goes
+  // to the next waiting item); never ours otherwise.
   const onCard = signal(false);
+  const focusRequest = cardFocus(s, id);
+  effect(() => {
+    if (!focusRequest.at() || historical()) return;
+    requestAnimationFrame(() => {
+      card?.focus();
+      focusRequest.done();
+    });
+  });
   const track = (kind: string) => ({
     onFocus: () => { onCard.set(false); s.setCard(id(), { focusKind: kind, focused: DECISION_KINDS.has(kind) }); },
     onBlur: () => { guard.up(); if (focusKind() === kind) s.setCard(id(), { focusKind: "", focused: false }); },

@@ -1,9 +1,10 @@
 // A finished subtask's outcome handed to this thread's agent. It is the subtask speaking, not the user: a quiet, left-aligned row
 // named after the subtask (its card's title, machine and runtime) instead of a right-aligned bubble, with the result as Markdown
 // (folded when long) and a copy button. Pressing the name scrolls to the subtask's card. In the queue it is one dashed line that
-// says what will happen to it: the writer accepts no edit, cancel or promote for it.
+// says what will happen to it and what it waits for: the writer accepts no edit, cancel or promote for it.
 import { Clipboard, signal, Text, View } from "nsh";
 import type { QueuedMessage, SubtaskSummary, TaskResultItem, ThreadId } from "../data/types";
+import { queuedResultText as waitText } from "../data/queue-copy";
 import type { Store } from "../store";
 import { Glyph } from "./glyphs";
 import { Dot, Icon, ink, seriesColor } from "./kit";
@@ -83,13 +84,21 @@ export function TaskResultRow(props: { item: () => TaskResultItem; store: Store;
   );
 }
 
-/** What happens to a result that waits in the queue. */
+/** What happens to a result that waits in the queue, and what it waits for when the thread shows why. */
 export function queuedResultText(store: Store, q: QueuedMessage): string {
   const result = q.taskResult!;
   const title = subtaskOf(store, result.task, result.childThreadId)?.title;
-  const who = title ? `子任务「${title}」` : "子任务";
-  if (result.unknown) return `${who}的结果已交给 agent，未收到确认，不会重复发送`;
-  return store.working() ? `${who}的结果已返回，这一轮结束后交给 agent` : `${who}的结果已返回，正在交给 agent`;
+  const machineId = store.summary()?.location.machineId;
+  const queue = store.queued();
+  const waiting = store.summary()?.waiting[0];
+  return waitText({
+    ...(title && { title }), ...(result.unknown && { unknown: true }),
+    machine: machineId ? store.machine(machineId) : null,
+    limited: store.limits.gated(),
+    behindRefused: queue.slice(0, Math.max(0, queue.findIndex(row => row.id === q.id))).some(row => row.refused),
+    working: store.working(),
+    ...(waiting && { waiting }),
+  });
 }
 
 export function QueuedTaskResult(props: { item: () => QueuedMessage; index: () => number; store: Store }) {

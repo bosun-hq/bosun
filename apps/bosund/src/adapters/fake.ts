@@ -10,6 +10,7 @@
 // - `die`: the runtime establishes its session, then its process dies: the run fails and the adapter closes;
 // - `big N`: replies with N two-byte characters;
 // - anything else: streams `echo: <text>` and completes.
+// Messages batched into one start are all delivered to that run; the first one decides what it does.
 // A forced interrupt kills the "process" too (the adapter closes).
 import type { RecordBody } from "@bosun/protocol";
 import { computeBind, computeQuestionBind, sameBind } from "./bind.ts";
@@ -42,6 +43,7 @@ const QUESTIONS = [{ id: "q1", question: "Which environment?", options: ["stagin
 export class FakeRuntimeAdapter implements RuntimeAdapter {
   readonly runtime = "claude" as const;
   readonly steerSemantics = "truncate_reply" as const;
+  readonly batchInput = true;
   readonly runtimeGen: string;
   nativeThreadId: string | null;
   /** The native session this adapter was opened to resume, if any. */
@@ -93,7 +95,10 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
       this.nativeThreadId = `fake_session_${this.config.thread}`;
       this.config.sink.nativeThread?.(this.nativeThreadId);
     }
-    this.deliver(run, input.message, input.delivery);
+    for (const message of [input.message, ...input.batch ?? []]) {
+      this.deliver(run, message, input.delivery);
+      if (input.batch?.length) this.config.sink.nativeMessageAccepted?.(run.id, message.item);
+    }
     this.put(run, run.id, "run", "running", { trigger: run.trigger, startedAt: run.startedAt, steerSemantics: this.steerSemantics });
     setTimeout(() => this.act(run, text), 1);
     return { ok: true, done };

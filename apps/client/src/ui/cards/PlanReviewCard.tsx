@@ -13,6 +13,7 @@ import { cardMarkdown } from "../markdown";
 import { MODE_DESCRIPTION } from "../mobile/modeSheetModel";
 import { PERMISSION_OF } from "../../data/modes";
 import { VerifiedPlanBody } from "./VerifiedPlanBody";
+import { cardFocus } from "../waitingWalk";
 
 /** The mode 开始执行 uses, and the other offered modes: ranked by permission, not by the request's order. */
 export function planModes(item: PlanReviewItem) {
@@ -85,6 +86,7 @@ export function PlanReviewCard(props: { item: () => PlanReviewItem; store: Store
   return (
     <TaskCard
       testID={`plan-review:${id()}`}
+      focusRequest={waiting() ? cardFocus(s, id) : undefined}
       label="计划确认"
       ring={waiting() && !historical() ? "info" : "neutral"}
       icon="list"

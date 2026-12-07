@@ -9,6 +9,7 @@ import type { Store } from "../../store";
 import { decisionGuard } from "../decisionGuard";
 import { Badge, Button, Icon, ink, TaskCard, type Tone } from "../kit";
 import { Indicator, Kbd, OptionRow, Origin, RawData } from "./parts";
+import { cardFocus } from "../waitingWalk";
 
 type Picks = Record<string, string[]>;
 type Others = Record<string, string>;
@@ -267,6 +268,7 @@ export function QuestionCard(props: { item: () => QuestionItem; store: Store }) 
   return (
     <TaskCard
       testID={`question:${props.item().id}`}
+      focusRequest={state() === "waiting" && !historical() ? cardFocus(props.store, () => props.item().id) : undefined}
       label={`提问：${statusLabel()}`}
       ring={state() === "waiting" && !historical() ? "info" : "neutral"}
       icon="help"

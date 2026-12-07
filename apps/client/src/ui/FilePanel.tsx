@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, Image, type InputRef, keymap, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, type InputRef, platform, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { localUrl } from "../data/attachments";
 import { changedFileStatus, type FileStatus } from "../data/file-status";
@@ -11,6 +11,8 @@ import { openExternalLink, openMessageLink } from "./links";
 import { Button, Icon, IconButton, ink, Spinner } from "./kit";
 import { formatBytes } from "./media/model";
 import { SafeMarkdown } from "./SafeMarkdown";
+import { compositionTracker } from "./ime";
+import { bindShortcut } from "./shortcuts";
 
 type TreeRow = { node: FileNode; depth: number };
 type Selection = {
@@ -407,18 +409,19 @@ export function FilePanel(props: { store: Store; thread: ThreadId; path?: () => 
     }
   };
 
+  const composition = compositionTracker();
   const closeSearch = () => {
     search("");
     searchOpen.set(false);
   };
   if (platform.desktop) {
-    keymap.bind("mod+shift+f", () => {
+    bindShortcut("file-search", () => {
       if (props.store.chatSettingsOpen()) return;
       if (searchOpen()) searchInput?.focus();
       else searchOpen.set(true);
-    }, { when: "always" });
+    });
     effect(() => {
-      if (searchOpen()) return keymap.bind("escape", () => { if (!props.store.chatSettingsOpen()) closeSearch(); }, { when: "always" });
+      if (searchOpen()) return bindShortcut("dismiss", () => { if (!props.store.chatSettingsOpen()) closeSearch(); });
     });
   }
   const toggle = (path: string) => expanded.update((previous) => {
@@ -444,6 +447,7 @@ export function FilePanel(props: { store: Store; thread: ThreadId; path?: () => 
         <View class={`gap-2 ${platform.desktop ? "px-1.5 pb-2" : ""}`}>
           <View class="flex-row items-center gap-1">
             <Input testID="file-search" accessibilityLabel="按文件名搜索" placeholder="按文件名搜索" value={query()} onChange={({ value }) => search(value)}
+              onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)}
               ref={(ref) => { searchInput = ref; }} autoFocus={platform.desktop}
               class={`${platform.desktop ? "h-8 text-sm" : "h-11 text-base"} min-w-0 flex-1 rounded-lg border border-hairline px-2.5 text-body`} />
             <If when={platform.desktop}><View class="shrink-0"><IconButton testID="file-search-close" icon="x" label="关闭搜索" onPress={closeSearch} /></View></If>

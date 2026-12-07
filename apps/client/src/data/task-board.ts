@@ -16,7 +16,7 @@
 // Pure, no UI imports: the root `bun test` covers it (tests/client-task-board).
 import { incomingAttemptKey, type IncomingTask, type IncomingTaskEntry } from "./incoming-tasks";
 import { linkedChild } from "./pending-approvals";
-import { SUBTASK_STATE_LABEL } from "./subtask-copy";
+import { subtaskStateText } from "./subtask-copy";
 import { isImported } from "./t3";
 import type { Machine, MachineId, SubtaskState, SubtaskSummary, ThreadId, ThreadSummary } from "./types";
 
@@ -242,7 +242,7 @@ export function taskBoard(input: {
     const offerWaits = offer === "waiting" && ADMISSION.has(subtask.state);
     cards.push({
       key, group: taskGroup(subtask.state), state: subtask.state,
-      label: admitted ? OFFER_LABEL[offer] : Object.hasOwn(SUBTASK_STATE_LABEL, subtask.state) ? SUBTASK_STATE_LABEL[subtask.state] : SUBTASK_STATE_LABEL.unknown,
+      label: admitted ? OFFER_LABEL[offer] : subtaskStateText(subtask),
       dot: admitted ? OFFER_DOT[offer] : Object.hasOwn(DOT, subtask.state) ? DOT[subtask.state] : "idle",
       needsYou: !admitted && (NEEDS_YOU.has(subtask.state) || offerWaits),
       title: subtask.title,

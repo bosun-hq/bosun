@@ -1,6 +1,7 @@
-import { effect, keymap, signal, Text, View } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import { Button } from "./kit";
 import { guardStep, type CloseVia, type GuardState } from "./closePolicy";
+import { bindShortcut } from "./shortcuts";
 
 /**
  * The close path every modal dialog with something to lose goes through (#302). The dialog spreads `guardedDialog` (or
@@ -10,6 +11,7 @@ import { guardStep, type CloseVia, type GuardState } from "./closePolicy";
  *
  * Escape ordering: `keymap.bind` runs "the newest binding that may fire" (nsh `Keymap` docs), and a dialog binds when it opens, so
  * its binding is newer than the window's (Desktop.tsx, AppShell's settings page, ThreadView's details), which were bound earlier.
+ * It is the registry's Esc (ui/shortcuts.ts), so it does nothing while an input method is composing.
  */
 export function closeGuard(options: {
   /** Whether closing now would lose typed input or a flow in progress; absent means nothing to lose. */
@@ -31,7 +33,7 @@ export function closeGuard(options: {
   };
   effect(() => {
     if (options.active && !options.active()) return undefined;
-    return keymap.bind("escape", () => request("escape"), { when: "always" });
+    return bindShortcut("dismiss", () => request("escape"));
   });
   // A question must not outlive the step it was asked on: the first run is the initial state, later runs are changes.
   effect(() => {

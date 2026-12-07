@@ -158,7 +158,16 @@ export type Attention = {
   runtime: string;
   /** "批准", "dev-vm · 批准", "dev-vm · 回复" */
   detail: string;
+  /** The request's stable identity (`Pending.key`), what it waits for first (a thread's most urgent kind) and since when:
+   * the order of "下一个等你处理的事项" (data/waiting-order.ts). */
+  pendingKey: string;
+  kind: PendingKind;
+  since: number;
 };
+
+/** A thread's most urgent waiting kind: an approval or a question before a plan, a plan before a secret. */
+const URGENCY: readonly WaitingKind[] = ["approval", "question", "plan", "secret"];
+const mostUrgent = (kinds: readonly WaitingKind[]): WaitingKind => URGENCY.find((kind) => kinds.includes(kind)) ?? kinds[0]!;
 
 /** What a subtask's request is in the words of its row: `批准`, `回复`, and the child's own kinds when it waits ahead of its task. */
 const subtaskWhat = (kind: PendingKind) => kind === "approval" ? "批准" : kind === "reply" || kind === "question" ? "回复" : waitingLabel[kind];
@@ -173,11 +182,13 @@ export function attention(threads: ThreadSummary[], machineLabel: (machineId: st
     if (entry.subtaskItemId === undefined) {
       const t = byId.get(entry.threadId)!;
       const what = waitingLabel[t.waiting[0]!];
-      out.push({ key: t.id, threadId: t.id, title: t.title, runtime: t.location.runtime, detail: t.waiting.length > 1 ? `${what} · ${t.waiting.length}` : what });
+      out.push({ key: t.id, threadId: t.id, title: t.title, runtime: t.location.runtime, detail: t.waiting.length > 1 ? `${what} · ${t.waiting.length}` : what,
+        pendingKey: entry.key, kind: mostUrgent(t.waiting), since: entry.since });
       continue;
     }
     out.push({ key: entry.subtaskItemId, threadId: entry.threadId, ...(entry.childThreadId && { childThreadId: entry.childThreadId }), title: entry.title,
-      runtime: entry.runtime, detail: waitingSubtaskDetail(byId.get(entry.threadId)!.location.machineId, entry.machineId, subtaskWhat(entry.kind), machineLabel) });
+      runtime: entry.runtime, detail: waitingSubtaskDetail(byId.get(entry.threadId)!.location.machineId, entry.machineId, subtaskWhat(entry.kind), machineLabel),
+      pendingKey: entry.key, kind: entry.kind, since: entry.since });
   }
   return out;
 }

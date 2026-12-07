@@ -1,4 +1,4 @@
-import { effect, type InputRef, keymap, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { effect, type InputRef, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import type { Notifier } from "../../notify/notifier";
 import { NotificationSettings } from "../Notifications";
@@ -32,6 +32,8 @@ import { ImportPage } from "./ImportPage";
 import { ProjectsPage } from "./ProjectsPage";
 import { RuntimesPage } from "./RuntimesPage";
 import { createAppearance, type Appearance } from "../../appearance";
+import { compositionTracker } from "../ime";
+import { bindShortcut, shortcutHint } from "../shortcuts";
 
 export type SettingsSection = "general" | "appearance" | "notifications" | "chat" | "machines" | "projects" | "runtimes" | "permissions" | "account" | "privacy" | "storage" | "publish" | "import" | "about";
 type NavItem = { id: SettingsSection; label: string; icon: SettingsIconName; group: number };
@@ -82,7 +84,8 @@ export function SettingsPage(props: SettingsPageProps) {
   const removal = signal<{ target: RemovalTarget; last: boolean } | null>(null);
   const appearance = props.appearance ?? createAppearance();
   let searchInput: InputRef | undefined;
-  keymap.bind("mod+f", () => searchInput?.focus(), { when: "always" });
+  bindShortcut("settings-search", () => searchInput?.focus());
+  const composition = compositionTracker();
   // The moment the Mac becomes a machine of the account (the install just succeeded), 这台 Mac stays selected as that machine: the person
   // stays on the page where they pressed 安装本机服务 instead of landing on another machine.
   const selectedId = () => selectedMachine() === THIS_MAC && thisMacListed() ? props.localService!.device()! : selectedMachine();
@@ -134,8 +137,9 @@ export function SettingsPage(props: SettingsPageProps) {
         <View class="my-2.5 mx-2.5 h-8 flex-row items-center gap-2 rounded-full bg-fill-weak pl-3 pr-2">
           <View class="shrink-0"><Icon name="search" size={15} color={ink.description} /></View>
           <Input testID="settings-search" value={search()} onChange={({ value }) => search.set(value)} placeholder="搜索设置" ref={ref => { searchInput = ref; }}
+            onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)}
             accessibilityLabel="搜索设置" class="min-w-0 flex-1 text-[13px] text-title" />
-          <Text class="shrink-0 font-mono text-[11px] text-helper">⌘F</Text>
+          <Text class="shrink-0 font-mono text-[11px] text-helper">{shortcutHint("settings-search")}</Text>
         </View>
         <Scroll class="min-h-0 flex-1 px-2.5 pt-1">
           <If when={nothingListed()}><Text testID="settings-search-empty" class="px-2.5 pt-2 text-sm text-description">没有匹配的设置</Text></If>

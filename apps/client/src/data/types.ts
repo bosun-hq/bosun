@@ -943,7 +943,9 @@ export type QueuedMessage = { id: string; text: string; replyTo?: ReplyTarget; a
   files?: Attachment[];
   /** A subtask's result waiting for the agent, not the user's message: the writer accepts no edit, cancel or promote for it.
    * `unknown`: it was handed over but its receipt was never confirmed (never sent again). */
-  taskResult?: { task?: string; childThreadId?: ThreadId; unknown?: boolean } };
+  taskResult?: { task?: string; childThreadId?: ThreadId; unknown?: boolean };
+  /** The machine refused to send this message; the queue behind it waits until it is retried, edited or removed. */
+  refused?: true };
 
 export type PullRequestRef = { repo: string; number: number };
 export type PullRequestCheck = { name: string; state: "passed" | "failed" | "pending" | "skipped" };
@@ -1016,6 +1018,8 @@ export type TimelineRecord = {
   seq: number;
   /** The position is for display only until an assistant record is applied. */
   tentative?: true;
+  /** When this version of the record was written (its author's wall clock, Unix ms), when the record says. */
+  ts?: number;
 };
 export type SearchHit = { threadId: ThreadId; itemId: string; snippet: string };
 
