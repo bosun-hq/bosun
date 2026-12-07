@@ -20,6 +20,7 @@ import { subagentItem, subagentTag } from "./subagent";
 import type { RunLabel } from "./run-labels";
 import { namedByPrompt, threadDisplayTitle } from "./threadTitle";
 import { queuedText, subtaskReasonText } from "./subtask-copy";
+import { taskResultDeliveries } from "./task-result-delivery";
 import { subtaskTitle } from "./subtask-title";
 import { contextFromTask, subtaskPlanReview } from "./subtask-records";
 import { MODE_LABEL } from "./permissions";
@@ -510,18 +511,20 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const messages = items.filter(r => !isSubagentRecord(r) &&
     (r.kind === "assistant_message" || r.kind === "user_message" && r.status === "completed"));
   const regrouped = nativeImportGroup(provenance.imported) && items.findLast(importProjectChange)?.data.project;
+  const resultDelivery = taskResultDeliveries(items, body => taskResultOf(body)?.attempt);
   const subtasks = items.filter(r => r.kind === "task").map(body => {
     const { id: itemId, title, machineId, state, task, attempt, childThreadId, dependsOn, blockedBy, supersedes, breaker } = taskItem(body);
     const canLinkChild = childThreadId && (body.data.attempt === undefined || attempt !== undefined);
     const usagePause = state === "paused" && attempt ? attemptPause(id, body, attempt) : undefined;
     const latest = latestLine(text(object(body.data.result).summary) || text(body.data.summary));
+    const delivery = resultDelivery(attempt, state);
     return {
       id: itemId, title, machine: machineId, runtime: runtime(object(body.data.target).runtime), state, updatedAt: body.ts,
       ...(task && { task }), ...(attempt && { attempt }), ...(canLinkChild && { childThreadId }),
       ...(usagePause && { usagePause }),
       ...(labelOf?.(body).runtime && { dispatchedBy: labelOf(body).runtime }),
       ...(dependsOn && { dependsOn }), ...(blockedBy && { blockedBy }), ...(supersedes && { supersedes }),
-      ...(breaker && { breaker }), ...(latest && { latest }),
+      ...(breaker && { breaker }), ...(latest && { latest }), ...(delivery && { resultDelivery: delivery }),
     };
   });
   const blockerLabels = {

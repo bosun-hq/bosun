@@ -11,7 +11,11 @@ function gitArgs(args: readonly string[]): string[] {
 }
 
 function gitEnv(): Record<string, string> {
-  return { ...(process.env.PATH && { PATH: process.env.PATH }), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
+  // Replacement refs can substitute another commit's content under a requested object id.
+  return {
+    ...(process.env.PATH && { PATH: process.env.PATH }),
+    GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1",
+  };
 }
 
 export function workspaceGit(cwd: string, run: Runner = runArgv) {

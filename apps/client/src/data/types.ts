@@ -6,6 +6,7 @@ import type { NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/id
 import type { ReadPosition } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
 import type { NetworkApproval } from "./network-approval";
+import type { TaskResultDelivery } from "./task-result-delivery";
 import type { LocalImage } from "./attachments";
 import type { BlobReference } from "@bosun/crypto";
 import type { RunLabels } from "./run-labels";
@@ -119,6 +120,8 @@ export type SubtaskSummary = {
   dispatchedBy?: Runtime;
   /** One line of the newest summary the verified task record carries (its `result.summary`, else `summary`), shortened. */
   latest?: string;
+  /** Delivery evidence for the final outcome, derived from the parent's records. Older cached summaries may omit it. */
+  resultDelivery?: TaskResultDelivery;
 };
 
 export type ThreadSummary = {

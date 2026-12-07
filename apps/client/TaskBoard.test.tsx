@@ -47,6 +47,15 @@ test("each card sits in its group and says its own state", async () => {
   expect(app.shows(`${row("running")} >> text:/Synthetic step 3 of 5/`)).toBe(true);
 });
 
+test("a finished task whose outcome the agent has not confirmed says so in one quiet line", async () => {
+  const app = await start();
+  expect(app.shows(`${row("failed")} >> id:task-result-note:t-pay:tsk_failed`)).toBe(true);
+  expect(app.shows(`${row("failed")} >> text:结果已返回，尚未确认 agent 已收到`)).toBe(true);
+  // A receipt in the parent's records ends it; a task still running has no outcome to confirm.
+  expect(app.shows("id:task-result-note:t-pay:tsk_done")).toBe(false);
+  expect(app.shows("id:task-result-note:t-pay:tsk_running")).toBe(false);
+});
+
 test("a request whose parent thread is not here is a card of its own that opens the inbox", async () => {
   const app = await start();
   const id = "id:task-row:incoming:tsk_far";

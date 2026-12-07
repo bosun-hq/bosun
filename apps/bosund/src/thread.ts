@@ -505,7 +505,8 @@ export class ThreadRuntime {
   queueTaskResult(
     input: UserInput, runtimeGen: string, attempt: string, claim: () => boolean, session?: TaskDeliverySession,
   ): boolean {
-    if (this.closed || this.adapter?.runtimeGen !== runtimeGen || this.adapter.isClosed ||
+    if (this.closed || this.deps.store.sessionReplacement(this.thread) ||
+        this.adapter?.runtimeGen !== runtimeGen || this.adapter.isClosed ||
         (session && !Bun.deepEquals(session, this.taskDeliverySession()))) return false;
     const queued = this.writer.atomic(() => {
       if (!claim()) return false;
@@ -540,6 +541,20 @@ export class ThreadRuntime {
       return adapter.runtimeGen;
     }
     return undefined;
+  }
+
+  /**
+   * Open the thread's current native session for a result whose spawning session is gone. `false` means the
+   * thread cannot take a turn now (a replacement is pending, dispatch is held, or the session cannot open).
+   */
+  async openTaskResultSession(): Promise<{ runtimeGen: string; session: TaskDeliverySession | undefined } | false> {
+    const ready = () => !this.closed && !this.deps.store.sessionReplacement(this.thread) &&
+      this.deps.canDispatch() && !this.limit.held;
+    if (!ready()) return false;
+    let adapter: RuntimeAdapter;
+    try { adapter = await this.ensureAdapter(); } catch { return false; }
+    if (!ready() || this.adapter !== adapter || adapter.isClosed) return false;
+    return { runtimeGen: adapter.runtimeGen, session: this.taskDeliverySession() };
   }
 
   private taskDeliverySession(): TaskDeliverySession | undefined {

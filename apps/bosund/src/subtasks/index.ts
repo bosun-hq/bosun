@@ -923,6 +923,20 @@ export class Subtasks {
     return true;
   }
 
+  /**
+   * The delivery claim belongs to the parent thread across its adapter sessions. When the spawning session was
+   * replaced before any path claimed the outcome, point injection at the thread's current session instead.
+   */
+  rebindResultDelivery(attempt: string, runtimeGen: string, session: TaskDeliverySession | undefined): boolean {
+    const row = this.journal.parent(attempt);
+    if (!row?.current || !row.delegation || this.journal.resultDelivery(attempt) !== undefined) return false;
+    row.delegation.runtimeGen = runtimeGen;
+    if (session) row.delegation.deliverySession = session;
+    else delete row.delegation.deliverySession;
+    this.journal.putParent(row);
+    return true;
+  }
+
   private emitOutcome(row: ParentAttempt): void {
     this.journal.emit({
       kind: "result", id: idOf(row), parentThread: row.parentThread, parentRun: row.parentRun,

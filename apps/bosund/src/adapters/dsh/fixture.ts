@@ -29,6 +29,12 @@ let promptId: number | undefined;
 let waitForPermission = false;
 let cancelSeen = false;
 let guidanceReceived = false;
+// A scripted turn: `script:` + JSON { send, await, end }. `send` holds messages, or raw stdout lines as strings;
+// `await` lists ids of requests in `send` whose replies must be -32601 before `end` answers the prompt.
+type Script = { send?: (object | string)[]; await?: string[]; end?: { stopReason: string } | { error: object } };
+let script: { pending: Set<string>; end: Script["end"] } | undefined;
+const finish = (end: Script["end"] = { stopReason: "end_turn" }) =>
+  send({ id: promptId, ...("error" in end ? { error: end.error } : { result: end }) });
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   const { id, method, params } = message;
@@ -45,6 +51,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "session/resume":
+      if (params.sessionId === "removed") {
+        send({ id, error: { code: -32002, message: "Resource not found" } });
+        break;
+      }
       if (params.sessionId !== sessionId) {
         send({ id, error: { code: -32602, message: "Unknown session" } });
         break;
@@ -60,6 +70,16 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (guidance.length !== 1 || guidance[0]?.text !== "[Bosun daemon guidance]\n" + taskGuidance()) process.exit(10);
         if (text !== "429") guidanceReceived = true;
       } else if (guidance.length) process.exit(10);
+      if (text.startsWith("script:")) {
+        const steps: Script = JSON.parse(text.slice("script:".length));
+        for (const step of steps.send ?? []) {
+          if (typeof step === "string") console.log(step);
+          else send(step);
+        }
+        if (steps.await?.length) script = { pending: new Set(steps.await), end: steps.end };
+        else finish(steps.end);
+        break;
+      }
       if (text === "429") {
         send({ id, error: { code: -32603, message: "synthetic HTTP error", data: { statusCode: 429, headers: { "Retry-After": "60" } } } });
         break;
@@ -107,6 +127,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: promptId, result: { stopReason: "cancelled" } });
       break;
     default:
+      if (script?.pending.has(id)) {
+        if (message.error?.code !== -32601) process.exit(11);
+        script.pending.delete(id);
+        if (!script.pending.size) {
+          finish(script.end);
+          script = undefined;
+        }
+        break;
+      }
       if (id === "cancel-approval") {
         if (!cancelSeen || message.result?.outcome?.outcome !== "cancelled") process.exit(8);
         waitForPermission = false;

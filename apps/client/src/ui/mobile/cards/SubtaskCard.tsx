@@ -259,6 +259,8 @@ export function MobileSubtaskCard(props: { item: () => SubtaskItem; store: Store
         </If>
       </If>
 
+      <If when={m.resultNote()}>{(note) => <Caption testID={`subtask-result-note:${id}`}>{note()}</Caption>}</If>
+
       <If when={m.dependencies().length > 0}>
         <View testID={`task-dependencies:${id}`} class="gap-1.5">
           <Caption>前置任务</Caption>

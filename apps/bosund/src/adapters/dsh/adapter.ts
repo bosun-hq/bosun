@@ -9,6 +9,10 @@ import {
 } from "../types.ts";
 import { httpFailure, retryAfter, usageLimit } from "../failures.ts";
 import { DshRpcError, object, openPeer, type Peer, type RpcId } from "./peer.ts";
+import {
+  CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, PERMISSION_OPTIONS, SESSION_UPDATES, TOOL_CONTENT, UNKNOWN_STOP,
+  errorEntry, logName, tier, turnEnd,
+} from "./acp.ts";
 import { taskGuidance } from "../task-guidance.ts";
 
 import { TASK_MCP_NAME } from "../../subtasks/tools.ts";
@@ -19,11 +23,13 @@ export interface DshAdapterConfig extends AdapterConfig {
   env?: Record<string, string | undefined>;
   /** Local configuration patch paths. The mandatory privacy patch is appended last. */
   patches?: readonly string[];
+  /** Daemon log for ACP names Bosun does not show. Lines carry method, kind and type names and counts only. */
+  log?: (message: string) => void;
 }
 
-const permissionChoices = new Map<string, ApprovalChoice>([
+const permissionChoices = new Map<string, ApprovalChoice>(([
   ["allow_once", "approve_once"], ["reject_once", "decline"],
-]);
+] as const).filter(([kind]) => tier(PERMISSION_OPTIONS, kind) === "selected"));
 
 const unsupportedRules: Failure = {
   class: "permission_error", retryable: false, message: "This DSH runtime cannot enforce Bosun approval rules.",
@@ -48,7 +54,15 @@ interface Run {
   sessionFailure?: SessionFailure;
   tools: Map<string, Record<string, unknown>>;
   contextUsage?: { used: number; size: number };
+  /** Prompt text blocks and image count, to check a user_message_chunk echo. */
+  sent: { text: string; images: number };
+  plan?: { item: string; steps: { text: string; status: string }[] };
+  compactions: Set<string>;
+  /** Diagnostics already logged in this run, so each one appears once per run. */
+  traced: Set<string>;
 }
+
+const PLAN_STATUS: Record<string, string> = { pending: "pending", in_progress: "running", completed: "completed" };
 
 class DshAdapter implements RuntimeAdapter {
   readonly runtime = "dsh";
@@ -64,6 +78,8 @@ class DshAdapter implements RuntimeAdapter {
   private closed = false;
   private pending = new Map<string, PendingApproval>();
   private stopReason: "cancelled" | "interrupted" | undefined;
+  /** Diagnostics logged outside a run, once per adapter. */
+  private idleTraced = new Set<string>();
 
   constructor(private readonly config: DshAdapterConfig) {}
 
@@ -103,6 +119,7 @@ class DshAdapter implements RuntimeAdapter {
         signal: launchAbort.signal,
         onMessage: message => this.receive(message),
         onExit: () => { this.closed = true; },
+        ...(this.config.log && { log: this.config.log }),
         ...(this.config.now && { now: this.config.now }),
       });
       await Promise.race([this.openSession(), expired]);
@@ -152,6 +169,7 @@ class DshAdapter implements RuntimeAdapter {
       ...params, ...(resume ? { sessionId: resume } : {}),
     }).catch(error => {
       if (resume && error instanceof DshRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
+      if (resume && error instanceof DshRpcError && error.code === -32002) throw new NativeSessionMissing();
       throw error;
     }));
     const session = resume ?? result.sessionId;
@@ -219,7 +237,8 @@ class DshAdapter implements RuntimeAdapter {
     if (input.resumes && input.account !== account) return { ok: false, code: "runtime_error",
       failure: { class: "runtime_unavailable", retryable: false, message: "DSH account changed" } };
     const run: Run = {
-      id: input.run, trigger: input.trigger, interrupted: false, tools: new Map(),
+      id: input.run, trigger: input.trigger, interrupted: false, tools: new Map(), compactions: new Set(), traced: new Set(),
+      sent: { text: prompt.map(part => "text" in part ? String(part.text) : "").join("\n"), images: message.images?.length ?? 0 },
       ...(account && { account }), ...(input.resumes && { resumes: input.resumes }),
       ...((input.resumes || input.requireNativeReceipt) && { accepted: ack.resolve }),
       ...(!input.resumes && input.requireNativeReceipt && { pendingMessage: input }),
@@ -274,26 +293,35 @@ class DshAdapter implements RuntimeAdapter {
       const result = object(await this.peer.request("session/prompt", { sessionId: this.session, prompt }));
       if (typeof result.stopReason !== "string") throw new Error("Missing ACP stop reason");
       this.confirm(run);
-      status = result.stopReason === "cancelled" ? (run.interrupted ? "interrupted" : "cancelled") : "completed";
+      const end = turnEnd(result.stopReason);
+      if (!end) this.trace(run, `stop_reason ${logName(result.stopReason)}`);
+      status = !end ? "failed" : end.status === "cancelled" ? (run.interrupted ? "interrupted" : "cancelled") : end.status;
+      failure = !end ? UNKNOWN_STOP : end.status === "failed" ? end.failure : undefined;
     } catch (error) {
       status = this.stopReason ?? "failed";
-      if (error instanceof DshRpcError && error.status === 429) {
+      const entry = error instanceof DshRpcError ? errorEntry(error.code) : undefined;
+      if (entry?.kind === "cancelled") {
+        status = this.stopReason ?? (run.interrupted ? "interrupted" : "cancelled");
+      } else if (error instanceof DshRpcError && entry?.kind !== "failure" && error.status === 429) {
         this.confirm(run, false);
         failure = usageLimit(run.account, undefined, retryAfter(error.retryAfter, error.receivedAt));
       } else if (error instanceof DshRpcError) {
         if (run.pendingMessage && run.accepted && error.sessionFailure) run.sessionFailure = error.sessionFailure;
-        failure = httpFailure(error.status);
+        // A specific ACP code decides; a generic one defers to the provider's HTTP status in the error data.
+        const http = entry?.kind === "failure" ? undefined : httpFailure(error.status);
+        failure = http && (http.class !== "unknown" || !entry) ? http : entry!.failure;
+        if (!entry) this.trace(run, `error_code ${typeof error.code === "number" ? error.code : "<invalid>"}`);
         if (run.accepted && !["validation_error", "permission_error"].includes(failure.class)) {
           failure = { class: "transport_error", retryable: false, message: "DSH continue delivery could not be confirmed" };
         }
       } else {
         failure = { class: "transport_error", retryable: true, message: "DSH connection failed" };
       }
-      if (status === "failed" && failure.class !== "usage_limit" && !run.accepted) {
-        this.emit(this.record(run, "error", "failed", { ...failure }));
-      }
     } finally {
       this.config.taskMcp?.turnEnded?.(run.id);
+    }
+    if (status === "failed" && failure && failure.class !== "usage_limit" && !run.accepted) {
+      this.emit(this.record(run, "error", "failed", { ...failure }));
     }
     if (run.accepted) {
       run.accepted(false);
@@ -301,6 +329,7 @@ class DshAdapter implements RuntimeAdapter {
       return { run: run.id, status, ...(failure && { failure }) };
     }
     this.cancelApprovals(this.closed ? "runtime_restarted" : run.interrupted ? "interrupted" : "run_ended");
+    if (run.plan) this.emit(this.record(run, "plan", status, { steps: run.plan.steps }, run.plan.item));
     if (run.contextUsage) {
       this.emit(this.record(run, "usage", "completed", {
         model: this.model, context: run.contextUsage,
@@ -362,17 +391,33 @@ class DshAdapter implements RuntimeAdapter {
     await this.peer.close();
   }
 
+  /** Logs a name Bosun receives but does not show, once per run (or once per adapter between runs). */
+  private trace(run: Run | null, what: string) {
+    const seen = run?.traced ?? this.idleTraced;
+    if (seen.has(what)) return;
+    seen.add(what);
+    this.config.log?.(`dsh acp unhandled ${what} thread=${logName(this.config.thread)}${run ? ` run=${logName(run.id)}` : ""}`);
+  }
+
   private receive(message: Record<string, unknown>) {
     const { method, id } = message;
     const params = object(message.params);
     const run = this.run;
-    if (method === "session/update" && run && params.sessionId === this.session) {
+    if (method === "session/update") {
       const update = object(params.update);
-      if (["agent_message_chunk", "agent_thought_chunk", "tool_call"].includes(String(update.sessionUpdate))) this.confirm(run);
-      this.update(run, update);
+      if (run && params.sessionId === this.session) {
+        if (["agent_message_chunk", "agent_thought_chunk", "tool_call"].includes(String(update.sessionUpdate))) this.confirm(run);
+        this.update(run, update);
+      } else if (tier(SESSION_UPDATES, update.sessionUpdate) !== "consumed") {
+        // Between turns only state the adapter does not show may arrive; anything else is late output.
+        this.trace(run, `session_update_outside_turn ${logName(update.sessionUpdate)}`);
+      }
       return;
     }
-    if (typeof id !== "number" && typeof id !== "string") return;
+    if (typeof id !== "number" && typeof id !== "string") {
+      if (tier(CLIENT_NOTIFICATIONS, method) !== "consumed") this.trace(run, `notification ${logName(method)}`);
+      return;
+    }
     if (run && !run.interrupted && params.sessionId === this.session) {
       if (method === "session/request_permission") {
         this.confirm(run);
@@ -391,49 +436,115 @@ class DshAdapter implements RuntimeAdapter {
       this.peer.reject(id, -32601, "Elicitation is unsupported");
       return;
     }
-    if (method === "session/request_permission") this.peer.reply(id, { outcome: { outcome: "cancelled" } });
-    else this.peer.reject(id, -32601, "Unsupported ACP request");
+    if (method === "session/request_permission") {
+      this.peer.reply(id, { outcome: { outcome: "cancelled" } });
+      return;
+    }
+    // fs/*, terminal/* and unknown methods. Parameter values may hold paths or file content: log keys only.
+    const keys = Object.keys(params).slice(0, 16).map(logName).sort().join(",");
+    this.trace(run, `request ${logName(method)}${tier(CLIENT_REQUESTS, method) ? "" : " (not in schema)"} keys=${keys || "-"}`);
+    this.peer.reject(id, -32601, "Unsupported ACP request");
   }
 
   private update(run: Run, update: Record<string, unknown>) {
     const kind = update.sessionUpdate;
-    if (kind === "usage_update") {
-      const { used, size } = update;
-      // ACP reports context occupancy, which may decrease after compaction.
-      if (typeof used === "number" && Number.isSafeInteger(used) && used >= 0 &&
-          typeof size === "number" && Number.isSafeInteger(size) && size > 0) {
-        run.contextUsage = { used, size };
-        this.nearLimit = nearContextLimit(used, size);
-      }
+    if (tier(SESSION_UPDATES, kind) === undefined || tier(SESSION_UPDATES, kind) === "unhandled") {
+      this.trace(run, `session_update ${logName(kind)}${tier(SESSION_UPDATES, kind) ? "" : " (not in schema)"}`);
       return;
     }
+    switch (kind as keyof typeof SESSION_UPDATES) {
+      case "usage_update": {
+        const { used, size } = update;
+        // ACP reports context occupancy, which may decrease after compaction.
+        if (typeof used === "number" && Number.isSafeInteger(used) && used >= 0 &&
+            typeof size === "number" && Number.isSafeInteger(size) && size > 0) {
+          run.contextUsage = { used, size };
+          this.nearLimit = nearContextLimit(used, size);
+        }
+        return;
+      }
+      case "tool_call":
+      case "tool_call_update":
+        this.toolCall(run, update);
+        return;
+      case "agent_message_chunk":
+      case "agent_thought_chunk": {
+        const content = object(update.content);
+        const thought = kind === "agent_thought_chunk";
+        const text = this.messageText(run, content, thought ? "thought_content" : "message_content");
+        if (text === undefined) return;
+        const block = this.record(run, thought ? "reasoning" : "assistant_message", "completed",
+          { text, ...(thought ? { summary: [] } : {}) });
+        this.config.sink.frame({ kind: "delta", item: block.item, part: thought ? "reasoning" : "text", idx: 0, text });
+        this.emit(block);
+        return;
+      }
+      case "user_message_chunk": {
+        // The prompt is already recorded as the user_message; an echo that differs from it is traced.
+        const content = object(update.content);
+        const echoed = content.type === "text" ? typeof content.text === "string" && run.sent.text.includes(content.text)
+          : content.type === "image" && run.sent.images > 0;
+        if (!echoed) this.trace(run, `user_echo_mismatch ${logName(content.type)}`);
+        return;
+      }
+      case "plan": {
+        const steps = (Array.isArray(update.entries) ? update.entries : []).map(object)
+          .filter(entry => typeof entry.content === "string")
+          .map(entry => ({ text: entry.content as string, status: PLAN_STATUS[String(entry.status)] ?? "pending" }));
+        run.plan = { item: run.plan?.item ?? this.id("itm"), steps };
+        this.emit(this.record(run, "plan", "running", { steps }, run.plan.item));
+        return;
+      }
+      case "compaction_update": {
+        const compaction = update.compactionId;
+        if (update.status !== "completed" || typeof compaction !== "string" || run.compactions.has(compaction)) return;
+        run.compactions.add(compaction);
+        this.emit(this.record(run, "compaction", "completed", {}));
+        return;
+      }
+      case "available_commands_update":
+      case "session_info_update":
+        return;
+    }
+  }
+
+  /** Text of a message or thought chunk, or undefined after tracing a content type Bosun cannot show. */
+  private messageText(run: Run, content: Record<string, unknown>, where: string): string | undefined {
+    if (tier(MESSAGE_CONTENT, content.type) === "rendered") {
+      if (content.type === "text" && typeof content.text === "string") return content.text;
+      if (content.type === "resource_link" && typeof content.uri === "string" && typeof content.name === "string") {
+        const label = typeof content.title === "string" && content.title ? content.title : content.name;
+        const uri = content.uri.replace(/[\s<>]/g, encodeURIComponent);
+        return `[${label.replace(/[[\]\\]/g, "\\$&")}](<${uri}>)`;
+      }
+    }
+    this.trace(run, `${where} ${logName(content.type)}${tier(MESSAGE_CONTENT, content.type) ? "" : " (not in schema)"}`);
+  }
+
+  private toolCall(run: Run, update: Record<string, unknown>) {
     const tool = update.toolCallId;
-    if ((kind === "tool_call" || kind === "tool_call_update") && typeof tool === "string") {
-      const { sessionUpdate, ...fields } = update;
-      const invocation = { ...run.tools.get(tool), ...fields };
-      if (this.isRecallCall(invocation)) {
-        delete invocation.rawInput;
-        delete invocation.rawOutput;
-        delete invocation.content;
-      }
-      run.tools.set(tool, invocation);
-      for (const [request, pending] of [...this.pending]) {
-        if (pending.tool !== tool) continue;
-        const tuple = this.approvalTuple(run, request, pending);
-        if (sameBind(String(pending.record.data.bind), computeBind(tuple))) continue;
-        this.finishPending(request, pending, "cancelled", { reason: "action_changed" });
-        this.publishPermission(run, pending.id, tool, pending.input, pending.options);
-      }
-      return;
+    if (typeof tool !== "string") return;
+    for (const entry of Array.isArray(update.content) ? update.content : []) {
+      // No DSH tool output is shown yet, so every content type is traced.
+      const type = object(entry).type;
+      const known: string | undefined = tier(TOOL_CONTENT, type);
+      if (known !== "rendered") this.trace(run, `tool_content ${logName(type)}${known ? "" : " (not in schema)"}`);
     }
-    const content = object(update.content);
-    if (content.type !== "text" || typeof content.text !== "string") return;
-    if (kind !== "agent_message_chunk" && kind !== "agent_thought_chunk") return;
-    const thought = kind === "agent_thought_chunk";
-    const block = this.record(run, thought ? "reasoning" : "assistant_message", "completed",
-      { text: content.text, ...(thought ? { summary: [] } : {}) });
-    this.config.sink.frame({ kind: "delta", item: block.item, part: thought ? "reasoning" : "text", idx: 0, text: content.text });
-    this.emit(block);
+    const { sessionUpdate, ...fields } = update;
+    const invocation = { ...run.tools.get(tool), ...fields };
+    if (this.isRecallCall(invocation)) {
+      delete invocation.rawInput;
+      delete invocation.rawOutput;
+      delete invocation.content;
+    }
+    run.tools.set(tool, invocation);
+    for (const [request, pending] of [...this.pending]) {
+      if (pending.tool !== tool) continue;
+      const tuple = this.approvalTuple(run, request, pending);
+      if (sameBind(String(pending.record.data.bind), computeBind(tuple))) continue;
+      this.finishPending(request, pending, "cancelled", { reason: "action_changed" });
+      this.publishPermission(run, pending.id, tool, pending.input, pending.options);
+    }
   }
 
   private isRecallCall(fields: Record<string, unknown>): boolean {

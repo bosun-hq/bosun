@@ -18,6 +18,7 @@ import { incomingAttemptKey, type IncomingTask, type IncomingTaskEntry } from ".
 import { linkedChild } from "./pending-approvals";
 import { subtaskStateText } from "./subtask-copy";
 import { isImported } from "./t3";
+import type { TaskResultDelivery } from "./task-result-delivery";
 import type { Machine, MachineId, SubtaskState, SubtaskSummary, ThreadId, ThreadSummary } from "./types";
 
 export type TaskGroup = "pending" | "active" | "ended";
@@ -94,6 +95,8 @@ export type TaskCard = {
   incoming?: IncomingTask;
   /** One line of the latest summary the verified task record carries. */
   latest?: string;
+  /** Delivery evidence for the final outcome, derived from the parent's records. */
+  resultDelivery?: TaskResultDelivery;
   /** When the record last changed, from the verified record (or the inbox decision). */
   updatedAt?: number;
   /** A waiting inbox request's deadline. */
@@ -254,6 +257,7 @@ export function taskBoard(input: {
       ...(entry && { incoming: entry.request }),
       ...(offer && { offer }),
       ...(subtask.latest && { latest: subtask.latest }),
+      ...(subtask.resultDelivery && { resultDelivery: subtask.resultDelivery }),
       ...(subtask.updatedAt !== undefined && { updatedAt: subtask.updatedAt }),
       ...(offerWaits && { expiresAt: entry!.request.expiresAt }),
     });

@@ -9,6 +9,7 @@ import type { IdentityProvider } from "../identity.ts";
 import { StaticProjectRegistry } from "../projects.ts";
 import { DaemonStore } from "../store.ts";
 import { ThreadWriter } from "../writer.ts";
+import { runArgv } from "../exec.ts";
 import { makeRepo } from "./testkit.ts";
 import { workspaceGit } from "./workspace-git.ts";
 import { Workspaces } from "./workspaces.ts";
@@ -210,5 +211,63 @@ test("missing worktree detection verifies the retained binding and distinguishes
     expect(workspaces.destroyed(thread)).toBe(true);
     expect(existsSync(cwd)).toBe(false);
     expect(await workspaces.missing(thread, project, cwd)).toBe(false);
+  });
+}, 15_000);
+
+async function baseFixture(run: (f: { checkout: string; workspaces: Workspaces }) => Promise<void>) {
+  const home = mkdtempSync(join(tmpdir(), "bosun-workspace-base-pin-"));
+  const store = new DaemonStore(new SqliteEventLog(join(home, "state.db")));
+  try {
+    const checkout = join(home, "checkout");
+    await makeRepo(checkout, null);
+    const machine = createDevice("machine");
+    const workspaces = new Workspaces({
+      home, owner: machine.device, store, projects: new StaticProjectRegistry([{ id: project, path: checkout }]),
+      now: () => Date.now(), activeOwner: () => true,
+      runtime: () => ({ active: true, terminalAt: null, attemptEndedAt: null, generation: "gen_1" }),
+      idleAdapter: async () => {}, hasTunnel: () => false, writer: () => undefined,
+      mergedPr: async () => null, changed: () => {},
+      error: () => { throw new Error("unexpected workspace error"); },
+    });
+    try {
+      await run({ checkout, workspaces });
+    } finally {
+      await workspaces.stop();
+    }
+  } finally {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+async function commitFile(checkout: string, text: string): Promise<string> {
+  await Bun.write(join(checkout, "tracked.txt"), text);
+  await git(checkout, "add", "--", "tracked.txt");
+  await git(checkout, "commit", "-qm", text);
+  return git(checkout, "rev-parse", "HEAD");
+}
+
+test("a worktree pinned to a commit checks out that commit even when a replacement ref exists", async () => {
+  await baseFixture(async ({ checkout, workspaces }) => {
+    const requested = await commitFile(checkout, "requested");
+    const substitute = await commitFile(checkout, "substitute");
+    const replaced = await runArgv(["git", "-C", checkout, "replace", requested, substitute],
+      { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+    expect(replaced.exitCode).toBe(0);
+    const cwd = await workspaces.reserve(thread, project, checkout, requested, "pinned base", 1);
+    await workspaces.provision(thread);
+    expect(await Bun.file(join(cwd, "tracked.txt")).text()).toBe("requested");
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(requested);
+  });
+}, 15_000);
+
+test("a symbolic base is provisioned at the commit recorded when it was reserved", async () => {
+  await baseFixture(async ({ checkout, workspaces }) => {
+    const reserved = await commitFile(checkout, "reserved");
+    const cwd = await workspaces.reserve(thread, project, checkout, "main", "symbolic base", 1);
+    await commitFile(checkout, "moved");
+    await workspaces.provision(thread);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(reserved);
+    expect(await Bun.file(join(cwd, "tracked.txt")).text()).toBe("reserved");
   });
 }, 15_000);

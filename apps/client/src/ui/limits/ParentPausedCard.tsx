@@ -18,7 +18,14 @@ export function ParentPausedSubtaskCard(props: { item: () => SubtaskItem; store:
   const target = () => targetWho(props.item(), props.store.machineLabel).line;
   const next = () => {
     const at = limit()?.resetAt;
-    return `结果已送达，主线程暂停中，${at == null ? "" : `${resetText(at, props.store.limits.now())} `}继续时会先读到它。`;
+    const item = props.item();
+    const delivery = thread() && props.store.loadedId() === thread()
+      ? props.store.summary()?.subtasks.find(task => task.id === item.id && task.attempt === item.attempt)?.resultDelivery
+      : undefined;
+    const paused = `主线程暂停中${at == null ? "" : `，${resetText(at, props.store.limits.now())} 继续`}`;
+    if (delivery === "delivered") return `结果已送达，${paused}。`;
+    if (delivery === "queued") return `结果已排队，${paused}，继续时会先读到它。`;
+    return `结果已返回，尚未确认 agent 已收到。${paused}。`;
   };
   return <TaskCard testID={`subtask:${props.item().id}`} label={`子任务：${props.item().title} · 完成`} ring="neutral" series={seriesColor(props.item().target)}
     header={<Text class="min-w-0 shrink truncate text-[13px] text-subtitle">{`子任务 · ${target()}`}</Text>}

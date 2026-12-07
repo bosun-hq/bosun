@@ -12,6 +12,7 @@ import { openMessageLink } from "./links";
 import type { Store } from "../store";
 import { targetOfflineNote, targetParts as parts, targetPlace as placeOf } from "../data/subtask-target";
 import { SUBTASK_STATE_LABEL, subtaskStateText } from "../data/subtask-copy";
+import { taskResultNote } from "../data/task-result-delivery";
 import { type PressEntry, type SubtaskControl, type TaskAction, taskActionProgress } from "../data/subtask-actions";
 import type { QuestionAnswer, SubtaskActivity, SubtaskContext, SubtaskItem, SubtaskState, ThreadId } from "../data/types";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion } from "../data/subtask-records";
@@ -350,6 +351,13 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
     const machineId = props.store.summary()?.location.machineId;
     return machineId ? props.store.machine(machineId)?.name : undefined;
   };
+  /** Whether this attempt's final outcome is known to have reached the thread's agent, from the open thread's summary. */
+  const resultNote = () => {
+    const item = props.item();
+    if (store.loadedId() === null || store.loadedId() !== store.selectedId()) return;
+    const row = store.summary()?.subtasks.find(task => task.id === item.id && task.attempt === item.attempt);
+    return taskResultNote(row?.resultDelivery);
+  };
   /** The sentence of the board's 等你允许 card, when the record has no text of its own. */
   const policyText = () => `${machine()} 要求你允许 ${parentMachine() ?? "另一台机器"} 给它派任务。`;
   const bodyText = () => {
@@ -362,7 +370,7 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
     }
     return waitsForPolicy() && !item.body ? policyText() : item.body;
   };
-  return { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl };
+  return { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote };
 }
 
 export function SubtaskFileChangeBlock(props: {
@@ -556,7 +564,7 @@ function SubtaskWaitingApprovalSection(props: {
 }
 
 function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () => boolean }) {
-  const { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl } = createSubtaskModel(props);
+  const { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote } = createSubtaskModel(props);
   const covered = () => Boolean(props.covered?.());
   // The row of the actions a source that decides from the card shows is a row of its own: it is measured too.
   const actsRow = decide.row();
@@ -611,6 +619,9 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
       <Text class="text-sm font-medium text-title">{props.item().title}</Text>
       <If when={targetOfflineNote(props.item().state, props.store.machine(props.item().machineId || target().machine))}>
         {(note) => <Text testID={`subtask-target-offline:${id()}`} class="text-xs text-description">{note()}</Text>}
+      </If>
+      <If when={resultNote()}>
+        {(note) => <Text testID={`subtask-result-note:${id()}`} class="text-xs text-description">{note()}</Text>}
       </If>
 
       <If

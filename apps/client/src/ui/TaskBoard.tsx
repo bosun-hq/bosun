@@ -14,6 +14,7 @@ import { pastClockText } from "../data/reset-time";
 import { taskActionProgress, type SubtaskControl } from "../data/subtask-actions";
 import { hasSubtaskFilePatch } from "../data/subtask-records";
 import { ENDED_PAGE, nextTaskBoardChange, taskBoard, type TaskBoard as Board, type TaskCard, type TaskDot } from "../data/task-board";
+import { taskResultNote } from "../data/task-result-delivery";
 import type { SubtaskSummary, ThreadId } from "../data/types";
 import { projectLabel } from "../projects/label";
 import { createCommandLock } from "./cards/commandLock";
@@ -182,7 +183,8 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
   const press = () => card().parent ? s.subtaskPress(card().parent!.threadId, card().parent!.subtask) : undefined;
   const held = () => press()?.phase === "busy" || press()?.phase === "applied";
   const shownControls = () => press()?.phase === "failed" && press()?.retry === false ? [] : controls();
-  const label = () => [card().title, card().label, card().targetOffline ? `${machine()} 离线` : "", meta(), when()].filter(Boolean).join("，");
+  const label = () => [card().title, card().label, card().targetOffline ? `${machine()} 离线` : "", meta(), when(),
+    taskResultNote(card().resultDelivery)].filter(Boolean).join("，");
   /** What this row lets you do about a card that waits for you, where the signed command exists and the session can send it. */
   const decision = (): "offer" | "approval" | "question" | null => {
     const c = card();
@@ -210,6 +212,9 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
         </View>
         <If when={card().latest}>
           {(latest) => <Text testID={`task-latest:${id()}`} class="min-w-0 truncate text-[13px] text-subtitle">{latest()}</Text>}
+        </If>
+        <If when={taskResultNote(card().resultDelivery)}>
+          {(note) => <Text testID={`task-result-note:${id()}`} class="min-w-0 text-xs text-description">{note()}</Text>}
         </If>
       </View>
       <If when={card().targetOffline || card().childThreadId || shownControls().length > 0 || press()?.phase === "failed"}>

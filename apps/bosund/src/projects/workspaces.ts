@@ -418,6 +418,13 @@ export class Workspaces {
         const created = await git("worktree", "add", "--no-guess-remote",
           ...(tip ? ["--", row.path, row.branch] : ["-b", row.branch, "--", row.path, row.baseCommit]));
         if (created.exitCode !== 0) fail("unavailable");
+        // The runtime starts only from the commit recorded at admission.
+        const head = await gitCommit(workspaceGit(row.path), "HEAD");
+        if (head !== row.baseCommit) {
+          await git("worktree", "remove", "--force", "--", row.path);
+          if (!tip && head) await git("update-ref", "-d", ref, head);
+          fail("unavailable");
+        }
       } else if (tree.locked || tree.branch !== ref || tree.head !== row.baseCommit || !await present(row.path)) {
         fail("conflict");
       }

@@ -373,7 +373,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         openAdapter: runtimeAdapterFactory({
           discover: () => discoverRuntimes({ nativeEnv }),
           codex: { developmentPorts, env: runtimeEnv(nativeEnv) },
-          claude: { developmentPorts, env: nativeEnv }, dsh: { developmentPorts },
+          claude: { developmentPorts, env: nativeEnv }, dsh: { developmentPorts, log: logLine },
         }), projects,
         mcpRegistrations: () => readMcpRegistrations(join(scopePaths.home, "mcp-registrations.json")),
         relay: activeRelay, log: logLine,

@@ -735,7 +735,8 @@ export class Bosund {
             throw new TaskToolError(error instanceof CommandError && error.code === "busy" ? "busy" : "unavailable");
           }
           const git = async (...args: string[]) => {
-            const result = await runArgv(projectGit(info.cwd, args), { cwd: "/", timeoutMs: 2_000 });
+            // The resolved commit is shown for approval and becomes the child's pinned base.
+            const result = await runArgv(projectGit(info.cwd, ["--no-replace-objects", ...args]), { cwd: "/", timeoutMs: 2_000 });
             if (result.exitCode === null) throw new TaskToolError("unavailable");
             return result;
           };
@@ -3897,7 +3898,8 @@ export class Bosund {
       try {
         switch (effect.kind) {
           case "card": {
-            if (this.threads.has(effect.card.parentThread) && !this.taskWriterReady(effect.card.parentThread)) continue;
+            const parent = effect.card.parentThread;
+            if (this.threads.has(parent) ? !this.taskWriterReady(parent) : this.taskThreadKept(parent)) continue;
             this.writeTaskCard(effect.card, id);
             break;
           }
@@ -3926,28 +3928,76 @@ export class Bosund {
             const row = tasks.journal.parent(effect.id.attempt);
             if (row?.current && this.taskTools?.waitingFor(row)) continue;
             if (!row?.current || !row.delegation) break;
-            const item = this.taskResultItem(row.parentThread, row.attempt);
-            const { runtimeGen, deliveryRun, deliverySession } = row.delegation;
-            const runtime = this.threads.get(row.parentThread);
-            if (runtime && !this.taskWriterReady(row.parentThread)) continue;
+            const parentThread = row.parentThread;
+            if (!this.taskThreadKept(parentThread)) {
+              this.log(`task result not delivered thread=${parentThread} attempt=${row.attempt} reason=thread_deleted`);
+              break;
+            }
             const delivery = tasks.journal.resultDelivery(row.attempt);
             if (delivery === "claimed") continue;
-            if (!runtime || delivery === "delivered" || delivery === "uncertain") break;
+            if (delivery === "delivered" || delivery === "uncertain") break;
+            // A thread without a loaded runtime keeps its result until the runtime is opened, including after a restart.
+            const runtime = this.threads.get(parentThread);
+            if (!runtime || !this.taskWriterReady(parentThread)) continue;
+            const item = this.taskResultItem(parentThread, row.attempt);
+            const { runtimeGen, deliveryRun, deliverySession } = row.delegation;
             const input = { item, text: "[result of " + row.task + "]\n" + effect.result, origin: "agent" as const, from: row.childThread };
-            const queue = (gen: string) => runtime.queueTaskResult(input, gen, row.attempt, () =>
-              tasks.journal.parent(row.attempt)?.current === true && !this.taskTools?.waitingFor(row) &&
-              tasks.journal.claimResult(row, "native", item, gen, deliveryRun), deliverySession);
-            if (queue(runtimeGen) || !deliverySession) break;
-            if (!this.drained || (this.taskResultRetryAt.get(id) ?? 0) > this.now()) continue;
+            const latest = () => tasks.journal.parent(row.attempt);
+            const ready = () => this.taskThreadKept(parentThread) && this.threads.get(parentThread) === runtime &&
+              this.taskWriterReady(parentThread);
+            const queue = (gen: string, session: typeof deliverySession, rebind = false) => {
+              const attempt = latest();
+              if (!attempt?.current || !attempt.delegation || !ready() || this.taskTools?.waitingFor(attempt)) return false;
+              return runtime.queueTaskResult(input, gen, row.attempt, () =>
+                (!rebind || tasks.rebindResultDelivery(row.attempt, gen, session)) &&
+                tasks.journal.claimResult(attempt, "native", item, gen, deliveryRun), session);
+            };
+            if ((this.taskResultRetryAt.get(id) ?? 0) > this.now()) continue;
+            if (queue(runtimeGen, deliverySession)) break;
+            if (!this.drained) continue;
             this.taskResultRetryAt.set(id, Infinity);
-            void runtime.resumeTaskResultSession(deliverySession).then(gen => {
-              this.taskResultRetryAt.delete(id);
-              if (this.stopping || gen === false || this.taskTools?.waitingFor(row)) return;
-              if (gen) queue(gen);
+            const retryLater = () => this.taskResultRetryAt.set(id, this.now() + 30_000);
+            const finish = () => {
               tasks.journal.finishEffect(id);
-            }).catch(error => {
+              this.taskResultRetryAt.delete(id);
+            };
+            const canRecover = () => {
+              if (this.stopping) return false;
+              const attempt = latest();
+              if (!attempt?.current || !attempt.delegation || !this.taskThreadKept(parentThread)) return false;
+              return ready() && !this.taskTools?.waitingFor(attempt);
+            };
+            void (async () => {
+              const gen = deliverySession ? await runtime.resumeTaskResultSession(deliverySession) : undefined;
               if (this.stopping) return;
-              this.taskResultRetryAt.set(id, this.now() + 30_000);
+              if (!canRecover() || gen === false) {
+                retryLater();
+                return;
+              }
+              if (gen) {
+                if (queue(gen, deliverySession)) finish();
+                else {
+                  const state = tasks.journal.resultDelivery(row.attempt);
+                  if (state === "refused" || state === "delivered" || state === "uncertain") finish();
+                  else retryLater();
+                }
+                return;
+              }
+              // A refused claim leaves only the other path, which may try once.
+              const delivery = tasks.journal.resultDelivery(row.attempt);
+              if (delivery !== undefined) {
+                if (delivery === "claimed") retryLater();
+                else finish();
+                return;
+              }
+              // The spawning session was replaced. The claim spans the thread's sessions, so the current one takes it.
+              const current = await runtime.openTaskResultSession();
+              if (this.stopping) return;
+              if (current && canRecover() && queue(current.runtimeGen, current.session, true)) finish();
+              else retryLater();
+            })().catch(error => {
+              if (this.stopping) return;
+              retryLater();
               this.log(`task result recovery id=${id} error=${errorName(error)}`);
             });
             continue;
@@ -4094,6 +4144,11 @@ export class Bosund {
         });
       }
     }
+  }
+
+  /** A parent thread that still exists keeps its task effects while its runtime is not loaded. */
+  private taskThreadKept(thread: string): boolean {
+    return !!this.opts.store.thread(thread) && !this.opts.store.deletionFenced(thread);
   }
 
   private taskWriterReady(thread: string): boolean {

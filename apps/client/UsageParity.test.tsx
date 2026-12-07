@@ -113,7 +113,7 @@ test("a completed child stays complete while the parent is paused (C4)", async (
   const app = await open("./testing/UsageParentPauseApp.tsx", { platform: "macos", width: 360, height: 250, clock: {} });
   await app.waitFor("id:subtask:completed-child");
   expect(app.shows("text:完成")).toBe(true);
-  expect(app.texts().join("\n")).toContain("结果已送达，主线程暂停中，18:00 继续时会先读到它。");
+  expect(app.texts().join("\n")).toContain("结果已返回，尚未确认 agent 已收到。主线程暂停中，18:00 继续。");
   expect(app.shows("text:查看结果")).toBe(true);
   await shot(app, "limit-c4-completed");
   await app.setColorScheme("dark");

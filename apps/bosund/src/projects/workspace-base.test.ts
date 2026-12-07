@@ -45,3 +45,38 @@ test("squash-merge evidence covers only the exact saved head and base", () => {
   expect(workspacePrMergeTime(pr, repo, branch, head, "refs/heads/other")).toBeNull();
   expect(workspacePrMergeTime({ ...pr, state: "CLOSED" }, repo, branch, head, "refs/heads/main")).toBeNull();
 });
+
+async function fixtureGit(cwd: string, ...args: string[]): Promise<string> {
+  const result = await runArgv([
+    "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  if (result.exitCode !== 0) throw new Error(`fixture git ${args[0]}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+test("a full object id base ignores replacement refs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-workspace-base-"));
+  try {
+    const cwd = join(root, "repo");
+    await makeRepo(cwd, null);
+    await fixtureGit(cwd, "commit", "--allow-empty", "-qm", "Requested");
+    const requested = await fixtureGit(cwd, "rev-parse", "HEAD");
+    await fixtureGit(cwd, "commit", "--allow-empty", "-qm", "Substitute");
+    const substitute = await fixtureGit(cwd, "rev-parse", "HEAD");
+    await fixtureGit(cwd, "replace", requested, substitute);
+    expect(await resolveWorkspaceBase(cwd, requested)).toEqual({ commit: requested, ref: null });
+    expect(await resolveWorkspaceBase(cwd, requested.toUpperCase())).toEqual({ commit: requested, ref: null });
+
+    // An id with no object of its own must not resolve through its replacement.
+    const missing = requested.replace(/^./, c => c === "0" ? "1" : "0");
+    await fixtureGit(cwd, "update-ref", `refs/replace/${missing}`, substitute);
+    expect(await resolveWorkspaceBase(cwd, missing)).toEqual({ error: "invalid_base" });
+
+    // An annotated tag id still names the commit it points at.
+    await fixtureGit(cwd, "tag", "-a", "-m", "Release", "release", requested);
+    const tag = await fixtureGit(cwd, "rev-parse", "refs/tags/release");
+    expect(await resolveWorkspaceBase(cwd, tag)).toEqual({ commit: requested, ref: null });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

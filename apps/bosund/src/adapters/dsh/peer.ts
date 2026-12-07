@@ -17,6 +17,7 @@ export function object(value: unknown): Record<string, unknown> {
 export type RpcId = number | string;
 
 export class DshRpcError extends Error {
+  readonly code: unknown;
   readonly status: unknown;
   readonly retryAfter: unknown;
   readonly sessionFailure: SessionFailure | undefined;
@@ -27,6 +28,7 @@ export class DshRpcError extends Error {
     const data = object(error.data);
     const response = object(data.response);
     const headers = object(data.headers ?? response.headers);
+    this.code = error.code;
     this.status = data.status ?? data.statusCode ?? response.status ?? (error.code === 429 ? 429 : undefined);
     this.retryAfter = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
     this.sessionFailure = typeof error.message === "string" ? classifySessionFailure(error.message, this.status) : undefined;
@@ -43,6 +45,8 @@ export async function openPeer(options: {
   signal?: AbortSignal;
   onMessage(message: Record<string, unknown>): void;
   onExit(): void;
+  /** Daemon log for transport oddities. Lines carry counts and sizes, never message content. */
+  log?: (message: string) => void;
   now?: () => number;
 }) {
   const directory = await mkdtemp(join(tmpdir(), "bosun-dsh-"));
@@ -107,6 +111,45 @@ export async function openPeer(options: {
     child.stdin.flush();
   };
 
+  // A line that is not a JSON-RPC 2.0 message (a stray log line, a torn write) is skipped, not fatal:
+  // the transport only ends with the stream. Lines may carry user text, so only sizes are logged.
+  const log = options.log ?? (() => {});
+  const counts = { invalid: 0, unmatched: 0 };
+  // Logs the 1st, 2nd, 4th, 8th, … occurrence so a noisy runtime cannot flood the log.
+  const sampled = (count: number) => (count & (count - 1)) === 0;
+  const invalid = (reason: string, bytes: number) => {
+    if (sampled(++counts.invalid)) log(`dsh acp skipped_line reason=${reason} bytes=${bytes} count=${counts.invalid}`);
+  };
+  const deliver = (line: string) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      invalid("json", line.length);
+      return;
+    }
+    const message = object(parsed);
+    if (message.jsonrpc !== "2.0") {
+      invalid("envelope", line.length);
+      return;
+    }
+    if (typeof message.method === "string") {
+      options.onMessage(message);
+      return;
+    }
+    const waiter = typeof message.id === "number" ? pending.get(message.id) : undefined;
+    if (!waiter) {
+      if (sampled(++counts.unmatched)) {
+        log(`dsh acp unmatched_response id=${typeof message.id === "number" ? message.id : typeof message.id}` +
+          `${message.error ? " error=" + logCode(object(message.error).code) : ""} count=${counts.unmatched}`);
+      }
+      return;
+    }
+    pending.delete(message.id as number);
+    if (message.error) waiter.reject(new DshRpcError(message.error, (options.now ?? Date.now)()));
+    else waiter.resolve(message.result);
+  };
+
   const ended = (async () => {
     let buffer = "";
     try {
@@ -116,17 +159,7 @@ export async function openPeer(options: {
         while ((newline = buffer.indexOf("\n")) !== -1) {
           const line = buffer.slice(0, newline);
           buffer = buffer.slice(newline + 1);
-          if (!line.trim()) continue;
-          const message = object(JSON.parse(line));
-          if (message.jsonrpc !== "2.0") throw new Error("Invalid ACP envelope");
-          if (typeof message.method === "string") {
-            options.onMessage(message);
-          } else if (typeof message.id === "number") {
-            const waiter = pending.get(message.id);
-            pending.delete(message.id);
-            if (message.error) waiter?.reject(new DshRpcError(message.error, (options.now ?? Date.now)()));
-            else waiter?.resolve(message.result);
-          }
+          if (line.trim()) deliver(line);
         }
         if (buffer.length > 16 * 1024 * 1024) throw new Error("ACP frame too large");
       }
@@ -163,6 +196,10 @@ export async function openPeer(options: {
       await ended.catch(() => {});
     },
   };
+}
+
+function logCode(code: unknown): string {
+  return typeof code === "number" && Number.isSafeInteger(code) ? String(code) : "<invalid>";
 }
 
 export type Peer = Awaited<ReturnType<typeof openPeer>>;

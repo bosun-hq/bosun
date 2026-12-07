@@ -43,7 +43,13 @@ export async function resolveWorkspaceBase(
   }
 
   const commit = await gitCommit(git, revision);
-  return commit ? { commit, ref } : { error: "invalid_base" };
+  if (!commit) return { error: "invalid_base" };
+  // A full object id pins exactly that commit, or the commit an annotated tag with that id names.
+  if (requested !== undefined && fullObjectId(requested) && commit !== requested.toLowerCase()) {
+    const type = await git("cat-file", "-t", "--end-of-options", requested);
+    if (type.exitCode !== 0 || type.stdout.trim() !== "tag") return { error: "invalid_base" };
+  }
+  return { commit, ref };
 }
 
 export type WorkspacePrTarget = { repo: string; base: string };

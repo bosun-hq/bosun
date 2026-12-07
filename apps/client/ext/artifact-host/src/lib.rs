@@ -1,6 +1,7 @@
 //! Local loopback HTTP host for Bosun internal E2E Artifacts (`html` single files and un-extracted `site` `.tar` archives).
 //! Supports macOS, Linux, and iOS in-process loopback with isolated shell/content path-token auth (zero cookies)
-//! and Magi-strategy sandbox headers.
+//! and sandbox headers: artifact content is served under a `Content-Security-Policy: sandbox` (no same-origin
+//! access), with `nosniff`, `no-referrer` and `no-store`; the shell page also denies framing.
 
 mod inject;
 mod tar;

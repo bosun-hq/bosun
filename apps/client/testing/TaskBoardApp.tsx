@@ -11,6 +11,7 @@
 //   approval=0 the source has no signed subtask approval port
 // Every port call is printed in `fixture-calls`; `go-offline` drops the connection. The inbox decision resolves its request.
 import { host, mount, signal, Text, View } from "nsh";
+import type { RecordBody } from "@bosun/protocol";
 import { AppShell } from "../src/AppShell";
 import type { IncomingTaskEntry, IncomingTaskSource } from "../src/data/incoming-tasks";
 import type { SubtaskApproval } from "../src/data/subtask-records";
@@ -36,6 +37,12 @@ const CARDS: { id: string; state: string; machine?: string; extra?: Record<strin
 ];
 const ENDED = Number(params.ended ?? 0);
 const WAITING = new Set(["approval", "question"]);
+
+/** The parent agent confirmed the done card's result; the failed card's outcome has no receipt yet. */
+const receipts: RecordBody[] = [{
+  item: "ntc_task_result_tsk_done.a1", kind: "notice", run: "run_1", ts: 2_000, status: "completed",
+  data: { level: "info", code: "task_result_delivered", task: "tsk_done", attempt: "tsk_done.a1" },
+}];
 
 const records = () => [
   ...CARDS.filter(({ id }) => !params.offer || !WAITING.has(id)).map(({ id, state, machine, extra }, index) => ({
@@ -72,7 +79,7 @@ mount(() => {
     override async threads() {
       return (await super.threads()).map(thread => {
         if (thread.id !== "t-pay") return thread;
-        const projected = summarize(thread.id, thread.location.machineId, records()).subtasks;
+        const projected = summarize(thread.id, thread.location.machineId, [...records(), ...receipts]).subtasks;
         const byId = new Map(projected.map(task => [task.id, task]));
         return { ...thread, subtasks: thread.subtasks.map(task => byId.get(task.id) ?? task) };
       });

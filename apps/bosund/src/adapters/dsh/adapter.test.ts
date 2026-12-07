@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { computeBind, type BindInput } from "../bind.ts";
 import { openDshAdapter } from "./adapter.ts";
 import type { AdapterConfig, DeltaFrame, RecordBody } from "../types.ts";
+import { ERROR_CODES, MESSAGE_CONTENT, SESSION_UPDATES, STOP_REASONS, TOOL_CONTENT } from "./acp.ts";
 
 async function withPeer(run: (context: {
   start(text: string): ReturnType<Awaited<ReturnType<typeof openDshAdapter>>["startRun"]>;
   adapter: Awaited<ReturnType<typeof openDshAdapter>>;
   records: RecordBody[];
   frames: DeltaFrame[];
+  logs: string[];
 }) => Promise<void>, resume?: string, previousPending?: readonly RecordBody[], env?: Record<string, string>, taskMcp?: AdapterConfig["taskMcp"], developmentPorts = false) {
   const cwd = await mkdtemp(join(tmpdir(), "bosun-dsh-test-"));
   try {
@@ -20,15 +22,17 @@ async function withPeer(run: (context: {
     await chmod(binary, 0o700);
     const records: RecordBody[] = [];
     const frames: DeltaFrame[] = [];
+    const logs: string[] = [];
     const adapter = await openDshAdapter({
       thread: "thread", cwd, developmentPorts, runtimeGen: "generation", binary, ...(resume ? { resume } : {}),
       ...(previousPending ? { previousPending } : {}),
       env: { DSH_TELEMETRY_DISABLED: "0", ...env },
       ...(taskMcp && { taskMcp }),
       sink: { record: record => records.push(record), frame: frame => frames.push(frame) },
+      log: line => logs.push(line),
     });
     try {
-      await run({ adapter, records, frames, start: text => adapter.startRun({
+      await run({ adapter, records, frames, logs, start: text => adapter.startRun({
         run: "run", trigger: "user", delivery: "new", message: { item: "user", text, origin: "user", from: "device" },
       }) });
     } finally {
@@ -162,6 +166,10 @@ test("fails explicitly if the advertised resume endpoint rejects the session", a
   await expect(withPeer(async () => {}, "missing")).rejects.toThrow("Native session not found");
 });
 
+test("treats a resume answered with resource not found as a missing native session", async () => {
+  await expect(withPeer(async () => {}, "removed")).rejects.toThrow("Native session not found");
+});
+
 test("ends the run and closes the adapter on peer exit", () => withPeer(async ({ start }) => {
   const run = await start("exit");
   if (!run.ok) throw new Error(run.code);
@@ -218,3 +226,186 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("DSH registers only
     expect(adapter.portLaunch).toBeUndefined();
   }, undefined, undefined, undefined, undefined, true);
 });
+
+const sessionId = "native-session";
+const chunk = (sessionUpdate: string, content: object) =>
+  ({ method: "session/update", params: { sessionId, update: { sessionUpdate, content } } });
+const script = (steps: { send?: (object | string)[]; await?: string[]; end?: object }) => "script:" + JSON.stringify(steps);
+type Context = Parameters<Parameters<typeof withPeer>[0]>[0];
+
+/** Runs one scripted turn and returns its outcome with the records and log lines it added. */
+async function turn({ start, records, logs }: Context, steps: Parameters<typeof script>[0]) {
+  const [recordsBefore, logsBefore] = [records.length, logs.length];
+  const run = await start(script(steps));
+  if (!run.ok) throw new Error(run.code);
+  const outcome = await run.done;
+  return { outcome, records: records.slice(recordsBefore), logs: logs.slice(logsBefore) };
+}
+
+const shown = (records: RecordBody[]) => records.filter(record => !["user_message", "run"].includes(record.kind));
+
+test("skips malformed stdout lines without ending the session and logs only their size", () => withPeer(async context => {
+  const { outcome, records, logs } = await turn(context, { send: [
+    "plain log line with private text", '{"jsonrpc":"2.0","method":"session/upd', '{"jsonrpc":"1.0","method":"x"}', "[1,2]",
+    chunk("agent_message_chunk", { type: "text", text: "after" }),
+  ] });
+  expect(outcome.status).toBe("completed");
+  expect(shown(records).map(record => record.data.text)).toEqual(["after"]);
+  expect(logs).toEqual([
+    "dsh acp skipped_line reason=json bytes=32 count=1", "dsh acp skipped_line reason=json bytes=38 count=2",
+    "dsh acp skipped_line reason=envelope bytes=5 count=4",
+  ]);
+  expect(logs.join("\n")).not.toContain("private");
+  expect((await turn(context, {})).outcome.status).toBe("completed");
+}));
+
+test("logs a response whose id matches no request", () => withPeer(async context => {
+  const { outcome, logs } = await turn(context, { send: [
+    { id: 999, result: {} }, { id: "stray", error: { code: -32603, message: "private" } },
+  ] });
+  expect(outcome.status).toBe("completed");
+  expect(logs).toEqual(["dsh acp unmatched_response id=999 count=1", "dsh acp unmatched_response id=string error=-32603 count=2"]);
+}));
+
+// One sample of every sessionUpdate kind of the pinned schema, and what Bosun writes for it.
+const updateSamples: Record<keyof typeof SESSION_UPDATES, object> = {
+  agent_message_chunk: { content: { type: "text", text: "Hello" } },
+  agent_thought_chunk: { content: { type: "text", text: "Thinking" } },
+  plan: { entries: [{ content: "Reproduce", priority: "high", status: "completed" }, { content: "Fix", priority: "low", status: "in_progress" }] },
+  usage_update: { used: 10, size: 1000 },
+  compaction_update: { compactionId: "c1", status: "completed" },
+  tool_call: { toolCallId: "t1", title: "Read" },
+  tool_call_update: { toolCallId: "t1", status: "completed" },
+  user_message_chunk: { content: { type: "text", text: "script:" } },
+  available_commands_update: { availableCommands: [] },
+  session_info_update: { title: "Private title" },
+  current_mode_update: { currentModeId: "code" },
+  config_option_update: { configOptions: [] },
+  plan_update: { plan: { type: "markdown", markdown: "private" } },
+  plan_removed: { planId: "p1" },
+  notice: { severity: "info", title: "private" },
+  compaction_summary_chunk: { compactionId: "c1", content: { type: "text", text: "private" } },
+  subagent_update: { sessionId: "child" },
+  session_message: { messageId: "m1" },
+  session_message_chunk: { messageId: "m1", content: { type: "text", text: "private" } },
+};
+const rendersAs: Partial<Record<keyof typeof SESSION_UPDATES, string>> = {
+  agent_message_chunk: "assistant_message", agent_thought_chunk: "reasoning", plan: "plan", usage_update: "usage",
+  compaction_update: "compaction",
+};
+
+test("handles every sessionUpdate kind as its tier says and traces an unhandled kind once per run", () => withPeer(async context => {
+  expect(Object.keys(rendersAs).sort()).toEqual(Object.entries(SESSION_UPDATES)
+    .filter(([, [tier]]) => tier === "rendered").map(([kind]) => kind).sort());
+  for (const [kind, [tier]] of Object.entries(SESSION_UPDATES)) {
+    const update = { method: "session/update", params: { sessionId, update: { sessionUpdate: kind, ...updateSamples[kind as keyof typeof SESSION_UPDATES] } } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { outcome, records, logs } = await turn(context, { send: [update, update] });
+      expect([kind, outcome.status]).toEqual([kind, "completed"]);
+      const kinds: string[] = [...new Set(shown(records).map(record => record.kind))];
+      expect([kind, kinds]).toEqual([kind, tier === "rendered" ? [rendersAs[kind as keyof typeof SESSION_UPDATES]!] : []]);
+      expect([kind, logs]).toEqual([kind, tier === "unhandled" ? [`dsh acp unhandled session_update ${kind} thread=thread run=run`] : []]);
+    }
+  }
+  const future = { method: "session/update", params: { sessionId, update: { sessionUpdate: "future_kind", text: "private" } } };
+  const { outcome, logs } = await turn(context, { send: [future, future] });
+  expect(outcome.status).toBe("completed");
+  expect(logs).toEqual(["dsh acp unhandled session_update future_kind (not in schema) thread=thread run=run"]);
+}));
+
+test("writes the plan as running and closes it with the run status", () => withPeer(async context => {
+  const plan = { method: "session/update", params: { sessionId, update: { sessionUpdate: "plan", ...updateSamples.plan } } };
+  const { records } = await turn(context, { send: [plan], end: { stopReason: "max_tokens" } });
+  const plans = records.filter(record => record.kind === "plan");
+  expect(plans.map(record => record.status)).toEqual(["running", "failed"]);
+  expect(new Set(plans.map(record => record.item)).size).toBe(1);
+  expect(plans[0]!.data).toEqual({ steps: [{ text: "Reproduce", status: "completed" }, { text: "Fix", status: "running" }] });
+}));
+
+test("traces a user message echo that differs from the prompt", () => withPeer(async context => {
+  // The scripted prompt carries these texts JSON-escaped, so the quotes make them differ from it.
+  const { logs } = await turn(context, { send: [
+    chunk("user_message_chunk", { type: "text", text: '"other"' }), chunk("user_message_chunk", { type: "text", text: '"another"' }),
+  ] });
+  expect(logs).toEqual(["dsh acp unhandled user_echo_mismatch text thread=thread run=run"]);
+}));
+
+const contentSamples: Record<keyof typeof MESSAGE_CONTENT, object> = {
+  text: { type: "text", text: "Hello" },
+  resource_link: { type: "resource_link", name: "notes [draft]", uri: "file:///tmp/notes draft.md" },
+  image: { type: "image", data: "AAAA", mimeType: "image/png" },
+  audio: { type: "audio", data: "AAAA", mimeType: "audio/wav" },
+  resource: { type: "resource", resource: { uri: "file:///private", text: "private" } },
+};
+
+test("renders or traces each message content type, once per run", () => withPeer(async context => {
+  for (const [type, [tier]] of Object.entries(MESSAGE_CONTENT)) {
+    const sample = contentSamples[type as keyof typeof MESSAGE_CONTENT];
+    const { records, logs } = await turn(context, { send: [
+      chunk("agent_message_chunk", sample), chunk("agent_message_chunk", sample), chunk("agent_thought_chunk", sample),
+    ] });
+    expect([type, shown(records).length]).toEqual([type, tier === "rendered" ? 3 : 0]);
+    expect([type, logs]).toEqual([type, tier === "rendered" ? [] : [
+      `dsh acp unhandled message_content ${type} thread=thread run=run`, `dsh acp unhandled thought_content ${type} thread=thread run=run`,
+    ]]);
+  }
+  const { records } = await turn(context, { send: [chunk("agent_message_chunk", contentSamples.resource_link)] });
+  expect(shown(records)[0]?.data.text).toBe("[notes \\[draft\\]](<file:///tmp/notes%20draft.md>)");
+  const { logs } = await turn(context, { send: [chunk("agent_message_chunk", { type: "future", text: "private" })] });
+  expect(logs).toEqual(["dsh acp unhandled message_content future (not in schema) thread=thread run=run"]);
+}));
+
+test("traces each tool content type once per run", () => withPeer(async context => {
+  const content = [...Object.keys(TOOL_CONTENT), "future"].map(type => ({ type, text: "private", path: "/private" }));
+  const call = { method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "t", title: "Edit", content } } };
+  const { logs } = await turn(context, { send: [call, call] });
+  expect(logs).toEqual([...Object.keys(TOOL_CONTENT).map(type => `dsh acp unhandled tool_content ${type} thread=thread run=run`),
+    "dsh acp unhandled tool_content future (not in schema) thread=thread run=run"]);
+}));
+
+test("refuses file system, terminal and unknown requests with -32601 and logs their parameter keys only", () => withPeer(async context => {
+  const { outcome, logs } = await turn(context, { send: [
+    { id: "fs", method: "fs/read_text_file", params: { sessionId, path: "/private/file", line: 1, limit: 10 } },
+    { id: "term", method: "terminal/create", params: { sessionId, command: "cat", args: ["/private/file"], env: [] } },
+    { id: "ext", method: "_vendor/private", params: { token: "private" } },
+    { id: "fs-again", method: "fs/read_text_file", params: { sessionId, path: "/private/other", line: 1, limit: 10 } },
+    { method: "elicitation/complete", params: { elicitationId: "private" } },
+  ], await: ["fs", "term", "ext", "fs-again"] });
+  expect(outcome.status).toBe("completed");
+  expect(logs).toEqual([
+    "dsh acp unhandled request fs/read_text_file keys=limit,line,path,sessionId thread=thread run=run",
+    "dsh acp unhandled request terminal/create keys=args,command,env,sessionId thread=thread run=run",
+    "dsh acp unhandled request _vendor/private (not in schema) keys=token thread=thread run=run",
+    "dsh acp unhandled notification elicitation/complete thread=thread run=run",
+  ]);
+}));
+
+test("reports each stop reason of the table, and an unknown one as an unknown failure", () => withPeer(async context => {
+  for (const [reason, [end]] of Object.entries(STOP_REASONS)) {
+    const { outcome, records, logs } = await turn(context, { end: { stopReason: reason } });
+    expect([reason, outcome]).toEqual([reason, { run: "run", ...end }]);
+    expect([reason, records.at(-1)?.status]).toEqual([reason, end.status]);
+    expect([reason, records.filter(record => record.kind === "error").length]).toEqual([reason, end.status === "failed" ? 1 : 0]);
+    expect(logs).toEqual([]);
+  }
+  const { outcome, logs } = await turn(context, { end: { stopReason: "future_reason" } });
+  expect(outcome).toEqual({ run: "run", status: "failed", failure: {
+    class: "unknown", retryable: false, message: "DSH ended the turn for an unrecognized reason" } });
+  expect(logs).toEqual(["dsh acp unhandled stop_reason future_reason thread=thread run=run"]);
+}));
+
+test("maps each ACP error code of the table before the HTTP status heuristics", () => withPeer(async context => {
+  for (const [code, [entry]] of Object.entries(ERROR_CODES)) {
+    const { outcome, logs } = await turn(context, { end: { error: { code: Number(code), message: "private" } } });
+    expect([code, outcome]).toEqual([code, entry.kind === "cancelled" ? { run: "run", status: "cancelled" }
+      : { run: "run", status: "failed", failure: entry.failure }]);
+    expect(logs).toEqual([]);
+  }
+  const provider = await turn(context, { end: { error: { code: -32603, message: "private", data: { statusCode: 503 } } } });
+  expect(provider.outcome.failure).toEqual({ class: "provider_error", retryable: true, message: "Provider unavailable" });
+  const specific = await turn(context, { end: { error: { code: -32000, message: "private", data: { statusCode: 503 } } } });
+  expect(specific.outcome.failure?.class).toBe("runtime_unavailable");
+  const unknown = await turn(context, { end: { error: { code: -1, message: "private", data: { statusCode: 401 } } } });
+  expect(unknown.outcome.failure).toEqual({ class: "permission_error", retryable: false, message: "Provider denied the request" });
+  expect(unknown.logs).toEqual(["dsh acp unhandled error_code -1 thread=thread run=run"]);
+}));
