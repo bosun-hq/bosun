@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
+import { normalizePermissionMode } from "@bosun/protocol";
+import { syncSchemaVersion } from "../eventlog.ts";
 import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
 import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
@@ -118,6 +120,8 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   queueSequence?: number;
   queueApproved?: true;
   automaticRetry?: true;
+  /** Started by a signed user retry of `from`; its spawn is the write-once row in `subtask_user_retry`. */
+  userRetry?: { from: string };
   since: number;
   requestedAt: number;
   current: boolean;
@@ -259,10 +263,50 @@ CREATE INDEX IF NOT EXISTS subtask_peer_messages_inbox
   ON subtask_peer_messages (to_task, to_attempt, created_at, id);
 CREATE INDEX IF NOT EXISTS subtask_peer_messages_pending
   ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL;
+CREATE TABLE IF NOT EXISTS subtask_user_retry (
+  attempt TEXT PRIMARY KEY, task TEXT NOT NULL, from_attempt TEXT NOT NULL UNIQUE, command TEXT NOT NULL,
+  ceiling TEXT NOT NULL, action TEXT NOT NULL, model_source TEXT NOT NULL CHECK (model_source IN ('sent', 'default')),
+  spawn TEXT NOT NULL, digest TEXT NOT NULL, sender TEXT NOT NULL, signed_id TEXT NOT NULL, at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_user_retry_fence (attempt TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_task_counter (
+  task TEXT PRIMARY KEY, user_retries INTEGER NOT NULL CHECK (user_retries BETWEEN 0 AND 3)
+) STRICT;
 `;
 
+/** The approved spawn of a user-retried attempt, written once when the retry is admitted. */
+export interface UserRetrySnapshot {
+  attempt: string;
+  task: string;
+  from: string;
+  /** The successor's spawn command id, which is also its sealed outbox id. */
+  command: string;
+  /** The signed mode ceiling. */
+  ceiling: PermissionMode;
+  /** The signed action digest. */
+  action: string;
+  modelSource: "sent" | "default";
+  spawn: Spawn;
+  digest: string;
+  sender: string;
+  signedId: string;
+  at: number;
+}
+
 export type DeliveryState = "claimed" | "delivered" | "refused" | "uncertain";
-type ClaimSource = "tool" | "native";
+export type ClaimSource = "tool" | "native";
+export interface ResultClaim {
+  attempt: string;
+  parentThread: string;
+  runtimeGen: string;
+  source: ClaimSource;
+  state: DeliveryState;
+  receipt: string | null;
+}
+type UserRetryRow = {
+  attempt: string; task: string; from_attempt: string; command: string; ceiling: string; action: string;
+  model_source: string; spawn: string; digest: string; sender: string; signed_id: string; at: number;
+};
 
 export function taskOutcomeDigest(outcome: TaskAck | undefined): string {
   if (!outcome) return commandDigest({});
@@ -319,6 +363,13 @@ export class SubtaskJournal {
       }
       // No process which could verify receipt survives a daemon restart.
       db.run("UPDATE subtask_result_claim SET state = 'uncertain' WHERE state = 'claimed'");
+    });
+    // An older binary may have deleted a thread after the last queued user retry dispatched.
+    this.atomic(() => {
+      db.run("DELETE FROM subtask_user_retry WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+      db.run("DELETE FROM subtask_user_retry_fence WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+      db.run("DELETE FROM subtask_task_counter WHERE task NOT IN (SELECT task FROM subtask_parent)");
+      syncSchemaVersion(db);
     });
     // #152 stored only the attempt and child thread in pending interrupts.
     this.atomic(() => {
@@ -402,6 +453,14 @@ export class SubtaskJournal {
       INSERT INTO subtask_parent VALUES (?, ?, ?, ?)
       ON CONFLICT(attempt) DO UPDATE SET current = excluded.current, body = excluded.body
     `).run(row.attempt, row.task, row.current ? 1 : 0, JSON.stringify(row));
+    if (row.userRetry) {
+      // Older binaries cannot open the database while a user retry still waits in a parent queue.
+      const waiting = row.current && (row.state === "queued" || row.state === "blocked");
+      const changed = waiting
+        ? this.db.query("INSERT OR IGNORE INTO subtask_user_retry_fence VALUES (?)").run(row.attempt).changes
+        : this.db.query("DELETE FROM subtask_user_retry_fence WHERE attempt = ?").run(row.attempt).changes;
+      if (changed) syncSchemaVersion(this.db);
+    }
     if (this.parentListeners.size && !this.notifyQueued) {
       this.notifyQueued = true;
       // Re-read only after SQLite has committed (or rolled back) the enclosing transaction.
@@ -510,6 +569,52 @@ export class SubtaskJournal {
       DELETE FROM subtask_result_claim
       WHERE attempt = ? AND source = 'native' AND receipt = ? AND state IN ('uncertain', 'refused')
     `).run(attempt, receipt).changes === 1;
+  }
+
+  resultClaim(attempt: string): ResultClaim | undefined {
+    const row = this.db.query<{ attempt: string; parent_thread: string; runtime_gen: string; source: ClaimSource;
+      state: DeliveryState; receipt: string | null }, [string]>(
+      "SELECT attempt, parent_thread, runtime_gen, source, state, receipt FROM subtask_result_claim WHERE attempt = ?",
+    ).get(attempt);
+    return row ? { attempt: row.attempt, parentThread: row.parent_thread, runtimeGen: row.runtime_gen, source: row.source,
+      state: row.state, receipt: row.receipt } : undefined;
+  }
+
+  userRetry(attempt: string): UserRetrySnapshot | null {
+    const row = this.db.query<UserRetryRow, [string]>("SELECT * FROM subtask_user_retry WHERE attempt = ?").get(attempt);
+    if (!row) return null;
+    const ceiling = normalizePermissionMode(row.ceiling);
+    if (ceiling !== row.ceiling || (row.model_source !== "sent" && row.model_source !== "default")) return null;
+    let spawn: Spawn;
+    try { spawn = JSON.parse(row.spawn) as Spawn; } catch { return null; }
+    return { attempt: row.attempt, task: row.task, from: row.from_attempt, command: row.command, ceiling, action: row.action,
+      modelSource: row.model_source, spawn, digest: row.digest, sender: row.sender, signedId: row.signed_id, at: row.at };
+  }
+
+  userRetryFrom(from: string): string | undefined {
+    return this.db.query<{ attempt: string }, [string]>("SELECT attempt FROM subtask_user_retry WHERE from_attempt = ?")
+      .get(from)?.attempt;
+  }
+
+  /** Write once: a second snapshot for the same attempt or ended attempt fails the enclosing transaction. */
+  putUserRetry(snapshot: UserRetrySnapshot): void {
+    this.db.query("INSERT INTO subtask_user_retry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      snapshot.attempt, snapshot.task, snapshot.from, snapshot.command, snapshot.ceiling, snapshot.action,
+      snapshot.modelSource, JSON.stringify(snapshot.spawn), snapshot.digest, snapshot.sender, snapshot.signedId, snapshot.at);
+  }
+
+  userRetriesUsed(task: string): number {
+    return this.db.query<{ used: number }, [string]>("SELECT user_retries AS used FROM subtask_task_counter WHERE task = ?")
+      .get(task)?.used ?? 0;
+  }
+
+  /** Spend one of the task's user retries. Never refunded. */
+  spendUserRetry(task: string, limit: number): void {
+    const { changes } = this.db.query(`
+      INSERT INTO subtask_task_counter VALUES (?, 1)
+      ON CONFLICT(task) DO UPDATE SET user_retries = user_retries + 1 WHERE user_retries < ?
+    `).run(task, limit);
+    if (changes !== 1) throw new Error("task user retry limit reached");
   }
 
   emit(effect: Effect): void {

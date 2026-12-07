@@ -4,7 +4,7 @@ import {
 } from "@bosun/identity";
 import { b64u, commandDigest } from "@bosun/protocol";
 import { CommandError } from "./commands.ts";
-import { THREAD_DELETE_SCHEMA_VERSION } from "./eventlog.ts";
+import { syncSchemaVersion, THREAD_DELETE_SCHEMA_VERSION } from "./eventlog.ts";
 import type { IdentityProvider } from "./identity.ts";
 import type { DaemonStore } from "./store.ts";
 import { envelopeHash } from "./writer.ts";
@@ -153,7 +153,7 @@ export class ThreadDeletionWriter {
         }
       }
       recordRequest();
-      db.run(`PRAGMA user_version = ${THREAD_DELETE_SCHEMA_VERSION}`);
+      syncSchemaVersion(db, THREAD_DELETE_SCHEMA_VERSION);
     });
   }
 

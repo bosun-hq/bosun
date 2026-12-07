@@ -65,4 +65,4 @@ iOS job 会把签名的 IPA 上传到 TestFlight。Google Play 内测由单独�
 
 ## 许可证
 
-Bosun 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅第 3 版，`AGPL-3.0-only`）。第三方组件保留各自的许可证条款。参见[客户端第三方声明](apps/client/assets/licenses/)、[BIP-39 词表声明](packages/identity/src/bip39-english.LICENSE)和 [Agent Client Protocol schema 许可证](apps/bosund/src/adapters/dsh/acp-schema/schema-v1.34.1/LICENSE)。
+Bosun 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅第 3 版，`AGPL-3.0-only`）。第三方组件保留各自的许可证条款。参见[客户端第三方声明](apps/client/assets/licenses/)、[BIP-39 词表声明](packages/identity/src/bip39-english.LICENSE)和 [Agent Client Protocol schema 许可证](apps/bosund/src/adapters/acp/acp-schema/schema-v1.34.1/LICENSE)。

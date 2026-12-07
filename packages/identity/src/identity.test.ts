@@ -734,6 +734,21 @@ describe("discovery and reachability", () => {
     expect(open(mac, true)).toBeUndefined();
   });
 
+  test("only a machine's signed and encrypted literal true advertises user task retry", () => {
+    const list = activeList();
+    const ring = ringOf(account.account, ACCOUNT_KEY);
+    const open = (author: DeviceIdentity, capability: unknown) => {
+      const envelope = buildDiscovery({ account: account.account, author, seq: 1, accountKey: ACCOUNT_KEY,
+        inventory: { name: "fixture", at: AT, taskUserRetry: capability as true } });
+      expect(envelope).not.toHaveProperty("taskUserRetry");
+      return openDiscovery(envelope, { list, accountKeys: ring }).inventory.taskUserRetry;
+    };
+    expect(open(mini, true)).toBe(true);
+    expect(open(mini, "true")).toBeUndefined();
+    expect(open(mini, 1)).toBeUndefined();
+    expect(open(mac, true)).toBeUndefined();
+  });
+
   test("only a machine's signed and encrypted literal true advertises sendNotAfter", () => {
     const list = activeList();
     const ring = ringOf(account.account, ACCOUNT_KEY);

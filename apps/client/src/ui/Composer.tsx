@@ -311,6 +311,7 @@ export function Composer(props: {
     s.preview() !== null ||
     s.chartFullscreen() !== null ||
     s.threadDeleteRequest() !== null ||
+    s.taskRetryRequest() !== null ||
     (!props.secondary && s.split.layout().open && s.split.expanded()) ||
     modalHeld();
   const menu = createComposerMenu({

@@ -190,6 +190,8 @@ export interface TaskTarget {
   taskRefCopies?: true;
   worktreeWorkspace?: true;
   taskOrchestrationV1?: true;
+  /** The single default model each runtime publishes in a structured catalog, by runtime id. */
+  defaultModels?: Record<string, string>;
 }
 
 export interface TaskToolsHost {
@@ -384,7 +386,8 @@ export class TaskTools {
     try {
       live(caller);
       switch (name) {
-        case "list_targets": return response({ machines: this.host.targets().map(({ taskRefCopies: _internal, taskOrchestrationV1: _version, ...target }) => target) });
+        case "list_targets": return response({ machines: this.host.targets().map(({ taskRefCopies: _internal, taskOrchestrationV1: _version,
+          defaultModels: _defaults, ...target }) => target) });
         case "task_status": return await this.status(caller, input as Input<"task_status">);
         case "spawn_task": return response(await this.spawn(caller, input as Input<"spawn_task">));
         case "spawn_tasks": return response(await this.spawnBatch(caller, input as Input<"spawn_tasks">));

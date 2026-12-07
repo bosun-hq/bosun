@@ -27,7 +27,8 @@ export const incoming = (overrides: Partial<IncomingTask> = {}): IncomingTaskEnt
  * The card states of Desktop-Subtask-States as parent task records, plus the two a client must not draw as running (`queued`,
  * and a state from a newer writer). `buttons` is how many controls a card carries on the fake source: only a signed or local
  * action gets one. The fake source has no stop, cancel or reopen port, so those pills are never drawn here (SubtaskActions.test.tsx
- * covers them with the ports), and never a reassign, retry or login-steps button (a client has no command for them).
+ * covers them with the ports), never 重试 (it needs the writer's offer and a retry port: SubtaskRetry.test.tsx), and never a
+ * reassign or login-steps button (a client has no command for them).
  */
 export const subtaskBoardStates = [
   { id: "sending", wire: "requested", badge: "发送中", buttons: 0 },

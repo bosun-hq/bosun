@@ -1,5 +1,5 @@
 import { sha256 } from "@bosun/crypto";
-import { b64u, durableMessageText, fromB64u, messageTextSelection, normalizePermissionMode, parsePrDiff, prDiffStats, ProtocolError, readTerminalPolicy, selectReferenceLines, terminalOutput, timelineProvenance, timelineReferenceUri, type PrDiffTarget, type RecordBody, type TimelineSelection, type TimelineSource } from "@bosun/protocol";
+import { b64u, durableMessageText, fromB64u, messageTextSelection, normalizePermissionMode, parsePrDiff, prDiffStats, ProtocolError, readTerminalPolicy, selectReferenceLines, terminalOutput, timelineProvenance, timelineReferenceUri, type PermissionMode, type PrDiffTarget, type RecordBody, type TimelineSelection, type TimelineSource } from "@bosun/protocol";
 import {
   contextFromInitialMessage, contextFromTask, questionOptions, subtaskPlanReview, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion,
 } from "../data/subtask-records";
@@ -19,6 +19,7 @@ import { canMergePullRequest, samePullRequest, type ApprovalDecision, type LineR
 import type { ScratchSource } from "../data/scratch";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
 import { cancelAction, type TaskCommandOutcome } from "../data/subtask-actions";
+import { RETRYABLE_STATES, subtaskRetryOf, type TaskRetryOutcome } from "../data/subtask-retry";
 import { CommandClient, CommandNotSubmittedError, CommandOutcomeError } from "./client";
 import { logSendFailure } from "./send-errors";
 import { wireId } from "./result";
@@ -786,7 +787,37 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   readonly subtaskCommands = {
     cancel: (parent: string, binding: { item: string; task: string; attempt: string }) => this.taskCommand(parent, binding, undefined),
     reopen: (parent: string, binding: { item: string; task: string; attempt: string; chain: string }) => this.taskCommand(parent, binding, binding.chain),
+    retry: (parent: string, binding: { item: string; task: string; attempt: string; action: string; mode: PermissionMode }) => this.taskRetry(parent, binding),
   };
+
+  /**
+   * §8.8 `task_retry`, to the parent thread's verified writer, after the person confirmed. Checked again when it is invoked: the
+   * writer advertises `taskUserRetry: true` and is reachable, the thread is not imported history, and the verified task record
+   * still holds the exact task and ended attempt with a valid offer whose action has the confirmed digest and mode. Anything
+   * else is `changed` or `stale` and nothing is signed: the confirmation described that action and no other.
+   */
+  private async taskRetry(parent: string, binding: { item: string; task: string; attempt: string; action: string; mode: PermissionMode }): Promise<TaskRetryOutcome> {
+    let target: string;
+    try { target = await this.writer(parent); } catch { return { kind: "failed" }; }
+    const machine = (await this.source.machines()).find(row => row.id === target);
+    if (machine?.taskUserRetry !== true) return { kind: "unsupported" };
+    if (this.source.connection() !== "connected") return { kind: "not_sent" };
+    if (!machine.online && !machine.presenceUnknown) return { kind: "offline" };
+    let record: RecordBody | undefined;
+    let header: RecordBody | undefined;
+    try {
+      [record, header] = await Promise.all([this.records.record(parent, binding.item), this.records.record(parent, "itm_thread")]);
+    } catch { return { kind: "failed" }; }
+    if (header?.kind !== "thread") return { kind: "failed" };
+    if (Object.hasOwn(header.data, "importedFrom")) return { kind: "read_only_thread" };
+    if (record?.kind !== "task" || record.data.task !== binding.task || record.data.attempt !== binding.attempt) return { kind: "stale" };
+    const card = taskItem(record);
+    if (card.task !== binding.task || card.attempt !== binding.attempt || !RETRYABLE_STATES.has(card.state) ||
+        card.breaker?.state === "open") return { kind: "stale" };
+    const offer = subtaskRetryOf(record, parent);
+    if (!offer || offer.digest !== binding.action || offer.mode !== binding.mode) return { kind: "changed" };
+    return this.client.taskRetry(target, parent, binding.task, binding.attempt, offer.digest, offer.mode);
+  }
 
   private async taskCommand(parent: string, binding: { item: string; task: string; attempt: string }, chain: string | undefined): Promise<TaskCommandOutcome> {
     let target: string;

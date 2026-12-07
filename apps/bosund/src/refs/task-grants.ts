@@ -39,6 +39,39 @@ export class TaskRefGrants {
     }
   }
 
+  /**
+   * Read-only admission of one outbound command: the grant record it would replace, its expiry against `now`
+   * and a free outbox id. `record` applies the same check before writing; returns the outbox expiry.
+   */
+  admit(parent: string, envelope: CommandEnvelope, body: Outbound, now: number, options?: { idempotent?: boolean }): number {
+    const { task, attempt } = attemptId(body);
+    const previous = this.attempt(task);
+    let expires: number;
+    if (body.op === "task_spawn") {
+      if (typeof body.notAfter !== "number" || !Number.isSafeInteger(body.notAfter) || body.notAfter <= now) {
+        throw new CommandError("invalid");
+      }
+      if (previous && (previous.parent !== parent || previous.attempt === attempt || (previous.not_after > now &&
+          (READ_STATES.has(previous.state) || ["requested", "not_delivered", "pending_policy", "paused"].includes(previous.state))))) {
+        throw new CommandError("busy");
+      }
+      expires = body.notAfter;
+    } else {
+      if (!previous || previous.attempt !== attempt || previous.parent !== parent ||
+          previous.target !== envelope.to) throw new CommandError("not_found");
+      expires = now + MAILBOX_TTL_MS;
+      if (body.op === "task_cancel" && previous.state !== "cancelling" &&
+          !canTransition(previous.state, "cancelling", { by: "parent" })) throw new CommandError("invalid");
+    }
+    const existing = this.store.log.db.query<{ task: string; attempt: string }, [string]>(
+      "SELECT task, attempt FROM ref_task_outbox WHERE id = ?",
+    ).get(envelope.id);
+    if (existing && (!options?.idempotent || existing.task !== task || existing.attempt !== attempt)) {
+      throw new CommandError(options?.idempotent ? "invalid" : "busy");
+    }
+    return expires;
+  }
+
   record(
     parent: string, envelope: CommandEnvelope, body: Outbound,
     refs: readonly { thread: string; ref: string }[], now: number,
@@ -47,41 +80,20 @@ export class TaskRefGrants {
     const { task, attempt } = attemptId(body);
     const db = this.store.log.db;
     this.store.atomic(() => {
-      const previous = this.attempt(task);
-      let expires: number;
+      const expires = this.admit(parent, envelope, body, now, options);
       if (body.op === "task_spawn") {
-        if (typeof body.notAfter !== "number" || !Number.isSafeInteger(body.notAfter) || body.notAfter <= now) {
-          throw new CommandError("invalid");
-        }
-        if (previous && (previous.parent !== parent || previous.attempt === attempt || (previous.not_after > now &&
-            (READ_STATES.has(previous.state) || ["requested", "not_delivered", "pending_policy", "paused"].includes(previous.state))))) {
-          throw new CommandError("busy");
-        }
-        expires = body.notAfter;
         db.query("INSERT OR REPLACE INTO ref_task_attempts (task, attempt, parent, target, state, not_after) VALUES (?, ?, ?, ?, 'requested', ?)")
           .run(task, attempt, parent, envelope.to, expires);
-      } else {
-        if (!previous || previous.attempt !== attempt || previous.parent !== parent ||
-            previous.target !== envelope.to) throw new CommandError("not_found");
-        expires = now + MAILBOX_TTL_MS;
-        if (body.op === "task_cancel") {
-          if (previous.state !== "cancelling" && !canTransition(previous.state, "cancelling", { by: "parent" })) throw new CommandError("invalid");
-          this.setState(task, "cancelling");
-        }
+      } else if (body.op === "task_cancel") {
+        this.setState(task, "cancelling");
       }
       for (const { thread, ref } of refs) {
         db.query("INSERT OR IGNORE INTO ref_task_grants VALUES (?, ?, ?, ?)").run(task, attempt, thread, ref);
       }
-      if (options?.idempotent) {
-        const existing = db.query<{ task: string; attempt: string }, [string]>(
-          "SELECT task, attempt FROM ref_task_outbox WHERE id = ?",
-        ).get(envelope.id);
-        if (existing) {
-          if (existing.task !== task || existing.attempt !== attempt) throw new CommandError("invalid");
-          db.query("UPDATE ref_task_outbox SET envelope = ?, not_after = ?, queued = 0 WHERE id = ?")
-            .run(JSON.stringify(envelope), expires, envelope.id);
-          return;
-        }
+      if (options?.idempotent && db.query("SELECT 1 FROM ref_task_outbox WHERE id = ?").get(envelope.id)) {
+        db.query("UPDATE ref_task_outbox SET envelope = ?, not_after = ?, queued = 0 WHERE id = ?")
+          .run(JSON.stringify(envelope), expires, envelope.id);
+        return;
       }
       db.query("INSERT INTO ref_task_outbox (id, task, attempt, envelope, not_after) VALUES (?, ?, ?, ?, ?)")
         .run(envelope.id, task, attempt, JSON.stringify(envelope), expires);

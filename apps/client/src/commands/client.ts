@@ -16,9 +16,11 @@ import { scratchListBody, scratchRemoveBody, scratchRemoveFailure, type ScratchD
 import { projectRemoveBody, projectRemoveFailure, PROJECT_REMOVE, type RemoveProjectOutcome } from "../data/project-removal";
 import { threadDeleteBody, threadDeleteFailure, THREAD_DELETE } from "../data/thread-deletion";
 import { TASK_CANCEL, TASK_REOPEN, taskCancelBody, taskCommandFailure, taskReopenBody, type TaskCommandOutcome } from "../data/subtask-actions";
+import { TASK_RETRY, taskRetryBody, taskRetryFailure, type TaskRetryOutcome } from "../data/subtask-retry";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
 import type { AnswerPrepared, ComposerDraftJournal, DraftCommand, MessagePrepared, SteerReplay } from "../data/composer-draft-journal";
 import type { ApprovalDecision } from "../data/types";
+import type { PermissionMode } from "@bosun/protocol";
 import type { CommandCheck } from "../identity";
 import { FileCommandClient } from "./file-client";
 import { firstMessageCommand, type FirstMessageEntry, type FirstMessageJournal } from "./first-message-journal";
@@ -283,6 +285,23 @@ export class CommandClient {
   /** §8.8 `task_reopen`: the same rules, for the exact tripped attempt and the breaker chain the card showed. */
   async taskReopen(target: string, thread: string, task: string, attempt: string, chain: string): Promise<TaskCommandOutcome> {
     return this.taskCommand(target, thread, () => taskReopenBody(thread, task, attempt, chain));
+  }
+
+  /**
+   * §8.8 `task_retry`: one new attempt of the exact ended attempt, with the digest of the action the card published and the
+   * card's mode as the ceiling. Every call signs a new command id: the writer answers a repeated id with its saved result and never
+   * starts another attempt, so a second press is a second decision. The same reading of the answer as the other task commands,
+   * with the reasons only a retry has kept apart.
+   */
+  async taskRetry(target: string, thread: string, task: string, attempt: string, action: string, mode: PermissionMode): Promise<TaskRetryOutcome> {
+    let sealed = false;
+    try {
+      const result = await this.sendTo(target, taskRetryBody(thread, task, attempt, action, mode), Math.min(TASK_COMMAND_WAIT_MS, this.resultTimeoutMs),
+        undefined, undefined, undefined, () => { sealed = true; });
+      return result.outcome === "accepted" && result.disposition === "applied" && result.thread === thread ? { kind: "applied" } : { kind: "unknown" };
+    } catch (error) {
+      return taskRetryFailure(error, sealed);
+    }
   }
 
   private async taskCommand(target: string, thread: string, build: () => { op: string; thread: string; [key: string]: unknown }): Promise<TaskCommandOutcome> {
@@ -843,7 +862,8 @@ export class CommandClient {
         pending.finish(result);
       } catch (error) {
         if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
-            pending.op === PROJECT_REMOVE || pending.op === THREAD_DELETE || pending.op === TASK_CANCEL || pending.op === TASK_REOPEN) {
+            pending.op === PROJECT_REMOVE || pending.op === THREAD_DELETE || pending.op === TASK_CANCEL || pending.op === TASK_REOPEN ||
+            pending.op === TASK_RETRY) {
           pending.fail(error);
           return "drop";
         }

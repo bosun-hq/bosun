@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { bosunPaths, type BosunPaths, type Env, prepareSlot, validateSlotState } from "./config.ts";
 import { existingFileLockHeld, slotLock } from "./enrollment.ts";
+import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION } from "./eventlog.ts";
 import { runArgv, type Runner } from "./exec.ts";
 import { ensurePrivateSocketDirectory, verifyPrivateSocketFile, verifySameSocketInode } from "./local-pair.ts";
 import { LOCAL_RELAY_SOCKET, localRelayRpc } from "./local-relay.ts";
@@ -21,7 +22,7 @@ import { VERSION } from "./version.ts";
 
 export type LocalChannel = "production" | "staging";
 
-export const CURRENT_STATE_SCHEMA_VERSION = 1;
+export const CURRENT_STATE_SCHEMA_VERSION = MAX_SCHEMA_VERSION;
 
 export interface LocalBinarySpec {
   path: string;
@@ -245,7 +246,7 @@ export function inspectDataDirectory(
 
 /** Atomically back up an older schema DB before opening/migrating. */
 export function backupOlderSchemaIfNeeded(dir: string, schemaVersion: number | undefined, now: () => number): string | null {
-  if (!schemaVersion || schemaVersion <= 0 || schemaVersion >= CURRENT_STATE_SCHEMA_VERSION) return null;
+  if (!schemaVersion || schemaVersion <= 0 || schemaVersion >= EVENT_LOG_SCHEMA_VERSION) return null;
   const stateDb = join(dir, "state.db");
   if (!existsSync(stateDb)) return null;
   const backupPath = join(dir, `state.db.bak.v${schemaVersion}.${now()}`);

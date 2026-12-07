@@ -11,7 +11,7 @@ import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
 type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
-  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "nativeImport" | "terminalPolicy" |
+  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
@@ -184,6 +184,8 @@ export class MachineDirectory implements ProjectSource {
       ...(inventory.developmentPortPreviews === true && { developmentPortPreviews: true as const }),
       ...(inventory.clientTaskSend === true && { clientTaskSend: true as const }),
       ...(inventory.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
+      // §11.5: a parent writer that applies `task_retry` advertises the literal `true`.
+      ...(inventory.taskUserRetry === true && { taskUserRetry: true as const }),
       ...(mcpServers && { mcpServers }),
       ...(usage && { usage }),
       ...(terminalPolicy && { terminalPolicy }),
@@ -327,6 +329,7 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.homeDirectory && { homeDirectory: summary.homeDirectory }),
         ...(summary?.clientTaskSend && { clientTaskSend: true as const }),
         ...(summary?.taskOrchestrationV1 && { taskOrchestrationV1: true as const }),
+        ...(summary?.taskUserRetry && { taskUserRetry: true as const }),
         ...(summary?.mcpServers && { mcpServers: summary.mcpServers }),
         ...(summary?.usage && { usage: summary.usage }),
         ...(summary?.terminalPolicy && { terminalPolicy: { ...summary.terminalPolicy } }),

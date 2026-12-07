@@ -16,6 +16,7 @@ import { setArtifactOpener } from "../artifact-opener";
 import { setGitHubOpener } from "../github-opener";
 import type { SettingsAccount } from "../settings/AccountPage";
 import { attachApprovals } from "./account/Approve";
+import { MobileSubtaskRetrySheet } from "./cards/SubtaskRetry";
 import type { MobileEnv } from "./env";
 import { MobileTabBar, type TabSpec } from "./kit";
 import { createMobileNav, type MobileTab } from "./nav";
@@ -88,7 +89,9 @@ export function MobileShell(props: {
     store.incomingTasks ? pendingIncomingCount(store.incomingTasks.entries(), incomingNow()) : 0);
   effect(() => {
     const top = nav.stack.routes().at(-1);
-    store.setIncomingSurfaceOpen(top?.kind === "incoming" && nav.sheet() === null);
+    const sheet = nav.sheet();
+    store.taskRetryRequest.set(null);
+    store.setIncomingSurfaceOpen(top?.kind === "incoming" && sheet === null);
     if (top?.kind !== "incoming") store.clearIncomingFocus();
   });
   cleanup(() => {
@@ -125,6 +128,7 @@ export function MobileShell(props: {
         }}
       </NavStack>
       <If when={nav.sheet()}>{(current) => sheetScreen(current(), env)}</If>
+      <If when={store.taskRetryRequest()}><MobileSubtaskRetrySheet store={store} /></If>
     </View>
   );
 }

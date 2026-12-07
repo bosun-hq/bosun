@@ -1312,6 +1312,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `policy_set` | `source` \| `"default"`, `decision`, `maxMode`, `projects`, `runtimes`, `ifRevision` | Changes this machine's accept policy (§8.6). Client op, sensitive. |
 | `task_decide` | `task`, `attempt`, `request`, `spawnDigest`, `decision` (`accept` \| `decline`), `remember`? | Resolves a `pending_policy` attempt (§8.6). Client op, sensitive. |
 | `task_reopen` | `thread`, `task`, `attempt`, `chain`, `origin: "user"` | Reopens the exact tripped task on the parent writer (§8.8). Client op, sensitive. |
+| `task_retry` | `thread`, `task`, `attempt`, `action`, `mode`, `origin: "user"` | Starts one new attempt of the exact ended attempt, in a new child thread, with the action the parent writer published on the task card (§8.8). Client op, sensitive. |
 | `capture_ref` | `thread`, `epoch`, `item`, `sourceEpoch`, `sourceSeq`, `type`, `range` or `selection` | Captures a verified timeline selection at its owning writer (#225). |
 | `thread_runtime_switch` | `thread`, `expectedRuntimeEpoch`, `runtime`, `model`?, `effort`?, `fast`? | Select a different runtime for the next turn (§10.3). Client op. |
 | `thread_recall_grant` | `thread`, `runtimeEpoch`, `scope`, `expiresAt` | Authorize broader recall for the current session (§10.3). Client op. |
@@ -1366,7 +1367,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -2310,6 +2311,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - GitHub preview operations (§5.6.2) also use `expired`, `gh_missing`, `gh_not_logged_in`, `github_no_access` and `rate_limited`. A preview rejection with `rate_limited` requires `retryAt`;
 - `pr.checkout` (§5.6.3) uses `invalid`, `unsupported_op`, `not_client`, `expired`, `unknown_project`, `read_only_thread`, `not_found`, `busy`, `conflict`, `stale`, `unavailable`, `gh_missing`, `gh_not_logged_in`, `github_no_access`, and the authenticated identity outcomes above. An uncertain switch returns `indeterminate: delivery_unknown` with `thread`;
 - native imported history (§5.2): `read_only_thread` for a refused runtime or timeline mutation;
+- `task_retry` (§8.8) also uses `retry_limit`, `queue_full` (the attempt must queue and the parent queue already holds `queueLimit` entries), `breaker_open`, `read_only`, `child_spawn_denied`, `unknown_target` and `policy_rejected`, the last five with their task tool meanings (§8.4);
 - `thread_continue_import` returns `accepted: applied` with the destination `thread`. Its rejection reasons are `invalid`, `bad_thread_id`, `unknown_thread`, `unknown_project`, `project_removed`, `not_target`, `not_client`, `thread_exists`, `runtime_unavailable`, `unavailable`, `internal_error` and the other authenticated identity outcomes above;
 - `project_remove` returns the closed private results in §5.2.3. That section also defines the operation-specific refusals for retired registrations;
 - `scratch_list` and `scratch_remove` return the private results in §5.2.2. Their rejections use the authenticated identity outcomes and `invalid`, `unsupported_op`, `unknown_thread`, `not_target`, `expired`, `busy`, `unavailable`, or `internal_error` as applicable. `scratch_remove` can return `outcome: "indeterminate"`, `reason: "delivery_unknown"` and `thread` for an unfinished or uncertain removal;
@@ -2342,6 +2344,37 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
   for a breaker that is not open, `busy` for absent end proof, and the
   authenticated identity outcomes above. A repeat under the same
   `(from, id)` returns the saved result without issuing another attempt.
+- `task_retry` returns `accepted: applied` with the parent `thread`.
+  After the authenticated identity outcomes above, checks run in this
+  order and the first failure is returned: `invalid` (malformed body,
+  before any thread lookup), `busy` (the parent or ended child thread
+  is deletion-fenced), `unknown_thread` or
+  `not_target` (thread not owned or not writable), `read_only_thread`
+  (imported history), `busy` (parent writer not ready), `unsupported_op`
+  (the writer runs no task service), `not_client`, `stale_attempt`
+  (missing or changed task binding), `busy` (absent end proof or pending
+  retirement), `closed` (the state does not admit a retry), `breaker_open`,
+  `retry_limit` (the task's 3 user retries are spent), `bind_mismatch`
+  (the action cannot be formed from the ended attempt), `read_only` (parent
+  thread mode), `child_spawn_denied`, `unknown_target`, `policy_rejected`,
+  `runtime_unavailable` (target policy unknown and no task directory
+  override is configured), `unsupported_target`, `unknown_project`,
+  `runtime_unavailable` (runtime not published), `runtime_unavailable`
+  (the model of the action is unresolved, because the target publishes no
+  single default for the runtime, or is no longer published),
+  `bind_mismatch` (the recomputed action differs from `action`),
+  `stale_attempt` or `busy` (next attempt or its child thread unavailable),
+  `queue_full`, then `invalid` or `too_large` (the spawn), then
+  `unknown_target`, `policy_rejected`, `runtime_unavailable`,
+  `unknown_project`, `invalid`, `not_target`, `fork`, `busy` or `too_large`
+  from building the sealed spawn and checking its outbox entry, then `busy`
+  when the ended attempt's result handoff is in progress or its claimed
+  message cannot be matched. Every rejection leaves the task unchanged and
+  spends no retry. A failure after the writer has begun to change state
+  rolls back completely and returns `internal_error`. A repeat under the
+  same `(from, id)` returns the saved result, including a saved rejection
+  or `internal_error`, and never starts another attempt; a new decision to
+  retry is a new command id.
 - The client form of `task_cancel` returns `accepted: applied` with the
   parent `thread` after the cancel is durable. It rejects with `invalid`,
   `not_client`, `unknown_thread`, `not_target`, `stale_attempt`, `closed`
@@ -4852,6 +4885,7 @@ A mode is never widened (hard rule 4).
   The request is bound with `bind` and `runtimeGen` exactly as in §3.3 and §5.3.
 - **Revalidation at handoff.** Before sending, bosund re-checks that the session generation and the resolved action still equal what was approved. Any difference cancels the approval (`superseded`) and requires a new one.
 - **Scope of an approval.** An approval covers that one attempt and that one send. It never follows a task onto a new attempt.
+- **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above.
 - **Dependent tasks** are approved when they dispatch, over their final materialized text (§8.5), not when they are created.
 - **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy. Decode legacy `auto` as `auto_edit` (§5.3).
 
@@ -4864,11 +4898,14 @@ A mode is never widened (hard rule 4).
 - **Who takes the claim.** Only the **first** path to deliver a terminal result takes the claim. That path is either the automatic injection of §8.1 step 5, or the first `task_status` response that would carry the result. Both follow the same rules.
 - **While a claim is held.** While another path holds the claim, `task_status` returns the state and scheduling fields with `delivered: "pending"` and omits the outcome details.
 - **Explicit reads after resolution.** Once the claim is `delivered` or `uncertain`, an explicit `task_status` read returns the result with `delivered: true | "uncertain"` and `reread: true`. Such reads do not take or change the claim, and they never count as unsolicited reinjection. bosund injects a given result unsolicited at most once.
+- **Across sessions.** The claim belongs to the parent thread, not to one native session. While the parent thread's runtime is not loaded, its results wait, including across restarts. If no path has claimed an outcome and the session that spawned the task is gone, bosund opens the thread's current session when it can take a turn and queues the outcome there. Deleting the parent thread ends delivery. For a user retry (§8.8), bosund first tries the parent adapter generation recorded at admission, then falls back to the current session for an unclaimed outcome.
+- **Current attempt.** `task_status` reports a task's current attempt. After a user retry or an automatic retry, the earlier attempt's outcome is no longer returned or claimed; it stays readable in that attempt's child thread.
 - **Receipt evidence.**
   - A tool response counts as received only when the runtime's event stream shows the corresponding tool result: the Claude SDK and Codex both emit one.
   - An injection counts as received only when the runtime emits a native accepted event.
   - On a transport without such evidence the claim is `uncertain`, never `delivered`.
   - A `claimed` state found after a crash becomes `uncertain`.
+  - A native claim is **unsent** when its queued message is still `pending`, or was `cancelled`, and never recorded a dispatch. When bosund recovers the parent thread after a restart, it releases an unsent `refused` or `uncertain` claim of a current delegated attempt and queues the outcome again for the thread's current session. A message cancelled while bosund runs, because the parent's session or generation changed, settles the claim `refused`; an eligible `task_status` read can then take the outcome while the attempt remains current and its one source switch is unused, and otherwise the outcome is queued again only after a restart. Every other `uncertain` claim is final: bosund never injects that outcome unsolicited again.
 - **Settled states.** Tool waits use this task-level predicate. Result injection requires a final outcome as in §8.1.
   - **Final outcome:** `done`, `failed`, `cancelled`, `declined`, `not_started` when no retry is pending.
   - **Needs someone else:** `waiting_input`, `waiting_approval`, `pending_policy`, `paused`, `blocked_failed`.
@@ -5286,6 +5323,91 @@ Reopen cannot widen the task
 mode, substitute a new target, override policy, or bypass approval.
 No MCP tool can reopen the breaker.
 
+**User retry.** An active client device can start one new attempt of a
+version-1 task whose current attempt has ended `failed`, `cancelled` or
+`not_started` with a closed breaker. Its signed, sealed, sensitive command
+is `{ op: "task_retry", thread, task, attempt, action, mode, origin: "user" }`
+and is parsed as a closed object after `ckpt` is removed. `thread` is the
+parent thread, `attempt` the ended current attempt, `mode` one of
+`read_only | approval_required | auto_edit | full_access` (legacy `auto`
+is `invalid`), and `action` is `commandDigest(R)` of the closed object
+`R = { v: 1, orchestrationVersion: 1, thread, task, from, target, project,
+runtime, model, modelSource, workspace, base, returns, text, attachments,
+refs, dependencies, peers, includeResults }` (19 keys, all present; only
+`base` and `returns` may be `null`). `from` is the ended attempt;
+`target`, `project` and `runtime` are the values it was sent; `model` is
+the model it was sent (`modelSource: "sent"`) or, when it was sent none,
+the single `default: true` model the target publishes for that runtime in
+a structured catalog of the inventory the parent writer accepted
+(`modelSource: "default"`); a remote target's inventory is the
+authenticated discovery the writer accepted under the active account key,
+and the writer's own target uses its current inventory. In this version
+`workspace` is `"shared"` and `base` is `null`; `returns` is
+`commandDigest` of the result schema or `null`; `text` is `commandDigest`
+of the exact text sent to the ended attempt; `attachments`, `refs`,
+`dependencies` and `peers` are `[]` and `includeResults` is `false`. A
+writer forms `R` only for an attempt that was sent its text unchanged, in
+an absent or `shared` workspace, with none of those inputs. Declined,
+done and never-sent attempts have no `R`. The writer publishes `R` on the
+task card, recomputes it when applying the command, and rejects with
+the ordered reasons in §5.5. An ineligible attempt shape or digest
+mismatch returns `bind_mismatch`. An unresolved default returns
+`runtime_unavailable`. A changed digest triggers a card refresh.
+
+The approval covers the exact spawn fields: the new attempt is sent the
+same text, target, project id, runtime and schema, and the model in `R`,
+sent explicitly. A resolved default must still be in the target's
+published catalog; a sent model follows the ordinary spawn rule, where an
+empty catalog accepts an explicit id. A model that fails this check is
+refused, never substituted. When the ended attempt was sent no model, the
+default selected for `R` may differ from the model its runtime chose. The
+target runtime resolves the model name (aliases, server defaults,
+reroutes) and rebuilds its native context (task guidance, developer
+instructions, tool negotiation) for every attempt; neither the resolved
+model nor the native prompt is part of the approval. The project is
+identified by its id; the target uses whatever directory it has
+registered under that id. Attempt id, child key, child thread, `notAfter`
+(7 days) and delivery bookkeeping are fresh. The mode is the strictest of
+the signed `mode`, the ended attempt's mode, the parent thread's current
+mode and the target cap; a parent in `read_only` rejects with `read_only`.
+Target admission (§8.6) and native approvals still apply and may refuse
+or narrow, never substitute.
+
+In one transaction with the §5.5 disposition the writer rechecks every
+condition, including the sealed spawn and its outbox entry under the new
+attempt's real command id, spends one of the task's 3 user retries,
+supersedes the ended attempt, withdraws that attempt's result message if
+it is still pending and never reached dispatch, and dispatches or queues
+the new attempt in a new child thread. The spawn admitted in that
+transaction is stored once and is the only source for the attempt: the
+sealed outbox entry is the one checked, and a queued attempt is
+dispatched from it, never resolved, renewed or rebuilt. A result handoff
+of the ended attempt that is in progress, or a claimed message that
+cannot be matched, returns `busy`; a settled `uncertain` claim does not
+block, and that result is never injected again. A spent retry is never
+refunded.
+
+A queued retry keeps its place in the parent queue. It waits while no
+slot is free, while the parent writer or identity is not ready, and while
+the parent or child thread is deletion-fenced. It ends `not_started`
+without being sent with reason `expired` when its `notAfter` passes (also
+while waiting), `read_only` when the parent thread's mode is `read_only`,
+`child_spawn_denied`, `unknown_target` when the target is absent, revoked
+or inactive, `policy_rejected`, `unsupported_target` when the target no
+longer advertises `taskOrchestrationV1`, `unknown_project`,
+`runtime_unavailable` when the runtime or the model in `R` is no longer
+published (a sent model is still permitted with an empty catalog), or
+when the target's policy is unknown and no task directory
+override is configured, `too_large`, or `dispatch_preflight_failed` for
+any other dispatch failure; a cancel ends it `cancelled`. Its mode may
+narrow to the parent's current mode and the target cap, never widen, and
+the narrowed mode is the attempt's effective mode. While any user retry is
+queued, the parent writer raises its local state version so that an
+older release refuses to open it; let queued retries dispatch, or cancel
+them, before a downgrade. The new attempt's automatic retries are ordinary
+attempts under the rules above. Its outcome is delivered under §8.4. No
+MCP tool can send a user retry.
+
 **Encrypted task projection.** A version-1 parent writes the
 following optional additions to `task.data` and the corresponding
 `task_status` entry:
@@ -5304,6 +5426,16 @@ following optional additions to `task.data` and the corresponding
   ack must preserve the original attempt outcome. Accept the update
   only for the exact owned attempt, including an archived attempt,
   without mutating the replacement's card or waking its parent.
+- `retry: { used, limit, mode, action }` when the writer supports user
+  retry and can form `R` for the current ended attempt, and only beside
+  `contextSent`: `used` is an integer below `limit`, `limit` is 3, `mode`
+  is the ended attempt's effective mode and `action` is the object `R`.
+  Omitted otherwise. A reader validates `retry` and `R` with the closed
+  parsers, and checks `action` against the card: `thread` is the parent
+  thread, `task` and `from` are the card's task and attempt, `target`,
+  `runtime` and `project` are the card's target, `workspace` is the
+  card's isolation, and `text` is `commandDigest` of `contextSent.text`.
+  A reader that cannot validate `retry` ignores it and keeps the card.
 - `resultFormat`, `result` and `resultOverflow` follow §8.7.
   A queued card has no child link until there is a child thread id.
   Older records can omit all additions; absent fields establish
@@ -5709,7 +5841,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -5777,6 +5909,8 @@ The parent machine picks the child thread with the **target as writer** (`thread
   Only literal boolean `true` advertises
   support. The target requires its selected runtime to support the
   session-bound submission tool when a schema is present.
+- Parent writers that accept §8.8 user retry publish `taskUserRetry: true`
+  in encrypted discovery. Only literal boolean `true` advertises support.
 - A machine supporting §5.12 machine policy publishes optional
   `terminalPolicy: { mode, revision, localOverride }` in signed and
   encrypted inventory, including when disabled. The object is closed.

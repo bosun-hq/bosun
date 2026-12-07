@@ -54,6 +54,8 @@ export type DiscoveryOptions = {
   scratchDirectoryManagement?(): boolean;
   projectRemoval?(): boolean;
   threadDeletion?(): boolean;
+  /** This machine applies `task_retry` as a parent writer (§8.8). */
+  taskUserRetry?(): boolean;
 };
 
 const CANDIDATE_TTL = 24 * 60 * 60_000;
@@ -485,11 +487,16 @@ export class InventoryPublisher {
       if (!body) return [];
       const seen = this.presence.get(device);
       const projects = readProjectSummaries(body.projects);
+      const defaultModels: Record<string, string> = {};
       const runtimes = Array.isArray(body.runtimes) ? body.runtimes.flatMap(runtime => {
         if (!runtime || typeof runtime.id !== "string" || !["claude", "codex", "dsh"].includes(runtime.id)) return [];
+        // Only a structured catalog with exactly one default names one; a legacy list of ids has none.
+        const catalog = readRuntimeModels(runtime.models);
+        const defaultModel = catalog?.find(model => model.default === true)?.id;
+        if (defaultModel !== undefined && !Object.hasOwn(defaultModels, runtime.id)) defaultModels[runtime.id] = defaultModel;
         return [{
           id: runtime.id, loggedIn: runtime.login === "logged_in" || runtime.loggedIn === true,
-          models: readRuntimeModels(runtime.models)?.map(model => model.id) ??
+          models: catalog?.map(model => model.id) ??
             (Array.isArray(runtime.models) ? runtime.models.filter((model): model is string => typeof model === "string") : []),
           limited: Array.isArray(runtime.limits) && runtime.limits.some(limit => limit?.limited === true &&
             runtimeLimitIsCurrent(limit, this.now())),
@@ -503,6 +510,7 @@ export class InventoryPublisher {
         ...(body.taskRefCopies === true && { taskRefCopies: true as const }),
         ...(body.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
         ...(body.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
+        ...(Object.keys(defaultModels).length && { defaultModels }),
       }];
     });
   }
@@ -529,6 +537,7 @@ export class InventoryPublisher {
     const scratchThreads = this.options.scratchThreads?.() === true;
     return { name: label ?? name, at, ...(machineSettings && { machineSettings: settings as MachineSettings }),
       taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, prCheckoutRefusalDetails: true, sendNotAfter: true,
+      ...(this.options.taskUserRetry?.() === true && { taskUserRetry: true as const }),
       ...(sshHost && { sshHost }), ...(homeDirectory && { homeDirectory }),
       ...(scratchThreads && { scratchThreads: true as const,
         ...(this.options.scratchDirectoryManagement?.() && { scratchDirectoryManagement: true as const }) }),
@@ -652,7 +661,7 @@ export class InventoryPublisher {
     if (this.ready && this.supportsRuntimeQuota() && envelopeBytes({ ...body, runtimeQuotaV1: true }) <= budget) {
       body.runtimeQuotaV1 = true;
     }
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

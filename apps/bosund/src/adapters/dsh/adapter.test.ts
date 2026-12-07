@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { computeBind, type BindInput } from "../bind.ts";
 import { openDshAdapter } from "./adapter.ts";
 import type { AdapterConfig, DeltaFrame, RecordBody } from "../types.ts";
-import { ERROR_CODES, MESSAGE_CONTENT, SESSION_UPDATES, STOP_REASONS, TOOL_CONTENT } from "./acp.ts";
+import { MESSAGE_CONTENT, SESSION_UPDATES, TOOL_CONTENT } from "../acp/acp.ts";
+import { ERROR_CODES, STOP_REASONS } from "./outcome.ts";
 
 async function withPeer(run: (context: {
   start(text: string): ReturnType<Awaited<ReturnType<typeof openDshAdapter>>["startRun"]>;

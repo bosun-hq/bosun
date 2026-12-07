@@ -138,6 +138,36 @@ export const PREPARED_THREAD_SCHEMA_VERSION = 2;
 export const SCRATCH_THREAD_SCHEMA_VERSION = 3;
 export const SCRATCH_REMOVAL_SCHEMA_VERSION = 4;
 export const THREAD_DELETE_SCHEMA_VERSION = 6;
+/** A user retry is waiting in a parent queue; an older writer would dispatch it without its stored approval. */
+export const USER_RETRY_SCHEMA_VERSION = 7;
+export const MAX_SCHEMA_VERSION = USER_RETRY_SCHEMA_VERSION;
+
+/**
+ * The lowest `user_version` that the state now on disk requires, so an older binary refuses it. Every writer of
+ * `user_version` uses this one calculation, and it is safe before any of the tables it reads exist.
+ */
+export function requiredSchemaVersion(db: Database): number {
+  const table = db.query<{ found: number }, [string]>("SELECT 1 AS found FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  const any = (name: string, sql = `SELECT 1 FROM ${name} LIMIT 1`) => !!table.get(name) && !!db.query(sql).get();
+  if (any("subtask_user_retry_fence")) return USER_RETRY_SCHEMA_VERSION;
+  if (any("thread_delete_journal")) return THREAD_DELETE_SCHEMA_VERSION;
+  if (any("scratch_removal")) return SCRATCH_REMOVAL_SCHEMA_VERSION;
+  const scratch = !!table.get("thread_state") && !!table.get("scratch_removal") && !!db.query(`SELECT 1 FROM thread_state t WHERE scratch IS NOT NULL AND NOT EXISTS
+    (SELECT 1 FROM scratch_removal s WHERE s.thread = t.thread AND json_extract(s.intent, '$.phase') = 'removed') LIMIT 1`).get();
+  if (scratch || any("thread_prepare", "SELECT 1 FROM thread_prepare WHERE json_type(intent, '$.scratch') = 'object' LIMIT 1")) {
+    return SCRATCH_THREAD_SCHEMA_VERSION;
+  }
+  if (any("thread_prepare")) return PREPARED_THREAD_SCHEMA_VERSION;
+  return EVENT_LOG_SCHEMA_VERSION;
+}
+
+/** Raise or lower `user_version` to at least `floor` and whatever present state requires. */
+export function syncSchemaVersion(db: Database, floor = EVENT_LOG_SCHEMA_VERSION): number {
+  const version = Math.max(floor, requiredSchemaVersion(db));
+  const current = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+  if (current !== version) db.run(`PRAGMA user_version = ${version}`);
+  return version;
+}
 
 export type DeletionSourceScope = { account: string; writer: string };
 
@@ -169,9 +199,9 @@ export class SqliteEventLog implements EventLog {
   private migrate(): void {
     const row = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get();
     const current = row?.user_version ?? 0;
-    if (current > THREAD_DELETE_SCHEMA_VERSION) {
+    if (current > MAX_SCHEMA_VERSION) {
       this.db.close();
-      throw new Error(`state.db schema ${current} is newer than this bosun (${THREAD_DELETE_SCHEMA_VERSION})`);
+      throw new Error(`state.db schema ${current} is newer than this bosun (${MAX_SCHEMA_VERSION})`);
     }
     this.db.transaction(() => {
       this.db.run(SCHEMA);
@@ -180,8 +210,8 @@ export class SqliteEventLog implements EventLog {
         this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");
         this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1))");
       }
-      if (current === 5) this.db.run(`PRAGMA user_version = ${THREAD_DELETE_SCHEMA_VERSION}`);
-      if (current < EVENT_LOG_SCHEMA_VERSION) this.db.run(`PRAGMA user_version = ${EVENT_LOG_SCHEMA_VERSION}`);
+      if (current === 5) syncSchemaVersion(this.db, THREAD_DELETE_SCHEMA_VERSION);
+      if (current < EVENT_LOG_SCHEMA_VERSION) syncSchemaVersion(this.db);
     })();
   }
 

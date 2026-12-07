@@ -2,8 +2,9 @@
 // the parent agent created it; its state changes in place. Anatomy: series dot, "子任务 · machine ·
 // runtime", status badge; body; pill actions; an "打开子会话" footer link. A control exists only when
 // a signed command or a local view is behind it: 停止 / 取消 (the client form of `task_cancel`, §8.1a) and 重新打开
-// (`task_reopen`, §8.8) when the source has the ports and the parent's writer serves them. Reassign, retry and the login
-// steps have no client command, so no card draws them.
+// (`task_reopen`, §8.8) when the source has the ports and the parent's writer serves them, and 重试 (`task_retry`, §8.8, behind a
+// confirmation: ./SubtaskRetry) when the writer offers a retry of the ended attempt. Reassign and the login steps have no client
+// command, so no card draws them.
 import { cleanup, computed, effect, signal, Text, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { cardMarkdown } from "./markdown";
@@ -28,6 +29,7 @@ import { DiffBlock, PlainCodeBlock } from "./Code";
 import { ReferenceChips } from "./References";
 import { Badge, Button, type ButtonVariant, seriesColor, seriesInk, TaskCard, type Tone } from "./kit";
 import { ParentPausedSubtaskCard, parentPausedCompletion } from "./limits/ParentPausedCard";
+import { SubtaskRetryControl } from "./SubtaskRetry";
 import { PausedSubtaskCard } from "./limits/PausedCard";
 
 type Look = { label: string; tone: Tone; ring: Tone; foot: boolean };
@@ -370,7 +372,7 @@ export function createSubtaskModel(props: { item: () => SubtaskItem; store: Stor
     }
     return waitsForPolicy() && !item.body ? policyText() : item.body;
   };
-  return { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote };
+  return { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote, controlParent };
 }
 
 export function SubtaskFileChangeBlock(props: {
@@ -564,7 +566,7 @@ function SubtaskWaitingApprovalSection(props: {
 }
 
 function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () => boolean }) {
-  const { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote } = createSubtaskModel(props);
+  const { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote, controlParent } = createSubtaskModel(props);
   const covered = () => Boolean(props.covered?.());
   // The row of the actions a source that decides from the card shows is a row of its own: it is measured too.
   const actsRow = decide.row();
@@ -800,6 +802,8 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
           </If>
         </View>
       </If>
+
+      <SubtaskRetryControl store={store} parent={controlParent} subtask={props.item} />
 
       <If when={acts().length > 0 || props.item().tests}>
         <View ref={actsRow.ref} onLayout={actsRow.onLayout} class="flex-row items-center gap-2">

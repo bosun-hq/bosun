@@ -2,7 +2,8 @@
 // data/task-board's cards; nothing here decides a state. A row opens its parent thread at the task's card (or the inbox, for a
 // request whose parent thread is not here).
 // 停止 / 取消 / 重新打开 are the subtask card's signed commands (`store.subtaskControls`, `store.runSubtaskControl`): a row draws
-// them only when they exist, and they change nothing here until the writer's verified record does.
+// them only when they exist, and they change nothing here until the writer's verified record does. 重试 is the card's too
+// (./SubtaskRetry): it asks for the same confirmation before anything is signed.
 // A row that waits for you can be handled here with the same signed commands and the same review as where they are made
 // otherwise: a waiting inbox request is accepted or declined once (the inbox's `task_decide`, never `remember`), and a child's
 // tool approval is approved once or declined with the subtask card's own review (the approval shown in full, the dwell and the
@@ -24,6 +25,7 @@ import type { Store } from "../store";
 import { Badge, Button, Dot } from "./kit";
 import { createLoadPhase, SkeletonRows } from "./loadState";
 import { approvalKey, createSubtaskApprovalReview, SubtaskApprovalToolView } from "./SubtaskCard";
+import { SubtaskRetryControl } from "./SubtaskRetry";
 
 const DOT_CLASS: Readonly<Record<TaskDot, string>> = {
   attention: "bg-warning",
@@ -237,6 +239,9 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
             {(message) => <Text testID={`task-command-error:${id()}`} class="text-xs text-danger">{message()}</Text>}
           </If>
         </View>
+      </If>
+      <If when={card().parent}>
+        {(parent) => <SubtaskRetryControl store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />}
       </If>
       <If when={decision() === "offer" ? card().incoming : undefined}>
         {(request) => (

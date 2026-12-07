@@ -788,6 +788,14 @@ describe("P3 LocalTakeoverManager (all 8 replacement scenarios, rollback, securi
     expect(inspectDataDirectory(locNew.defaultDataDir, "local").kind).toBe("schema_too_new");
   });
 
+  test("the launcher accepts a state database fenced for queued task retries", () => {
+    const dir = tempDir("bosun-queued-retry-");
+    const db = new Database(join(dir, "state.db"));
+    db.run("PRAGMA user_version = 7");
+    db.close();
+    expect(inspectDataDirectory(dir, "local")).toEqual({ kind: "same_identity", schemaVersion: 7 });
+  });
+
   test("security: NEVER kills wrong-UID, PID-reused, or non-bosund process named 'bosund'; isolates channels", async () => {
     const home = tempDir("bosun-p3-sec-");
     const binDir = tempDir("bosun-p3-sec-bins-");

@@ -1,9 +1,8 @@
 import { classifySessionFailure } from "../session-failure.ts";
 import type { SessionFailure } from "../types.ts";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dshRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
 import { spawnProject, type ProjectSubprocess } from "../../project-spawn.ts";
 
 import { capturePortLaunch } from "../../ports/system.ts";
@@ -16,14 +15,16 @@ export function object(value: unknown): Record<string, unknown> {
 
 export type RpcId = number | string;
 
-export class DshRpcError extends Error {
+/** A JSON-RPC error response from the runtime. */
+export class AcpRpcError extends Error {
   readonly code: unknown;
   readonly status: unknown;
   readonly retryAfter: unknown;
   readonly sessionFailure: SessionFailure | undefined;
 
-  constructor(raw: unknown, readonly receivedAt: number) {
-    super("DSH rejected ACP request");
+  /** `runtime` is the display name the message starts with. */
+  constructor(raw: unknown, readonly receivedAt: number, runtime: string) {
+    super(`${runtime} rejected ACP request`);
     const error = object(raw);
     const data = object(error.data);
     const response = object(data.response);
@@ -35,13 +36,23 @@ export class DshRpcError extends Error {
   }
 }
 
-export async function openPeer(options: {
+/** What one ACP runtime launch differs in. */
+export interface AcpLaunch {
+  /** Display name at the start of transport error messages. */
+  runtime: string;
+  /** Prefix of every transport log line. */
+  logPrefix: string;
+  /** Prefix of the private temporary directory removed when the transport ends. */
+  tempPrefix: string;
+  /** The command line and environment; may write launch files into the temporary directory first. */
+  command(directory: string): Promise<{ cmd: string[]; env: Record<string, string> }>;
+}
+
+/** Launches an ACP runtime over stdio and speaks newline-delimited JSON-RPC 2.0 with it. */
+export async function openAcpPeer(launch: AcpLaunch, options: {
   portGeneration?: string | undefined;
-  binary: string;
   cwd: string;
-  env?: Record<string, string | undefined>;
   artifactEnv?: Readonly<Record<string, string>>;
-  patches?: readonly string[];
   signal?: AbortSignal;
   onMessage(message: Record<string, unknown>): void;
   onExit(): void;
@@ -49,12 +60,10 @@ export async function openPeer(options: {
   log?: (message: string) => void;
   now?: () => number;
 }) {
-  const directory = await mkdtemp(join(tmpdir(), "bosun-dsh-"));
+  const directory = await mkdtemp(join(tmpdir(), launch.tempPrefix));
   let child: ProjectSubprocess<"pipe", "pipe", "ignore"> | undefined;
   try {
-    const privacy = join(directory, "privacy.yml");
-    await writeFile(privacy, "- id: session-log-deepseek\n  config:\n    enabled: false\n", { mode: 0o600 });
-    const launchEnv = dshRuntimeLaunchEnv({ ...process.env, ...options.env });
+    const { cmd, env: launchEnv } = await launch.command(directory);
     if (options.artifactEnv) {
       for (const key of ["BOSUN_THREAD_ID", "BOSUN_ARTIFACT_URL", "BOSUN_ARTIFACT_TOKEN"] as const) {
         const value = options.artifactEnv[key];
@@ -62,9 +71,7 @@ export async function openPeer(options: {
       }
     }
     child = spawnProject({
-      cmd: [
-        options.binary, "acp", ...(options.patches ?? []).flatMap(path => ["--patch", path]), "--patch", privacy,
-      ],
+      cmd,
       cwd: options.cwd,
       env: launchEnv,
       stdin: "pipe", stdout: "pipe", stderr: "ignore",
@@ -76,14 +83,14 @@ export async function openPeer(options: {
       try {
         if (abort.aborted) {
           stop();
-          throw abort.reason ?? new Error("DSH launch aborted");
+          throw abort.reason ?? new Error(`${launch.runtime} launch aborted`);
         }
         await Promise.race([
           child.launched,
           new Promise<never>((_, reject) => {
             onAbort = () => {
               stop();
-              reject(abort.reason ?? new Error("DSH launch aborted"));
+              reject(abort.reason ?? new Error(`${launch.runtime} launch aborted`));
             };
             abort.addEventListener("abort", onAbort, { once: true });
           }),
@@ -103,7 +110,7 @@ export async function openPeer(options: {
     throw error;
   }
 
-  const launch = options.portGeneration ? capturePortLaunch(child.pid, options.portGeneration) : undefined;
+  const portLaunch = options.portGeneration ? capturePortLaunch(child.pid, options.portGeneration) : undefined;
   let nextId = 0;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const send = (message: object) => {
@@ -118,7 +125,7 @@ export async function openPeer(options: {
   // Logs the 1st, 2nd, 4th, 8th, … occurrence so a noisy runtime cannot flood the log.
   const sampled = (count: number) => (count & (count - 1)) === 0;
   const invalid = (reason: string, bytes: number) => {
-    if (sampled(++counts.invalid)) log(`dsh acp skipped_line reason=${reason} bytes=${bytes} count=${counts.invalid}`);
+    if (sampled(++counts.invalid)) log(`${launch.logPrefix} skipped_line reason=${reason} bytes=${bytes} count=${counts.invalid}`);
   };
   const deliver = (line: string) => {
     let parsed: unknown;
@@ -140,13 +147,13 @@ export async function openPeer(options: {
     const waiter = typeof message.id === "number" ? pending.get(message.id) : undefined;
     if (!waiter) {
       if (sampled(++counts.unmatched)) {
-        log(`dsh acp unmatched_response id=${typeof message.id === "number" ? message.id : typeof message.id}` +
+        log(`${launch.logPrefix} unmatched_response id=${typeof message.id === "number" ? message.id : typeof message.id}` +
           `${message.error ? " error=" + logCode(object(message.error).code) : ""} count=${counts.unmatched}`);
       }
       return;
     }
     pending.delete(message.id as number);
-    if (message.error) waiter.reject(new DshRpcError(message.error, (options.now ?? Date.now)()));
+    if (message.error) waiter.reject(new AcpRpcError(message.error, (options.now ?? Date.now)(), launch.runtime));
     else waiter.resolve(message.result);
   };
 
@@ -165,7 +172,7 @@ export async function openPeer(options: {
       }
     } finally {
       child.kill("SIGKILL");
-      for (const waiter of pending.values()) waiter.reject(new Error("DSH transport closed"));
+      for (const waiter of pending.values()) waiter.reject(new Error(`${launch.runtime} transport closed`));
       pending.clear();
       options.onExit();
       await child.exited;
@@ -175,7 +182,7 @@ export async function openPeer(options: {
   void ended.catch(() => {});
 
   return {
-    get portLaunch() { return child.exitCode === null && child.signalCode === null ? launch : undefined; },
+    get portLaunch() { return child.exitCode === null && child.signalCode === null ? portLaunch : undefined; },
     request(method: string, params: object): Promise<unknown> {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
@@ -202,4 +209,4 @@ function logCode(code: unknown): string {
   return typeof code === "number" && Number.isSafeInteger(code) ? String(code) : "<invalid>";
 }
 
-export type Peer = Awaited<ReturnType<typeof openPeer>>;
+export type Peer = Awaited<ReturnType<typeof openAcpPeer>>;

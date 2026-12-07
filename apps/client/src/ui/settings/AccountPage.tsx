@@ -43,7 +43,7 @@ export function Glyph(props: { name: GlyphName; size?: number; tint?: "descripti
  */
 export function Modal(props: {
   id: string; title: string; close: () => void; children: JSX.Element | ((request: () => void) => JSX.Element);
-  height?: number; dismissable?: boolean;
+  height?: number; constrainHeight?: boolean; dismissable?: boolean;
   /** Whether closing now loses a typed value. Absent: the dialog holds nothing. */
   dirty?: () => boolean;
   discardTitle?: string;
@@ -55,12 +55,13 @@ export function Modal(props: {
   const dialogW = () => Math.min(420, Math.max(280, windowSize().width - 32));
   const maxH = () => Math.max(200, windowSize().height - 48);
   const estH = () => Math.min(props.height ?? 240, maxH());
+  const contentHeight = () => props.constrainHeight ? estH() : maxH();
   return <Dialog open testID={props.id} animation="fade" accessibilityLabel={props.title}
     {...guardedDialog}
     backdropClass="bg-overlay"
-    style={{ width: dialogW(), maxHeight: maxH(), marginLeft: Math.max(16, (windowSize().width - dialogW()) / 2), marginTop: Math.max(24, (windowSize().height - estH()) / 2) }}
+    style={{ width: dialogW(), maxHeight: contentHeight(), marginLeft: Math.max(16, (windowSize().width - dialogW()) / 2), marginTop: Math.max(24, (windowSize().height - estH()) / 2) }}
     class="rounded-2xl bg-surface px-6 py-5 shadow-lg">
-    <View ref={measured(`desk:modal:${props.id}`)} class="min-h-0 shrink gap-3.5" style={{ maxHeight: Math.max(160, maxH() - 40) }}>
+    <View ref={measured(`desk:modal:${props.id}`)} class="min-h-0 shrink gap-3.5" style={{ maxHeight: Math.max(160, contentHeight() - 40) }}>
     <If when={guard.confirming()} else={<>
       <Text class="shrink-0 text-lg font-medium leading-[26px] text-title">{props.title}</Text>
       <Scroll ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">

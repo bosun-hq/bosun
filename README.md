@@ -65,4 +65,4 @@ The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.i
 
 ## License
 
-Bosun is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own terms. See the [client notices](apps/client/assets/licenses/), the [BIP-39 word list notice](packages/identity/src/bip39-english.LICENSE), and the [Agent Client Protocol schema license](apps/bosund/src/adapters/dsh/acp-schema/schema-v1.34.1/LICENSE).
+Bosun is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own terms. See the [client notices](apps/client/assets/licenses/), the [BIP-39 word list notice](packages/identity/src/bip39-english.LICENSE), and the [Agent Client Protocol schema license](apps/bosund/src/adapters/acp/acp-schema/schema-v1.34.1/LICENSE).

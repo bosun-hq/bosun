@@ -1,6 +1,6 @@
 # Agent Client Protocol v1 schema (vendored)
 
-The stable ACP v1 schema the DSH adapter is written against. The files are
+The stable ACP v1 schema the ACP adapters are written against. The files are
 unmodified copies from the upstream repository and are covered by its
 Apache License 2.0 (`LICENSE` here).
 
@@ -27,8 +27,8 @@ The unstable schema (`schema.unstable.json`) is deliberately not vendored.
    and update the tag, commit and `shasum -a 256` values.
 3. Set `ACP_SCHEMA_TAG` in `../../acp.ts`, remove the old directory, and update the
    path in the repository README's license section.
-4. Run `bun test apps/bosund/src/adapters/dsh`. Every method, `sessionUpdate`
+4. Run `bun test apps/bosund/src/adapters/acp apps/bosund/src/adapters/dsh`. Every method, `sessionUpdate`
    kind, content type, stop reason, option kind, status or error code the new
    schema adds or removes fails `acp.test.ts` until it is placed in a tier in
    `acp.ts`, and a new `sessionUpdate` kind or content type fails
-   `adapter.test.ts` until it has a sample there.
+   `adapters/dsh/adapter.test.ts` until it has a sample there.

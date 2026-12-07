@@ -1,9 +1,9 @@
-// Signed `task_cancel` (client form, §8.1a) and `task_reopen` (§8.8) through the real CommandClient with a fake relay connection,
+// Signed `task_cancel` (client form, §8.1a), `task_reopen` and `task_retry` (§8.8) through the real CommandClient with a fake relay connection,
 // and the invocation-time checks of SignedCommandDataSource. The writer's answers are built with the fixture keys, so the replies
 // are authenticated like a real writer's.
 import { describe, expect, test } from "bun:test";
 import { buildCommand, DeviceList, openCommand, parseCheckpoint } from "@bosun/identity";
-import { ProtocolError, type CommandEnvelope, type RecordBody } from "@bosun/protocol";
+import { commandDigest, ProtocolError, retryActionDigest, type CommandEnvelope, type RecordBody, type RetryAction } from "@bosun/protocol";
 import { CommandClient, type CommandConnection, type CommandIdentity } from "../../apps/client/src/commands/client.ts";
 import { SignedCommandDataSource } from "../../apps/client/src/commands/data-source.ts";
 import { resultCommandId } from "../../apps/client/src/commands/result.ts";
@@ -185,6 +185,79 @@ describe("task_reopen", () => {
   });
 });
 
+const RETRY_TEXT = "Run the unit tests and report failures.";
+const retryAction: RetryAction = {
+  v: 1, orchestrationVersion: 1, thread: THREAD, task: TASK, from: A1, target: "dev_vm", project: "prj_pay", runtime: "codex",
+  model: "gpt-5.4", modelSource: "sent", workspace: "shared", base: null, returns: null, text: commandDigest(RETRY_TEXT),
+  attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+};
+const RETRY_DIGEST = retryActionDigest(retryAction);
+
+describe("task_retry", () => {
+  test("signs the exact ended attempt, the action digest and the mode, with the checkpoint", async () => {
+    const f = fixture();
+    const pending = f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit");
+    const { body } = await f.answer(0, { ...applied, thread: THREAD });
+    expect(body).toEqual({ op: "task_retry", thread: THREAD, task: TASK, attempt: A1, action: RETRY_DIGEST, mode: "auto_edit", origin: "user" });
+    expect(await pending).toEqual({ kind: "applied" });
+  });
+
+  test("every press is a new command id: the writer replays a saved answer for a repeated one", async () => {
+    const f = fixture();
+    const first = f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit");
+    const one = await f.answer(0, { outcome: "indeterminate", reason: "delivery_unknown", thread: THREAD });
+    expect(await first).toEqual({ kind: "unknown" });
+    const second = f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit");
+    const two = await f.answer(1, { outcome: "rejected", reason: "stale_attempt" });
+    expect(await second).toEqual({ kind: "stale" });
+    expect(two.envelope.id).not.toBe(one.envelope.id);
+  });
+
+  test("never signs a malformed binding", async () => {
+    const f = fixture();
+    expect(await f.client.taskRetry(mini.device, THREAD, TASK, "tsk_4.a1", RETRY_DIGEST, "auto_edit")).toEqual({ kind: "not_sent" });
+    expect(await f.client.taskRetry(mini.device, THREAD, TASK, A1, "short", "auto_edit")).toEqual({ kind: "not_sent" });
+    expect(await f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto" as never)).toEqual({ kind: "not_sent" });
+    expect(f.sent).toHaveLength(0);
+  });
+
+  test.each([
+    ["retry_limit", { kind: "retry_limit" }],
+    ["queue_full", { kind: "queue_full" }],
+    ["breaker_open", { kind: "breaker_open" }],
+    ["read_only", { kind: "read_only" }],
+    ["child_spawn_denied", { kind: "child_spawn_denied" }],
+    ["unknown_target", { kind: "unknown_target" }],
+    ["policy_rejected", { kind: "policy_rejected" }],
+    ["runtime_unavailable", { kind: "runtime_unavailable" }],
+    ["unsupported_target", { kind: "unsupported_target" }],
+    ["unknown_project", { kind: "unknown_project" }],
+    ["too_large", { kind: "too_large" }],
+    ["read_only_thread", { kind: "read_only_thread" }],
+    ["internal_error", { kind: "internal_error" }],
+    ["bind_mismatch", { kind: "changed" }],
+    ["stale_attempt", { kind: "stale" }],
+    ["closed", { kind: "closed" }],
+    ["busy", { kind: "busy" }],
+    ["not_client", { kind: "refused" }],
+    // A code this client does not know maps to internal_error, never to success.
+    ["something_new", { kind: "internal_error" }],
+  ] as const)("a %s rejection maps to %p", async (reason, outcome) => {
+    const f = fixture();
+    const pending = f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit");
+    await f.answer(0, { outcome: "rejected", reason });
+    expect(await pending).toEqual(outcome);
+  });
+
+  test("an applied answer for another thread is uncertain, never success", async () => {
+    const f = fixture();
+    const pending = f.client.taskRetry(mini.device, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit");
+    const command = await f.nextSent(0);
+    await f.client.receiveResult(f.reply(command.envelope, { ...applied, thread: "thr_other" }));
+    expect(await pending).toEqual({ kind: "unknown" });
+  });
+});
+
 // --- SignedCommandDataSource ---------------------------------------------------------------------------------------------
 
 const WRITER = "dev_writer";
@@ -219,6 +292,7 @@ function source(options: {
   const client = {
     taskCancel: async (...args: unknown[]) => { sent.push(["cancel", ...args]); return { kind: "applied" as const }; },
     taskReopen: async (...args: unknown[]) => { sent.push(["reopen", ...args]); return { kind: "applied" as const }; },
+    taskRetry: async (...args: unknown[]) => { sent.push(["retry", ...args]); return { kind: "applied" as const }; },
   };
   const data = new SignedCommandDataSource(services as never, records as never, client as never);
   return { data, sent };
@@ -292,5 +366,47 @@ describe("invocation-time checks", () => {
   test("presence not known yet is not offline", async () => {
     const f = source({ machine: { online: false, presenceUnknown: true } });
     expect(await f.data.subtaskCommands.cancel(THREAD, { item: TASK, task: TASK, attempt: A1 })).toEqual({ kind: "applied" });
+  });
+});
+
+describe("invocation-time checks of task_retry", () => {
+  const offer = { used: 1, limit: 3, mode: "auto_edit", action: retryAction };
+  const ended = (overrides: Record<string, unknown> = {}) => record({
+    state: "failed", title: RETRY_TEXT, contextSent: { text: RETRY_TEXT, refs: [], attachments: [], parentHistory: false }, retry: offer, ...overrides,
+  });
+  const binding = { item: TASK, task: TASK, attempt: A1, action: RETRY_DIGEST, mode: "auto_edit" as const };
+  const capable = { taskUserRetry: true as const };
+
+  test("the offer the person confirmed is signed once to the parent's writer", async () => {
+    const f = source({ machine: capable, task: ended() });
+    expect(await f.data.subtaskCommands.retry(THREAD, binding)).toEqual({ kind: "applied" });
+    expect(f.sent).toEqual([["retry", WRITER, THREAD, TASK, A1, RETRY_DIGEST, "auto_edit"]]);
+  });
+
+  test.each([
+    ["the offer has another action now", ended({ retry: { ...offer, action: { ...retryAction, model: "gpt-5.5" } } }), { kind: "changed" }],
+    ["the offer has another mode now", ended({ retry: { ...offer, mode: "read_only" } }), { kind: "changed" }],
+    ["the offer is gone", ended({ retry: undefined }), { kind: "changed" }],
+    ["the offer's text digest does not match the card", ended({ contextSent: { text: "other", refs: [], attachments: [], parentHistory: false } }), { kind: "changed" }],
+    ["the record holds the next attempt", record({ state: "running" }, TASK, A2), { kind: "stale" }],
+    ["the task is running again", ended({ state: "running" }), { kind: "stale" }],
+    ["the task is done", ended({ state: "done" }), { kind: "stale" }],
+    ["the breaker is open", ended({ breaker: { chain: "chain_1", failedStarts: 3, state: "open" } }), { kind: "stale" }],
+  ] as const)("%s: nothing is signed", async (_name, task, outcome) => {
+    const f = source({ machine: capable, task });
+    expect(await f.data.subtaskCommands.retry(THREAD, binding)).toEqual(outcome);
+    expect(f.sent).toEqual([]);
+  });
+
+  test.each([
+    ["the writer does not advertise taskUserRetry", { machine: {} }, { kind: "unsupported" }],
+    ["the connection is not live", { machine: capable, connection: "offline" }, { kind: "not_sent" }],
+    ["the writer is offline", { machine: { ...capable, online: false } }, { kind: "offline" }],
+    ["the writer was revoked", { machine: capable, revoked: true }, { kind: "failed" }],
+    ["the thread is imported history", { machine: capable, imported: true }, { kind: "read_only_thread" }],
+  ] as const)("%s: nothing is signed", async (_name, options, outcome) => {
+    const f = source({ ...options, task: ended() } as never);
+    expect(await f.data.subtaskCommands.retry(THREAD, binding)).toEqual(outcome);
+    expect(f.sent).toEqual([]);
   });
 });

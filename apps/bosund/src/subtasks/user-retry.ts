@@ -1,0 +1,129 @@
+import { commandDigest, normalizePermissionMode, parseRetryAction, type CommandEnvelope, type PermissionMode,
+  type ResultReason, type RetryAction } from "@bosun/protocol";
+import { effectiveMode } from "../adapters/mode.ts";
+import type { BosunMode } from "../adapters/types.ts";
+import type { ParentAttempt, ResultClaim, Spawn } from "./journal.ts";
+import type { TaskTarget } from "./tools.ts";
+
+/** States a user may retry (§8.8). `declined` and `done` are not retryable. */
+export const RETRYABLE_STATES: ReadonlySet<string> = new Set(["failed", "cancelled", "not_started"]);
+
+/** Thrown for a failure after the apply transaction began to change state. It is never a routine refusal. */
+export class RetryInvariantError extends Error {
+  constructor(cause?: unknown) {
+    super("user retry invariant failed", { cause });
+    this.name = "RetryInvariantError";
+  }
+}
+
+/** The signed, sealed outbox entry checked before the first mutation and persisted unchanged. */
+export interface SealedSpawn {
+  spawn: Spawn;
+  envelope: CommandEnvelope;
+  /** Admission time the outbox expiry and grant checks used. */
+  at: number;
+}
+
+/** Daemon checks a user retry shares between apply and dequeue. All of them only read. */
+export interface UserRetryHost {
+  /** Active, verified task targets: the same inventory target selection reads. */
+  targets(): readonly TaskTarget[];
+  /** The target's mode cap. Undefined keeps the strict approval-required ceiling. */
+  cap(target: string): BosunMode | undefined;
+  /** A configured task directory admits a target whose policy is unknown. */
+  readonly unknownPolicyAdmitted: boolean;
+  /** The parent thread's persisted permission mode. */
+  parentMode(thread: string): string | undefined;
+  /** The parent thread is itself a task's child thread. */
+  childThread(thread: string): boolean;
+  allowChildSpawn(): boolean;
+  /** The parent's current adapter generation, or "" when none is loaded. */
+  runtimeGen(thread: string): string;
+  /** Everything staging and the sealed outbox would check, with the real command id; nothing is written. */
+  sealSpawn(spawn: Spawn, commandId: string): SealedSpawn | { reason: ResultReason };
+  /**
+   * How a `claimed` result of the ended attempt is withdrawn: `busy` when a handoff is in progress or its message
+   * cannot be matched, otherwise a function that cancels the still pending, never dispatched message.
+   */
+  withdrawal(row: ParentAttempt, claim: ResultClaim): "busy" | (() => void);
+  /** A queued retry keeps its place while the parent writer, identity or deletion fences are not ready. */
+  dequeueReady(row: ParentAttempt): boolean;
+}
+
+/** The part of the action fixed by the ended attempt alone. */
+export type RowAction = Omit<RetryAction, "model" | "modelSource"> & { model?: string };
+
+/**
+ * Form the row-only part of the action (§8.8). This version covers a version-1 attempt sent its text unchanged with
+ * no attachments, references, dependencies or peers, in an absent or shared workspace.
+ */
+export function rowAction(row: ParentAttempt): RowAction | undefined {
+  const plan = row.delegation;
+  const input = plan?.input;
+  if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
+      plan.dependencies.length || plan.includeResults !== false || row.dependencyAttempts?.length ||
+      input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
+      (input.workspace !== undefined && input.workspace !== "shared") || input.base !== undefined ||
+      (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
+  const action: RowAction = {
+    v: 1, orchestrationVersion: 1, thread: row.parentThread, task: row.task, from: row.attempt, target: row.target,
+    project: input.project, runtime: input.runtime, ...(input.model !== undefined && { model: input.model }),
+    workspace: "shared", base: null, returns: input.returns === undefined ? null : commandDigest(input.returns),
+    text: commandDigest(row.sentText), attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+  };
+  try {
+    parseRetryAction({ ...action, model: action.model ?? "default", modelSource: "sent" });
+  } catch {
+    return;
+  }
+  return action;
+}
+
+/** Complete the action with the sent model, or the single default the target publishes for that runtime. */
+export function resolveAction(partial: RowAction, targets: readonly TaskTarget[]): RetryAction | undefined {
+  const { model, ...rest } = partial;
+  const resolved = model ?? targets.find(target => target.device === partial.target)?.defaultModels?.[partial.runtime];
+  if (resolved === undefined) return;
+  try { return parseRetryAction({ ...rest, model: resolved, modelSource: model === undefined ? "default" : "sent" }); }
+  catch { return; }
+}
+
+/** Target admission shared by apply and dequeue, in the §5.5 order. */
+export function admitTarget(
+  action: Pick<RetryAction, "target" | "project" | "runtime">, host: Pick<UserRetryHost, "targets" | "unknownPolicyAdmitted">,
+): ResultReason | undefined {
+  const machine = host.targets().find(target => target.device === action.target);
+  if (!machine) return "unknown_target";
+  if (machine.policy === "reject") return "policy_rejected";
+  if (machine.policy === "unknown" && !host.unknownPolicyAdmitted) return "runtime_unavailable";
+  if (machine.taskOrchestrationV1 !== true) return "unsupported_target";
+  if (!machine.projects.some(project => project.id === action.project)) return "unknown_project";
+  if (!machine.runtimes.some(runtime => runtime.id === action.runtime)) return "runtime_unavailable";
+}
+
+/**
+ * The model must still be published. A resolved default needs a non-empty catalog that contains it; a sent model
+ * follows the ordinary spawn rule, where an empty catalog accepts an explicit id. A model is never substituted.
+ */
+export function modelPublished(action: Pick<RetryAction, "target" | "runtime" | "model" | "modelSource">,
+  targets: readonly TaskTarget[]): boolean {
+  const runtime = targets.find(target => target.device === action.target)?.runtimes.find(entry => entry.id === action.runtime);
+  if (!runtime) return false;
+  return action.modelSource === "default"
+    ? runtime.models.includes(action.model)
+    : !runtime.models.length || runtime.models.includes(action.model);
+}
+
+/** The strictest of the given modes, as a version-1 permission mode. */
+export function strictestMode(first: string, ...others: (string | undefined)[]): PermissionMode {
+  let mode: BosunMode = normalizePermissionMode(first) ?? "read_only";
+  for (const other of others) if (other !== undefined) mode = effectiveMode(mode, normalizePermissionMode(other) ?? "read_only");
+  return normalizePermissionMode(mode) ?? "read_only";
+}
+
+/** Rank comparison for validated version-1 modes. */
+export function modeAtMost(mode: string, ceiling: string): boolean {
+  const narrow = normalizePermissionMode(mode);
+  const wide = normalizePermissionMode(ceiling);
+  return narrow === mode && wide === ceiling && effectiveMode(narrow, wide) === narrow;
+}

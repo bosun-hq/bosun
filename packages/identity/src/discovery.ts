@@ -32,6 +32,8 @@ export interface Inventory {
   threadDeletion?: true;
   developmentPortPreviews?: true;
   taskOrchestrationV1?: true;
+  /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
+  taskUserRetry?: true;
   directLan?: DirectLanInventory;
   name: string;
   at: number;
@@ -149,6 +151,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   const inventory = parseJson(plain, "inventory");
   if (!isObj(inventory) || typeof inventory.name !== "string" || typeof inventory.at !== "number") throw new ProtocolError("invalid", "inventory needs name and at");
   if (author.role !== "machine" || inventory.taskOrchestrationV1 !== true) delete inventory.taskOrchestrationV1;
+  if (author.role !== "machine" || inventory.taskUserRetry !== true) delete inventory.taskUserRetry;
   if (author.role !== "machine" || inventory.projectRemoval !== true) delete inventory.projectRemoval;
   if (author.role !== "machine" || inventory.prCheckoutRefusalDetails !== true) delete inventory.prCheckoutRefusalDetails;
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;

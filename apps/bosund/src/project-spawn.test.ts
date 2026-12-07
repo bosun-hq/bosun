@@ -9,7 +9,7 @@ import { openClaudeAdapter } from "./adapters/claude/adapter.ts";
 import { fakeQueryFn, sdk } from "./adapters/claude/fake-query.ts";
 import { AppServer, CodexAdapterError } from "./adapters/codex/rpc.ts";
 import { openCodexAdapter } from "./adapters/codex/index.ts";
-import { openPeer } from "./adapters/dsh/peer.ts";
+import { openPeer } from "./adapters/dsh/launch.ts";
 import { runArgv } from "./exec.ts";
 import { projectLaunch, spawnNodeProject, spawnProject } from "./project-spawn.ts";
 import { runBoundedGh } from "./prs/github.ts";

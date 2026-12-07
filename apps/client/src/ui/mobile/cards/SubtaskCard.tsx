@@ -2,7 +2,7 @@
 // state changes in place. Anatomy: series dot, "子任务 · machine · runtime", the state pill; the body; full-height 44pt
 // pills; an "打开子会话" foot row with the run time. A control exists only when a signed command or a local view is behind
 // it, exactly as on the desktop card: the model (`createSubtaskModel`) is the desktop card's own, so what a state offers,
-// what it reads from the child and what it signs cannot drift apart.
+// what it reads from the child and what it signs cannot drift apart. 重试 asks in a sheet before anything is signed (./SubtaskRetry).
 import { signal, Text, View, type ViewRef } from "nsh";
 import type { PressProps, RowHandle } from "../../decisionGuard";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions } from "../../../data/subtask-records";
@@ -19,6 +19,7 @@ import { openMessageLink } from "../../links";
 import { approvalKey, createSubtaskModel, planModeLabels, SubtaskFileChangeBlock, subtaskLook } from "../../SubtaskCard";
 import { Caption, CardBadge, CardButton, CardField, LinkRow, PhoneCard } from "./kit";
 import { MobileWaitingQuestion } from "./QuestionCard";
+import { MobileSubtaskRetry } from "./SubtaskRetry";
 
 /** What the thread page hands a card so it can leave for another page. Without it a card draws no "打开子会话" or "查看接单请求". */
 export interface MobileCardOptions {
@@ -351,6 +352,8 @@ export function MobileSubtaskCard(props: { item: () => SubtaskItem; store: Store
       <If when={item().state !== "done" ? item().note : undefined}>
         {(n) => <Text testID={`subtask-note:${id}`} class="text-[13px] leading-[18px] text-helper">{n()}</Text>}
       </If>
+
+      <MobileSubtaskRetry store={store} parent={m.controlParent} subtask={item} />
 
       <If when={acts().length > 0 || (item().state === "done" && item().tests)}>
         <View ref={actsRowRef} onLayout={actsRowLayout} class="flex-row items-center gap-2">

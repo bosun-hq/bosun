@@ -24,7 +24,7 @@ import type { SealedFrame } from "./files/results.ts";
 import type { TaskReference } from "./refs/task-references.ts";
 import type { PreparedContinuation } from "./native-history/continuation.ts";
 import type { ScratchPin } from "./scratch/files.ts";
-import { EVENT_LOG_SCHEMA_VERSION, PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, THREAD_DELETE_SCHEMA_VERSION, type SqliteEventLog } from "./eventlog.ts";
+import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
   phase: "prepared" | "detached";
@@ -375,7 +375,7 @@ export class DaemonStore {
     if (intent) {
       this.log.db.query(`INSERT INTO scratch_removal VALUES (?, ?)
         ON CONFLICT (thread) DO UPDATE SET intent = excluded.intent`).run(thread, JSON.stringify(intent));
-      this.log.db.run(`PRAGMA user_version = ${this.deletionSchemaVersion() ?? SCRATCH_REMOVAL_SCHEMA_VERSION}`);
+      syncSchemaVersion(this.log.db, SCRATCH_REMOVAL_SCHEMA_VERSION);
     } else {
       this.log.db.query("DELETE FROM scratch_removal WHERE thread = ?").run(thread);
     }
@@ -449,11 +449,7 @@ export class DaemonStore {
     const version = this.log.db.query("SELECT 1 FROM scratch_removal LIMIT 1").get()
       ? SCRATCH_REMOVAL_SCHEMA_VERSION
       : this.scratchAllocations() ? SCRATCH_THREAD_SCHEMA_VERSION : PREPARED_THREAD_SCHEMA_VERSION;
-    this.log.db.run(`PRAGMA user_version = ${this.deletionSchemaVersion() ?? version}`);
-  }
-
-  private deletionSchemaVersion(): number | undefined {
-    if (this.log.db.query("SELECT 1 FROM thread_delete_journal LIMIT 1").get()) return THREAD_DELETE_SCHEMA_VERSION;
+    syncSchemaVersion(this.log.db, version);
   }
 
   preparedThread(thread: string): PreparedThread | null {
@@ -470,7 +466,7 @@ export class DaemonStore {
     this.log.db.query("DELETE FROM thread_prepare WHERE thread = ?").run(thread);
     if (!this.scratchAllocations() && !this.log.db.query("SELECT 1 FROM thread_prepare LIMIT 1").get() &&
         !this.log.db.query("SELECT 1 FROM scratch_removal LIMIT 1").get()) {
-      this.log.db.run(`PRAGMA user_version = ${this.deletionSchemaVersion() ?? EVENT_LOG_SCHEMA_VERSION}`);
+      syncSchemaVersion(this.log.db);
     }
   }
 

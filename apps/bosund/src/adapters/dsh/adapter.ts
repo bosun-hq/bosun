@@ -1,18 +1,19 @@
 import { isRecallTool } from "../../recall/tools.ts";
 import { nearContextLimit } from "../session-failure.ts";
-import { computeBind, sameBind } from "../bind.ts";
 import {
   attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, NativeSessionMissing,
-  type AdapterConfig, type ApprovalChoice, type CommandResult, type Failure,
+  type AdapterConfig, type CommandResult, type Failure,
   type InterruptInput, type RecordBody, type RunOutcome, type RuntimeAdapter,
   type SessionFailure, type StartRunInput, type StartRunResult, type VerifiedApproval,
 } from "../types.ts";
-import { httpFailure, retryAfter, usageLimit } from "../failures.ts";
-import { DshRpcError, object, openPeer, type Peer, type RpcId } from "./peer.ts";
+import { AcpRpcError, object, type Peer } from "../acp/peer.ts";
 import {
-  CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, PERMISSION_OPTIONS, SESSION_UPDATES, TOOL_CONTENT, UNKNOWN_STOP,
-  errorEntry, logName, tier, turnEnd,
-} from "./acp.ts";
+  CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, SESSION_UPDATES, TOOL_CONTENT, logName, tier,
+} from "../acp/acp.ts";
+import { promptError, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
+import { AcpPermissions, oneTimeChoices } from "../acp/permission.ts";
+import { DSH_OUTCOMES } from "./outcome.ts";
+import { openPeer } from "./launch.ts";
 import { taskGuidance } from "../task-guidance.ts";
 
 import { TASK_MCP_NAME } from "../../subtasks/tools.ts";
@@ -27,21 +28,9 @@ export interface DshAdapterConfig extends AdapterConfig {
   log?: (message: string) => void;
 }
 
-const permissionChoices = new Map<string, ApprovalChoice>(([
-  ["allow_once", "approve_once"], ["reject_once", "decline"],
-] as const).filter(([kind]) => tier(PERMISSION_OPTIONS, kind) === "selected"));
-
 const unsupportedRules: Failure = {
   class: "permission_error", retryable: false, message: "This DSH runtime cannot enforce Bosun approval rules.",
 };
-
-interface PendingApproval {
-  id: RpcId;
-  record: RecordBody;
-  tool: string;
-  input: object;
-  options: Map<ApprovalChoice, string>;
-}
 
 interface Run {
   id: string;
@@ -76,12 +65,25 @@ class DshAdapter implements RuntimeAdapter {
   private taskMcpEnabled = false;
   private pendingTaskGuidance: string | undefined;
   private closed = false;
-  private pending = new Map<string, PendingApproval>();
+  private readonly permissions: AcpPermissions<Run>;
   private stopReason: "cancelled" | "interrupted" | undefined;
   /** Diagnostics logged outside a run, once per adapter. */
   private idleTraced = new Set<string>();
 
-  constructor(private readonly config: DshAdapterConfig) {}
+  constructor(private readonly config: DshAdapterConfig) {
+    this.permissions = new AcpPermissions<Run>({
+      server: "dsh", displayName: "DSH", notice: "dsh_permission_unavailable", runtimeGen: config.runtimeGen,
+      actionInput: ({ status, content, rawOutput, ...tool }) => tool,
+      isRecallCall: fields => this.isRecallCall(fields),
+      managedRules: () => this.config.approvalRules?.().length ? unsupportedRules : undefined,
+      choices: oneTimeChoices,
+      reply: (id, result) => this.peer.reply(id, result),
+      record: (run, kind, status, data, item, ids) => this.record(run, kind, status, data, item, ids),
+      emit: record => this.emit(record),
+      newId: prefix => this.id(prefix),
+      now: () => this.now(),
+    });
+  }
 
   get portLaunch() { return this.closed ? undefined : this.peer?.portLaunch; }
   get isClosed() { return this.closed; }
@@ -168,8 +170,8 @@ class DshAdapter implements RuntimeAdapter {
     const result = object(await this.peer.request(resume ? "session/resume" : "session/new", {
       ...params, ...(resume ? { sessionId: resume } : {}),
     }).catch(error => {
-      if (resume && error instanceof DshRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
-      if (resume && error instanceof DshRpcError && error.code === -32002) throw new NativeSessionMissing();
+      if (resume && error instanceof AcpRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
+      if (resume && error instanceof AcpRpcError && error.code === -32002) throw new NativeSessionMissing();
       throw error;
     }));
     const session = resume ?? result.sessionId;
@@ -183,7 +185,7 @@ class DshAdapter implements RuntimeAdapter {
         await this.peer.request("session/set_config_option", {
           sessionId: session, configId: model.id, value: this.config.model,
         }).catch(error => {
-          if (resume && error instanceof DshRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
+          if (resume && error instanceof AcpRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
           throw error;
         });
       }
@@ -253,9 +255,7 @@ class DshAdapter implements RuntimeAdapter {
       if (this.run === run) await this.close();
       const outcome = await done;
       if (run.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: run.sessionFailure };
-      return { ok: false, code: "runtime_error", failure: outcome.failure ?? {
-        class: "transport_error", retryable: false, message: "DSH continue delivery could not be confirmed",
-      } };
+      return { ok: false, code: "runtime_error", failure: outcome.failure ?? unconfirmedDelivery(DSH_OUTCOMES) };
     } finally {
       clearTimeout(timer);
     }
@@ -293,29 +293,24 @@ class DshAdapter implements RuntimeAdapter {
       const result = object(await this.peer.request("session/prompt", { sessionId: this.session, prompt }));
       if (typeof result.stopReason !== "string") throw new Error("Missing ACP stop reason");
       this.confirm(run);
-      const end = turnEnd(result.stopReason);
-      if (!end) this.trace(run, `stop_reason ${logName(result.stopReason)}`);
-      status = !end ? "failed" : end.status === "cancelled" ? (run.interrupted ? "interrupted" : "cancelled") : end.status;
-      failure = !end ? UNKNOWN_STOP : end.status === "failed" ? end.failure : undefined;
+      const end = stopOutcome(DSH_OUTCOMES, result.stopReason, run.interrupted);
+      if (!end.known) this.trace(run, `stop_reason ${logName(result.stopReason)}`);
+      status = end.status;
+      failure = end.failure;
     } catch (error) {
       status = this.stopReason ?? "failed";
-      const entry = error instanceof DshRpcError ? errorEntry(error.code) : undefined;
-      if (entry?.kind === "cancelled") {
+      const mapped = promptError(DSH_OUTCOMES, error, { account: run.account, unconfirmed: !!run.accepted });
+      if (mapped.kind === "cancelled") {
         status = this.stopReason ?? (run.interrupted ? "interrupted" : "cancelled");
-      } else if (error instanceof DshRpcError && entry?.kind !== "failure" && error.status === 429) {
+      } else if (mapped.kind === "usage_limit") {
         this.confirm(run, false);
-        failure = usageLimit(run.account, undefined, retryAfter(error.retryAfter, error.receivedAt));
-      } else if (error instanceof DshRpcError) {
-        if (run.pendingMessage && run.accepted && error.sessionFailure) run.sessionFailure = error.sessionFailure;
-        // A specific ACP code decides; a generic one defers to the provider's HTTP status in the error data.
-        const http = entry?.kind === "failure" ? undefined : httpFailure(error.status);
-        failure = http && (http.class !== "unknown" || !entry) ? http : entry!.failure;
-        if (!entry) this.trace(run, `error_code ${typeof error.code === "number" ? error.code : "<invalid>"}`);
-        if (run.accepted && !["validation_error", "permission_error"].includes(failure.class)) {
-          failure = { class: "transport_error", retryable: false, message: "DSH continue delivery could not be confirmed" };
-        }
+        failure = mapped.failure;
+      } else if (mapped.kind === "rpc") {
+        if (run.pendingMessage && run.accepted && mapped.error.sessionFailure) run.sessionFailure = mapped.error.sessionFailure;
+        failure = mapped.failure;
+        if (mapped.unknownCode) this.trace(run, `error_code ${mapped.unknownCode}`);
       } else {
-        failure = { class: "transport_error", retryable: true, message: "DSH connection failed" };
+        failure = mapped.failure;
       }
     } finally {
       this.config.taskMcp?.turnEnded?.(run.id);
@@ -371,18 +366,7 @@ class DshAdapter implements RuntimeAdapter {
   }
 
   private cancelApprovals(reason: string): boolean {
-    let sent = true;
-    for (const [request, pending] of this.pending) {
-      if (!this.closed) {
-        try {
-          this.peer.reply(pending.id, { outcome: { outcome: "cancelled" } });
-        } catch {
-          sent = false;
-        }
-      }
-      this.finishPending(request, pending, "cancelled", { reason });
-    }
-    return sent;
+    return this.permissions.cancelAll(reason, !this.closed);
   }
 
   async close() {
@@ -421,7 +405,7 @@ class DshAdapter implements RuntimeAdapter {
     if (run && !run.interrupted && params.sessionId === this.session) {
       if (method === "session/request_permission") {
         this.confirm(run);
-        this.permission(run, id, params);
+        this.permissions.request(run, id, params);
         return;
       }
     }
@@ -530,21 +514,7 @@ class DshAdapter implements RuntimeAdapter {
       const known: string | undefined = tier(TOOL_CONTENT, type);
       if (known !== "rendered") this.trace(run, `tool_content ${logName(type)}${known ? "" : " (not in schema)"}`);
     }
-    const { sessionUpdate, ...fields } = update;
-    const invocation = { ...run.tools.get(tool), ...fields };
-    if (this.isRecallCall(invocation)) {
-      delete invocation.rawInput;
-      delete invocation.rawOutput;
-      delete invocation.content;
-    }
-    run.tools.set(tool, invocation);
-    for (const [request, pending] of [...this.pending]) {
-      if (pending.tool !== tool) continue;
-      const tuple = this.approvalTuple(run, request, pending);
-      if (sameBind(String(pending.record.data.bind), computeBind(tuple))) continue;
-      this.finishPending(request, pending, "cancelled", { reason: "action_changed" });
-      this.publishPermission(run, pending.id, tool, pending.input, pending.options);
-    }
+    this.permissions.toolCall(run, tool, update);
   }
 
   private isRecallCall(fields: Record<string, unknown>): boolean {
@@ -556,86 +526,12 @@ class DshAdapter implements RuntimeAdapter {
         (fields.mcpServer === name && isRecallTool(value))));
   }
 
-  private permission(run: Run, id: RpcId, params: Record<string, unknown>) {
-    if (this.config.approvalRules?.().length) {
-      this.peer.reply(id, { outcome: { outcome: "cancelled" } });
-      return;
-    }
-    const { toolCallId: tool, ...input } = object(params.toolCall);
-    if (typeof tool === "string" && this.isRecallCall({ ...run.tools.get(tool), ...input })) {
-      // ACP does not authenticate native approval labels as broker registrations.
-      this.peer.reply(id, { outcome: { outcome: "cancelled" } });
-      return;
-    }
-    const options = new Map<ApprovalChoice, string>();
-    for (const value of Array.isArray(params.options) ? params.options : []) {
-      const option = object(value);
-      const choice = typeof option.kind === "string" ? permissionChoices.get(option.kind) : undefined;
-      if (choice && typeof option.optionId === "string" && (!options.has(choice) || option.kind === "reject_once")) {
-        options.set(choice, option.optionId);
-      }
-    }
-    if (typeof tool !== "string" || (!run.tools.has(tool) && input.rawInput == null) || options.size === 0) {
-      this.emit(this.record(run, "notice", "completed", {
-        level: "warning", code: "dsh_permission_unavailable", text: "DSH did not provide a reviewable one-time permission request",
-      }));
-      this.peer.reply(id, { outcome: { outcome: "cancelled" } });
-      return;
-    }
-    run.tools.set(tool, { ...run.tools.get(tool), ...input });
-    this.publishPermission(run, id, tool, input, options);
-  }
-
-  private publishPermission(run: Run, id: RpcId, tool: string, input: object, options: Map<ApprovalChoice, string>) {
-    const request = this.id("apr");
-    const record = this.record(run, "approval_request", "waiting", { request }, this.id("itm"), { item: tool, requestId: id });
-    const pending: PendingApproval = { id, tool, input, options, record };
-    const bind = this.approvalTuple(run, request, pending);
-    record.data = { ...bind, bind: computeBind(bind) };
-    this.pending.set(request, pending);
-    this.emit(record);
-  }
-
-  private approvalTuple(run: Run, request: string, pending: PendingApproval) {
-    const { status, content, rawOutput, ...tool } = { ...pending.input, ...run.tools.get(pending.tool) };
-    const choices = [...pending.options.keys(), "cancel" as const];
-    const scope = ["once"];
-    return {
-      request, type: "tool" as const, choices, scope, native: pending.record.native, runtimeGen: this.runtimeGen,
-      action: { server: "dsh", name: tool.title ?? tool.kind ?? "DSH tool", input: tool },
-    };
-  }
-
   async resolveApproval(input: VerifiedApproval): Promise<CommandResult> {
-    if (this.config.approvalRules?.().length &&
-        (input.decision === "approve_once" || input.decision === "approve_session")) {
-      return { ok: false, code: "runtime_error", failure: unsupportedRules };
-    }
-    const pending = this.pending.get(input.request);
-    if (!this.run || this.run.interrupted || !pending) return { ok: false, code: "unknown_request" };
-    const tuple = this.approvalTuple(this.run, input.request, pending);
-    if (!sameBind(input.bind, computeBind(tuple))) return { ok: false, code: "bind_mismatch" };
-    if (!tuple.choices.includes(input.decision)) return { ok: false, code: "choice_not_offered" };
-    if (input.scope !== "once") return { ok: false, code: "scope_not_offered" };
-    const cancelled = input.decision === "cancel";
-    try {
-      this.peer.reply(pending.id, { outcome: cancelled ? { outcome: "cancelled" } :
-        { outcome: "selected", optionId: pending.options.get(input.decision) } });
-    } catch {
-      return { ok: false, code: "runtime_error" };
-    }
-    this.finishPending(input.request, pending, cancelled ? "cancelled" : input.decision === "decline" ? "declined" : "completed",
-      { resolution: { decision: input.decision, by: input.by, at: this.now() } });
-    return { ok: true };
+    return this.permissions.resolve(this.run && !this.run.interrupted ? this.run : undefined, input);
   }
 
   async answer(): Promise<CommandResult> {
     return { ok: false, code: "stale_question" };
-  }
-
-  private finishPending(request: string, pending: PendingApproval, status: RecordBody["status"], data: object) {
-    this.pending.delete(request);
-    this.emit({ ...pending.record, status, ts: this.now(), data: { ...pending.record.data, ...data } });
   }
 }
 

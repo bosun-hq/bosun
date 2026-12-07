@@ -76,6 +76,8 @@ export const RESULT_REASONS = [
   "oauth_expired", "oauth_used", "oauth_unavailable", "oauth_state_mismatch",
   "stale_registration", "risk_changed", "unclassified_tool", "mcp_config_update_failed",
   "artifact_deleted", "thread_archived",
+  // §8.8 user retry (`task_retry`).
+  "retry_limit", "queue_full", "breaker_open", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
 ] as const;
 export type ResultReason = (typeof RESULT_REASONS)[number];
 

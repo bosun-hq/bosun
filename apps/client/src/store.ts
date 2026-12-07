@@ -19,6 +19,8 @@ import { attention, pendingApprovalsInTree, waitingLabel, waitingThreadIds, type
 export { attention, waitingLabel, type Attention };
 import { ARCHIVE_ECHO_TIMEOUT_MS, ARCHIVE_SLOW, ARCHIVE_UNCERTAIN, archiveWaiting, shouldSendArchive, shouldSendPin, threadActionFailure, threadDeleteMessages, TITLE_TOO_LONG, titleEdit, type ThreadDeleteOutcome } from "./data/thread-actions";
 import { hasNewResult, markerPosition, readEdit, seesLatest, type ReadPosition } from "./data/read-position";
+import { newerSubtaskAttempt } from "./data/task-board";
+import { canRetryAgain, retryConfirmation, retryPressKey, subtaskRetryControl, taskRetryMessage, type RetryConfirmation, type RetryControl, type RetryPress, type SubtaskCardRef, type SubtaskRetryView, type TaskRetryOutcome } from "./data/subtask-retry";
 import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
 import type { ModelChoice } from "./models";
 // UI state over a DataSource: the snapshot of the open thread, kept current by the source's
@@ -95,6 +97,7 @@ import type {
   Location,
   SubtaskState,
   SubtaskItem,
+  SubtaskSummary,
   MachineId,
   QueuedMessage,
   QuestionAnswer,
@@ -1242,6 +1245,99 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         }
       }, TASK_PRESS_SETTLE_MS);
     }
+  };
+  /** The parent's verified summary row of one subtask card: the task's current card, with the writer's retry offer if any. */
+  const subtaskRow = (parent: ThreadId, item: string): SubtaskSummary | undefined => {
+    const thread = threads().find((t) => t.id === parent) ?? (summary()?.id === parent ? summary() : undefined);
+    return thread?.subtasks.find((t) => t.id === item);
+  };
+  /** 重试 for one subtask (§8.8), with the offer it would sign: the same gates as the other controls, a parent writer that
+   * advertises `taskUserRetry: true` and is reachable, and a card that is the task's current attempt and carries a valid offer. */
+  const subtaskRetryFor = (parent: ThreadId, subtask: SubtaskCardRef): (RetryControl & { retry: SubtaskRetryView }) | undefined => {
+    const thread = threads().find((t) => t.id === parent) ?? (summary()?.id === parent ? summary() : undefined);
+    if (!thread) return undefined;
+    const writer = machines().find((m) => m.id === thread.location.machineId);
+    const row = thread.subtasks.find((t) => t.id === subtask.id);
+    const control = subtaskRetryControl({
+      parent, state: subtask.state, task: subtask.task, attempt: subtask.attempt, breaker: subtask.breaker, retry: row?.retry,
+      current: !!row && row.attempt === subtask.attempt && row.state === subtask.state &&
+        !thread.subtasks.some(other => other.task === row.task && newerSubtaskAttempt(other, row)),
+      port: !!source.subtaskCommands?.retry,
+      capable: writer?.taskUserRetry === true && (writer.online || writer.presenceUnknown === true),
+      writable: !source.readOnly && !thread.writerRevoked && !isImported(thread) && (parent !== selectedId() || !readOnly()),
+      connected: connection() === "connected",
+      resultQueued: row?.resultDelivery === "queued",
+    });
+    return control && row?.retry ? { ...control, retry: row.retry } : undefined;
+  };
+  /** What a confirmed retry did, while the card still shows the attempt, state and offer it was confirmed for. */
+  const retryPresses = signal<ReadonlyMap<string, RetryPress>>(new Map());
+  const subtaskRetryPress = (parent: ThreadId, subtask: SubtaskCardRef): RetryPress | undefined => {
+    const entry = retryPresses().get(pressId(parent, subtask.id));
+    return entry && entry.key === retryPressKey(subtask, subtaskRow(parent, subtask.id)?.retry) ? entry : undefined;
+  };
+  const setRetryPress = (parent: ThreadId, item: string, entry: RetryPress | null) => retryPresses.update((current) => {
+    const next = new Map(current);
+    if (entry) next.set(pressId(parent, item), entry); else next.delete(pressId(parent, item));
+    return next;
+  });
+  /** The one retry confirmation of the window: the card that asked for it may scroll away or unmount. */
+  const taskRetryRequest = signal<{ parent: ThreadId; item: string; attempt: string; digest: string; mode: PermissionMode; selection: ThreadId | null } | null>(null);
+  effect(() => {
+    const request = taskRetryRequest();
+    if (request && request.selection !== selectedId()) taskRetryRequest.set(null);
+  });
+  const requestSubtaskRetry = (parent: ThreadId, subtask: SubtaskCardRef) => {
+    if (taskRetryRequest()) return;
+    const control = subtaskRetryFor(parent, subtask);
+    const held = subtaskRetryPress(parent, subtask);
+    if (!control || control.disabled || !subtask.attempt || held?.phase === "busy" || held?.phase === "applied") return;
+    taskRetryRequest.set({ parent, item: subtask.id, attempt: subtask.attempt, digest: control.retry.digest, mode: control.retry.mode, selection: selectedId() });
+  };
+  /** What the open confirmation says, from the offer it was opened for. `changed` once the card no longer carries that offer
+   * (a new attempt, a new action, no retry left): the dialog then says so and sends nothing. */
+  const taskRetryConfirmation = (): { kind: "ready"; confirmation: RetryConfirmation } | { kind: "changed" } | null => {
+    const request = taskRetryRequest();
+    if (!request) return null;
+    const row = subtaskRow(request.parent, request.item);
+    const control = row ? subtaskRetryFor(request.parent, row) : undefined;
+    if (!row || !control || control.disabled || row.attempt !== request.attempt || control.retry.digest !== request.digest ||
+        control.retry.mode !== request.mode || selectedId() !== request.selection) return { kind: "changed" };
+    const { action } = control.retry;
+    return { kind: "ready", confirmation: retryConfirmation({
+      retry: control.retry, machine: machineName(machine(action.target), action.target),
+      project: registeredProjects().find(project => project.machineId === action.target && project.id === action.project)?.name.trim() ||
+        "未命名项目",
+      runtime: Object.hasOwn(runtimeNames, action.runtime) ? runtimeNames[action.runtime as keyof typeof runtimeNames] : action.runtime,
+    }) };
+  };
+  /** Signs the confirmed retry, once at a time per card, with a new command id every time. Nothing about the card changes here:
+   * after an accepted retry the new attempt appears when the writer's verified record does; a refusal says why, on the card. */
+  const confirmSubtaskRetry = async (): Promise<void> => {
+    const request = taskRetryRequest();
+    const port = source.subtaskCommands?.retry;
+    if (!request || !port) return;
+    taskRetryRequest.set(null);
+    const row = subtaskRow(request.parent, request.item);
+    const control = row ? subtaskRetryFor(request.parent, row) : undefined;
+    if (!row || !control || control.disabled || !row.task || row.attempt !== request.attempt || control.retry.digest !== request.digest ||
+        control.retry.mode !== request.mode || selectedId() !== request.selection) return;
+    const held = subtaskRetryPress(request.parent, row);
+    if (held?.phase === "busy" || held?.phase === "applied") return;
+    const { parent, item } = request;
+    const key = retryPressKey(row, control.retry);
+    setRetryPress(parent, item, { key, phase: "busy" });
+    let outcome: TaskRetryOutcome;
+    try {
+      outcome = await port(parent, { item, task: row.task, attempt: request.attempt, action: request.digest, mode: request.mode });
+    } catch {
+      // A port that throws after signing may have delivered: uncertain, never success.
+      outcome = { kind: "unknown" };
+    }
+    if (disposed || retryPresses().get(pressId(parent, item))?.key !== key) return;
+    setRetryPress(parent, item, outcome.kind === "applied"
+      ? { key, phase: "applied" }
+      : { key, phase: "failed", message: taskRetryMessage(outcome.kind), again: canRetryAgain(outcome.kind) });
   };
   /** Threads with a signed edit in flight, and the last failure of a thread's menu. */
   const threadBusy = signal<ReadonlySet<ThreadId>>(new Set());
@@ -3554,6 +3650,12 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     decideTaskBoardApproval,
     subtaskPress,
     runSubtaskControl,
+    subtaskRetry: subtaskRetryFor,
+    subtaskRetryPress,
+    taskRetryRequest,
+    requestSubtaskRetry,
+    taskRetryConfirmation,
+    confirmSubtaskRetry,
     threadBusy,
     threadFailure,
     archiveWaitingFor,

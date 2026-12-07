@@ -23,6 +23,7 @@ import { queuedText, subtaskReasonText } from "./subtask-copy";
 import { taskResultDeliveries } from "./task-result-delivery";
 import { subtaskTitle } from "./subtask-title";
 import { contextFromTask, subtaskPlanReview } from "./subtask-records";
+import { retryContextOf, subtaskRetryOf } from "./subtask-retry";
 import { MODE_LABEL } from "./permissions";
 import { isScratchHeader, scratchLabel } from "../projects/scratch";
 import { importProjectChange, nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
@@ -518,6 +519,9 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
     const usagePause = state === "paused" && attempt ? attemptPause(id, body, attempt) : undefined;
     const latest = latestLine(text(object(body.data.result).summary) || text(body.data.summary));
     const delivery = resultDelivery(attempt, state);
+    // §8.8: the writer's retry offer, only when it validates against this card and this parent thread.
+    const offer = subtaskRetryOf(body, id);
+    const retry = offer && { ...offer, ...retryContextOf(items, body, other => taskItem(other).title) };
     return {
       id: itemId, title, machine: machineId, runtime: runtime(object(body.data.target).runtime), state, updatedAt: body.ts,
       ...(task && { task }), ...(attempt && { attempt }), ...(canLinkChild && { childThreadId }),
@@ -525,6 +529,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
       ...(labelOf?.(body).runtime && { dispatchedBy: labelOf(body).runtime }),
       ...(dependsOn && { dependsOn }), ...(blockedBy && { blockedBy }), ...(supersedes && { supersedes }),
       ...(breaker && { breaker }), ...(latest && { latest }), ...(delivery && { resultDelivery: delivery }),
+      ...(retry && { retry }),
     };
   });
   const blockerLabels = {

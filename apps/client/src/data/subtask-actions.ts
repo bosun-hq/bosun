@@ -161,11 +161,12 @@ export type TaskCommandReply =
   | { outcome: "indeterminate"; reason: "delivery_unknown"; replyTo: string; at: number; thread?: string };
 
 /**
- * Strict reader of the writer's reply to `task_cancel` or `task_reopen` (§5.5): success is `accepted / applied` with the
- * parent `thread` of the request and no other field; a rejection carries exactly the common fields; the one indeterminate
- * answer is `delivery_unknown`. Anything else is `invalid`, and the caller treats it as uncertain, never as success.
+ * Strict reader of the writer's reply to `task_cancel`, `task_reopen` or `task_retry` (§5.5): success is `accepted / applied`
+ * with the parent `thread` of the request and no other field; a rejection carries exactly the common fields; the one
+ * indeterminate answer is `delivery_unknown`. Anything else is `invalid`, and the caller treats it as uncertain, never as
+ * success. `reasons` are the rejection reasons the command can carry; any other reason reads as `internal_error`.
  */
-export function parseTaskCommandReply(body: Record<string, unknown>, thread: string | undefined): TaskCommandReply {
+export function parseTaskCommandReply(body: Record<string, unknown>, thread: string | undefined, reasons: ReadonlySet<string> = REJECTIONS): TaskCommandReply {
   const { replyTo, outcome, at } = body;
   const fields = outcome === "accepted" ? ACCEPTED_FIELDS : outcome === "rejected" ? REJECTED_FIELDS : INDETERMINATE_FIELDS;
   if (body.op !== "command_result" || typeof replyTo !== "string" || !ID.test(replyTo) || !Number.isSafeInteger(at) || (at as number) < 0 ||
@@ -180,7 +181,7 @@ export function parseTaskCommandReply(body: Record<string, unknown>, thread: str
   }
   if (outcome === "rejected") {
     if (typeof body.reason !== "string" || !ID.test(body.reason)) throw new ProtocolError("invalid", "Invalid task command reason");
-    return { ...common, outcome, reason: REJECTIONS.has(body.reason) ? body.reason : "internal_error" };
+    return { ...common, outcome, reason: reasons.has(body.reason) ? body.reason : "internal_error" };
   }
   if (body.reason !== "delivery_unknown" || (body.thread !== undefined && body.thread !== thread)) {
     throw new ProtocolError("invalid", "Unexpected task command outcome");

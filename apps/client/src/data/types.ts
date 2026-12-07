@@ -7,6 +7,7 @@ import type { ReadPosition } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
 import type { NetworkApproval } from "./network-approval";
 import type { TaskResultDelivery } from "./task-result-delivery";
+import type { SubtaskRetryView } from "./subtask-retry";
 import type { LocalImage } from "./attachments";
 import type { BlobReference } from "@bosun/crypto";
 import type { RunLabels } from "./run-labels";
@@ -55,6 +56,9 @@ export type Machine = {
   /** §8.8 `taskOrchestrationV1: true` in the signed inventory of this machine: as a thread's writer it serves the client forms of
    * `task_cancel` and `task_reopen`. Literal `true` only. */
   taskOrchestrationV1?: true;
+  /** §11.5 `taskUserRetry: true` in the signed inventory of this machine: as a thread's writer it applies `task_retry` and
+   * publishes `retry` on ended task cards (§8.8). Literal `true` only. */
+  taskUserRetry?: true;
   /** The verified writer advertises project-less thread creation (§5.2.1). */
   scratchThreads?: true;
   /** §11.5 `scratchDirectoryManagement: true` (with `scratchThreads: true`): the machine lists and removes scratch directories. */
@@ -122,6 +126,9 @@ export type SubtaskSummary = {
   latest?: string;
   /** Delivery evidence for the final outcome, derived from the parent's records. Older cached summaries may omit it. */
   resultDelivery?: TaskResultDelivery;
+  /** The writer's validated offer to retry this ended attempt (§8.8), with what the parent's records add for the confirmation.
+   * Absent when the card has none or it does not validate against the card. */
+  retry?: SubtaskRetryView;
 };
 
 export type ThreadSummary = {

@@ -8,6 +8,7 @@ import type { PrDiff, PrDiffTarget, TimelineSource } from "@bosun/protocol";
 import type { ChatSettingsRepository } from "./chatSettings";
 import type { ThreadDeleteOutcome } from "./thread-actions";
 import type { TaskCommandOutcome } from "./subtask-actions";
+import type { TaskRetryOutcome } from "./subtask-retry";
 import type { ApprovalOptions, CommandActions } from "../commands/types";
 import type { FileMatch, FileNode, FilePreview, FileSearchMode } from "./files";
 import type { PermissionSource } from "./permissions";
@@ -216,6 +217,10 @@ export interface DataSource extends ServerDiscoverySource {
   subtaskCommands?: {
     cancel(parent: ThreadId, binding: { item: string; task: string; attempt: string }): Promise<TaskCommandOutcome>;
     reopen(parent: ThreadId, binding: { item: string; task: string; attempt: string; chain: string }): Promise<TaskCommandOutcome>;
+    /** §8.8 `task_retry`, after the person confirmed: `action` is the digest of the retry action the card published and `mode`
+     * the card's mode. The source reads the verified record again and signs only when its offer still has that digest; a card
+     * whose offer changed is `changed` and nothing is signed. Absent: no card draws 重试. */
+    retry?(parent: ThreadId, binding: { item: string; task: string; attempt: string; action: string; mode: PermissionMode }): Promise<TaskRetryOutcome>;
   } | undefined;
   setThreadSettings?(threadId: ThreadId, settings: { model?: string; effort?: string; fast?: boolean }): Promise<void>;
   /** Stops the running turn; queued messages stay queued. */

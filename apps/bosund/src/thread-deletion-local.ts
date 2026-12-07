@@ -1,3 +1,4 @@
+import { syncSchemaVersion } from "./eventlog.ts";
 import type { DaemonStore } from "./store.ts";
 import type { IdentityProvider } from "./identity.ts";
 
@@ -75,7 +76,15 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
     UNION SELECT attempt FROM ref_task_attempts WHERE parent = ?1
   `).all(thread);
   const hasPeerMessages = !!hasTable.get("subtask_peer_messages");
+  const hasUserRetries = !!hasTable.get("subtask_user_retry");
+  if (hasUserRetries) {
+    // Select the counters before their parent rows are gone.
+    db.query(`DELETE FROM subtask_task_counter WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})`).run(thread);
+  }
   for (const { attempt } of attempts) {
+    if (hasUserRetries) {
+      for (const table of ["subtask_user_retry", "subtask_user_retry_fence"]) db.query(`DELETE FROM ${table} WHERE attempt = ?`).run(attempt);
+    }
     for (const table of ["subtask_parent", "subtask_target", "subtask_heartbeat_key", "subtask_reference", "subtask_result_claim",
       "ref_task_attempts", "ref_task_grants", "ref_task_outbox"]) {
       db.query(`DELETE FROM ${table} WHERE attempt = ?`).run(attempt);
@@ -96,6 +105,8 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
   db.query("DELETE FROM subtask_command WHERE json_extract(body, '$.thread') = ?").run(thread);
   db.query("DELETE FROM ref_task_grants WHERE source = ?").run(thread);
   db.query("DELETE FROM subtask_result_claim WHERE parent_thread = ?").run(thread);
+  // A removed queued user retry no longer needs the downgrade fence.
+  syncSchemaVersion(db);
 }
 
 /** Can be retried after a crash or an SQLite reader holding the WAL open. */

@@ -1,4 +1,5 @@
 // Hermetic ACP peer launched through the same stdio path as DSH.
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { taskGuidance } from "../task-guidance.ts";
 
@@ -30,12 +31,16 @@ let waitForPermission = false;
 let cancelSeen = false;
 let guidanceReceived = false;
 // A scripted turn: `script:` + JSON { send, await, end }. `send` holds messages, or raw stdout lines as strings;
-// `await` lists ids of requests in `send` whose replies must be -32601 before `end` answers the prompt.
-type Script = { send?: (object | string)[]; await?: string[]; end?: { stopReason: string } | { error: object } };
-let script: { pending: Set<string>; end: Script["end"] } | undefined;
+// `await` lists ids of requests in `send` whose replies must be -32601 before `end` answers the prompt;
+// `answer` lists ids whose replies may be anything.
+type Script = { send?: (object | string)[]; await?: string[]; answer?: string[]; end?: { stopReason: string } | { error: object } };
+let script: { pending: Set<string>; refused: Set<string>; end: Script["end"] } | undefined;
+// When set, every line received from the client is appended to this file.
+const received = (globalThis as { receivedLines?: string }).receivedLines;
 const finish = (end: Script["end"] = { stopReason: "end_turn" }) =>
   send({ id: promptId, ...("error" in end ? { error: end.error } : { result: end }) });
 for await (const line of createInterface({ input: process.stdin })) {
+  if (received) appendFileSync(received, line + "\n");
   const message = JSON.parse(line);
   const { id, method, params } = message;
   const result = (value: object) => send({ id, result: value });
@@ -76,7 +81,8 @@ for await (const line of createInterface({ input: process.stdin })) {
           if (typeof step === "string") console.log(step);
           else send(step);
         }
-        if (steps.await?.length) script = { pending: new Set(steps.await), end: steps.end };
+        const pending = [...steps.await ?? [], ...steps.answer ?? []];
+        if (pending.length) script = { pending: new Set(pending), refused: new Set(steps.await), end: steps.end };
         else finish(steps.end);
         break;
       }
@@ -128,7 +134,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     default:
       if (script?.pending.has(id)) {
-        if (message.error?.code !== -32601) process.exit(11);
+        if (script.refused.has(id) && message.error?.code !== -32601) process.exit(11);
         script.pending.delete(id);
         if (!script.pending.size) {
           finish(script.end);

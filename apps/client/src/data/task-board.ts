@@ -119,7 +119,7 @@ const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 /** Of two records of one task, the current attempt: the higher attempt, then the newer record, then the item ID, so the
  * answer is the same whichever is seen first. */
-function newer(a: SubtaskSummary, b: SubtaskSummary): boolean {
+export function newerSubtaskAttempt(a: SubtaskSummary, b: SubtaskSummary): boolean {
   const an = attemptNumber(a.task, a.attempt), bn = attemptNumber(b.task, b.attempt);
   if (an !== bn) return an > bn;
   const at = a.updatedAt ?? 0, bt = b.updatedAt ?? 0;
@@ -167,7 +167,7 @@ export function taskBoard(input: {
     for (const subtask of parent.subtasks) {
       const key = JSON.stringify([parent.id, subtask.task ?? `item:${subtask.id}`]);
       const seen = current.get(key);
-      if (!seen || newer(subtask, seen.subtask)) current.set(key, { parent, subtask });
+      if (!seen || newerSubtaskAttempt(subtask, seen.subtask)) current.set(key, { parent, subtask });
     }
   }
 

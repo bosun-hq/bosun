@@ -27,6 +27,7 @@ import { measured } from "./ui/measure";
 import { NotificationBanners } from "./ui/Notifications";
 import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
 import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
+import { SubtaskRetryDialog } from "./ui/SubtaskRetry";
 import { connectSplit, SplitPane } from "./ui/SplitPane";
 import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
@@ -104,6 +105,13 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   const showingInspector = () => store.view() === "thread" && !store.readOnly() && !!store.diffReview();
   const narrow = () => width() < DRAWER_BREAKPOINT;
   const open = () => store.view() === "thread" && store.split.layout().open;
+  effect(() => {
+    const blocked = newProject() || settings() || store.threadDeleteRequest() || store.threadRenameRequest() ||
+      store.lightbox() || store.preview() || store.chartFullscreen() || modalHeld();
+    if (blocked) store.taskRetryRequest.set(null);
+    if (blocked || !open() || store.taskRetryRequest()) right.taskRetryRequest.set(null);
+  });
+  const retryStore = () => right.taskRetryRequest() ? right : store;
   const mainWidth = () => Math.max(0, width() - (store.sidebarOpen() && platform.desktop ? SIDEBAR_WIDTH : 0));
   const docked = () => open() && !narrow();
   // ⤢: the docked panel fills the main area and the thread steps aside; the drawer already covers it.
@@ -111,6 +119,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   const shellCovered = () =>
     newProject() ||
     store.threadDeleteRequest() !== null ||
+    retryStore().taskRetryRequest() !== null ||
     store.lightbox() !== null ||
     store.preview() !== null ||
     store.chartFullscreen() !== null ||
@@ -338,6 +347,9 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
       {/* The one delete confirmation: it outlives the row or top-bar menu that asked for it. */}
       <ThreadDeleteDialog store={store} />
       <ThreadRenameDialog store={store} />
+      <If when={retryStore() === right} else={<SubtaskRetryDialog store={store} />}>
+        <SubtaskRetryDialog store={right} />
+      </If>
     </View>
   );
 }

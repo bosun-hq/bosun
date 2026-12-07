@@ -3,8 +3,9 @@ import type { MachineTaskPolicy, MachineTaskPolicyPatch } from "@bosun/protocol"
 import { type DeviceList, isKeyId, subtaskKey } from "@bosun/identity";
 import { canonicalize } from "@bosun/crypto";
 import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest, normalizePermissionMode, parseLimit, ProtocolError, TASK_POLICY_CLIENT_OPS,
-  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskSpawnOrchestration, makeTaskOutputData,
-  type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary } from "@bosun/protocol";
+  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskSpawnOrchestration, makeTaskOutputData, retryActionDigest, TASK_USER_RETRY_LIMIT,
+  type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary,
+  type RetryAction, type TaskRetry, type TaskRetryCommand } from "@bosun/protocol";
 import { RefError } from "../refs/index.ts";
 import { parseTaskReferences } from "../refs/task-references.ts";
 import { cutUtf8 } from "../writer.ts";
@@ -13,6 +14,8 @@ import { allows, DEFAULT_TASK_POLICY, parsePolicyRule, type PolicyContext } from
 import { computeQuestionBind, sameBind } from "../adapters/bind.ts";
 import type { BosunMode, CommandResult, UserInput } from "../adapters/types.ts";
 import { taskResultDepth, validateTaskResult } from "./result-schema.ts";
+import { admitTarget, modeAtMost, modelPublished, resolveAction, RETRYABLE_STATES, RetryInvariantError, rowAction, strictestMode,
+  type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
 import {
   type ActiveState,
   type AttemptId,
@@ -35,7 +38,8 @@ import {
 } from "./journal.ts";
 
 export { SubtaskJournal } from "./journal.ts";
-export type { AttemptId, ChildAnswer, ChildLaunch, ChildRun, Effect, ParentAttempt, PeerMessage, Spawn, TaskAck } from "./journal.ts";
+export { RetryInvariantError, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
+export type { AttemptId, ChildAnswer, ChildLaunch, ChildRun, Effect, ParentAttempt, PeerMessage, ResultClaim, Spawn, TaskAck } from "./journal.ts";
 
 const DAY = 24 * 60 * 60 * 1_000;
 const MAX_AGE = 7 * DAY;
@@ -94,6 +98,11 @@ export const isTerminal = (state: string): state is TerminalState => TERMINAL.ha
 const idOf = ({ task, attempt }: AttemptId): AttemptId => ({ task, attempt });
 const unsent = (state: ParentState) => state === "blocked" || state === "blocked_failed" || state === "queued";
 const settledByWait = new Set(["waiting_input", "waiting_approval", "pending_policy", "paused", "blocked_failed"]);
+/** Reasons a queued user retry ends with when its sealed spawn can no longer be built (§8.8). */
+const QUEUED_RETRY_REASONS: ReadonlySet<string> = new Set([
+  "expired", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected", "unsupported_target", "unknown_project",
+  "runtime_unavailable", "too_large",
+]);
 
 export function attemptEnded(row: ParentAttempt): boolean {
   if (row.proof === "unsent" || row.proof === "target_ack") return true;
@@ -132,6 +141,19 @@ export interface VerifiedSender { device: string; role: "client" | "machine" }
 export type TaskCommandResult =
   | { kind: "final" | "replay"; result: CommandResultBody }
   | { kind: "drop" };
+
+/** A user retry checked in full before its first mutation (§8.8). */
+interface PreparedRetry {
+  old: ParentAttempt;
+  action: RetryAction;
+  spawn: Spawn;
+  commandId: string;
+  delegation: Delegation;
+  ceiling: NonNullable<ReturnType<typeof normalizePermissionMode>>;
+  sealed: SealedSpawn | undefined;
+  dispatchNow: boolean;
+  withdraw: (() => void) | undefined;
+}
 
 type Disposition =
   | { outcome: "accepted"; disposition: ResultDisposition; thread?: string } & Partial<TaskPolicyResultFields>
@@ -239,9 +261,11 @@ export class Subtasks {
       supportedRuntime: () => false,
     },
     private readonly outbound?: {
-      stage(spawn: Spawn, commandId: string): void;
+      /** `sealed` is the outbox entry a user retry checked before its first mutation; it is persisted unchanged. */
+      stage(spawn: Spawn, commandId: string, sealed?: SealedSpawn): void;
       cancel(row: ParentAttempt): void;
       revalidate?(row: ParentAttempt): boolean | "renew";
+      retry?: UserRetryHost;
     },
     private readonly orchestration: {
       account?: string;
@@ -288,8 +312,10 @@ export class Subtasks {
     delete row.queueSequence;
   }
 
-  private dispatch(row: ParentAttempt, spawn: Spawn, dependencies: StagedSpawn["dependencies"]): void {
-    this.outbound?.stage(spawn, row.spawnCommand);
+  private dispatch(row: ParentAttempt, spawn: Spawn, dependencies: StagedSpawn["dependencies"], sealed?: SealedSpawn): void {
+    if (row.userRetry) this.requireRetrySpawn(row, spawn);
+    else if (sealed) throw new RetryInvariantError();
+    this.outbound?.stage(spawn, row.spawnCommand, sealed);
     this.setParentState(row, "requested");
     row.requestedAt = this.now();
     row.dependencyAttempts = dependencies;
@@ -308,6 +334,24 @@ export class Subtasks {
       for (const thread of threads) {
         for (const row of this.queued(thread, true)) {
           if (!this.hasSlot(thread) || this.retirementPending(row)) break;
+          if (row.userRetry) {
+            // The user approved this exact spawn: it is never renewed, re-resolved or rebuilt.
+            const verdict = this.admitQueuedRetry(row);
+            if (verdict === "wait") break;
+            if ("fail" in verdict) {
+              this.failStaged(row.attempt, verdict.fail);
+              continue;
+            }
+            try {
+              this.journal.atomic(() => {
+                row.effectiveMode = verdict.spawn.mode;
+                this.dispatch(row, verdict.spawn, [], verdict.sealed);
+              });
+            } catch {
+              this.failStaged(row.attempt, "dispatch_preflight_failed");
+            }
+            continue;
+          }
           const authority = this.outbound?.revalidate?.(row);
           if (authority === false) break;
           if (authority === "renew") {
@@ -447,9 +491,15 @@ export class Subtasks {
   }
 
   private createParent(input: Omit<Spawn, "notAfter">, commandId: string, delegation?: Delegation, retiring?: string,
-    breaker?: ParentAttempt["breaker"], persistedIntent = false, batchTargets?: ReadonlyMap<string, string>): ParentAttempt {
+    breaker?: ParentAttempt["breaker"], persistedIntent = false, batchTargets?: ReadonlyMap<string, string>,
+    userRetry?: PreparedRetry): ParentAttempt {
     const now = this.now();
-    const spawn: Spawn = { ...input, notAfter: now + MAX_AGE };
+    // A user retry keeps the exact spawn it admitted, including its expiry.
+    const spawn: Spawn = userRetry ? userRetry.spawn : { ...input, notAfter: now + MAX_AGE };
+    if (userRetry && (retiring || persistedIntent || !delegation || delegation.dependencies.length || delegation.peers?.length ||
+        !Bun.deepEquals({ ...input, notAfter: spawn.notAfter }, spawn) || commandId !== userRetry.commandId)) {
+      throw new RetryInvariantError();
+    }
     requireSpawn(spawn);
     const fenced = this.orchestration.deletionFenced;
     if (fenced && (fenced(spawn.parentThread) || fenced(spawn.childKey.thread) || delegation?.dependencies.some(task => {
@@ -486,12 +536,21 @@ export class Subtasks {
       ...(delegation && { delegation, effectiveMode: spawn.mode }),
       ...(peers?.length && { peers: [...peers] }),
       ...(retiring && { retiring, supersedes: retiring }),
+      ...(userRetry && { userRetry: { from: userRetry.old.attempt }, supersedes: userRetry.old.attempt }),
       ...(spawn.returns !== undefined && { structured: true }),
       ...(spawn.orchestrationVersion && { orchestrationVersion: spawn.orchestrationVersion }),
       isolation: spawn.workspace ?? "shared",
       ...(spawn.orchestrationVersion === 1 && { breaker: breaker ?? { chain: crypto.randomUUID(), failedStarts: 0, state: "closed" } }),
     };
-    if (delegation && (delegation.dependencies.length || retiring || persistedIntent)) {
+    if (userRetry) {
+      // The dispatch decision is the one checked before the first mutation.
+      const immediate = this.hasSlot(row.parentThread) && !this.queued(row.parentThread).length;
+      if (immediate !== userRetry.dispatchNow || (!immediate && this.queued(row.parentThread).length >= this.queueLimit)) {
+        throw new RetryInvariantError();
+      }
+      if (immediate) this.dispatch(row, spawn, [], userRetry.sealed);
+      else this.enqueue(row);
+    } else if (delegation && (delegation.dependencies.length || retiring || persistedIntent)) {
       const ids = delegation?.dependencies ?? [];
       if (ids.length > 32 || new Set(ids).size !== ids.length || ids.includes(row.task) ||
           ids.some(task => this.journal.current(task)?.parentThread !== row.parentThread)) invalid("invalid dependencies");
@@ -521,6 +580,7 @@ export class Subtasks {
   }
 
   private evaluateDependencies(row: ParentAttempt, creating: boolean): void {
+    if (row.userRetry) return;
     const plan = row.delegation!;
     const dependencies = plan.dependencies.map(task => this.journal.current(task)!);
     const failed = dependencies.filter(dep => dep.state === "blocked_failed" || (dep.state !== "done" && isTerminal(dep.state)));
@@ -1044,6 +1104,12 @@ export class Subtasks {
           this.sendCancel(row);
         }
       }
+      for (const row of this.journal.parents()) {
+        // A queued user retry ends when its approved spawn expires, even while it waits for a slot.
+        if (!row.current || !row.userRetry || (row.state !== "queued" && row.state !== "blocked")) continue;
+        const snapshot = this.journal.userRetry(row.attempt);
+        if (snapshot && snapshot.spawn.notAfter <= now) this.failStaged(row.attempt, "expired");
+      }
       this.recheckDependencies();
       for (const row of this.journal.targets()) {
         if (row.state !== "pending_policy" || !row.spawn) continue;
@@ -1113,15 +1179,23 @@ export class Subtasks {
       const at = this.now();
       const result: CommandResultBody = {
         op: "command_result", replyTo: id, at,
-        ...(rejection ? rejected(rejection) : this.applyCommand(sender, operation)),
+        ...(rejection ? rejected(rejection) : this.applyCommand(sender, operation, id)),
       };
       this.journal.putCommand(sender.device, id, digest, result);
       return { kind: "final", result };
     });
   }
 
-  private applyCommand(sender: VerifiedSender, operation: Record<string, unknown>): Disposition {
+  private applyCommand(sender: VerifiedSender, operation: Record<string, unknown>, signedId: string): Disposition {
     const { op, ...body } = operation;
+    if (op === "task_retry") {
+      let command: ReturnType<typeof parseTaskClientCommand>;
+      try { command = parseTaskClientCommand(operation); }
+      catch { return rejected("invalid"); }
+      if (command.op !== "task_retry") return rejected("invalid");
+      if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return rejected("not_client");
+      return this.userRetry(command, sender, signedId);
+    }
     if (op === "task_reopen" || op === "task_cancel" && (sender.role === "client" || Object.hasOwn(body, "origin"))) {
       if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return rejected("not_client");
       return this.clientTaskCommand(operation);
@@ -1171,6 +1245,7 @@ export class Subtasks {
       if (row.state !== "cancelling") this.cancel(row.task, "cancelled");
       return { ...accepted(), thread: row.parentThread };
     }
+    if (command.op !== "task_reopen") return rejected("invalid");
     if (row.breaker && row.breaker.chain !== command.chain) return rejected("stale_attempt");
     if (row.breaker?.state !== "open") return rejected("breaker_not_open");
     if (!attemptEnded(row) || this.retirementPending(row)) return rejected("busy");
@@ -1178,6 +1253,185 @@ export class Subtasks {
       return rejected("invalid");
     this.recheckDependencies();
     return { ...accepted(), thread: row.parentThread };
+  }
+
+  /** Apply a signed user retry: every check reads first, then one transaction spends, supersedes and dispatches. */
+  private userRetry(command: TaskRetryCommand, sender: VerifiedSender, signedId: string): Disposition {
+    const prepared = this.prepareUserRetry(command);
+    if ("reason" in prepared) {
+      if (prepared.refresh) this.journal.emit({ kind: "card", card: prepared.refresh });
+      return rejected(prepared.reason);
+    }
+    try {
+      this.applyUserRetry(prepared, command, sender, signedId);
+    } catch (error) {
+      // A throw here is a bug or an I/O failure, never a routine refusal: the caller rolls back and saves internal_error.
+      throw error instanceof RetryInvariantError ? error : new RetryInvariantError(error);
+    }
+    return { ...accepted(), thread: prepared.old.parentThread };
+  }
+
+  private prepareUserRetry(command: TaskRetryCommand): PreparedRetry | { reason: ResultReason; refresh?: ParentAttempt } {
+    const fenced = this.orchestration.deletionFenced;
+    const bound = this.journal.parent(command.attempt);
+    if (fenced?.(command.thread) || (bound?.parentThread === command.thread && fenced?.(bound.childThread))) {
+      return { reason: "busy" };
+    }
+    const host = this.outbound?.retry;
+    const account = this.orchestration.account;
+    if (!host || !account) return { reason: "unsupported_op" };
+    const old = this.journal.current(command.task);
+    const plan = old?.delegation;
+    if (!old || !plan || old.attempt !== command.attempt || old.parentThread !== command.thread ||
+        old.orchestrationVersion !== 1) return { reason: "stale_attempt" };
+    if (!attemptEnded(old) || this.retirementPending(old)) return { reason: "busy" };
+    if (!RETRYABLE_STATES.has(old.state)) return { reason: "closed" };
+    if (old.breaker?.state === "open") return { reason: "breaker_open" };
+    if (this.journal.userRetriesUsed(old.task) >= TASK_USER_RETRY_LIMIT) return { reason: "retry_limit" };
+    const partial = rowAction(old);
+    if (!partial) return { reason: "bind_mismatch" };
+    const parentMode = host.parentMode(old.parentThread);
+    if (parentMode === undefined) return { reason: "busy" };
+    const parentCeiling = normalizePermissionMode(parentMode);
+    if (!parentCeiling || parentCeiling === "read_only") return { reason: "read_only" };
+    if (host.childThread(old.parentThread) && !host.allowChildSpawn()) return { reason: "child_spawn_denied" };
+    const targetRefusal = admitTarget(partial, host);
+    if (targetRefusal) return { reason: targetRefusal };
+    const targets = host.targets();
+    const action = resolveAction(partial, targets);
+    if (!action || !modelPublished(action, targets)) return { reason: "runtime_unavailable" };
+    if (retryActionDigest(action) !== command.action) return { reason: "bind_mismatch", refresh: old };
+
+    const attempt = `${old.task}.a${plan.number + 1}`;
+    const childKey = subtaskKey({ account, target: old.target }).spawn;
+    const commandId = "cmd_" + crypto.randomUUID();
+    if (!validId(attempt) || !validId(commandId) || this.journal.parent(attempt) || this.journal.userRetryFrom(old.attempt) ||
+        this.journal.userRetry(attempt) || this.journal.parents().some(row => row.childThread === childKey.thread ||
+          row.spawnCommand === commandId)) return { reason: "stale_attempt" };
+    if (fenced?.(childKey.thread)) return { reason: "busy" };
+    const dispatchNow = this.hasSlot(old.parentThread) && !this.queued(old.parentThread).length;
+    if (!dispatchNow && this.queued(old.parentThread).length >= this.queueLimit) return { reason: "queue_full" };
+
+    const ceiling = normalizePermissionMode(command.mode)!;
+    const mode = strictestMode(ceiling, old.effectiveMode ?? plan.input.mode, parentMode, host.cap(old.target) ?? "approval_required");
+    const { mode: _mode, model: _model, ...input } = plan.input;
+    // The stored form is JSON, so the admitted spawn is built in that form.
+    const spawn: Spawn = JSON.parse(JSON.stringify({
+      ...input, model: action.model, mode, task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun,
+      target: old.target, text: old.sentText!, refs: [], attachments: [], childKey, notAfter: this.now() + MAX_AGE,
+      orchestrationVersion: 1,
+    }));
+    try {
+      requireSpawn(spawn);
+    } catch (error) {
+      return { reason: error instanceof ProtocolError && error.code === "too_large" ? "too_large" : "invalid" };
+    }
+    if (spawn.returns !== undefined && commandDigest(spawn.returns) !== action.returns) return { reason: "bind_mismatch" };
+    // A queued retry is sealed again when it leaves the queue; it must be sealable now as well.
+    const checked = host.sealSpawn(spawn, commandId);
+    if ("reason" in checked) return { reason: checked.reason };
+    const sealed = dispatchNow ? checked : undefined;
+    const claim = this.journal.resultClaim(old.attempt);
+    let withdraw: (() => void) | undefined;
+    if (claim?.state === "claimed") {
+      // A tool response may already carry the outcome: that handoff is in progress.
+      if (claim.source !== "native") return { reason: "busy" };
+      const withdrawal = host.withdrawal(old, claim);
+      if (withdrawal === "busy") return { reason: "busy" };
+      withdraw = withdrawal;
+    }
+    const { childKey: _key, task: _task, attempt: _attempt, parentThread: _thread, parentRun: _run, notAfter: _expiry,
+      ...original } = spawn;
+    const delegation: Delegation = {
+      input: original, number: plan.number + 1, runtimeGen: host.runtimeGen(old.parentThread), deliveryRun: plan.deliveryRun,
+      dependencies: [], includeResults: false, ...(plan.callerMode && { callerMode: plan.callerMode }),
+    };
+    return { old, action, spawn, commandId, delegation, ceiling, sealed, dispatchNow, withdraw };
+  }
+
+  private applyUserRetry(prepared: PreparedRetry, command: TaskRetryCommand, sender: VerifiedSender, signedId: string): void {
+    const { old, spawn, commandId } = prepared;
+    this.journal.spendUserRetry(old.task, TASK_USER_RETRY_LIMIT);
+    old.current = false;
+    this.journal.putParent(old);
+    prepared.withdraw?.();
+    this.journal.putUserRetry({
+      attempt: spawn.attempt, task: spawn.task, from: old.attempt, command: commandId, ceiling: prepared.ceiling,
+      action: command.action, modelSource: prepared.action.modelSource, spawn, digest: commandDigest(spawn),
+      sender: sender.device, signedId, at: this.now(),
+    });
+    const { notAfter: _expiry, ...input } = spawn;
+    this.createParent(input, commandId, prepared.delegation, undefined, old.breaker && { ...old.breaker }, false, undefined, prepared);
+    this.recheckDependencies();
+  }
+
+  /** The approved spawn is the only source: a different spawn, command or wider mode is refused. */
+  private requireRetrySpawn(row: ParentAttempt, spawn: Spawn): void {
+    const snapshot = this.journal.userRetry(row.attempt);
+    if (!snapshot || snapshot.task !== row.task || snapshot.from !== row.userRetry?.from ||
+        commandDigest(snapshot.spawn) !== snapshot.digest || snapshot.command !== row.spawnCommand ||
+        !Bun.deepEquals(spawn, { ...snapshot.spawn, mode: spawn.mode }, true) ||
+        !modeAtMost(spawn.mode, snapshot.spawn.mode) || !modeAtMost(snapshot.spawn.mode, snapshot.ceiling)) {
+      throw new RetryInvariantError();
+    }
+  }
+
+  /** Dequeue a user retry from its stored spawn. Its mode may only narrow; nothing is resolved again. */
+  private admitQueuedRetry(row: ParentAttempt): "wait" | { fail: string } | { spawn: Spawn; sealed: SealedSpawn } {
+    const host = this.outbound?.retry;
+    if (!host) return { fail: "dispatch_preflight_failed" };
+    if (!host.dequeueReady(row)) return "wait";
+    const snapshot = this.journal.userRetry(row.attempt);
+    if (!snapshot || commandDigest(snapshot.spawn) !== snapshot.digest || snapshot.command !== row.spawnCommand) {
+      return { fail: "dispatch_preflight_failed" };
+    }
+    const stored = snapshot.spawn;
+    if (stored.notAfter <= this.now()) return { fail: "expired" };
+    const parentMode = host.parentMode(row.parentThread);
+    if (parentMode === undefined) return "wait";
+    const parentCeiling = normalizePermissionMode(parentMode);
+    if (!parentCeiling || parentCeiling === "read_only") return { fail: "read_only" };
+    if (host.childThread(row.parentThread) && !host.allowChildSpawn()) return { fail: "child_spawn_denied" };
+    const refusal = admitTarget(stored, host);
+    if (refusal) return { fail: refusal };
+    if (!modelPublished({ ...stored, model: stored.model ?? "", modelSource: snapshot.modelSource }, host.targets())) {
+      return { fail: "runtime_unavailable" };
+    }
+    const mode = strictestMode(stored.mode, parentMode, host.cap(stored.target) ?? "approval_required");
+    const spawn = { ...stored, mode };
+    const sealed = host.sealSpawn(spawn, row.spawnCommand);
+    if ("reason" in sealed) {
+      return { fail: QUEUED_RETRY_REASONS.has(sealed.reason) ? sealed.reason : "dispatch_preflight_failed" };
+    }
+    return { spawn, sealed };
+  }
+
+  /** The card's `retry` field when this ended current attempt can be retried by the user (§8.8). */
+  retryCard(row: ParentAttempt): TaskRetry | undefined {
+    const host = this.outbound?.retry;
+    const live = this.journal.current(row.task);
+    const plan = live?.delegation;
+    if (!host || !live || !plan || live.attempt !== row.attempt || live.orchestrationVersion !== 1 || !attemptEnded(live) ||
+        this.retirementPending(live) || !RETRYABLE_STATES.has(live.state) || live.breaker?.state === "open") return;
+    const used = this.journal.userRetriesUsed(live.task);
+    if (used >= TASK_USER_RETRY_LIMIT) return;
+    const partial = rowAction(live);
+    const action = partial && resolveAction(partial, host.targets());
+    const mode = normalizePermissionMode(live.effectiveMode ?? plan.input.mode);
+    if (!action || !mode) return;
+    return { used, limit: TASK_USER_RETRY_LIMIT, mode, action };
+  }
+
+  /** Republish the cards whose retry action depends on what `device` publishes. */
+  refreshRetryCards(device: string): void {
+    this.journal.atomic(() => {
+      for (const row of this.journal.parents()) {
+        if (row.current && row.target === device && row.orchestrationVersion === 1 && row.delegation &&
+            row.delegation.input.model === undefined && attemptEnded(row) && RETRYABLE_STATES.has(row.state)) {
+          this.journal.emit({ kind: "card", card: row });
+        }
+      }
+    });
   }
 
   private setPolicy(body: Record<string, unknown>): Disposition {

@@ -2,6 +2,7 @@ import { canonicalBytes, canonicalize, sha256 } from "@bosun/crypto";
 import { b64u, fromB64u } from "./b64.ts";
 import { ProtocolError } from "./errors.ts";
 import { TASK_STATES, type RecordBody, type TaskState } from "./types.ts";
+import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
 
 export const TASK_SCHEMA_MAX_CHARACTERS = 32_000;
 export const TASK_SCHEMA_MAX_DEPTH = 32;
@@ -152,7 +153,93 @@ export function parseTaskAckOrchestration(
 }
 
 type TaskClientCommandBase = { thread: string; task: string; attempt: string; origin: "user" };
-export type TaskClientCommand = TaskClientCommandBase & ({ op: "task_cancel" } | { op: "task_reopen"; chain: string });
+/** §8.8 user retry: `action` is `commandDigest` of the card's `retry.action`, `mode` the signed ceiling. */
+export type TaskRetryCommand = TaskClientCommandBase & { op: "task_retry"; action: string; mode: PermissionMode };
+export type TaskClientCommand = TaskClientCommandBase &
+  ({ op: "task_cancel" } | { op: "task_reopen"; chain: string } | { op: "task_retry"; action: string; mode: PermissionMode });
+
+/** User retries one task may spend (§8.8). */
+export const TASK_USER_RETRY_LIMIT = 3;
+
+/** Reasons `task_retry` adds to the §5.5 set; the rest of its rejections reuse existing names. */
+export const TASK_RETRY_REASONS = [
+  "retry_limit", "queue_full", "breaker_open", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
+] as const;
+
+/** The closed object a parent writer publishes on an ended task's card and recomputes when applying `task_retry` (§8.8). */
+export type RetryAction = {
+  v: 1;
+  orchestrationVersion: 1;
+  thread: string;
+  task: string;
+  from: string;
+  target: string;
+  project: string;
+  runtime: string;
+  model: string;
+  modelSource: "sent" | "default";
+  workspace: "shared" | "worktree";
+  base: string | null;
+  returns: string | null;
+  text: string;
+  attachments: [];
+  refs: [];
+  dependencies: [];
+  peers: [];
+  includeResults: false;
+};
+
+/** The card's `retry` field (§8.8). */
+export type TaskRetry = { used: number; limit: number; mode: PermissionMode; action: RetryAction };
+
+export const RETRY_ACTION_KEYS = [
+  "v", "orchestrationVersion", "thread", "task", "from", "target", "project", "runtime", "model", "modelSource",
+  "workspace", "base", "returns", "text", "attachments", "refs", "dependencies", "peers", "includeResults",
+] as const;
+
+const fullCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const MAX_MODEL_CHARACTERS = 256;
+
+function isEmptyArray(value: unknown): value is [] {
+  return Array.isArray(value) && value.length === 0;
+}
+
+function isPermissionMode(value: unknown): value is PermissionMode {
+  return typeof value === "string" && (PERMISSION_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * Strict parser for the 19-key retry action: every key present, `null` only for `base` and `returns`,
+ * and no other key. A reader that cannot parse it must not offer the retry.
+ */
+export function parseRetryAction(value: unknown): RetryAction {
+  if (!closed(value, RETRY_ACTION_KEYS)) return fail("invalid");
+  const { v, orchestrationVersion, thread, task, from, target, project, runtime, model, modelSource, workspace, base,
+    returns, text, attachments, refs, dependencies, peers, includeResults } = value;
+  if (v !== 1 || orchestrationVersion !== 1 || !isId(thread) || !isTaskPair(task, from) || !isId(target) ||
+      !isId(project) || !isId(runtime) || typeof model !== "string" || model.length === 0 ||
+      model.length > MAX_MODEL_CHARACTERS || model.includes("\0") ||
+      (modelSource !== "sent" && modelSource !== "default") ||
+      (workspace === "shared" ? base !== null : workspace !== "worktree" || typeof base !== "string" || !fullCommit.test(base)) ||
+      (returns !== null && !isDigest(returns)) || !isDigest(text) ||
+      !isEmptyArray(attachments) || !isEmptyArray(refs) || !isEmptyArray(dependencies) || !isEmptyArray(peers) ||
+      includeResults !== false) return fail("invalid");
+  return { v, orchestrationVersion, thread: thread as string, task: task as string, from: from as string, target, project,
+    runtime, model, modelSource, workspace: workspace as RetryAction["workspace"], base: base as string | null, returns: returns as string | null, text,
+    attachments: [], refs: [], dependencies: [], peers: [], includeResults };
+}
+
+/** The `action` a `task_retry` command signs: base64url SHA-256 of the action's JCS bytes. */
+export function retryActionDigest(action: RetryAction): string {
+  return b64u(sha256(canonicalBytes(action)));
+}
+
+/** Strict parser for the card's `retry: { used, limit, mode, action }`. */
+export function parseTaskRetry(value: unknown): TaskRetry {
+  if (!closed(value, ["used", "limit", "mode", "action"]) || !isCount(value.used) || value.limit !== TASK_USER_RETRY_LIMIT ||
+      value.used >= value.limit || !isPermissionMode(value.mode)) return fail("invalid");
+  return { used: value.used, limit: value.limit, mode: value.mode, action: parseRetryAction(value.action) };
+}
 
 /** The client-only discriminator for the dual-form task_cancel operation. */
 export function isClientTaskCancellation(body: Record<string, unknown>): boolean {
@@ -161,11 +248,14 @@ export function isClientTaskCancellation(body: Record<string, unknown>): boolean
 
 /** Parse the closed operation after removing the common identity checkpoint. */
 export function parseTaskClientCommand(body: Record<string, unknown>): TaskClientCommand {
-  const { op, thread, task, attempt, origin, chain } = body;
+  const { op, thread, task, attempt, origin, chain, action, mode } = body;
   if (!isId(thread) || !isId(task) || !isId(attempt) || !isTaskPair(task, attempt) || origin !== "user") return fail("invalid");
   const fields = ["op", "thread", "task", "attempt", "origin"];
   if (op === "task_cancel" && closed(body, fields)) return { op, thread, task, attempt, origin };
   if (op === "task_reopen" && closed(body, [...fields, "chain"]) && isId(chain)) return { op, thread, task, attempt, chain, origin };
+  if (op === "task_retry" && closed(body, [...fields, "action", "mode"]) && isDigest(action) && isPermissionMode(mode)) {
+    return { op, thread, task, attempt, action, mode, origin };
+  }
   return fail("invalid");
 }
 

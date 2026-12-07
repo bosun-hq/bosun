@@ -1,0 +1,3390 @@
+{
+  "plain turn": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "stream"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "stream",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "reasoning",
+        "status": "completed",
+        "data": {
+          "text": "Thinking",
+          "summary": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "first\nline"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_3",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "second"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [
+      {
+        "kind": "delta",
+        "item": "itm_1",
+        "part": "reasoning",
+        "idx": 0,
+        "text": "Thinking"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_2",
+        "part": "text",
+        "idx": 0,
+        "text": "first\nline"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_3",
+        "part": "text",
+        "idx": 0,
+        "text": "second"
+      }
+    ],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "context usage": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "usage"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "usage",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "reasoning",
+        "status": "completed",
+        "data": {
+          "text": "Thinking",
+          "summary": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "first\nline"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_3",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "second"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_4",
+        "kind": "usage",
+        "status": "completed",
+        "data": {
+          "model": null,
+          "context": {
+            "used": 30,
+            "size": 1000
+          }
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [
+      {
+        "kind": "delta",
+        "item": "itm_1",
+        "part": "reasoning",
+        "idx": 0,
+        "text": "Thinking"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_2",
+        "part": "text",
+        "idx": 0,
+        "text": "first\nline"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_3",
+        "part": "text",
+        "idx": 0,
+        "text": "second"
+      }
+    ],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "permission approved": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "result": {
+          "outcome": {
+            "outcome": "selected",
+            "optionId": "yes"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "completed",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug",
+          "resolution": {
+            "decision": "approve_once",
+            "by": "dev",
+            "at": 1700000000000
+          }
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "permission declined": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "result": {
+          "outcome": {
+            "outcome": "selected",
+            "optionId": "no"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "declined",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug",
+          "resolution": {
+            "decision": "decline",
+            "by": "dev",
+            "at": 1700000000000
+          }
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "permission cancelled from the card": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "result": {
+          "outcome": {
+            "outcome": "cancelled"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}],\"answer\":[\"p\"]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "cancelled",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "decline",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t1",
+            "requestId": "p"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Run",
+            "input": {
+              "toolCallId": "t1",
+              "title": "Run",
+              "kind": "execute",
+              "rawInput": {
+                "command": "echo one"
+              }
+            }
+          },
+          "bind": "LO0NuU-ksGijDCz2NAdiQxDbUmH_qaVG-wA52zSftug",
+          "resolution": {
+            "decision": "cancel",
+            "by": "dev",
+            "at": 1700000000000
+          }
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t1",
+          "requestId": "p"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "permission superseded by a changed tool call": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "approval"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "approval",
+        "result": {
+          "outcome": {
+            "outcome": "selected",
+            "optionId": "once"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "approval",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t",
+            "requestId": "approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Example",
+            "input": {
+              "toolCallId": "t",
+              "title": "Example",
+              "rawInput": {
+                "command": "echo first"
+              }
+            }
+          },
+          "bind": "GvjUPnXWG-axJ0QJRAOwQgQ8pJ4eOnJoISq3pdFOtuk"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t",
+          "requestId": "approval"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "approval_request",
+        "status": "cancelled",
+        "data": {
+          "request": "apr_1",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t",
+            "requestId": "approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Example",
+            "input": {
+              "toolCallId": "t",
+              "title": "Example",
+              "rawInput": {
+                "command": "echo first"
+              }
+            }
+          },
+          "bind": "GvjUPnXWG-axJ0QJRAOwQgQ8pJ4eOnJoISq3pdFOtuk",
+          "reason": "action_changed"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t",
+          "requestId": "approval"
+        }
+      },
+      {
+        "item": "itm_4",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_3",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t",
+            "requestId": "approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Example",
+            "input": {
+              "toolCallId": "t",
+              "title": "Example",
+              "rawInput": {
+                "command": "echo changed"
+              }
+            }
+          },
+          "bind": "81DDUP5pYoCIOYUg2WRrvZfdeFoIWxqbqSjA7ifnrJE"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t",
+          "requestId": "approval"
+        }
+      },
+      {
+        "item": "itm_4",
+        "kind": "approval_request",
+        "status": "completed",
+        "data": {
+          "request": "apr_3",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "t",
+            "requestId": "approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "Example",
+            "input": {
+              "toolCallId": "t",
+              "title": "Example",
+              "rawInput": {
+                "command": "echo changed"
+              }
+            }
+          },
+          "bind": "81DDUP5pYoCIOYUg2WRrvZfdeFoIWxqbqSjA7ifnrJE",
+          "resolution": {
+            "decision": "approve_once",
+            "by": "dev",
+            "at": 1700000000000
+          }
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "t",
+          "requestId": "approval"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": false,
+        "code": "unknown_request"
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "permission without a reviewable option": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"always\"}]}}],\"answer\":[\"p\"]}"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "result": {
+          "outcome": {
+            "outcome": "cancelled"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Run\",\"kind\":\"execute\",\"rawInput\":{\"command\":\"echo one\"}}}},{\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"native-session\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"always\"}]}}],\"answer\":[\"p\"]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "notice",
+        "status": "completed",
+        "data": {
+          "level": "warning",
+          "code": "dsh_permission_unavailable",
+          "text": "DSH did not provide a reviewable one-time permission request"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "cancel with a pending permission": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "cancel approval"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+          "sessionId": "native-session"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "cancel-approval",
+        "result": {
+          "outcome": {
+            "outcome": "cancelled"
+          }
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "cancel approval",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "Before approval"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "reasoning",
+        "status": "completed",
+        "data": {
+          "text": "Thinking",
+          "summary": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_4",
+        "kind": "approval_request",
+        "status": "waiting",
+        "data": {
+          "request": "apr_3",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "own",
+            "requestId": "cancel-approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "DSH tool",
+            "input": {
+              "rawInput": {
+                "command": "echo example"
+              }
+            }
+          },
+          "bind": "tatuXzttTMRpcyhyE28faoBqYx_eEZl07Dx14JWL1ss"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "own",
+          "requestId": "cancel-approval"
+        }
+      },
+      {
+        "item": "itm_5",
+        "kind": "notice",
+        "status": "completed",
+        "data": {
+          "level": "info",
+          "code": "interrupt_requested",
+          "text": "Interrupt requested"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_4",
+        "kind": "approval_request",
+        "status": "cancelled",
+        "data": {
+          "request": "apr_3",
+          "type": "tool",
+          "choices": [
+            "approve_once",
+            "cancel"
+          ],
+          "scope": [
+            "once"
+          ],
+          "native": {
+            "provider": "dsh",
+            "thread": "native-session",
+            "item": "own",
+            "requestId": "cancel-approval"
+          },
+          "runtimeGen": "generation",
+          "action": {
+            "server": "dsh",
+            "name": "DSH tool",
+            "input": {
+              "rawInput": {
+                "command": "echo example"
+              }
+            }
+          },
+          "bind": "tatuXzttTMRpcyhyE28faoBqYx_eEZl07Dx14JWL1ss",
+          "reason": "interrupted"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session",
+          "item": "own",
+          "requestId": "cancel-approval"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "interrupted",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [
+      {
+        "kind": "delta",
+        "item": "itm_1",
+        "part": "text",
+        "idx": 0,
+        "text": "Before approval"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_2",
+        "part": "reasoning",
+        "idx": 0,
+        "text": "Thinking"
+      }
+    ],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "interrupted"
+      }
+    ]
+  },
+  "interrupt": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "cancel"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+          "sessionId": "native-session"
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "cancel",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "notice",
+        "status": "completed",
+        "data": {
+          "level": "info",
+          "code": "interrupt_requested",
+          "text": "Interrupt requested"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "interrupted",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "interrupted"
+      }
+    ]
+  },
+  "malformed line mid-turn": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"before\"}}}},\"plain log line\",\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"session/upd\",\"{\\\"jsonrpc\\\":\\\"1.0\\\",\\\"method\\\":\\\"x\\\"}\",{\"id\":999,\"result\":{}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after\"}}}}]}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"before\"}}}},\"plain log line\",\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"session/upd\",\"{\\\"jsonrpc\\\":\\\"1.0\\\",\\\"method\\\":\\\"x\\\"}\",{\"id\":999,\"result\":{}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after\"}}}}]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "before"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_2",
+        "kind": "assistant_message",
+        "status": "completed",
+        "data": {
+          "text": "after"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [
+      {
+        "kind": "delta",
+        "item": "itm_1",
+        "part": "text",
+        "idx": 0,
+        "text": "before"
+      },
+      {
+        "kind": "delta",
+        "item": "itm_2",
+        "part": "text",
+        "idx": 0,
+        "text": "after"
+      }
+    ],
+    "logs": [
+      "dsh acp skipped_line reason=json bytes=14 count=1",
+      "dsh acp skipped_line reason=json bytes=38 count=2",
+      "dsh acp unmatched_response id=999 count=1"
+    ],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "refused requests": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"send\":[{\"id\":\"fs\",\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"native-session\",\"path\":\"/private/file\"}},{\"id\":\"secret\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"native-session\",\"message\":\"Token\"}}],\"await\":[\"fs\",\"secret\"]}"
+            }
+          ]
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "fs",
+        "error": {
+          "code": -32601,
+          "message": "Unsupported ACP request"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": "secret",
+        "error": {
+          "code": -32601,
+          "message": "Elicitation is unsupported"
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"send\":[{\"id\":\"fs\",\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"native-session\",\"path\":\"/private/file\"}},{\"id\":\"secret\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"native-session\",\"message\":\"Token\"}}],\"await\":[\"fs\",\"secret\"]}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "notice",
+        "status": "completed",
+        "data": {
+          "level": "warning",
+          "code": "native_secret_unsupported",
+          "text": "DSH requested unsupported input through ACP"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [
+      "dsh acp unhandled request fs/read_text_file keys=path,sessionId thread=thread run=run"
+    ],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "stop reason end_turn": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"end_turn\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"end_turn\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "completed",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "completed"
+      }
+    ]
+  },
+  "stop reason cancelled": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"cancelled\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"cancelled\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "cancelled",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "cancelled"
+      }
+    ]
+  },
+  "stop reason max_tokens": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"max_tokens\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"max_tokens\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH reached the output token limit"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "provider_error",
+            "retryable": false,
+            "message": "DSH reached the output token limit"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH reached the output token limit"
+        }
+      }
+    ]
+  },
+  "stop reason max_turn_requests": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"max_turn_requests\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"max_turn_requests\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH reached the request limit for one turn"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "provider_error",
+            "retryable": false,
+            "message": "DSH reached the request limit for one turn"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH reached the request limit for one turn"
+        }
+      }
+    ]
+  },
+  "stop reason refusal": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"refusal\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"refusal\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH refused to continue"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "provider_error",
+            "retryable": false,
+            "message": "DSH refused to continue"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "provider_error",
+          "retryable": false,
+          "message": "DSH refused to continue"
+        }
+      }
+    ]
+  },
+  "stop reason future_reason": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"stopReason\":\"future_reason\"}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"stopReason\":\"future_reason\"}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "unknown",
+          "retryable": false,
+          "message": "DSH ended the turn for an unrecognized reason"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "unknown",
+            "retryable": false,
+            "message": "DSH ended the turn for an unrecognized reason"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [
+      "dsh acp unhandled stop_reason future_reason thread=thread run=run"
+    ],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "unknown",
+          "retryable": false,
+          "message": "DSH ended the turn for an unrecognized reason"
+        }
+      }
+    ]
+  },
+  "error usage limit": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "429"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "429",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "usage_limit",
+            "retryable": true,
+            "message": "Runtime usage limit reached",
+            "account": "unknown",
+            "window": {
+              "kind": "unknown"
+            },
+            "resetAt": 1700000060000
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "usage_limit",
+          "retryable": true,
+          "message": "Runtime usage limit reached",
+          "account": "unknown",
+          "window": {
+            "kind": "unknown"
+          },
+          "resetAt": 1700000060000
+        }
+      }
+    ]
+  },
+  "error method not found": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"error\":{\"code\":-32601,\"message\":\"private\"}}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"error\":{\"code\":-32601,\"message\":\"private\"}}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "runtime_unavailable",
+          "retryable": false,
+          "message": "DSH does not support this request"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "runtime_unavailable",
+            "retryable": false,
+            "message": "DSH does not support this request"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "runtime_unavailable",
+          "retryable": false,
+          "message": "DSH does not support this request"
+        }
+      }
+    ]
+  },
+  "error internal with provider status": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"error\":{\"code\":-32603,\"message\":\"private\",\"data\":{\"statusCode\":503}}}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"error\":{\"code\":-32603,\"message\":\"private\",\"data\":{\"statusCode\":503}}}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "provider_error",
+          "retryable": true,
+          "message": "Provider unavailable"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "provider_error",
+            "retryable": true,
+            "message": "Provider unavailable"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "provider_error",
+          "retryable": true,
+          "message": "Provider unavailable"
+        }
+      }
+    ]
+  },
+  "error request cancelled": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"error\":{\"code\":-32800,\"message\":\"private\"}}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"error\":{\"code\":-32800,\"message\":\"private\"}}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "cancelled",
+        "data": {
+          "trigger": "user",
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "cancelled"
+      }
+    ]
+  },
+  "error unknown code": {
+    "sent": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {},
+          "clientInfo": {
+            "name": "bosun",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "native-session",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "script:{\"end\":{\"error\":{\"code\":-1,\"message\":\"private\"}}}"
+            }
+          ]
+        }
+      }
+    ],
+    "records": [
+      {
+        "item": "user",
+        "kind": "user_message",
+        "status": "completed",
+        "data": {
+          "text": "script:{\"end\":{\"error\":{\"code\":-1,\"message\":\"private\"}}}",
+          "from": "device",
+          "origin": "user",
+          "delivery": "new",
+          "attachments": [],
+          "refs": []
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "running",
+        "data": {
+          "trigger": "user"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "itm_1",
+        "kind": "error",
+        "status": "failed",
+        "data": {
+          "class": "unknown",
+          "retryable": false,
+          "message": "Runtime request failed"
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      },
+      {
+        "item": "run",
+        "kind": "run",
+        "status": "failed",
+        "data": {
+          "trigger": "user",
+          "failure": {
+            "class": "unknown",
+            "retryable": false,
+            "message": "Runtime request failed"
+          },
+          "forced": false
+        },
+        "run": "run",
+        "ts": 1700000000000,
+        "native": {
+          "provider": "dsh",
+          "thread": "native-session"
+        }
+      }
+    ],
+    "frames": [],
+    "logs": [
+      "dsh acp unhandled error_code -1 thread=thread run=run"
+    ],
+    "calls": [
+      {
+        "ok": true
+      },
+      {
+        "run": "run",
+        "status": "failed",
+        "failure": {
+          "class": "unknown",
+          "retryable": false,
+          "message": "Runtime request failed"
+        }
+      }
+    ]
+  }
+}

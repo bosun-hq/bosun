@@ -5,6 +5,7 @@ import { parseScratchDirectories, type ScratchDirectory } from "../data/scratch"
 import { PROJECT_REMOVE, parseProjectRemoveReply } from "../data/project-removal";
 import { THREAD_DELETE, parseThreadDeleteReply } from "../data/thread-deletion";
 import { TASK_CANCEL, TASK_REOPEN, parseTaskCommandReply } from "../data/subtask-actions";
+import { TASK_RETRY, TASK_RETRY_REJECTIONS } from "../data/subtask-retry";
 import { CONTINUE_IMPORT } from "./import-continuation";
 import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
 
@@ -66,8 +67,9 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
   // §5.2.3 and §5.2.4: closed replies, validated against the signed request (the exact thread or project it named).
   if (op === THREAD_DELETE) return parseThreadDeleteReply(body, thread);
   if (op === PROJECT_REMOVE) return parseProjectRemoveReply(body, project);
-  // §5.5, §8.1a, §8.8: closed replies naming the parent thread of the signed request.
+  // §5.5, §8.1a, §8.8: closed replies naming the parent thread of the signed request (a retry has reasons of its own).
   if (op === TASK_CANCEL || op === TASK_REOPEN) return parseTaskCommandReply(body, thread);
+  if (op === TASK_RETRY) return parseTaskCommandReply(body, thread, TASK_RETRY_REJECTIONS);
   if (op === PR_CHECKOUT) return parsePrCheckoutReply(body, thread, checkoutRefusalDetails);
   if (Object.hasOwn(body, "prCheckout")) throw new ProtocolError("invalid", "Unexpected PR checkout result");
   if (op === CONTINUE_IMPORT) {
