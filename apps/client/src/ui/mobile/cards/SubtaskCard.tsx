@@ -19,7 +19,7 @@ import { openMessageLink } from "../../links";
 import { approvalKey, createSubtaskModel, planModeLabels, SubtaskFileChangeBlock, subtaskLook } from "../../SubtaskCard";
 import { Caption, CardBadge, CardButton, CardField, LinkRow, PhoneCard } from "./kit";
 import { MobileWaitingQuestion } from "./QuestionCard";
-import { MobileSubtaskRetry } from "./SubtaskRetry";
+import { MobileSubtaskApprovalLink, MobileSubtaskRetry } from "./SubtaskRetry";
 
 /** What the thread page hands a card so it can leave for another page. Without it a card draws no "打开子会话" or "查看接单请求". */
 export interface MobileCardOptions {
@@ -354,6 +354,7 @@ export function MobileSubtaskCard(props: { item: () => SubtaskItem; store: Store
       </If>
 
       <MobileSubtaskRetry store={store} parent={m.controlParent} subtask={item} />
+      <MobileSubtaskApprovalLink store={store} parent={m.controlParent} subtask={item} />
 
       <If when={acts().length > 0 || (item().state === "done" && item().tests)}>
         <View ref={actsRowRef} onLayout={actsRowLayout} class="flex-row items-center gap-2">

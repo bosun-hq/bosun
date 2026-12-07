@@ -1,7 +1,7 @@
 // Discovery (BOS-203, protocol §11.5): each device publishes one encrypted, signed inventory record under the account
 // key; the relay keeps the latest per device without reading it. Plus the per-direction reachability shown in the UI.
 import { canonicalBytes, xchacha20poly1305Open, xchacha20poly1305Seal } from "@bosun/crypto";
-import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readRuntimeBilling, readRuntimeQuota, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
+import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceList } from "./device-list.ts";
 import { readInventoryRuntimeBilling, readInventoryRuntimeQuota } from "./discovery-extensions.ts";
@@ -34,6 +34,10 @@ export interface Inventory {
   taskOrchestrationV1?: true;
   /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
   taskUserRetry?: true;
+  /** §§8.4, 8.6: this machine admits subtasks under the subtask profiles its runtime rows advertise. */
+  taskProfileChildren?: true;
+  /** §11.5: the subtask profiles this machine's task policy accepts, per source. */
+  taskProfilePolicy?: TaskProfilePolicy;
   directLan?: DirectLanInventory;
   name: string;
   at: number;
@@ -152,6 +156,12 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (!isObj(inventory) || typeof inventory.name !== "string" || typeof inventory.at !== "number") throw new ProtocolError("invalid", "inventory needs name and at");
   if (author.role !== "machine" || inventory.taskOrchestrationV1 !== true) delete inventory.taskOrchestrationV1;
   if (author.role !== "machine" || inventory.taskUserRetry !== true) delete inventory.taskUserRetry;
+  if (author.role !== "machine" || inventory.taskProfileChildren !== true) delete inventory.taskProfileChildren;
+  if (inventory.taskProfilePolicy !== undefined) {
+    const policy = author.role === "machine" ? readTaskProfilePolicy(inventory.taskProfilePolicy) : undefined;
+    if (policy) inventory.taskProfilePolicy = policy;
+    else delete inventory.taskProfilePolicy;
+  }
   if (author.role !== "machine" || inventory.projectRemoval !== true) delete inventory.projectRemoval;
   if (author.role !== "machine" || inventory.prCheckoutRefusalDetails !== true) delete inventory.prCheckoutRefusalDetails;
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;

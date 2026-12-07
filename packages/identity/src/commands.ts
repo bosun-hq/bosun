@@ -24,7 +24,7 @@ export function parseCommandEnvelope(value: unknown): CommandEnvelope {
  */
 export function buildCommand(input: { list: DeviceList; from: DeviceIdentity; to: string; id: string; body: { op: string; [k: string]: unknown } }): CommandEnvelope {
   if (SENSITIVE_OPS.has(input.body.op) || createsScratch(input.body) || isClientTaskCancellation(input.body) ||
-      isCodexResetCreditReply(input.body)) input.list.requireOpen();
+      isCodexResetCreditReply(input.body) || recordsProfile(input.body)) input.list.requireOpen();
   const recipient = input.list.requireActive(input.to);
   const header = { v: 0 as const, t: "cmd" as const, to: input.to, from: input.from.device, id: input.id, nonce: b64u(randomBytes(24)) };
   const ct = sealBox(recipient.box, canonicalBytes({ ...input.body, ckpt: input.list.checkpoint() }));
@@ -45,6 +45,11 @@ export const SENSITIVE_OPS: ReadonlySet<string> = new Set([...CLIENT_ONLY_OPS, "
 
 function createsScratch(body: { op: string; [field: string]: unknown }): boolean {
   return body.op === "thread_create" && body.project === null;
+}
+
+/** A `thread_settings` that carries `profile` records an execution profile (§5.9), a sensitive operation (§11.2). */
+export function recordsProfile(body: { op: string; [field: string]: unknown }): boolean {
+  return body.op === "thread_settings" && Object.hasOwn(body, "profile");
 }
 
 function isCodexResetCreditReply(body: { op: string; [field: string]: unknown }): boolean {
@@ -87,6 +92,7 @@ export function openHistoricalClientCommand(raw: unknown, ctx: { list: DeviceLis
 export function authorizeCommand(opened: ReturnType<typeof authenticateCommand>, list: DeviceList): void {
   const { body, sender } = opened;
   const scratch = createsScratch(body);
+  const profile = recordsProfile(body);
   const clientCancel = isClientTaskCancellation(body);
   const resetCreditReply = isCodexResetCreditReply(body);
   if (body.op === "task_cancel" && sender.role === "client" && !clientCancel) {
@@ -95,7 +101,7 @@ export function authorizeCommand(opened: ReturnType<typeof authenticateCommand>,
   if (scratch || clientCancel || CLIENT_ONLY_OPS.has(body.op)) list.approver(sender.device);
   if (resetCreditReply) list.requireActive(sender.device, "machine");
   // A fork or an unverifiable checkpoint pauses the op: `fork` (guard frozen) or `list_behind` (fetch, extend, retry).
-  if (scratch || clientCancel || resetCreditReply || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
+  if (scratch || clientCancel || resetCreditReply || profile || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
 }
 
 export function openCommand(raw: unknown, ctx: { list: DeviceList; me: DeviceIdentity }) {

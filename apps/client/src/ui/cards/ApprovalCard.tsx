@@ -37,7 +37,7 @@ import {
   sending, dwell,
 } from "./approvalChoices";
 import {
-  allowItemText, allowTriggerLabel, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, hiddenCue, PREVIEW_CHARS, summaryOf, wholeSummary,
+  allowItemText, allowTriggerLabel, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, hiddenCue, PREVIEW_CHARS, profileApprovalView, summaryOf, wholeSummary,
 } from "./approvalView";
 import { approvalQueue, noteArrival, showApproval } from "./approvalQueue";
 import { ApprovalCommand } from "./ApprovalCommand";
@@ -50,6 +50,8 @@ import { decisionGuard } from "../decisionGuard";
 import { approvalGuardKey, reviewedFrame } from "./reviewedFrame";
 import { BusyRing, ChoiceButton, Kbd, Origin, RawData, ShieldGlyph } from "./parts";
 import { cardFocus } from "../waitingWalk";
+import type { SourceApprovalView } from "../../data/native-profiles";
+import { imeComposing } from "../ime";
 
 export { offeredScopes };
 
@@ -477,6 +479,28 @@ function ApprovalToolBody(props: { id: () => string; item: () => ApprovalItem; s
   );
 }
 
+/** A spawn approval that names an execution profile: where it runs, what the profile means, that it is once only, and what the
+ * target machine is expected to do; or, for a profile this client cannot show, why it cannot be approved here. */
+function ApprovalProfileBody(props: { id: () => string; shown: () => { view?: SourceApprovalView; blocked?: string } }) {
+  return (
+    <If when={props.shown().view} else={
+      <Text testID={`approval-profile-blocked:${props.id()}`} class="text-xs leading-5 text-warning-fg">{props.shown().blocked ?? ""}</Text>
+    }>
+      {(view) => (
+        <View testID={`approval-profile:${props.id()}`} class="gap-2 rounded-[10px] bg-fill-weak px-3 py-2.5">
+          <Text class="text-sm font-semibold text-title">{view().title}</Text>
+          <Each of={view().targets}>{(line) => <Text class="text-[13px] leading-5 text-body">{line()}</Text>}</Each>
+          <View class="gap-1">
+            <Each of={view().statement}>{(line) => <Text class="text-xs leading-5 text-description">{`· ${line()}`}</Text>}</Each>
+          </View>
+          <Text testID={`approval-profile-once:${props.id()}`} class="text-xs leading-5 text-subtitle">{view().once}</Text>
+          <Each of={view().expectations}>{(line) => <Text class="text-xs leading-5 text-subtitle">{line()}</Text>}</Each>
+        </View>
+      )}
+    </If>
+  );
+}
+
 function ApprovalRememberBox(props: {
   id: () => string;
   item: () => ApprovalItem;
@@ -662,6 +686,7 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
   // pattern for assistive technology; the card only mirrors whether it is open (so a key or a fold can close it).
   const fullAccessOpen = signal(false);
   const where = () => approvalWhere(s, props.item());
+  const profileView = () => profileApprovalView(s, props.item());
   const project = () => approvalProject(s, props.item());
   const result = () => approvalResult(s, props.item());
 
@@ -708,6 +733,9 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
         <If when={type() === "tool" ? props.item().tool : undefined}>
           {(tool) => <ApprovalToolBody id={id} item={props.item} store={s} tool={tool} />}
         </If>
+        <If when={profileView()}>
+          {(shown) => <ApprovalProfileBody id={id} shown={shown} />}
+        </If>
 
         <If
           when={!historical()}
@@ -716,11 +744,17 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
           }
         >
           <View ref={reviewed.rowRef} onLayout={reviewed.onLayout} class="flex-row flex-wrap items-center gap-2">
-            <ChoiceButton ref={(ref) => { primary = ref ?? undefined; }} testID={`approve:${id()}`} variant="primary" label="批准一次" locked={locked() || commandLocked()} busy={choice() === "approve"}
-              hint={hint("⏎")} {...track("approve")} press={press("approve", () => {
-                if (!locked() && !commandLocked()) void approveOnce(s, props.item(), reviewed.get());
-              })} />
-            <AllowMoreMenu item={props.item} store={s} locked={locked} track={track("menu")} onOpenFullAccess={() => fullAccessOpen.set(true)} />
+            {/* A card that names a profile this client cannot show has no approve control at all; one it can show is approved once,
+                with that profile, and remembers nothing. */}
+            <If when={!profileView()?.blocked}>
+              <ChoiceButton ref={(ref) => { primary = ref ?? undefined; }} testID={`approve:${id()}`} variant="primary" label={profileView()?.view?.approve ?? "批准一次"} locked={locked() || commandLocked()} busy={choice() === "approve"}
+                hint={hint("⏎")} {...track("approve")} press={press("approve", () => {
+                  if (!locked() && !commandLocked() && !(props.item().profile && imeComposing())) void approveOnce(s, props.item(), reviewed.get());
+                })} />
+            </If>
+            <If when={!props.item().profile}>
+              <AllowMoreMenu item={props.item} store={s} locked={locked} track={track("menu")} onOpenFullAccess={() => fullAccessOpen.set(true)} />
+            </If>
             <If when={reject() === "decline"}>
               <ChoiceButton testID={`decline:${id()}`} variant="secondary" label="拒绝" locked={locked()} busy={choice() === "decline"}
                 hint={hint("⌫ Esc")} {...track("decline")} press={press("decline", () => { if (!locked()) void rejectApproval(s, props.item(), reviewed.get()); }, { narrow: true })} />

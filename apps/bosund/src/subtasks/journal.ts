@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
-import { normalizePermissionMode } from "@bosun/protocol";
+import { normalizePermissionMode, type ProfileId } from "@bosun/protocol";
 import { syncSchemaVersion } from "../eventlog.ts";
+import { profilesEnforced } from "../profile-enforcement.ts";
 import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
 import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
@@ -41,6 +42,11 @@ export interface Spawn extends AttemptId, TaskOrchestrationSpawn {
   attachments: readonly AttachmentMeta[];
   childKey: { thread: string; nonce: string; key: string; secret: string };
   notAfter: number;
+  /**
+   * The subtask profile the child runs under (§§8.4, 8.6). A journal spawn with a profile keeps orchestration version 1;
+   * only its wire form says version 2.
+   */
+  profile?: ProfileId;
 }
 
 export interface TaskAck extends AttemptId, TaskOrchestrationAck {
@@ -122,6 +128,10 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   automaticRetry?: true;
   /** Started by a signed user retry of `from`; its spawn is the write-once row in `subtask_user_retry`. */
   userRetry?: { from: string };
+  /** The subtask profile this attempt runs under. It is sent only with a source authorization for the exact spawn. */
+  profile?: ProfileId;
+  /** Fixed when the attempt first waits for its source consent; it then ends `not_started` unless sent before. */
+  approvalDeadline?: number;
   since: number;
   requestedAt: number;
   current: boolean;
@@ -139,6 +149,8 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
 export interface TargetAttempt extends AttemptId {
   parent: string;
   state: TaskState;
+  /** The subtask profile the spawn named; kept after the spawn is dropped at settlement. */
+  profile?: ProfileId;
   spawn?: Spawn;
   spawnDigest?: string;
   isolated?: { base?: string };
@@ -153,7 +165,8 @@ export interface TargetAttempt extends AttemptId {
   effectiveMode?: BosunMode;
   policyOffer?: Extract<IncomingTaskRequest, { status: "pending" }>;
   policyDirectory?: string;
-  policyApproval?: { revision: number; directory: string | null; client: string };
+  /** An accept-once decision. For a profile request it also names the profile and the exact spawn it accepted. */
+  policyApproval?: { revision: number; directory: string | null; client: string; profile?: ProfileId; spawnDigest?: string };
   startClaim?: string;
   /** Undefined for reservations written before the handoff fence was introduced. */
   startHandoff?: boolean;
@@ -274,6 +287,34 @@ CREATE TABLE IF NOT EXISTS subtask_task_counter (
 ) STRICT;
 `;
 
+/**
+ * Profile state of subtasks, kept only by a writer that enforces profiles. `subtask_profile_authorization` is the source
+ * consent for one attempt: the profile and the digest of the exact spawn a client signed for. `subtask_profile_migration`
+ * marks the one-time handling of child state written before profiles existed.
+ */
+const PROFILE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS subtask_profile_authorization (
+  attempt TEXT PRIMARY KEY, task TEXT NOT NULL, profile TEXT NOT NULL, digest TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('approval', 'user_retry')), client TEXT NOT NULL, at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_profile_migration (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1), at INTEGER NOT NULL
+) STRICT;
+`;
+
+/** The source consent for one profile attempt (§8.4). */
+export interface ProfileAuthorization {
+  attempt: string;
+  task: string;
+  profile: ProfileId;
+  /** `profileSpawnDigest` of the spawn the client signed for. */
+  digest: string;
+  source: "approval" | "user_retry";
+  /** The client device whose signature authorized it. */
+  client: string;
+  at: number;
+}
+
 /** The approved spawn of a user-retried attempt, written once when the retry is admitted. */
 export interface UserRetrySnapshot {
   attempt: string;
@@ -307,6 +348,15 @@ type UserRetryRow = {
   attempt: string; task: string; from_attempt: string; command: string; ceiling: string; action: string;
   model_source: string; spawn: string; digest: string; sender: string; signed_id: string; at: number;
 };
+
+/**
+ * The digest a source authorization binds (§8.4): every field of the spawn except its expiry, which the writer sets when
+ * it creates or restages the attempt. Text, mode, target, runtime, profile, model and child key are all covered.
+ */
+export function profileSpawnDigest(spawn: Spawn | Omit<Spawn, "notAfter">): string {
+  const { notAfter: _expiry, ...intent } = spawn as Spawn;
+  return commandDigest(intent);
+}
 
 export function taskOutcomeDigest(outcome: TaskAck | undefined): string {
   if (!outcome) return commandDigest({});
@@ -349,8 +399,14 @@ export class SubtaskJournal {
   private readonly peerListeners = new Set<(message: PeerMessage) => void>();
   private notifyQueued = false;
 
+  /** Present while this writer enforces profiles: the subtask profile tables and the version-8 fence exist. */
+  readonly profiles: boolean;
+
   constructor(private readonly db: Database) {
     db.run(SCHEMA);
+    this.profiles = profilesEnforced() &&
+      !!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_profile_fence'").get();
+    if (this.profiles) db.run(PROFILE_SCHEMA);
     this.atomic(() => {
       const columns = db.query<{ name: string }, []>("PRAGMA table_info(subtask_result_claim)").all();
       if (!columns.some(column => column.name === "state")) {
@@ -369,6 +425,11 @@ export class SubtaskJournal {
       db.run("DELETE FROM subtask_user_retry WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_user_retry_fence WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_task_counter WHERE task NOT IN (SELECT task FROM subtask_parent)");
+      if (this.profiles) {
+        db.run("DELETE FROM native_profile_fence WHERE kind = 'parent' AND key NOT IN (SELECT attempt FROM subtask_parent)");
+        db.run("DELETE FROM native_profile_fence WHERE kind = 'target' AND key NOT IN (SELECT attempt FROM subtask_target)");
+        db.run("DELETE FROM subtask_profile_authorization WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+      }
       syncSchemaVersion(db);
     });
     // #152 stored only the attempt and child thread in pending interrupts.
@@ -461,6 +522,7 @@ export class SubtaskJournal {
         : this.db.query("DELETE FROM subtask_user_retry_fence WHERE attempt = ?").run(row.attempt).changes;
       if (changed) syncSchemaVersion(this.db);
     }
+    if (this.profiles) this.fenceParent(row);
     if (this.parentListeners.size && !this.notifyQueued) {
       this.notifyQueued = true;
       // Re-read only after SQLite has committed (or rolled back) the enclosing transaction.
@@ -484,6 +546,59 @@ export class SubtaskJournal {
       INSERT INTO subtask_target VALUES (?, ?)
       ON CONFLICT(attempt) DO UPDATE SET body = excluded.body
     `).run(row.attempt, JSON.stringify(row));
+    if (this.profiles) {
+      // An unlaunched profile attempt holds version 8 until its handoff is durable or it settles: an older writer would
+      // launch it without the profile checks.
+      const unlaunched = !!row.profile && (row.state === "pending_policy" || row.state === "requested" ||
+        (row.state === "accepted" && row.startHandoff !== true));
+      this.fence("target", row.attempt, unlaunched);
+    }
+  }
+
+  /**
+   * An unsent current profile attempt holds version 8: an older writer would send it without its source consent, or as
+   * version 1. A committed version-2 outbox entry (`requested`) releases it, as does any settlement.
+   */
+  private fenceParent(row: ParentAttempt): void {
+    const unsent = row.state === "blocked" || row.state === "blocked_failed" || row.state === "queued";
+    this.fence("parent", row.attempt, !!row.profile && row.current && unsent);
+    const authorization = this.profileAuthorization(row.attempt);
+    if (!authorization) return;
+    // Consent belongs to one attempt and one intent. It ends with the attempt and with any change to what it covers.
+    const intent = unsent && !row.userRetry ? row.staged?.spawn ?? row.pendingSpawn : undefined;
+    if (!row.current || ["not_started", "declined", "done", "failed", "cancelled"].includes(row.state) ||
+        (intent && (intent.profile !== authorization.profile || profileSpawnDigest(intent) !== authorization.digest))) {
+      this.db.query("DELETE FROM subtask_profile_authorization WHERE attempt = ?").run(row.attempt);
+    }
+  }
+
+  private fence(kind: "parent" | "target", key: string, on: boolean): void {
+    const changed = on
+      ? this.db.query("INSERT OR IGNORE INTO native_profile_fence (kind, key) VALUES (?, ?)").run(kind, key).changes
+      : this.db.query("DELETE FROM native_profile_fence WHERE kind = ? AND key = ?").run(kind, key).changes;
+    if (changed) syncSchemaVersion(this.db);
+  }
+
+  profileAuthorization(attempt: string): ProfileAuthorization | null {
+    if (!this.profiles) return null;
+    const row = this.db.query<{ attempt: string; task: string; profile: ProfileId; digest: string; source: ProfileAuthorization["source"];
+      client: string; at: number }, [string]>("SELECT * FROM subtask_profile_authorization WHERE attempt = ?").get(attempt);
+    return row && { attempt: row.attempt, task: row.task, profile: row.profile, digest: row.digest, source: row.source,
+      client: row.client, at: row.at };
+  }
+
+  /** Record the source consent for one attempt. A second consent for the same attempt replaces the first. */
+  putProfileAuthorization(record: ProfileAuthorization): void {
+    if (!this.profiles) throw new Error("profile authorization needs a profile-enforcing writer");
+    this.db.query("INSERT OR REPLACE INTO subtask_profile_authorization VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      record.attempt, record.task, record.profile, record.digest, record.source, record.client, record.at);
+  }
+
+  /** Whether the one-time handling of pre-profile child state already ran; `mark` records that it did. */
+  profileMigration(mark?: number): boolean {
+    if (!this.profiles) return true;
+    if (mark !== undefined) this.db.query("INSERT OR IGNORE INTO subtask_profile_migration VALUES (1, ?)").run(mark);
+    return !!this.db.query("SELECT 1 FROM subtask_profile_migration").get();
   }
 
   reference(attempt: string, ref: string): ReferenceRecord | null {

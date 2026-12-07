@@ -580,3 +580,15 @@ test("dark mode draws the bar and the sheets", async () => {
   await app.waitFor("id:model-level-two");
   expect(text(app)).toContain("选择模型");
 });
+
+test("a new runtime epoch closes the phone's DSH switch confirmation without sending", async () => {
+  const app = await start({ dsh: "offered", epochChange: "1" });
+  await openSheet(app);
+  await app.press("id:model-current");
+  await app.press("id:model-option:dsh-1");
+  await app.waitFor("id:model-switch-profile");
+  await app.keyboard.press("alt+v");
+  await app.waitFor("id:model-level-two");
+  expect(app.shows("id:model-switch-profile")).toBe(false);
+  expect(calls(app, "switch")).toEqual([]);
+});

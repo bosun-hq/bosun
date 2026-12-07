@@ -156,7 +156,7 @@ export const canSaveName = (input: string, current: string): boolean => {
 // ---- Confirmation ---------------------------------------------------------------------------------------------------
 
 /** The revision of the settings an edit changes, or undefined when the machine reports none. */
-export type EditKey = "rename" | "decision" | "mode" | "projects" | "terminal" | `peer:${string}`;
+export type EditKey = "rename" | "decision" | "mode" | "projects" | "terminal" | `peer:${string}` | `profiles:${string}`;
 
 export function revisionOf(machine: Pick<Machine, "machineSettings" | "terminalPolicy">, key: EditKey): number | undefined {
   if (key === "rename") return machine.machineSettings?.labelRevision;

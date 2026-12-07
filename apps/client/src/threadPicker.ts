@@ -3,7 +3,8 @@
 // possible. Pure and nsh-free: the desktop's `Composer` / `ModelPicker`, the phone's composer and the phone's one model sheet (new
 // thread and open thread) all read this, so the rules exist once. The choice rules themselves stay in `models.ts`.
 import type { Machine, Runtime } from "./data/types";
-import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
+import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, withProfileOffers, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
+import { switchProfile, type SwitchProfile } from "./data/native-profiles";
 
 /** "Claude Code" → "Claude": the boards name a runtime by its product, not by its binary. */
 export const runtimeShort = (runtime: string): string => runtime === "Claude Code" ? "Claude" : runtime;
@@ -25,6 +26,9 @@ export type ThreadPickerInput = {
   discoveryPending?: boolean;
   /** The runtime and model the thread's location reports: the fallback while its settings are not known. */
   location: { runtime: Runtime; model?: string };
+  /** The thread's title, for the consent a switch to a profile runtime shows. */
+  thread?: string;
+  contextKey?: string;
   /** The thread's writer settings: what runs now, and what an acknowledged change applies from the next turn. */
   settings: { value?: ModelChoice | undefined; nextTurn?: ModelChoice | undefined };
   /** A turn is running (the store's `generating`). */
@@ -60,6 +64,11 @@ export type ThreadPicker = {
   confirmsRuntime: boolean;
   /** The machine's name, for texts and for a pending confirmation's identity. */
   machineName: string;
+  /** The writer's verified inventory, for what a switch to a profile runtime asks (absent in a new thread). */
+  machine?: Machine | null;
+  /** The thread's title, for that consent. */
+  thread?: string;
+  contextKey?: string;
 };
 
 /** The one sentence for a change the machine cannot take now: what is not possible, and that messages still go. */
@@ -76,7 +85,9 @@ export function threadPicker(input: ThreadPickerInput): ThreadPicker {
   const possible = runtimeSwitchGate.enabled && interactive && others.length > 0;
   const runtimeSwitch = possible && !!input.canSwitchRuntime;
   const switchReason = !possible || runtimeSwitch ? null : input.switchPending ? SWITCH_PENDING_REASON : input.switchBusy ? SWITCH_BUSY_REASON : null;
-  const catalogs = runtimeCatalogs(machine, runtimeSwitch ? [input.location.runtime, ...others] : [input.location.runtime], input.discoveryPending);
+  // Another runtime that runs only under a profile is offered only where the writer advertises that profile; the thread's own stays.
+  const catalogs = withProfileOffers(runtimeCatalogs(machine, runtimeSwitch ? [input.location.runtime, ...others] : [input.location.runtime], input.discoveryPending),
+    machine, input.location.runtime);
   const value = input.settings.value ?? { runtime: input.location.runtime, model: input.location.model };
   // Thread settings describe the writer's actual selection, even if the catalog has changed.
   const threadChoice = (choice: ModelChoice) => choice.effort !== undefined ? choice : withDefaultEffort(catalogs, choice, true);
@@ -84,7 +95,8 @@ export function threadPicker(input: ThreadPickerInput): ThreadPicker {
   const shown = threadChoice(input.settings.nextTurn ?? value);
   return { catalogs, loading: modelCatalogLoading(machine, input.discoveryPending ?? false),
     current, shown, nextTurn: input.settings.nextTurn, running: input.running, interactive, reason, runtimeSwitch,
-    switchReason, confirmsRuntime: true, machineName };
+    switchReason, confirmsRuntime: true, machineName, machine: machine ?? null, ...(input.thread !== undefined && { thread: input.thread }),
+    ...(input.contextKey !== undefined && { contextKey: input.contextKey }) };
 }
 
 /** The picker of a thread that does not exist yet: the machine's catalogs and the remembered choice. Every runtime of the project is
@@ -131,6 +143,7 @@ export type SwitchConfirmation = {
   choice: ModelChoice;
   /** The runtime the thread has now: a confirmation is stale once it is another. */
   from: Runtime;
+  contextKey?: string;
   machine: string;
   title: string;
   body: string;
@@ -138,6 +151,9 @@ export type SwitchConfirmation = {
   newModel: string;
   /** The new model's name alone. */
   newName: string;
+  /** A switch to a runtime that runs only under a profile: the consent sheet and the profile its confirm signs, or why it cannot be
+   * confirmed now. */
+  profile?: SwitchProfile;
 };
 
 /** The confirmation's title and sentence for a switch to `runtime`: the desktop's dialog and the phone's level 3 say the same, and only what
@@ -155,16 +171,32 @@ export const switchCopy = (runtime: string) => ({
 export function switchConfirmation(picker: ThreadPicker, choice: ModelChoice): SwitchConfirmation {
   return {
     choice, from: picker.current.runtime, machine: picker.machineName,
+    ...(picker.contextKey !== undefined && { contextKey: picker.contextKey }),
     ...switchCopy(choice.runtime),
     newModel: choiceLabel(choice, picker.catalogs, " · "),
     newName: choiceParts(choice, picker.catalogs).name,
+    ...profileOf(picker, choice),
   };
+}
+
+/** The consent a switch to `choice` shows, read from the picker's own machine and thread. */
+function profileOf(picker: ThreadPicker, choice: ModelChoice): { profile?: SwitchProfile } {
+  const profile = switchProfile(picker.machine, choice.runtime, picker.thread ?? "这个线程", picker.current.runtime);
+  return profile ? { profile } : {};
+}
+
+/** The profile a confirmed switch signs: undefined for a runtime that needs none; it throws for one that cannot be confirmed now. */
+export function confirmedProfile(confirmation: SwitchConfirmation) {
+  const profile = confirmation.profile;
+  if (!profile) return undefined;
+  if ("blocked" in profile) throw new Error(profile.blocked);
+  return profile.profile;
 }
 
 /** A confirmation still holds when the machine, the runtime the thread has and the catalogs still allow its choice: it is never
  * applied against a target or a model catalog that changed while it was open. */
 export function confirmationValid(confirmation: SwitchConfirmation, picker: ThreadPicker): boolean {
-  return confirmation.machine === picker.machineName && confirmation.from === picker.current.runtime
+  return confirmation.contextKey === picker.contextKey && confirmation.machine === picker.machineName && confirmation.from === picker.current.runtime
     && decideSelection(picker, confirmation.choice).kind === "confirm";
 }
 

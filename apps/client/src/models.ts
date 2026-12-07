@@ -2,6 +2,7 @@
 // these types are never serialized as commands or treated as a server capability.
 import type { Machine, Runtime } from "./data/types";
 import { runtimeNames } from "./data/runtime-labels";
+import { profileOffer, runtimeWireId } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
 export type ModelOption = {
@@ -176,4 +177,19 @@ export function choiceParts(choice: ModelChoice, catalogs: ModelCatalog[], prese
   const effort = model?.efforts?.find(e => e.id === choice.effort)?.label ??
     (preserveEffort && choice.effort ? effortLabel(choice.effort) : undefined);
   return { name: model?.name ?? choice.model ?? `${choice.runtime} 默认模型`, ...(effort ? { effort } : {}) };
+}
+
+/**
+ * The catalogs with every runtime that runs only under an execution profile checked against the writer's verified inventory (§5.3):
+ * one whose profile the writer does not advertise stays listed, disabled, with the one line that says why. `keep` is the thread's own
+ * runtime, which stays as it is (its marker says what its profile state is).
+ */
+export function withProfileOffers(catalogs: ModelCatalog[], machine: Machine | null | undefined, keep?: Runtime): ModelCatalog[] {
+  if (!machine) return catalogs;
+  return catalogs.map(catalog => {
+    // The thread's own runtime keeps its state; a runtime that is already unusable keeps its own reason.
+    if (catalog.runtime === keep || catalog.disabled) return catalog;
+    const offer = profileOffer(machine, runtimeWireId(catalog.runtime));
+    return offer && !offer.offered ? { ...catalog, disabled: true, unavailable: offer.reason } : catalog;
+  });
 }

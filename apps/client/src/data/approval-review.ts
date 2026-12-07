@@ -15,6 +15,8 @@ export type ReviewApprovalItem = ApprovalItem & { subagent?: string };
 export function reviewEligible(item: ReviewApprovalItem): boolean {
   if (item.state !== "pending") return false;
   if (!item.request || !item.approvalBind) return false;
+  // A request that names an execution profile is consented to on its own card only.
+  if ((item as { profile?: unknown }).profile) return false;
   if (item.offeredScopes && !item.offeredScopes.includes("once")) return false;
   const recordType = item.recordType ?? item.type ?? "command";
   if (EXCLUDED_RECORD_TYPES.has(recordType)) return false;

@@ -17,6 +17,7 @@ import { setGitHubOpener } from "../github-opener";
 import type { SettingsAccount } from "../settings/AccountPage";
 import { attachApprovals } from "./account/Approve";
 import { MobileSubtaskRetrySheet } from "./cards/SubtaskRetry";
+import { MobileProfileSheet } from "./ProfileSheet";
 import type { MobileEnv } from "./env";
 import { MobileTabBar, type TabSpec } from "./kit";
 import { createMobileNav, type MobileTab } from "./nav";
@@ -129,6 +130,7 @@ export function MobileShell(props: {
       </NavStack>
       <If when={nav.sheet()}>{(current) => sheetScreen(current(), env)}</If>
       <If when={store.taskRetryRequest()}><MobileSubtaskRetrySheet store={store} /></If>
+      <If when={store.profileExplainer()}><MobileProfileSheet store={store} /></If>
     </View>
   );
 }

@@ -7,6 +7,7 @@ import { formatNetworkEndpoint } from "../../data/network-approval";
 import type { ApprovalScope } from "../../data/permissions";
 import type { AllowScope, ApprovalItem } from "../../data/types";
 import type { Store } from "../../store";
+import { approvalProfileBlocked, sourceApprovalView, type SourceApprovalView } from "../../data/native-profiles";
 
 /** The iPhone card's rows (ui/mobile/cards); the desktop card uses `allowItemText` below. */
 export const scopeText: Record<AllowScope, { title: (item: ApprovalItem) => string; note: string }> = {
@@ -236,4 +237,23 @@ export async function revokeApproval(store: Store, item: ApprovalItem): Promise<
     await store.source.commandActions!.revokeRememberedApproval!(location.machineId, rule);
     store.setCard(item.id, { revoked: true, revokeFailed: false });
   } catch { store.setCard(item.id, { revokeFailed: true }); }
+}
+
+/**
+ * What a spawn approval that names an execution profile says, from the card's own bound action and the verified directory:
+ * where each task runs (names, never ids), what the profile means, that it is once only, and what each target machine is
+ * expected to do in addition. `blocked` replaces it all when the card cannot be approved here.
+ */
+export function profileApprovalView(store: Store, item: ApprovalItem): { view?: SourceApprovalView; blocked?: string } | undefined {
+  const profile = item.profile;
+  if (!profile) return undefined;
+  if (profile.state !== "bound") return { blocked: approvalProfileBlocked[profile.state] };
+  const source = store.summary()?.location.machineId ?? "";
+  return { view: sourceApprovalView(profile, {
+    machine: (id) => store.machineLabel(id),
+    project: (machine, project) =>
+      store.registeredProjects().find((entry) => entry.machineId === machine && entry.id === project)?.name.trim() || "未命名项目",
+    source,
+    target: (id) => store.machine(id) ?? undefined,
+  }) };
 }

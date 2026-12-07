@@ -146,6 +146,8 @@ export interface StartRunInput {
   account?: string | null;
   /** Recheck dispatch authority after any native preflight and before sending the turn. */
   canDispatch?(): boolean | "unavailable";
+  /** A profile refusal evaluated after native preflight, immediately before submitting the turn. */
+  profileFailure?(): Failure | undefined;
   /** A local transcript excerpt for recovery after a definitively missing ordinary session. */
   recoveredContext?: string;
   requireNativeReceipt?: boolean;

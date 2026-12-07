@@ -1,11 +1,12 @@
 import type { StoredTaskPolicy, StoredTaskPolicyRule } from "./journal.ts";
-import type { MachineTaskPolicy, MachineTaskPolicyPatch } from "@bosun/protocol";
+import type { MachineTaskPolicy, MachineTaskPolicyPatch, TaskProfilePolicy } from "@bosun/protocol";
 import { type DeviceList, isKeyId, subtaskKey } from "@bosun/identity";
 import { canonicalize } from "@bosun/crypto";
 import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest, normalizePermissionMode, parseLimit, ProtocolError, TASK_POLICY_CLIENT_OPS,
   parseTaskAckOrchestration, parseTaskClientCommand, parseTaskSpawnOrchestration, makeTaskOutputData, retryActionDigest, TASK_USER_RETRY_LIMIT,
   type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary,
-  type RetryAction, type TaskRetry, type TaskRetryCommand } from "@bosun/protocol";
+  type RetryAction, type RetryActionV2, type TaskRetry, type TaskRetryCommand,
+  isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId } from "@bosun/protocol";
 import { RefError } from "../refs/index.ts";
 import { parseTaskReferences } from "../refs/task-references.ts";
 import { cutUtf8 } from "../writer.ts";
@@ -34,12 +35,29 @@ import {
   type TaskDeliverySession,
   type TerminalState,
   SubtaskJournal,
+  profileSpawnDigest,
   taskOutcomeDigest,
 } from "./journal.ts";
+import { PROFILE_APPROVAL_WAIT, receivedSpawn, targetProfileConsent, withoutProfiles } from "./profile-children.ts";
 
 export { SubtaskJournal } from "./journal.ts";
 export { RetryInvariantError, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
-export type { AttemptId, ChildAnswer, ChildLaunch, ChildRun, Effect, ParentAttempt, PeerMessage, ResultClaim, Spawn, TaskAck } from "./journal.ts";
+export type { AttemptId, ChildAnswer, ChildLaunch, ChildRun, Effect, ParentAttempt, PeerMessage, ProfileAuthorization, ResultClaim, Spawn, TaskAck } from "./journal.ts";
+export { profileSpawnDigest } from "./journal.ts";
+
+/**
+ * A client's signed consent to send one profile attempt (§8.4): the source authorization is written in the same
+ * transaction as the attempt or its sealed outbox entry, bound to the attempt, its profile and the exact spawn.
+ */
+export interface ProfileConsent {
+  /** The client device whose signature approved the spawn. */
+  client: string;
+  /** `profileSpawnDigest` of the spawn the client approved. */
+  digest: string;
+}
+
+/** The card's `retry` field. An attempt that runs under a subtask profile publishes the version-2 action. */
+export type CardRetry = Omit<TaskRetry, "action"> & { action: RetryAction | RetryActionV2 };
 
 const DAY = 24 * 60 * 60 * 1_000;
 const MAX_AGE = 7 * DAY;
@@ -90,7 +108,7 @@ const TERMINAL: ReadonlySet<string> = new Set(["not_started", "declined", "done"
 const ACTIVE: ReadonlySet<string> = new Set(["running", "waiting_input", "waiting_approval"]);
 const OUTBOUND_REFUSALS = new Set([
   "invalid", "invalid_ref", "too_large", "declined", "denied", "fork", "revoked_device",
-  "not_found", "wrong_account", "runtime_unavailable",
+  "not_found", "wrong_account", "runtime_unavailable", "unsupported_target",
 ]);
 const ACK_STATE: ReadonlySet<string> = new Set(["accepted", "pending_policy", "paused", ...TERMINAL, ...ACTIVE]);
 const isActive = (state: string): state is ActiveState => ACTIVE.has(state);
@@ -145,7 +163,7 @@ export type TaskCommandResult =
 /** A user retry checked in full before its first mutation (§8.8). */
 interface PreparedRetry {
   old: ParentAttempt;
-  action: RetryAction;
+  action: RetryAction | RetryActionV2;
   spawn: Spawn;
   commandId: string;
   delegation: Delegation;
@@ -200,13 +218,13 @@ function hasBytes(value: unknown, bytes: number): boolean {
   try { return fromB64u(value).length === bytes; } catch { return false; }
 }
 
-function validSpawn(body: Record<string, unknown>): body is Record<string, unknown> & Spawn {
+function validSpawn(body: Record<string, unknown>, profiles = false): body is Record<string, unknown> & Spawn {
   const key = body.childKey;
   return validPair(body) && validId(body.parentThread) && validId(body.parentRun) && validId(body.target) &&
     (body.workspace === undefined || body.workspace === "shared" || body.workspace === "worktree") &&
     (body.base === undefined || (body.workspace === "worktree" && typeof body.base === "string" &&
       body.base.length > 0 && body.base.length <= 1024 && !body.base.includes("\0"))) &&
-    validId(body.runtime) && validId(body.project) && (body.orchestrationVersion === 1
+    validId(body.runtime) && validId(body.project) && (body.orchestrationVersion === 1 || profiles && body.orchestrationVersion === 2
       ? typeof body.mode === "string" && normalizePermissionMode(body.mode) === body.mode
       : MODES.some(mode => body.mode === mode)) &&
     typeof body.notAfter === "number" && Number.isSafeInteger(body.notAfter) && body.notAfter >= 0 &&
@@ -278,6 +296,8 @@ export class Subtasks {
   ) {}
 
   parent(task: string): ParentAttempt | null { return this.journal.current(task); }
+  /** This writer enforces native execution profiles: it sends, receives and fences profile attempts. */
+  private get profiles(): boolean { return this.journal.profiles; }
   get localMachine(): string { return this.machine; }
   isLocalTarget(target: string): boolean { return target === this.machine; }
 
@@ -296,6 +316,8 @@ export class Subtasks {
   }
 
   private enqueue(row: ParentAttempt): void {
+    // A place in the queue is an approved send: a profile attempt takes one only with its source consent.
+    if (row.profile !== undefined) this.requireProfileAuthorization(row, this.profileIntent(row));
     row.queueSequence ??= this.journal.nextQueueSequence();
     row.queueApproved = true;
     const size = this.queued(row.parentThread).length;
@@ -315,6 +337,9 @@ export class Subtasks {
   private dispatch(row: ParentAttempt, spawn: Spawn, dependencies: StagedSpawn["dependencies"], sealed?: SealedSpawn): void {
     if (row.userRetry) this.requireRetrySpawn(row, spawn);
     else if (sealed) throw new RetryInvariantError();
+    // The sealing boundary: a profile spawn is sealed only with a matching source authorization.
+    if (row.profile !== undefined || spawn.profile !== undefined) this.requireProfileAuthorization(row, spawn);
+    delete row.approvalDeadline;
     this.outbound?.stage(spawn, row.spawnCommand, sealed);
     this.setParentState(row, "requested");
     row.requestedAt = this.now();
@@ -384,7 +409,8 @@ export class Subtasks {
 
   advanceAutomaticRetries(): void {
     for (const row of this.journal.parents()) {
-      if (!row.current || !row.automaticRetry || !row.staged || row.queueApproved ||
+      // A profile attempt never reuses the consent of the attempt it retries: it waits for a new one.
+      if (!row.current || !row.automaticRetry || !row.staged || row.queueApproved || row.profile !== undefined ||
           row.delegation?.callerMode !== "full_access" || (this.outbound?.revalidate && this.outbound.revalidate(row) !== true)) continue;
       try { this.dispatchStaged(row.attempt, row.staged.digest); }
       catch (error) {
@@ -405,12 +431,45 @@ export class Subtasks {
   }
 
   spawn(input: Omit<Spawn, "notAfter">, commandId: string,
-    dependencies?: Omit<Delegation, "input" | "number">,
+    dependencies?: Omit<Delegation, "input" | "number">, consent?: ProfileConsent,
   ): ParentAttempt {
     return this.journal.atomic(() => {
       if (this.journal.current(input.task)) invalid("task exists");
+      if (consent) this.authorizeProfile(input, consent);
       return this.createParent(input, commandId, dependencies && this.delegation(input, 1, dependencies));
     });
+  }
+
+  /**
+   * Record a client's signed consent for one profile attempt (§8.4). Call it inside the transaction that creates the
+   * attempt or seals its spawn: `spawn`, `spawnBatch`, `reassign` and `dispatchStaged` take the consent for this. The
+   * consent must name the spawn's exact profile and digest; it is invalidated by any later change to that spawn.
+   */
+  authorizeProfile(spawn: Omit<Spawn, "notAfter">, consent: ProfileConsent, source: "approval" | "user_retry" = "approval"): void {
+    requirePair(spawn);
+    if (!this.profiles || spawn.profile === undefined || !validId(consent.client)) invalid("no profile to authorize");
+    if (consent.digest !== profileSpawnDigest(spawn)) throw new ProtocolError("bind_mismatch", "consent names a different spawn");
+    this.journal.putProfileAuthorization({ attempt: spawn.attempt, task: spawn.task, profile: spawn.profile, digest: consent.digest,
+      source, client: consent.client, at: this.now() });
+  }
+
+  /** The exact spawn an unsent attempt would send: a user retry's approved spawn, or its staged or pending intent. */
+  private profileIntent(row: ParentAttempt): Spawn | undefined {
+    return row.userRetry ? this.journal.userRetry(row.attempt)?.spawn : row.staged?.spawn ?? row.pendingSpawn;
+  }
+
+  /** Whether the stored source consent covers exactly this spawn of this attempt. */
+  private profileAuthorized(row: ParentAttempt, spawn: Spawn | undefined): boolean {
+    const consent = this.journal.profileAuthorization(row.attempt);
+    return !!consent && !!spawn && spawn.profile !== undefined && consent.task === row.task && spawn.task === row.task &&
+      spawn.attempt === row.attempt && consent.profile === spawn.profile && consent.profile === row.profile &&
+      spawn.orchestrationVersion === 1 && consent.digest === profileSpawnDigest(spawn);
+  }
+
+  private requireProfileAuthorization(row: ParentAttempt, spawn: Spawn | undefined): void {
+    if (!this.profiles || !this.profileAuthorized(row, spawn)) {
+      throw new ProtocolError("denied", "a profile attempt is sent only with its source consent");
+    }
   }
 
   /** Atomically persist and schedule a validated batch of tasks (in topological dependency order). */
@@ -418,6 +477,7 @@ export class Subtasks {
     input: Omit<Spawn, "notAfter">;
     commandId: string;
     dependencies: Omit<Delegation, "input" | "number">;
+    consent?: ProfileConsent;
   }[]): ParentAttempt[] {
     if (!entries.length) invalid("empty batch");
     return this.journal.atomic(() => {
@@ -433,6 +493,7 @@ export class Subtasks {
       if (!this.canAdmitBatch(parentThread, rootCount)) {
         throw new ProtocolError("queue_full", "parent queue is full");
       }
+      for (const entry of entries) if (entry.consent) this.authorizeProfile(entry.input, entry.consent);
       return entries.map(entry =>
         this.createParent(
           entry.input,
@@ -452,7 +513,8 @@ export class Subtasks {
     return !old || !attemptEnded(old) || (old.state === "done" && old.orchestrationVersion === 1 && old.outcome?.followupsClosed !== true);
   }
 
-  reassign(input: Omit<Spawn, "notAfter">, commandId: string, reason = "reassigned", dependencies?: Omit<Delegation, "input" | "number">): ParentAttempt {
+  reassign(input: Omit<Spawn, "notAfter">, commandId: string, reason = "reassigned", dependencies?: Omit<Delegation, "input" | "number">,
+    consent?: ProfileConsent): ParentAttempt {
     return this.journal.atomic(() => {
       const old = this.journal.current(input.task);
       if (!old || input.parentThread !== old.parentThread || input.parentRun !== old.parentRun ||
@@ -473,6 +535,7 @@ export class Subtasks {
         ? old.attempt : undefined;
       old.current = false;
       this.journal.putParent(old);
+      if (consent) this.authorizeProfile(input, consent);
       const row = this.createParent(input, commandId, old.delegation &&
         this.delegation(input, old.delegation.number + 1, dependencies ?? old.delegation), retiring, old.breaker);
       this.recheckDependencies();
@@ -501,6 +564,10 @@ export class Subtasks {
       throw new RetryInvariantError();
     }
     requireSpawn(spawn);
+    if (spawn.profile !== undefined && (!this.profiles || spawn.orchestrationVersion !== 1 || !isChildProfile(spawn.profile) ||
+        PROFILE_RUNTIMES[spawn.profile] !== spawn.runtime || spawn.mode !== "approval_required")) {
+      invalid("a profile spawn needs a subtask profile of its runtime, orchestration version 1 and approval_required");
+    }
     const fenced = this.orchestration.deletionFenced;
     if (fenced && (fenced(spawn.parentThread) || fenced(spawn.childKey.thread) || delegation?.dependencies.some(task => {
       const row = this.journal.current(task);
@@ -539,6 +606,7 @@ export class Subtasks {
       ...(userRetry && { userRetry: { from: userRetry.old.attempt }, supersedes: userRetry.old.attempt }),
       ...(spawn.returns !== undefined && { structured: true }),
       ...(spawn.orchestrationVersion && { orchestrationVersion: spawn.orchestrationVersion }),
+      ...(spawn.profile && { profile: spawn.profile }),
       isolation: spawn.workspace ?? "shared",
       ...(spawn.orchestrationVersion === 1 && { breaker: breaker ?? { chain: crypto.randomUUID(), failedStarts: 0, state: "closed" } }),
     };
@@ -612,6 +680,8 @@ export class Subtasks {
     }
     if (row.state === "blocked_failed") this.setParentState(row, "blocked");
     row.staged = { spawn, dependencies: bindings, digest: commandDigest({ spawn, dependencies: bindings }) };
+    // The wait for source consent has one fixed end, kept across restaging and restarts.
+    if (row.profile !== undefined) row.approvalDeadline ??= this.now() + PROFILE_APPROVAL_WAIT;
     delete row.blockedBy;
     this.writeParent(row);
   }
@@ -644,16 +714,21 @@ export class Subtasks {
   }
 
   /** Recheck the exact persisted binding inside the same transaction as the sealed outbox. */
-  dispatchStaged(attempt: string, digest: string): boolean {
+  dispatchStaged(attempt: string, digest: string, consent?: ProfileConsent): boolean {
     return this.journal.atomic(() => {
       const row = this.journal.parent(attempt);
       if (!row?.current || row.state !== "blocked" || row.staged?.digest !== digest || this.retirementPending(row)) return false;
       const staged = row.staged;
+      if (row.approvalDeadline !== undefined && row.approvalDeadline <= this.now()) {
+        this.failStaged(attempt, "expired");
+        return false;
+      }
       const fenced = this.orchestration.deletionFenced;
       if (fenced && (fenced(row.parentThread) || fenced(row.childThread) || staged.dependencies.some(({ attempt }) => {
         const dependency = this.journal.parent(attempt);
         return !!dependency && fenced(dependency.childThread);
       }))) return false;
+      if (consent) this.authorizeProfile(staged.spawn, consent);
       if (this.hasSlot(row.parentThread) && !this.queued(row.parentThread, true).length)
         this.dispatch(row, staged.spawn, staged.dependencies);
       else this.enqueue(row);
@@ -667,12 +742,14 @@ export class Subtasks {
       if (!row?.current || !unsent(row.state)) return;
       if (row.state === "blocked_failed") this.setParentState(row, "blocked");
       this.setParentState(row, "not_started");
-      row.outcome = { ...idOf(row), state: "not_started", reason };
+      const expired = !row.queueApproved && row.approvalDeadline !== undefined && row.approvalDeadline <= this.now();
+      row.outcome = { ...idOf(row), state: "not_started", reason: expired ? "expired" : reason };
       row.proof = "unsent";
       this.clearQueue(row);
       delete row.staged;
       delete row.pendingSpawn;
       delete row.blockedBy;
+      delete row.approvalDeadline;
       this.writeParent(row);
       if (row.orchestrationVersion === 1) this.emitOutcome(row);
       if (!creating) this.recheckDependencies();
@@ -1008,10 +1085,14 @@ export class Subtasks {
     const plan = row.delegation;
     const account = this.orchestration.account;
     if (!plan || !account || !plan.callerMode || plan.callerMode === "read_only") return false;
-    const { input, number } = plan;
+    const { input: { profile: _inherited, ...input }, number } = plan;
+    // The new attempt's profile is resolved again from its runtime; it never inherits the retried attempt's consent.
+    const profile = this.profiles ? runtimeProfile(input.runtime) : undefined;
+    if (profile !== undefined && (!isChildProfile(profile) || input.mode !== "approval_required")) return false;
     const spawn = {
       ...input, task: row.task, attempt: row.task + ".a" + (number + 1),
       parentThread: row.parentThread, parentRun: row.parentRun, childKey: subtaskKey({ account, target: row.target }).spawn,
+      ...(profile && { profile }),
     };
     this.journal.atomic(() => {
       row.current = false;
@@ -1110,6 +1191,14 @@ export class Subtasks {
         const snapshot = this.journal.userRetry(row.attempt);
         if (snapshot && snapshot.spawn.notAfter <= now) this.failStaged(row.attempt, "expired");
       }
+      for (const row of this.journal.parents()) {
+        // An attempt still waiting at its deadline, for its source consent or for a live turn to send it, ends unsent. A
+        // queued attempt already holds its consent and a queue place, and is sent as a slot frees.
+        if (row.current && row.profile !== undefined && unsent(row.state) && row.approvalDeadline !== undefined &&
+            row.approvalDeadline <= now && !row.queueApproved) {
+          this.failStaged(row.attempt, "expired");
+        }
+      }
       this.recheckDependencies();
       for (const row of this.journal.targets()) {
         if (row.state !== "pending_policy" || !row.spawn) continue;
@@ -1118,6 +1207,7 @@ export class Subtasks {
           if (row.spawn.notAfter <= now) this.recordTarget(row, { ...idOf(row), state: "not_started", reason: "expired" });
           else this.offerPolicy(row, this.taskPolicy(row.parent), now);
         } else if (row.policyOffer.data.expiresAt <= now) this.expirePolicy(row, now);
+        else this.withdrawStaleProfileOffer(row, now);
       }
       this.journal.pruneCommands(now - MAX_AGE);
       this.journal.pruneTombstones(now);
@@ -1208,7 +1298,7 @@ export class Subtasks {
     switch (op) {
       case "task_spawn":
         if (sender.role !== "machine") return rejected("denied");
-        if (!validSpawn(body) || body.target !== this.machine) return rejected("invalid");
+        if (!validSpawn(body, this.profiles) || body.target !== this.machine) return rejected("invalid");
         if (Buffer.byteLength(body.text) > MAX_SPAWN_TEXT_BYTES) return rejected("too_large");
         try {
           return this.receiveSpawn(sender, body);
@@ -1288,7 +1378,7 @@ export class Subtasks {
     if (!RETRYABLE_STATES.has(old.state)) return { reason: "closed" };
     if (old.breaker?.state === "open") return { reason: "breaker_open" };
     if (this.journal.userRetriesUsed(old.task) >= TASK_USER_RETRY_LIMIT) return { reason: "retry_limit" };
-    const partial = rowAction(old);
+    const partial = rowAction(old, this.profiles);
     if (!partial) return { reason: "bind_mismatch" };
     const parentMode = host.parentMode(old.parentThread);
     if (parentMode === undefined) return { reason: "busy" };
@@ -1313,13 +1403,18 @@ export class Subtasks {
     if (!dispatchNow && this.queued(old.parentThread).length >= this.queueLimit) return { reason: "queue_full" };
 
     const ceiling = normalizePermissionMode(command.mode)!;
-    const mode = strictestMode(ceiling, old.effectiveMode ?? plan.input.mode, parentMode, host.cap(old.target) ?? "approval_required");
-    const { mode: _mode, model: _model, ...input } = plan.input;
+    let mode = strictestMode(ceiling, old.effectiveMode ?? plan.input.mode, parentMode, host.cap(old.target) ?? "approval_required");
+    if (action.v === 2) {
+      // A profile runs only in approval_required: a stricter mode cannot run it, a wider one narrows to it.
+      if (mode === "read_only") return { reason: "unsupported_target" };
+      mode = "approval_required";
+    }
+    const { mode: _mode, model: _model, profile: _profile, ...input } = plan.input;
     // The stored form is JSON, so the admitted spawn is built in that form.
     const spawn: Spawn = JSON.parse(JSON.stringify({
       ...input, model: action.model, mode, task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun,
       target: old.target, text: old.sentText!, refs: [], attachments: [], childKey, notAfter: this.now() + MAX_AGE,
-      orchestrationVersion: 1,
+      orchestrationVersion: 1, ...(action.v === 2 && { profile: action.profile }),
     }));
     try {
       requireSpawn(spawn);
@@ -1360,6 +1455,10 @@ export class Subtasks {
       action: command.action, modelSource: prepared.action.modelSource, spawn, digest: commandDigest(spawn),
       sender: sender.device, signedId, at: this.now(),
     });
+    // The signed retry is the source consent for exactly the attempt it creates.
+    if (spawn.profile !== undefined) {
+      this.authorizeProfile(spawn, { client: sender.device, digest: profileSpawnDigest(spawn) }, "user_retry");
+    }
     const { notAfter: _expiry, ...input } = spawn;
     this.createParent(input, commandId, prepared.delegation, undefined, old.breaker && { ...old.breaker }, false, undefined, prepared);
     this.recheckDependencies();
@@ -1387,6 +1486,8 @@ export class Subtasks {
     }
     const stored = snapshot.spawn;
     if (stored.notAfter <= this.now()) return { fail: "expired" };
+    // A runtime that runs only under a profile is never sent by an action that names none.
+    if (this.profiles && isProfileRuntime(stored.runtime) && stored.profile === undefined) return { fail: "unsupported_target" };
     const parentMode = host.parentMode(row.parentThread);
     if (parentMode === undefined) return "wait";
     const parentCeiling = normalizePermissionMode(parentMode);
@@ -1398,6 +1499,7 @@ export class Subtasks {
       return { fail: "runtime_unavailable" };
     }
     const mode = strictestMode(stored.mode, parentMode, host.cap(stored.target) ?? "approval_required");
+    if (stored.profile !== undefined && mode !== stored.mode) return { fail: "unsupported_target" };
     const spawn = { ...stored, mode };
     const sealed = host.sealSpawn(spawn, row.spawnCommand);
     if ("reason" in sealed) {
@@ -1406,8 +1508,69 @@ export class Subtasks {
     return { spawn, sealed };
   }
 
+  /**
+   * The one-time handling, when this writer first enforces profiles, of child state written before (§8.4). In one
+   * transaction, and never again once its marker is committed:
+   * 1. A queued or blocked user retry whose signed version-1 action names a runtime that runs only under a profile ends
+   *    `not_started` (`unsupported_target`) without being sent. Its spent retry stays spent.
+   * 2. Every other unsent, unsealed attempt of such a runtime is restaged as a profile attempt that waits for a new
+   *    source consent: its intent names the profile in `approval_required`, and its queue place is dropped. An attempt
+   *    that cannot be restaged (no persisted intent, a mode below `approval_required`, a runtime without a subtask
+   *    profile) ends `not_started` (`unsupported_target`) instead.
+   * 3. A pending incoming card for such a runtime without a profile is withdrawn, and the attempt ends `not_started`
+   *    (`runtime_not_allowed`) with its terminal acknowledgement.
+   * An already sealed version-1 spawn is left in the outbox: it was authorized before the upgrade, and its target decides.
+   */
+  migrateProfileChildren(): void {
+    if (!this.profiles) return;
+    this.journal.atomic(() => {
+      if (this.journal.profileMigration()) return;
+      const now = this.now();
+      for (const row of this.journal.parents()) {
+        if (!row.current || !row.userRetry || !unsent(row.state)) continue;
+        const stored = this.journal.userRetry(row.attempt)?.spawn;
+        if (stored && isProfileRuntime(stored.runtime) && stored.profile === undefined) this.failStaged(row.attempt, "unsupported_target");
+      }
+      for (const row of this.journal.parents()) {
+        if (!row.current || row.userRetry || !unsent(row.state) || row.profile !== undefined) continue;
+        const pending = row.pendingSpawn;
+        const runtime = pending?.runtime ?? row.staged?.spawn.runtime ?? row.delegation?.input.runtime;
+        if (runtime === undefined || !isProfileRuntime(runtime)) continue;
+        const profile = runtimeProfile(runtime)!;
+        const plan = row.delegation;
+        if (!plan || !pending || !isChildProfile(profile) || pending.orchestrationVersion !== 1 ||
+            effectiveMode(pending.mode, "approval_required") !== "approval_required") {
+          this.failStaged(row.attempt, "unsupported_target");
+          continue;
+        }
+        const mode = "approval_required" as const;
+        row.pendingSpawn = { ...pending, mode, profile };
+        plan.input = { ...plan.input, mode, profile };
+        row.profile = profile;
+        row.effectiveMode = mode;
+        this.clearQueue(row);
+        delete row.staged;
+        if (row.state === "queued") this.setParentState(row, "blocked");
+        this.writeParent(row);
+      }
+      for (const row of this.journal.targets()) {
+        if (row.state !== "pending_policy" || !row.spawn || row.profile !== undefined || !isProfileRuntime(row.spawn.runtime)) continue;
+        const card = row.policyOffer;
+        if (card?.data) this.journal.emitCard({ ...card, ts: now, status: "cancelled", data: { ...card.data, reason: "withdrawn" } });
+        this.recordTarget(row, { ...idOf(row), state: "not_started", reason: "runtime_not_allowed" });
+      }
+      this.journal.profileMigration(now);
+      this.recheckDependencies();
+    });
+  }
+
+  /** Whether the stored source consent covers the exact spawn this unsent attempt would send. */
+  hasProfileConsent(row: ParentAttempt): boolean {
+    return this.profileAuthorized(row, this.profileIntent(row));
+  }
+
   /** The card's `retry` field when this ended current attempt can be retried by the user (§8.8). */
-  retryCard(row: ParentAttempt): TaskRetry | undefined {
+  retryCard(row: ParentAttempt): CardRetry | undefined {
     const host = this.outbound?.retry;
     const live = this.journal.current(row.task);
     const plan = live?.delegation;
@@ -1415,7 +1578,7 @@ export class Subtasks {
         this.retirementPending(live) || !RETRYABLE_STATES.has(live.state) || live.breaker?.state === "open") return;
     const used = this.journal.userRetriesUsed(live.task);
     if (used >= TASK_USER_RETRY_LIMIT) return;
-    const partial = rowAction(live);
+    const partial = rowAction(live, this.profiles);
     const action = partial && resolveAction(partial, host.targets());
     const mode = normalizePermissionMode(live.effectiveMode ?? plan.input.mode);
     if (!action || !mode) return;
@@ -1437,7 +1600,12 @@ export class Subtasks {
   private setPolicy(body: Record<string, unknown>): Disposition {
     const { source, ifRevision } = body;
     const rule = parsePolicyRule(body);
-    if (Object.keys(body).length !== 6 || !rule || !validId(source) || !isPolicyRevision(ifRevision) ||
+    // A writer that enforces profiles also takes the seventh field `profiles`; a command without it keeps the stored list.
+    const named = this.profiles && Object.hasOwn(body, "profiles");
+    let profiles: ProfileId[] | undefined;
+    try { profiles = named ? parseTaskPolicyProfiles(body.profiles) : undefined; }
+    catch { return rejected("invalid"); }
+    if (Object.keys(body).length !== (named ? 7 : 6) || !rule || !validId(source) || !isPolicyRevision(ifRevision) ||
       (source !== "default" && !this.policyContext.activeMachine(source))) return rejected("invalid");
     const current = this.journal.policyRevision();
     if (ifRevision !== current) return rejected("stale_revision");
@@ -1445,7 +1613,8 @@ export class Subtasks {
       (rule.projects !== "all" && !rule.projects.every(this.policyContext.projectDirectory)) ||
       (rule.runtimes !== "all" && !rule.runtimes.every(this.policyContext.supportedRuntime))) return rejected("invalid");
     const revision = current + 1;
-    this.journal.setPolicy(source, { rule, revision });
+    const kept = profiles ?? (this.profiles ? this.journal.policy(source)?.profiles : undefined);
+    this.journal.setPolicy(source, { rule: { ...rule, ...(kept?.length && { profiles: kept }) }, revision });
     return { outcome: "accepted", disposition: "applied", revision };
   }
 
@@ -1460,9 +1629,25 @@ export class Subtasks {
     const { account_cap, local_cap } = this.journal.policyCaps();
     return {
       revision: this.journal.policyRevision(), cap: account_cap, localCap: local_cap,
-      default: { ...rule, maxMode: normalizePermissionMode(rule.maxMode)! },
+      // The closed settings projection never carries `profiles`; profile permission is published on its own.
+      default: { ...withoutProfiles(rule), maxMode: normalizePermissionMode(rule.maxMode)! },
       peers: this.journal.policySources().filter(source => source !== this.machine && this.policyContext.activeMachine(source))
         .map(source => ({ source, decision: this.taskPolicy(source).rule.decision })),
+    };
+  }
+
+  /**
+   * The subtask profiles each rule accepts (§11.5 `taskProfilePolicy`): the default rule and every stored rule of an
+   * active machine, this one included, sorted by source. `undefined` while this writer does not enforce profiles.
+   */
+  taskProfilePolicy(): TaskProfilePolicy | undefined {
+    if (!this.profiles) return;
+    return {
+      revision: this.journal.policyRevision(),
+      default: [...(this.taskPolicy("default").rule.profiles ?? [])],
+      peers: this.journal.policySources()
+        .filter(source => source !== "default" && this.policyContext.activeMachine(source))
+        .map(source => ({ source, profiles: [...(this.journal.policy(source)?.profiles ?? [])] })),
     };
   }
 
@@ -1474,6 +1659,14 @@ export class Subtasks {
     if ("cap" in patch) {
       this.journal.setAccountPolicyCap(patch.cap);
       this.journal.setPolicy("default", { revision, rule: { ...defaults, maxMode: patch.cap } });
+    } else if ("profiles" in patch) {
+      const { source, profiles } = patch.profiles;
+      if (!this.profiles || (source !== "default" && (source === this.machine || !this.policyContext.activeMachine(source)))) {
+        throw new ProtocolError("invalid", "Task policy profiles need a profile-enforcing writer and a known rule");
+      }
+      const rule = source === "default" ? defaults : this.taskPolicy(source).rule;
+      const { profiles: _stored, ...rest } = rule;
+      this.journal.setPolicy(source, { revision, rule: { ...rest, ...(profiles.length && { profiles: [...profiles] }) } });
     } else if ("default" in patch) {
       const { projects } = patch.default;
       if (projects && projects !== "all" && !projects.every(this.policyContext.projectDirectory)) {
@@ -1523,7 +1716,30 @@ export class Subtasks {
     if (!allows(policy.rule.runtimes, spawn.runtime) || !this.policyContext.supportedRuntime(spawn.runtime)) {
       return { state: "not_started", reason: "runtime_not_allowed" };
     }
-    return { state: "accepted", cap: this.incomingCap(spawn, policy.rule) };
+    const cap = this.incomingCap(spawn, policy.rule);
+    if (this.profiles && (spawn.profile !== undefined || isProfileRuntime(spawn.runtime))) {
+      // A runtime that runs only under a profile is admitted only with its subtask profile, in approval_required, while
+      // this machine executes that profile and its effective ceiling reaches approval_required. Whether the rule accepts
+      // it or only asks is `admissionDecision`. Checked again at claim and immediately before launch.
+      const { profile } = spawn;
+      if (profile === undefined || !isChildProfile(profile) || PROFILE_RUNTIMES[profile] !== spawn.runtime ||
+          spawn.orchestrationVersion !== 1 || spawn.mode !== "approval_required" ||
+          this.policyContext.profileEnabled?.(profile) !== true ||
+          effectiveMode("approval_required", cap) !== "approval_required") {
+        return { state: "not_started", reason: "runtime_not_allowed" };
+      }
+    }
+    return { state: "accepted", cap };
+  }
+
+  /**
+   * The decision that applies to an admitted spawn (§8.6). A profile spawn follows the rule only when the rule names its
+   * profile; any other eligible rule, including one whose runtimes are `"all"`, can only offer `ask`, whose signed
+   * accept-once decision names the profile. Remembered decisions never grant a profile.
+   */
+  private admissionDecision(spawn: Spawn, rule: StoredTaskPolicyRule): StoredTaskPolicyRule["decision"] {
+    if (rule.decision === "reject" || !this.profiles || spawn.profile === undefined) return rule.decision;
+    return targetProfileConsent(rule, spawn.profile) ? rule.decision : "ask";
   }
 
   private offerPolicy(row: TargetAttempt, policy: StoredTaskPolicy, now: number): void {
@@ -1536,6 +1752,7 @@ export class Subtasks {
         request, source: row.parent, ...idOf(row), spawnDigest: row.spawnDigest,
         project: spawn.project, runtime: spawn.runtime, mode: toPlanMode(effectiveMode(spawn.mode, this.incomingCap(spawn, policy.rule))),
         textPreview: cutUtf8(spawn.text, 1024), expiresAt: Math.min(spawn.notAfter, now + DAY), policyRevision: policy.revision,
+        ...(spawn.profile && { profile: spawn.profile }),
       },
     };
     row.policyOffer = card;
@@ -1551,12 +1768,27 @@ export class Subtasks {
     this.recordTarget(row, { ...idOf(row), state: "not_started", reason: "expired" });
   }
 
+  private withdrawStaleProfileOffer(row: TargetAttempt, now: number): boolean {
+    const card = row.policyOffer;
+    if (!this.profiles || !row.spawn || card?.data?.profile === undefined) return false;
+    const policy = this.taskPolicy(row.parent);
+    const gate = this.admission(row.spawn, row.parent, policy, this.policyContext.projectDirectory(row.spawn.project));
+    const reason = gate.state === "not_started" ? gate.reason
+      : policy.revision !== card.data.policyRevision ? "policy_changed" : undefined;
+    if (!reason) return false;
+    this.journal.emitCard({ ...card, ts: now, status: "cancelled", data: { ...card.data, reason: "withdrawn" } });
+    this.recordTarget(row, { ...idOf(row), state: "not_started", reason });
+    return true;
+  }
+
   private decidePolicy(client: string, body: Record<string, unknown>): Disposition {
-    const { request, spawnDigest, decision, remember } = body;
+    const { request, spawnDigest, decision, remember, profile } = body;
+    // A writer that enforces profiles also takes `profile`, which a decision on a profile request must carry.
+    const named = this.profiles && Object.hasOwn(body, "profile");
     if (!validPair(body) || !validId(request) || !isSpawnDigest(spawnDigest) ||
       (decision !== "accept" && decision !== "decline") ||
-      (Object.hasOwn(body, "remember") && typeof remember !== "boolean") ||
-      Object.keys(body).length !== (Object.hasOwn(body, "remember") ? 6 : 5)) return rejected("invalid");
+      (Object.hasOwn(body, "remember") && typeof remember !== "boolean") || (named && !validId(profile)) ||
+      Object.keys(body).length !== 5 + Number(Object.hasOwn(body, "remember")) + Number(named)) return rejected("invalid");
     const row = this.journal.target(body.attempt);
     const card = row?.policyOffer;
     if (!row || row.task !== body.task || !card?.data || card.item !== request) return rejected("stale_task");
@@ -1565,11 +1797,19 @@ export class Subtasks {
       if (row.state === "pending_policy") this.expirePolicy(row, now);
       return rejected("expired");
     }
+    // The decision names exactly the request's profile, and never remembers one: a profile is accepted for later
+    // attempts only by a signed policy edit.
+    const offered = card.data.profile;
+    if ((named ? profile : undefined) !== offered || (offered !== undefined && remember === true)) return rejected("invalid");
     if (row.state !== "pending_policy" || !row.spawn || card.data.spawnDigest !== spawnDigest ||
-      row.spawnDigest !== spawnDigest || !this.policyContext.activeMachine(row.parent)) return rejected("stale_task");
+      row.spawnDigest !== spawnDigest) return rejected("stale_task");
+    if (this.withdrawStaleProfileOffer(row, now) || !this.policyContext.activeMachine(row.parent)) return rejected("stale_task");
 
     const policy = this.taskPolicy(row.parent);
-    const rememberSkipped = remember === true && policy.revision !== card.data.policyRevision;
+    // Remembering an ordinary request cannot turn an ask rule into standing profile permission.
+    const widensProfile = this.profiles && decision === "accept" && policy.rule.decision !== "accept" &&
+      (policy.rule.profiles?.length ?? 0) > 0;
+    const rememberSkipped = remember === true && (policy.revision !== card.data.policyRevision || widensProfile);
     const update = remember === true && !rememberSkipped;
     const revision = policy.revision + Number(update);
     if (!Number.isSafeInteger(revision)) return rejected("invalid");
@@ -1581,7 +1821,10 @@ export class Subtasks {
     });
     const state = decision === "accept" ? "accepted" : "declined";
     if (decision === "accept") {
-      row.policyApproval = { revision, directory: row.policyDirectory ?? null, client };
+      // Bind the accept-once decision to the revision, spawn and profile shown on the card.
+      row.policyApproval = offered === undefined ? { revision, directory: row.policyDirectory ?? null, client }
+        : { revision: card.data.policyRevision, directory: row.policyDirectory ?? null, client, profile: offered,
+          spawnDigest: card.data.spawnDigest };
       this.accept(row, effectiveMode(this.incomingCap(row.spawn, policy.rule), card.data.mode));
     } else {
       this.recordTarget(row, { ...idOf(row), state });
@@ -1590,8 +1833,13 @@ export class Subtasks {
       ...(rememberSkipped && { rememberSkipped }) };
   }
 
-  private receiveSpawn(sender: VerifiedSender, spawn: Spawn): Disposition {
-    const spawnDigest = commandDigest({ op: "task_spawn", ...spawn });
+  private receiveSpawn(sender: VerifiedSender, wire: Spawn): Disposition {
+    // Replays compare the signed body exactly as it arrived; the journal keeps the version-1 form of a profile spawn.
+    const spawnDigest = commandDigest({ op: "task_spawn", ...wire });
+    const read = this.profiles ? receivedSpawn(wire) : { spawn: wire };
+    const spawn: Spawn = "spawn" in read ? read.spawn
+      : { ...wire, ...((wire as { orchestrationVersion?: unknown }).orchestrationVersion === 2 && { orchestrationVersion: 1 }) };
+    if (!("spawn" in read)) delete spawn.profile;
     const row = this.journal.target(spawn.attempt);
     if (row) {
       if (row.parent === sender.device && row.task === spawn.task &&
@@ -1615,6 +1863,7 @@ export class Subtasks {
       ...idOf(spawn), parent: sender.device, parentThread: spawn.parentThread, childThread: spawn.childKey.thread,
       spawn: { ...spawn, refs: references.map(({ ref }) => ({ ref })) }, spawnDigest, state: "requested",
       ...(spawn.orchestrationVersion && { orchestrationVersion: spawn.orchestrationVersion }),
+      ...(this.profiles && spawn.profile && { profile: spawn.profile }),
       ...(spawn.returns !== undefined && { returns: spawn.returns }),
       grantedRefs: references.map(({ ref }) => ref),
       ...(spawn.workspace === "worktree" && { isolated: spawn.base === undefined ? {} : { base: spawn.base } }),
@@ -1624,6 +1873,7 @@ export class Subtasks {
       return accepted();
     }
     try {
+      if ("reason" in read) throw new ProtocolError(read.reason, "unsupported orchestration version or profile");
       parseTaskSpawnOrchestration(spawn);
       if (spawn.returns !== undefined) this.orchestration.validateSchema?.(spawn.returns);
     } catch (error) {
@@ -1642,7 +1892,7 @@ export class Subtasks {
       return accepted();
     }
     this.journal.saveReferences(spawn.attempt, references);
-    if (policy.rule.decision === "ask") {
+    if (this.admissionDecision(spawn, policy.rule) === "ask") {
       this.offerPolicy(next, policy, now);
       return accepted();
     }
@@ -1722,7 +1972,7 @@ export class Subtasks {
           continue;
         }
         const readiness = admit?.(spawn, row.parent) ?? gate;
-        if (readiness.state === "pending_policy" || (row.state === "requested" && policy.rule.decision === "ask")) {
+        if (readiness.state === "pending_policy" || (row.state === "requested" && this.admissionDecision(spawn, policy.rule) === "ask")) {
           if (row.state === "requested") this.offerPolicy(row, policy, this.now());
           else this.recordTarget(row, { ...idOf(row), state: "not_started", reason: "policy_changed" });
           continue;
@@ -1771,9 +2021,15 @@ export class Subtasks {
   private launchPolicyFailure(row: TargetAttempt, policy: StoredTaskPolicy, directory: string | undefined, gate: Admit): string | undefined {
     if (row.state !== "accepted") return;
     const approved = row.policyApproval;
+    const decision = row.spawn ? this.admissionDecision(row.spawn, policy.rule) : policy.rule.decision;
+    // A profile attempt the rule only asks for runs on an accept-once decision for exactly this spawn and profile.
+    const profile = row.spawn?.profile;
+    if (profile !== undefined && gate.state === "not_started") return gate.reason;
+    const unbound = profile !== undefined && decision === "ask" &&
+      (approved?.profile !== profile || approved.spawnDigest === undefined || approved.spawnDigest !== row.spawnDigest);
     if ((approved && (approved.revision !== policy.revision || approved.directory !== directory)) ||
       (row.startPolicy && (row.startPolicy.revision !== policy.revision || row.startPolicy.directory !== directory)) ||
-      (policy.rule.decision === "ask" && !approved)) return "policy_changed";
+      (decision === "ask" && !approved) || unbound) return "policy_changed";
     if (approved && !this.policyContext.activeClient(approved.client)) return "policy_rejected";
     if (gate.state === "not_started") return gate.reason;
   }

@@ -47,7 +47,8 @@ export function purgeThreadLocal(store: DaemonStore, identity: IdentityProvider,
       remove("thread_delete_stage", "thread", thread);
 
       for (const table of ["thread_prepare", "thread_creation_modes", "thread_import_continuation", "native_sessions",
-        "session_replacement", "runtime_handoff", "thread_settings", "limit_runtime"]) remove(table, "thread", thread);
+        "session_replacement", "runtime_handoff", "thread_settings", "limit_runtime", "dsh_legacy_exception",
+        "thread_creation_intent"]) remove(table, "thread", thread);
       purgeTaskRows(store, thread);
       remove("approval_policy_rules", "thread", thread);
       purgeSessionRules();
@@ -77,6 +78,7 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
   `).all(thread);
   const hasPeerMessages = !!hasTable.get("subtask_peer_messages");
   const hasUserRetries = !!hasTable.get("subtask_user_retry");
+  const hasProfileState = !!hasTable.get("subtask_profile_authorization") && !!hasTable.get("native_profile_fence");
   if (hasUserRetries) {
     // Select the counters before their parent rows are gone.
     db.query(`DELETE FROM subtask_task_counter WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})`).run(thread);
@@ -84,6 +86,10 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
   for (const { attempt } of attempts) {
     if (hasUserRetries) {
       for (const table of ["subtask_user_retry", "subtask_user_retry_fence"]) db.query(`DELETE FROM ${table} WHERE attempt = ?`).run(attempt);
+    }
+    if (hasProfileState) {
+      db.query("DELETE FROM native_profile_fence WHERE kind IN ('parent', 'target') AND key = ?").run(attempt);
+      db.query("DELETE FROM subtask_profile_authorization WHERE attempt = ?").run(attempt);
     }
     for (const table of ["subtask_parent", "subtask_target", "subtask_heartbeat_key", "subtask_reference", "subtask_result_claim",
       "ref_task_attempts", "ref_task_grants", "ref_task_outbox"]) {

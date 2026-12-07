@@ -1,5 +1,5 @@
 import { isDeviceId } from "@bosun/identity";
-import { parseTaskRequest, ProtocolError, type RecordBody, type TaskDecisionBinding } from "@bosun/protocol";
+import { isChildProfile, isImplementedProfile, parseTaskRequest, PROFILE_RUNTIMES, ProtocolError, type ProfileId, type RecordBody, type TaskDecisionBinding } from "@bosun/protocol";
 import type { RuntimeMode } from "../commands/types";
 
 export const TASK_MODE_LABELS: Record<RuntimeMode, string> = {
@@ -20,13 +20,17 @@ type TaskRequestData = Omit<TaskDecisionBinding, "target"> & {
   textPreview: string;
   expiresAt: number;
   policyRevision: number;
+  /** The subtask profile the attempt would run under (§8.6): decided once, with this exact profile, and never remembered. */
+  profile?: ProfileId;
+  unsupportedProfile?: true;
 };
 
 export type IncomingTask = Readonly<TaskRequestData & { target: string; thread: string }>;
 export type IncomingTaskState =
   | { state: "pending" }
   | { state: "resolved"; decision: TaskDecision; decidedBy: string; at: number }
-  | { state: "expired" };
+  /** Ended without a decision: it expired, or (`withdrawn`) the request was withdrawn before anyone decided. */
+  | { state: "expired"; withdrawn?: true };
 export type TaskDecisionResult = "confirmed" | "remember_skipped" | "stale" | "not_sent" | "unknown";
 export type IncomingTaskEntry = Readonly<IncomingTaskState & {
   request: IncomingTask;
@@ -69,11 +73,16 @@ export function incomingTaskRecord(
 ): { request: IncomingTask } & IncomingTaskState | undefined {
   if (body.kind !== "task_request" || body.run !== undefined || body.native !== undefined || !isDeviceId(owner.target)) return;
   try {
-    const record = parseTaskRequest(body);
-    const { request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision } = record.data;
+    const { profile: named, ...withoutProfile } = body.data;
+    const unsupportedProfile = Object.hasOwn(body.data, "profile") &&
+      (!isChildProfile(named) || !isImplementedProfile(named) || PROFILE_RUNTIMES[named] !== body.data.runtime);
+    // Validate the rest of an unsupported offer for display, while keeping its decision controls unavailable.
+    const record = parseTaskRequest(unsupportedProfile ? { ...body, data: withoutProfile } : body, { profiles: true });
+    const { request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision, profile } = record.data;
     if (!isDeviceId(source) || !taskAttempt(task, attempt) ||
         (runtime !== "claude" && runtime !== "codex" && runtime !== "dsh")) return;
-    const subject: IncomingTask = { ...owner, request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision };
+    const subject: IncomingTask = { ...owner, request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision,
+      ...(profile !== undefined && { profile }), ...(unsupportedProfile && { unsupportedProfile: true }) };
     switch (record.status) {
       case "pending": return { request: subject, state: "pending" };
       case "completed": {
@@ -81,7 +90,8 @@ export function incomingTaskRecord(
         if (isDeviceId(decidedBy)) return { request: subject, state: "resolved", decision, decidedBy, at };
         return;
       }
-      case "cancelled": return { request: subject, state: "expired" };
+      case "cancelled": return record.data.reason === "withdrawn"
+        ? { request: subject, state: "expired", withdrawn: true } : { request: subject, state: "expired" };
     }
   } catch (error) {
     if (!(error instanceof ProtocolError)) throw error;
@@ -97,6 +107,7 @@ export function incomingReviewKey(request: IncomingTask): string {
   return JSON.stringify([
     incomingAttemptKey(request), request.source, request.thread, request.request, request.spawnDigest,
     request.policyRevision, request.expiresAt, request.project, request.runtime, request.mode, request.textPreview,
+    request.profile ?? null, request.unsupportedProfile === true,
   ]);
 }
 

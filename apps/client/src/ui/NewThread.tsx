@@ -9,7 +9,10 @@ import { defaultWorkspaceForProject, DIRTY_WORKTREE_REASON, projectHasUncommitte
 import { projectKey, type Project } from "../data/projects";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
-import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, type ModelCatalog, type ModelChoice } from "../models";
+import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
+import { dshConsentSheet, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
+import type { ProfileId } from "@bosun/protocol";
+import { Bullets, Modal } from "./settings/AccountPage";
 import { threadTarget, type Picker } from "../projects/picker";
 import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../projects/scratch";
 import type { Store } from "../store";
@@ -25,7 +28,7 @@ import { newThreadMode } from "../data/modePicker";
 import { MODE_LABEL } from "../data/permissions";
 import { createFirstMessageQueue, type LocalService } from "./local-service/service";
 import { ProjectPicker } from "./ProjectPicker";
-import { compositionTracker } from "./ime";
+import { compositionTracker, imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
 import { Spinner } from "./kit";
 
@@ -118,7 +121,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   /** The choice can be sent: a project, or 无项目 on a machine that still advertises scratch threads. */
   const placed = () => !!chosen() || (!!scratch()?.machineId && advertisesScratch(machine()));
   const available = (): Runtime[] => chosen()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
-  const catalogs = () => (props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()))
+  // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
+  const catalogs = () => withProfileOffers(props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()), machine())
     .map(c => ({ ...c, disabled: c.disabled || !available().includes(c.runtime) }));
   const unavailable = () => modelCatalogLoading(machine(), s.discoveryPending()) ? "正在读取模型…" : "无可用运行时";
   const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
@@ -157,17 +161,31 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     void s.addNewThreadAttachments(list, machine()?.id);
   };
 
-  const dispatchMessage = async (text: string, attached: PendingAttachment[] = s.newThreadAttachments()) => {
+  /** The DSH consent this page shows before it signs a creation with the profile: what it was opened for, so a change closes it. */
+  const consent = signal<{ text: string; attached: PendingAttachment[]; key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
+  const consentKey = () => JSON.stringify([machine()?.id ?? "", p.choice() ? threadTarget(p.choice()!) : null, selection()?.runtime ?? ""]);
+  // The project, machine or runtime changed while the sheet was open: it closes and nothing is sent.
+  effect(() => { const open = consent(); if (open && open.key !== consentKey()) untracked(() => consent.set(null)); });
+
+  const dispatchMessage = async (text: string, attached: PendingAttachment[] = s.newThreadAttachments(), profile?: ProfileId) => {
     const project = chosen();
     const target = threadTarget(p.choice()!);
     const selected = selection()!;
     const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
     if (!target.machine || !runtimeId) return;
+    // A runtime that runs only under a profile is created only after the person confirmed the consent sheet, every time.
+    const offer = profileOffer(machine() ?? { name: "", runtimes: [] }, runtimeId);
+    if (offer && (!offer.offered || profile !== offer.profile)) {
+      if (!offer.offered || !machine()) return;
+      consent.set({ text, attached, key: consentKey(), profile: offer.profile,
+        sheet: dshConsentSheet(machine()!.name, target.project !== null && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
+      return;
+    }
     const projectPart = target.project !== null
       ? { projectId: target.project, ...(supportsWorktree() && workspaceChoice() === "worktree" && { workspace: "worktree" as const }) }
       : { projectId: null };
     const input: NewThread = {
-      machineId: target.machine, runtime: runtimeId, ...projectPart,
+      machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
       ...(selected.model && { model: selected.model }),
       ...(selected.effort !== undefined && { effort: selected.effort }),
       ...(selected.fast !== undefined && { fast: selected.fast }) };
@@ -421,6 +439,26 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
           <If when={scratch()?.machineId && !placed()}><Text testID="scratch-unsupported" class="px-3 text-sm text-description">{scratchUnsupportedText}</Text></If>
         </View>
       </View>
+      <If when={consent()}>
+        {(open) => (
+          <Modal id="new-thread-profile-consent" title={open().sheet.title} close={() => consent.set(null)} height={560} constrainHeight>
+            <Text class="text-sm leading-[22px] text-body">{open().sheet.intro}</Text>
+            <Bullets lines={open().sheet.lines} />
+            <Text class="text-xs leading-5 text-description">{open().sheet.footer}</Text>
+            <View class="mt-1.5 flex-row justify-end gap-2">
+              <Button testID="new-thread-profile-cancel" label={open().sheet.cancel} variant="tertiary" onPress={() => consent.set(null)} />
+              <Button testID="new-thread-profile-confirm" label={open().sheet.confirm} variant="primary" onPress={() => {
+                const shown = consent();
+                // The Return or click that ends an input method's composition is not a decision; a sheet opened for another
+                // project, machine or runtime never signs.
+                if (!shown || imeComposing() || shown.key !== consentKey()) return;
+                consent.set(null);
+                void dispatchMessage(shown.text, shown.attached, shown.profile);
+              }} />
+            </View>
+          </Modal>
+        )}
+      </If>
       <If when={!mobile() && p.open() && !s.chatSettingsOpen()}>
         <Dialog open accessibilityLabel="选择项目" onOpenChange={({ open }) => { if (!open) p.hide(); }}
           backdropClass="bg-overlay"

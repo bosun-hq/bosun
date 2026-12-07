@@ -37,7 +37,8 @@ export function queuedText(queue: SubtaskQueue | undefined): string {
 
 /** A state's words with what it waits for, when the record says: a blocked attempt waits for its predecessors, or for the attempt
  * it replaces to end. The subtask card's badge and the 任务 view's card both say it this way. */
-export function subtaskStateText(item: Pick<SubtaskSummary, "state" | "blockedBy" | "supersedes">): string {
+export function subtaskStateText(item: Pick<SubtaskSummary, "state" | "blockedBy" | "supersedes" | "awaitingApproval">): string {
+  if (item.state === "blocked" && item.awaitingApproval) return "等你批准执行配置";
   if (item.state === "blocked" && item.blockedBy?.length) return `等待 ${item.blockedBy.length} 个前置任务`;
   if (item.state === "blocked" && item.supersedes) return "等待上次尝试结束";
   return Object.hasOwn(SUBTASK_STATE_LABEL, item.state) ? SUBTASK_STATE_LABEL[item.state] : SUBTASK_STATE_LABEL.unknown;

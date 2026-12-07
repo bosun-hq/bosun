@@ -25,11 +25,13 @@ import { logSendFailure } from "./send-errors";
 import { wireId } from "./result";
 import { parseThreadProject } from "./thread-creation";
 import { isMcpId, isMcpRisk, type McpRisk, type McpToolSetting } from "../data/mcp-inventory";
-import type { ApprovalOptions, CommandActions, MessageInput, NewThread, NewThreadDescriptor, ProjectThreadPrepared, QuestionAnswer, SecretDelivery, ThreadSettings } from "./types";
+import type { ApprovalOptions, CommandActions, MessageInput, NewThread, NewThreadDescriptor, ProfileAdoption, ProjectThreadPrepared, QuestionAnswer, SecretDelivery, ThreadSettings } from "./types";
+import { approvalProfileOf, profileOffer, threadProfileOf } from "../data/native-profiles";
+import { isProfileRuntime, type ProfileId } from "@bosun/protocol";
 
 type SourceServices = Omit<DataSource, "commandActions" | "canApproveSubtask" |
   "readPullRequest" | "readPullRequestDiff" | "checkoutPullRequest" | "mergePullRequest" | "canMergeLivePullRequests" |
-  "switchThreadRuntime" | "sendMessage" | "steer" | "queue" | "editQueued" | "removeQueued" | "interrupt" | "setThreadSettings" | "approve" | "replyToSubtask" | "readRef" | "limits" |
+  "switchThreadRuntime" | "adoptThreadProfile" | "sendMessage" | "steer" | "queue" | "editQueued" | "removeQueued" | "interrupt" | "setThreadSettings" | "approve" | "replyToSubtask" | "readRef" | "limits" |
   keyof FilePreviewSource> & FilePreviewSource & {
     readonly limits: LimitSource;
     removeMachine?: NonNullable<CommandActions["removeMachine"]>;
@@ -520,6 +522,13 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     const policy = (await this.machineSettings(machineId)).taskPolicy;
     if (!policy) throw new ProtocolError("unsupported_op", "Machine policy is unavailable");
     if (policy.revision !== ifRevision) throw new ProtocolError("stale_revision", "Machine policy has changed");
+    // The profiles patch goes only to a writer that advertises profile subtasks and publishes their policy (§§8.6, 11.5).
+    if ("profiles" in patch) {
+      const machine = (await this.source.machines()).find(row => row.id === machineId);
+      if (machine?.taskProfileChildren !== true || machine.taskProfilePolicy?.revision !== ifRevision) {
+        throw new ProtocolError("unsupported_op", "The machine does not take execution profile policy");
+      }
+    }
     await this.client.setMachineTaskPolicy(machineId, patch, ifRevision);
   };
 
@@ -574,7 +583,25 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
 
   async createThread(input: NewThread): Promise<string> {
     const request = { ...input };
+    await this.checkProfile(request.machineId, request.runtime, request.profile);
     return this.client.createThread({ ...request, mode: await this.creationMode(request) });
+  }
+
+  /**
+   * Checked again immediately before a command naming a runtime is signed: a runtime that runs only under a profile is sent
+   * with exactly the profile the writer's current verified inventory advertises for it (and that the person consented to);
+   * any other runtime is sent with none. Anything else signs nothing.
+   */
+  private async checkProfile(machineId: string, runtime: string, profile: ProfileId | undefined): Promise<void> {
+    if (!isProfileRuntime(runtime)) {
+      if (profile !== undefined) throw new ProtocolError("invalid", "This runtime runs without an execution profile");
+      return;
+    }
+    const machine = (await this.source.machines()).find(row => row.id === machineId);
+    const offer = machine && profileOffer(machine, runtime);
+    if (!offer?.offered || profile === undefined || offer.profile !== profile) {
+      throw new ProtocolError("unsupported_target", "The writer does not offer this execution profile now");
+    }
   }
 
   async startProjectThread(input: NewThread, text: string, onQueued?: () => void,
@@ -591,6 +618,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
         throw new ProtocolError("unknown_project", "The selected project or runtime is no longer available");
       }
     }
+    await this.checkProfile(machineId, runtime, request.profile);
     return this.client.startProjectThread({ ...request, mode: await this.creationMode(request) }, text, onQueued, onPrepared, attachments, descriptor);
   }
 
@@ -742,7 +770,14 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.queueEdit(await this.writer(threadId), threadId, itemId, { retry: true });
   }
 
-  async switchThreadRuntime(thread: string, expectedRuntimeEpoch: number, runtime: string, settings?: ThreadSettings): Promise<void> {
+  async switchThreadRuntime(thread: string, expectedRuntimeEpoch: number, runtime: string, settings?: ThreadSettings, profile?: ProfileId): Promise<void> {
+    const { target } = await this.verifiedHeader(thread, expectedRuntimeEpoch);
+    await this.checkProfile(target, runtime, profile);
+    await this.client.threadRuntimeSwitch(target, thread, expectedRuntimeEpoch, runtime, settings, profile);
+  }
+
+  /** The thread's verified header from its writer, at the runtime epoch the person saw; anything else signs nothing. */
+  private async verifiedHeader(thread: string, expectedRuntimeEpoch: number): Promise<{ target: string; header: RecordBody }> {
     const target = await this.writer(thread);
     const header = await this.records.record(thread, "itm_thread");
     if (header?.kind !== "thread" || header.status !== "completed" || header.data.machine !== target) {
@@ -750,7 +785,22 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     }
     if (Object.hasOwn(header.data, "importedFrom")) throw new ProtocolError("read_only_thread", "Imported thread is read-only");
     if ((header.data.runtimeEpoch ?? 0) !== expectedRuntimeEpoch) throw new ProtocolError("stale_runtime", "Runtime selection changed");
-    await this.client.threadRuntimeSwitch(target, thread, expectedRuntimeEpoch, runtime, settings);
+    return { target, header };
+  }
+
+  /**
+   * §5.9 adoption, after the person confirmed it for this thread. Checked against the verified header now: the same runtime and
+   * epoch the confirmation named, still without a valid profile, and the writer's current inventory still advertising the
+   * profile the person consented to. Each press signs a new command id.
+   */
+  async adoptThreadProfile(thread: string, adoption: ProfileAdoption): Promise<void> {
+    const { target, header } = await this.verifiedHeader(thread, adoption.expectedRuntimeEpoch);
+    const profile = threadProfileOf(header.data);
+    if (header.data.runtime !== adoption.expectedRuntime || profile.kind !== "missing" || profile.runtime !== adoption.expectedRuntime) {
+      throw new ProtocolError("stale_runtime", "The thread's runtime or profile changed");
+    }
+    await this.checkProfile(target, adoption.expectedRuntime, adoption.profile);
+    await this.client.adoptThreadProfile(target, thread, adoption);
   }
 
   /** The writer validates against its catalog and applies the patch from the thread's next turn. */
@@ -844,7 +894,16 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   }
 
   async setThreadSettings(threadId: string, settings: ThreadSettings): Promise<void> {
-    await this.client.threadSettings(await this.writer(threadId), threadId, settings);
+    const target = await this.writer(threadId);
+    // A thread whose verified header holds a valid profile takes a change only when it names that runtime, its epoch and the
+    // profile it holds (§5.9). The header is read now, so the fence is the one the writer holds.
+    const header = await this.records.record(threadId, "itm_thread");
+    const data = header?.kind === "thread" && header.data.machine === target ? header.data : undefined;
+    const profile = data ? threadProfileOf(data) : { kind: "none" as const };
+    const fence = profile.kind === "valid" && typeof data?.runtime === "string"
+      ? { expectedRuntime: data.runtime, expectedRuntimeEpoch: typeof data.runtimeEpoch === "number" ? data.runtimeEpoch : 0, profile: profile.profile }
+      : undefined;
+    await this.client.threadSettings(target, threadId, settings, fence);
   }
 
   async interrupt(threadId: string, force = false): Promise<void> {
@@ -903,6 +962,19 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       return;
     }
 
+    // A card that names an execution profile is approved once, with exactly the profile the person saw on it; one this client
+    // does not know, or a malformed one, is never approved. A decline names none.
+    const named = approvalProfileOf(item.data);
+    if (decision !== "decline" && decision !== "cancel" && (named || options.profile !== undefined)) {
+      if (named?.state !== "bound" || options.profile !== named.profile) {
+        throw new ProtocolError("bind_mismatch", "The approval's execution profile is not the one reviewed");
+      }
+      if (decision !== "approve_once" || (options.scope ?? "once") !== "once") {
+        throw new ProtocolError("scope_not_offered", "An execution profile is approved once only");
+      }
+      await this.client.approve(await this.writer(threadId), threadId, bound, "approve_once", { scope: "once", profile: named.profile });
+      return;
+    }
     const extendedScope = decision === "approve_machine" ? "machine" :
       decision === "trust_server_readonly" ? "server_readonly" : undefined;
     const scope = options.scope ?? extendedScope ?? (decision === "approve_session" ? "session" : "once");
@@ -1015,7 +1087,9 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     }
     const { action, cwd, reason, scope, choices } = record.data;
     if (!action || typeof action !== "object" || !offered(scope, "once")) return;
-    const approve = offered(choices, "approve_once");
+    // A child's request that names an execution profile is approved in its own thread, where the card shows the profile; here
+    // it can only be declined.
+    const approve = offered(choices, "approve_once") && !approvalProfileOf(record.data);
     const decline = offered(choices, "decline");
     if (!approve && !decline) return;
     let fileChange: SubtaskFileChangePreview | undefined;
@@ -1072,7 +1146,8 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       return;
     }
     if (!offered(record.data.choices, decision) || !offered(record.data.scope, "once") ||
-        options.mode !== undefined || options.feedback !== undefined) {
+        options.mode !== undefined || options.feedback !== undefined ||
+        (decision === "approve_once" && approvalProfileOf(record.data))) {
       throw new ProtocolError("unknown_request", "Subtask approval has changed");
     }
     this.requireCommittedInteraction(threadId, current, "unknown_request");

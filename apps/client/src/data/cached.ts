@@ -1,6 +1,8 @@
 import { firstPoint, labelAt, runLabelsOf, type RunLabels } from "./run-labels";
 import { isProjectId } from "@bosun/identity";
 import type { LimitSource } from "./limits";
+import { isKnownRuntime, runtimeLabel } from "./runtime-identity";
+import { threadProfileOf } from "./native-profiles";
 import { headerModelSettings, needsRecordWriter, parentThreadId, pendingQueue, timelineItem, type RecordWriterContext } from "./record-view";
 import { PR_SNAPSHOT_ITEM, pullRequestFromRecord, withPullRequests } from "./pull-requests";
 import { relationshipHeader } from "./threadRelationships";
@@ -30,7 +32,7 @@ export interface CachedStoreBridge {
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" ? value as Record<string, unknown> : {};
 const text = (value: unknown) => typeof value === "string" ? value : "";
-const runtime = (value: unknown): Runtime => value === "codex" || value === "Codex" ? "Codex" : value === "dsh" || value === "DSH" ? "DSH" : "Claude Code";
+const runtime = (value: unknown): Runtime => runtimeLabel(value, true);
 
 /** A cached `{ epoch, seq }`, or nothing when the index predates it or holds something else. */
 function readPosition(value: unknown): { epoch: number; seq: number } | undefined {
@@ -52,7 +54,8 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   const data = object(h.data ?? h);
   const location = object(index.location ?? h.location);
   const locationRuntime = runtime(location.runtime ?? data.runtime);
-  const writerSettings = index.writerSettings as ThreadSummary["writerSettings"] ?? headerModelSettings(locationRuntime, data);
+  const writerSettings = isKnownRuntime(locationRuntime)
+    ? index.writerSettings as ThreadSummary["writerSettings"] ?? headerModelSettings(locationRuntime, data) : undefined;
   const project = object(data.project);
   // §5.2.1: a native thread whose header says `project: null` runs in a scratch directory. Imported history
   // with a null project keeps its own grouping (§5.2 import schema); the directory is never named.
@@ -69,9 +72,12 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   const lineage = relationshipHeader(canonicalHeader);
   // Only the header's own record of its runtimes is known here (no rows): the runtime of each message still comes from where it began.
   const runLabels = deriveRunLabels(storedEvents({ ...h, runtimeEvents }), [], []);
+  // A cached header says what the verified one said about its profile; imported history has none.
+  const executionProfile = provenance.imported ? undefined : threadProfileOf(data);
   return {
     ...provenance, ...projectedContinuation(canonicalHeader, id, machineId),
     ...(workspace && { workspace }), ...(writerSettings && { writerSettings }), ...(runLabels.length && { runLabels }),
+    ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&
       { runtimeEpoch: data.runtimeEpoch }),
     id, archived, ...(parentId && { parentThreadId: parentId }), title: threadDisplayTitle({ title: text(index.title ?? h.title ?? data.title), id }),

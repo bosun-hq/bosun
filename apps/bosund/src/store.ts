@@ -24,6 +24,9 @@ import type { SealedFrame } from "./files/results.ts";
 import type { TaskReference } from "./refs/task-references.ts";
 import type { PreparedContinuation } from "./native-history/continuation.ts";
 import type { ScratchPin } from "./scratch/files.ts";
+import { ProfileStore } from "./profiles.ts";
+import { profilesEnforced } from "./profile-enforcement.ts";
+import type { ProfileId } from "@bosun/protocol";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
@@ -96,6 +99,8 @@ export interface SessionReplacement {
 export type PreparedThread = Omit<ThreadInfo, "nativeThread"> & {
   nonce: string;
   rejected?: ResultReason;
+  /** The signed execution profile of a profile runtime's creation (§5.3); absent on preparations made without one. */
+  profile?: ProfileId;
   creation?: { selection: SettingSelection; settings: RunSettings };
   continuation?: PreparedContinuation;
 };
@@ -285,6 +290,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export class DaemonStore {
+  /** Profile state; present only while this writer enforces native execution profiles. */
+  readonly profiles: ProfileStore | undefined;
+
   constructor(readonly log: SqliteEventLog) {
     this.log.db.run(SCHEMA);
     if (!this.log.db.query<{ name: string }, []>("PRAGMA table_info(command_ledger)").all().some(col => col.name === "thread")) {
@@ -300,6 +308,7 @@ export class DaemonStore {
     if (this.log.db.query("SELECT 1 FROM thread_prepare LIMIT 1").get()) {
       this.durable(() => this.fencePreparations());
     }
+    this.profiles = profilesEnforced() ? new ProfileStore(this.log.db, Date.now) : undefined;
   }
 
   /** Run `fn` in one IMMEDIATE transaction (nested appends become savepoints). */
@@ -472,6 +481,8 @@ export class DaemonStore {
 
   rejectThreadPrepare(info: PreparedThread, rejected: ResultReason): void {
     this.updateThreadPrepare({ ...info, rejected });
+    // An abandoned preparation never becomes a thread, so its exception goes with it.
+    if (this.profiles?.preparedException(info.thread)) this.profiles.dropException(info.thread);
   }
 
   updateThreadPrepare(info: PreparedThread): void {

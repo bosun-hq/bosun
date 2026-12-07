@@ -1,4 +1,5 @@
 import { b64u, fromB64u } from "./b64.ts";
+import { parsePolicyProfiles, parseTaskRequestProfile, type ProfileId } from "./profiles.ts";
 import type { RecordBody } from "./types.ts";
 import { ProtocolError } from "./validate.ts";
 
@@ -15,6 +16,8 @@ export interface TaskPolicyRule {
   maxMode: "read_only" | "approval_required" | "auto";
   projects: "all" | string[];
   runtimes: "all" | string[];
+  /** Subtask profiles this rule accepts (§8.6). `"all"` runtimes never imply one. */
+  profiles?: ProfileId[];
 }
 
 export interface VersionedTaskPolicy { rule: TaskPolicyRule; revision: number }
@@ -31,12 +34,14 @@ type TaskRequestData = Omit<TaskDecisionBinding, "target"> & {
   textPreview: string;
   expiresAt: number;
   policyRevision: number;
+  /** Present only for an attempt that names a subtask profile (§8.6). */
+  profile?: ProfileId;
 };
 
 export type IncomingTaskRequest = RecordBody & { kind: "task_request" } & (
   | { status: "pending"; data: TaskRequestData }
   | { status: "completed"; data: TaskRequestData & { decision: "accept" | "decline"; decidedBy: string; at: number } }
-  | { status: "cancelled"; data: TaskRequestData & { reason: "expired" } }
+  | { status: "cancelled"; data: TaskRequestData & { reason: "expired" | "withdrawn" } }
 );
 
 export const isPolicyRevision = (value: unknown): value is number =>
@@ -58,12 +63,21 @@ export function isSpawnDigest(value: unknown): value is string {
 const BASE_FIELDS = ["request", "source", "task", "attempt", "spawnDigest", "project", "runtime", "mode",
   "textPreview", "expiresAt", "policyRevision"] as const;
 
-/** §8.6 records are closed because the signed client decision echoes this binding. */
-export function parseTaskRequest(record: RecordBody): IncomingTaskRequest {
+/**
+ * §8.6 records are closed because the signed client decision echoes this binding. A record naming a subtask profile is
+ * accepted only when the reader passes `profiles`, because deciding it needs the profile in the signed decision. That
+ * reader also accepts a card the target withdrew (`cancelled` with `reason: "withdrawn"`).
+ */
+export function parseTaskRequest(record: RecordBody, options: { profiles?: boolean } = {}): IncomingTaskRequest {
   const { item, kind, status, data } = record;
   const extra = status === "completed" ? ["decision", "decidedBy", "at"]
     : status === "cancelled" ? ["reason"] : [];
-  const fields = [...BASE_FIELDS, ...extra];
+  const profiled = options.profiles === true && Object.hasOwn(data, "profile");
+  const fields = [...BASE_FIELDS, ...extra, ...(profiled ? ["profile"] : [])];
+  if (profiled) {
+    try { parseTaskRequestProfile(data.runtime, data.profile); }
+    catch { throw new ProtocolError("invalid", "invalid task request record"); }
+  }
   if (kind !== "task_request" || (status !== "pending" && status !== "completed" && status !== "cancelled") ||
     Object.keys(data).length !== fields.length || !fields.every(field => Object.hasOwn(data, field)) ||
     !isId(data.request) || item !== data.request || !isId(data.source) || !isId(data.task) ||
@@ -73,7 +87,7 @@ export function parseTaskRequest(record: RecordBody): IncomingTaskRequest {
     typeof data.textPreview !== "string" || !isPolicyRevision(data.expiresAt) || !isPolicyRevision(data.policyRevision) ||
     (status === "completed" && ((data.decision !== "accept" && data.decision !== "decline") ||
       !isId(data.decidedBy) || !isPolicyRevision(data.at))) ||
-    (status === "cancelled" && data.reason !== "expired")) {
+    (status === "cancelled" && data.reason !== "expired" && !(options.profiles === true && data.reason === "withdrawn"))) {
     throw new ProtocolError("invalid", "invalid task request record");
   }
   return record as IncomingTaskRequest;
@@ -85,6 +99,12 @@ export type TaskPolicyResultFields = {
   state?: "accepted" | "declined";
   rememberSkipped?: true;
 };
+
+/** A task policy rule's `profiles` as stored or sent: absent reads as none. */
+export function parseTaskPolicyProfiles(value: unknown): ProfileId[] {
+  try { return parsePolicyProfiles(value); }
+  catch { throw new ProtocolError("invalid", "invalid task policy profiles"); }
+}
 
 /** Accept only the two closed §8.6 success shapes, optionally bound to the originating operation. */
 export function parseTaskPolicyResult(

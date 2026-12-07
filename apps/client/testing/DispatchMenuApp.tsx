@@ -6,6 +6,8 @@
 //   - `scratch=1`: the opened thread `t-pay` is a scratch thread
 //   - `readonly=1`: the source is read-only
 //   - `offline=dev-vm`: dev-vm, where the thread's subtasks run, is offline
+//   - `profiles=1|outdated`: DSH on dev-vm is logged in; both machines advertise profile subtasks and dev-vm's DSH row lists the
+//     execution profile (`1`), or dev-vm is an earlier writer without them (`outdated`)
 import type { ModelEffort, RuntimeModel, RuntimeSummary } from "@bosun/identity";
 import type { MachineTaskPolicy } from "@bosun/protocol";
 import { host, mount, Scroll, View } from "nsh";
@@ -36,7 +38,8 @@ class DispatchSource extends FakeDataSource {
     const mapped = list.map((m): Machine => {
       if (m.id === "mac-mini") {
         return { ...m, runtimes: [runtime("claude", "logged_in", [["opus", "Opus"]])],
-          ...(host.params.orch !== "0" && { taskOrchestrationV1: true as const }) };
+          ...(host.params.orch !== "0" && { taskOrchestrationV1: true as const }),
+          ...(host.params.profiles && { taskProfileChildren: true as const }) };
       }
       if (m.id === "dev-vm") {
         // Asks before it runs a task from mac-mini, and accepts only one of its two projects by default.
@@ -44,8 +47,10 @@ class DispatchSource extends FakeDataSource {
           ...(host.params.offline === "dev-vm" && { online: false, lastSeen: "8 分钟前" }), runtimes: [
           runtime("claude", "logged_out", [["opus", "Opus"]]),
           runtime("codex", "logged_in", [["gpt", "GPT"]]),
-          runtime("dsh", "unknown", []),
-        ], machineSettings: settings(policy([], ["prj_pay-core"])) };
+          host.params.profiles ? { ...runtime("dsh", "logged_in", []), ...(host.params.profiles === "1" && { profiles: ["dsh_native_default" as const] }) }
+            : runtime("dsh", "unknown", []),
+        ], machineSettings: settings(policy([], ["prj_pay-core"])),
+        ...(host.params.profiles === "1" && { taskProfileChildren: true as const, taskProfilePolicy: { revision: 3, default: [], peers: [] } }) };
       }
       return m;
     });

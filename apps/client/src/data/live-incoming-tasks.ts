@@ -31,8 +31,9 @@ export class LiveIncomingTasks implements IncomingTaskSource {
 
   snapshot(): IncomingTaskEntry[] {
     return [...this.byThread.values()].flatMap(batch => batch.map(entry => {
-      const authorized = entry.state === "pending" && this.authorized(entry.request);
-      return { ...entry, canRemember: authorized, availability: !authorized ? "forbidden" :
+      const authorized = entry.state === "pending" && !entry.request.unsupportedProfile && this.authorized(entry.request);
+      // A decision on a request that names a profile is never remembered (§8.6).
+      return { ...entry, canRemember: authorized && entry.request.profile === undefined, availability: !authorized ? "forbidden" :
         this.ready(entry.request) ? "ready" : "offline" };
     }));
   }
@@ -53,9 +54,12 @@ export class LiveIncomingTasks implements IncomingTaskSource {
       return "not_sent";
     }
     if (entry?.availability !== "ready" || (remember && !entry.canRemember)) return "not_sent";
-    const { target, task, attempt, request: id, spawnDigest } = entry.request;
+    // The profile signed is the one the current verified request names, and it must be the one the person was shown.
+    const { target, task, attempt, request: id, spawnDigest, profile } = entry.request;
+    if (profile !== request.profile || (profile !== undefined && remember)) return "not_sent";
     try {
-      const value = await this.commands.decideTask({ target, task, attempt, request: id, spawnDigest }, decision, remember || undefined);
+      const value = await this.commands.decideTask({ target, task, attempt, request: id, spawnDigest, ...(profile !== undefined && { profile }) },
+        decision, remember || undefined);
       if (value.outcome !== "accepted" || value.disposition !== "applied" || value.attempt !== attempt ||
           value.state !== (decision === "accept" ? "accepted" : "declined") ||
           typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) || value.revision < 0 ||

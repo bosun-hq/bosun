@@ -1,0 +1,1106 @@
+{
+  "items": [
+    [
+      {
+        "body": {
+          "data": {
+            "delivery": "new",
+            "from": "<client>",
+            "origin": "user",
+            "text": "First prompt"
+          },
+          "item": "<msg1>",
+          "kind": "user_message",
+          "run": "<run1>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "user_message"
+      },
+      {
+        "body": {
+          "data": {
+            "text": "Reply to First prompt"
+          },
+          "item": "<run1>_reply",
+          "kind": "assistant_message",
+          "run": "<run1>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "assistant_message"
+      },
+      {
+        "body": {
+          "data": {
+            "trigger": "user"
+          },
+          "item": "<run1>",
+          "kind": "run",
+          "run": "<run1>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "run"
+      },
+      {
+        "body": {
+          "data": {
+            "effort": null,
+            "fast": false,
+            "machine": "<machine>",
+            "mode": "approval_required",
+            "model": "dsh-model",
+            "project": {
+              "id": "prj_test",
+              "path": "<dir>"
+            },
+            "runtime": "dsh",
+            "runtimeEpoch": 2
+          },
+          "item": "<itm1>",
+          "kind": "thread",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "thread"
+      },
+      {
+        "body": {
+          "data": {
+            "delivery": "new",
+            "from": "<client>",
+            "origin": "user",
+            "text": "Second prompt"
+          },
+          "item": "<msg2>",
+          "kind": "user_message",
+          "run": "<run2>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "user_message"
+      },
+      {
+        "body": {
+          "data": {
+            "code": "runtime_handoff",
+            "level": "info",
+            "method": "tagged_prefix",
+            "runtimeEpoch": 2,
+            "workspace": "same"
+          },
+          "item": "<itm2>",
+          "kind": "notice",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "notice"
+      },
+      {
+        "body": {
+          "data": {
+            "text": "Reply to Second prompt"
+          },
+          "item": "<run2>_reply",
+          "kind": "assistant_message",
+          "run": "<run2>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "assistant_message"
+      },
+      {
+        "body": {
+          "data": {
+            "trigger": "user"
+          },
+          "item": "<run2>",
+          "kind": "run",
+          "run": "<run2>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "run"
+      }
+    ],
+    [
+      {
+        "body": {
+          "data": {
+            "effort": null,
+            "fast": false,
+            "machine": "<machine>",
+            "mode": "approval_required",
+            "model": "dsh-model",
+            "project": {
+              "id": "prj_test",
+              "path": "<dir>"
+            },
+            "runtime": "dsh",
+            "runtimeEpoch": 1
+          },
+          "item": "<itm1>",
+          "kind": "thread",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "thread"
+      },
+      {
+        "body": {
+          "data": {
+            "delivery": "new",
+            "from": "<client>",
+            "origin": "user",
+            "text": "Codex now DSH"
+          },
+          "item": "<msg3>",
+          "kind": "user_message",
+          "run": "<run3>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "user_message"
+      },
+      {
+        "body": {
+          "data": {
+            "code": "runtime_handoff",
+            "level": "info",
+            "method": "tagged_prefix",
+            "runtimeEpoch": 1,
+            "workspace": "same"
+          },
+          "item": "<itm3>",
+          "kind": "notice",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "notice"
+      },
+      {
+        "body": {
+          "data": {
+            "text": "Reply to Codex now DSH"
+          },
+          "item": "<run3>_reply",
+          "kind": "assistant_message",
+          "run": "<run3>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "assistant_message"
+      },
+      {
+        "body": {
+          "data": {
+            "trigger": "user"
+          },
+          "item": "<run3>",
+          "kind": "run",
+          "run": "<run3>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "run"
+      }
+    ],
+    [
+      {
+        "body": {
+          "data": {
+            "effort": null,
+            "fast": false,
+            "machine": "<machine>",
+            "mode": "approval_required",
+            "model": "dsh-model",
+            "project": {
+              "id": "prj_test",
+              "path": "<dir>"
+            },
+            "runtime": "dsh"
+          },
+          "item": "<itm1>",
+          "kind": "thread",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "thread"
+      },
+      {
+        "body": {
+          "data": {
+            "delivery": "new",
+            "from": "<client>",
+            "origin": "user",
+            "text": "Profiled prompt"
+          },
+          "item": "<msg4>",
+          "kind": "user_message",
+          "run": "<run4>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "user_message"
+      },
+      {
+        "body": {
+          "data": {
+            "text": "Reply to Profiled prompt"
+          },
+          "item": "<run4>_reply",
+          "kind": "assistant_message",
+          "run": "<run4>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "assistant_message"
+      },
+      {
+        "body": {
+          "data": {
+            "trigger": "user"
+          },
+          "item": "<run4>",
+          "kind": "run",
+          "run": "<run4>",
+          "status": "completed",
+          "ts": "<time>"
+        },
+        "kind": "run"
+      }
+    ]
+  ],
+  "opens": [
+    {
+      "model": "dsh-model",
+      "resume": null,
+      "runtime": "dsh"
+    },
+    {
+      "model": "dsh-model",
+      "resume": null,
+      "runtime": "dsh"
+    },
+    {
+      "model": "dsh-model",
+      "resume": "dsh-0",
+      "runtime": "dsh"
+    },
+    {
+      "model": "dsh-model",
+      "resume": null,
+      "runtime": "dsh"
+    }
+  ],
+  "results": [
+    {
+      "label": "create dsh",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "item": "<itm1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "create-dsh",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "create codex",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "item": "<itm1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd1>",
+        "thread": "<thread codex>"
+      }
+    },
+    {
+      "label": "create dsh with profile",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "item": "<itm1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd2>",
+        "thread": "<thread profiled>"
+      }
+    },
+    {
+      "label": "scratch create with profile",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "invalid",
+        "replyTo": "<cmd3>"
+      }
+    },
+    {
+      "label": "create replay",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "item": "<itm1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "create-dsh",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "create replay with profile",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "item": "<itm1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd4>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "prompt dsh",
+      "result": {
+        "at": "<time>",
+        "disposition": "dispatched",
+        "item": "<msg1>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd5>",
+        "run": "<run1>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "prompt profiled",
+      "result": {
+        "at": "<time>",
+        "disposition": "dispatched",
+        "item": "<msg4>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd6>",
+        "run": "<run4>",
+        "thread": "<thread profiled>"
+      }
+    },
+    {
+      "label": "settings dsh",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "unsupported_setting",
+        "replyTo": "<cmd7>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "settings reset",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd8>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "settings with expected runtime",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "invalid",
+        "replyTo": "<cmd9>"
+      }
+    },
+    {
+      "label": "adoption shape",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "invalid",
+        "replyTo": "<cmd10>"
+      }
+    },
+    {
+      "label": "switch with profile toward codex",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "invalid",
+        "replyTo": "<cmd11>"
+      }
+    },
+    {
+      "label": "switch dsh to codex",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd12>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "switch back with profile",
+      "result": {
+        "at": "<time>",
+        "op": "command_result",
+        "outcome": "rejected",
+        "reason": "invalid",
+        "replyTo": "<cmd13>"
+      }
+    },
+    {
+      "label": "switch back to dsh",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd14>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "prompt after switch",
+      "result": {
+        "at": "<time>",
+        "disposition": "dispatched",
+        "item": "<msg2>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd15>",
+        "run": "<run2>",
+        "thread": "<thread dsh>"
+      }
+    },
+    {
+      "label": "switch codex to dsh",
+      "result": {
+        "at": "<time>",
+        "disposition": "applied",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd16>",
+        "thread": "<thread codex>"
+      }
+    },
+    {
+      "label": "prompt switched codex",
+      "result": {
+        "at": "<time>",
+        "disposition": "dispatched",
+        "item": "<msg3>",
+        "op": "command_result",
+        "outcome": "accepted",
+        "replyTo": "<cmd17>",
+        "run": "<run3>",
+        "thread": "<thread codex>"
+      }
+    }
+  ],
+  "schema": {
+    "objects": [
+      "index approval_exact_machine_action: CREATE INDEX approval_exact_machine_action ON approval_exact_machine_rules(action_key)",
+      "index command_ledger_result: CREATE INDEX command_ledger_result ON command_ledger (result_id)",
+      "index command_progress_thread: CREATE INDEX command_progress_thread ON command_progress (thread)",
+      "index items_kind_status: CREATE INDEX items_kind_status ON items (thread, kind, status)",
+      "index items_run: CREATE INDEX items_run ON items (thread, run, kind, status)",
+      "index mcp_authorization_server_tool: CREATE INDEX mcp_authorization_server_tool ON mcp_authorization(server, tool, kind)",
+      "index mcp_authorization_setting: CREATE UNIQUE INDEX mcp_authorization_setting ON mcp_authorization(server, tool, kind) WHERE kind IN ('setting', 'classification')",
+      "index subtask_parent_current: CREATE UNIQUE INDEX subtask_parent_current ON subtask_parent (task) WHERE current = 1",
+      "index subtask_peer_messages_inbox: CREATE INDEX subtask_peer_messages_inbox ON subtask_peer_messages (to_task, to_attempt, created_at, id)",
+      "index subtask_peer_messages_pending: CREATE INDEX subtask_peer_messages_pending ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL",
+      "table approval_exact_machine_rules: CREATE TABLE approval_exact_machine_rules ( id TEXT PRIMARY KEY, action_key TEXT NOT NULL, session_key TEXT, scope TEXT NOT NULL, proof TEXT NOT NULL, authorization TEXT NOT NULL, context TEXT ) STRICT",
+      "table approval_policy_rules: CREATE TABLE approval_policy_rules ( id TEXT PRIMARY KEY, project TEXT, thread TEXT, rule TEXT NOT NULL, authorization TEXT NOT NULL, binding TEXT ) STRICT",
+      "table bosun_advertised_projects: CREATE TABLE bosun_advertised_projects ( account TEXT NOT NULL, machine TEXT NOT NULL, key TEXT NOT NULL, candidate TEXT NOT NULL, path TEXT NOT NULL, advertised INTEGER NOT NULL, PRIMARY KEY(account, machine, key, candidate) ) STRICT",
+      "table bosun_machine_label: CREATE TABLE bosun_machine_label ( account TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (account, machine) ) STRICT",
+      "table bosun_quota_schedule: CREATE TABLE bosun_quota_schedule ( name TEXT PRIMARY KEY CHECK(name IN ('claude', 'codex', 'publication', 'publication:claude', 'publication:codex')), started INTEGER NOT NULL CHECK(started >= 0), next INTEGER NOT NULL CHECK(next >= 0), failures INTEGER NOT NULL CHECK(failures BETWEEN 0 AND 6), inFlight INTEGER NOT NULL CHECK(inFlight IN (0, 1)), rateLimitedUntil INTEGER NOT NULL DEFAULT 0 CHECK(rateLimitedUntil >= 0), lastManualAt INTEGER NOT NULL DEFAULT 0 CHECK(lastManualAt >= 0) ) STRICT",
+      "table bosun_runtime_billing: CREATE TABLE bosun_runtime_billing ( account TEXT NOT NULL, machine TEXT NOT NULL, runtime TEXT NOT NULL CHECK (runtime IN ('claude', 'codex')), mode TEXT NOT NULL CHECK (mode IN ('subscription', 'api_key')), revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991), PRIMARY KEY (account, machine, runtime) ) STRICT",
+      "table bosun_task_discovery: CREATE TABLE bosun_task_discovery ( author TEXT PRIMARY KEY, seq INTEGER NOT NULL, envelope TEXT NOT NULL ) STRICT",
+      "table command_frames: CREATE TABLE command_frames ( sender TEXT NOT NULL, request TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, text TEXT NOT NULL, bytes INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (sender, request, seq) ) STRICT",
+      "table command_ledger: CREATE TABLE command_ledger ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL, result_id TEXT, result TEXT, result_queued INTEGER NOT NULL DEFAULT 0, processed_at INTEGER NOT NULL, thread TEXT, PRIMARY KEY (sender, id) ) STRICT",
+      "table command_payloads: CREATE TABLE command_payloads ( sender TEXT NOT NULL, request TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (sender, request) ) STRICT",
+      "table command_progress: CREATE TABLE command_progress ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, thread TEXT NOT NULL, progress TEXT NOT NULL, started_at INTEGER NOT NULL, PRIMARY KEY (sender, id) ) STRICT",
+      "table device_list: CREATE TABLE device_list (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
+      "table grant_outbox: CREATE TABLE grant_outbox ( scope TEXT NOT NULL, key TEXT NOT NULL, recipient TEXT NOT NULL, envelope TEXT NOT NULL, stored INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, key, recipient) ) STRICT",
+      "table identity_state: CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT",
+      "table isolated_workspaces: CREATE TABLE isolated_workspaces (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT",
+      "table items: CREATE TABLE items ( thread TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, run TEXT, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (thread, item) ) STRICT",
+      "table limit_runtime: CREATE TABLE limit_runtime ( thread TEXT PRIMARY KEY, state TEXT NOT NULL ) STRICT",
+      "table mcp_authorization: CREATE TABLE mcp_authorization ( id TEXT PRIMARY KEY, server TEXT NOT NULL, tool TEXT NOT NULL, kind TEXT NOT NULL, evidence TEXT NOT NULL )",
+      "table native_history_thread_binding: CREATE TABLE native_history_thread_binding ( staged_thread TEXT PRIMARY KEY, account_key TEXT NOT NULL, nonce TEXT NOT NULL, writer_epoch INTEGER NOT NULL DEFAULT 0 ) STRICT, WITHOUT ROWID",
+      "table native_sessions: CREATE TABLE native_sessions ( thread TEXT NOT NULL, runtime TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (thread, runtime) ) STRICT",
+      "table pair_invitations: CREATE TABLE pair_invitations (id TEXT PRIMARY KEY NOT NULL) STRICT",
+      "table progress_aliases: CREATE TABLE progress_aliases ( thread TEXT NOT NULL, alias TEXT NOT NULL, item TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (thread, alias), UNIQUE (thread, item, role) ) STRICT",
+      "table records: CREATE TABLE records ( thread TEXT NOT NULL REFERENCES threads(thread), epoch INTEGER NOT NULL CHECK (epoch >= 0), seq INTEGER NOT NULL CHECK (seq >= 1), payload BLOB NOT NULL, appended_at INTEGER NOT NULL, PRIMARY KEY (thread, epoch, seq) ) STRICT, WITHOUT ROWID",
+      "table ref_task_attempts: CREATE TABLE ref_task_attempts ( task TEXT PRIMARY KEY, attempt TEXT NOT NULL, parent TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL, not_after INTEGER NOT NULL , reason TEXT) STRICT",
+      "table ref_task_grants: CREATE TABLE ref_task_grants ( task TEXT NOT NULL, attempt TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY (task, attempt, source, ref) ) STRICT",
+      "table ref_task_outbox: CREATE TABLE ref_task_outbox ( id TEXT PRIMARY KEY, task TEXT NOT NULL, attempt TEXT NOT NULL, envelope TEXT NOT NULL, not_after INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table runtime_handoff: CREATE TABLE runtime_handoff ( thread TEXT PRIMARY KEY, handoff TEXT NOT NULL ) STRICT",
+      "table s3_delete_outbox: CREATE TABLE s3_delete_outbox ( storage_id TEXT NOT NULL, file_key TEXT NOT NULL DEFAULT '', blob TEXT NOT NULL DEFAULT '', object_key TEXT, thread TEXT NOT NULL, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (storage_id, file_key, blob) ) STRICT",
+      "table scratch_removal: CREATE TABLE scratch_removal ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table session_replacement: CREATE TABLE session_replacement ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table subtask_card_record: CREATE TABLE subtask_card_record ( id INTEGER PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_command: CREATE TABLE subtask_command ( sender TEXT NOT NULL, command TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (sender, command) ) STRICT",
+      "table subtask_effect: CREATE TABLE subtask_effect ( id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL ) STRICT",
+      "table subtask_heartbeat_clock: CREATE TABLE subtask_heartbeat_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), at INTEGER NOT NULL ) STRICT",
+      "table subtask_heartbeat_key: CREATE TABLE subtask_heartbeat_key ( attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL, list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table subtask_parent: CREATE TABLE subtask_parent ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, current INTEGER NOT NULL, body TEXT NOT NULL ) STRICT",
+      "table subtask_peer_messages: CREATE TABLE subtask_peer_messages ( id TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, from_task TEXT NOT NULL, from_attempt TEXT NOT NULL, to_task TEXT NOT NULL, to_attempt TEXT NOT NULL, body TEXT NOT NULL, body_bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER, read_at INTEGER ) STRICT",
+      "table subtask_policy: CREATE TABLE subtask_policy ( source TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_policy_caps: CREATE TABLE subtask_policy_caps ( slot INTEGER PRIMARY KEY CHECK (slot = 1), account_cap TEXT, local_cap TEXT ) STRICT",
+      "table subtask_policy_state: CREATE TABLE subtask_policy_state ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision INTEGER NOT NULL, inbox TEXT ) STRICT",
+      "table subtask_queue_clock: CREATE TABLE subtask_queue_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sequence INTEGER NOT NULL ) STRICT",
+      "table subtask_reference: CREATE TABLE subtask_reference ( attempt TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt, ref) ) STRICT",
+      "table subtask_result_claim: CREATE TABLE subtask_result_claim ( attempt TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, parent_run TEXT NOT NULL, runtime_gen TEXT NOT NULL, source TEXT NOT NULL , state TEXT NOT NULL DEFAULT 'uncertain', receipt TEXT, digest TEXT, prior_refusal INTEGER NOT NULL DEFAULT 0) STRICT",
+      "table subtask_target: CREATE TABLE subtask_target ( attempt TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_task_counter: CREATE TABLE subtask_task_counter ( task TEXT PRIMARY KEY, user_retries INTEGER NOT NULL CHECK (user_retries BETWEEN 0 AND 3) ) STRICT",
+      "table subtask_tombstone: CREATE TABLE subtask_tombstone ( parent TEXT NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (parent, attempt) ) STRICT",
+      "table subtask_user_retry: CREATE TABLE subtask_user_retry ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, from_attempt TEXT NOT NULL UNIQUE, command TEXT NOT NULL, ceiling TEXT NOT NULL, action TEXT NOT NULL, model_source TEXT NOT NULL CHECK (model_source IN ('sent', 'default')), spawn TEXT NOT NULL, digest TEXT NOT NULL, sender TEXT NOT NULL, signed_id TEXT NOT NULL, at INTEGER NOT NULL ) STRICT",
+      "table subtask_user_retry_fence: CREATE TABLE subtask_user_retry_fence (attempt TEXT PRIMARY KEY) STRICT",
+      "table t3_publication: CREATE TABLE t3_publication ( staged_thread TEXT PRIMARY KEY, writer_thread TEXT UNIQUE, through_seq INTEGER NOT NULL, published_seq INTEGER NOT NULL DEFAULT 0, writer_seq INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table t3_publication_blobs: CREATE TABLE t3_publication_blobs ( staged_thread TEXT NOT NULL, attachment TEXT NOT NULL, source_path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, blob TEXT, file_key TEXT, ciphertext BLOB, blob_scope TEXT, PRIMARY KEY (staged_thread, attachment) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_items: CREATE TABLE t3_publication_items ( staged_thread TEXT NOT NULL, item TEXT NOT NULL, body_hash TEXT NOT NULL, PRIMARY KEY (staged_thread, item) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_records: CREATE TABLE t3_publication_records ( staged_thread TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (staged_thread, seq) ) STRICT, WITHOUT ROWID",
+      "table thread_creation_modes: CREATE TABLE thread_creation_modes ( thread TEXT PRIMARY KEY, mode TEXT NOT NULL ) STRICT",
+      "table thread_delete_dependency: CREATE TABLE thread_delete_dependency ( parent TEXT NOT NULL, child TEXT NOT NULL, PRIMARY KEY (parent, child) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_fence: CREATE TABLE thread_delete_fence ( thread TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES thread_delete_journal(root), ordinal INTEGER NOT NULL, nonce TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, marker TEXT, service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2), local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1)), UNIQUE (root, ordinal) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_journal: CREATE TABLE thread_delete_journal ( account TEXT NOT NULL, writer TEXT NOT NULL, root TEXT NOT NULL UNIQUE, generation INTEGER PRIMARY KEY, request_digest TEXT NOT NULL, CHECK (generation > 0) ) STRICT",
+      "table thread_delete_source: CREATE TABLE thread_delete_source ( account TEXT NOT NULL, writer TEXT NOT NULL, staged TEXT NOT NULL, PRIMARY KEY (account, writer, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_stage: CREATE TABLE thread_delete_stage ( thread TEXT NOT NULL REFERENCES thread_delete_fence(thread), staged TEXT NOT NULL, PRIMARY KEY (thread, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_workspace: CREATE TABLE thread_delete_workspace ( thread TEXT PRIMARY KEY REFERENCES thread_delete_fence(thread), lifecycle TEXT NOT NULL ) STRICT, WITHOUT ROWID",
+      "table thread_import_continuation: CREATE TABLE thread_import_continuation ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_key_checkpoint: CREATE TABLE thread_key_checkpoint ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_keys: CREATE TABLE thread_keys ( thread TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, material TEXT NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_prepare: CREATE TABLE thread_prepare ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_settings: CREATE TABLE thread_settings ( thread TEXT PRIMARY KEY, creation TEXT NOT NULL, settings TEXT NOT NULL ) STRICT",
+      "table thread_state: CREATE TABLE thread_state ( thread TEXT PRIMARY KEY, runtime TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, scratch TEXT, model TEXT, mode TEXT NOT NULL, native_thread TEXT, uplink_epoch INTEGER NOT NULL DEFAULT 0, uplink_seq INTEGER NOT NULL DEFAULT 0, diverged INTEGER NOT NULL DEFAULT 0, uplink_blocked TEXT, created_at INTEGER NOT NULL ) STRICT",
+      "table threads: CREATE TABLE threads ( thread TEXT PRIMARY KEY, created_at INTEGER NOT NULL ) STRICT",
+      "table workspace_cleanup: CREATE TABLE workspace_cleanup (owner TEXT PRIMARY KEY, after TEXT NOT NULL) STRICT",
+      "table writer_key_origin: CREATE TABLE writer_key_origin ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, parent TEXT, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_key_revocation: CREATE TABLE writer_key_revocation ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_rotation: CREATE TABLE writer_rotation ( thread TEXT PRIMARY KEY, previous_key TEXT NOT NULL, revocation INTEGER NOT NULL, material TEXT NOT NULL, checkpoint INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "trigger thread_delete_fence_record: CREATE TRIGGER thread_delete_fence_record BEFORE INSERT ON records WHEN EXISTS (SELECT 1 FROM thread_delete_fence WHERE thread = NEW.thread) BEGIN SELECT RAISE(ABORT, 'thread deletion fence'); END"
+    ],
+    "version": 1
+  },
+  "starts": [
+    {
+      "settings": {
+        "effort": null,
+        "fast": false,
+        "model": "dsh-model"
+      },
+      "text": "First prompt"
+    },
+    {
+      "settings": {
+        "effort": null,
+        "fast": false,
+        "model": "dsh-model"
+      },
+      "text": "Profiled prompt"
+    },
+    {
+      "settings": {
+        "effort": null,
+        "fast": false,
+        "model": "dsh-model"
+      },
+      "text": "Second prompt"
+    },
+    {
+      "settings": {
+        "effort": null,
+        "fast": false,
+        "model": "dsh-model"
+      },
+      "text": "Codex now DSH"
+    }
+  ],
+  "store": {
+    "native_sessions": [
+      {
+        "binding": {
+          "account": "test-account",
+          "initialized": true,
+          "lastActiveAt": "<time>",
+          "lastSuccessAt": "<time>",
+          "model": "dsh-model",
+          "native": "dsh-0",
+          "nearLimit": false,
+          "position": {
+            "epoch": 0,
+            "hash": "<opaque1>",
+            "seq": 14
+          },
+          "state": "isolated-test-state",
+          "turns": 2
+        },
+        "runtime": "dsh",
+        "thread": "<thread dsh>"
+      },
+      {
+        "binding": {
+          "account": "test-account",
+          "initialized": true,
+          "lastActiveAt": "<time>",
+          "lastSuccessAt": "<time>",
+          "model": "dsh-model",
+          "native": "dsh-1",
+          "nearLimit": false,
+          "position": {
+            "epoch": 0,
+            "hash": "<opaque2>",
+            "seq": 6
+          },
+          "state": "isolated-test-state",
+          "turns": 1
+        },
+        "runtime": "dsh",
+        "thread": "<thread profiled>"
+      },
+      {
+        "binding": {
+          "account": "test-account",
+          "initialized": true,
+          "lastActiveAt": "<time>",
+          "lastSuccessAt": "<time>",
+          "model": "dsh-model",
+          "native": "dsh-3",
+          "nearLimit": false,
+          "position": {
+            "epoch": 0,
+            "hash": "<opaque3>",
+            "seq": 8
+          },
+          "state": "isolated-test-state",
+          "turns": 1
+        },
+        "runtime": "dsh",
+        "thread": "<thread codex>"
+      }
+    ],
+    "runtime_handoff": [],
+    "thread_creation_modes": [],
+    "thread_prepare": [],
+    "thread_settings": [
+      {
+        "creation": {},
+        "settings": {
+          "effort": null,
+          "fast": false,
+          "model": "dsh-model"
+        },
+        "thread": "<thread dsh>"
+      },
+      {
+        "creation": {
+          "model": "model-one"
+        },
+        "settings": {
+          "effort": null,
+          "fast": false,
+          "model": "dsh-model"
+        },
+        "thread": "<thread codex>"
+      },
+      {
+        "creation": {},
+        "settings": {
+          "effort": null,
+          "fast": false,
+          "model": "dsh-model"
+        },
+        "thread": "<thread profiled>"
+      }
+    ],
+    "thread_state": [
+      {
+        "created_at": "<time>",
+        "cwd": "<dir>",
+        "diverged": 0,
+        "mode": "approval_required",
+        "model": "dsh-model",
+        "native_thread": "dsh-0",
+        "project": "prj_test",
+        "runtime": "dsh",
+        "scratch": null,
+        "thread": "<thread dsh>",
+        "uplink_blocked": null,
+        "uplink_epoch": 0,
+        "uplink_seq": 14
+      },
+      {
+        "created_at": "<time>",
+        "cwd": "<dir>",
+        "diverged": 0,
+        "mode": "approval_required",
+        "model": "dsh-model",
+        "native_thread": "dsh-3",
+        "project": "prj_test",
+        "runtime": "dsh",
+        "scratch": null,
+        "thread": "<thread codex>",
+        "uplink_blocked": null,
+        "uplink_epoch": 0,
+        "uplink_seq": 8
+      },
+      {
+        "created_at": "<time>",
+        "cwd": "<dir>",
+        "diverged": 0,
+        "mode": "approval_required",
+        "model": "dsh-model",
+        "native_thread": "dsh-1",
+        "project": "prj_test",
+        "runtime": "dsh",
+        "scratch": null,
+        "thread": "<thread profiled>",
+        "uplink_blocked": null,
+        "uplink_epoch": 0,
+        "uplink_seq": 6
+      }
+    ]
+  },
+  "wire": [
+    [
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "dsh-model",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "dsh"
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "dispatch": {
+            "at": "<time>",
+            "run": "<run1>",
+            "state": "dispatching"
+          },
+          "from": "<client>",
+          "origin": "user",
+          "queue": {
+            "position": 1
+          },
+          "text": "First prompt"
+        },
+        "kind": "user_message",
+        "status": "running"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "from": "<client>",
+          "origin": "user",
+          "text": "First prompt"
+        },
+        "kind": "user_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "running"
+      },
+      {
+        "data": {
+          "text": "Reply to First prompt"
+        },
+        "kind": "assistant_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "model-one",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "codex",
+          "runtimeEpoch": 1
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "dsh-model",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "dsh",
+          "runtimeEpoch": 2
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "dispatch": {
+            "at": "<time>",
+            "run": "<run2>",
+            "state": "dispatching"
+          },
+          "from": "<client>",
+          "origin": "user",
+          "queue": {
+            "position": 1
+          },
+          "text": "Second prompt"
+        },
+        "kind": "user_message",
+        "status": "running"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "from": "<client>",
+          "origin": "user",
+          "text": "Second prompt"
+        },
+        "kind": "user_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "code": "runtime_handoff",
+          "level": "info",
+          "method": "tagged_prefix",
+          "runtimeEpoch": 2,
+          "workspace": "same"
+        },
+        "kind": "notice",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "running"
+      },
+      {
+        "data": {
+          "text": "Reply to Second prompt"
+        },
+        "kind": "assistant_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "completed"
+      }
+    ],
+    [
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "model-one",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "codex"
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "dsh-model",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "dsh",
+          "runtimeEpoch": 1
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "dispatch": {
+            "at": "<time>",
+            "run": "<run3>",
+            "state": "dispatching"
+          },
+          "from": "<client>",
+          "origin": "user",
+          "queue": {
+            "position": 1
+          },
+          "text": "Codex now DSH"
+        },
+        "kind": "user_message",
+        "status": "running"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "from": "<client>",
+          "origin": "user",
+          "text": "Codex now DSH"
+        },
+        "kind": "user_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "code": "runtime_handoff",
+          "level": "info",
+          "method": "tagged_prefix",
+          "runtimeEpoch": 1,
+          "workspace": "same"
+        },
+        "kind": "notice",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "running"
+      },
+      {
+        "data": {
+          "text": "Reply to Codex now DSH"
+        },
+        "kind": "assistant_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "completed"
+      }
+    ],
+    [
+      {
+        "data": {
+          "effort": null,
+          "fast": false,
+          "machine": "<machine>",
+          "mode": "approval_required",
+          "model": "dsh-model",
+          "project": {
+            "id": "prj_test",
+            "path": "<dir>"
+          },
+          "runtime": "dsh"
+        },
+        "kind": "thread",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "dispatch": {
+            "at": "<time>",
+            "run": "<run4>",
+            "state": "dispatching"
+          },
+          "from": "<client>",
+          "origin": "user",
+          "queue": {
+            "position": 1
+          },
+          "text": "Profiled prompt"
+        },
+        "kind": "user_message",
+        "status": "running"
+      },
+      {
+        "data": {
+          "delivery": "new",
+          "from": "<client>",
+          "origin": "user",
+          "text": "Profiled prompt"
+        },
+        "kind": "user_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "running"
+      },
+      {
+        "data": {
+          "text": "Reply to Profiled prompt"
+        },
+        "kind": "assistant_message",
+        "status": "completed"
+      },
+      {
+        "data": {
+          "trigger": "user"
+        },
+        "kind": "run",
+        "status": "completed"
+      }
+    ]
+  ]
+}

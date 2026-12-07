@@ -4,11 +4,13 @@ import type { Store } from "../../store";
 import { threadPicker, type ThreadPicker } from "../../threadPicker";
 
 export function storePicker(s: Store): ThreadPicker | null {
-  const location = s.summary()?.location;
+  const summary = s.summary();
+  const location = summary?.location;
   if (!location) return null;
   return threadPicker({
     machine: s.machine(location.machineId), location, settings: s.threadSettings(), running: s.generating(),
     canChange: s.canChangeSettings(), canSwitchRuntime: s.canSwitchRuntime(), switchBusy: s.runtimeSwitchBusy(), switchPending: s.runtimeSwitchPending(),
-    discoveryPending: s.discoveryPending(),
+    discoveryPending: s.discoveryPending(), thread: summary.title,
+    contextKey: JSON.stringify([location.machineId, s.selectedId(), s.loadedId(), summary.runtimeEpoch ?? 0]),
   });
 }

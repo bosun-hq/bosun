@@ -55,16 +55,18 @@ describe("when the entry exists", () => {
 
 describe("candidates", () => {
   test("lists the other machines with their runtimes and registered projects, never the writer itself", () => {
+    // DSH is a candidate only under its execution profile: both machines advertise profile subtasks and Gamma's DSH row the profile.
     const list = dispatchTargets({
-      source: SOURCE, projects,
-      machines: [machine(SOURCE, "Source"), machine("dev_beta", "Beta"), machine("dev_gamma", "Gamma", { runtimes: [runtime("dsh")] })],
+      source: SOURCE, projects, writer: { taskProfileChildren: true },
+      machines: [machine(SOURCE, "Source"), machine("dev_beta", "Beta"),
+        machine("dev_gamma", "Gamma", { taskProfileChildren: true, runtimes: [runtime("dsh", { profiles: ["dsh_native_default"] })] })],
     });
     expect(list.map((entry) => entry.id)).toEqual(["dev_beta", "dev_gamma"]);
     const beta = list[0]!;
     expect(beta.disabledReason).toBeUndefined();
     expect(beta.runtimes).toEqual([{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }]);
     expect(beta.projects).toEqual([{ id: "prj_alpha", name: "alpha" }, { id: "prj_bravo", name: "bravo" }]);
-    expect(list[1]!.runtimes).toEqual([{ id: "dsh", name: "DSH" }]);
+    expect(list[1]!.runtimes).toEqual([{ id: "dsh", name: "DSH", note: "派给 DSH 的任务每次都需要你在本线程批准执行配置" }]);
     expect(list[1]!.projects).toEqual([{ id: "prj_gamma", name: "gamma" }]);
   });
 

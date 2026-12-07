@@ -4,6 +4,7 @@ import { matchesIncomingTaskScope, TASK_MODE_LABELS, type IncomingTask, type Inc
 import { MODE_LABEL, MODE_RANK, strictestMode } from "../data/permissions";
 import { pastClockText } from "../data/reset-time";
 import type { Machine } from "../data/types";
+import { INCOMING_WITHDRAWN, profileName } from "../data/native-profiles";
 
 export const INCOMING_STATUS_TEXT = {
   sending: "正在等待目标机器确认…",
@@ -65,14 +66,18 @@ export function offerModeText(requested: RuntimeMode, target: Pick<Machine, "mac
 export const offerBadge = (e: IncomingTaskEntry, pending: boolean): { text: string; tone: "warning" | "success" | "muted" } =>
   e.state === "resolved"
     ? (e.decision === "accept" ? { text: "已接单", tone: "success" } : { text: "已拒绝", tone: "muted" })
-    : (pending ? { text: "等你允许", tone: "warning" } : { text: "已过期", tone: "muted" });
+    : pending ? { text: "等你允许", tone: "warning" }
+    : e.state === "expired" && e.withdrawn ? { text: "已撤回", tone: "muted" } : { text: "已过期", tone: "muted" };
 
 export function offerMetaLine(
   request: IncomingTask,
-  opts: { projectName: string; runtimeName?: string; target: Pick<Machine, "machineSettings"> | null | undefined; resolved: boolean; pending: boolean; now: number },
+  opts: { projectName: string; runtimeName?: string; target: Pick<Machine, "machineSettings"> | null | undefined; resolved: boolean; pending: boolean; now: number;
+    withdrawn?: boolean },
 ): string {
-  const expiry = opts.resolved || opts.runtimeName ? "" : opts.pending ? `剩余 ${formatOfferExpiry(request.expiresAt, opts.now)}` : "已过期";
-  return [opts.projectName, opts.runtimeName, offerModeText(request.mode, opts.target), expiry].filter(Boolean).join(" · ");
+  const expiry = opts.resolved || opts.runtimeName || opts.withdrawn ? "" : opts.pending ? `剩余 ${formatOfferExpiry(request.expiresAt, opts.now)}` : "已过期";
+  // A profile request runs only in 需审批 under its profile, whatever cap the rule shows.
+  const mode = request.profile !== undefined ? `${TASK_MODE_LABELS.approval_required} · ${profileName(request.profile) ?? "执行配置"}` : offerModeText(request.mode, opts.target);
+  return [opts.projectName, opts.runtimeName, mode, expiry].filter(Boolean).join(" · ");
 }
 
 /** Honest reason a pending offer cannot be submitted right now. */
@@ -105,8 +110,10 @@ export function offerNotes(o: {
 }): OfferNote[] {
   const out: OfferNote[] = [];
   if (o.entry.state === "resolved") out.push({ testID: `incoming-resolved:${o.id}`, text: offerResolutionText(o.entry.decidedBy, o.entry.at, o.now, o.devices, o.machines), tone: "description" });
+  if (o.entry.state === "expired" && o.entry.withdrawn) out.push({ testID: `incoming-withdrawn:${o.id}`, text: INCOMING_WITHDRAWN, tone: "description" });
   const st = o.pending || o.status === "remember_skipped" ? o.status : undefined;
   if (st) out.push({ testID: `incoming-status:${o.id}`, text: st === "sending" && o.slowSending ? INCOMING_STATUS_TEXT.sendingSlow : INCOMING_STATUS_TEXT[st], tone: st === "not_sent" || st === "stale" ? "warning" : "description" });
-  else if (o.pending && !o.ready) out.push({ testID: `incoming-unavailable:${o.id}`, text: offerBlockReason({ ...o, availability: o.entry.availability }), tone: "warning" });
+  else if (o.pending && !o.ready) out.push({ testID: `incoming-unavailable:${o.id}`, text: o.entry.request.unsupportedProfile ? "此客户端无法识别这项执行配置。请使用支持它的客户端处理。" :
+    offerBlockReason({ ...o, availability: o.entry.availability }), tone: "warning" });
   return out;
 }

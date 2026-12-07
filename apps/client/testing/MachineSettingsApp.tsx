@@ -30,6 +30,8 @@ import { SettingsPage } from "../src/ui/settings/SettingsPage";
 //   alt+p     another client changes the policy (decision accept, revision 5) while a menu is open
 //   localcap  the machine's local ceiling (a mode)
 //   override  the machine-local terminal override (account | disabled)
+//   profiles  mac-mini advertises DSH subtasks under their execution profile: `1` with an empty profile policy, `peer` with the
+//             profile already accepted from dev-vm, `stale` with a profile policy one revision behind the settings
 const unavailable = async () => { throw new Error("Unavailable in the machine settings fixture"); };
 const calls = signal<string[]>([]);
 const note = (entry: string) => calls.update(list => [...list, `call ${entry}`]);
@@ -44,6 +46,10 @@ const advertised = (labelRevision = 2, taskPolicy: MachineTaskPolicy | undefined
   ({ daemonVersion: "0.1.0", registeredProjects: 3, labelRevision, ...(taskPolicy && { taskPolicy }) });
 const machines = (): Machine[] => [
   { id: "mac-mini", name: host.params.unnamed === "1" ? UNNAMED_MACHINE : "Mac mini", ...(host.params.unnamed === "1" && { unnamed: true as const }), os: "macOS", online: true, lastSeen: "刚刚", machineSettings: advertised(),
+    ...(host.params.profiles && { taskProfileChildren: true as const, taskProfilePolicy: {
+      revision: host.params.profiles === "stale" ? 3 : 4, default: [],
+      peers: host.params.profiles === "peer" ? [{ source: "dev-vm", profiles: ["dsh_native_default" as const] }] : [],
+    } }),
     terminalPolicy: { mode: "account", revision: 7, localOverride: (host.params.override as TerminalPolicyMode | undefined) ?? null } },
   { id: "dev-vm", name: "dev-vm", os: "Linux", online: true, lastSeen: "刚刚", machineSettings: advertised(0) },
   { id: "macbook", name: "MacBook Pro", os: "macOS", online: false, lastSeen: "2 小时前", machineSettings: advertised(1),
@@ -81,9 +87,12 @@ mount(() => {
   const publishPolicy = (id: string, next: (policy: MachineTaskPolicy) => MachineTaskPolicy) => change(id, machine => {
     const current = machine.machineSettings!;
     const taskPolicy = next(current.taskPolicy!);
-    return { ...machine, machineSettings: { ...current, taskPolicy: { ...taskPolicy, revision: current.taskPolicy!.revision + 1 } } };
+    const revision = current.taskPolicy!.revision + 1;
+    return { ...machine, machineSettings: { ...current, taskPolicy: { ...taskPolicy, revision } },
+      ...(machine.taskProfilePolicy && { taskProfilePolicy: { ...machine.taskProfilePolicy, revision } }) };
   });
   const apply = (rule: MachineTaskPolicy, patch: MachineTaskPolicyPatch): MachineTaskPolicy => {
+    if ("profiles" in patch) return rule;
     if ("cap" in patch) return { ...rule, cap: patch.cap, default: { ...rule.default, maxMode: patch.cap } };
     if ("default" in patch) return { ...rule, default: { ...rule.default, ...patch.default } };
     const peers = [...rule.peers.filter(peer => peer.source !== patch.peer.source), patch.peer].sort((a, b) => a.source < b.source ? -1 : 1);
@@ -111,7 +120,19 @@ mount(() => {
       renameMachine: (id, name, ifRevision) => edit(JSON.stringify({ op: "machine_rename", machine: id, name, ifRevision }),
         () => change(id, machine => ({ ...machine, name, machineSettings: { ...machine.machineSettings!, labelRevision: ifRevision + 1 } }))),
       setMachineTaskPolicy: (id, patch, ifRevision) => edit(JSON.stringify({ op: "machine_task_policy_set", machine: id, patch, ifRevision }),
-        () => publishPolicy(id, rule => apply(rule, patch))),
+        () => {
+          publishPolicy(id, rule => apply(rule, patch));
+          // The profile policy is published beside the settings with the same revision.
+          if ("profiles" in patch) change(id, machine => {
+            const current = machine.taskProfilePolicy!;
+            const { source, profiles } = patch.profiles;
+            const peers = source === "default" ? current.peers
+              : [...current.peers.filter(peer => peer.source !== source), ...(profiles.length ? [{ source, profiles }] : [])];
+            return { ...machine, taskProfilePolicy: { revision: current.revision + 1, default: source === "default" ? profiles : current.default, peers } };
+          });
+          else change(id, machine => machine.taskProfilePolicy
+            ? { ...machine, taskProfilePolicy: { ...machine.taskProfilePolicy, revision: machine.taskProfilePolicy.revision + 1 } } : machine);
+        }),
       setTerminalPolicy: (id, mode, ifRevision) => edit(JSON.stringify({ op: "terminal_policy_set", machine: id, mode, ifRevision }),
         () => change(id, machine => ({ ...machine, terminalPolicy: { ...machine.terminalPolicy!, mode, revision: ifRevision + 1 } }))),
       async removeMachine(id): Promise<MachineRemovalResult> {

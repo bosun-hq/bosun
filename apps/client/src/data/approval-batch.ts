@@ -56,6 +56,8 @@ export function batchKey(item: ApprovalItem): BatchKey | null {
   // in a batch; a batch always signs `approve_once` with scope once and never remembers anything.
   // The request and its bind are pinned when the batch starts, so both must be there.
   if (item.state !== "pending" || !item.offeredScopes?.includes("once") || !item.request || !item.approvalBind) return null;
+  // A request that names an execution profile is consented to on its own card, never in a batch (§8.4).
+  if (item.profile) return null;
   // A subagent's own approvals (#396) belong to its card and panel, never to the thread's batch.
   if ((item as { subagent?: string }).subagent) return null;
   const type = item.recordType ?? item.type ?? "command";

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { bosunPaths, type BosunPaths, type Env, prepareSlot, validateSlotState } from "./config.ts";
 import { existingFileLockHeld, slotLock } from "./enrollment.ts";
-import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION } from "./eventlog.ts";
+import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION, maxSchemaVersion } from "./eventlog.ts";
 import { runArgv, type Runner } from "./exec.ts";
 import { ensurePrivateSocketDirectory, verifyPrivateSocketFile, verifySameSocketInode } from "./local-pair.ts";
 import { LOCAL_RELAY_SOCKET, localRelayRpc } from "./local-relay.ts";
@@ -219,7 +219,7 @@ export function inspectDataDirectory(
   try {
     db = new Database(stateDb, { readonly: true });
     const uv = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-    if (uv > CURRENT_STATE_SCHEMA_VERSION) {
+    if (uv > maxSchemaVersion()) {
       return { kind: "schema_too_new", schemaVersion: uv };
     }
     const hasIdentity = !!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get();
@@ -627,8 +627,8 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
         state: "schema_too_new",
         channel: host.channel,
         dataDir: loc.defaultDataDir,
-        foundSchemaVersion: defaultCheck.schemaVersion ?? CURRENT_STATE_SCHEMA_VERSION + 1,
-        supportedSchemaVersion: CURRENT_STATE_SCHEMA_VERSION,
+        foundSchemaVersion: defaultCheck.schemaVersion ?? maxSchemaVersion() + 1,
+        supportedSchemaVersion: maxSchemaVersion(),
       };
     }
     if (defaultCheck.kind === "other_account" || defaultCheck.kind === "unrecognized") {

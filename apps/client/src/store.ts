@@ -1,4 +1,6 @@
-import { ProtocolError, type MetaDraft, type TimelineSource } from "@bosun/protocol";
+import { ProtocolError, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
+import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
+import { runtimeLabel } from "./data/runtime-identity";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
@@ -2539,13 +2541,16 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Selects another runtime for the thread's next turn, against the runtime epoch its verified header shows. The thread, its
    * history and its writer stay; the new settings apply from the next turn. Rejects when the writer refuses (the selection then
    * stays as it was). */
-  const switchRuntime = async (choice: ModelChoice) => {
+  const switchRuntime = async (choice: ModelChoice, profile?: ProfileId) => {
     const id = selectedId();
     if (!id || !source.switchThreadRuntime || !canSwitchRuntime()) throw new Error("runtime switch unavailable");
     const { model, effort, fast } = choice;
     const writerRecord = ledger.metadata(id, "summary")?.writerSettings?.record;
+    // A runtime that runs only under a profile is switched to only with the profile the person consented to on the switch
+    // confirmation; the source checks it against the writer's inventory again before signing.
+    const profileArgs: [ProfileId?] = profile === undefined ? [] : [profile];
     await source.switchThreadRuntime(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime),
-      { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) });
+      { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) }, ...profileArgs);
     if (ledger.metadata(id, "summary")?.writerSettings?.record !== writerRecord) return;
     legacySettings.update(all => {
       if (!(id in all)) return all;
@@ -2554,6 +2559,102 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     });
     // Accepted: the picker shows the new runtime now, until the header says it.
     pendingRuntimeSwitches.update(all => ({ ...all, [id]: { choice, writerRecord } }));
+  };
+
+  // ── Execution profile of the open thread (§§3.3, 5.9) ────────────────────────────────────────────────────────────
+  /** The explainer of the open thread's profile chip or marker, and the adoption confirmation it leads to: one per window, for
+   * the thread it was opened on, with the header state it showed. Opening another thread closes it. */
+  const profileExplainer = signal<{ thread: ThreadId; writer: MachineId; step: "explain" | "adopt"; epoch: number; runtime: string; recorded: boolean } | null>(null);
+  effect(() => {
+    const open = profileExplainer();
+    if (open && (open.thread !== selectedId() || view() !== "thread")) profileExplainer.set(null);
+  });
+  /** What the last adoption press of a thread got, while that thread is open. */
+  const adoptionNotice = signal<{ thread: ThreadId; text: string; busy?: true } | null>(null);
+  const threadProfile = () => summary()?.executionProfile;
+  const profileChip = () => { const profile = threadProfile(); return profile ? threadProfileChip(profile) : undefined; };
+  const profileMachine = () => { const location = summary()?.location; return location ? machine(location.machineId) : null; };
+  /** Adoption is signed only from a thread this device can write to, through a source that has the port. */
+  const canAdoptProfile = () => {
+    const id = selectedId();
+    return !!source.adoptThreadProfile && id !== null && !threadBusy().has(id) && settled() && !readOnly() && view() === "thread" &&
+      connection() === "connected";
+  };
+  const adoptionOffer = () => {
+    const profile = threadProfile();
+    const host = profileMachine();
+    return profile?.kind === "missing" && host ? profileOffer(host, profile.runtime) : undefined;
+  };
+  const profileExplainerView = () => {
+    const profile = threadProfile();
+    if (!profile) return undefined;
+    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile() });
+  };
+  const openProfileExplainer = () => {
+    const id = selectedId();
+    const profile = threadProfile();
+    const writer = summary()?.location.machineId;
+    if (!id || !writer || !profile || profileExplainer()) return;
+    profileExplainer.set({ thread: id, writer, step: "explain", epoch: summary()?.runtimeEpoch ?? 0,
+      runtime: profile.kind === "missing" ? profile.runtime : "", recorded: profile.kind === "missing" && profile.recorded });
+  };
+  /** The confirmation is current while the thread, its runtime, its epoch and its header's profile state are the ones it named. */
+  const adoptionCurrent = (open: NonNullable<ReturnType<typeof profileExplainer>>) => {
+    const profile = threadProfile();
+    return open.thread === selectedId() && open.writer === summary()?.location.machineId && profile?.kind === "missing" && profile.runtime === open.runtime &&
+      profile.recorded === open.recorded && (summary()?.runtimeEpoch ?? 0) === open.epoch;
+  };
+  const requestAdoption = () => {
+    const open = profileExplainer();
+    const offer = adoptionOffer();
+    if (!open || !adoptionCurrent(open) || !offer?.offered || !canAdoptProfile()) return;
+    profileExplainer.set({ ...open, step: "adopt" });
+  };
+  /** The full adoption confirmation, or `changed` once the thread is no longer the one it described (nothing is signed then). */
+  const adoptionView = (): { kind: "ready"; confirmation: ReturnType<typeof adoptionConfirmation> } | { kind: "changed" } | null => {
+    const open = profileExplainer();
+    if (!open || open.step !== "adopt") return null;
+    const offer = adoptionOffer();
+    if (!adoptionCurrent(open) || !offer?.offered || !canAdoptProfile()) return { kind: "changed" };
+    const id = summary()!.location.machineId;
+    return { kind: "ready", confirmation: adoptionConfirmation({
+      thread: summary()!.title, machine: machineLabel(id), runtime: runtimeLabel(open.runtime), recorded: open.recorded,
+      queued: queued().length,
+    }) };
+  };
+  /** Signs the adoption the person confirmed: re-checked against the thread's current verified state, a new command id each press. */
+  const confirmAdoption = async (): Promise<void> => {
+    const open = profileExplainer();
+    const offer = adoptionOffer();
+    if (!open || open.step !== "adopt" || !source.adoptThreadProfile) return;
+    profileExplainer.set(null);
+    if (!adoptionCurrent(open) || !offer?.offered || !canAdoptProfile()) {
+      adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText("changed") });
+      return;
+    }
+    holdThread(open.thread, true);
+    adoptionNotice.set({ thread: open.thread, text: "正在记录执行配置…", busy: true });
+    let code: string | undefined;
+    try {
+      await source.adoptThreadProfile(open.thread, { expectedRuntime: open.runtime, expectedRuntimeEpoch: open.epoch, profile: offer.profile });
+    } catch (error) {
+      const failure = error as { result?: { reason?: unknown }; code?: unknown };
+      code = typeof failure.result?.reason === "string" ? failure.result.reason : typeof failure.code === "string" ? failure.code : "unknown";
+    } finally { holdThread(open.thread, false); }
+    if (!disposed && adoptionNotice()?.thread === open.thread) adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText(code) });
+  };
+  const adoptionNoticeText = () => { const notice = adoptionNotice(); return notice && notice.thread === selectedId() ? notice : undefined; };
+
+  /** 查看审批 on a profile subtask waiting for its source approval: opens the parent thread and brings its spawn approval card into view
+   * with the keyboard focus. False when no such card waits now (the next turn raises a new one). */
+  const openTaskApproval = async (parent: ThreadId, task: string, attempt: string): Promise<boolean> => {
+    if (selectedId() !== parent) await open(parent);
+    if (selectedId() !== parent || !settled()) return false;
+    const id = approvalForTask(items(), task, attempt);
+    if (!id) return false;
+    revealRequest.set({ threadId: parent, itemId: id });
+    setCard(id, { focusRequest: Date.now() });
+    return true;
   };
 
   const failedUploads = computed(() => attachments().filter((a) => a.status === "failed").length);
@@ -3653,6 +3754,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     subtaskRetry: subtaskRetryFor,
     subtaskRetryPress,
     taskRetryRequest,
+    openTaskApproval,
+    profileChip,
+    profileExplainer,
+    profileExplainerView,
+    openProfileExplainer,
+    requestAdoption,
+    adoptionView,
+    confirmAdoption,
+    adoptionNotice: adoptionNoticeText,
     requestSubtaskRetry,
     taskRetryConfirmation,
     confirmSubtaskRetry,
@@ -4120,14 +4230,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     /** A decision on an approval card. `scope` is the signed approval's scope: the writer derives the rule of a
      * remembered approval from the bound action, so no pattern travels. The scope names the quiet line afterwards.
      * `expectedBinding` is the request and bind the person reviewed: the source refuses a request that changed. */
-    approveWith: (itemId: string, decision: ApprovalDecision, options?: string | { feedback?: string; scope?: ApprovalScope; expectedBinding?: { request: string; bind: string } }) => {
-      const { feedback, scope, expectedBinding } = typeof options === "string" ? { feedback: options } : options ?? {};
+    approveWith: (itemId: string, decision: ApprovalDecision, options?: string | { feedback?: string; scope?: ApprovalScope; expectedBinding?: { request: string; bind: string }; profile?: ProfileId }) => {
+      const { feedback, scope, expectedBinding, profile } = typeof options === "string" ? { feedback: options } : options ?? {};
       // In a read-only child nothing durable is ever signed, whatever the record offered or a press asked for.
       if (readOnlyChild() && ((scope !== undefined && scope !== "once") || durableDecision(decision))) {
         return Promise.reject(Object.assign(new Error("scope_not_offered"), { code: "scope_not_offered" }));
       }
       return withCard(itemId, async (id) => {
-        await source.approve(id, itemId, decision, { ...(feedback !== undefined && { feedback }), ...(scope && { scope }), ...(expectedBinding && { expectedBinding }) });
+        await source.approve(id, itemId, decision, { ...(feedback !== undefined && { feedback }), ...(scope && { scope }), ...(expectedBinding && { expectedBinding }),
+          ...(profile !== undefined && { profile }) });
         if (scope && scope !== "once") approvalNotes.update((notes) => ({ ...notes, [itemId]: scope }));
       }, (i) => i.kind === "approval" && i.state === "pending", approvalReadOnly);
     },

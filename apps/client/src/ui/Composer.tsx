@@ -6,6 +6,8 @@ import { Input } from "nsh/base";
 import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
+import { switchProfile } from "../data/native-profiles";
+import type { ProfileId } from "@bosun/protocol";
 import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
 import { ComposerMentionChips, ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
@@ -21,6 +23,7 @@ import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
+import { AdoptionNotice, ProfileChip } from "./ProfileChip";
 import { compositionTracker } from "./ime";
 
 /** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
@@ -347,7 +350,7 @@ export function Composer(props: {
       if (!source) return [];
       const projects = s.source.projectSource;
       return dispatchTargets({
-        source, machines: s.machines(), projects: s.registeredProjects(),
+        source, writer: s.machines().find((machine) => machine.id === source), machines: s.machines(), projects: s.registeredProjects(),
         inventoryReady: (id) => s.registeredProjectsLoaded() && (projects?.inventoryReady?.(id) ?? true),
       });
     },
@@ -392,17 +395,20 @@ export function Composer(props: {
   const picker = () => threadPicker({
     machine: machine(), location: location() ?? { runtime: "Claude Code" }, settings: s.threadSettings(),
     running: s.generating(), canChange: s.canChangeSettings(), canSwitchRuntime: s.canSwitchRuntime(), switchBusy: s.runtimeSwitchBusy(), switchPending: s.runtimeSwitchPending(),
+    thread: s.summary()?.title ?? "这个线程",
     discoveryPending: s.discoveryPending(),
   });
   /** A choice in the thread's own runtime is the next turn's settings; another runtime is a switch (the picker asked first). */
-  const choose = (choice: ModelChoice, _explicitEffort?: boolean, field?: "fast") =>
-    choice.runtime !== picker().current.runtime ? s.switchRuntime(choice) : s.changeSettings(choice, field);
+  const choose = (choice: ModelChoice, _explicitEffort?: boolean, field?: "fast", profile?: ProfileId) =>
+    choice.runtime !== picker().current.runtime ? s.switchRuntime(choice, profile) : s.changeSettings(choice, field);
   const chips = () => s.replyTarget() !== null || s.quotes().length > 0;
   /** What Send would carry: text, quotes or attachments. */
   const hasContent = () => draft().trim() !== "" || s.quotes().length > 0 || s.attachments().length > 0;
 
   return (
     <View ref={measured(props.secondary ? "split-composer-column" : "composer-column")} class="w-full max-w-[808px] gap-2 self-center" classList={{ "px-3": !!props.compact, "px-6": !props.compact }}>
+      {/* What the last adoption of an execution profile on this thread got. */}
+      <AdoptionNotice store={s} />
       {/* The usage strip (#116 A1–A4) sits on the box's top edge, one per thread. */}
       <View>
       <LimitStrip store={s} />
@@ -495,6 +501,7 @@ export function Composer(props: {
         <View class="flex-row items-center gap-1 px-2.5 pb-2.5 pt-1">
           <View class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
           <ModePicker store={s} compact={props.compact} openRequest={modeOpenRequest} />
+          <ProfileChip store={s} compact={props.compact} />
           <View class="min-w-0 flex-1" />
           <If when={s.waitingSend() && !s.failedUploads()}>
             <Text testID="send-waiting" class="mr-1 min-w-0 shrink truncate text-xs text-description">
@@ -517,7 +524,7 @@ export function Composer(props: {
           </If>
           <If when={location()}>
             {(l) => (
-              <ModelPicker testID="runtime" machine={machine()?.name ?? "目标机器"} contextKey={`${l().machineId}:${s.loadedId()}`}
+              <ModelPicker testID="runtime" machine={machine()?.name ?? "目标机器"} contextKey={JSON.stringify([l().machineId, s.selectedId(), s.loadedId(), s.summary()?.runtimeEpoch ?? 0])}
                 catalogs={props.modelPicker?.catalogs ?? picker().catalogs}
                 value={props.modelPicker?.value ?? picker().current}
                 onSelect={props.modelPicker?.onSelect ?? (s.canChangeSettings() ? choose : undefined)}
@@ -525,6 +532,7 @@ export function Composer(props: {
                 runtimeSwitch={props.modelPicker?.runtimeSwitch ?? picker().runtimeSwitch} runtimeSwitchReason={picker().switchReason ?? undefined} handoffSummary={props.modelPicker?.handoffSummary}
                 shortcut={!props.secondary} disabledReason={props.modelPicker?.disabledReason}
                 openRequest={modelOpenRequest}
+                switchProfile={(choice) => switchProfile(machine(), choice.runtime, s.summary()?.title ?? "这个线程", picker().current.runtime)}
               />
             )}
           </If>

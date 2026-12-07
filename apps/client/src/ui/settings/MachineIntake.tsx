@@ -10,6 +10,9 @@ import {
 } from "../../data/machine-settings";
 import { UNNAMED_MACHINE } from "../../data/machine-name";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
+import {
+  POLICY_PROFILE_LABEL, POLICY_PROFILE_NOTE, policyProfileConfirmation, policyProfileControl, profilesPatch,
+} from "../../data/native-profiles";
 import type { Project } from "../../data/projects";
 import type { Machine } from "../../data/types";
 import { renameDirty } from "../../enrollment/dirty";
@@ -20,6 +23,7 @@ import { Button } from "../kit";
 import { Bullets, DangerButton, Modal } from "./AccountPage";
 import type { MachineEditor } from "./machine-editor";
 import { Choice, Section, SettingRow, Toggle } from "./parts";
+import { imeComposing } from "../ime";
 
 /** The line next to one control: waiting for the machine, the machine's silence, or the refusal in plain words. */
 export function EditNote(props: { editor: MachineEditor; edit: EditKey }) {
@@ -172,6 +176,7 @@ export function IntakeSections(props: { machine: Machine; store: Store; editor: 
       }}</Each>
       <View class="px-1 pt-3"><Text class="text-xs leading-4 text-description">审批只认你客户端设备的签名，父 Agent 和服务端都不能代你批准。</Text></View>
     </Section>
+    <ProfilePolicySection machine={props.machine} editor={editor} others={others} />
     <If when={terminal()}>{snapshot =>
       <Section title="终端">
         <SettingRow last label="允许从客户端打开终端" detail={terminalGrant} note={<>
@@ -193,4 +198,75 @@ export function IntakeSections(props: { machine: Machine; store: Store; editor: 
       </SettingRow>
     </View>
   </>;
+}
+
+/** The rule a DSH switch edits, named for the person: the default rule, or the one for tasks from one machine. */
+type ProfileRule = { source: "default" | string; label: string; who: string; machine: string };
+
+/**
+ * DSH 执行配置 per rule (§8.6 `profiles`): an explicit opt-in, off by default. Turning it on shows what the profile means on this
+ * machine first and signs only after 允许; turning it off signs at once. Drawn from the machine's verified inventory only, and
+ * offered only to a machine that advertises profile subtasks; "all runtimes" never implies it.
+ */
+function ProfilePolicySection(props: { machine: Machine; editor: MachineEditor; others: () => Machine[] }) {
+  const { editor } = props;
+  const confirming = signal<(ProfileRule & { revision: number }) | null>(null);
+  const revision = () => props.machine.machineSettings?.taskPolicy?.revision;
+  // The confirmation belongs to the rule and revision that were visible when it opened.
+  effect(() => {
+    const open = confirming();
+    if (open && (open.machine !== editor.machineId() || open.revision !== revision())) untracked(() => confirming.set(null));
+  });
+  const rules = (): ProfileRule[] => [
+    { source: "default", label: "默认规则", who: "其他机器", machine: props.machine.id },
+    ...props.others().map(other => ({ source: other.id, label: `来自 ${other.name} 的任务`, who: other.name, machine: props.machine.id })),
+  ];
+  const control = (rule: ProfileRule) =>
+    policyProfileControl(props.machine, rule.source, editor.controls().policyEnabled && !editor.busy());
+  const send = (rule: ProfileRule, on: boolean) => {
+    const patch = profilesPatch(props.machine, rule.source, on);
+    const sign = editor.actions()?.setMachineTaskPolicy;
+    if (!patch || !sign || props.machine.id !== rule.machine || !control(rule)?.enabled) return;
+    void editor.run(`profiles:${rule.source}`, (id, revision) => sign(id, patch, revision), { machine: rule.machine });
+  };
+  return <If when={control(rules()[0]!)}>
+    <Section title="DSH 执行配置">
+      <Each of={rules()} key={(rule) => rule.source}>{(rule, index) =>
+        <SettingRow label={rule().source === "default" ? POLICY_PROFILE_LABEL : `${POLICY_PROFILE_LABEL} · ${rule().label}`}
+          detail={control(rule())?.reason} note={<EditNote editor={editor} edit={`profiles:${rule().source}`} />}
+          last={index() === rules().length - 1}>
+          <Toggle id={`settings-intake-profile:${rule().source}`} label={`${POLICY_PROFILE_LABEL}，${rule().label}`}
+            value={control(rule())?.on ?? false} disabled={!control(rule())?.enabled}
+            onChange={on => {
+              const currentRevision = revision();
+              if (!on) send(rule(), false);
+              else if (currentRevision !== undefined) confirming.set({ ...rule(), revision: currentRevision });
+            }} />
+        </SettingRow>}</Each>
+      <View class="px-1 pt-3"><Text testID="settings-intake-profile-note" class="text-xs leading-4 text-description">{POLICY_PROFILE_NOTE}</Text></View>
+    </Section>
+    <If when={confirming()}>{rule => {
+      const view = policyProfileConfirmation(props.machine.name, rule().who);
+      const confirm = () => {
+        // The Return or click that ends an input method's composition is not a decision.
+        if (imeComposing()) return;
+        const target = rule();
+        confirming.set(null);
+        // Checked again now: the same machine, the switch still offered and still off.
+        const now = control(target);
+        if (target.revision === revision() && now?.enabled && !now.on) send(target, true);
+      };
+      return <Modal id="settings-intake-profile-dialog" title={view.title} close={() => confirming.set(null)} height={560} constrainHeight>
+        <Bullets lines={view.lines} />
+        <View class="gap-1.5">
+          <Text class="text-xs font-medium leading-4 text-subtitle">DSH 执行配置意味着：</Text>
+          <Bullets lines={view.statement} />
+        </View>
+        <View class="mt-1.5 flex-row justify-end gap-2">
+          <Button testID="settings-intake-profile-cancel" label={view.cancel} variant="tertiary" onPress={() => confirming.set(null)} />
+          <Button testID="settings-intake-profile-confirm" label={view.confirm} variant="primary" onPress={confirm} />
+        </View>
+      </Modal>;
+    }}</If>
+  </If>;
 }

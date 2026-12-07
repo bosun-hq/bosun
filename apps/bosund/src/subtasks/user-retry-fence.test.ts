@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { requiredSchemaVersion, SqliteEventLog, THREAD_DELETE_SCHEMA_VERSION, USER_RETRY_SCHEMA_VERSION } from "../eventlog.ts";
+import { MAX_SCHEMA_VERSION, requiredSchemaVersion, SqliteEventLog, THREAD_DELETE_SCHEMA_VERSION, USER_RETRY_SCHEMA_VERSION } from "../eventlog.ts";
 import type { IdentityProvider } from "../identity.ts";
 import { TaskRefGrants } from "../refs/task-grants.ts";
 import { DaemonStore } from "../store.ts";
@@ -98,9 +98,11 @@ test("an older binary refuses the database while the fence holds; a newer versio
   // Older binaries accept versions up to the thread deletion schema.
   expect(USER_RETRY_SCHEMA_VERSION).toBeGreaterThan(THREAD_DELETE_SCHEMA_VERSION);
   store = new DaemonStore(new SqliteEventLog(path));
-  store.log.db.run(`PRAGMA user_version = ${USER_RETRY_SCHEMA_VERSION + 1}`);
+  // This release opens versions up to the native profile schema, which is newer than the retry fence.
+  expect(MAX_SCHEMA_VERSION).toBeGreaterThan(USER_RETRY_SCHEMA_VERSION);
+  store.log.db.run(`PRAGMA user_version = ${MAX_SCHEMA_VERSION + 1}`);
   store.close();
-  expect(() => new SqliteEventLog(path)).toThrow(`state.db schema ${USER_RETRY_SCHEMA_VERSION + 1} is newer`);
+  expect(() => new SqliteEventLog(path)).toThrow(`state.db schema ${MAX_SCHEMA_VERSION + 1} is newer`);
   store = new DaemonStore(new SqliteEventLog(join(dir, "fresh.db")));
 });
 

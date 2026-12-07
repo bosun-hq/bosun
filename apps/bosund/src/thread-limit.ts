@@ -7,6 +7,7 @@ import {
 import { defaultNewId, type RuntimeAdapter, type RuntimeRoute, type StartRunInput, type StartRunResult } from "./adapters/types.ts";
 import { modeRank } from "./adapters/mode.ts";
 import { CommandError } from "./commands.ts";
+import { gateFailure, ProfileRefusal } from "./profiles.ts";
 import type { CommandDisposition, DaemonStore, ThreadInfo } from "./store.ts";
 import type { ApplyResult, CommandContext } from "./thread.ts";
 import type { ThreadWriter } from "./writer.ts";
@@ -302,6 +303,7 @@ export class ThreadLimit {
       result = await adapter.checkLimit(state.data.window);
     } catch (error) {
       if (!current()) return this.stale(ctx);
+      if (error instanceof ProfileRefusal) return this.refuseProfile(state, saved!, error, ctx);
       if (ctx) {
         if (this.opts.info.project === null && error instanceof CommandError && error.code === "unavailable") throw error;
         throw new CommandError("runtime_unavailable");
@@ -348,6 +350,8 @@ export class ThreadLimit {
       if (started?.ok) this.opts.track(adapter, started, run);
       return dispatched(run);
     }
+    const gated = started && !started.ok ? gateFailure(started.failure) : undefined;
+    if (gated) return this.refuseProfile(state, saved, new ProfileRefusal(gated), ctx, run);
     if (started && !started.ok && started.failure?.class !== "transport_error") {
       const scratchUnavailable = this.opts.info.project === null && started.code === "unavailable";
       const reason = scratchUnavailable ? "unavailable" : started.failure?.class === "runtime_unavailable" ? "runtime_unavailable" : "runtime_error";
@@ -363,6 +367,21 @@ export class ThreadLimit {
     const latest = this.record;
     if (latest?.data.pauseId === handoff.pauseId && this.saved?.handoff?.input.run === run) this.markUnknown({ ...saved, handoff }, latest);
     return unknown(run);
+  }
+
+  /**
+   * The profile gate refused the continue before anything reached the runtime. As for a prompt, a failed run carries the
+   * gate's failure and a command gets the gate's own reason; the pause stays, with auto-continue stopped.
+   */
+  private refuseProfile(state: ReturnType<typeof parseLimitRecord>, saved: LimitRuntimeState, refusal: ProfileRefusal,
+    ctx?: CommandContext, run = defaultNewId("run")): undefined {
+    this.opts.writer.atomic(() => {
+      this.opts.writer.write({ kind: "run", item: run, run, status: "failed", ts: this.opts.clock.now(), data: { failure: refusal.failure } });
+      this.opts.store.setLimitRuntime(this.thread, saved);
+      ctx?.persist({ kind: "final", result: { outcome: "rejected", reason: refusal.code as "denied" } });
+    });
+    if (ctx) throw refusal;
+    this.stop(state, false);
   }
 
   private stale(ctx?: CommandContext): undefined {

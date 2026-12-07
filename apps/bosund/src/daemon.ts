@@ -363,6 +363,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
       const core = new Bosund({
         ...coreOptions, home: scopePaths.home, store: scopeStore, identity, developmentPorts,
         ...(config.taskApprovalCap && { taskApprovalCap: config.taskApprovalCap }),
+        ...(config.nativeProfiles !== undefined && { nativeProfiles: config.nativeProfiles }),
         enrollmentFenced: identity.enrollmentFenced,
         ...(terminalSupported && { terminalAccess: () => {
           try {

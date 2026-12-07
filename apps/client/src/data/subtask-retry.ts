@@ -8,9 +8,10 @@
 // on, and signs the digest of exactly that action. A card whose `retry` does not validate keeps everything else; it only has no
 // 重试. Nothing here changes a card: after an accepted retry the card moves when the writer's verified record does.
 import {
-  commandDigest, parseTaskClientCommand, parseTaskRetry, ProtocolError, retryActionDigest,
-  type PermissionMode, type RecordBody, type RetryAction,
+  commandDigest, isImplementedProfile, normalizePermissionMode, parseAnyRetryAction, parseTaskClientCommand, ProtocolError, retryActionDigest,
+  TASK_USER_RETRY_LIMIT, type PermissionMode, type RecordBody, type RetryAction, type RetryActionV2,
 } from "@bosun/protocol";
+import { retryProfileLines } from "./native-profiles";
 import { MODE_LABEL } from "./permissions";
 import { taskCommandFailure, taskCommandMessage, type TaskCommandFailureKind } from "./subtask-actions";
 import { subtaskReasonText } from "./subtask-copy";
@@ -28,7 +29,8 @@ export type SubtaskRetry = {
   limit: number;
   /** The ended attempt's effective mode: the ceiling the command signs. */
   mode: PermissionMode;
-  action: RetryAction;
+  /** Version 1, or version 2 for an attempt that runs under a subtask profile (it names the profile, §8.8). */
+  action: RetryAction | RetryActionV2;
   /** `commandDigest(action)`, recomputed here: the `action` field of the command. */
   digest: string;
   /** `contextSent.text`, whose digest is `action.text`. */
@@ -55,8 +57,8 @@ const object = (value: unknown): Record<string, unknown> =>
  */
 export function subtaskRetryOf(body: RecordBody, parent: string): SubtaskRetry | undefined {
   if (body.kind !== "task" || !Object.hasOwn(body.data, "retry")) return;
-  let retry: ReturnType<typeof parseTaskRetry>;
-  try { retry = parseTaskRetry(body.data.retry); } catch { return; }
+  let retry: { used: number; limit: number; mode: PermissionMode; action: RetryAction | RetryActionV2 };
+  try { retry = parseRetryOffer(body.data.retry); } catch { return; }
   const { used, limit, mode, action } = retry;
   const context = contextFromTask(body);
   if (!context || context.refs.length || context.attachments.length) return;
@@ -67,6 +69,25 @@ export function subtaskRetryOf(body: RecordBody, parent: string): SubtaskRetry |
       action.target !== target.machine || action.runtime !== target.runtime || action.project !== target.project ||
       action.workspace !== isolation || commandDigest(context.text) !== action.text) return;
   return { used, limit, mode, action, digest: retryActionDigest(action), text: context.text };
+}
+
+/**
+ * The card's `retry`, with either action version: the four closed fields of version 1, and an action that the shared strict
+ * parsers accept as version 1, or as version 2 naming a subtask profile this client knows and can show. A profile this client
+ * does not know fails here, so its card keeps everything except 重试.
+ */
+function parseRetryOffer(value: unknown): { used: number; limit: number; mode: PermissionMode; action: RetryAction | RetryActionV2 } {
+  const invalid = () => new ProtocolError("invalid", "invalid retry offer");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
+  const offer = value as Record<string, unknown>;
+  const keys = Object.keys(offer);
+  if (keys.length !== 4 || !["used", "limit", "mode", "action"].every(key => keys.includes(key))) throw invalid();
+  const { used, limit, mode } = offer;
+  if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0 || limit !== TASK_USER_RETRY_LIMIT || used >= limit ||
+      typeof mode !== "string" || normalizePermissionMode(mode) !== mode) throw invalid();
+  const action = parseAnyRetryAction(offer.action);
+  if (action.v === 2 && !isImplementedProfile(action.profile)) throw invalid();
+  return { used, limit, mode: mode as PermissionMode, action };
 }
 
 /**
@@ -174,6 +195,8 @@ export type RetryConfirmation = {
   title: string;
   /** One fact per line, in reading order. */
   lines: string[];
+  /** For a version-2 action: what the profile means, said in full before the signature that consents to it. */
+  statement?: string[];
   /** Said apart from the facts: something the person may want to check before retrying. */
   warnings: string[];
   textLabel: string;
@@ -210,13 +233,19 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   const workspace = action.workspace === "shared"
     ? "工作区：直接在这个项目的目录里工作（共享工作区）。上一次尝试在目录里留下的文件改动不会被撤销。"
     : `工作区：新的工作树，基于提交 ${(action.base ?? "").slice(0, 12)}。`;
+  // A version-2 action names the profile the new attempt runs under: the confirmation says what it means, and signing it is the
+  // source consent for exactly that attempt (§8.8).
+  const profiled = action.v === 2 ? retryProfileLines(action.profile, machine) : undefined;
   const lines = [
     `在 ${machine} 上用 ${runtime} 重新运行这个任务，作为一次新的尝试。`,
+    ...(profiled?.lines ?? []),
     `项目：${project}。这次批准的是 ${machine} 上以这个项目登记的目录，Bosun 不核对它是否还是上一次的同一个目录或检出。`,
     model,
     "运行时会自行解析模型名，并为每次尝试重新生成自己的指令。",
     workspace,
-    `权限：最多「${MODE_LABEL[retry.mode]}」。这个线程当前的模式或目标机器的策略可能让它更严格，不会更宽。`,
+    profiled
+      ? "权限：「需审批」。DSH 执行配置只在需审批下运行；这个线程当前的模式或目标机器的策略更严时，这次重试不会运行。"
+      : `权限：最多「${MODE_LABEL[retry.mode]}」。这个线程当前的模式或目标机器的策略可能让它更严格，不会更宽。`,
     ...(action.returns !== null ? ["需要返回与上一次相同格式的结构化结果。"] : []),
     "重试在新的子线程里进行，不会接续上一次尝试的子线程：那里的对话和进度不会带过来，也不带附件、引用或其他任务的结果。",
     `这是第 ${retry.used + 1} 次重试，每个任务最多 ${retry.limit} 次（已用 ${retry.used}/${retry.limit}）。机器接受重试时就计数，之后即使目标机器拒绝、新的尝试失败或被取消，也不会退回。`,
@@ -229,7 +258,8 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   ];
   const { preview, truncated } = boundedText(retry.text);
   return {
-    title: "重试这个子任务？", lines, warnings, textLabel: "任务内容（与上一次完全相同，原样再发一次）", text: retry.text, preview, truncated,
+    title: profiled ? "用 DSH 执行配置重试这个子任务？" : "重试这个子任务？", lines, warnings,
+    ...(profiled && { statement: profiled.statement }), textLabel: "任务内容（与上一次完全相同，原样再发一次）", text: retry.text, preview, truncated,
     confirm: RETRY_LABEL, cancel: "取消",
   };
 }

@@ -147,7 +147,25 @@ function send(s: Store, item: ApprovalItem, scope: ApprovalScope, pin?: ConfirmP
 }
 
 export function approveOnce(s: Store, item: ApprovalItem, reviewed?: Reviewed): Promise<void> {
+  // A card that names a profile is approved only with it; one whose profile cannot be shown is not approved at all.
+  if (item.profile) return approveProfileOnce(s, item, reviewed);
   return send(s, item, "once", undefined, reviewed);
+}
+
+/**
+ * 批准这一次 on a card that names an execution profile (§8.4): one approval, once, carrying exactly the profile the card shows.
+ * A card whose profile this client does not know, or a malformed one, is never approved; the source re-reads the record and
+ * signs nothing if its profile, request or bind is not the one reviewed.
+ */
+export function approveProfileOnce(s: Store, item: ApprovalItem, reviewed?: Reviewed): Promise<void> {
+  const profile = item.profile;
+  if (profile?.state !== "bound") return Promise.resolve();
+  const expected = reviewed ?? { request: item.request ?? "", bind: item.approvalBind ?? "" };
+  return latched(s, item, "approve", async () => {
+    if (!unchanged(item, reviewed) || !expected.request || !expected.bind) throw stale();
+    await s.approveWith(item.id, "approve_once", { scope: "once", expectedBinding: expected, profile: profile.profile });
+    clearKeepFocus(s, item.id);
+  });
 }
 
 /** Same as `approveOnce`, but rethrows send/bind/in-flight failures so multi-step dialogs can surface errors instead of closing. */

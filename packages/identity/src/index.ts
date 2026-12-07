@@ -28,7 +28,7 @@ export {
   buildDiscovery, isProjectId, openDiscovery, parseDiscovery, readDiscoveredProjects, readProjectSummaries, Reachability, verifyDiscovery,
   type DiscoveredProject, type DiscoveryEnvelope, type Inventory, type PeerStatus, type ProjectSummary,
 } from "./discovery.ts";
-export { authenticateCommand, authorizeCommand, buildCommand, CLIENT_ONLY_OPS, openCommand, openHistoricalClientCommand, parseCommandEnvelope, SENSITIVE_OPS } from "./commands.ts";
+export { authenticateCommand, authorizeCommand, buildCommand, CLIENT_ONLY_OPS, openCommand, openHistoricalClientCommand, parseCommandEnvelope, recordsProfile, SENSITIVE_OPS } from "./commands.ts";
 export { buildPortMessage, openPortMessage } from "./ports.ts";
 export { buildTerminalMessage, NonClientTerminalFrame, openTerminalMessage } from "./terminal.ts";
 export { localTerminalChallenge, localTerminalProof, openLocalTerminalProof } from "./local-terminal.ts";

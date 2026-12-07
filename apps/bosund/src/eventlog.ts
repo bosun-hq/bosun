@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { NATIVE_PROFILE_ENFORCEMENT, profilesEnforced } from "./profile-enforcement.ts";
 
 /**
  * Local, authoritative per-thread log (plan §7.4). Records are keyed by
@@ -140,7 +141,26 @@ export const SCRATCH_REMOVAL_SCHEMA_VERSION = 4;
 export const THREAD_DELETE_SCHEMA_VERSION = 6;
 /** A user retry is waiting in a parent queue; an older writer would dispatch it without its stored approval. */
 export const USER_RETRY_SCHEMA_VERSION = 7;
-export const MAX_SCHEMA_VERSION = USER_RETRY_SCHEMA_VERSION;
+/**
+ * A native execution profile is disabled by the operator, or a profile subtask attempt is unsent or unlaunched; an
+ * older writer would run it without the profile checks.
+ */
+export const NATIVE_PROFILE_SCHEMA_VERSION = 8;
+export const MAX_SCHEMA_VERSION = NATIVE_PROFILE_ENFORCEMENT ? NATIVE_PROFILE_SCHEMA_VERSION : USER_RETRY_SCHEMA_VERSION;
+
+/** The newest state this process opens. A writer that does not enforce profiles refuses profile state. */
+export function maxSchemaVersion(): number {
+  return profilesEnforced() ? NATIVE_PROFILE_SCHEMA_VERSION : USER_RETRY_SCHEMA_VERSION;
+}
+
+/** Rows that hold the writer at `NATIVE_PROFILE_SCHEMA_VERSION`, one per operator-disabled profile or profile attempt. */
+export const NATIVE_PROFILE_FENCE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS native_profile_fence (
+  kind TEXT NOT NULL CHECK (kind IN ('operator', 'parent', 'target')),
+  key TEXT NOT NULL,
+  PRIMARY KEY (kind, key)
+) STRICT, WITHOUT ROWID;
+`;
 
 /**
  * The lowest `user_version` that the state now on disk requires, so an older binary refuses it. Every writer of
@@ -149,6 +169,7 @@ export const MAX_SCHEMA_VERSION = USER_RETRY_SCHEMA_VERSION;
 export function requiredSchemaVersion(db: Database): number {
   const table = db.query<{ found: number }, [string]>("SELECT 1 AS found FROM sqlite_schema WHERE type = 'table' AND name = ?");
   const any = (name: string, sql = `SELECT 1 FROM ${name} LIMIT 1`) => !!table.get(name) && !!db.query(sql).get();
+  if (any("native_profile_fence")) return NATIVE_PROFILE_SCHEMA_VERSION;
   if (any("subtask_user_retry_fence")) return USER_RETRY_SCHEMA_VERSION;
   if (any("thread_delete_journal")) return THREAD_DELETE_SCHEMA_VERSION;
   if (any("scratch_removal")) return SCRATCH_REMOVAL_SCHEMA_VERSION;
@@ -199,12 +220,14 @@ export class SqliteEventLog implements EventLog {
   private migrate(): void {
     const row = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get();
     const current = row?.user_version ?? 0;
-    if (current > MAX_SCHEMA_VERSION) {
+    const max = maxSchemaVersion();
+    if (current > max) {
       this.db.close();
-      throw new Error(`state.db schema ${current} is newer than this bosun (${MAX_SCHEMA_VERSION})`);
+      throw new Error(`state.db schema ${current} is newer than this bosun (${max})`);
     }
     this.db.transaction(() => {
       this.db.run(SCHEMA);
+      if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
       const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
       if (!fence.some(({ name }) => name === "service_state")) {
         this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");

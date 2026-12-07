@@ -28,6 +28,7 @@ import { NotificationBanners } from "./ui/Notifications";
 import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
 import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
 import { SubtaskRetryDialog } from "./ui/SubtaskRetry";
+import { ProfileExplainerDialog } from "./ui/ProfileChip";
 import { connectSplit, SplitPane } from "./ui/SplitPane";
 import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
@@ -350,6 +351,9 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
       <If when={retryStore() === right} else={<SubtaskRetryDialog store={store} />}>
         <SubtaskRetryDialog store={right} />
       </If>
+      {/* The execution profile explainer and adoption confirmation of each composer's thread. */}
+      <ProfileExplainerDialog store={store} />
+      <If when={open()}><ProfileExplainerDialog store={right} /></If>
     </View>
   );
 }

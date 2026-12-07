@@ -1,13 +1,16 @@
 // The journal and mailbox are machine-local; tools see a single live caller.
 import { subtaskKey } from "@bosun/identity";
-import { commandDigest, normalizePermissionMode, parseTaskReturnSchema, PERMISSION_MODES, ProtocolError, type TaskReturnSchema } from "@bosun/protocol";
+import { commandDigest, isChildProfile, normalizePermissionMode, parseTaskReturnSchema, PERMISSION_MODES, ProtocolError, runtimeProfile,
+  type ProfileId, type TaskReturnSchema } from "@bosun/protocol";
 import { z } from "zod";
 import { effectiveMode, toPlanMode } from "../adapters/mode.ts";
 import type { BosunMode } from "../adapters/types.ts";
 import { parseReadRef } from "../refs/index.ts";
 import { toolResult } from "../secrets/tools.ts";
 import { redactHistoryText } from "../session-context.ts";
-import { MAX_PEER_MESSAGE_BYTES, MAX_SPAWN_TEXT_BYTES, Subtasks, isTerminal, type ParentAttempt, type PeerMessage, type Spawn } from "./index.ts";
+import { MAX_PEER_MESSAGE_BYTES, MAX_SPAWN_TEXT_BYTES, Subtasks, isTerminal, profileSpawnDigest, type ParentAttempt, type PeerMessage,
+  type ProfileConsent, type Spawn } from "./index.ts";
+import { profileChildTarget } from "./user-retry.ts";
 import { waitForAttempts } from "./wait.ts";
 import type { DeliveryState, SubmissionReply, TaskDeliverySession } from "./journal.ts";
 
@@ -117,7 +120,8 @@ export function parseTaskActionInput(tool: unknown, input: unknown) {
   if (result.success) return { tool, input: result.data } as const;
 }
 const descriptions: Record<ToolName, string> = {
-  list_targets: "List verified machines, runtimes and projects available for delegation.",
+  list_targets: "List verified machines, runtimes and projects available for delegation. A runtime entry with a profile " +
+    "runs under that native execution profile: every spawn to it waits for the user's approval.",
   spawn_task: "Delegate a task asynchronously. Do not wait for it in this turn: finish your reply and end the turn. " +
     "The outcome arrives later as a new message that starts with [result of <task>]. Do not poll.",
   spawn_tasks: "Delegate a validated batch of tasks with optional intra-batch dependsOn DAG edges and scoped peer whitelists. " +
@@ -184,12 +188,14 @@ export interface TaskTarget {
   name: string;
   online: boolean;
   lastSeen: number | null;
-  runtimes: { id: string; models: string[]; loggedIn: boolean; limited: boolean }[];
+  runtimes: { id: string; models: string[]; loggedIn: boolean; limited: boolean; profiles?: ProfileId[] }[];
   projects: { id: string; name: string; remote?: string }[];
   policy: "accept" | "ask" | "reject" | "unknown";
   taskRefCopies?: true;
   worktreeWorkspace?: true;
   taskOrchestrationV1?: true;
+  /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
+  taskProfileChildren?: true;
   /** The single default model each runtime publishes in a structured catalog, by runtime id. */
   defaultModels?: Record<string, string>;
 }
@@ -199,7 +205,9 @@ export interface TaskToolsHost {
   targets(): readonly TaskTarget[];
   /** #42 supplies a verified cap. Unknown caps preserve the strict approval-required ceiling. */
   cap(target: string): BosunMode | undefined;
-  authorize(caller: TaskCaller, action: "spawn_task" | "spawn_tasks" | "retry_task" | "send_to_task", details: Record<string, unknown>, commit: () => void): Promise<boolean>;
+  /** `commit` runs in the transaction that records the approval; it receives the approving client device, if any. */
+  authorize(caller: TaskCaller, action: "spawn_task" | "spawn_tasks" | "retry_task" | "send_to_task", details: Record<string, unknown>,
+    commit: (approver?: string) => void): Promise<boolean>;
   send(row: ParentAttempt, input: Input<"send_to_task">, signal: AbortSignal): Promise<{ outcome: string; run?: string }>;
   read(caller: TaskCaller, input: ReturnType<typeof parseReadRef>): Promise<unknown>;
   preflight(caller: TaskCaller, input: Omit<Spawn, "notAfter">): void;
@@ -386,8 +394,7 @@ export class TaskTools {
     try {
       live(caller);
       switch (name) {
-        case "list_targets": return response({ machines: this.host.targets().map(({ taskRefCopies: _internal, taskOrchestrationV1: _version,
-          defaultModels: _defaults, ...target }) => target) });
+        case "list_targets": return response({ machines: this.host.targets().map(target => this.listedTarget(target)) });
         case "task_status": return await this.status(caller, input as Input<"task_status">);
         case "spawn_task": return response(await this.spawn(caller, input as Input<"spawn_task">));
         case "spawn_tasks": return response(await this.spawnBatch(caller, input as Input<"spawn_tasks">));
@@ -476,6 +483,26 @@ export class TaskTools {
       (!expected || Bun.deepEquals(expected, session));
   }
 
+  /**
+   * A target as the agent reads it (§8.4). A runtime that runs only under a profile is listed only when the target
+   * advertises profile subtasks and that runtime's subtask profile; its entry names the profile and that every spawn to it
+   * waits for the user's signed approval in this thread. The agent never passes the profile itself.
+   */
+  private listedTarget(target: TaskTarget) {
+    const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
+      ...listed } = target;
+    const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
+      if (!this.tasks.journal.profiles) return [runtime];
+      const profile = runtimeProfile(runtime.id);
+      if (profile === undefined) return [runtime];
+      if (!isChildProfile(profile) || !profileChildTarget(target, runtime.id, profile) ||
+          (target.policy !== "ask" && target.policy !== "accept") || target.projects.length === 0 ||
+          effectiveMode("approval_required", this.host.cap(target.device) ?? "approval_required") !== "approval_required") return [];
+      return [{ ...runtime, profile, userApproval: true as const }];
+    });
+    return { ...listed, runtimes };
+  }
+
   private target(target: string, project: string, runtime: string, model?: string): TaskTarget {
     const machine = this.host.targets().find(candidate => candidate.device === target);
     if (!machine) throw new TaskToolError("unknown_target");
@@ -494,13 +521,53 @@ export class TaskTools {
         (spawn.workspace === "worktree" && !target.worktreeWorkspace))) {
       throw new TaskToolError("unsupported_target");
     }
+    // A profile attempt goes only to a target that advertises profile subtasks and the profile on that runtime's row, and
+    // a runtime that runs only under a profile is never sent without one.
+    if (this.tasks.journal.profiles && (spawn.profile !== undefined
+      ? spawn.orchestrationVersion !== 1 || !profileChildTarget(target, spawn.runtime, spawn.profile)
+      : runtimeProfile(spawn.runtime) !== undefined)) {
+      throw new TaskToolError("unsupported_target");
+    }
+  }
+
+  /**
+   * The subtask profile of a runtime that runs only under one (§8.4). The agent never names it: the tools resolve it from
+   * the target runtime on every path. A profile runtime without a subtask profile cannot be delegated to.
+   */
+  private profileFor(runtime: string): ProfileId | undefined {
+    if (!this.tasks.journal.profiles) return;
+    const profile = runtimeProfile(runtime);
+    if (profile !== undefined && !isChildProfile(profile)) throw new TaskToolError("unsupported_target");
+    return profile;
+  }
+
+  /**
+   * A profile runs only in approval_required. A parent can only forbid it: a read_only caller is refused as before, and a
+   * stricter inherited, requested or target ceiling refuses it; otherwise the child is narrowed to exactly approval_required.
+   */
+  private profileMode(caller: TaskCaller, target: string, ...ceilings: (string | undefined)[]): BosunMode {
+    if (caller.mode === "read_only") throw new TaskToolError("read_only");
+    for (const ceiling of [caller.mode, ...ceilings, this.host.cap(target) ?? "approval_required"]) {
+      if (ceiling !== undefined && effectiveMode("approval_required", ceiling as BosunMode) !== "approval_required") {
+        throw new TaskToolError("unsupported_target");
+      }
+    }
+    return "approval_required";
+  }
+
+  /** The source consent for one profile attempt: only a client's signed approval of the exact spawn gives it. */
+  private consent(spawn: Omit<Spawn, "notAfter">, approver: string | undefined): ProfileConsent | undefined {
+    if (spawn.profile === undefined) return;
+    if (approver === undefined) throw new TaskToolError("declined");
+    return { client: approver, digest: profileSpawnDigest(spawn) };
   }
 
   private async authorize(
-    caller: TaskCaller, name: Parameters<TaskToolsHost["authorize"]>[1], details: Record<string, unknown>, commit: () => void, requireSignature = false,
+    caller: TaskCaller, name: Parameters<TaskToolsHost["authorize"]>[1], details: Record<string, unknown>,
+    commit: (approver?: string) => void, requireSignature = false,
   ): Promise<void> {
     if (caller.mode === "read_only") throw new TaskToolError("read_only");
-    const apply = () => { live(caller); commit(); };
+    const apply = (approver?: string) => { live(caller); commit(approver); };
     if (normalizePermissionMode(caller.mode) === "full_access" && !requireSignature) apply();
     else if (!await this.host.authorize(caller, name, details, apply)) throw new TaskToolError("declined");
   }
@@ -529,6 +596,9 @@ export class TaskTools {
       const bound = this.tasks.bindStaged(row.attempt, digest, caller.runtimeGen, caller.run, caller.mode, caller.deliverySession);
       if (!bound) continue;
       const { spawn } = bound;
+      // A profile attempt is sent only with a client's consent to this exact spawn. Without one, every live turn of the
+      // parent offers the card again, including to a full_access caller, until the attempt's fixed deadline.
+      const consented = spawn.profile !== undefined && this.tasks.hasProfileConsent(row);
       this.approving.set(row.attempt, { digest: bound.digest, lease });
       const check = () => {
         this.verifyTarget(spawn);
@@ -539,15 +609,16 @@ export class TaskTools {
         try {
           check();
           await this.authorize(scope, plan.number > 1 ? "retry_task" : "spawn_task",
-            { ...spawn, dependencies }, () => {
+            { ...spawn, dependencies }, approver => {
               check();
-              if (!this.tasks.dispatchStaged(row.attempt, bound.digest)) throw new TaskToolError("declined");
-            }, normalizePermissionMode(plan.callerMode) !== "full_access");
+              const consent = consented && approver === undefined ? undefined : this.consent(spawn, approver);
+              if (!this.tasks.dispatchStaged(row.attempt, bound.digest, consent)) throw new TaskToolError("declined");
+            }, normalizePermissionMode(plan.callerMode) !== "full_access" || (spawn.profile !== undefined && !consented));
         } catch (error) {
           if (scope.signal.aborted || this.tasks.journal.parent(row.attempt)?.staged?.digest !== bound.digest) return;
           const code = error instanceof Error && "code" in error ? error.code : undefined;
           this.tasks.failStaged(row.attempt, code === "too_large" ? "too_large"
-            : code === "declined" ? "declined" : "dispatch_preflight_failed");
+            : code === "declined" || (spawn.profile !== undefined && code === "unsupported_target") ? code : "dispatch_preflight_failed");
         } finally {
           this.approving.delete(row.attempt);
           this.host.wake();
@@ -586,8 +657,10 @@ export class TaskTools {
         if (!this.tasks.isLocalTarget(existing.target)) throw new TaskToolError("unsupported_target");
       }
     }
+    const profile = this.profileFor(runtime);
     const requestedMode = effectiveMode(input.mode ?? caller.mode, caller.mode);
-    const mode = spawnMode(effectiveMode(requestedMode, this.host.cap(target) ?? "approval_required"), machine);
+    const mode = profile ? this.profileMode(caller, target, input.mode)
+      : spawnMode(effectiveMode(requestedMode, this.host.cap(target) ?? "approval_required"), machine);
     const task = "tsk_" + crypto.randomUUID();
     const spawn: Omit<Spawn, "notAfter"> = {
       task, attempt: task + ".a1", parentThread: caller.thread, parentRun: caller.run, target, project, runtime,
@@ -598,17 +671,21 @@ export class TaskTools {
       childKey: this.childKey(target), ...(model && { model }), ...(workspace && { workspace }), ...(base && { base }),
       ...(returns !== undefined && { returns }),
       ...(machine.taskOrchestrationV1 && { orchestrationVersion: 1 }),
+      ...(profile && { profile }),
     };
     const plan = this.plan(caller, dependencies, include === "results", peerList);
-    const create = () => {
+    const create = (approver?: string) => {
       this.verifyTarget(spawn);
       this.checkCap(target, mode);
-      return this.tasks.spawn(spawn, "cmd_" + crypto.randomUUID(), plan);
+      // A dependent attempt is staged without consent; it gets its own card when it is ready to be sent.
+      return this.tasks.spawn(spawn, "cmd_" + crypto.randomUUID(), plan, dependencies.length ? undefined : this.consent(spawn, approver));
     };
     let row: ParentAttempt | undefined;
+    if (profile) this.verifyTarget(spawn);
     if (!dependencies.length) this.host.preflight(caller, spawn);
     if (dependencies.length) row = create();
-    else await this.authorize(caller, "spawn_task", spawn, () => { row = create(); });
+    // The approval of a profile spawn is always a client's, also for a full_access caller.
+    else await this.authorize(caller, "spawn_task", spawn, approver => { row = create(approver); }, !!profile);
     this.host.wake();
     return spawnSummary(row!);
   }
@@ -700,6 +777,13 @@ export class TaskTools {
     }
     if (topoOrder.length !== specs.length) throw new TaskToolError("dependency_cycle");
 
+    // A batch names at most one profile, so a single signed approval can bind it.
+    const named = new Set(specs.flatMap(item => {
+      const profile = this.tasks.journal.profiles ? runtimeProfile(item.runtime) : undefined;
+      return profile === undefined ? [] : [profile];
+    }));
+    if (named.size > 1) throw new TaskToolError("invalid");
+
     // 4. Enforce fanout/queue limit atomically before dispatching any task.
     const rootCount = resolvedDeps.filter(deps => deps.length === 0).length;
     if (!this.tasks.canAdmitBatch(caller.thread, rootCount)) throw new TaskToolError("queue_full");
@@ -736,8 +820,10 @@ export class TaskTools {
         if (!base) throw new TaskToolError("not_a_repo");
       }
       live(caller);
+      const profile = this.profileFor(runtime);
       const requestedMode = effectiveMode(item.mode ?? caller.mode, caller.mode);
-      const mode = spawnMode(effectiveMode(requestedMode, this.host.cap(target) ?? "approval_required"), machine);
+      const mode = profile ? this.profileMode(caller, target, item.mode)
+        : spawnMode(effectiveMode(requestedMode, this.host.cap(target) ?? "approval_required"), machine);
       const task = taskIds[index]!;
       const spawn: Omit<Spawn, "notAfter"> = {
         task, attempt: task + ".a1", parentThread: caller.thread, parentRun: caller.run, target, project, runtime,
@@ -748,6 +834,7 @@ export class TaskTools {
         childKey: this.childKey(target), ...(model && { model }), ...(workspace && { workspace }), ...(base && { base }),
         ...(returns !== undefined && { returns }),
         ...(machine.taskOrchestrationV1 && { orchestrationVersion: 1 }),
+        ...(profile && { profile }),
       };
       const deps = resolvedDeps[index]!;
       const peers = resolvedPeers[index]!;
@@ -774,17 +861,23 @@ export class TaskTools {
     }
 
     // 6. Authorize root dispatch (preserving client-signed approval gate) and commit atomically.
-    const commitBatch = () => {
+    const commitBatch = (approver?: string) => {
       for (const entry of prepared) {
         this.verifyTarget(entry.input);
         this.checkCap(entry.input.target, entry.input.mode);
       }
-      return this.tasks.spawnBatch(prepared);
+      // The signed card is the consent for its profile roots; each profile dependent gets its own card at dispatch.
+      return this.tasks.spawnBatch(prepared.map(entry => {
+        const consent = entry.dependencies.dependencies.length ? undefined : this.consent(entry.input, approver);
+        return { ...entry, ...(consent && { consent }) };
+      }));
     };
 
+    const [batchProfile] = [...named];
     let created: ParentAttempt[] | undefined;
     if (rootCount > 0) {
       const approvalDetails = {
+        ...(batchProfile !== undefined && { profile: batchProfile }),
         tasks: prepared.map(entry => ({
           ...entry.input,
           ...(entry.clientKey !== undefined && { clientKey: entry.clientKey }),
@@ -792,9 +885,9 @@ export class TaskTools {
           ...(entry.dependencies.peers?.length && { peers: entry.dependencies.peers }),
         })),
       };
-      await this.authorize(caller, "spawn_tasks", approvalDetails, () => {
-        created = commitBatch();
-      });
+      await this.authorize(caller, "spawn_tasks", approvalDetails, approver => {
+        created = commitBatch(approver);
+      }, batchProfile !== undefined);
     } else {
       created = commitBatch();
     }
@@ -962,16 +1055,20 @@ export class TaskTools {
     if ((original.returns !== undefined || (original.orchestrationVersion === 1 && original.workspace === "worktree")) &&
         !machine.taskOrchestrationV1) throw new TaskToolError("unsupported_target");
     if (delegate.peers?.length && !this.tasks.isLocalTarget(target)) throw new TaskToolError("unsupported_target");
-    const mode = spawnMode(effectiveMode(effectiveMode(original.mode, caller.mode), this.host.cap(target) ?? "approval_required"), machine);
-    const { model: _oldModel, orchestrationVersion: _oldVersion, ...rest } = original;
+    // The inherited profile is dropped and resolved again from the runtime the new attempt runs on.
+    const profile = this.profileFor(runtime);
+    const mode = profile ? this.profileMode(caller, target, original.mode)
+      : spawnMode(effectiveMode(effectiveMode(original.mode, caller.mode), this.host.cap(target) ?? "approval_required"), machine);
+    const { model: _oldModel, orchestrationVersion: _oldVersion, profile: _oldProfile, ...rest } = original;
     const spawn: Omit<Spawn, "notAfter"> = {
       ...rest, task: previous.task, attempt: previous.task + ".a" + (delegate.number + 1),
       parentThread: caller.thread, parentRun: previous.parentRun, target, project, runtime, mode,
       childKey: this.childKey(target), ...(model && { model }),
       ...(machine.taskOrchestrationV1 && { orchestrationVersion: 1 }),
+      ...(profile && { profile }),
     };
     const plan = this.plan(caller, delegate.dependencies, delegate.includeResults, delegate.peers ?? []);
-    const create = () => {
+    const create = (approver?: string) => {
       const current = stableAttempt(this.tasks, caller, previous);
       if (current.breaker?.state === "open") throw new TaskToolError("breaker_open");
       const wasSent = !isTerminal(previous.state) && !parentOnly.has(previous.state);
@@ -979,17 +1076,23 @@ export class TaskTools {
       if (wasSent !== nowSent) throw new TaskToolError("declined");
       this.verifyTarget(spawn);
       this.checkCap(target, mode);
-      return this.tasks.reassign(spawn, "cmd_" + crypto.randomUUID(), "reassigned", plan);
+      // The consent is recorded in the transaction that retires the old attempt, never after it.
+      return this.tasks.reassign(spawn, "cmd_" + crypto.randomUUID(), "reassigned", plan, this.consent(spawn, approver));
     };
     let row: ParentAttempt | undefined;
+    // Eligibility is checked before the card and again when it is approved.
+    if (profile) this.verifyTarget(spawn);
     if (!plan.dependencies.length) this.host.preflight(caller, spawn);
     if (!isTerminal(previous.state) && !parentOnly.has(previous.state)) {
       await this.authorize(caller, "retry_task", {
         ...spawn, action: "retire", retiring: previous.attempt, retiringTarget: previous.target,
         dependencies: plan.dependencies, includeResults: plan.includeResults,
-      }, () => { row = create(); });
-    } else if (plan.dependencies.length) row = create();
-    else await this.authorize(caller, "retry_task", spawn, () => { row = create(); });
+      }, approver => { row = create(approver); }, !!profile);
+    } else if (plan.dependencies.length && !profile) row = create();
+    else if (plan.dependencies.length) {
+      await this.authorize(caller, "retry_task", { ...spawn, dependencies: plan.dependencies, includeResults: plan.includeResults },
+        approver => { row = create(approver); }, true);
+    } else await this.authorize(caller, "retry_task", spawn, approver => { row = create(approver); }, !!profile);
     this.host.wake();
     return spawnSummary(row!);
   }

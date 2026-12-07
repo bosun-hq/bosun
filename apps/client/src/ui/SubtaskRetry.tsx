@@ -5,6 +5,7 @@
 import { signal, Text, View } from "nsh";
 import type { SubtaskCardRef } from "../data/subtask-retry";
 import { RETRY_PROGRESS } from "../data/subtask-retry";
+import { AWAITING_APPROVAL_NO_CARD, AWAITING_APPROVAL_OPEN } from "../data/native-profiles";
 import type { ThreadId } from "../data/types";
 import type { Store } from "../store";
 import { imeComposing } from "./ime";
@@ -54,6 +55,35 @@ export function SubtaskRetryControl(props: {
   );
 }
 
+/** 查看审批 on a DSH subtask that waits for the person's approval of its execution profile in its parent thread. */
+export function SubtaskApprovalLink(props: {
+  store: Store;
+  parent: () => ThreadId | null;
+  subtask: () => { id: string; task?: string | undefined; attempt?: string | undefined; awaitingApproval?: true | undefined };
+  compact?: boolean;
+}) {
+  const missing = signal(false);
+  const open = async () => {
+    const parent = props.parent();
+    const { task, attempt } = props.subtask();
+    if (!parent || !task || !attempt) return;
+    missing.set(!await props.store.openTaskApproval(parent, task, attempt));
+  };
+  return (
+    <If when={props.subtask().awaitingApproval && props.parent()}>
+      <View class="gap-1">
+        <View class="flex-row">
+          <Button testID={`task-approval-open:${props.subtask().id}`} label={AWAITING_APPROVAL_OPEN} variant="secondary" compact={props.compact}
+            onPress={() => void open()} />
+        </View>
+        <If when={missing()}>
+          <Text testID={`task-approval-missing:${props.subtask().id}`} class="text-xs text-description">{AWAITING_APPROVAL_NO_CARD}</Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
 /** The one retry confirmation of the window. */
 export function SubtaskRetryDialog(props: { store: Store }) {
   const s = props.store;
@@ -83,6 +113,14 @@ function RetryDialog(props: { store: Store }) {
         {(c) => (
           <View class="gap-3.5">
             <Bullets lines={c().lines} />
+            <If when={c().statement}>
+              {(statement) => (
+                <View testID="subtask-retry-profile" class="gap-1.5">
+                  <Text class="text-xs font-medium leading-4 text-subtitle">DSH 执行配置意味着：</Text>
+                  <Bullets lines={statement()} />
+                </View>
+              )}
+            </If>
             <View testID="subtask-retry-warnings" class="gap-1">
               <Each of={c().warnings}>{(line) => <Text class="text-sm leading-[22px] text-warning-fg">{line()}</Text>}</Each>
             </View>

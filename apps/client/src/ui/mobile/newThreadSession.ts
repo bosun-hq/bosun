@@ -8,7 +8,10 @@ import { defaultWorkspaceForProject, type NewThreadWorkspaceChoice } from "../..
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
-import { modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, type ModelChoice } from "../../models";
+import { modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
+import { dshConsentSheet, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
+import type { ProfileId } from "@bosun/protocol";
+import { imeComposing } from "../ime";
 import { newThreadPicker } from "../../threadPicker";
 import { threadTarget } from "../../projects/picker";
 import type { Store } from "../../store";
@@ -42,7 +45,8 @@ export function createNewThreadSession(env: MobileEnv) {
     workspaceOverrides.update((cur) => ({ ...cur, [key]: next }));
   };
   const showWorktreeToggle = () => !!chosen() && supportsWorktree();
-  const catalogs = () => runtimeCatalogs(machine(), chosen()?.runtimes ?? [], s.discoveryPending())
+  // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
+  const catalogs = () => withProfileOffers(runtimeCatalogs(machine(), chosen()?.runtimes ?? [], s.discoveryPending()), machine())
     .map((c) => ({ ...c, disabled: c.disabled || !chosen()?.runtimes.includes(c.runtime) }));
   const remembered = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   const remember = (machineId: string, next: ModelChoice, explicitEffort?: boolean) => {
@@ -72,20 +76,32 @@ export function createNewThreadSession(env: MobileEnv) {
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && !!chosen() && !!selection() && hasPayload() && !uploadsBlocked();
 
-  const dispatchNow = (): { id: string; done: Promise<void> } | null => {
+  /** The DSH consent shown before a creation is signed with the profile, and what it was opened for: a change closes it. */
+  const consent = signal<{ key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
+  const consentKey = () => JSON.stringify([machine()?.id ?? "", chosen() ? projectKey(chosen()!) : null, choice().runtime]);
+  effect(() => { const open = consent(); if (open && open.key !== consentKey()) untracked(() => consent.set(null)); });
+
+  const dispatchNow = (profile?: ProfileId): { id: string; done: Promise<void> } | null => {
     const project = chosen();
     if (!ready() || s.newThreadUploadsOpen() || !project || !picker) return null;
     const target = threadTarget(picker.choice()!);
     const selected = choice();
     const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
     if (!target.machine || !runtimeId) return null;
+    // A runtime that runs only under a profile is created only after the person confirmed the consent sheet, every time.
+    const offer = profileOffer(machine()!, runtimeId);
+    if (offer && (!offer.offered || offer.profile !== profile)) {
+      if (offer.offered) consent.set({ key: consentKey(), profile: offer.profile,
+        sheet: dshConsentSheet(machine()!.name, { kind: "create", project: picker.displayName(project) }) });
+      return null;
+    }
     const text = state.draft().trim();
     const picked = mode();
     const projectPart = target.project !== null
       ? { projectId: target.project, ...(supportsWorktree() && workspaceChoice() === "worktree" && { workspace: "worktree" as const }) }
       : { projectId: null };
     const input: NewThread = {
-      machineId: target.machine, runtime: runtimeId, ...projectPart,
+      machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
       ...(selected.model && { model: selected.model }),
       ...(selected.effort !== undefined && { effort: selected.effort }),
       ...(selected.fast !== undefined && { fast: selected.fast }),
@@ -146,7 +162,16 @@ export function createNewThreadSession(env: MobileEnv) {
     return dispatchNow();
   };
 
-  return { state, chosen, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode, workspaceChoice, toggleWorkspace, showWorktreeToggle, ready, waitingUploadSend, settleWaitingUpload, submit };
+  /** 使用 DSH on the consent sheet: signs the creation with the profile, only for the project, machine and runtime it was opened for. */
+  const confirmConsent = (): { id: string; done: Promise<void> } | null => {
+    const open = consent();
+    if (!open || imeComposing() || open.key !== consentKey()) return null;
+    consent.set(null);
+    return dispatchNow(open.profile);
+  };
+
+  return { state, chosen, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode, workspaceChoice, toggleWorkspace, showWorktreeToggle, ready, waitingUploadSend, settleWaitingUpload, submit,
+    consent, confirmConsent };
 }
 export type NewThreadSession = ReturnType<typeof createNewThreadSession>;
 

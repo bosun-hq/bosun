@@ -25,6 +25,8 @@ import { subtaskTitle } from "./subtask-title";
 import { contextFromTask, subtaskPlanReview } from "./subtask-records";
 import { retryContextOf, subtaskRetryOf } from "./subtask-retry";
 import { MODE_LABEL } from "./permissions";
+import { isKnownRuntime, runtimeLabel } from "./runtime-identity";
+import { approvalProfileOf, AWAITING_APPROVAL_TEXT, awaitingSourceApproval, profileTaskReasonText, taskProfileOf, threadProfileOf } from "./native-profiles";
 import { isScratchHeader, scratchLabel } from "../projects/scratch";
 import { importProjectChange, nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
 import { nativeRelationships, relationshipHeader, taskRelationship } from "./threadRelationships";
@@ -34,7 +36,7 @@ export const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown) => typeof value === "string" ? value : "";
 export const parentThreadId = (data: Record<string, unknown>) => text(object(data.parent).thread) || undefined;
-const runtime = (value: unknown): Runtime => value === "codex" ? "Codex" : value === "dsh" ? "DSH" : "Claude Code";
+const runtime = (value: unknown): Runtime => runtimeLabel(value);
 export const active = (item: RecordBody) => ["pending", "running", "waiting"].includes(item.status);
 const command = (value: unknown) => Array.isArray(value) ? value.filter(s => typeof s === "string").join(" ") : text(object(value).shell);
 
@@ -77,8 +79,11 @@ function subtaskBody(data: Record<string, unknown>, state: SubtaskState, queue: 
   if (state === "queued") return queue ? queuedText(queue) : subtaskReasonText(text(data.reason)) ?? queuedText(undefined);
   const written = text(object(data.result).summary) || text(data.summary);
   if (written) return written;
+  // A profile attempt waiting for the person's approval in this thread says so; its reasons have their own words.
+  if (awaitingSourceApproval(data)) return AWAITING_APPROVAL_TEXT;
   const reason = text(data.reason);
-  const known = subtaskReasonText(reason) ?? (breaker?.state === "open" && state === "failed" ? subtaskReasonText("start_breaker_open") : undefined);
+  const profiled = taskProfileOf(data) !== undefined ? profileTaskReasonText(reason) : undefined;
+  const known = profiled ?? subtaskReasonText(reason) ?? (breaker?.state === "open" && state === "failed" ? subtaskReasonText("start_breaker_open") : undefined);
   // Only a reason code with words is printed: a code of any other shape (or free text from another writer) is hidden.
   return known ?? "";
 }
@@ -103,8 +108,11 @@ export function taskItem(body: RecordBody): SubtaskItem {
   // §8.8: a persisted intent (a dependent, a retry or a reopened attempt, which carries `supersedes`) that found the queue full waits
   // in `blocked` with `reason: "queue_full"` and no prerequisite: it waits for a place in the queue, so it reads as queued.
   const state: SubtaskState = recorded === "blocked" && data.reason === "queue_full" && !blockedBy.length ? "queued" : recorded;
+  const profile = taskProfileOf(data);
   return {
     kind: "subtask", id: body.item, machineId,
+    ...(profile && { profile }),
+    ...(state === "blocked" && awaitingSourceApproval(data) && { awaitingApproval: true as const }),
     target: [machineId, runtime(target.runtime), text(target.project)].filter(Boolean).join(" · "),
     ...(wireTaskId(task) && { task }),
     ...(wireTaskId(task) && taskAttempt(task, attempt) && { attempt }),
@@ -209,7 +217,8 @@ function approvalItem(body: RecordBody): TimelineItem {
   const line = formatApprovalCommandDisplay(data.command, action.command);
   const network = recordType === "network" ? projectNetworkApproval(action) : undefined;
   const approvalBind = text(data.bind);
-  const base = { kind: "approval" as const, id, state, who: "", ...(request && { request }),
+  const profile = approvalProfileOf(data);
+  const base = { kind: "approval" as const, id, state, who: "", ...(request && { request }), ...(profile && { profile }),
     ...(approvalBind && { approvalBind }),
     ...(recordType === "tool" && typeof body.native?.item === "string" && body.native.item && { toolUse: body.native.item }),
     ...(cancellation && { cancellation }),
@@ -483,6 +492,7 @@ function modelChoice(runtime: Runtime, { model, effort, fast }: RecordBody["data
 }
 
 export function headerModelSettings(runtime: Runtime, data: RecordBody["data"]): ThreadSummary["writerSettings"] {
+  if (!isKnownRuntime(runtime)) return;
   if (data.effort === null || typeof data.effort === "string") {
     return { record: `header:${data.runtimeEpoch ?? 0}`, current: modelChoice(runtime, data) };
   }
@@ -530,6 +540,8 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
       ...(dependsOn && { dependsOn }), ...(blockedBy && { blockedBy }), ...(supersedes && { supersedes }),
       ...(breaker && { breaker }), ...(latest && { latest }), ...(delivery && { resultDelivery: delivery }),
       ...(retry && { retry }),
+      ...(taskProfileOf(body.data) && { profile: taskProfileOf(body.data)! }),
+      ...(state === "blocked" && awaitingSourceApproval(body.data) && { awaitingApproval: true as const }),
     };
   });
   const blockerLabels = {
@@ -548,12 +560,13 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const currentSettings = nextTurn
     ? settingsChanges.findLast(row => row.data.after !== running)
     : latestSettings;
-  const writerSettings = latestSettings ? {
+  const writerSettings = latestSettings && isKnownRuntime(locationRuntime) ? {
     record: latestSettings.item,
     current: modelChoice(locationRuntime, currentSettings?.data ?? data),
     ...(nextTurn && { nextTurn: modelChoice(locationRuntime, nextTurn.data) }),
   } : headerModelSettings(locationRuntime, data);
   const permissionMode = provenance.imported ? "read_only" : normalizePermissionMode(data.mode);
+  const executionProfile = provenance.imported ? undefined : threadProfileOf(data);
   const modeName = permissionMode && {
     read_only: "只读", approval_required: "需审批", auto_edit: "自动编辑", full_access: "完全放行",
   }[permissionMode];
@@ -569,6 +582,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   return {
     ...provenance, ...projectedContinuation(canonical, id, writer),
     ...(workspace && { workspace }), ...(usagePause && { usagePause }), ...(writerSettings && { writerSettings }),
+    ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&
       { runtimeEpoch: data.runtimeEpoch }),
     id, ...(parentId && { parentThreadId: parentId }), title: threadDisplayTitle({ title: text(data.title), firstPrompt, id }), ...(prompted && { promptTitled: true as const }),

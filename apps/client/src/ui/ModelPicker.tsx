@@ -5,6 +5,9 @@ import { Dialog, Popover, Sheet } from "nsh/base";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
 import { Button, Icon } from "./kit";
 import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker";
+import type { ProfileId } from "@bosun/protocol";
+import type { SwitchProfile } from "../data/native-profiles";
+import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
 
 export type ModelPickerProps = {
@@ -14,7 +17,9 @@ export type ModelPickerProps = {
   contextKey?: string;
   catalogs: ModelCatalog[];
   value: ModelChoice;
-  onSelect?: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast") => void | Promise<void>;
+  onSelect?: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast", profile?: ProfileId) => void | Promise<void>;
+  /** What a switch to a runtime that runs only under an execution profile asks (the DSH consent), or why it cannot be confirmed. */
+  switchProfile?: (choice: ModelChoice) => SwitchProfile | undefined;
   /** New threads may select the default runtime without a model catalog. */
   allowRuntimeDefault?: boolean;
   inThread?: boolean;
@@ -70,6 +75,15 @@ export function ModelPicker(props: ModelPickerProps) {
   const parts = () => choiceParts(value(), props.catalogs, props.inThread);
   const nextTurnPrefix = () => nextTurnPrefixOf({ running: !!props.running, nextTurn: props.nextTurn });
   const label = () => `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
+  effect(() => {
+    const open = pending();
+    if (open && !busy() && props.switchProfile?.(open.choice) &&
+        (open.context !== props.contextKey || open.from !== props.value.runtime)) pending.set(null);
+  });
+  const pendingProfile = () => { const p = pending(); return p ? props.switchProfile?.(p.choice) : undefined; };
+  const pendingConsent = () => { const profile = pendingProfile(); return profile && "sheet" in profile ? profile : undefined; };
+  const pendingBlockedText = () => { const profile = pendingProfile(); return profile && "blocked" in profile ? profile.blocked : undefined; };
+  const pendingBlocked = () => pendingBlockedText() !== undefined;
   const pendingValid = () => {
     const p = pending();
     return !!p && p.machine === props.machine && p.context === props.contextKey && p.from === props.value.runtime
@@ -94,14 +108,14 @@ export function ModelPicker(props: ModelPickerProps) {
       open.set(true);
     });
   });
-  const apply = async (choice: ModelChoice, explicitEffort = false, field?: "fast") => {
+  const apply = async (choice: ModelChoice, explicitEffort = false, field?: "fast", profile?: ProfileId) => {
     const { effort: _effort, ...withoutEffort } = choice;
     if (!props.onSelect || props.disabledReason || busy() ||
         !isValidChoice(props.catalogs, field === "fast" ? withoutEffort : choice)) return;
     busy.set(true);
     error.set(null);
     try {
-      await props.onSelect(choice, explicitEffort, field);
+      await props.onSelect(choice, explicitEffort, field, profile);
       pending.set(null);
     } catch {
       error.set("无法切换模型，请重试。当前设置未改变。");
@@ -158,6 +172,9 @@ export function ModelPicker(props: ModelPickerProps) {
         </View>}</Each>
       </View></If>
       <View classList={{ "pt-2": sameRuntimeOnly() }}>
+        <If when={catalog()?.disabled && catalog()?.models.length ? catalog()?.unavailable : undefined}>
+          {(reason) => <Text class="px-3 pb-1 text-xs text-description">{reason()}</Text>}
+        </If>
         <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="px-2 pb-2">
           <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => <View role="button" testID={`model-option:${m().id}`}
             ref={selectedModel()?.id === m().id ? (view) => view.reveal({ animated: false }) : undefined}
@@ -247,6 +264,21 @@ export function ModelPicker(props: ModelPickerProps) {
       <Text class="text-lg font-medium leading-[26px] text-title">{switchCopy(pending()?.choice.runtime ?? "运行时").title}</Text>
       <Scroll style={{ maxHeight: Math.max(120, windowSize().height - 200) }} contentClass="gap-4">
         <Text class="text-sm leading-6 text-body">{switchCopy(pending()?.choice.runtime ?? "运行时").body}</Text>
+        {/* A switch to DSH shows the consent in full, every time; confirming it signs the switch with the profile. */}
+        <If when={pendingConsent()} else={
+          <If when={pendingBlockedText()}>
+            {(reason) => <Text testID="model-switch-profile-blocked" class="text-sm leading-6 text-warning-fg">{reason()}</Text>}
+          </If>
+        }>
+          {(consent) => (
+            <View testID="model-switch-profile" class="gap-2 rounded-xl bg-fill-weak px-4 py-3">
+              <Text class="text-sm font-medium leading-6 text-title">{consent().sheet.title}</Text>
+              <Text class="text-sm leading-6 text-body">{consent().sheet.intro}</Text>
+              <Each of={consent().sheet.lines}>{(line) => <Text class="text-[13px] leading-5 text-subtitle">{`· ${line()}`}</Text>}</Each>
+              <Text class="text-xs leading-5 text-description">{consent().sheet.footer}</Text>
+            </View>
+          )}
+        </If>
         <View class="gap-2">
           <If when={props.handoffSummary}>{summary => <View class="flex-row gap-5"><Text class="w-24 shrink-0 text-sm text-description">交接内容</Text><Text class="min-w-0 flex-1 text-sm text-body">{summary()}</Text></View>}</If>
           <View class="flex-row gap-5"><Text class="w-24 shrink-0 text-sm text-description">新模型</Text><Text class="min-w-0 flex-1 text-sm text-body">{pending() ? choiceLabel(pending()!.choice, props.catalogs, " · ") : ""}</Text></View>
@@ -256,9 +288,15 @@ export function ModelPicker(props: ModelPickerProps) {
       <View class="flex-row flex-wrap justify-end gap-2">
         <Button label="取消" testID="model-switch-cancel" variant="tertiary" disabled={busy()} onPress={() => pending.set(null)} />
         <View tooltip={props.disabledReason ?? (!pendingValid() ? "目标或模型目录已改变，请重新选择" : undefined)}>
-          <Button label={busy() ? "切换中…" : "切换"} testID="model-switch-confirm" variant="primary"
-            disabled={busy() || !props.onSelect || !!props.disabledReason || !pendingValid()}
-            onPress={() => { const next = pending(); if (next && pendingValid()) void apply(next.choice); }} />
+          <Button label={busy() ? "切换中…" : pendingConsent() ? pendingConsent()!.sheet.confirm : "切换"} testID="model-switch-confirm" variant="primary"
+            disabled={busy() || !props.onSelect || !!props.disabledReason || !pendingValid() || pendingBlocked()}
+            onPress={() => {
+              const next = pending();
+              // Read again at the press: the consent shown must still be the one the writer offers now.
+              const profile = next ? props.switchProfile?.(next.choice) : undefined;
+              if (!next || !pendingValid() || imeComposing() || (profile && !("sheet" in profile))) return;
+              void apply(next.choice, false, undefined, profile && "sheet" in profile ? profile.profile : undefined);
+            }} />
         </View>
       </View>
     </Dialog>

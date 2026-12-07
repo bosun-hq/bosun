@@ -1,4 +1,6 @@
 // BOS-303's machine runtime summary inside the encrypted §11.5 discovery body.
+import { readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
+
 export const RUNTIME_IDS = ["claude", "codex", "dsh"] as const;
 export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
 export const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -37,6 +39,8 @@ export interface RuntimeSummary {
   /** Windows observed for this runtime's active account on this machine. */
   limits: RuntimeLimitSummary[];
   models?: RuntimeModel[];
+  /** Native-mediated profiles (§5.3) the writer executes for this runtime now; only ids known for the runtime are kept. */
+  profiles?: ProfileId[];
 }
 
 /** The local probe can fall back to arbitrary CLI output. Publish only version numbers. */
@@ -110,8 +114,9 @@ export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
     const sessionLogUpload = privacy?.sessionLogUpload;
     const telemetry = privacy?.telemetry;
     const models = readRuntimeModels(row.models);
+    const profiles = readRuntimeProfiles(id, row.profiles);
     return [{ id, version: runtimeVersion(row.version), login, accountCount: count, limits,
-      ...(models && { models }),
+      ...(models && { models }), ...(profiles && { profiles }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
       ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
         ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),

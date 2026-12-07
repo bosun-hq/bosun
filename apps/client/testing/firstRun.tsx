@@ -36,6 +36,7 @@ type Mode = "normal" | "empty" | "failed" | "pending" | "partial" | "hold";
 
 /** `refuse`: the writer answers a project-less creation `unsupported_op` (a writer older than §5.2.1). */
 export function FirstRun(props: { machines: Machine[]; projects?: Project[]; refuse?: boolean;
+  profileChange?: "project" | "machine" | "runtime";
   /** Candidates of other machines, listed with the first machine's. */
   moreFound?: DiscoveredProject[];
   /** The machine refuses every `project_add` with this reason. */
@@ -47,6 +48,7 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
   const everyFound = [...found, ...(props.moreFound ?? [])];
   const route = signal("");
   const registered = signal<Project[]>([]);
+  const initialProjects = signal(props.projects ?? []);
   const mode = signal<Mode>("normal");
   const listeners = new Set<() => void>();
   let release: (() => void) | undefined;
@@ -60,7 +62,7 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
   const projectSource: ProjectSource = {
     async projects() {
       if (mode() === "failed") throw new Error("fixture");
-      return [...(props.projects ?? []), ...(mode() === "hold" ? [] : registered())].map(project => ({ ...project }));
+      return [...initialProjects(), ...(mode() === "hold" ? [] : registered())].map(project => ({ ...project }));
     },
     async discovered() {
       return mode() === "normal" || mode() === "hold" ? everyFound.filter(item => !registered().some(project => project.name === item.name)) : [];
@@ -108,6 +110,22 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
     projectSource, commandActions, machines: async () => props.machines, connection: () => "connected" as const,
   });
   const store = createStore(source);
+  if (props.profileChange) keymap.bind({ "alt+v": () => {
+    switch (props.profileChange) {
+      case "project":
+        initialProjects.set([]);
+        for (const listener of listeners) listener();
+        break;
+      case "machine":
+        store.machines.set([]);
+        break;
+      case "runtime":
+        store.machines.update(list => list.map(machine => ({
+          ...machine, runtimes: machine.runtimes?.filter(runtime => runtime.id !== "dsh") ?? [],
+        })));
+        break;
+    }
+  } }, { when: "always" });
   void store.load().then(() => store.view.set("new"));
   return <><AppShell store={store} /><Text testID="fixture-route">{route()}</Text></>;
 }

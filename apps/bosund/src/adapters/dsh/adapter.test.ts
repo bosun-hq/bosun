@@ -25,7 +25,7 @@ async function withPeer(run: (context: {
     const frames: DeltaFrame[] = [];
     const logs: string[] = [];
     const adapter = await openDshAdapter({
-      thread: "thread", cwd, developmentPorts, runtimeGen: "generation", binary, ...(resume ? { resume } : {}),
+      thread: "thread", cwd, developmentPorts, runtimeGen: "generation", binary, activeAccount: async () => null, ...(resume ? { resume } : {}),
       ...(previousPending ? { previousPending } : {}),
       env: { DSH_TELEMETRY_DISABLED: "0", ...env },
       ...(taskMcp && { taskMcp }),
@@ -51,6 +51,19 @@ async function until(condition: () => boolean) {
   }
   throw new Error("Timed out waiting for ACP record");
 }
+
+test("rechecks the profile after native preflight and preserves the refusal", () => withPeer(async ({ adapter, records }) => {
+  const failure = { class: "permission_error", retryable: false, message: "Execution profile is no longer authorized" } as const;
+  let authorized = true;
+  const start = adapter.startRun({
+    run: "run", trigger: "user", delivery: "new",
+    message: { item: "user", text: "stream", origin: "user", from: "device" },
+    profileFailure: () => authorized ? undefined : failure,
+  });
+  authorized = false;
+  expect(await start).toEqual({ ok: false, code: "runtime_error", failure });
+  expect(records).toEqual([]);
+}));
 
 test("resumes with session/resume and emits each output block as one segment", () => withPeer(async ({ adapter, start, records, frames }) => {
   expect(adapter.nativeThreadId).toBe("native-session");

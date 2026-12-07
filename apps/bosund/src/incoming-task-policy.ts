@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import type { PermissionMode, TaskPolicyRule } from "@bosun/protocol";
+import type { PermissionMode, ProfileId, TaskPolicyRule } from "@bosun/protocol";
 import { MODES } from "./adapters/mode.ts";
 import type { PlanMode } from "./adapters/types.ts";
 
@@ -18,6 +18,8 @@ export interface PolicyContext {
   projectRefusal?(project: string): "unknown_project" | "unavailable" | undefined;
   supportedRuntime(runtime: string): boolean;
   runtimeCap?(runtime: string): PermissionMode | undefined;
+  /** Whether this machine executes a profile now: implemented and not disabled by its operator. */
+  profileEnabled?(profile: ProfileId): boolean;
 }
 
 export const isPolicyId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(id);

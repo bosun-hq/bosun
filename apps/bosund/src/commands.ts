@@ -10,6 +10,7 @@ import {
   type WorkspaceSelection,
 } from "@bosun/protocol";
 import type { ApprovalChoice, ApprovalScope, AttachmentMeta, BosunMode, QuestionAnswer } from "./adapters/types.ts";
+import { profilesEnforced } from "./profile-enforcement.ts";
 
 export type CommandBody =
   | LimitResume
@@ -17,10 +18,10 @@ export type CommandBody =
   | ArtifactDeleteCommand
   | { op: "session_restart"; thread: string }
   /** Client-signed creation on a registered project or in the writer's private scratch directory. */
-  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode } & SettingSelection & WorkspaceSelection)
+  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & WorkspaceSelection)
   | { op: "thread_continue_import"; thread: string; nonce: string; project: string; sourceThread: string; method: "native" | "context" }
-  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string } & Omit<SettingSelection, "effort"> & { effort?: string })
-  | ({ op: "thread_settings"; thread: string } & SettingsPatch)
+  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string } & Omit<SettingSelection, "effort"> & { effort?: string })
+  | ({ op: "thread_settings"; thread: string; expectedRuntime?: string; expectedRuntimeEpoch?: number; profile?: string } & SettingsPatch)
   | {
     op: "send"; thread: string; text: string; delivery: "new" | "queue" | "steer"; expectedRun?: string;
     attachments?: AttachmentMeta[]; refs?: { ref: string }[]; notAfter?: number;
@@ -34,6 +35,8 @@ export type CommandBody =
   | {
     op: "approve"; thread: string; request: string; decision: ApprovalChoice; bind: string; scope: ApprovalScope;
     planHash?: string; mode?: BosunMode; feedback?: string;
+    /** The profile a subtask approval names (§8.4); kept only by a writer that enforces profiles. */
+    profile?: string;
   }
   | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user" };
 
@@ -175,25 +178,31 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
     }
     case "thread_create": {
       const scratch = body.project === null;
-      if (scratch && !hasOnly(body, ["op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode", "ckpt"])) {
+      const profiles = profilesEnforced();
+      if (scratch && !hasOnly(body, ["op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode", "ckpt",
+        ...(profiles ? ["profile"] : [])])) {
         throw new CommandError("invalid");
       }
       const model = optional(body, "model", (x, y) => text(x, y));
       const effort = optional(body, "effort", readEffort);
       const fast = optional(body, "fast", readFast);
+      const profile = profiles && body.profile !== undefined ? id(body, "profile") : undefined;
       return {
         op: "thread_create", thread, nonce: nonce(body, "nonce"), project: scratch ? null : id(body, "project"), runtime: id(body, "runtime"),
-        mode: optional(body, "mode", mode) ?? "approval_required", ...(model !== undefined && { model }),
+        mode: optional(body, "mode", mode) ?? "approval_required", ...(profile !== undefined && { profile }), ...(model !== undefined && { model }),
         ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body),
       };
     }
     case "thread_runtime_switch": {
       const { expectedRuntimeEpoch, model, effort, fast } = body;
-      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt"]) ||
-          !isNonNegativeInteger(expectedRuntimeEpoch)) {
+      const profiles = profilesEnforced();
+      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt",
+        ...(profiles ? ["profile"] : [])]) || !isNonNegativeInteger(expectedRuntimeEpoch)) {
         throw new CommandError("invalid");
       }
+      const profile = profiles && body.profile !== undefined ? id(body, "profile") : undefined;
       return { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: id(body, "runtime"),
+        ...(profile !== undefined && { profile }),
         ...(model !== undefined && { model: text(body, "model") }),
         ...(effort !== undefined && { effort: text(body, "effort") }),
         ...(fast !== undefined && { fast: readFast(body, "fast") }),
@@ -208,11 +217,20 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
     }
     case "thread_settings": {
       const { model, effort, fast } = body;
-      if (model === undefined && effort === undefined && fast === undefined) throw new CommandError("invalid");
-      if (Object.keys(body).some(key => !["op", "thread", "model", "effort", "fast", "ckpt"].includes(key))) {
+      const profiles = profilesEnforced();
+      const profile = profiles ? body.profile : undefined;
+      if (model === undefined && effort === undefined && fast === undefined && profile === undefined) throw new CommandError("invalid");
+      if (Object.keys(body).some(key => !["op", "thread", "model", "effort", "fast", "ckpt",
+        ...(profiles ? ["expectedRuntime", "expectedRuntimeEpoch", "profile"] : [])].includes(key))) {
         throw new CommandError("invalid");
       }
+      const expectedRuntime = profiles && body.expectedRuntime !== undefined ? id(body, "expectedRuntime") : undefined;
+      const expectedRuntimeEpoch = profiles ? body.expectedRuntimeEpoch : undefined;
+      if (expectedRuntimeEpoch !== undefined && !isNonNegativeInteger(expectedRuntimeEpoch)) throw new CommandError("invalid");
       return { op: "thread_settings", thread,
+        ...(expectedRuntime !== undefined && { expectedRuntime }),
+        ...(expectedRuntimeEpoch !== undefined && { expectedRuntimeEpoch }),
+        ...(profile !== undefined && { profile: id(body, "profile") }),
         ...(model !== undefined && { model: model === null ? null : text(body, "model") }),
         ...(effort !== undefined && { effort: effort === null ? null : readEffort(body, "effort") }),
         ...(fast !== undefined && { fast: fast === null ? null : readFast(body, "fast") }),
@@ -238,9 +256,12 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
         return normalizePermissionMode(mode(value, key))!;
       });
       const feedback = optional(body, "feedback", (x, y) => text(x, y, true));
+      // The approval of a profile subtask must name the profile; whether it matches is the approval's check.
+      const profile = profilesEnforced() ? optional(body, "profile", (x, y) => id(x, y)) : undefined;
       return {
         op: "approve", thread, request: id(body, "request"), decision: decision as ApprovalChoice, bind: text(body, "bind"), scope,
         ...(planHash !== undefined ? { planHash } : {}), ...(m !== undefined ? { mode: m } : {}), ...(feedback !== undefined ? { feedback } : {}),
+        ...(profile !== undefined && { profile }),
       };
     }
     case "answer":

@@ -13,6 +13,7 @@ import {
 } from "./adapters/types.ts";
 import { fixture, relayUrl, TestClient, until, type Fixture } from "./testing/e2e.ts";
 import type { LimitClock } from "./thread-limit.ts";
+import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "./profiles.ts";
 import type { AdapterFactory } from "./thread.ts";
 
 class Clock implements LimitClock {
@@ -117,14 +118,14 @@ class Native {
   };
 }
 
-async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false) {
+async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false, extra: Record<string, unknown> = {}) {
   const clock = new Clock();
   const native = new Native(reset ? clock.now() + 1_000 : null);
   native.runtime = nativeRuntime;
   const fx = f = await fixture({ signedRelay: scratch });
   const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock });
   const first = await start();
-  const thread = await fx.createThread(nativeRuntime, scratch ? { project: null } : {});
+  const thread = await fx.createThread(nativeRuntime, { ...(scratch && { project: null }), ...extra });
   const send = (text: string) => fx.client.call({ op: "send", thread, text, delivery: "new" });
   const paused = await send("hit limit");
   const state = (store = first.store) => parseLimitRecord(store.item(thread, LIMIT_ITEM));
@@ -573,4 +574,37 @@ test("signed D3 catch-up arms new pauses within 12 hours and preserves existing 
   expect(state(await hitLimit())).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
   expect(state(first).autoResume).toBe(true);
   expect(clock.draws).toBe(1);
+});
+
+test("a continue the profile gate refuses keeps the gate's failure on a run and its command reason", async () => {
+  setProfileEnforcement(true);
+  try {
+    const t = await setup("dsh", true, false, { profile: "dsh_native_default" });
+    const runtime = t.first.bosund.threads.get(t.thread)!;
+    // An earlier writer's header write leaves the thread without an authorized profile.
+    const unauthorize = () => {
+      const header = t.first.store.item(t.thread, "itm_thread")!;
+      runtime.writer.write({ ...header, data: { ...header.data, profile: "dsh_native_default" } });
+    };
+    const gated = () => t.first.store.items(t.thread, "run", "failed")
+      .filter(run => (run.data.failure as { class?: string } | undefined)?.class === "permission_error");
+    const starts = t.native.starts.length;
+
+    // Refused at the final submission, after the adapter opened and the limit probe passed.
+    t.native.probeGate = (async () => { unauthorize(); return t.native.probe; })();
+    expect(await t.resume({ now: true })).toMatchObject({ outcome: "rejected", reason: "denied" });
+    expect(gated()).toHaveLength(1);
+    expect(gated()[0]!.data.failure).toMatchObject({ message: "This thread has no authorized execution profile" });
+    expect(t.state()?.status).toBe("waiting");
+    expect(t.first.store.limitRuntime(t.thread)?.handoff).toBeUndefined();
+
+    // Refused before the adapter is reused.
+    t.native.probeGate = undefined;
+    expect(await t.resume({ now: true })).toMatchObject({ outcome: "rejected", reason: "denied" });
+    expect(gated()).toHaveLength(2);
+    expect(t.native.starts).toHaveLength(starts);
+    expect(t.state()?.status).toBe("waiting");
+  } finally {
+    setProfileEnforcement(NATIVE_PROFILE_ENFORCEMENT);
+  }
 });

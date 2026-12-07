@@ -95,6 +95,21 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
 ```
 `parent` is set for subtask threads.
 
+`profile` is present only on a thread that runs under a native-mediated
+execution profile (§5.3): the closed object
+`{ "id": "dsh_native_default", "runtimeEpoch": n }`. It is valid only
+when `id` is the profile of the header's `runtime` and `runtimeEpoch`
+equals the header's `runtimeEpoch` (absent counts as 0). The writer sets
+it in the write that creates the thread, switches it to a runtime that
+runs under a profile (§10.3) or records an adoption (§5.9), and removes it
+in the write that switches the thread to a runtime without one. Because a
+switch raises the epoch, a profile left on a header by an earlier writer
+that switched the thread away and back is never valid. A DSH thread
+recorded by an earlier writer may instead hold the legacy exception of
+§10.4, which is local writer state and not a header field. A reader that
+does not know a profile id offers no model, effort or mode change for the
+thread.
+
 The generic `thread` record's `data.project` is either the registered
 project object above or `null` for a project-less scratch thread (§5.2.1).
 Clients can display `临时目录` for scratch. Its directory path and name
@@ -1295,28 +1310,28 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `op` | Fields | Effect on the writer machine |
 |---|---|---|
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `workspace`?, `base`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `workspace` and requested `base` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace` and requested `base` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4): `profile` is required for `dsh` and must be `dsh_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
 | `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
-| `approve` | `thread`, `request`, `decision`, `bind`, `scope`, `planHash`?, `mode`?, `feedback`? | See §5.3; `planHash` and canonical `PermissionMode` only for `plan_review`; `feedback` only for plan decline or MCP decline (§5.10). |
+| `approve` | `thread`, `request`, `decision`, `bind`, `scope`, `planHash`?, `mode`?, `feedback`?, `profile`? | See §5.3; `planHash` and canonical `PermissionMode` only for `plan_review`; `feedback` only for plan decline or MCP decline (§5.10); `profile` only on a subtask approval that names one, where approving requires it (§8.4). |
 | `answer` | `thread`, `item`, `request`, `bind`, `answer`, `origin` | Answers a `question`; `answer` has the shape of `data.answer` above (per question id: `selected`, `other`, `note`). `item` is the `question` item id, `request` and `bind` must equal that item's `data.request` and `data.bind` (8.3), `origin` is always `"user"`. All fields are inside the signed command; the writer machine verifies the client device signature, that the item is still `waiting`, and that `bind` matches under the current `runtimeGen`, else rejects (`stale_question`). The same rule applies whether the answer is typed in the child thread or on the parent's task card. |
 | `secret_provide` | `thread`, `item`, `request`, `bind`, `sealed`, `delivery`, `origin` | Supplies a `secret_request`. `sealed` = libsodium sealed box of `canonical({request, bind, value})` to the **target machine's** X25519 key (from the signed device list). The sealed box only hides the value; who may provide it is decided by the command signature. Sent only to the target's mailbox, never written to any thread log. `delivery` is exactly one of `use` \| `runtime_login` \| `file` and must be one the item offers; it is signed, so a relay or another device cannot turn a `use` grant into a login or a file. Checks: see *Secret command checks* below. |
 | `secret_decline` | `thread`, `item`, `request`, `bind`, `origin` | The user refuses; the agent's tool call returns "declined by user". Same checks as `secret_provide`. |
 | `secret_delete` | `thread`, `item`, `request`, `bind`, `origin` | Deletes a provided value before `deleteAt`; the item becomes `cancelled` with `reason: "deleted"`. Same signature, target and generation checks as `secret_provide` (the item may be `completed`). |
-| `task_spawn` | `task`, `attempt`, `notAfter`, `workspace`?, `base`?, `orchestrationVersion`?, `returns`?, … (§8.1) | Machine-to-machine: create one attempt of a subtask. `returns` requires `orchestrationVersion: 1` (§§8.7–8.8). |
+| `task_spawn` | `task`, `attempt`, `notAfter`, `workspace`?, `base`?, `orchestrationVersion`?, `returns`?, `profile`?, … (§8.1) | Machine-to-machine: create one attempt of a subtask. `returns` requires `orchestrationVersion: 1` or `2` (§§8.7–8.8). `profile` is sent only with `orchestrationVersion: 2`, which is version 1 plus `profile` (§8.8). |
 | `limit_resume` | `thread`, `pauseId`, `run` \| `attempt` (ids, exactly one target), `enabled` (boolean), `now`? (boolean), `origin: "user"` | Toggles auto-resume for the exact pause, or requests a manual continue (§5.7). See the checks below. |
 | `task_ack` | `task`, `attempt`, `state`, `reason`?, `result`?, `failure`?, `limit`?, `resultFormat`?, `resultOverflow`?, `startFailure`?, `followupsClosed`?, `destroyed`? | Exact target to exact parent. Version-1 field constraints are in §§8.4 and 8.7–8.8. `paused` carries `reason: "usage_limit"` and `limit` (the `limit` record's `data`); the target re-sends it whenever `limit` changes, and a same-state ack only updates the card. |
 | `task_send` | `task`, `attempt`, `text`, `delivery` (`queue` \| `steer`), `refs`, `expectedRun` (required for `steer`) | Follow-up to an exact subtask attempt. The client form also requires `thread`, `parentThread` and `origin: "user"` and supports queue delivery (§8.3.1). Before any native call, the target checks a `steer` against the attempt's current run. A different run is rejected with `stale_run`, and a paused attempt is rejected with `limited`. Results are stored and replayed per `(from, id)` (§5.1). |
 | `task_cancel` | Machine: `task`, `attempt`, `reason`. Client: `thread`, `task`, `attempt`, `origin: "user"`. | The parent writer accepts signed client cancellation and sends the machine form to the target if needed (§8.1a). |
-| `policy_set` | `source` \| `"default"`, `decision`, `maxMode`, `projects`, `runtimes`, `ifRevision` | Changes this machine's accept policy (§8.6). Client op, sensitive. |
-| `task_decide` | `task`, `attempt`, `request`, `spawnDigest`, `decision` (`accept` \| `decline`), `remember`? | Resolves a `pending_policy` attempt (§8.6). Client op, sensitive. |
+| `policy_set` | `source` \| `"default"`, `decision`, `maxMode`, `projects`, `runtimes`, `profiles`?, `ifRevision` | Changes this machine's accept policy (§8.6). Client op, sensitive. |
+| `task_decide` | `task`, `attempt`, `request`, `spawnDigest`, `decision` (`accept` \| `decline`), `remember`?, `profile`? | Resolves a `pending_policy` attempt (§8.6). Client op, sensitive. |
 | `task_reopen` | `thread`, `task`, `attempt`, `chain`, `origin: "user"` | Reopens the exact tripped task on the parent writer (§8.8). Client op, sensitive. |
 | `task_retry` | `thread`, `task`, `attempt`, `action`, `mode`, `origin: "user"` | Starts one new attempt of the exact ended attempt, in a new child thread, with the action the parent writer published on the task card (§8.8). Client op, sensitive. |
 | `capture_ref` | `thread`, `epoch`, `item`, `sourceEpoch`, `sourceSeq`, `type`, `range` or `selection` | Captures a verified timeline selection at its owning writer (#225). |
-| `thread_runtime_switch` | `thread`, `expectedRuntimeEpoch`, `runtime`, `model`?, `effort`?, `fast`? | Select a different runtime for the next turn (§10.3). Client op. |
+| `thread_runtime_switch` | `thread`, `expectedRuntimeEpoch`, `runtime`, `model`?, `effort`?, `fast`?, `profile`? | Select a different runtime for the next turn (§10.3). `profile` is required toward a runtime that runs under one (§5.3). Client op. |
 | `thread_recall_grant` | `thread`, `runtimeEpoch`, `scope`, `expiresAt` | Authorize broader recall for the current session (§10.3). Client op. |
-| `thread_settings` | `thread`, `model`?, `effort`?, `fast`? | Changes the model, reasoning effort or fast output of an existing thread from its next turn (§5.9). Same runtime only. Client op. |
+| `thread_settings` | `thread`, `model`?, `effort`?, `fast`?, `expectedRuntime`?, `expectedRuntimeEpoch`?, `profile`? | Changes the model, reasoning effort or fast output of an existing thread from its next turn (§5.9). Same runtime only. Profile threads and adoption: §5.9. Client op; sensitive when it carries `profile`. |
 | `project_add` | `candidate` | Registers a project the machine discovered itself (§11.5.2). Never carries a path. Client op, sensitive. |
 | `project_remove` | `project`, `expiresAt` | Deregisters one project on the addressed machine (§5.2.3). Client op, sensitive. |
 | `machine_direct_set` | `enabled` (boolean) | Enables or disables the selected machine's private listener (§11.13). Client op, sensitive. |
@@ -2073,9 +2088,108 @@ capabilities, subject to protected-path, unknown-input and MCP guards.
 A declared `ask` rule always takes precedence over a legacy MCP
 `always_allow` on a call that reaches this rule stage (§5.10).
 Enforce once in the execution path. A Bosun decision delivered to a
-native callback must not create another user prompt. If a runtime
-cannot mediate every applicable invocation, refuse the unsupported
+native callback must not create another user prompt. This order governs
+the invocations that reach Bosun's decision path; which invocations reach
+it depends on the runtime, as stated below. A runtime that cannot be
+placed under this order runs only under a native-mediated execution
+profile. If a runtime cannot mediate every applicable invocation and no
+profile defined by this contract covers it, refuse the unsupported
 configuration and withhold the affected capability.
+
+**What `approval_required` mediates, per runtime.**
+
+- **Claude.** Bosun registers a `PreToolUse` guard with
+  `onFailure: "block"` and evaluates its policy again when the runtime
+  invokes `canUseTool`. For invocations the runtime delivers to the guard
+  or the callback, Bosun's local classifier applies the order above, and
+  native plan checks can defer a hook allow. Bosun's session-bound SDK
+  tools and managed MCP servers are brokered calls that take their own
+  authorization path (§§8.4, 5.10), not the local classifier. Without a
+  card the classifier allows only verified intrinsic reads (a confined
+  `Read` or a single-file `Grep`), exact `TaskList` and `TaskGet`,
+  `EnterPlanMode`, and actions granted by an applicable signed rule or
+  remembered exact grant. A hook failure blocks the call; an invocation
+  for which the runtime emits neither a hook event nor a callback is not
+  seen by Bosun. Hook delivery across Claude Code versions is not
+  verified.
+- **Codex.** For `approval_required` Bosun requests the `read-only`
+  command sandbox with `networkAccess: false` and
+  `approvalPolicy: "untrusted"`, and launches with built-in web search
+  disabled. These are settings Bosun requests. Which commands are trusted
+  and run without a request under `untrusted` is app-server policy. Bosun
+  handles supported app-server approval requests and observes item
+  notifications; managed MCP calls use the broker. Artifact tools and the
+  structured result tool are pre-approved. The sandbox statements apply
+  to command execution; MCP calls and model traffic take separate paths.
+  Not verified: the trusted set of the installed version, whether trusted
+  commands can read outside the project, and whether native child agents
+  inherit the sandbox.
+- **DSH.** Native-mediated: it runs only under the profile in §10.4,
+  except for a thread that holds the legacy exception recorded there. Its
+  `approval_required` states the Bosun-side mode within the profile, not
+  that Bosun mediates every invocation. DSH has no Bosun-configured
+  confinement, and any applicable managed rule blocks it (§10.4).
+
+**Native-mediated execution profiles.** A native-mediated execution
+profile is a named configuration, defined by this contract, in which the
+native runtime and not Bosun decides which invocations produce a
+permission request. This version defines one profile,
+`dsh_native_default` for the `dsh` runtime (§10.4). A further profile
+requires a named amendment of this contract and its own signed
+authorization. The profile section states which decisions the runtime
+makes without Bosun, what Bosun mediates, and what is unknown. A
+runtime's own declaration, an inventory row or a capability advertisement
+conveys capability only, never authorization.
+
+- A client authorizes a profile explicitly with the signed `profile`
+  field of `thread_create`, `thread_runtime_switch`, or `thread_settings`
+  for an adoption (§5.9), and for a subtask with the signed `approve` of
+  the spawn approval or a signed `task_retry` whose action names the
+  profile (§§8.4, 8.8). `approval_required` alone never selects or
+  implies a profile. A parent agent, another machine, an accept policy
+  value of `"all"`, a remembered decision, a machine cap or an inherited
+  ceiling never authorizes one.
+- The writer records the profile on the thread header, bound to the
+  runtime epoch in which it was authorized (§3.3).
+- Inside a profile the Bosun-side mode is `approval_required`. Every
+  native permission request exposed as a Bosun approval requires a
+  current client-device signature bound to that request. Only `once` is
+  offered. An unbindable or unsupported request is cancelled without
+  granting permission. Remembered scopes, `auto_edit` and `full_access`
+  are not offered.
+- A profile never satisfies a mode or ceiling that requires Bosun
+  mediation. A `read_only` ceiling refuses it; a wider ceiling does not
+  imply it.
+- A child may run under a profile only if both the source delegation
+  and the executing machine permit that exact profile. The source
+  permits it only by a client signature naming the profile for that
+  attempt (§8.4); the executing machine only by its accept policy
+  `profiles` or a signed accept-once decision naming the profile (§8.6).
+  Missing permission on either side forbids it. The source writer checks
+  the client's consent before dispatch. The target authenticates the
+  signed machine-to-machine spawn and checks its own authorization at
+  admission and immediately before launch.
+- A writer executes a profile only while its operator has not disabled
+  it, and advertises it in `runtimes[].profiles` (§11.5).
+- **Gate.** The writer checks the header profile or legacy exception,
+  the operator setting and the effective ceiling at admission and at every
+  final execution handoff: every adapter open and every reuse of an open
+  adapter (including restored work, session restart and rollover), the
+  final native submission of a prompt after all asynchronous preparation,
+  queue promotion, steer, a usage-limit continue, result injection, and a
+  subtask child's start. A refusal is definite and happens before
+  anything reaches the runtime. Its failure is `permission_error` when the
+  thread holds neither a valid profile nor a legacy exception or its
+  ceiling is `read_only`, and `runtime_unavailable` when the operator has
+  disabled the profile; the command result reason is `denied` or
+  `runtime_unavailable` respectively. A refused message stays `pending`
+  with `dispatch.state = "refused"` (§5.4) beside a `failed` run that
+  carries the failure; a refused result injection leaves the result with
+  its task, undelivered (§8.4); a refused child start ends `not_started`
+  with `runtime_not_allowed` (§8.6).
+- New DSH threads, switches into DSH and DSH subtasks require the
+  profile. An existing DSH thread may run without a recorded profile only
+  under the legacy exception that §10.4 records at upgrade.
 
 **Claude shell execution.** Bosun leaves the sandbox options unset. Claude
 Code applies the sandbox policy and defaults from its configured settings
@@ -2311,7 +2425,8 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - GitHub preview operations (§5.6.2) also use `expired`, `gh_missing`, `gh_not_logged_in`, `github_no_access` and `rate_limited`. A preview rejection with `rate_limited` requires `retryAt`;
 - `pr.checkout` (§5.6.3) uses `invalid`, `unsupported_op`, `not_client`, `expired`, `unknown_project`, `read_only_thread`, `not_found`, `busy`, `conflict`, `stale`, `unavailable`, `gh_missing`, `gh_not_logged_in`, `github_no_access`, and the authenticated identity outcomes above. An uncertain switch returns `indeterminate: delivery_unknown` with `thread`;
 - native imported history (§5.2): `read_only_thread` for a refused runtime or timeline mutation;
-- `task_retry` (§8.8) also uses `retry_limit`, `queue_full` (the attempt must queue and the parent queue already holds `queueLimit` entries), `breaker_open`, `read_only`, `child_spawn_denied`, `unknown_target` and `policy_rejected`, the last five with their task tool meanings (§8.4);
+- `task_retry` (§8.8) also uses `retry_limit`, `queue_full` (the attempt must queue and the parent queue already holds `queueLimit` entries), `breaker_open`, `read_only`, `child_spawn_denied`, `unknown_target`, `policy_rejected` and `unsupported_target`, the last six with their task tool meanings (§8.4);
+- the profile gate (§5.3): `send`, `queue_edit` with `retry` or `promote`, a steer, `limit_resume` with `now: true` and `session_restart` use `denied` when the thread holds neither a valid profile nor a legacy exception or its ceiling refuses the profile, and `runtime_unavailable` when the operator has disabled the profile;
 - `thread_continue_import` returns `accepted: applied` with the destination `thread`. Its rejection reasons are `invalid`, `bad_thread_id`, `unknown_thread`, `unknown_project`, `project_removed`, `not_target`, `not_client`, `thread_exists`, `runtime_unavailable`, `unavailable`, `internal_error` and the other authenticated identity outcomes above;
 - `project_remove` returns the closed private results in §5.2.3. That section also defines the operation-specific refusals for retired registrations;
 - `scratch_list` and `scratch_remove` return the private results in §5.2.2. Their rejections use the authenticated identity outcomes and `invalid`, `unsupported_op`, `unknown_thread`, `not_target`, `expired`, `busy`, `unavailable`, or `internal_error` as applicable. `scratch_remove` can return `outcome: "indeterminate"`, `reason: "delivery_unknown"` and `thread` for an unfinished or uncertain removal;
@@ -2329,11 +2444,24 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
   `invalid`, `not_client`, `unknown_thread`, `not_target`, `read_only_thread`,
   `closed`, `stale_runtime`, `same_runtime`, `runtime_unavailable`,
   `unsupported_target`, `busy`, `internal_error` and the authenticated identity outcomes above.
+  After `stale_runtime` it checks, in order: `invalid` for a `profile`
+  toward a runtime without one; `unsupported_target` for a missing or
+  different profile toward a runtime that runs under one, or a thread
+  whose effective mode is `read_only`; `runtime_unavailable` for a profile
+  the writer does not currently execute; then `same_runtime` (§10.3).
+- `thread_create` also uses `unsupported_setting` and, for a profile the
+  writer does not currently execute, `runtime_unavailable` (§§5.2, 5.3).
+- `thread_settings` uses `invalid`, `denied`, `busy`, `too_large`,
+  `unsupported_setting`, `stale_runtime` and `runtime_unavailable` (§5.9).
+- `approve` of a subtask approval (§8.4) returns `bind_mismatch` when an
+  approving decision omits the approval's `profile`, or when any decision
+  carries a `profile` other than the approval's, including one for an
+  approval that names none.
 - `thread_recall_grant` returns `accepted: applied` with `thread`. Its
   rejection reasons are `invalid`, `not_client`, `unknown_thread`,
   `not_target`, `read_only_thread`, `closed`, `stale_runtime`,
   `runtime_unavailable`, `denied`, `expired`, `internal_error` and the authenticated identity outcomes above.
-- `session_restart` uses `accepted: applied`, `busy`, `unknown_thread`, `not_target`, `runtime_error`, or `indeterminate: delivery_unknown`.
+- `session_restart` uses `accepted: applied`, `busy`, `unknown_thread`, `not_target`, `runtime_error`, `denied` or `runtime_unavailable` for a profile gate refusal (§5.3), or `indeterminate: delivery_unknown`.
 - Permission operations also use `not_target` or `unsupported_setting` where applicable.
 - MCP results also use `oauth_expired`, `oauth_used`, `oauth_unavailable`, `oauth_state_mismatch`, `stale_registration`, `unknown_rule`, `risk_changed`.
 - `mcp_tool_setting` returns `unclassified_tool` for an `always_allow` request on an unclassified tool and `mcp_config_update_failed` when the adapter cannot enforce the requested setting or its configuration update fails. See §5.10 for classification results.
@@ -3226,9 +3354,34 @@ clients, expiry, disconnect and teardown with an outstanding connect.
 
 - **Values.** `model` is a model id from the target runtime's catalog (§11.5.2). `effort` is one of `low`, `medium`, `high`, `xhigh`, `max`, and is valid only when the catalog entry lists it. `fast` is a boolean, valid only when the entry has `fast: true`. A client never sends a value the catalog does not offer; the target rejects one with `unsupported_setting` and changes nothing.
 - **Defaults.** An omitted `model` uses the runtime's default; an omitted `effort` uses the entry's `defaultEffort`; an omitted `fast` is `false`. The thread header records the resolved values. Replay of `thread_create` compares against the **creation intent** (the values in the original command), never against the thread's current settings, so a later `thread_settings` change cannot turn an exact create replay into `thread_exists`.
-- **`thread_settings`.** Client op addressed to the thread's writer. At least one field. It is a **patch**: an omitted field keeps its current value; a field set to `null` resets it to the default for the thread's resulting model (`model: null` → the runtime default model). When `model` changes, an `effort` or `fast` value the new model's entry does not support is reset to that entry's default (`defaultEffort`, `fast: false`) unless the same command sets a supported value. `fast: false` is always accepted, even for an entry without fast support, so a client can clear a value it set earlier.
+- **`thread_settings`.** Client op addressed to the thread's writer. At least one of `model`, `effort`, `fast` or `profile`. It is a **patch**: an omitted field keeps its current value; a field set to `null` resets it to the default for the thread's resulting model (`model: null` → the runtime default model). When `model` changes, an `effort` or `fast` value the new model's entry does not support is reset to that entry's default (`defaultEffort`, `fast: false`) unless the same command sets a supported value. `fast: false` is always accepted, even for an entry without fast support, so a client can clear a value it set earlier.
 - **Recorded values.** The writer records the resolved values after applying the patch. A command that changes nothing still succeeds and appends no notice. The writer validates against its current catalog, then durably records the new values and appends a `notice` item with code `settings_changed` and `data: { model, effort, fast, after }`. `after` is the id of the most recent run when the change was committed, or `null` if the thread has no run yet; the new values apply to the first run started after the notice. If a run is active, it keeps its values and `after` names it. The change applies to the **next** turn: a running turn keeps its values. The adapter keeps the native session and passes the new model or effort on the next turn when the runtime supports it. If the runtime cannot change the model inside a session, the writer rejects with `unsupported_setting` and nothing changes. Idempotent by command id. A runtime change requires the signed switch in §10.3.
-- **Conformance.** Catalog validation, a running turn finishing on its old values, the notice, a replay of the same command id, and an unsupported value with no side effect.
+- **Profile threads and adoption.** A writer that implements §10.4
+  accepts three more optional fields: `expectedRuntime` (a runtime id),
+  `expectedRuntimeEpoch` (a nonnegative safe integer) and `profile`. On
+  any thread, an `expectedRuntime` or `expectedRuntimeEpoch` other than
+  the current one is `stale_runtime`, and then a `profile` on a runtime
+  without one is `invalid`. On a thread whose header has a valid
+  `profile` (§3.3), `expectedRuntime` and `profile` are required and must
+  equal the header's runtime and profile id; otherwise the writer rejects
+  with `unsupported_setting` and changes nothing, including for a reset
+  with `null`. On a DSH thread without a valid profile, a command whose
+  settings fields are exactly `expectedRuntime`, `expectedRuntimeEpoch`
+  and `profile` is an **adoption**: a different profile is
+  `unsupported_setting`, a profile the writer does not currently execute
+  is `runtime_unavailable`, and otherwise the writer records `profile`
+  bound to the current runtime epoch, removes the thread's legacy
+  exception (§10.4) and returns `accepted: applied`. Any other command
+  carrying `profile` on such a thread is `unsupported_setting`, so a
+  settings change never doubles as an adoption. Adoption changes no
+  execution setting, does not affect a running turn and is accepted while
+  a run is active. It authorizes the thread prospectively, from its next
+  execution handoff; a message refused earlier still waits for an explicit
+  `queue_edit { retry }` (§5.4). A `thread_settings` carrying `profile` is
+  a sensitive operation (§11.2). An earlier writer rejects the extra
+  fields with `invalid`, so a client sends them only to a writer that
+  advertises the thread's profile (§11.5).
+- **Conformance.** Catalog validation, a running turn finishing on its old values, the notice, a replay of the same command id, and an unsupported value with no side effect. For profiles: a stale epoch before a wrong profile, a wrong profile before a disabled one, adoption while a run is active, and a settings change on a profile thread without `expectedRuntime`.
 
 ### 5.10 MCP server management (#100)
 
@@ -3739,7 +3892,10 @@ safe integer §8.6 policy revision. `cap` is the saved cap (one of the
 canonical §5.3 modes), or null when each existing §8.6 rule supplies
 its own cap. `localCap` is the local ceiling, a canonical mode or null.
 `default` is the closed §8.6 rule `{ decision, maxMode, projects, runtimes }`
-with the documented defaults when there is no stored default. `peers`
+with the documented defaults when there is no stored default. The
+projection never carries a rule's `profiles`, because an earlier reader
+drops the whole `taskPolicy` on an extra key; profile permission is
+published separately in `taskProfilePolicy` (§11.5). `peers`
 is a closed array of `{ source, decision }` for the machine's explicit
 rules for other active machines, sorted by device id with no duplicates.
 A missing peer uses the default. The existing discovery `policy` summary
@@ -3821,6 +3977,14 @@ revision are valid and the account's writes are ready.
     `accept`, `ask` or `reject`.
   - `{ peer: { source, decision } }` changes only the decision for one
     other active machine. Initialize a new rule from the current default.
+  - `{ profiles: { source, profiles } }` replaces the subtask profiles
+    (§8.6) of the default rule (`source: "default"`) or of one other
+    active machine's rule, preserving its other fields; a new peer rule is
+    initialized from the current default. `profiles` is a list of at most
+    four unique subtask profile ids. A writer that does not implement
+    profile subtasks rejects this variant with `invalid`, so a client
+    sends it only to a writer that advertises `taskProfileChildren`
+    (§11.5).
   Project IDs MUST belong to existing registrations. The writer MUST
   reject an unknown project id or a `peer.source` that is not another
   active machine with `invalid`. The command takes no path and cannot
@@ -4855,7 +5019,7 @@ A mode is never widened (hard rule 4).
 
 | Tool | Input | Result |
 |---|---|---|
-| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. |
+| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning every spawn to it waits for a client's approval in the calling thread (Profile subtasks below). |
 | `spawn_task` | `{ target, project, runtime, model?, mode?, text, refs?, attachments?, dependsOn?, include?, isolation?, workspace?, base?, returns? }` | `{ task, attempt, state }`, returned at once. The work proceeds asynchronously (§8.1). `project` must be a published target project id. See §8.4.1 for isolation, §8.5 for dependencies, §8.7 for structured results and §8.8 for queueing. |
 | `task_status` | `{ tasks: [task…] (1–32), wait?: { until: "any" \| "all", timeoutSec } }` | `{ tasks: [{ task, attempt, state, reason?, pending?, limit?, result?, resultFormat?, resultOverflow?, failure?, thread, blockedBy?, supersedes?, isolation?, breaker?, queue?, lifecycle?, delivered, reread?, updatedAt }], timedOut? }`. The new fields use the card shapes in §§8.7–8.8. `thread` is null until a child thread id has been assigned. |
 | `submit_task_result` | `{ result }` (one JSON value) | `{ accepted: true }` or the bounded validation error in §8.7. Available only to the structured child. |
@@ -4885,9 +5049,65 @@ A mode is never widened (hard rule 4).
   The request is bound with `bind` and `runtimeGen` exactly as in §3.3 and §5.3.
 - **Revalidation at handoff.** Before sending, bosund re-checks that the session generation and the resolved action still equal what was approved. Any difference cancels the approval (`superseded`) and requires a new one.
 - **Scope of an approval.** An approval covers that one attempt and that one send. It never follows a task onto a new attempt.
-- **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above.
+- **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above. A user retry of an attempt whose runtime runs only under a profile carries the profile in its signed action (§8.8) and is the source consent for the attempt it creates.
 - **Dependent tasks** are approved when they dispatch, over their final materialized text (§8.5), not when they are created.
-- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy. Decode legacy `auto` as `auto_edit` (§5.3).
+- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
+
+**Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
+10.4). The agent never passes a profile. On every path (`spawn_task`,
+`spawn_tasks`, `retry_task`, reassign, dependent dispatch and automatic
+retry) the source resolves the attempt's profile from the runtime the
+attempt runs on and drops any profile an earlier attempt carried.
+- **Target eligibility.** The source sends a profile attempt only to a
+  target whose latest verified discovery accepted under the active
+  account key (for itself, its current inventory) has
+  `taskProfileChildren: true` and lists the profile on that runtime's row
+  in `runtimes[].profiles` (§11.5). Otherwise it returns
+  `unsupported_target` before the approval, and again when the approval
+  is applied, at dependent and staged dispatch and when a queued user
+  retry is dequeued; a staged attempt that fails it ends `not_started`
+  with `unsupported_target`. A runtime that runs only under a profile is
+  never sent without one.
+- **Mode.** The child's effective mode is exactly `approval_required`. A
+  `read_only` caller is refused with `read_only`. If the caller's mode,
+  its inherited ceiling, the requested `mode` or the target cap is
+  `read_only`, the source refuses with `unsupported_target`; a wider one
+  is narrowed to `approval_required`.
+- **Source consent.** The spawn approval is always raised for a profile
+  attempt, including for a `full_access` caller. Its action `input`
+  includes `profile`, and the `approval_request` carries the same
+  `profile` beside the action. A signed `approve` must carry `profile`
+  equal to it; a missing or different value is `bind_mismatch`, and so is
+  `profile` on a subtask approval that names none. `decline` needs no
+  profile. An earlier client shows a generic tool card; its approval
+  carries no `profile` and fails with `bind_mismatch`, and its decline
+  works.
+  The approval is the source's consent for exactly that attempt and
+  spawn: the source records it, bound to the attempt, profile and spawn
+  digest, in the transaction that commits the approval, and seals the
+  spawn into the outbox only while that record matches the spawn it
+  sends. Any change to the spawn voids it. Consent never carries to
+  another attempt, so an automatic retry or a dependent raises its own
+  approval.
+- **Batch.** All profile entries of one `spawn_tasks` call name the same
+  profile (`invalid` otherwise). Its approval always requires a client
+  signature, its action `input` names that profile once, and it is the
+  consent for the batch's profile roots. Each profile dependent gets its
+  own approval when it is ready to dispatch.
+- **Waiting for consent.** A staged profile attempt (a dependent, an
+  automatic retry, a staged replacement, or one restaged at upgrade)
+  holds no slot or queue place while it waits for consent. Each live turn
+  of the parent thread offers its approval again. It has one fixed
+  deadline, 24 hours after it was first staged, kept across restaging and
+  restart. An attempt still unsent at that deadline, unless it already
+  holds its consent and a queue place, ends `not_started` with
+  `reason: "expired"` without being sent.
+- **Agent retry and reassign** check eligibility before the approval and
+  again before the old attempt is retired; the consent is recorded in the
+  transaction that retires it.
+- **Target trust.** The target treats the authenticated source writer's
+  version-2 spawn (§8.8) as that writer's attestation that this consent
+  exists. Its own permission, `ask` and launch checks are in §8.6.
 
 **Delivery of results: one durable decision.**
 - **Claim.** For each `(parent thread, task, attempt, outcomeDigest)`, bosund keeps one durable **delivery claim** across adapter sessions. Injection (§8.1 step 5) and a `task_status` response that carries the final outcome details share the claim. Hash the canonical closed outcome fields present among `{ state, reason, failure, result, resultFormat, resultOverflow }`. Exclude queue, lifecycle and cleanup updates. Intermediate start failures are readable as state but carry no final outcome claim.
@@ -4898,7 +5118,7 @@ A mode is never widened (hard rule 4).
 - **Who takes the claim.** Only the **first** path to deliver a terminal result takes the claim. That path is either the automatic injection of §8.1 step 5, or the first `task_status` response that would carry the result. Both follow the same rules.
 - **While a claim is held.** While another path holds the claim, `task_status` returns the state and scheduling fields with `delivered: "pending"` and omits the outcome details.
 - **Explicit reads after resolution.** Once the claim is `delivered` or `uncertain`, an explicit `task_status` read returns the result with `delivered: true | "uncertain"` and `reread: true`. Such reads do not take or change the claim, and they never count as unsolicited reinjection. bosund injects a given result unsolicited at most once.
-- **Across sessions.** The claim belongs to the parent thread, not to one native session. While the parent thread's runtime is not loaded, its results wait, including across restarts. If no path has claimed an outcome and the session that spawned the task is gone, bosund opens the thread's current session when it can take a turn and queues the outcome there. Deleting the parent thread ends delivery. For a user retry (§8.8), bosund first tries the parent adapter generation recorded at admission, then falls back to the current session for an unclaimed outcome.
+- **Across sessions.** The claim belongs to the parent thread, not to one native session. While the parent thread's runtime is not loaded, or its profile gate refuses it (§5.3), its results wait, including across restarts. If no path has claimed an outcome and the session that spawned the task is gone, bosund opens the thread's current session when it can take a turn and queues the outcome there. Deleting the parent thread ends delivery. For a user retry (§8.8), bosund first tries the parent adapter generation recorded at admission, then falls back to the current session for an unclaimed outcome.
 - **Current attempt.** `task_status` reports a task's current attempt. After a user retry or an automatic retry, the earlier attempt's outcome is no longer returned or claimed; it stays readable in that attempt's child thread.
 - **Receipt evidence.**
   - A tool response counts as received only when the runtime's event stream shows the corresponding tool result: the Claude SDK and Codex both emit one.
@@ -4968,6 +5188,11 @@ They carry no paths or system details.
 - A thread cannot read or cancel another thread's tasks.
 - A `read_only` caller cannot delegate.
 - An approval does not carry over to a retry.
+- A profile spawn raises a signed approval for a `full_access` caller; an
+  `approve` without the equal `profile` is `bind_mismatch`; an automatic
+  retry and a dependent raise their own; an ineligible target is
+  `unsupported_target` before the approval; an attempt waiting past its
+  deadline ends `expired`.
 - A steer to a run that ended is rejected with `stale_run`.
 
 #### 8.4.1 Isolation at spawn
@@ -5085,36 +5310,64 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - `decision`: `accept`, `ask` or `reject`;
   - `maxMode`: the cap (§8.4);
   - `projects`: `"all"` or a list of project ids registered on the target;
-  - `runtimes`: `"all"` or a list.
+  - `runtimes`: `"all"` or a list;
+  - `profiles`: a list of subtask profile ids (§5.3), at most four,
+    unique, empty by default. There is no `"all"` form, and `"all"` in
+    `runtimes` never implies a profile. This version knows only
+    `dsh_native_default`; an unknown id is `invalid`.
 
   The defaults are `ask` for other machines and `accept` for the machine itself, with `maxMode: "approval_required"`, all registered projects and all runtimes.
 - **`policy_set`** (client op; a **sensitive operation** under §11.2 checkpoint and freeze rules).
-  - Shape: `{ op: "policy_set", source | "default", decision, maxMode, projects, runtimes, ifRevision }`.
+  - Shape: `{ op: "policy_set", source | "default", decision, maxMode, projects, runtimes, profiles?, ifRevision }`, exactly six or seven body fields. A command without `profiles` keeps the rule's stored list, so an earlier client's edit never removes one. A target that does not implement profile subtasks rejects the seventh field with `invalid`; a client sends it only to a target that advertises `taskProfileChildren` (§11.5).
   - It applies only if the current revision equals `ifRevision`, and is otherwise rejected with `stale_revision`.
   - Result: `accepted: applied` with `{ revision }`.
-  - The target publishes `policy: [{ source, decision }]` in its discovery inventory, without project lists.
+  - The target publishes `policy: [{ source, decision }]` in its discovery inventory, without project lists. A target that implements profile subtasks also publishes `taskProfilePolicy` (§11.5).
+  - Every change to `profiles`, through `policy_set` or `machine_task_policy_set` (§5.13), moves the same revision.
 - **Admission of `task_spawn`.**
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
+  - **Profile spawns.** A target that implements profile subtasks admits
+    a spawn for a runtime that runs only under a profile (§5.3) only as
+    `orchestrationVersion: 2` naming that runtime's subtask profile; this
+    version admits only DSH under `dsh_native_default`. A version-2 spawn
+    that names any other runtime, has no `profile`, or names a different
+    profile, or a version-1 spawn that names a profile, ends `not_started` with
+    `invalid_schema`. For spawns that pass schema checks, the immediate
+    rejections above apply first. An otherwise eligible version-1 DSH
+    spawn without a profile ends `not_started` with
+    `runtime_not_allowed`. The same outcome applies when the operator
+    disabled the profile (§11.5), the spawn mode differs from
+    `approval_required`, or the effective cap is below
+    `approval_required`. After rejecting inactive
+    machines, reject rules, disallowed projects or runtimes, unavailable
+    profiles and insufficient ceilings, a matching profile entry follows
+    the rule's decision. Without a matching profile entry, an otherwise
+    eligible rule whose runtime list contains `dsh` or is `all` may only
+    offer `ask`. Launch requires a current signed accept-once decision
+    bound to the exact attempt, spawn digest, profile and policy revision,
+    plus the source's per-attempt approval attestation. `all` grants no
+    profile permission. A remembered decision cannot grant it. Further
+    profiles require a named amendment of this contract.
   - Target admission never replaces source approval (§8.4) or native approvals.
 - **Incoming-task cards.**
   - The target writes `task_request` items into its **incoming thread**, a normal thread it writes. Its key is granted to clients like any thread key, so every verified client sees the cards.
-  - Item data: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision }`.
-  - The incoming thread header carries `data.purpose: "incoming_tasks"`. The card uses `request` as its stable item id and record statuses `pending`, `completed` (resolved), and `cancelled` (expired). The verified thread writer identifies the target.
+  - Item data: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision, profile? }`. `profile` is present only for an attempt that names a subtask profile. An earlier client's closed parser drops such a card, so it cannot decide it.
+  - The incoming thread header carries `data.purpose: "incoming_tasks"`. The card uses `request` as its stable item id and record statuses `pending`, `completed` (resolved), and `cancelled` (expired, or withdrawn by the target before expiry with `reason: "withdrawn"`). The verified thread writer identifies the target.
   - The card expires at the spawn's `notAfter` or 24 h after it was offered, whichever comes first, even if the attempt can never launch. A parent cancellation also invalidates the card.
   - `spawnDigest` is the base64url SHA-256 of the canonical authenticated `task_spawn` operation excluding `ckpt`, matching §5.1's operation digest.
   - Push notification text is generic ("有一个新的任务请求"). Machine names appear only in the client after it decrypts the card.
 - **`task_decide`** (client op, sensitive).
-  - Shape: `{ op: "task_decide", task, attempt, request, spawnDigest, decision: "accept" | "decline", remember? }`.
-  - The target verifies that the card is pending, not expired (`expired` otherwise, checked before anything else, including `remember`), and that `spawnDigest` matches the immutable spawn (`stale_task` otherwise).
+  - Shape: `{ op: "task_decide", task, attempt, request, spawnDigest, decision: "accept" | "decline", remember?, profile? }`.
+  - The target verifies that the card is pending, not expired (`expired` otherwise, checked before anything else, including `remember` and `profile`), and that `spawnDigest` matches the immutable spawn (`stale_task` otherwise).
+  - **Profile cards.** On a card with `profile`, the decision must carry `profile` equal to it, for `accept` and `decline`; on a card without one it must be absent; otherwise `invalid`. `remember: true` on a card with a profile is `invalid`: only a signed `profiles` edit permits a profile for later attempts. An accept-once decision on such a card is stored with the card's `policyRevision`, the spawn digest and the profile, never with a later revision, so a policy change since the offer ends it at launch with `policy_changed`.
   - In **one durable transaction** it records:
     - the decision for that exact attempt and card;
     - the attempt's transition (`accepted` or `declined`);
     - the replayable disposition (§5.1).
   - **`remember: true`.** If the policy revision `R` still equals the card's `policyRevision`, the same transaction updates **only** that source's `decision`, keeping its cap and allowlists, and moves the policy to `R + 1`. The attempt's decision is then recorded with admission revision `R + 1`, so the remember does not invalidate its own decision.
   - **Stale card.** If the revision moved, the transaction applies the decision for this attempt alone, recorded with the current revision `R'`, and returns `rememberSkipped: true`.
-  - **Launch check.** Immediately before the native launch, the target rechecks the spawn's `notAfter`.
+  - **Launch check.** Immediately before the native launch, the target rechecks the spawn's `notAfter`. For a profile attempt, at claim and immediately before the start handoff, it also rechecks admission above, the operator setting and the effective cap (`runtime_not_allowed`), and, when the rule's decision for the attempt is `ask`, an accept-once decision naming the profile and the exact spawn digest at the current revision (`policy_changed` otherwise). A revoked deciding client gives `policy_rejected`. These checks never declare an attempt whose start handoff has begun `not_started`; it follows the ordinary launch reconciliation. The child thread records the profile in its header (§3.3) in the transaction that creates it, a reopened child thread whose runtime or profile no longer matches the spawn is not started, and a refusal by the child's own profile gate (§5.3) before handoff ends `not_started` with `runtime_not_allowed`.
   - **Results (§5.5, closed).**
     - `policy_set`: `accepted: applied` with `{ revision }`.
     - `task_decide`: `accepted: applied` with `{ attempt, state, revision, rememberSkipped? }`.
@@ -5122,9 +5375,10 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **`task_request` item data (closed).**
     - `pending`: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision }`.
     - `resolved` adds `{ decision, decidedBy, at }`.
-    - `expired` adds `{ reason: "expired" }`.
+    - `expired` adds `{ reason: "expired" }`; `withdrawn` adds `{ reason: "withdrawn" }`.
+    - Every status carries `profile` when the attempt names one.
 - **Accept once.**
-  - An accepted-once decision is stored for that exact attempt and policy revision.
+  - An accepted-once decision is stored for that exact attempt and policy revision, including the profile and spawn digest when the card names a profile.
   - Start admission uses it as long as the policy revision, project, runtime and cap checks still pass and neither side is revoked.
   - If the policy changed before launch, the attempt moves to `not_started` with `reason: "policy_changed"`.
   - An accept-once decision never becomes a general grant.
@@ -5136,6 +5390,12 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - An immediate reject yields `not_started`.
   - An expired decision is rejected before `remember`.
   - Policy changes sent by a machine are refused.
+  - A profile spawn under a rule without the profile, with runtimes `"all"`
+    or an explicit list, is offered as `ask`; with the profile listed it
+    follows the decision; `remember` on its card is `invalid` after the
+    `expired` check; a decision without the profile is `invalid`; an
+    earlier client's six-field `policy_set` keeps `profiles`; a policy
+    change between offer and decision ends the attempt `policy_changed`.
 
 ### 8.7 Structured child results
 
@@ -5354,6 +5614,23 @@ the ordered reasons in §5.5. An ineligible attempt shape or digest
 mismatch returns `bind_mismatch`. An unresolved default returns
 `runtime_unavailable`. A changed digest triggers a card refresh.
 
+For an ended attempt whose runtime runs only under a profile (§5.3), a
+writer that implements profile subtasks forms `R` version 2 instead: the
+same keys with `v: 2` and `orchestrationVersion: 2`, plus `profile`, the
+runtime's subtask profile (20 keys, all present), also for an attempt
+sent before profiles existed. Each version has its own closed parser,
+and a version-2 `R` names the exact runtime and profile pair. Such an
+attempt has no version-1 `R`, so a command signed over a version-1
+digest for it returns `bind_mismatch` before a retry is spent or a
+result superseded. The signed command is the source consent for the
+attempt it creates (§8.4); nothing is raised in the parent thread. The
+new attempt is sent as `orchestrationVersion: 2` with the profile and
+mode `approval_required`: a `read_only` parent rejects with `read_only`,
+any other `read_only` input with `unsupported_target`, and a target that
+does not advertise `taskProfileChildren` and the profile with
+`unsupported_target`. A reader that cannot parse version 2 ignores
+`retry` and keeps the card, so it offers no retry.
+
 The approval covers the exact spawn fields: the new attempt is sent the
 same text, target, project id, runtime and schema, and the model in `R`,
 sent explicitly. A resolved default must still be in the target's
@@ -5394,7 +5671,9 @@ without being sent with reason `expired` when its `notAfter` passes (also
 while waiting), `read_only` when the parent thread's mode is `read_only`,
 `child_spawn_denied`, `unknown_target` when the target is absent, revoked
 or inactive, `policy_rejected`, `unsupported_target` when the target no
-longer advertises `taskOrchestrationV1`, `unknown_project`,
+longer advertises `taskOrchestrationV1`, or for a profile attempt
+`taskProfileChildren` and the profile, or when a narrower mode would
+drop a profile attempt below `approval_required`, `unknown_project`,
 `runtime_unavailable` when the runtime or the model in `R` is no longer
 published (a sent model is still permitted with an empty catalog), or
 when the target's policy is unknown and no task directory
@@ -5404,7 +5683,28 @@ narrow to the parent's current mode and the target cap, never widen, and
 the narrowed mode is the attempt's effective mode. While any user retry is
 queued, the parent writer raises its local state version so that an
 older release refuses to open it; let queued retries dispatch, or cancel
-them, before a downgrade. The new attempt's automatic retries are ordinary
+them, before a downgrade. A writer that implements profile subtasks raises
+its local state version to 8 while a parent attempt with a profile is
+unsent (blocked, queued or staged, including user retries and attempts
+waiting for consent), while a target attempt with a profile awaits policy
+or is requested or accepted and its start handoff has not begun, and
+while its operator has disabled a profile at startup (§11.5). It lowers
+it when no such state remains: the attempt is sent, settles or begins
+its handoff, or a start with the profile enabled. Each change is
+committed in the same transaction as the state change. A writer whose
+newest version is below 8 refuses to open that state. When a writer
+first enforces profiles, it settles child state written before, once and
+in one transaction: a queued or blocked version-1 user retry of DSH ends
+`not_started` with `unsupported_target` without being sent (the spent
+retry is not refunded, and that never-sent attempt has no `R`); any
+other unsent and unsealed DSH attempt is restaged as a profile attempt
+in `approval_required` without its queue place, and waits for a new
+approval under §8.4, or ends `not_started` with `unsupported_target` when
+it cannot be restaged; and a pending incoming DSH card without a profile
+is withdrawn (`cancelled`, `reason: "withdrawn"`) and its attempt ends
+`not_started` with `runtime_not_allowed` and a terminal acknowledgement.
+A version-1 DSH spawn already sealed into the outbox, or sent, is left
+as it was authorized (§11.5). The new attempt's automatic retries are ordinary
 attempts under the rules above. Its outcome is delivered under §8.4. No
 MCP tool can send a user retry.
 
@@ -5436,6 +5736,7 @@ following optional additions to `task.data` and the corresponding
   `runtime` and `project` are the card's target, `workspace` is the
   card's isolation, and `text` is `commandDigest` of `contextSent.text`.
   A reader that cannot validate `retry` ignores it and keeps the card.
+- `profile` for an attempt that names a subtask profile.
 - `resultFormat`, `result` and `resultOverflow` follow §8.7.
   A queued card has no child link until there is a child thread id.
   Older records can omit all additions; absent fields establish
@@ -5447,6 +5748,17 @@ addressed to a verified target that advertises
 `taskOrchestrationV1: true`. Legacy peers can still exchange legacy
 tasks, and a new parent still applies local fan-out. A legacy ack
 does not classify a failed start or attest teardown.
+
+Send `orchestrationVersion: 2`, which is version 1 plus `profile`, only
+for a profile attempt to a verified target that advertises
+`taskProfileChildren: true` (§11.5). The parent writer keeps such an
+attempt as a version-1 attempt with its profile and signs the version-2
+form for every dispatch kind: ordinary, same-machine and the sealed
+outbox entry of a user retry. Lifecycle, acknowledgement and breaker
+handling are version 1's. A target that knows only version 1 records
+`not_started` with `invalid_schema` and acknowledges it; the parent
+records that outcome as it is, so a stale advertisement never runs DSH
+without the profile. The supported rollback floor is in §11.5.
 
 - Pin the guidance bytes and exercise Claude and Codex fresh and resumed
   sessions. Verify that schema text reaches neither instruction block and
@@ -5574,7 +5886,7 @@ The socket and existing subscriptions remain active. A client can choose a
 smaller subscription set on a new socket, within the connection limits above,
 and resume the selected threads from their applied cursors.
 
-## 10. Codex and Claude mapping notes
+## 10. Runtime mapping notes
 
 From #60 (Codex app-server) and #62 (Claude Agent SDK), both measured:
 
@@ -5669,7 +5981,13 @@ writer, imported read-only thread or closed thread with the corresponding
 §5.5 reason. Under the dispatch lock, reject an epoch mismatch with
 `stale_runtime`, the current runtime with `same_runtime`, an unsupported
 runtime or settings combination with `unsupported_target`, and a supported
-runtime that is unavailable with `runtime_unavailable`. Reject active work
+runtime that is unavailable with `runtime_unavailable`. The profile
+checks follow the epoch check and precede `same_runtime`: a `profile`
+toward a runtime without one is `invalid`; toward a runtime that runs
+only under a profile (§5.3), a missing or different `profile`, or a
+thread whose effective mode is `read_only`, is `unsupported_target`; a
+profile the writer does not currently execute (§11.5) is
+`runtime_unavailable`. Reject active work
 with `busy` and return `indeterminate: delivery_unknown` while prior
 delivery is unresolved. Rejection and indeterminate outcomes preserve the
 current selection.
@@ -5790,6 +6108,68 @@ session, subject to the same policy and key checks. Race an epoch change
 against an old bind resolution or in-flight recall. Once the switch commits,
 neither may succeed under the retired epoch.
 
+The same durable write that changes the route sets the header `profile`
+(§3.3) bound to the new epoch, or removes it for a runtime without one,
+and voids the thread's legacy exception (§10.4). A route change that no
+client signed never selects a runtime that runs only under a profile.
+
+### 10.4 DSH over ACP
+
+DSH runs only under the `dsh_native_default` execution profile (§5.3),
+over ACP version 1 with one process per thread adapter. Bosun sends DSH
+no mode, sandbox or tool restriction and configures no filesystem,
+command or network confinement.
+
+- **What DSH decides.** DSH decides which invocations produce a
+  permission request. Bosun does not verify what DSH runs without one;
+  no probe has established that set or whether DSH reports such
+  invocations over ACP.
+- **What Bosun mediates.** Each supported request DSH sends becomes one
+  approval card, bound to the tool call without its status, content and
+  raw output, the offered choices, native IDs and runtime generation,
+  with `scope: ["once"]`, and is answered once. A request without a
+  reviewable tool call or usable option, or naming Bosun's recall tools,
+  is cancelled without granting permission (notice
+  `dsh_permission_unavailable`). While any managed rule applies to the
+  thread, of any effect, scope or tool, the writer refuses to open DSH or
+  start a turn with `permission_error`, refuses approvals and cancels each
+  further request; a rule that takes effect mid-turn does not stop the
+  turn. The §8.4 broker checks apply to Bosun's MCP tools, which DSH
+  receives only when ACP confirms per-session MCP.
+- **Modes.** Only `approval_required` is offered: `unsupported_setting`
+  for create and `permission_mode_set`, `unsupported_target` for a
+  switch. A `read_only` ceiling refuses the profile. DSH is admitted as a
+  subtask only under §§8.4 and 8.6.
+- **Turns.** One prompt at a time; `steer` returns `stale_run`.
+- **Legacy exception.** On its first start, a writer implementing this
+  section records once per database, in one transaction before any
+  adapter opens, command is admitted or task runs: every DSH thread whose
+  header names no `profile` and agrees with the thread's recorded
+  runtime, bound to its current runtime epoch, and every durable DSH
+  thread preparation without a profile. A later start never adds an
+  exception. The exception holds only while the header's runtime is
+  `dsh`, it names no profile and its `runtimeEpoch` equals the recorded
+  one; a switch away and back raises the epoch and voids it, and an
+  adoption (§5.9) replaces it. A recorded preparation completes as the
+  thread it was admitted as, and the exception then covers that thread's
+  first epoch. Such a thread keeps its existing behavior: messages,
+  queue, interrupt, approvals, session restart, follow-ups and result
+  submission as a subtask child, and switching away. It gains no
+  capability, and the operator setting applies to it. Any other DSH
+  header without a valid profile, including one with a malformed or stale
+  `profile` and one created or switched into by an earlier writer after a
+  downgrade, cannot run: every handoff refuses it with `permission_error`
+  (§5.3). A signed adoption or a switch repairs it. Clients show both
+  states.
+- **Downgrade.** An earlier writer ignores the header `profile`, the
+  exception and the operator setting. A writer raises its local state
+  version to 8 while the operator has disabled DSH or a profile subtask
+  attempt is unsent or unlaunched (§8.8), so earlier writers refuse that
+  state. Otherwise an earlier writer runs DSH as before, including new
+  DSH threads and switches without a profile. After a re-upgrade a thread
+  that writer created or switched holds no exception and cannot run until
+  adopted; an unchanged epoch keeps its recorded profile or exception.
+
 ## 11. Identity, device list and keys
 
 BOS-201, BOS-203, BOS-204. Implemented by `@bosun/identity` (`packages/identity`). Every object below follows §2: `v`, `t`, closed field set (any other field is `invalid`), base64url without padding, compact JSON on the wire, the relay stores and forwards the exact text. Errors are reported with the codes in quotes.
@@ -5841,7 +6221,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -5911,6 +6291,64 @@ The parent machine picks the child thread with the **target as writer** (`thread
   session-bound submission tool when a schema is present.
 - Parent writers that accept §8.8 user retry publish `taskUserRetry: true`
   in encrypted discovery. Only literal boolean `true` advertises support.
+- **Runtime ids.** `runtimes[].id`, the thread header `runtime`,
+  `thread_create.runtime`, `thread_runtime_switch.runtime` and
+  `spawn_task.runtime` use `claude`, `codex` or `dsh`. Other ids are
+  reserved for runtimes that a later named amendment of this contract
+  defines. A reader drops a `runtimes[]` entry whose id it does not know
+  and keeps the rest. A client shows a thread whose runtime id it does
+  not know by that id and offers no model, effort or mode change for it.
+- **`runtimes[].profiles`.** An entry may carry `profiles`, the
+  native-mediated execution profiles (§5.3) the writer executes for that
+  runtime now: in this version `["dsh_native_default"]` on the `dsh` row,
+  listed only while DSH is installed, not signed out and not reporting a
+  known health failure, and the operator has not disabled the profile. A reader keeps only profile ids
+  it knows for that runtime. A client offers a runtime on a machine only
+  when the latest verified inventory lists it as installed and usable; a
+  runtime that runs only under a profile must also advertise that
+  profile. `permissionCaps` keeps exactly its three keys.
+- **`nativeProfiles`.** The writer's local `config.json` setting is
+  `true`, `false` or a list of profile ids; absent means every profile the
+  writer implements, and any other value disables every profile. It is
+  read at startup only; a change takes effect at the next start. A
+  disabled profile is withdrawn from `runtimes[].profiles`. The writer
+  then refuses creates, switches and adoptions with
+  `runtime_unavailable`, every handoff of its threads (including legacy
+  exception threads) with `runtime_unavailable` (§5.3), and its subtasks
+  with `runtime_not_allowed` (§8.6), and raises its local state version
+  (§8.8). At shutdown active runs end through the ordinary shutdown path
+  and queued messages stay queued; after a start with the profile
+  disabled, the gate holds them.
+- Machines implementing the profile subtasks of §§8.4 and 8.6 publish
+  `taskProfileChildren: true`. Only literal boolean `true` from an active
+  machine advertises support. A source reads it, and `runtimes[].profiles`,
+  only from the latest verified discovery it accepted under the active
+  account key, and for itself from its current inventory.
+- Such machines also publish `taskProfilePolicy:
+  { revision, default, peers }`, closed, where `revision` is the §8.6
+  policy revision, `default` the default rule's `profiles`, and `peers` a
+  closed array of `{ source, profiles }` for the machine's stored rules
+  of active machines, its own included, sorted by source with no
+  duplicates; a source without an entry uses `default`. A malformed value
+  grants nothing. `machineSettings.taskPolicy` (§5.13) is unchanged and
+  never carries `profiles`. The writer omits `taskProfilePolicy` when the
+  inventory would not fit the envelope budget; an absent value offers a
+  profile subtask only as one the target may ask about.
+- **Rollback floor.** A writer that implements profile subtasks supports
+  rollback only to a release that advertises `taskOrchestrationV1: true`.
+  Such a release refuses a version-2 spawn with an acknowledged
+  `not_started` and `invalid_schema` (§8.8). A target below that floor
+  ignores `orchestrationVersion` and could run DSH from a version-2 spawn
+  without any profile check, so it is not a supported rollback target
+  while a version-2 spawn can still reach it. The local state version
+  (§8.8) fences state on one machine only.
+- **Already sealed version-1 entries.** A version-1 DSH spawn that an
+  earlier writer sealed into its outbox, or sent, before the upgrade is
+  delivered as it was authorized then. A target implementing profile
+  admission (§8.6) refuses an otherwise eligible spawn of this form with
+  `runtime_not_allowed`; an earlier target may still run it. This
+  is the only exception to the rule that every DSH subtask attempt after
+  the upgrade needs a new client signature at the source.
 - A machine supporting §5.12 machine policy publishes optional
   `terminalPolicy: { mode, revision, localOverride }` in signed and
   encrypted inventory, including when disabled. The object is closed.

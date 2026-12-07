@@ -211,9 +211,31 @@ test("a runtime without a model catalog offers its default honestly", async () =
   expect(app.shows("id:runtime-chip >> text:DSH")).toBe(true);
   await type(app, "x");
   await app.press("id:send");
+  // DSH runs under its execution profile: the consent sheet comes first, and only 使用 DSH creates the thread with the profile.
+  await app.waitFor("id:new-thread-profile-consent");
+  expect(app.shows("id:created-input >> text:dsh")).toBe(false);
+  await app.press("id:new-thread-profile-confirm");
   const input = created(app);
-  expect(input).toMatchObject({ runtime: "dsh", machineId: "mac-mini" });
+  expect(input).toMatchObject({ runtime: "dsh", machineId: "mac-mini", profile: "dsh_native_default" });
   expect("model" in input).toBe(false);
+});
+
+test("the DSH consent sheet states the profile in full; 取消 sends nothing", async () => {
+  const app = await start();
+  await app.press("id:runtime-chip");
+  await app.waitFor("id:model-sheet");
+  await app.press("id:model-current");
+  await app.waitFor("id:model-use-default");
+  await app.press("id:model-use-default");
+  await app.waitFor("id:model-level-one");
+  await app.back();
+  await type(app, "x");
+  await app.press("id:send");
+  await app.waitFor("id:new-thread-profile-consent");
+  for (const s of ["使用 DSH", "从不替你作答", "还没有测量过", "每次选择 DSH 时都会显示"]) expect(text(app)).toContain(s);
+  await app.press("id:new-thread-profile-cancel");
+  await app.waitFor("id:new-thread-profile-consent", { state: "gone" });
+  expect(app.texts().find(line => line.includes("\"runtime\":\"dsh\""))).toBeUndefined();
 });
 
 test("the mode only narrows: 只读 and 需审批 are offered, never a wider mode, and the pick is what is sent", async () => {

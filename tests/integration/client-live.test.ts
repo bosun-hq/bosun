@@ -3868,6 +3868,8 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
     expect(opened).toEqual({
       name: "Hermetic Mini", at: now, taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, sshHost, homeDirectory,
       prCheckoutRefusalDetails: true, sendNotAfter: true, taskUserRetry: true,
+      // Profile subtasks and each rule's profile permission, outside the closed settings projection.
+      taskProfileChildren: true, taskProfilePolicy: { revision: 0, default: [], peers: [] },
       ...(scratchThreads && { scratchThreads }),
       ...(scratchDirectoryManagement && { scratchDirectoryManagement }),
       directLan: { v: 1, enabled: false, endpoints: [] },
@@ -3893,7 +3895,7 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
       ] },
       { id: "claude", version: "2.1.10", login: "logged_out", accountCount: 0, healthy: false, limits: [] },
       { id: "dsh", login: "unknown", accountCount: null, healthy: false, limits: [],
-        privacy: { sessionLogUpload: false, telemetry: false } },
+        privacy: { sessionLogUpload: false, telemetry: false }, profiles: ["dsh_native_default"] },
     ] });
     expect(JSON.stringify(opened)).not.toContain(privateMarker);
     expect(wire.join("\n")).not.toContain(privateMarker);
@@ -3902,6 +3904,7 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
     expect(wire.join("\n")).not.toContain(homeDirectory);
     expect(wire.join("\n")).not.toContain("taskRefCopies");
     expect(wire.join("\n")).not.toContain("taskOrchestrationV1");
+    expect(wire.join("\n")).not.toContain("taskProfilePolicy");
     expect(wire.join("\n")).not.toContain("clientTaskSend");
     expect(wire.join("\n")).not.toContain("prCheckoutRefusalDetails");
     expect(wire.join("\n")).not.toContain("sendNotAfter");

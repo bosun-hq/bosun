@@ -10,6 +10,7 @@
 // "accepted" or "rejected".
 import type { RuntimeSummary } from "@bosun/identity";
 import { peerDecision } from "./machine-settings";
+import { DSH_PROFILE, DSH_RUNTIME, dispatchProfileBlock, dispatchProfileNotes, targetProfileExpectation } from "./native-profiles";
 import type { Project } from "./projects";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine, MachineId, Runtime } from "./types";
@@ -37,6 +38,8 @@ export type DispatchRuntime = {
   name: Runtime;
   /** Set when the runtime cannot take the task; the sentence the row shows. */
   disabledReason?: string;
+  /** A fact worth knowing that does not stop the pick (DSH needs the person's approval each time). */
+  note?: string;
 };
 
 export type DispatchProject = {
@@ -60,6 +63,8 @@ export type DispatchMachine = {
 export type DispatchTargetsInput = {
   /** The parent thread's writer: the machine that would send the task. It is not offered as a target. */
   source: MachineId;
+  /** That writer's verified inventory: whether it dispatches subtasks under an execution profile (§8.4). */
+  writer?: Pick<Machine, "taskProfileChildren"> | null | undefined;
   machines: readonly Machine[];
   /** The registered projects across the account's machines. */
   projects: readonly Pick<Project, "id" | "machineId" | "name">[];
@@ -108,17 +113,23 @@ function targetRule(machine: Machine, source: MachineId) {
 
 const allows = (list: "all" | readonly string[] | undefined, id: string) => list === undefined || list === "all" || list.includes(id);
 
-function runtimesOf(machine: Machine, allowed: "all" | readonly string[] | undefined): DispatchRuntime[] {
+function runtimesOf(machine: Machine, allowed: "all" | readonly string[] | undefined, input: DispatchTargetsInput): DispatchRuntime[] {
   const reported = machine.runtimes ?? [];
   return RUNTIME_ORDER.flatMap((id) => {
     const runtime = reported.find((entry) => entry.id === id);
     if (!runtime) return [];
+    // DSH runs a subtask only under its execution profile: both writers must advertise profile subtasks and the target's DSH
+    // row must list the profile (§8.4). Without a profile entry in its rule the target asks its own user for each attempt.
+    const profile = id === DSH_RUNTIME ? dispatchProfileBlock(input.writer, machine) : undefined;
     const reason = runtime.login === "logged_out" ? dispatchReasons.loggedOut
       : runtime.login === "unknown" ? dispatchReasons.loginUnknown
       : runtime.healthy === false ? dispatchReasons.unhealthy
       : !allows(allowed, id) ? dispatchReasons.runtimeNotAllowed
-      : undefined;
-    return [{ id, name: runtimeNames[id], ...(reason && { disabledReason: reason }) }];
+      : profile;
+    const asks = id === DSH_RUNTIME && !reason && targetProfileExpectation(machine, input.source, DSH_PROFILE) === "ask";
+    const note = id === DSH_RUNTIME && !reason
+      ? [dispatchProfileNotes.eachTime, ...(asks ? [dispatchProfileNotes.targetAsks] : [])].join("；") : undefined;
+    return [{ id, name: runtimeNames[id], ...(reason && { disabledReason: reason }), ...(note && { note }) }];
   });
 }
 
@@ -140,7 +151,7 @@ export function dispatchTargets(input: DispatchTargetsInput): DispatchMachine[] 
     .filter((machine) => machine.id !== input.source)
     .map((machine): DispatchMachine => {
       const rule = targetRule(machine, input.source);
-      const runtimes = runtimesOf(machine, rule?.runtimes);
+      const runtimes = runtimesOf(machine, rule?.runtimes, input);
       const ready = input.inventoryReady?.(machine.id) ?? true;
       const projects = ready ? projectsOf(machine, input, rule?.projects) : [];
       const reachable = machine.online && machine.presenceUnknown !== true;
@@ -175,6 +186,7 @@ export function dispatchInstruction(choice: DispatchChoice, about: "below" | "ab
     `执行机：${choice.machine.name}（target: ${choice.machine.id}）`,
     `运行器：${choice.runtime.name}（runtime: ${choice.runtime.id}）`,
     `项目：${choice.project.name}（project: ${choice.project.id}）`,
+    ...(choice.runtime.id === DSH_RUNTIME ? ["（DSH 子任务需要我在本线程批准执行配置）"] : []),
   ].join("\n");
 }
 

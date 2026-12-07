@@ -26,6 +26,7 @@ import { Bosund, type BosundOptions } from "../bosund.ts";
 import { bosunPaths, ensureHome } from "../config.ts";
 import { isFileOperation, resultFrameId } from "../files/results.ts";
 import { SqliteEventLog } from "../eventlog.ts";
+import { profilesEnforced } from "../profile-enforcement.ts";
 import { MachineIdentity } from "../identity.ts";
 import { type Project, StaticProjectRegistry } from "../projects.ts";
 import { DaemonStore } from "../store.ts";
@@ -283,7 +284,7 @@ export interface Fixture {
   /** Registered project `prj_test` → the fixture directory. */
   project: Project;
   /** Start a bosund on the fixture's state.db (call again after `stop` to restart it). */
-  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
+  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"]; nativeProfiles?: BosundOptions["nativeProfiles"]; taskOrchestration?: BosundOptions["taskOrchestration"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
   /** A thread id committing to the machine (§11.3) and the nonce it commits with. */
   newThread(): { thread: string; nonce: string };
   /** `thread_create` on `prj_test`, then wait for the key grant and subscribe. Returns the thread id. */
@@ -403,7 +404,9 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
     },
     async createThread(runtime = "fake", extra = {}) {
       const { thread, nonce } = f.newThread();
-      const r = await client.call({ op: "thread_create", thread, nonce, project: project.id, runtime, mode: "approval_required", ...extra });
+      // As a current client does, a DSH thread is created with its signed execution profile unless the test names one.
+      const profile = profilesEnforced() && runtime === "dsh" && !Object.hasOwn(extra, "profile") ? { profile: "dsh_native_default" } : {};
+      const r = await client.call({ op: "thread_create", thread, nonce, project: project.id, runtime, mode: "approval_required", ...profile, ...extra });
       if (r.outcome !== "accepted") throw new Error(`thread_create ${r.outcome}:${r.reason}`);
       await f.follow(thread);
       return thread;
@@ -438,6 +441,8 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
         ...(opts.isThreadArchived && { isThreadArchived: opts.isThreadArchived }),
         ...(opts.artifactIpc !== undefined && { artifactIpc: opts.artifactIpc }),
         ...(opts.onRelayReady && { onRelayReady: opts.onRelayReady }),
+        ...(opts.nativeProfiles !== undefined && { nativeProfiles: opts.nativeProfiles }),
+        ...(opts.taskOrchestration && { taskOrchestration: opts.taskOrchestration }),
         relay: { url: relayUrl(port), ...(!signedRelay ? { token: TOKEN } : {}) },
         log: (line) => logs.push(line),
         heartbeatMs: opts.heartbeatMs ?? 0,

@@ -11,6 +11,8 @@ import type { TaskTarget } from "../subtasks/tools.ts";
 import type { AdapterSink } from "../adapters/types.ts";
 import { type IdentityProvider, nextDiscoverySeq } from "../identity.ts";
 import { DSH_PRIVACY } from "../runtimes.ts";
+import { profilesEnforced } from "../profile-enforcement.ts";
+import { readRuntimeProfiles, type ProfileId, type TaskProfilePolicy } from "@bosun/protocol";
 import { within } from "../projects/workspace-git.ts";
 import { folderProbeRoot } from "../projects/folder-probe.ts";
 import { probeTerminalDirectory } from "../terminal/cwd.ts";
@@ -68,7 +70,8 @@ function candidateId(secret: Uint8Array, path: string, generation?: string): str
   return "cand_" + base32(hmacSha256(secret, utf8.encode(input))).slice(0, 26);
 }
 
-function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[], now: number): RuntimeSummary[] {
+function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[], now: number,
+  profiles?: (runtime: RuntimeInventory) => readonly ProfileId[]): RuntimeSummary[] {
   return runtimes.filter(runtime => runtime.installed).map(runtime => {
     const { id, login, accounts } = runtime;
     // #119 reports the current account first. An unknown/unattributed observation cannot be tied to it.
@@ -77,11 +80,13 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
       runtimeLimitIsCurrent({ resetAt: limit.resetAt, observedAt: limit.at }, now)) : [];
     const limits = summarizeWindows(scoped);
     const models = readRuntimeModels(runtime.models);
+    const executable = profiles?.(runtime);
     return {
       id, version: runtimeVersion(runtime.version), login,
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
       ...(id === "dsh" && { privacy: DSH_PRIVACY }),
+      ...(executable?.length && { profiles: [...executable] }),
     };
   });
 }
@@ -116,7 +121,7 @@ export class InventoryPublisher {
   private quotaAccounts?: Record<"claude" | "codex", string>;
 
   constructor(
-    private readonly options: DiscoveryOptions & { allowLegacyAccountKey: boolean; projects?(): TaskTarget["projects"]; refreshProjectStates?(): Promise<boolean | void>; candidates?(): Promise<ProjectCandidate[]>; registeredPaths?(): readonly string[]; pickedPaths?(): readonly string[]; candidateGeneration?(path: string): string | undefined; workspaceCleanup?(): WorkspaceCleanup; terminalInstance?(): string | undefined; terminalPolicy?(): TerminalPolicySnapshot | undefined; runtimeBilling?(): RuntimeBillingSnapshot | undefined; mcpServers?(): ReturnType<McpManagement["inventory"]>; directLan?(): DirectLanInventory | undefined },
+    private readonly options: DiscoveryOptions & { allowLegacyAccountKey: boolean; runtimeProfiles?(runtime: RuntimeInventory): readonly ProfileId[]; taskProfileChildren?(): boolean; taskProfilePolicy?(): TaskProfilePolicy | undefined; projects?(): TaskTarget["projects"]; refreshProjectStates?(): Promise<boolean | void>; candidates?(): Promise<ProjectCandidate[]>; registeredPaths?(): readonly string[]; pickedPaths?(): readonly string[]; candidateGeneration?(path: string): string | undefined; workspaceCleanup?(): WorkspaceCleanup; terminalInstance?(): string | undefined; terminalPolicy?(): TerminalPolicySnapshot | undefined; runtimeBilling?(): RuntimeBillingSnapshot | undefined; mcpServers?(): ReturnType<McpManagement["inventory"]>; directLan?(): DirectLanInventory | undefined },
     private readonly identity: IdentityProvider,
     private readonly db: Database,
     private readonly send: (envelope: ReturnType<typeof buildDiscovery>) => boolean,
@@ -494,12 +499,15 @@ export class InventoryPublisher {
         const catalog = readRuntimeModels(runtime.models);
         const defaultModel = catalog?.find(model => model.default === true)?.id;
         if (defaultModel !== undefined && !Object.hasOwn(defaultModels, runtime.id)) defaultModels[runtime.id] = defaultModel;
+        // Which profiles a target executes decides where a profile subtask may go, once profiles are enforced.
+        const profiles = profilesEnforced() ? readRuntimeProfiles(runtime.id, runtime.profiles) : undefined;
         return [{
           id: runtime.id, loggedIn: runtime.login === "logged_in" || runtime.loggedIn === true,
           models: catalog?.map(model => model.id) ??
             (Array.isArray(runtime.models) ? runtime.models.filter((model): model is string => typeof model === "string") : []),
           limited: Array.isArray(runtime.limits) && runtime.limits.some(limit => limit?.limited === true &&
             runtimeLimitIsCurrent(limit, this.now())),
+          ...(profiles && { profiles }),
         }];
       }) : [];
       const policy = Array.isArray(body.policy) ? (body.policy.find(entry => entry?.source === machine.device) ??
@@ -509,6 +517,7 @@ export class InventoryPublisher {
         policy: policy === "accept" || policy === "ask" || policy === "reject" ? policy : "unknown",
         ...(body.taskRefCopies === true && { taskRefCopies: true as const }),
         ...(body.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
+        ...(profilesEnforced() && body.taskProfileChildren === true && { taskProfileChildren: true as const }),
         ...(body.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
         ...(Object.keys(defaultModels).length && { defaultModels }),
       }];
@@ -519,7 +528,9 @@ export class InventoryPublisher {
     const { name, inventory, sshHost, homeDirectory } = this.options;
     const machineSettings = this.options.machineSettings?.();
     const { name: label, ...settings } = machineSettings ?? {};
-    const runtimes = this.ready ? summarize(inventory.inventory(), inventory.rateLimits(), at) : undefined;
+    // A runtime row lists the execution profiles this writer runs now, only once profiles are enforced.
+    const runtimes = this.ready ? summarize(inventory.inventory(), inventory.rateLimits(), at,
+      profilesEnforced() ? this.options.runtimeProfiles : undefined) : undefined;
     const projects = this.options.projects?.();
     const policy = this.policy();
     const mcpServers = this.options.mcpServers?.();
@@ -535,9 +546,14 @@ export class InventoryPublisher {
       rules: true,
     } : undefined;
     const scratchThreads = this.options.scratchThreads?.() === true;
+    // Profile subtasks and the permission each rule grants for them are published only once profiles are enforced.
+    const profileChildren = profilesEnforced() && this.options.taskProfileChildren?.() === true;
+    const taskProfilePolicy = profileChildren ? this.options.taskProfilePolicy?.() : undefined;
     return { name: label ?? name, at, ...(machineSettings && { machineSettings: settings as MachineSettings }),
       taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, prCheckoutRefusalDetails: true, sendNotAfter: true,
       ...(this.options.taskUserRetry?.() === true && { taskUserRetry: true as const }),
+      ...(profileChildren && { taskProfileChildren: true as const }),
+      ...(taskProfilePolicy && { taskProfilePolicy }),
       ...(sshHost && { sshHost }), ...(homeDirectory && { homeDirectory }),
       ...(scratchThreads && { scratchThreads: true as const,
         ...(this.options.scratchDirectoryManagement?.() && { scratchDirectoryManagement: true as const }) }),
@@ -600,6 +616,8 @@ export class InventoryPublisher {
     // Reserve the envelope overhead and account for ciphertext's base64url expansion.
     const budget = Math.floor((MAX_ENVELOPE_BYTES - 1024) * 3 / 4);
     if (body.machineSettings?.taskPolicy && envelopeBytes(body) > budget) delete body.machineSettings.taskPolicy;
+    // Without it a client offers a profile subtask only as one the target asks about; the target still decides.
+    if (body.taskProfilePolicy && envelopeBytes(body) > budget) delete body.taskProfilePolicy;
     const runtimeBilling = this.options.runtimeBilling?.();
     let seq: number | undefined;
     const servers = body.mcpServers;
@@ -661,7 +679,7 @@ export class InventoryPublisher {
     if (this.ready && this.supportsRuntimeQuota() && envelopeBytes({ ...body, runtimeQuotaV1: true }) <= budget) {
       body.runtimeQuotaV1 = true;
     }
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

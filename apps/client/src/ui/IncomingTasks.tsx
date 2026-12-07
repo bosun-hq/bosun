@@ -2,6 +2,7 @@
 import { computed, effect, signal, Text, View } from "nsh";
 import { Switch } from "nsh/base";
 import { incomingReviewKey, type IncomingTaskEntry, type TaskDecision } from "../data/incoming-tasks";
+import { INCOMING_NO_REMEMBER, incomingProfileView } from "../data/native-profiles";
 import { runtimeNames } from "../data/runtime-labels";
 import { projectLabel } from "../projects/label";
 import type { Store } from "../store";
@@ -104,7 +105,10 @@ function IncomingTaskCard(props: {
       meta: offerMetaLine(request, {
         projectName: project, runtimeName: mobile ? undefined : runtimeNames[request.runtime],
         target: store.machine(request.target), resolved: entry.state === "resolved", pending, now: t,
+        withdrawn: entry.state === "expired" && entry.withdrawn === true,
       }),
+      // A request that names a profile says who asks, what the profile means on this machine, and that the decision is once only.
+      profile: request.profile !== undefined ? incomingProfileView({ source, target, profile: request.profile }) : undefined,
       notes: offerNotes({
         id, entry, pending, ready: avail.ready, status: inbox.status(request), slowSending: sendingPhase() === "slow",
         readOnly: store.source.readOnly === true,
@@ -123,17 +127,33 @@ function IncomingTaskCard(props: {
   const BadgeView = mobile ? CardBadge : Badge;
   const badge = <BadgeView testID={`incoming-badge:${id}`} text={vm().badge.text} tone={vm().badge.tone} />;
   const tid = `incoming-task:${id}`;
-  const cardTitle = `接单请求 · ${runtimeNames[request.runtime]}`;
+  const cardTitle = request.profile !== undefined ? `接单请求 · ${runtimeNames[request.runtime]} 执行配置` : `接单请求 · ${runtimeNames[request.runtime]}`;
   const body = <>
     <View selectable><Text class={mobile ? "text-[15px] font-medium leading-[21px] text-title" : "text-sm text-title"}>{request.textPreview}</Text></View>
     {mobile && <Text testID={`incoming-route:${id}`} class="text-[13px] leading-[18px] text-subtitle">{vm().route}</Text>}
     <Text testID={`incoming-meta:${id}`} class={mobile ? "text-[13px] leading-[18px] text-description" : "text-xs text-description"}>{vm().meta}</Text>
+    <If when={vm().profile}>
+      {(view) => (
+        <View testID={`incoming-profile:${id}`} class="gap-1">
+          <Text class={mobile ? "text-[13px] font-medium leading-[18px] text-title" : "text-xs font-medium text-title"}>{view().title}</Text>
+          <Each of={view().statement}>
+            {(line) => <Text class={mobile ? "text-[13px] leading-[18px] text-description" : "text-xs leading-4 text-description"}>{`· ${line()}`}</Text>}
+          </Each>
+          <If when={vm().pending}>
+            <Text testID={`incoming-profile-once:${id}`} class={mobile ? "text-[13px] leading-[18px] text-subtitle" : "text-xs leading-4 text-subtitle"}>{view().footer}</Text>
+          </If>
+        </View>
+      )}
+    </If>
     <If when={vm().pending && !store.source.readOnly}>
       {() => {
-        const acceptBtn = makeDecisionBtn(mobile, `incoming-accept:${id}`, "接单", "primary", disabled, acceptPress);
-        const declineBtn = makeDecisionBtn(mobile, `incoming-decline:${id}`, "拒绝", "secondary", disabled, declinePress);
+        const acceptBtn = makeDecisionBtn(mobile, `incoming-accept:${id}`, vm().profile?.accept ?? "接单", "primary", disabled, acceptPress);
+        const declineBtn = makeDecisionBtn(mobile, `incoming-decline:${id}`, vm().profile?.decline ?? "拒绝", "secondary", disabled, declinePress);
         return <>
-          <If when={vm().canRemember}>
+          <If when={vm().profile && vm().ready}>
+            <Text testID={`incoming-no-remember:${id}`} class={mobile ? "text-[13px] leading-[18px] text-description" : "text-xs text-description"}>{INCOMING_NO_REMEMBER}</Text>
+          </If>
+          <If when={vm().canRemember && !vm().profile}>
             <View class={mobile ? "flex-row items-center gap-3" : "flex-row-reverse items-center gap-2"}>
               <Text class={mobile ? "min-w-0 flex-1 text-[13px] leading-[18px] text-subtitle" : "flex-1 text-xs text-description"}>{vm().rememberText}</Text>
               {mobile

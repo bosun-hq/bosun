@@ -1,5 +1,5 @@
 import { isBlobId, isStorageId, MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
-import { normalizePermissionMode } from "@bosun/protocol";
+import { isImplementedProfile, normalizePermissionMode, PROFILE_RUNTIMES } from "@bosun/protocol";
 import { isAccountId, isDeviceId, MODEL_EFFORTS, threadIdOf } from "@bosun/identity";
 import { fromB64u, ProtocolError, resultCommandId, userMessageItemId, type CommandEnvelope } from "@bosun/protocol";
 import type { ChatSettingsBridge } from "../data/chatSettings";
@@ -71,7 +71,7 @@ function parseJournalAttachments(value: unknown): MessageInput["attachments"] | 
 
 function parseInput(value: unknown, account: string): FirstMessageInput {
   const raw = object(value);
-  const { machineId, thread, nonce, runtime, model, effort, fast, mode, text, createId, sendId } = raw;
+  const { machineId, thread, nonce, runtime, model, effort, fast, mode, text, createId, sendId, profile } = raw;
   const parsedAttachments = parseJournalAttachments(raw.attachments);
   const permissionMode = mode === "auto" ? mode : normalizePermissionMode(mode);
   if (!isDeviceId(machineId) || !isThreadNonce(nonce) || thread !== threadIdOf({ account, writer: machineId, nonce }) ||
@@ -82,9 +82,11 @@ function parseInput(value: unknown, account: string): FirstMessageInput {
       permissionMode === undefined ||
       typeof text !== "string" || (!parsedAttachments?.length && !text.length) || text.length > MAX_TEXT ||
       typeof createId !== "string" || !COMMAND_ID.test(createId) ||
-      typeof sendId !== "string" || !COMMAND_ID.test(sendId) || createId === sendId) throw invalid();
+      typeof sendId !== "string" || !COMMAND_ID.test(sendId) || createId === sendId ||
+      (profile !== undefined && (!isImplementedProfile(profile) || PROFILE_RUNTIMES[profile] !== runtime))) throw invalid();
   return { ...parseThreadProject(raw), machineId, thread, nonce, runtime, ...(model === undefined ? {} : { model }),
     ...(typeof effort === "string" && { effort }), ...(typeof fast === "boolean" && { fast }),
+    ...(isImplementedProfile(profile) && { profile }),
     ...(parsedAttachments?.length ? { attachments: parsedAttachments } : {}),
     mode: permissionMode, text, createId, sendId };
 }

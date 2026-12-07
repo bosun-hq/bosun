@@ -8,7 +8,7 @@ import { asGroup } from "../a11y";
 import type { ModelChoice } from "../../models";
 import {
   CHANGE_FAILED, confirmationValid, decideSelection, levelOne, levelTwo, runtimeShort, withEffort, withFast,
-  type SwitchConfirmation, type ThreadPicker,
+  type SwitchConfirmation, type ThreadPicker, confirmedProfile,
 } from "../../threadPicker";
 import { Icon, ink } from "../kit";
 import type { MobileEnv } from "./env";
@@ -16,13 +16,15 @@ import { ToggleSwitch, TOUCH } from "./kit";
 import { newThreadSession } from "./newThreadSession";
 import { storePicker } from "./threadPickerOf";
 import { touch } from "./touch";
+import { imeComposing } from "../ime";
+import type { ProfileId } from "@bosun/protocol";
 
 export type ModelSheetProps = {
   picker: () => ThreadPicker;
   /** Applies a choice to the next turn (an open thread) or to the draft of the new thread; rejects when it could not. */
   apply: (choice: ModelChoice, explicitEffort: boolean, field?: "fast") => void | Promise<void>;
   /** Changes the open thread's runtime once the person confirmed; absent where the runtime cannot be switched. */
-  switchRuntime?: (choice: ModelChoice) => Promise<void>;
+  switchRuntime?: (choice: ModelChoice, profile?: ProfileId) => Promise<void>;
   onClose: () => void;
 };
 
@@ -275,6 +277,8 @@ function ModelLevelThree(props: {
   onBack: () => void;
   onHandOver: (confirmation: SwitchConfirmation) => Promise<void>;
 }) {
+  const consent = () => { const profile = props.confirmation().profile; return profile && "sheet" in profile ? profile.sheet : undefined; };
+  const blocked = () => { const profile = props.confirmation().profile; return profile && "blocked" in profile ? profile.blocked : undefined; };
   return (
     <View testID="model-switch" class="min-h-0 shrink gap-2">
       <NavBar title={`换到 ${runtimeShort(props.confirmation().choice.runtime)}`} onBack={props.onBack} />
@@ -289,10 +293,24 @@ function ModelLevelThree(props: {
               </View>
             </View>
           </Card>
-          <View ref={touch("model-switch-confirm")} role="button" testID="model-switch-confirm" accessibilityLabel="交接" disabled={props.busy()}
-            accessibilityState={{ disabled: props.busy() }} onPress={() => void props.onHandOver(props.confirmation())}
-            class="items-center justify-center rounded-full bg-primary active:bg-primary-pressed" classList={{ "opacity-[.45]": props.busy() }} style={{ minHeight: TOUCH }}>
-            <Text class="text-base font-semibold text-primary-foreground">{props.busy() ? "交接中…" : "交接"}</Text>
+          {/* A switch to DSH shows the consent in full, every time; 交接 then signs the switch with the profile. */}
+          <If when={consent()} else={<If when={blocked()}>{(reason) =>
+            <Text testID="model-switch-profile-blocked" class="px-1 text-[15px] leading-[22px] text-warning-fg">{reason()}</Text>}</If>}>
+            {(sheet) => (
+              <Card>
+                <View testID="model-switch-profile" class="gap-1.5 px-4 py-3">
+                  <Text class="text-[15px] font-semibold leading-[21px] text-title">{sheet().title}</Text>
+                  <Text class="text-[14px] leading-5 text-body">{sheet().intro}</Text>
+                  <Each of={sheet().lines}>{(line) => <Text class="text-[13px] leading-[18px] text-subtitle">{`· ${line()}`}</Text>}</Each>
+                  <Text class="text-[12px] leading-4 text-description">{sheet().footer}</Text>
+                </View>
+              </Card>
+            )}
+          </If>
+          <View ref={touch("model-switch-confirm")} role="button" testID="model-switch-confirm" accessibilityLabel={consent()?.confirm ?? "交接"} disabled={props.busy() || !!blocked()}
+            accessibilityState={{ disabled: props.busy() || !!blocked() }} onPress={() => { if (!blocked()) void props.onHandOver(props.confirmation()); }}
+            class="items-center justify-center rounded-full bg-primary active:bg-primary-pressed" classList={{ "opacity-[.45]": props.busy() || !!blocked() }} style={{ minHeight: TOUCH }}>
+            <Text class="text-base font-semibold text-primary-foreground">{props.busy() ? "交接中…" : consent()?.confirm ?? "交接"}</Text>
           </View>
         </View>
       </Scroll>
@@ -309,6 +327,14 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
   const live = signal<number | null>(null);
   const one = () => levelOne(props.picker());
   const three = () => { const now = level(); return now.kind === "three" ? now.confirmation : null; };
+
+  effect(() => {
+    const confirmation = three(), picker = props.picker();
+    if (confirmation?.profile && !busy() &&
+        (confirmation.contextKey !== picker.contextKey || confirmation.from !== picker.current.runtime)) {
+      untracked(() => level.set({ kind: "two" }));
+    }
+  });
 
   const run = async (change: () => void | Promise<void>): Promise<boolean> => {
     if (busy()) return false;
@@ -346,7 +372,10 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
       level.set({ kind: "two" });
       return;
     }
-    if (await run(() => props.switchRuntime!(confirmation.choice))) props.onClose();
+    // Built again from the current picker at the press: the consent shown must still be what the writer offers now.
+    const fresh = decideSelection(props.picker(), confirmation.choice);
+    if (imeComposing() || fresh.kind !== "confirm") return;
+    if (await run(() => props.switchRuntime!(confirmation.choice, confirmedProfile(fresh.confirmation)))) props.onClose();
   };
 
   return (
@@ -403,7 +432,7 @@ export function ThreadModelSheet(props: { env: MobileEnv }) {
   return (
     <If when={picker()}>
       {() => (
-        <ModelSheetFrame picker={() => picker()!} apply={(choice, _explicit, field) => s.changeSettings(choice, field)} switchRuntime={(choice) => s.switchRuntime(choice)}
+        <ModelSheetFrame picker={() => picker()!} apply={(choice, _explicit, field) => s.changeSettings(choice, field)} switchRuntime={(choice, profile) => s.switchRuntime(choice, profile)}
           onClose={() => nav.dismiss()} />
       )}
     </If>

@@ -245,9 +245,10 @@ export function taskBoard(input: {
     const offerWaits = offer === "waiting" && ADMISSION.has(subtask.state);
     cards.push({
       key, group: taskGroup(subtask.state), state: subtask.state,
-      label: admitted ? OFFER_LABEL[offer] : subtaskStateText(subtask),
-      dot: admitted ? OFFER_DOT[offer] : Object.hasOwn(DOT, subtask.state) ? DOT[subtask.state] : "idle",
-      needsYou: !admitted && (NEEDS_YOU.has(subtask.state) || offerWaits),
+      label: admitted ? offerLabel(entry!, offer) : subtaskStateText(subtask),
+      dot: admitted ? OFFER_DOT[offer] : subtask.awaitingApproval ? "attention" : Object.hasOwn(DOT, subtask.state) ? DOT[subtask.state] : "idle",
+      // A profile attempt waits for the person's approval in its parent thread before it is sent.
+      needsYou: !admitted && (NEEDS_YOU.has(subtask.state) || offerWaits || subtask.awaitingApproval === true),
       title: subtask.title,
       ...(subtask.task && { task: subtask.task }), ...(subtask.attempt && { attempt: subtask.attempt }),
       machineId: subtask.machine, runtime: subtask.runtime,
@@ -273,6 +274,10 @@ export function taskBoard(input: {
   return board;
 }
 
+/** An inbox request's label; one withdrawn before anyone decided says so instead of 已过期. */
+const offerLabel = (entry: IncomingTaskEntry, offer: OfferState): string =>
+  offer === "expired" && entry.state === "expired" && entry.withdrawn ? "已撤回" : OFFER_LABEL[offer];
+
 const RUNTIME_NAME: Readonly<Record<IncomingTask["runtime"], string>> = { claude: "Claude Code", codex: "Codex", dsh: "DSH" };
 
 /** A card that is the inbox request's own words: one without its parent here, or one ahead of the parent's record. */
@@ -280,7 +285,7 @@ function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines:
   const offer = offerOf(entry, now);
   const request = entry.request;
   return {
-    key, group: OFFER_GROUP[offer], state: null, offer, label: OFFER_LABEL[offer], dot: OFFER_DOT[offer],
+    key, group: OFFER_GROUP[offer], state: null, offer, label: offerLabel(entry, offer), dot: OFFER_DOT[offer],
     needsYou: offer === "waiting",
     title: request.textPreview, task: request.task, attempt: request.attempt,
     machineId: request.target, runtime: RUNTIME_NAME[request.runtime],

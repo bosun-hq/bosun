@@ -3,6 +3,7 @@ import { b64u, fromB64u } from "./b64.ts";
 import { ProtocolError } from "./errors.ts";
 import { TASK_STATES, type RecordBody, type TaskState } from "./types.ts";
 import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
+import { isChildProfile, PROFILE_RUNTIMES, type ProfileId } from "./profiles.ts";
 
 export const TASK_SCHEMA_MAX_CHARACTERS = 32_000;
 export const TASK_SCHEMA_MAX_DEPTH = 32;
@@ -189,6 +190,13 @@ export type RetryAction = {
   includeResults: false;
 };
 
+/** The retry action of an attempt that runs under a subtask profile (§8.8): 20 keys, all present. */
+export type RetryActionV2 = Omit<RetryAction, "v" | "orchestrationVersion"> & {
+  v: 2;
+  orchestrationVersion: 2;
+  profile: ProfileId;
+};
+
 /** The card's `retry` field (§8.8). */
 export type TaskRetry = { used: number; limit: number; mode: PermissionMode; action: RetryAction };
 
@@ -196,6 +204,8 @@ export const RETRY_ACTION_KEYS = [
   "v", "orchestrationVersion", "thread", "task", "from", "target", "project", "runtime", "model", "modelSource",
   "workspace", "base", "returns", "text", "attachments", "refs", "dependencies", "peers", "includeResults",
 ] as const;
+
+export const RETRY_ACTION_V2_KEYS = [...RETRY_ACTION_KEYS, "profile"] as const;
 
 const fullCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_MODEL_CHARACTERS = 256;
@@ -214,9 +224,30 @@ function isPermissionMode(value: unknown): value is PermissionMode {
  */
 export function parseRetryAction(value: unknown): RetryAction {
   if (!closed(value, RETRY_ACTION_KEYS)) return fail("invalid");
+  return parseRetryFields(value, 1);
+}
+
+/**
+ * Strict parser for the 20-key retry action of an attempt that runs under a subtask profile (§8.8): the version-1 keys
+ * with `v: 2` and `orchestrationVersion: 2`, plus `profile`, which must be the subtask profile of `runtime`.
+ */
+export function parseRetryActionV2(value: unknown): RetryActionV2 {
+  if (!closed(value, RETRY_ACTION_V2_KEYS)) return fail("invalid");
+  const { profile, ...rest } = value;
+  const action = parseRetryFields(rest, 2);
+  if (!isChildProfile(profile) || PROFILE_RUNTIMES[profile] !== action.runtime) return fail("invalid");
+  return { ...action, v: 2, orchestrationVersion: 2, profile };
+}
+
+/** Either retry action version, chosen by `v`. A reader that knows only version 1 keeps using `parseRetryAction`. */
+export function parseAnyRetryAction(value: unknown): RetryAction | RetryActionV2 {
+  return object(value) && value.v === 2 ? parseRetryActionV2(value) : parseRetryAction(value);
+}
+
+function parseRetryFields(value: Record<string, unknown>, version: 1 | 2): RetryAction {
   const { v, orchestrationVersion, thread, task, from, target, project, runtime, model, modelSource, workspace, base,
     returns, text, attachments, refs, dependencies, peers, includeResults } = value;
-  if (v !== 1 || orchestrationVersion !== 1 || !isId(thread) || !isTaskPair(task, from) || !isId(target) ||
+  if (v !== version || orchestrationVersion !== version || !isId(thread) || !isTaskPair(task, from) || !isId(target) ||
       !isId(project) || !isId(runtime) || typeof model !== "string" || model.length === 0 ||
       model.length > MAX_MODEL_CHARACTERS || model.includes("\0") ||
       (modelSource !== "sent" && modelSource !== "default") ||
@@ -224,13 +255,13 @@ export function parseRetryAction(value: unknown): RetryAction {
       (returns !== null && !isDigest(returns)) || !isDigest(text) ||
       !isEmptyArray(attachments) || !isEmptyArray(refs) || !isEmptyArray(dependencies) || !isEmptyArray(peers) ||
       includeResults !== false) return fail("invalid");
-  return { v, orchestrationVersion, thread: thread as string, task: task as string, from: from as string, target, project,
+  return { v: 1, orchestrationVersion: 1, thread: thread as string, task: task as string, from: from as string, target, project,
     runtime, model, modelSource, workspace: workspace as RetryAction["workspace"], base: base as string | null, returns: returns as string | null, text,
     attachments: [], refs: [], dependencies: [], peers: [], includeResults };
 }
 
 /** The `action` a `task_retry` command signs: base64url SHA-256 of the action's JCS bytes. */
-export function retryActionDigest(action: RetryAction): string {
+export function retryActionDigest(action: RetryAction | RetryActionV2): string {
   return b64u(sha256(canonicalBytes(action)));
 }
 

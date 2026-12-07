@@ -1,4 +1,5 @@
-import type { ArtifactKind, ArtifactMessageVia, MachineSettings } from "@bosun/protocol";
+import type { ArtifactKind, ArtifactMessageVia, MachineSettings, ProfileId, TaskProfilePolicy } from "@bosun/protocol";
+import type { ApprovalProfile, ThreadProfile } from "./native-profiles";
 import type { McpRisk, McpServerSummary } from "./mcp-inventory";
 import type { PermissionApprovalScope, PermissionMode } from "@bosun/protocol";
 import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
@@ -59,6 +60,11 @@ export type Machine = {
   /** §11.5 `taskUserRetry: true` in the signed inventory of this machine: as a thread's writer it applies `task_retry` and
    * publishes `retry` on ended task cards (§8.8). Literal `true` only. */
   taskUserRetry?: true;
+  /** §§8.4, 8.6 `taskProfileChildren: true` in the signed inventory: the machine admits subtasks under the subtask profiles its
+   * runtime rows list. Read only; nothing is offered from it yet. */
+  taskProfileChildren?: true;
+  /** §11.5 `taskProfilePolicy`: the subtask profiles the machine's task policy accepts. Read only. */
+  taskProfilePolicy?: TaskProfilePolicy;
   /** The verified writer advertises project-less thread creation (§5.2.1). */
   scratchThreads?: true;
   /** §11.5 `scratchDirectoryManagement: true` (with `scratchThreads: true`): the machine lists and removes scratch directories. */
@@ -129,9 +135,15 @@ export type SubtaskSummary = {
   /** The writer's validated offer to retry this ended attempt (§8.8), with what the parent's records add for the confirmation.
    * Absent when the card has none or it does not validate against the card. */
   retry?: SubtaskRetryView;
+  /** The subtask profile the attempt runs under (§8.4), when the card names one this client knows. */
+  profile?: ProfileId;
+  /** A profile attempt waiting for the person's approval in this thread before it is sent. */
+  awaitingApproval?: true;
 };
 
 export type ThreadSummary = {
+  /** What the verified header says about the thread's execution profile (§3.3); absent for a runtime that needs none. */
+  executionProfile?: Exclude<ThreadProfile, { kind: "none" }>;
   usagePause?: ThreadLimit;
   workspace?: WorkspaceView;
   /** Missing on headers created before the first runtime switch. */
@@ -443,6 +455,8 @@ export type ApprovalItem = {
   request?: string;
   /** The record's `bind`: what a signed approval is bound to. A batch pins it with the request. */
   approvalBind?: string;
+  /** A bosun subtask approval that names an execution profile (§8.4): approved once, with that profile, or not here at all. */
+  profile?: ApprovalProfile;
   /** tool: the runtime's tool-use id of the call the approval is for. A subagent's card carries the same id, so the
    * approval of the call that spawned it is known (it belongs to the parent run, not to the subagent's transcript). */
   toolUse?: string;
@@ -750,6 +764,10 @@ export type SubtaskItem = {
   contextAvailable?: boolean;
   /** One line under the header: what is happening in this state. */
   body: string;
+  /** The subtask profile the attempt runs under (§8.4), when the card names one this client knows. */
+  profile?: ProfileId;
+  /** A profile attempt waiting for the person's approval in the parent thread before it is sent. */
+  awaitingApproval?: true;
   /** Command waiting for approval. */
   command?: string;
   /** What the child agent asks the user (waiting_input). */

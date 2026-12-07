@@ -2,7 +2,7 @@ import type { PrCheckoutResult } from "@bosun/protocol";
 import type { ArtifactSourcePort } from "./artifacts";
 import type { GitHubPreviewSource } from "./github-previews";
 import type { MetaDraft, ReadPosition } from "@bosun/protocol";
-import type { PermissionMode } from "@bosun/protocol";
+import type { PermissionMode, ProfileId } from "@bosun/protocol";
 import type { TerminalTransport } from "./terminal";
 import type { PrDiff, PrDiffTarget, TimelineSource } from "@bosun/protocol";
 import type { ChatSettingsRepository } from "./chatSettings";
@@ -189,7 +189,11 @@ export interface DataSource extends ServerDiscoverySource {
   /** Selects a different runtime using the epoch displayed by the authenticated thread header. */
   switchThreadRuntime?(threadId: ThreadId, expectedRuntimeEpoch: number, runtime: string, settings?: {
     model?: string; effort?: string; fast?: boolean;
-  }): Promise<void>;
+  }, profile?: ProfileId): Promise<void>;
+  /** Records an execution profile on a thread whose header has no valid one (§5.9 adoption), after the person confirmed it for
+   * this thread. The source reads the verified header and the writer's inventory again and signs nothing if either changed.
+   * Absent: the thread's explainer offers no adoption. */
+  adoptThreadProfile?(threadId: ThreadId, adoption: { expectedRuntime: string; expectedRuntimeEpoch: number; profile: ProfileId }): Promise<void>;
   /** Sets the model, reasoning effort or fast output for the thread's next turn (same runtime). */
   publishDraft?: ((threadId: ThreadId, draft: MetaDraft | null) => Promise<void>) | undefined;
   /** Signs the `archived` metadata field (§6) of a thread. It resolves when the edit is queued for the relay; the new

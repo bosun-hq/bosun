@@ -1,4 +1,4 @@
-import { normalizePermissionMode, type PermissionMode } from "@bosun/protocol";
+import { headerProfileState, IMPLEMENTED_PROFILES, normalizePermissionMode, runtimeProfile, type PermissionMode, type ProfileId } from "@bosun/protocol";
 import type { BindInput } from "./adapters/bind.ts";
 import type { RememberedApprovalAction } from "./remembered-approval.ts";
 import type { ApprovalPolicyRule } from "./approval-policy.ts";
@@ -61,6 +61,7 @@ import type { ClaudeNativeFork } from "./adapters/claude/native-fork.ts";
 import type { CodexForkRuntime, CodexImportedFork } from "./adapters/codex/reference-fork.ts";
 import type { RuntimeBillingAdapterLookup, RuntimeBillingAdmission, RuntimeBillingPreferences } from "./billing/preferences.ts";
 import { billingFailure, RuntimeBillingUnavailable, type PriorBillingSession } from "./billing/dispatch.ts";
+import { ALL_PROFILES, gateFailure, headerProfile, profileGate, ProfileRefusal, profilesEnforced, type ProfileMachine } from "./profiles.ts";
 
 /** Opens the runtime adapter for a thread (`openClaudeAdapter` in production, a fake in tests). */
 export type AdapterFactory = {
@@ -124,6 +125,8 @@ export interface ThreadDeps {
   matchesRememberedApproval?(candidate: RememberedApprovalAction, session: string, generation: string): boolean;
   expireApprovalSession?(session: string | null, generation: string): void;
   taskAnswered?(run: string, runtimeGen: string, request: string, item: string): void;
+  /** The native execution profiles this machine executes, fixed at startup (§11.5). */
+  profiles?: ProfileMachine;
 }
 
 /** How a command was applied; becomes the sealed `command_result` (§5.5). Rejections throw CommandError. */
@@ -534,6 +537,8 @@ export class ThreadRuntime {
     try { adapter = await this.ensureAdapter(); }
     catch (error) {
       if (error instanceof NativeSessionMissing) return undefined;
+      // The gate refused this thread: the result stays with its task until the thread may run again.
+      if (error instanceof ProfileRefusal) return false;
       throw error;
     }
     if (!this.deps.canDispatch()) return false;
@@ -582,12 +587,13 @@ export class ThreadRuntime {
   async startTask(
     input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, runtimeGen: string) => void,
     delivery: "new" | "queue" = "new",
-  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true } | null> {
+  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true; gated?: true } | null> {
     if (this.deps.store.sessionReplacement(this.thread)) return null;
     let adapter: RuntimeAdapter;
     try { adapter = await this.ensureAdapter(); } catch (error) {
-      if (error instanceof CommandError && (error.code === "not_readable" || error.code === "busy")) throw error;
-      return { refused: true };
+      if (error instanceof CommandError && !(error instanceof ProfileRefusal) && (error.code === "not_readable" || error.code === "busy")) throw error;
+      // The profile gate refused before any handoff: a definite refusal, never a failed start.
+      return { refused: true, ...(error instanceof ProfileRefusal && { gated: true as const }) };
     }
     const run = defaultNewId("run");
     if (this.closed || this.locked !== null || adapter.activeRunId !== null || !this.deps.canDispatch() ||
@@ -608,6 +614,8 @@ export class ThreadRuntime {
           this.writer.write({ ...current, ts: this.deps.now(), status: "cancelled" });
         }
         const failure = startedRun.failure?.class;
+        // A gate refusal at the final submission is definite: nothing reached the runtime.
+        if (gateFailure(startedRun.failure)) return { refused: true, gated: true };
         return { refused: true,
           ...((failure === "provider_error" || failure === "runtime_unavailable") && { failedStart: true }) };
       }
@@ -716,6 +724,9 @@ export class ThreadRuntime {
     if (this.deps.scratchAvailable?.(false) === false) throw new CommandError("unavailable");
     if (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) throw new CommandError("unavailable");
     if (this.info.runtime === "codex" && this.nativeImportFirstTurn() && !importAuthority?.()) throw new CommandError("unavailable");
+    // Every open and every reuse of a cached adapter passes the profile gate: restored work, restart and rollover.
+    const refusal = this.profileRefusal();
+    if (refusal) throw refusal;
     if (this.adapter?.isClosed) this.evict(this.adapter);
     if (this.adapter) return this.adapter;
     if (this.closed) throw new CommandError("closed");
@@ -1018,6 +1029,8 @@ export class ThreadRuntime {
     const settings = this.runSettings();
     if (runtime === this.info.runtime && model === (settings ? settings.model : this.info.model)) return;
     if (!["codex", "claude", "dsh"].includes(runtime)) throw new CommandError("runtime_unavailable");
+    // A local route change carries no client signature, so it can never select a runtime that needs a profile.
+    if (profilesEnforced() && runtime === "dsh") throw new CommandError("unsupported_target");
     this.locked = "route";
     try {
       await this.closeAdapter();
@@ -1046,6 +1059,7 @@ export class ThreadRuntime {
     if (this.locked || this.opening || this.starting || this.activeRun) throw new CommandError("busy");
     const epoch = this.runtimeEpoch;
     if (cmd.expectedRuntimeEpoch !== epoch || !Number.isSafeInteger(epoch + 1)) throw new CommandError("stale_runtime");
+    const profile = profilesEnforced() ? this.admitSwitchProfile(cmd) : undefined;
     if (cmd.runtime === this.info.runtime) throw new CommandError("same_runtime");
     if (store.runtimeHandoff(this.thread)?.imported || this.nativeImportFirstTurn()) throw new CommandError("busy");
     if (this.hasUnresolvedDelivery() || this.limit.deliveryUnknown || store.items(this.thread, "user_message", "running").length) {
@@ -1083,7 +1097,15 @@ export class ThreadRuntime {
       ctx.reauthorize?.();
       const native = store.nativeSession(this.thread, cmd.runtime)?.native ?? null;
       this.writer.atomic(() => {
-        this.writer.write({ ...header, data: { ...header.data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings } });
+        if (profilesEnforced()) {
+          // The profile is set or removed in the write that changes the runtime, bound to the new epoch.
+          const { profile: _previous, ...data } = header.data;
+          this.writer.write({ ...header, data: { ...data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings,
+            ...(profile && { profile: headerProfile(profile, epoch + 1) }) } });
+          store.profiles?.dropException(this.thread);
+        } else {
+          this.writer.write({ ...header, data: { ...header.data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings } });
+        }
         for (const kind of [...PENDING_KINDS, "secret_request"]) {
           for (const waiting of store.items(this.thread, kind, "waiting")) {
             this.writer.write({ ...waiting, ts: this.deps.now(), status: "cancelled",
@@ -1109,6 +1131,63 @@ export class ThreadRuntime {
     }
   }
 
+  /**
+   * Switch admission for profiles (§5.5), in order: a profile toward a runtime without one is `invalid`; a missing or
+   * mismatched profile, or a `read_only` effective mode, is `unsupported_target`; a profile this writer does not execute
+   * now is `runtime_unavailable`. Returns the profile the new header records.
+   */
+  private admitSwitchProfile(cmd: Extract<CommandBody, { op: "thread_runtime_switch" }>): ProfileId | undefined {
+    const profile = runtimeProfile(cmd.runtime);
+    if (!profile) {
+      if (cmd.profile !== undefined) throw new CommandError("invalid");
+      return;
+    }
+    if (cmd.profile !== profile || effectiveMode(this.info.mode, "auto") === "read_only") throw new CommandError("unsupported_target");
+    if (!IMPLEMENTED_PROFILES.includes(profile) || !(this.deps.profiles ?? ALL_PROFILES).enabled(profile)) {
+      throw new CommandError("runtime_unavailable");
+    }
+    return profile;
+  }
+
+  /**
+   * The profile-aware settings fence and adoption (§5.9). Returns `true` when the command was an adoption and has been
+   * recorded; throws when the patch is refused; otherwise the ordinary settings change proceeds.
+   */
+  private profileSettings(cmd: Extract<CommandBody, { op: "thread_settings" }>, ctx: CommandContext): boolean {
+    const { store } = this.deps;
+    if ((cmd.expectedRuntime !== undefined && cmd.expectedRuntime !== this.info.runtime) ||
+        (cmd.expectedRuntimeEpoch !== undefined && cmd.expectedRuntimeEpoch !== this.runtimeEpoch)) throw new CommandError("stale_runtime");
+    const profile = runtimeProfile(this.info.runtime);
+    if (cmd.profile !== undefined && !profile) throw new CommandError("invalid");
+    if (!profile) return false;
+    const header = store.item(this.thread, "itm_thread");
+    if (header?.kind !== "thread") throw new CommandError("unknown_thread");
+    const state = header.data.runtime === this.info.runtime ? headerProfileState(header.data) : { state: "invalid" as const };
+    if (state.state === "valid") {
+      // A client that does not name this runtime and its profile cannot change a profile thread.
+      if (cmd.expectedRuntime === undefined || cmd.profile !== state.profile.id) throw new CommandError("unsupported_setting");
+      return false;
+    }
+    const fields = Object.keys(cmd).filter(key => key !== "op" && key !== "thread");
+    const adoption = fields.length === 3 && ["expectedRuntime", "expectedRuntimeEpoch", "profile"].every(key => fields.includes(key));
+    if (!adoption) {
+      if (cmd.profile !== undefined) throw new CommandError("unsupported_setting");
+      return false;
+    }
+    if (cmd.profile !== profile) throw new CommandError("unsupported_setting");
+    if (!IMPLEMENTED_PROFILES.includes(profile) || !(this.deps.profiles ?? ALL_PROFILES).enabled(profile)) {
+      throw new CommandError("runtime_unavailable");
+    }
+    // Adoption records consent only: the running turn keeps its grants and configuration.
+    const result = { outcome: "accepted", disposition: "applied" } as const;
+    this.writer.atomic(() => {
+      this.writer.write({ ...header, data: { ...header.data, profile: headerProfile(profile, this.runtimeEpoch) } },
+        () => ctx.persist({ kind: "final", result }));
+      store.profiles?.dropException(this.thread);
+    }, true);
+    return true;
+  }
+
   private describeWorkspace(machine: string) {
     return describeWorkspace(this.info, machine, this.deps.workspaceRun ? this.thread : this.info.project ?? this.thread);
   }
@@ -1120,6 +1199,8 @@ export class ThreadRuntime {
     if (this.hasUnresolvedDelivery() || this.deps.store.items(this.thread, "user_message", "running").length) {
       return unknownDisposition({});
     }
+    const refusal = this.profileRefusal();
+    if (refusal) throw refusal;
     const applied = { outcome: "accepted", disposition: "applied" } as const;
     const replacement: SessionReplacement = prior ?? {
       generation: defaultNewId("gen"), runtime: this.info.runtime, reason: "user_requested",
@@ -1149,14 +1230,15 @@ export class ThreadRuntime {
       if (abandonImport) this.taggedHandoff = undefined;
       if (this.adapter?.releaseIdleWriter) await this.closeAdapter().catch(() => {});
       return applied;
-    } catch {
+    } catch (error) {
       await this.closeAdapter().catch(() => {});
-      const rejected = { outcome: "rejected", reason: "runtime_error" } as const;
+      const reason = error instanceof ProfileRefusal ? error.code as "denied" | "runtime_unavailable" : "runtime_error";
+      const rejected = { outcome: "rejected", reason } as const;
       this.writer.atomic(() => {
         this.deps.store.setSessionReplacement(this.thread, null);
         ctx.persist({ kind: "final", result: rejected });
       }, true);
-      throw new CommandError("runtime_error");
+      throw error instanceof ProfileRefusal ? error : new CommandError("runtime_error");
     } finally {
       this.locked = null;
       this.wake();
@@ -1488,7 +1570,9 @@ export class ThreadRuntime {
         return input.canDispatch?.() ?? true;
       },
     } : input;
-    const starting = this.startWithHandoff(adapter, boundInput);
+    const guardedInput = profilesEnforced() && adapter.runtime === "dsh"
+      ? { ...boundInput, profileFailure: () => this.profileRefusal()?.failure } : boundInput;
+    const starting = this.startWithHandoff(adapter, guardedInput);
     this.starting = starting;
     try {
       return await starting;
@@ -1501,9 +1585,11 @@ export class ThreadRuntime {
     const { store } = this.deps;
     if (this.deps.scratchAvailable?.(true) === false) return { ok: false, code: "unavailable" };
     const handoff = store.runtimeHandoff(this.thread);
-    if (!handoff || input.resumes) return adapter.startRun(input);
+    if (!handoff || input.resumes) return this.gatedSubmission() ?? adapter.startRun(input);
     const target = handoff.imported ? handoff.source : await this.describeWorkspace(this.writer.deviceId);
     if (this.deps.scratchAvailable?.(false) === false) return { ok: false, code: "unavailable" };
+    const gated = this.gatedSubmission();
+    if (gated) return gated;
     if (!this.canDispatchHandoff(adapter, input) || this.runtimeEpoch !== handoff.epoch) return { ok: false, code: "closed" };
     const native = adapter.nativeThreadId;
     const binding = this.binding;
@@ -1547,12 +1633,17 @@ export class ThreadRuntime {
         this.commitHandoff({ ...receipt, method: "native" });
         if (!this.canDispatchHandoff(adapter, input)) return { ok: false, code: "closed" };
         const { recoveredContext: _priorContext, ...turn } = input;
-        return adapter.startRun({ ...turn, requireNativeReceipt: true });
+        return this.gatedSubmission() ?? adapter.startRun({ ...turn, requireNativeReceipt: true });
       }
       if (!this.canDispatchHandoff(adapter, input)) {
         setAttempt(false);
         return { ok: false, code: "closed" };
       }
+    }
+    const refused = this.gatedSubmission();
+    if (refused) {
+      setAttempt(false);
+      return refused;
     }
     this.taggedHandoff = { run: input.run, receipt: { ...receipt, method: "tagged_prefix" } };
     const result = await adapter.startRun({ ...input, recoveredContext, requireNativeReceipt: true });
@@ -1561,6 +1652,29 @@ export class ThreadRuntime {
       this.taggedHandoff = undefined;
     }
     return result;
+  }
+
+  /** The profile gate (§5.3) for this thread as it is now, or `undefined` when it may run. */
+  private profileRefusal(): ProfileRefusal | undefined {
+    return profileGate({
+      thread: this.thread, runtime: this.info.runtime, mode: this.info.mode,
+      header: this.deps.store.item(this.thread, "itm_thread")?.data,
+    }, this.deps.profiles ?? ALL_PROFILES, this.deps.store.profiles);
+  }
+
+  /** The gate at the final native submission, after every asynchronous preparation: a definite refusal. */
+  private gatedSubmission(): StartRunResult | undefined {
+    const refusal = this.profileRefusal();
+    return refusal && { ok: false, code: "runtime_error", failure: refusal.failure };
+  }
+
+  /** A gate refusal before submission: the message stays queued and held, with the reason on a failed run. */
+  private refuseProfile(item: string, run: string, refusal: ProfileRefusal, commit?: () => void, unsaved?: RecordBody): void {
+    this.writer.atomic(() => {
+      if (unsaved) this.writer.write(unsaved);
+      this.writer.write({ kind: "run", item: run, run, status: "failed", ts: this.deps.now(), data: { failure: refusal.failure } });
+      this.refuse(item, refusal.code, commit);
+    }, true);
   }
 
   private canDispatchHandoff(adapter: RuntimeAdapter, input: StartRunInput): boolean {
@@ -1601,6 +1715,7 @@ export class ThreadRuntime {
 
   private async changeSettings(cmd: Extract<CommandBody, { op: "thread_settings" }>, ctx: CommandContext): Promise<ApplyResult> {
     if (this.deps.store.isImportedThread(this.thread)) throw new CommandError("denied");
+    if (profilesEnforced() && this.profileSettings(cmd, ctx)) return { outcome: "accepted", disposition: "applied" };
     // Starting a native turn may yield before its first run record. Let its handoff settle so
     // the notice can name that run when accepted, or the previous one if it was refused.
     while (this.starting && !this.activeRun) await this.starting.catch(() => {});
@@ -1996,6 +2111,13 @@ export class ThreadRuntime {
       this.requireAttachmentAuthority(prepared, input.from);
       if (this.closed || this.adapter !== adapter || adapter.activeRunId !== run) throw new CommandError("stale_run");
       if (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) throw new CommandError("unavailable");
+      const refusal = this.profileRefusal();
+      if (refusal) {
+        // As for a prompt: the message stays undelivered in the queue, held, beside a failed run with the gate's failure.
+        this.refuseProfile(item, defaultNewId("run"), refusal, settle({ outcome: "rejected", reason: refusal.code as "denied" }),
+          promote ? undefined : { ...base, ts: this.deps.now(), data: { ...base.data, delivery: "queue" } });
+        throw refusal;
+      }
       if (isSendNotAfterExpired(readSendNotAfter(base.data), this.deps.now())) {
         if (promote) this.expireQueued(base, settle({ outcome: "rejected", reason: "expired" }));
         throw new CommandError("expired");
@@ -2050,7 +2172,7 @@ export class ThreadRuntime {
     if (!adapter || !run || (adapter.runtime !== "codex" && !behind) || adapter.isClosed || this.closed || this.locked !== null ||
         this.fetchingQueued || this.limit.held || this.limit.waiting || !this.deps.canDispatch() ||
         this.deps.store.sessionReplacement(this.thread) || this.deps.scratchAvailable?.(true) === false ||
-        (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot())) return;
+        (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) || this.profileRefusal()) return;
     const gen = adapter.runtimeGen;
     const queue = this.pendingQueue();
     // Behind a Claude reply the result starts the session's next turn, so it never passes a user's queued message.
@@ -2238,6 +2360,8 @@ export class ThreadRuntime {
         if (head?.status === "pending" && typeof resultGen === "string") {
           this.writer.write({ ...head, status: "cancelled", ts: this.deps.now() },
             () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, head.item, "refused"));
+        } else if (error instanceof ProfileRefusal) {
+          this.refuseProfile(message.item, defaultNewId("run"), error);
         } else if (billingUnavailable) {
           this.refuseBilling(message.item, defaultNewId("run"));
         } else this.refuse(message.item, failedImport ? "runtime_error" : reason);
@@ -2359,6 +2483,7 @@ export class ThreadRuntime {
           await this.closeAdapter();
           adapter = await this.ensureAdapter(undefined, intent);
         } catch (error) {
+          if (error instanceof ProfileRefusal) return { ok: false, code: "runtime_error", failure: error.failure } as const;
           const code = error instanceof RuntimeBillingUnavailable
             ? "runtime_unavailable" : this.deps.scratchAvailable && error instanceof CommandError && error.code === "unavailable"
             ? "unavailable" : "runtime_error";
@@ -2417,6 +2542,13 @@ export class ThreadRuntime {
           }
         });
         retryClosed = true;
+        return null;
+      }
+      const gated = res && !res.ok ? gateFailure(res.failure) : undefined;
+      if (gated) {
+        const refusal = new ProfileRefusal(gated);
+        this.refuseProfile(item, run, refusal, ctx ? settle({ outcome: "rejected", reason: refusal.code as "denied" }) : undefined);
+        if (ctx) throw refusal;
         return null;
       }
       if (expiredBeforeStart) {

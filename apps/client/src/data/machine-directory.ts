@@ -1,5 +1,5 @@
 import { isDeviceId, readDiscoveredProjects, readNativeImportReport, readProjectSummaries, readRuntimeSummaries, readUsageSummary, type DiscoveredProject as VerifiedCandidate, type ProjectSummary } from "@bosun/identity";
-import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
+import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readTaskProfilePolicy, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
 import { isSshHost } from "../editorTargets";
 import type { ClientIdentityPort } from "../identity";
 import { isMachineName, machineName, unnamedLabel } from "./machine-name";
@@ -11,7 +11,7 @@ import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
 type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
-  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "nativeImport" | "terminalPolicy" |
+  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
@@ -167,6 +167,7 @@ export class MachineDirectory implements ProjectSource {
     const permissionCaps = projectPermissionCaps(inventory.permissionCaps, runtimes);
     const nativeImport = readNativeImportReport(inventory.nativeImport);
     const machineSettings = readMachineSettings(inventory.machineSettings);
+    const taskProfilePolicy = readTaskProfilePolicy(inventory.taskProfilePolicy);
     const at = inventory.at;
     if (Number.isSafeInteger(at) && at >= 0 && at <= Date.now()) {
       const contact = this.contact.get(author) ?? {};
@@ -186,6 +187,8 @@ export class MachineDirectory implements ProjectSource {
       ...(inventory.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
       // §11.5: a parent writer that applies `task_retry` advertises the literal `true`.
       ...(inventory.taskUserRetry === true && { taskUserRetry: true as const }),
+      ...(inventory.taskProfileChildren === true && { taskProfileChildren: true as const }),
+      ...(taskProfilePolicy && { taskProfilePolicy }),
       ...(mcpServers && { mcpServers }),
       ...(usage && { usage }),
       ...(terminalPolicy && { terminalPolicy }),
@@ -330,6 +333,8 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.clientTaskSend && { clientTaskSend: true as const }),
         ...(summary?.taskOrchestrationV1 && { taskOrchestrationV1: true as const }),
         ...(summary?.taskUserRetry && { taskUserRetry: true as const }),
+        ...(summary?.taskProfileChildren && { taskProfileChildren: true as const }),
+        ...(summary?.taskProfilePolicy && { taskProfilePolicy: summary.taskProfilePolicy }),
         ...(summary?.mcpServers && { mcpServers: summary.mcpServers }),
         ...(summary?.usage && { usage: summary.usage }),
         ...(summary?.terminalPolicy && { terminalPolicy: { ...summary.terminalPolicy } }),

@@ -29,7 +29,7 @@ import { DiffBlock, PlainCodeBlock } from "./Code";
 import { ReferenceChips } from "./References";
 import { Badge, Button, type ButtonVariant, seriesColor, seriesInk, TaskCard, type Tone } from "./kit";
 import { ParentPausedSubtaskCard, parentPausedCompletion } from "./limits/ParentPausedCard";
-import { SubtaskRetryControl } from "./SubtaskRetry";
+import { SubtaskApprovalLink, SubtaskRetryControl } from "./SubtaskRetry";
 import { PausedSubtaskCard } from "./limits/PausedCard";
 
 type Look = { label: string; tone: Tone; ring: Tone; foot: boolean };
@@ -804,6 +804,7 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
       </If>
 
       <SubtaskRetryControl store={store} parent={controlParent} subtask={props.item} />
+      <SubtaskApprovalLink store={store} parent={controlParent} subtask={props.item} />
 
       <If when={acts().length > 0 || props.item().tests}>
         <View ref={actsRow.ref} onLayout={actsRow.onLayout} class="flex-row items-center gap-2">

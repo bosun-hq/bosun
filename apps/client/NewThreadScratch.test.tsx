@@ -175,3 +175,50 @@ test("a machine that stops advertising scratch threads after the choice sends no
   await app.waitFor("id:project-picker");
   expect(app.shows("id:project:none")).toBe(false);
 });
+
+test("desktop scratch creation sends the DSH profile only after consent", async () => {
+  const app = await start({ dsh: "1" });
+  await app.press("id:location-pill");
+  await app.waitFor("id:project-picker");
+  await app.press("id:project:none");
+  await app.press("id:runtime-pill");
+  await app.press("id:model-runtime:DSH");
+  await app.press("id:model-option:dsh-1");
+  await app.type("id:new-thread-input", "profile scratch task");
+  await app.press("id:start-project-thread");
+  await app.waitFor("id:new-thread-profile-consent");
+  expect(text(app)).not.toContain('"profile":"dsh_native_default"');
+  await app.compose("id:new-thread-input", "ni");
+  await app.press("id:new-thread-profile-confirm");
+  expect(app.shows("id:new-thread-profile-consent")).toBe(true);
+  expect(text(app)).not.toContain('"profile":"dsh_native_default"');
+  await app.compose("id:new-thread-input", "");
+  await app.press("id:new-thread-profile-confirm");
+  await app.waitFor("id:new-thread-view", { state: "gone" });
+  const route = app.texts().find(line => line.startsWith('{"machineId"'));
+  expect(JSON.parse(route ?? "{}")).toMatchObject({
+    machineId: "mini", projectId: null, runtime: "dsh", model: "dsh-1",
+    profile: "dsh_native_default", text: "profile scratch task",
+  });
+});
+
+for (const change of ["project", "machine", "runtime"] as const) {
+  test(`DSH consent closes when its ${change} changes before confirmation`, async () => {
+    const app = await start({ dsh: "1", change, ...(change === "project" && { projects: "1" }) });
+    if (change !== "project") {
+      await app.press("id:location-pill");
+      await app.waitFor("id:project-picker");
+      await app.press("id:project:none");
+    }
+    await app.press("id:runtime-pill");
+    await app.press("id:model-runtime:DSH");
+    await app.press("id:model-option:dsh-1");
+    await app.type("id:new-thread-input", "profile task");
+    await app.press("id:start-project-thread");
+    await app.waitFor("id:new-thread-profile-consent");
+    await app.keyboard.press("alt+v");
+    await app.waitFor("id:new-thread-profile-consent", { state: "gone" });
+    expect(app.value("id:new-thread-input")).toBe("profile task");
+    expect(text(app)).not.toContain('"runtime":"dsh"');
+  });
+}

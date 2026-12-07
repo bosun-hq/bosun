@@ -16,7 +16,8 @@ import { sendBlockedHint } from "../media/model";
 import { ChoiceSheet } from "./ChoiceSheet";
 import { denied, pendingFromPicked } from "./composerModel";
 import type { MobileEnv } from "./env";
-import { MIcon, NavHeader, TOUCH } from "./kit";
+import { MIcon, NavHeader, PillButton, TOUCH } from "./kit";
+import { Consequences, SheetFrame } from "./settings/parts";
 import { runtimeShort } from "./newThreadModel";
 import { newThreadSession } from "./newThreadSession";
 import { presentProjectSheet } from "./ProjectSheet";
@@ -78,6 +79,10 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
           const send = () => {
             menu.setComposing(false);
             const started = session.submit((id) => nav.stack.replace({ kind: "thread", id }));
+            if (started) nav.stack.replace({ kind: "thread", id: started.id });
+          };
+          const confirmConsent = () => {
+            const started = session.confirmConsent();
             if (started) nav.stack.replace({ kind: "thread", id: started.id });
           };
           let input: InputRef | undefined;
@@ -240,6 +245,22 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                 onSelect={(id) => session.requestedMode.set(id as PermissionMode | null)} onClose={() => modeOpen.set(false)} />
               <ChoiceSheet variant="card" open={attachOpen()} title="添加附件" choices={attachChoices()} selected={null}
                 onSelect={chooseAttach} onClose={() => attachOpen.set(false)} />
+              {/* 使用 DSH: shown every time before a DSH thread is created; cancel sends nothing. */}
+              <If when={session.consent()}>
+                {(open) => (
+                  <SheetFrame open title={open().sheet.title} onClose={() => session.consent.set(null)} testID="new-thread-profile-consent">
+                    <View class="gap-3">
+                      <Text class="text-[15px] leading-[22px] text-body">{open().sheet.intro}</Text>
+                      <Consequences lines={open().sheet.lines} />
+                      <Text class="text-[13px] leading-[18px] text-description">{open().sheet.footer}</Text>
+                      <View class="gap-2 pt-1">
+                        <PillButton label={open().sheet.confirm} testID="new-thread-profile-confirm" variant="primary" onPress={confirmConsent} />
+                        <PillButton label={open().sheet.cancel} testID="new-thread-profile-cancel" onPress={() => session.consent.set(null)} />
+                      </View>
+                    </View>
+                  </SheetFrame>
+                )}
+              </If>
             </>
           );
         }}

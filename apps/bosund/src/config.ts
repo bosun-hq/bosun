@@ -66,6 +66,11 @@ export interface BosunConfig {
   maxActiveChildren?: number;
   queueLimit?: number;
   allowChildSpawn?: boolean;
+  /**
+   * Native execution profiles this machine executes: `true`, `false` or a list of profile ids. Absent means every
+   * implemented profile. Read at startup only; an unreadable value disables every profile.
+   */
+  nativeProfiles?: boolean | string[];
 }
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";

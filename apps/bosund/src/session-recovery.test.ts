@@ -359,7 +359,9 @@ test("signed switch validates the closed body, role, target catalog and old epoc
   expect(await t.client.call({ ...cmd, model: "model-one" })).toMatchObject({ reason: "unsupported_target" });
   expect(await t.client.call({ ...cmd, fast: true })).toMatchObject({ reason: "unsupported_target" });
   expect(await t.client.call({ ...cmd, runtime: "unrecognized" })).toMatchObject({ reason: "unsupported_target" });
-  expect(await t.client.call({ ...cmd, runtime: "dsh" })).toMatchObject({ reason: "runtime_unavailable" });
+  // DSH needs its signed profile before availability is considered.
+  expect(await t.client.call({ ...cmd, runtime: "dsh" })).toMatchObject({ reason: "unsupported_target" });
+  expect(await t.client.call({ ...cmd, runtime: "dsh", profile: "dsh_native_default" })).toMatchObject({ reason: "runtime_unavailable" });
   expect(await t.client.call({ ...cmd, runtime: "codex" })).toMatchObject({ reason: "same_runtime" });
   expect(await t.client.call({ ...cmd, expectedRuntimeEpoch: 1 })).toMatchObject({ reason: "stale_runtime" });
   expect(await t.client.call({ ...cmd, thread: "thr_unknown" })).toMatchObject({ reason: "unknown_thread" });

@@ -8,10 +8,18 @@ import type { Machine } from "../src/data/types";
 import { FirstRun, healthyMachine } from "./firstRun";
 
 const scratch: Machine = { ...healthyMachine, scratchThreads: true };
+if (host.params.dsh) {
+  scratch.runtimes = [...(scratch.runtimes ?? []), {
+    id: "dsh", version: "fixture", login: "logged_in", accountCount: 1, limits: [],
+    profiles: ["dsh_native_default"], models: [{ id: "dsh-1", label: "DSH 1", default: true }],
+  }];
+}
 const kind = String(host.params.machines ?? "scratch");
 const machines = kind === "plain" ? [healthyMachine] : kind === "two" ? [healthyMachine, { ...scratch, id: "dev", name: "dev-vm" }] : [scratch];
 const projects: Project[] = host.params.projects
-  ? [{ id: "prj_pay", machineId: "mini", name: "pay-gateway", remote: null, branch: null, runtimes: ["Claude Code", "Codex"], lastUsedAt: 1 }]
+  ? [{ id: "prj_pay", machineId: "mini", name: "pay-gateway", remote: null, branch: null, runtimes: ["Claude Code", "Codex", ...(host.params.dsh ? ["DSH" as const] : [])], lastUsedAt: 1 }]
   : [];
 
-mount(() => <FirstRun machines={machines} projects={projects} refuse={!!host.params.refuse} />);
+const change = host.params.change;
+mount(() => <FirstRun machines={machines} projects={projects} refuse={!!host.params.refuse}
+  {...((change === "project" || change === "machine" || change === "runtime") && { profileChange: change })} />);

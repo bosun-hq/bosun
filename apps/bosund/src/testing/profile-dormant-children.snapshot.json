@@ -1,0 +1,1029 @@
+{
+  "cards": [
+    {
+      "attempt": "<task1>.a2",
+      "breaker": {
+        "chain": "<opaque1>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr1>",
+      "contextSent": {
+        "attachments": [],
+        "parentHistory": false,
+        "refs": [],
+        "text": "Local DSH task"
+      },
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "result": {
+        "summary": "finished Local DSH task"
+      },
+      "state": "done",
+      "supersedes": "<task1>.a1",
+      "target": {
+        "machine": "<machine>",
+        "project": "prj_test",
+        "runtime": "dsh"
+      },
+      "task": "<task1>",
+      "title": "Local DSH task"
+    },
+    {
+      "attempt": "<task2>.a1",
+      "breaker": {
+        "chain": "<opaque2>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr2>",
+      "contextSent": {
+        "attachments": [],
+        "parentHistory": false,
+        "refs": [],
+        "text": "Dependent DSH task\n\n[result of <task1> from <machine> · dsh]\nfinished Local DSH task"
+      },
+      "dependsOn": [
+        "<task1>"
+      ],
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "result": {
+        "summary": "finished Dependent DSH task"
+      },
+      "state": "done",
+      "target": {
+        "machine": "<machine>",
+        "project": "prj_test",
+        "runtime": "dsh"
+      },
+      "task": "<task2>",
+      "title": "Dependent DSH task"
+    },
+    {
+      "attempt": "<task3>.a2",
+      "breaker": {
+        "chain": "<opaque3>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr3>",
+      "contextSent": {
+        "attachments": [],
+        "parentHistory": false,
+        "refs": [],
+        "text": "Retried DSH task"
+      },
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "result": {
+        "summary": "finished Retried DSH task"
+      },
+      "state": "done",
+      "target": {
+        "machine": "<machine>",
+        "project": "prj_test",
+        "runtime": "dsh"
+      },
+      "task": "<task3>",
+      "title": "Retried DSH task"
+    },
+    {
+      "attempt": "<task4>.a1",
+      "breaker": {
+        "chain": "<opaque4>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr4>",
+      "contextSent": {
+        "attachments": [],
+        "parentHistory": false,
+        "refs": [],
+        "text": "Remote DSH task"
+      },
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "result": {
+        "summary": "finished Remote DSH task"
+      },
+      "state": "done",
+      "target": {
+        "machine": "<peer>",
+        "project": "prj_peer",
+        "runtime": "dsh"
+      },
+      "task": "<task4>",
+      "title": "Remote DSH task"
+    }
+  ],
+  "childStarts": [
+    {
+      "runtime": "dsh",
+      "text": "Local DSH task"
+    },
+    {
+      "runtime": "dsh",
+      "text": "Local DSH task"
+    },
+    {
+      "runtime": "dsh",
+      "text": "Dependent DSH task\n\n[result of <task1> from <machine> · dsh]\nfinished Local DSH task"
+    },
+    {
+      "runtime": "dsh",
+      "text": "Retried DSH task"
+    },
+    {
+      "runtime": "dsh",
+      "text": "Retried DSH task"
+    },
+    {
+      "runtime": "dsh",
+      "text": "Remote DSH task"
+    }
+  ],
+  "localChildren": [
+    {
+      "machine": "<machine>",
+      "mode": "approval_required",
+      "parent": {
+        "attempt": "<task1>.a1",
+        "run": "<run1>",
+        "task": "<task1>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_test",
+        "path": "<dir>"
+      },
+      "runtime": "dsh",
+      "title": "Local DSH task"
+    },
+    {
+      "machine": "<machine>",
+      "mode": "approval_required",
+      "model": "dsh-model",
+      "parent": {
+        "attempt": "<task1>.a2",
+        "run": "<run1>",
+        "task": "<task1>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_test",
+        "path": "<dir>"
+      },
+      "runtime": "dsh",
+      "title": "Local DSH task"
+    },
+    {
+      "machine": "<machine>",
+      "mode": "approval_required",
+      "parent": {
+        "attempt": "<task2>.a1",
+        "run": "<run1>",
+        "task": "<task2>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_test",
+        "path": "<dir>"
+      },
+      "runtime": "dsh",
+      "title": "Dependent DSH task"
+    },
+    {
+      "machine": "<machine>",
+      "mode": "approval_required",
+      "parent": {
+        "attempt": "<task3>.a1",
+        "run": "<run1>",
+        "task": "<task3>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_test",
+        "path": "<dir>"
+      },
+      "runtime": "dsh",
+      "title": "Retried DSH task"
+    },
+    {
+      "machine": "<machine>",
+      "mode": "approval_required",
+      "parent": {
+        "attempt": "<task3>.a2",
+        "run": "<run1>",
+        "task": "<task3>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_test",
+        "path": "<dir>"
+      },
+      "runtime": "dsh",
+      "title": "Retried DSH task"
+    }
+  ],
+  "localTargets": [
+    {
+      "attempt": "<task1>.a1",
+      "childThread": "<thr5>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task1>.a1",
+        "destroyed": true,
+        "failure": {
+          "class": "provider_error",
+          "message": "synthetic child failure",
+          "retryable": false
+        },
+        "state": "failed",
+        "task": "<task1>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run2>",
+      "runtimeGen": "<opaque5>",
+      "spawnDigest": "<opaque6>",
+      "startClaim": "<opaque7>",
+      "startHandoff": true,
+      "state": "failed",
+      "task": "<task1>",
+      "terminalAt": "<time>"
+    },
+    {
+      "attempt": "<task1>.a2",
+      "childThread": "<thr1>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task1>.a2",
+        "result": "finished Local DSH task",
+        "state": "done",
+        "task": "<task1>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run3>",
+      "runtimeGen": "<opaque8>",
+      "spawnDigest": "<opaque9>",
+      "startClaim": "<opaque10>",
+      "startHandoff": true,
+      "state": "done",
+      "task": "<task1>",
+      "terminalAt": "<time>"
+    },
+    {
+      "attempt": "<task2>.a1",
+      "childThread": "<thr2>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task2>.a1",
+        "result": "finished Dependent DSH task",
+        "state": "done",
+        "task": "<task2>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run4>",
+      "runtimeGen": "<opaque11>",
+      "spawnDigest": "<opaque12>",
+      "startClaim": "<opaque13>",
+      "startHandoff": true,
+      "state": "done",
+      "task": "<task2>",
+      "terminalAt": "<time>"
+    },
+    {
+      "attempt": "<task3>.a1",
+      "childThread": "<thr6>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task3>.a1",
+        "destroyed": true,
+        "failure": {
+          "class": "provider_error",
+          "message": "synthetic child failure",
+          "retryable": false
+        },
+        "state": "failed",
+        "task": "<task3>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run5>",
+      "runtimeGen": "<opaque14>",
+      "spawnDigest": "<opaque15>",
+      "startClaim": "<opaque16>",
+      "startHandoff": true,
+      "state": "failed",
+      "task": "<task3>",
+      "terminalAt": "<time>"
+    },
+    {
+      "attempt": "<task3>.a2",
+      "childThread": "<thr3>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task3>.a2",
+        "result": "finished Retried DSH task",
+        "state": "done",
+        "task": "<task3>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run6>",
+      "runtimeGen": "<opaque17>",
+      "spawnDigest": "<opaque18>",
+      "startClaim": "<opaque19>",
+      "startHandoff": true,
+      "state": "done",
+      "task": "<task3>",
+      "terminalAt": "<time>"
+    }
+  ],
+  "parents": [
+    {
+      "activeState": "running",
+      "attempt": "<task1>.a1",
+      "breaker": {
+        "chain": "<opaque1>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr5>",
+      "current": false,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "deliverySession": {
+          "account": null,
+          "native": "native_1_<parent>",
+          "runtimeEpoch": 0,
+          "state": null
+        },
+        "dependencies": [],
+        "includeResults": false,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "orchestrationVersion": 1,
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "text": "Local DSH task"
+        },
+        "number": 1,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "failed",
+        "destroyed": true,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task1>.a1",
+        "destroyed": true,
+        "failure": {
+          "class": "provider_error",
+          "message": "synthetic child failure",
+          "retryable": false
+        },
+        "state": "failed",
+        "task": "<task1>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Local DSH task",
+      "spawnCommand": "<cmd1>",
+      "state": "failed",
+      "target": "<machine>",
+      "task": "<task1>"
+    },
+    {
+      "activeState": "running",
+      "attempt": "<task2>.a1",
+      "breaker": {
+        "chain": "<opaque2>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr2>",
+      "current": true,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "deliverySession": {
+          "account": null,
+          "native": "native_1_<parent>",
+          "runtimeEpoch": 0,
+          "state": null
+        },
+        "dependencies": [
+          "<task1>"
+        ],
+        "includeResults": true,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "orchestrationVersion": 1,
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "text": "Dependent DSH task"
+        },
+        "number": 1,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [
+        {
+          "attempt": "<task1>.a2",
+          "resultDigest": "<opaque21>",
+          "task": "<task1>"
+        }
+      ],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task2>.a1",
+        "result": "finished Dependent DSH task",
+        "state": "done",
+        "task": "<task2>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Dependent DSH task\n\n[result of <task1> from <machine> · dsh]\nfinished Local DSH task",
+      "spawnCommand": "<cmd2>",
+      "state": "done",
+      "target": "<machine>",
+      "task": "<task2>"
+    },
+    {
+      "activeState": "running",
+      "attempt": "<task1>.a2",
+      "breaker": {
+        "chain": "<opaque1>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr1>",
+      "current": true,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "dependencies": [],
+        "includeResults": false,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "model": "dsh-model",
+          "orchestrationVersion": 1,
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "text": "Local DSH task"
+        },
+        "number": 2,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task1>.a2",
+        "result": "finished Local DSH task",
+        "state": "done",
+        "task": "<task1>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Local DSH task",
+      "spawnCommand": "<cmd3>",
+      "state": "done",
+      "supersedes": "<task1>.a1",
+      "target": "<machine>",
+      "task": "<task1>",
+      "userRetry": {
+        "from": "<task1>.a1"
+      }
+    },
+    {
+      "activeState": "running",
+      "attempt": "<task3>.a1",
+      "breaker": {
+        "chain": "<opaque3>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr6>",
+      "current": false,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "deliverySession": {
+          "account": null,
+          "native": "native_1_<parent>",
+          "runtimeEpoch": 0,
+          "state": null
+        },
+        "dependencies": [],
+        "includeResults": false,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "orchestrationVersion": 1,
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "text": "Retried DSH task"
+        },
+        "number": 1,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "failed",
+        "destroyed": true,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task3>.a1",
+        "destroyed": true,
+        "failure": {
+          "class": "provider_error",
+          "message": "synthetic child failure",
+          "retryable": false
+        },
+        "state": "failed",
+        "task": "<task3>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Retried DSH task",
+      "spawnCommand": "<cmd4>",
+      "state": "failed",
+      "target": "<machine>",
+      "task": "<task3>"
+    },
+    {
+      "activeState": "running",
+      "attempt": "<task3>.a2",
+      "breaker": {
+        "chain": "<opaque3>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr3>",
+      "current": true,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "deliverySession": {
+          "account": null,
+          "native": "native_1_<parent>",
+          "runtimeEpoch": 0,
+          "state": null
+        },
+        "dependencies": [],
+        "includeResults": false,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "orchestrationVersion": 1,
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "text": "Retried DSH task"
+        },
+        "number": 2,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task3>.a2",
+        "result": "finished Retried DSH task",
+        "state": "done",
+        "task": "<task3>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Retried DSH task",
+      "spawnCommand": "<cmd5>",
+      "state": "done",
+      "target": "<machine>",
+      "task": "<task3>"
+    },
+    {
+      "activeState": "running",
+      "attempt": "<task4>.a1",
+      "breaker": {
+        "chain": "<opaque4>",
+        "failedStarts": 0,
+        "state": "closed"
+      },
+      "childThread": "<thr4>",
+      "current": true,
+      "delegation": {
+        "callerMode": "full_access",
+        "deliveryRun": "<run1>",
+        "deliverySession": {
+          "account": null,
+          "native": "native_1_<parent>",
+          "runtimeEpoch": 0,
+          "state": null
+        },
+        "dependencies": [],
+        "includeResults": false,
+        "input": {
+          "attachments": [],
+          "mode": "full_access",
+          "orchestrationVersion": 1,
+          "project": "prj_peer",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<peer>",
+          "text": "Remote DSH task"
+        },
+        "number": 1,
+        "runtimeGen": "<opaque20>"
+      },
+      "dependencyAttempts": [],
+      "effectiveMode": "full_access",
+      "isolation": "shared",
+      "lifecycle": {
+        "attemptState": "done",
+        "destroyed": false,
+        "ended": true,
+        "settled": true
+      },
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task4>.a1",
+        "result": "finished Remote DSH task",
+        "state": "done",
+        "task": "<task4>"
+      },
+      "parentRun": "<run1>",
+      "parentThread": "<parent>",
+      "proof": "target_ack",
+      "sentText": "Remote DSH task",
+      "spawnCommand": "<cmd6>",
+      "state": "done",
+      "target": "<peer>",
+      "task": "<task4>"
+    }
+  ],
+  "peerChildren": [
+    {
+      "machine": "<peer>",
+      "mode": "approval_required",
+      "parent": {
+        "attempt": "<task4>.a1",
+        "run": "<run1>",
+        "task": "<task4>",
+        "thread": "<parent>"
+      },
+      "project": {
+        "id": "prj_peer",
+        "path": "<dir>/peer-project"
+      },
+      "runtime": "dsh",
+      "title": "Remote DSH task"
+    }
+  ],
+  "peerSchema": {
+    "objects": [
+      "index approval_exact_machine_action: CREATE INDEX approval_exact_machine_action ON approval_exact_machine_rules(action_key)",
+      "index command_ledger_result: CREATE INDEX command_ledger_result ON command_ledger (result_id)",
+      "index command_progress_thread: CREATE INDEX command_progress_thread ON command_progress (thread)",
+      "index items_kind_status: CREATE INDEX items_kind_status ON items (thread, kind, status)",
+      "index items_run: CREATE INDEX items_run ON items (thread, run, kind, status)",
+      "index mcp_authorization_server_tool: CREATE INDEX mcp_authorization_server_tool ON mcp_authorization(server, tool, kind)",
+      "index mcp_authorization_setting: CREATE UNIQUE INDEX mcp_authorization_setting ON mcp_authorization(server, tool, kind) WHERE kind IN ('setting', 'classification')",
+      "index subtask_parent_current: CREATE UNIQUE INDEX subtask_parent_current ON subtask_parent (task) WHERE current = 1",
+      "index subtask_peer_messages_inbox: CREATE INDEX subtask_peer_messages_inbox ON subtask_peer_messages (to_task, to_attempt, created_at, id)",
+      "index subtask_peer_messages_pending: CREATE INDEX subtask_peer_messages_pending ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL",
+      "table approval_exact_machine_rules: CREATE TABLE approval_exact_machine_rules ( id TEXT PRIMARY KEY, action_key TEXT NOT NULL, session_key TEXT, scope TEXT NOT NULL, proof TEXT NOT NULL, authorization TEXT NOT NULL, context TEXT ) STRICT",
+      "table approval_policy_rules: CREATE TABLE approval_policy_rules ( id TEXT PRIMARY KEY, project TEXT, thread TEXT, rule TEXT NOT NULL, authorization TEXT NOT NULL, binding TEXT ) STRICT",
+      "table bosun_machine_label: CREATE TABLE bosun_machine_label ( account TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (account, machine) ) STRICT",
+      "table bosun_runtime_billing: CREATE TABLE bosun_runtime_billing ( account TEXT NOT NULL, machine TEXT NOT NULL, runtime TEXT NOT NULL CHECK (runtime IN ('claude', 'codex')), mode TEXT NOT NULL CHECK (mode IN ('subscription', 'api_key')), revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991), PRIMARY KEY (account, machine, runtime) ) STRICT",
+      "table command_frames: CREATE TABLE command_frames ( sender TEXT NOT NULL, request TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, text TEXT NOT NULL, bytes INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (sender, request, seq) ) STRICT",
+      "table command_ledger: CREATE TABLE command_ledger ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL, result_id TEXT, result TEXT, result_queued INTEGER NOT NULL DEFAULT 0, processed_at INTEGER NOT NULL, thread TEXT, PRIMARY KEY (sender, id) ) STRICT",
+      "table command_payloads: CREATE TABLE command_payloads ( sender TEXT NOT NULL, request TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (sender, request) ) STRICT",
+      "table command_progress: CREATE TABLE command_progress ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, thread TEXT NOT NULL, progress TEXT NOT NULL, started_at INTEGER NOT NULL, PRIMARY KEY (sender, id) ) STRICT",
+      "table device_list: CREATE TABLE device_list (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
+      "table grant_outbox: CREATE TABLE grant_outbox ( scope TEXT NOT NULL, key TEXT NOT NULL, recipient TEXT NOT NULL, envelope TEXT NOT NULL, stored INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, key, recipient) ) STRICT",
+      "table identity_state: CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT",
+      "table isolated_workspaces: CREATE TABLE isolated_workspaces (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT",
+      "table items: CREATE TABLE items ( thread TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, run TEXT, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (thread, item) ) STRICT",
+      "table limit_runtime: CREATE TABLE limit_runtime ( thread TEXT PRIMARY KEY, state TEXT NOT NULL ) STRICT",
+      "table mcp_authorization: CREATE TABLE mcp_authorization ( id TEXT PRIMARY KEY, server TEXT NOT NULL, tool TEXT NOT NULL, kind TEXT NOT NULL, evidence TEXT NOT NULL )",
+      "table native_history_thread_binding: CREATE TABLE native_history_thread_binding ( staged_thread TEXT PRIMARY KEY, account_key TEXT NOT NULL, nonce TEXT NOT NULL, writer_epoch INTEGER NOT NULL DEFAULT 0 ) STRICT, WITHOUT ROWID",
+      "table native_sessions: CREATE TABLE native_sessions ( thread TEXT NOT NULL, runtime TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (thread, runtime) ) STRICT",
+      "table pair_invitations: CREATE TABLE pair_invitations (id TEXT PRIMARY KEY NOT NULL) STRICT",
+      "table progress_aliases: CREATE TABLE progress_aliases ( thread TEXT NOT NULL, alias TEXT NOT NULL, item TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (thread, alias), UNIQUE (thread, item, role) ) STRICT",
+      "table records: CREATE TABLE records ( thread TEXT NOT NULL REFERENCES threads(thread), epoch INTEGER NOT NULL CHECK (epoch >= 0), seq INTEGER NOT NULL CHECK (seq >= 1), payload BLOB NOT NULL, appended_at INTEGER NOT NULL, PRIMARY KEY (thread, epoch, seq) ) STRICT, WITHOUT ROWID",
+      "table ref_task_attempts: CREATE TABLE ref_task_attempts ( task TEXT PRIMARY KEY, attempt TEXT NOT NULL, parent TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL, not_after INTEGER NOT NULL , reason TEXT) STRICT",
+      "table ref_task_grants: CREATE TABLE ref_task_grants ( task TEXT NOT NULL, attempt TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY (task, attempt, source, ref) ) STRICT",
+      "table ref_task_outbox: CREATE TABLE ref_task_outbox ( id TEXT PRIMARY KEY, task TEXT NOT NULL, attempt TEXT NOT NULL, envelope TEXT NOT NULL, not_after INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table runtime_handoff: CREATE TABLE runtime_handoff ( thread TEXT PRIMARY KEY, handoff TEXT NOT NULL ) STRICT",
+      "table s3_delete_outbox: CREATE TABLE s3_delete_outbox ( storage_id TEXT NOT NULL, file_key TEXT NOT NULL DEFAULT '', blob TEXT NOT NULL DEFAULT '', object_key TEXT, thread TEXT NOT NULL, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (storage_id, file_key, blob) ) STRICT",
+      "table scratch_removal: CREATE TABLE scratch_removal ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table session_replacement: CREATE TABLE session_replacement ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table subtask_card_record: CREATE TABLE subtask_card_record ( id INTEGER PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_command: CREATE TABLE subtask_command ( sender TEXT NOT NULL, command TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (sender, command) ) STRICT",
+      "table subtask_effect: CREATE TABLE subtask_effect ( id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL ) STRICT",
+      "table subtask_heartbeat_clock: CREATE TABLE subtask_heartbeat_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), at INTEGER NOT NULL ) STRICT",
+      "table subtask_heartbeat_key: CREATE TABLE subtask_heartbeat_key ( attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL, list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table subtask_parent: CREATE TABLE subtask_parent ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, current INTEGER NOT NULL, body TEXT NOT NULL ) STRICT",
+      "table subtask_peer_messages: CREATE TABLE subtask_peer_messages ( id TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, from_task TEXT NOT NULL, from_attempt TEXT NOT NULL, to_task TEXT NOT NULL, to_attempt TEXT NOT NULL, body TEXT NOT NULL, body_bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER, read_at INTEGER ) STRICT",
+      "table subtask_policy: CREATE TABLE subtask_policy ( source TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_policy_caps: CREATE TABLE subtask_policy_caps ( slot INTEGER PRIMARY KEY CHECK (slot = 1), account_cap TEXT, local_cap TEXT ) STRICT",
+      "table subtask_policy_state: CREATE TABLE subtask_policy_state ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision INTEGER NOT NULL, inbox TEXT ) STRICT",
+      "table subtask_queue_clock: CREATE TABLE subtask_queue_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sequence INTEGER NOT NULL ) STRICT",
+      "table subtask_reference: CREATE TABLE subtask_reference ( attempt TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt, ref) ) STRICT",
+      "table subtask_result_claim: CREATE TABLE subtask_result_claim ( attempt TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, parent_run TEXT NOT NULL, runtime_gen TEXT NOT NULL, source TEXT NOT NULL , state TEXT NOT NULL DEFAULT 'uncertain', receipt TEXT, digest TEXT, prior_refusal INTEGER NOT NULL DEFAULT 0) STRICT",
+      "table subtask_target: CREATE TABLE subtask_target ( attempt TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_task_counter: CREATE TABLE subtask_task_counter ( task TEXT PRIMARY KEY, user_retries INTEGER NOT NULL CHECK (user_retries BETWEEN 0 AND 3) ) STRICT",
+      "table subtask_tombstone: CREATE TABLE subtask_tombstone ( parent TEXT NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (parent, attempt) ) STRICT",
+      "table subtask_user_retry: CREATE TABLE subtask_user_retry ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, from_attempt TEXT NOT NULL UNIQUE, command TEXT NOT NULL, ceiling TEXT NOT NULL, action TEXT NOT NULL, model_source TEXT NOT NULL CHECK (model_source IN ('sent', 'default')), spawn TEXT NOT NULL, digest TEXT NOT NULL, sender TEXT NOT NULL, signed_id TEXT NOT NULL, at INTEGER NOT NULL ) STRICT",
+      "table subtask_user_retry_fence: CREATE TABLE subtask_user_retry_fence (attempt TEXT PRIMARY KEY) STRICT",
+      "table t3_publication: CREATE TABLE t3_publication ( staged_thread TEXT PRIMARY KEY, writer_thread TEXT UNIQUE, through_seq INTEGER NOT NULL, published_seq INTEGER NOT NULL DEFAULT 0, writer_seq INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table t3_publication_blobs: CREATE TABLE t3_publication_blobs ( staged_thread TEXT NOT NULL, attachment TEXT NOT NULL, source_path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, blob TEXT, file_key TEXT, ciphertext BLOB, blob_scope TEXT, PRIMARY KEY (staged_thread, attachment) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_items: CREATE TABLE t3_publication_items ( staged_thread TEXT NOT NULL, item TEXT NOT NULL, body_hash TEXT NOT NULL, PRIMARY KEY (staged_thread, item) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_records: CREATE TABLE t3_publication_records ( staged_thread TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (staged_thread, seq) ) STRICT, WITHOUT ROWID",
+      "table thread_creation_modes: CREATE TABLE thread_creation_modes ( thread TEXT PRIMARY KEY, mode TEXT NOT NULL ) STRICT",
+      "table thread_delete_dependency: CREATE TABLE thread_delete_dependency ( parent TEXT NOT NULL, child TEXT NOT NULL, PRIMARY KEY (parent, child) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_fence: CREATE TABLE thread_delete_fence ( thread TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES thread_delete_journal(root), ordinal INTEGER NOT NULL, nonce TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, marker TEXT, service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2), local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1)), UNIQUE (root, ordinal) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_journal: CREATE TABLE thread_delete_journal ( account TEXT NOT NULL, writer TEXT NOT NULL, root TEXT NOT NULL UNIQUE, generation INTEGER PRIMARY KEY, request_digest TEXT NOT NULL, CHECK (generation > 0) ) STRICT",
+      "table thread_delete_source: CREATE TABLE thread_delete_source ( account TEXT NOT NULL, writer TEXT NOT NULL, staged TEXT NOT NULL, PRIMARY KEY (account, writer, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_stage: CREATE TABLE thread_delete_stage ( thread TEXT NOT NULL REFERENCES thread_delete_fence(thread), staged TEXT NOT NULL, PRIMARY KEY (thread, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_workspace: CREATE TABLE thread_delete_workspace ( thread TEXT PRIMARY KEY REFERENCES thread_delete_fence(thread), lifecycle TEXT NOT NULL ) STRICT, WITHOUT ROWID",
+      "table thread_import_continuation: CREATE TABLE thread_import_continuation ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_key_checkpoint: CREATE TABLE thread_key_checkpoint ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_keys: CREATE TABLE thread_keys ( thread TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, material TEXT NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_prepare: CREATE TABLE thread_prepare ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_settings: CREATE TABLE thread_settings ( thread TEXT PRIMARY KEY, creation TEXT NOT NULL, settings TEXT NOT NULL ) STRICT",
+      "table thread_state: CREATE TABLE thread_state ( thread TEXT PRIMARY KEY, runtime TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, scratch TEXT, model TEXT, mode TEXT NOT NULL, native_thread TEXT, uplink_epoch INTEGER NOT NULL DEFAULT 0, uplink_seq INTEGER NOT NULL DEFAULT 0, diverged INTEGER NOT NULL DEFAULT 0, uplink_blocked TEXT, created_at INTEGER NOT NULL ) STRICT",
+      "table threads: CREATE TABLE threads ( thread TEXT PRIMARY KEY, created_at INTEGER NOT NULL ) STRICT",
+      "table workspace_cleanup: CREATE TABLE workspace_cleanup (owner TEXT PRIMARY KEY, after TEXT NOT NULL) STRICT",
+      "table writer_key_origin: CREATE TABLE writer_key_origin ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, parent TEXT, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_key_revocation: CREATE TABLE writer_key_revocation ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_rotation: CREATE TABLE writer_rotation ( thread TEXT PRIMARY KEY, previous_key TEXT NOT NULL, revocation INTEGER NOT NULL, material TEXT NOT NULL, checkpoint INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "trigger thread_delete_fence_record: CREATE TRIGGER thread_delete_fence_record BEFORE INSERT ON records WHEN EXISTS (SELECT 1 FROM thread_delete_fence WHERE thread = NEW.thread) BEGIN SELECT RAISE(ABORT, 'thread deletion fence'); END"
+    ],
+    "version": 1
+  },
+  "peerTargets": [
+    {
+      "attempt": "<task4>.a1",
+      "childThread": "<thr4>",
+      "effectiveMode": "approval_required",
+      "grantedRefs": [],
+      "orchestrationVersion": 1,
+      "outcome": {
+        "attempt": "<task4>.a1",
+        "result": "finished Remote DSH task",
+        "state": "done",
+        "task": "<task4>"
+      },
+      "parent": "<machine>",
+      "parentThread": "<parent>",
+      "run": "<run7>",
+      "runtimeGen": "<opaque22>",
+      "spawnDigest": "<opaque23>",
+      "startClaim": "<opaque24>",
+      "startHandoff": true,
+      "state": "done",
+      "task": "<task4>",
+      "terminalAt": "<time>"
+    }
+  ],
+  "retryOffered": {
+    "action": {
+      "attachments": [],
+      "base": null,
+      "dependencies": [],
+      "from": "<task1>.a1",
+      "includeResults": false,
+      "model": "dsh-model",
+      "modelSource": "default",
+      "orchestrationVersion": 1,
+      "peers": [],
+      "project": "prj_test",
+      "refs": [],
+      "returns": null,
+      "runtime": "dsh",
+      "target": "<machine>",
+      "task": "<task1>",
+      "text": "<opaque25>",
+      "thread": "<parent>",
+      "v": 1,
+      "workspace": "shared"
+    },
+    "limit": 3,
+    "mode": "full_access",
+    "used": 0
+  },
+  "sourceSchema": {
+    "objects": [
+      "index approval_exact_machine_action: CREATE INDEX approval_exact_machine_action ON approval_exact_machine_rules(action_key)",
+      "index command_ledger_result: CREATE INDEX command_ledger_result ON command_ledger (result_id)",
+      "index command_progress_thread: CREATE INDEX command_progress_thread ON command_progress (thread)",
+      "index items_kind_status: CREATE INDEX items_kind_status ON items (thread, kind, status)",
+      "index items_run: CREATE INDEX items_run ON items (thread, run, kind, status)",
+      "index mcp_authorization_server_tool: CREATE INDEX mcp_authorization_server_tool ON mcp_authorization(server, tool, kind)",
+      "index mcp_authorization_setting: CREATE UNIQUE INDEX mcp_authorization_setting ON mcp_authorization(server, tool, kind) WHERE kind IN ('setting', 'classification')",
+      "index subtask_parent_current: CREATE UNIQUE INDEX subtask_parent_current ON subtask_parent (task) WHERE current = 1",
+      "index subtask_peer_messages_inbox: CREATE INDEX subtask_peer_messages_inbox ON subtask_peer_messages (to_task, to_attempt, created_at, id)",
+      "index subtask_peer_messages_pending: CREATE INDEX subtask_peer_messages_pending ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL",
+      "table approval_exact_machine_rules: CREATE TABLE approval_exact_machine_rules ( id TEXT PRIMARY KEY, action_key TEXT NOT NULL, session_key TEXT, scope TEXT NOT NULL, proof TEXT NOT NULL, authorization TEXT NOT NULL, context TEXT ) STRICT",
+      "table approval_policy_rules: CREATE TABLE approval_policy_rules ( id TEXT PRIMARY KEY, project TEXT, thread TEXT, rule TEXT NOT NULL, authorization TEXT NOT NULL, binding TEXT ) STRICT",
+      "table bosun_machine_label: CREATE TABLE bosun_machine_label ( account TEXT NOT NULL, machine TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (account, machine) ) STRICT",
+      "table bosun_runtime_billing: CREATE TABLE bosun_runtime_billing ( account TEXT NOT NULL, machine TEXT NOT NULL, runtime TEXT NOT NULL CHECK (runtime IN ('claude', 'codex')), mode TEXT NOT NULL CHECK (mode IN ('subscription', 'api_key')), revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991), PRIMARY KEY (account, machine, runtime) ) STRICT",
+      "table command_frames: CREATE TABLE command_frames ( sender TEXT NOT NULL, request TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, text TEXT NOT NULL, bytes INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (sender, request, seq) ) STRICT",
+      "table command_ledger: CREATE TABLE command_ledger ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL, result_id TEXT, result TEXT, result_queued INTEGER NOT NULL DEFAULT 0, processed_at INTEGER NOT NULL, thread TEXT, PRIMARY KEY (sender, id) ) STRICT",
+      "table command_payloads: CREATE TABLE command_payloads ( sender TEXT NOT NULL, request TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (sender, request) ) STRICT",
+      "table command_progress: CREATE TABLE command_progress ( sender TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, thread TEXT NOT NULL, progress TEXT NOT NULL, started_at INTEGER NOT NULL, PRIMARY KEY (sender, id) ) STRICT",
+      "table device_list: CREATE TABLE device_list (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL) STRICT",
+      "table grant_outbox: CREATE TABLE grant_outbox ( scope TEXT NOT NULL, key TEXT NOT NULL, recipient TEXT NOT NULL, envelope TEXT NOT NULL, stored INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, key, recipient) ) STRICT",
+      "table identity_state: CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT",
+      "table isolated_workspaces: CREATE TABLE isolated_workspaces (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT",
+      "table items: CREATE TABLE items ( thread TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, run TEXT, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (thread, item) ) STRICT",
+      "table limit_runtime: CREATE TABLE limit_runtime ( thread TEXT PRIMARY KEY, state TEXT NOT NULL ) STRICT",
+      "table mcp_authorization: CREATE TABLE mcp_authorization ( id TEXT PRIMARY KEY, server TEXT NOT NULL, tool TEXT NOT NULL, kind TEXT NOT NULL, evidence TEXT NOT NULL )",
+      "table native_history_thread_binding: CREATE TABLE native_history_thread_binding ( staged_thread TEXT PRIMARY KEY, account_key TEXT NOT NULL, nonce TEXT NOT NULL, writer_epoch INTEGER NOT NULL DEFAULT 0 ) STRICT, WITHOUT ROWID",
+      "table native_sessions: CREATE TABLE native_sessions ( thread TEXT NOT NULL, runtime TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (thread, runtime) ) STRICT",
+      "table pair_invitations: CREATE TABLE pair_invitations (id TEXT PRIMARY KEY NOT NULL) STRICT",
+      "table progress_aliases: CREATE TABLE progress_aliases ( thread TEXT NOT NULL, alias TEXT NOT NULL, item TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (thread, alias), UNIQUE (thread, item, role) ) STRICT",
+      "table records: CREATE TABLE records ( thread TEXT NOT NULL REFERENCES threads(thread), epoch INTEGER NOT NULL CHECK (epoch >= 0), seq INTEGER NOT NULL CHECK (seq >= 1), payload BLOB NOT NULL, appended_at INTEGER NOT NULL, PRIMARY KEY (thread, epoch, seq) ) STRICT, WITHOUT ROWID",
+      "table ref_task_attempts: CREATE TABLE ref_task_attempts ( task TEXT PRIMARY KEY, attempt TEXT NOT NULL, parent TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL, not_after INTEGER NOT NULL , reason TEXT) STRICT",
+      "table ref_task_grants: CREATE TABLE ref_task_grants ( task TEXT NOT NULL, attempt TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY (task, attempt, source, ref) ) STRICT",
+      "table ref_task_outbox: CREATE TABLE ref_task_outbox ( id TEXT PRIMARY KEY, task TEXT NOT NULL, attempt TEXT NOT NULL, envelope TEXT NOT NULL, not_after INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table runtime_handoff: CREATE TABLE runtime_handoff ( thread TEXT PRIMARY KEY, handoff TEXT NOT NULL ) STRICT",
+      "table s3_delete_outbox: CREATE TABLE s3_delete_outbox ( storage_id TEXT NOT NULL, file_key TEXT NOT NULL DEFAULT '', blob TEXT NOT NULL DEFAULT '', object_key TEXT, thread TEXT NOT NULL, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (storage_id, file_key, blob) ) STRICT",
+      "table scratch_removal: CREATE TABLE scratch_removal ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table session_replacement: CREATE TABLE session_replacement ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table subtask_card_record: CREATE TABLE subtask_card_record ( id INTEGER PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_command: CREATE TABLE subtask_command ( sender TEXT NOT NULL, command TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (sender, command) ) STRICT",
+      "table subtask_effect: CREATE TABLE subtask_effect ( id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL ) STRICT",
+      "table subtask_heartbeat_clock: CREATE TABLE subtask_heartbeat_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), at INTEGER NOT NULL ) STRICT",
+      "table subtask_heartbeat_key: CREATE TABLE subtask_heartbeat_key ( attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL, list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table subtask_parent: CREATE TABLE subtask_parent ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, current INTEGER NOT NULL, body TEXT NOT NULL ) STRICT",
+      "table subtask_peer_messages: CREATE TABLE subtask_peer_messages ( id TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, from_task TEXT NOT NULL, from_attempt TEXT NOT NULL, to_task TEXT NOT NULL, to_attempt TEXT NOT NULL, body TEXT NOT NULL, body_bytes INTEGER NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER, read_at INTEGER ) STRICT",
+      "table subtask_policy: CREATE TABLE subtask_policy ( source TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_policy_caps: CREATE TABLE subtask_policy_caps ( slot INTEGER PRIMARY KEY CHECK (slot = 1), account_cap TEXT, local_cap TEXT ) STRICT",
+      "table subtask_policy_state: CREATE TABLE subtask_policy_state ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), revision INTEGER NOT NULL, inbox TEXT ) STRICT",
+      "table subtask_queue_clock: CREATE TABLE subtask_queue_clock ( singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sequence INTEGER NOT NULL ) STRICT",
+      "table subtask_reference: CREATE TABLE subtask_reference ( attempt TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt, ref) ) STRICT",
+      "table subtask_result_claim: CREATE TABLE subtask_result_claim ( attempt TEXT PRIMARY KEY, parent_thread TEXT NOT NULL, parent_run TEXT NOT NULL, runtime_gen TEXT NOT NULL, source TEXT NOT NULL , state TEXT NOT NULL DEFAULT 'uncertain', receipt TEXT, digest TEXT, prior_refusal INTEGER NOT NULL DEFAULT 0) STRICT",
+      "table subtask_target: CREATE TABLE subtask_target ( attempt TEXT PRIMARY KEY, body TEXT NOT NULL ) STRICT",
+      "table subtask_task_counter: CREATE TABLE subtask_task_counter ( task TEXT PRIMARY KEY, user_retries INTEGER NOT NULL CHECK (user_retries BETWEEN 0 AND 3) ) STRICT",
+      "table subtask_tombstone: CREATE TABLE subtask_tombstone ( parent TEXT NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (parent, attempt) ) STRICT",
+      "table subtask_user_retry: CREATE TABLE subtask_user_retry ( attempt TEXT PRIMARY KEY, task TEXT NOT NULL, from_attempt TEXT NOT NULL UNIQUE, command TEXT NOT NULL, ceiling TEXT NOT NULL, action TEXT NOT NULL, model_source TEXT NOT NULL CHECK (model_source IN ('sent', 'default')), spawn TEXT NOT NULL, digest TEXT NOT NULL, sender TEXT NOT NULL, signed_id TEXT NOT NULL, at INTEGER NOT NULL ) STRICT",
+      "table subtask_user_retry_fence: CREATE TABLE subtask_user_retry_fence (attempt TEXT PRIMARY KEY) STRICT",
+      "table t3_publication: CREATE TABLE t3_publication ( staged_thread TEXT PRIMARY KEY, writer_thread TEXT UNIQUE, through_seq INTEGER NOT NULL, published_seq INTEGER NOT NULL DEFAULT 0, writer_seq INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "table t3_publication_blobs: CREATE TABLE t3_publication_blobs ( staged_thread TEXT NOT NULL, attachment TEXT NOT NULL, source_path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, blob TEXT, file_key TEXT, ciphertext BLOB, blob_scope TEXT, PRIMARY KEY (staged_thread, attachment) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_items: CREATE TABLE t3_publication_items ( staged_thread TEXT NOT NULL, item TEXT NOT NULL, body_hash TEXT NOT NULL, PRIMARY KEY (staged_thread, item) ) STRICT, WITHOUT ROWID",
+      "table t3_publication_records: CREATE TABLE t3_publication_records ( staged_thread TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (staged_thread, seq) ) STRICT, WITHOUT ROWID",
+      "table thread_creation_modes: CREATE TABLE thread_creation_modes ( thread TEXT PRIMARY KEY, mode TEXT NOT NULL ) STRICT",
+      "table thread_delete_dependency: CREATE TABLE thread_delete_dependency ( parent TEXT NOT NULL, child TEXT NOT NULL, PRIMARY KEY (parent, child) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_fence: CREATE TABLE thread_delete_fence ( thread TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES thread_delete_journal(root), ordinal INTEGER NOT NULL, nonce TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, marker TEXT, service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2), local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1)), UNIQUE (root, ordinal) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_journal: CREATE TABLE thread_delete_journal ( account TEXT NOT NULL, writer TEXT NOT NULL, root TEXT NOT NULL UNIQUE, generation INTEGER PRIMARY KEY, request_digest TEXT NOT NULL, CHECK (generation > 0) ) STRICT",
+      "table thread_delete_source: CREATE TABLE thread_delete_source ( account TEXT NOT NULL, writer TEXT NOT NULL, staged TEXT NOT NULL, PRIMARY KEY (account, writer, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_stage: CREATE TABLE thread_delete_stage ( thread TEXT NOT NULL REFERENCES thread_delete_fence(thread), staged TEXT NOT NULL, PRIMARY KEY (thread, staged) ) STRICT, WITHOUT ROWID",
+      "table thread_delete_workspace: CREATE TABLE thread_delete_workspace ( thread TEXT PRIMARY KEY REFERENCES thread_delete_fence(thread), lifecycle TEXT NOT NULL ) STRICT, WITHOUT ROWID",
+      "table thread_import_continuation: CREATE TABLE thread_import_continuation ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_key_checkpoint: CREATE TABLE thread_key_checkpoint ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_keys: CREATE TABLE thread_keys ( thread TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, material TEXT NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table thread_prepare: CREATE TABLE thread_prepare ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
+      "table thread_settings: CREATE TABLE thread_settings ( thread TEXT PRIMARY KEY, creation TEXT NOT NULL, settings TEXT NOT NULL ) STRICT",
+      "table thread_state: CREATE TABLE thread_state ( thread TEXT PRIMARY KEY, runtime TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, scratch TEXT, model TEXT, mode TEXT NOT NULL, native_thread TEXT, uplink_epoch INTEGER NOT NULL DEFAULT 0, uplink_seq INTEGER NOT NULL DEFAULT 0, diverged INTEGER NOT NULL DEFAULT 0, uplink_blocked TEXT, created_at INTEGER NOT NULL ) STRICT",
+      "table threads: CREATE TABLE threads ( thread TEXT PRIMARY KEY, created_at INTEGER NOT NULL ) STRICT",
+      "table workspace_cleanup: CREATE TABLE workspace_cleanup (owner TEXT PRIMARY KEY, after TEXT NOT NULL) STRICT",
+      "table writer_key_origin: CREATE TABLE writer_key_origin ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, parent TEXT, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_key_revocation: CREATE TABLE writer_key_revocation ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
+      "table writer_rotation: CREATE TABLE writer_rotation ( thread TEXT PRIMARY KEY, previous_key TEXT NOT NULL, revocation INTEGER NOT NULL, material TEXT NOT NULL, checkpoint INTEGER NOT NULL DEFAULT 0 ) STRICT",
+      "trigger thread_delete_fence_record: CREATE TRIGGER thread_delete_fence_record BEFORE INSERT ON records WHEN EXISTS (SELECT 1 FROM thread_delete_fence WHERE thread = NEW.thread) BEGIN SELECT RAISE(ABORT, 'thread deletion fence'); END"
+    ],
+    "version": 1
+  },
+  "userRetries": {
+    "subtask_task_counter": [
+      {
+        "task": "<task1>",
+        "user_retries": 1
+      }
+    ],
+    "subtask_user_retry": [
+      {
+        "action": "<opaque26>",
+        "at": "<time>",
+        "attempt": "<task1>.a2",
+        "ceiling": "full_access",
+        "command": "<cmd3>",
+        "digest": "<opaque27>",
+        "from_attempt": "<task1>.a1",
+        "model_source": "default",
+        "sender": "<client>",
+        "signed_id": "<cmd7>",
+        "spawn": {
+          "attachments": [],
+          "attempt": "<task1>.a2",
+          "childKey": {
+            "key": "k1",
+            "nonce": "<opaque28>",
+            "secret": "<opaque29>",
+            "thread": "<thr1>"
+          },
+          "mode": "full_access",
+          "model": "dsh-model",
+          "notAfter": "<time>",
+          "orchestrationVersion": 1,
+          "parentRun": "<run1>",
+          "parentThread": "<parent>",
+          "project": "prj_test",
+          "refs": [],
+          "runtime": "dsh",
+          "target": "<machine>",
+          "task": "<task1>",
+          "text": "Local DSH task"
+        },
+        "task": "<task1>"
+      }
+    ]
+  }
+}

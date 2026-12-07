@@ -19,7 +19,8 @@ const codex: RuntimeSummary = {
     { id: "gpt-6-luna", label: "gpt-6-luna" },
   ],
 };
-const dsh: RuntimeSummary = { id: "dsh", version: null, login: "logged_in", accountCount: 1, limits: [] };
+/** DSH's row lists its execution profile, as a writer that runs DSH under it advertises (§11.5). */
+const dsh: RuntimeSummary = { id: "dsh", version: null, login: "logged_in", accountCount: 1, limits: [], profiles: ["dsh_native_default"] };
 const inventory: Record<string, RuntimeSummary[]> = {
   "mac-mini": [claude, dsh], "dev-vm": [codex], mbp: [claude],
 };

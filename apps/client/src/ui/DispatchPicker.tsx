@@ -9,6 +9,10 @@ import { Icon, type IconName, ink } from "./kit";
 
 type Step = { kind: "machine" } | { kind: "runtime"; machine: DispatchMachine } | { kind: "project"; machine: DispatchMachine; runtime: DispatchRuntime };
 
+/** Why a runtime row cannot be picked: the machine's reason first, then the runtime's own. */
+const runtimeReason = (machine: DispatchMachine, runtime: DispatchMachine["runtimes"][number]): string | undefined =>
+  machine.disabledReason ?? runtime.disabledReason;
+
 type Row = {
   key: string;
   testID: string;
@@ -74,7 +78,8 @@ export function createDispatchPicker(options: DispatchPickerOptions) {
     if (current.kind === "runtime") {
       return machine.runtimes.map((runtime) => ({
         key: runtime.id, testID: `dispatch-runtime:${runtime.id}`, label: runtime.name, icon: "terminalPrompt" as const,
-        ...((machine.disabledReason ?? runtime.disabledReason) && { reason: machine.disabledReason ?? runtime.disabledReason }),
+        ...(runtimeReason(machine, runtime) !== undefined ? { reason: runtimeReason(machine, runtime)! }
+          : runtime.note ? { detail: runtime.note } : {}),
         more: true,
         pick: () => step.set({ kind: "project", machine, runtime }),
       }));

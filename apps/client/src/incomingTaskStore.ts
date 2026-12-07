@@ -27,7 +27,7 @@ export function createIncomingTaskStore(adapter: IncomingTaskSource, access: {
     const retryable = !previous || previous.status === "not_sent" ||
       (previous.status === "stale" && previous.reviewKey !== reviewDigest(request));
     const focus = access.focus?.();
-    return (!focus || adapter.focusReady?.(focus) !== false) && access.viewing(request) && !access.readOnly() && access.online() && entry?.availability === "ready" &&
+    return !request.unsupportedProfile && (!focus || adapter.focusReady?.(focus) !== false) && access.viewing(request) && !access.readOnly() && access.online() && entry?.availability === "ready" &&
       retryable;
   };
 
@@ -39,12 +39,12 @@ export function createIncomingTaskStore(adapter: IncomingTaskSource, access: {
       const entry = currentIncomingTask(entries(), request);
       return {
         ready: canSubmit(request, entry),
-        remember: entry?.canRemember === true,
+        remember: !request.unsupportedProfile && entry?.canRemember === true,
       };
     },
     async decide(request: IncomingTask, decision: TaskDecision, remember: boolean) {
       const current = currentIncomingTask(adapter.snapshot(), request);
-      if (!current || !canSubmit(request, current) || (remember && !current.canRemember)) return;
+      if (!current || !canSubmit(request, current) || (remember && (!current.canRemember || request.profile !== undefined))) return;
       const key = incomingAttemptKey(request);
       const reviewKey = reviewDigest(request);
       const setStatus = (status: Submission["status"]) =>

@@ -311,6 +311,22 @@ test("late dependency approval covers pinned results and overlarge actions never
   expect(cards[1]!.dependencies).toEqual([{ task: a.task, attempt: a.attempt, resultDigest: expect.any(String) }]);
 });
 
+test("an ordinary staged task keeps its refusal reason if the target loses orchestration", async () => {
+  using db = new Database(":memory:");
+  let orchestration = true;
+  const { tasks, call, ack } = fixture(db, "approval_required", 180, {
+    targets: () => [{ ...peer, ...(orchestration && { taskOrchestrationV1: true }) }],
+  });
+  const first = await call("spawn_task", options);
+  const dependent = await call("spawn_task", { ...options, dependsOn: [first.task] });
+  expect(dependent).toMatchObject({ state: "blocked" });
+  orchestration = false;
+  ack(first, "accepted");
+  ack(first, "running");
+  ack(first, "done", { result: "done" });
+  expect(tasks.parent(dependent.task)).toMatchObject({ state: "not_started", outcome: { reason: "dispatch_preflight_failed" } });
+});
+
 test("wait claims one durable result and permits later explicit reads", async () => {
   using db = new Database(":memory:");
   const { tasks, caller, ack } = fixture(db);

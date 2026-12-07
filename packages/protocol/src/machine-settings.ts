@@ -1,5 +1,6 @@
 import { canonicalBytes } from "@bosun/crypto";
 import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
+import { isChildProfile, MAX_PROFILE_LIST, type ProfileId } from "./profiles.ts";
 import { isPolicyRevision, type TaskPolicyRule, type TaskPolicySummary } from "./task-policy.ts";
 import { ProtocolError } from "./validate.ts";
 
@@ -53,7 +54,12 @@ export interface MachineSettings {
 export type MachineTaskPolicyPatch =
   | { cap: PermissionMode }
   | { default: { decision?: TaskPolicyRule["decision"]; projects?: TaskPolicyRule["projects"] } }
-  | { peer: TaskPolicySummary };
+  | { peer: TaskPolicySummary }
+  /** The subtask profiles one rule accepts (§8.6): the default rule or one peer's. Sent only to a writer that enforces them. */
+  | { profiles: { source: "default" | string; profiles: ProfileId[] } };
+
+/** Readers that know subtask profiles pass `profiles` to accept the profiles patch kind; others keep it closed. */
+export interface MachineSettingsReadOptions { profiles?: boolean }
 
 type Revisioned = { ifRevision: number; expiresAt: number };
 export type MachineSettingsCommand =
@@ -67,10 +73,20 @@ function peer(value: unknown): value is TaskPolicySummary {
     machineId(value.source) && decision(value.decision);
 }
 
-function readPatch(value: unknown): MachineTaskPolicyPatch | undefined {
+function profilesPatch(value: unknown): value is { source: string; profiles: ProfileId[] } {
+  if (!object(value) || Object.keys(value).length !== 2 || !only(value, "source", "profiles")) return false;
+  const { source, profiles } = value;
+  return (source === "default" || machineId(source)) && Array.isArray(profiles) && profiles.length <= MAX_PROFILE_LIST &&
+    new Set(profiles).size === profiles.length && profiles.every(isChildProfile);
+}
+
+function readPatch(value: unknown, options: MachineSettingsReadOptions): MachineTaskPolicyPatch | undefined {
   if (!object(value) || Object.keys(value).length !== 1) return;
   if (mode(value.cap)) return { cap: value.cap };
   if (peer(value.peer)) return { peer: value.peer };
+  if (options.profiles === true && profilesPatch(value.profiles)) {
+    return { profiles: { source: value.profiles.source, profiles: [...value.profiles.profiles] } };
+  }
   const rule = value.default;
   if (!object(rule) || !Object.keys(rule).length || !only(rule, "decision", "projects")) return;
   if (Object.hasOwn(rule, "decision") && !decision(rule.decision)) return;
@@ -79,7 +95,7 @@ function readPatch(value: unknown): MachineTaskPolicyPatch | undefined {
     ...(allowlist(rule.projects) && { projects: rule.projects }) } };
 }
 
-export function parseMachineSettingsCommand(body: Record<string, unknown>): MachineSettingsCommand {
+export function parseMachineSettingsCommand(body: Record<string, unknown>, options: MachineSettingsReadOptions = {}): MachineSettingsCommand {
   const { op, expiresAt, ifRevision, machine } = body;
   const invalid = () => new ProtocolError("invalid", "Invalid machine settings command");
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) throw invalid();
@@ -92,7 +108,7 @@ export function parseMachineSettingsCommand(body: Record<string, unknown>): Mach
     if (text(name)) return { op, name, ifRevision, expiresAt };
   }
   if (op === "machine_task_policy_set" && only(body, ...common, "ifRevision", "patch")) {
-    const patch = readPatch(body.patch);
+    const patch = readPatch(body.patch, options);
     if (patch) return { op, patch, ifRevision, expiresAt };
   }
   throw invalid();

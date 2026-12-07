@@ -234,6 +234,8 @@ class DshAdapter implements RuntimeAdapter {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.config.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.run || this.openingRun) return { ok: false, code: "busy" };
+    const profileFailure = input.profileFailure?.();
+    if (profileFailure) return { ok: false, code: "runtime_error", failure: profileFailure };
     const refusal = dispatchRefusal(input.canDispatch);
     if (refusal) return { ok: false, code: refusal };
     if (input.resumes && input.account !== account) return { ok: false, code: "runtime_error",

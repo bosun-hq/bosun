@@ -40,7 +40,8 @@ export {
 } from "./meta.ts";
 export { isRelayLoopback, relayAuthDigest, relayAuthResponse, type RelayAuthMode, type RelayChallenge } from "./relay-auth.ts";
 
-export { TASK_POLICY_CLIENT_OPS, isPolicyRevision, isSpawnDigest, parseTaskRequest, parseTaskPolicyResult,
+export * from "./profiles.ts";
+export { TASK_POLICY_CLIENT_OPS, isPolicyRevision, isSpawnDigest, parseTaskRequest, parseTaskPolicyProfiles, parseTaskPolicyResult,
   type IncomingTaskRequest, type TaskDecisionBinding, type TaskPolicyResultFields,
   type TaskPolicyRule, type TaskPolicySummary, type VersionedTaskPolicy } from "./task-policy.ts";
 export {
@@ -116,7 +117,7 @@ export * from "./pr-checkout.ts";
 export {
   checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, MACHINE_SETTINGS_TTL_MS,
   parseMachineSettingsCommand, readMachineSettings,
-  type MachineSettings, type MachineSettingsCommand, type MachineTaskPolicy, type MachineTaskPolicyPatch,
+  type MachineSettings, type MachineSettingsCommand, type MachineSettingsReadOptions, type MachineTaskPolicy, type MachineTaskPolicyPatch,
 } from "./machine-settings.ts";
 
 export { MAX_PROJECT_REMOVAL_TTL_MS, PROJECT_REMOVE, parseProjectRemove, parseProjectRemoveResult,

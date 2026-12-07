@@ -18,7 +18,7 @@ import {
 } from "../../cards/approvalChoices";
 import {
   allowItemText, approvalDecidedLine, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, canRevokeApproval,
-  revokeApproval, scopeText,
+  profileApprovalView, revokeApproval, scopeText,
 } from "../../cards/approvalView";
 import { FullAccessConfirmDialog } from "../../cards/FullAccessConfirmDialog";
 import { approvalGuardKey, reviewedFrame } from "../../cards/reviewedFrame";
@@ -31,6 +31,7 @@ import { RawLines } from "../../RawLines";
 import { ToolSearchLines } from "../../cards/ToolSearchLines";
 import { BUILTIN_SERVER } from "../../../data/tool-labels";
 import { touch } from "../touch";
+import { imeComposing } from "../../ime";
 import { Caption, CardBadge, CardButton, CardField, LinkRow, PhoneCard } from "./kit";
 
 /** A long exact action is cut to its start until expanded; the confirmation always covers all of it. */
@@ -389,7 +390,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
   const moreOpen = signal(false);
   const fullAccessOpen = signal(false);
   const fa = () => fullAccessContext(s, item());
-  const approvePress = reviewed.press("approve", () => { if (!commandLocked()) void approveOnce(s, item(), getReviewed()); });
+  const approvePress = reviewed.press("approve", () => { if (!commandLocked() && !(item().profile && imeComposing())) void approveOnce(s, item(), getReviewed()); });
   const declinePress = reviewed.press("decline", () => void rejectApproval(s, item(), getReviewed()), { narrow: true });
   const stopPress = reviewed.press("stop", () => void stopApprovalTurn(s, item(), getReviewed()), { narrow: true });
   const badge = <CardBadge large text={historical() ? "历史审批" : "等你批准"} tone={historical() ? "muted" : "warning"} />;
@@ -418,11 +419,32 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
         <If when={type() === "tool" ? item().tool : undefined}>
           {(tool) => <MobileApprovalToolBody id={id} item={item} store={s} builtin={builtin} tool={tool} />}
         </If>
+        <If when={profileApprovalView(s, item())}>
+          {(shown) => (
+            <If when={shown().view} else={
+              <Caption testID={`approval-profile-blocked:${id()}`} tone="warning">{shown().blocked ?? ""}</Caption>
+            }>
+              {(view) => (
+                <View testID={`approval-profile:${id()}`} class="gap-1.5 rounded-xl bg-fill-weak px-3 py-2.5">
+                  <Text class="text-[15px] font-semibold leading-[21px] text-title">{view().title}</Text>
+                  <Each of={view().targets}>{(line) => <Text class="text-[14px] leading-5 text-body">{line()}</Text>}</Each>
+                  <Each of={view().statement}>{(line) => <Text class="text-[13px] leading-[18px] text-description">{`· ${line()}`}</Text>}</Each>
+                  <Text testID={`approval-profile-once:${id()}`} class="text-[13px] leading-[18px] text-subtitle">{view().once}</Text>
+                  <Each of={view().expectations}>{(line) => <Text class="text-[13px] leading-[18px] text-subtitle">{line()}</Text>}</Each>
+                </View>
+              )}
+            </If>
+          )}
+        </If>
 
         <If when={!historical()} else={<Text testID={`approval-result:${id()}`} class="text-[13px] leading-[18px] text-helper">{approvalResult(s, item())}</Text>}>
           <View ref={rowRef} onLayout={onLayout} class="flex-row flex-wrap gap-2">
-            <CardButton testID={`approve:${id()}`} variant="primary" label="批准一次" grow disabled={locked() || commandLocked()} press={approvePress} />
-            <If when={!s.readOnlyChild()}>
+            {/* A card that names a profile this client cannot show has no approve control; one it can show is approved once, with
+                that profile, and remembers nothing. */}
+            <If when={!profileApprovalView(s, item())?.blocked}>
+              <CardButton testID={`approve:${id()}`} variant="primary" label={profileApprovalView(s, item())?.view?.approve ?? "批准一次"} grow disabled={locked() || commandLocked()} press={approvePress} />
+            </If>
+            <If when={!s.readOnlyChild() && !item().profile}>
               <CardButton testID={`allow-menu:${id()}`} label="允许更多" disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
             </If>
             <If when={reject() === "decline"}>

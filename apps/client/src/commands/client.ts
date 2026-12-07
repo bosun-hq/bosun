@@ -1,4 +1,5 @@
 import { MACHINE_SETTINGS_NETWORK_OPS, parseMachineSettingsCommand, type MachineTaskPolicyPatch } from "@bosun/protocol";
+import { isChildProfile, isImplementedProfile, MAX_PROFILE_LIST, PROFILE_RUNTIMES, type ProfileId } from "@bosun/protocol";
 import {
   GITHUB_REQUEST_MS, isGitHubPreviewOp, matchesGitHubTarget, parseGitHubPreviewRequest,
   type GitHubPreview, type GitHubPreviewRequest,
@@ -30,7 +31,7 @@ import { MailboxRetries } from "./mailbox-retries";
 import { logSendFailure, type SendFailureKind } from "./send-errors";
 import { parseResult, resultCommandId, wireId, type CommandResult } from "./result";
 import { parseThreadProject, threadCreateBody } from "./thread-creation";
-import type { ApprovalOptions, MessageInput, NewThread, NewThreadDescriptor, ProjectThreadPrepared, ProjectThreadResult, QuestionAnswer, QueueEdit, SecretDelivery, SendDelivery, ThreadSettings } from "./types";
+import type { ApprovalOptions, MessageInput, NewThread, NewThreadDescriptor, ProfileAdoption, ProfileFence, ProjectThreadPrepared, ProjectThreadResult, QuestionAnswer, QueueEdit, SecretDelivery, SendDelivery, ThreadSettings } from "./types";
 
 /** Part B keeps device keys and the current verified checkpoint behind this port. */
 export interface CommandIdentity {
@@ -202,7 +203,10 @@ export class CommandClient {
   }
 
   async setMachineTaskPolicy(target: string, patch: MachineTaskPolicyPatch, ifRevision: number): Promise<void> {
-    const body = parseMachineSettingsCommand({ op: "machine_task_policy_set", patch, ifRevision, expiresAt: Date.now() + 30_000 });
+    // The `profiles` patch is read only here, by a client that knows subtask profiles; the caller sends it only to a writer
+    // that advertises `taskProfileChildren`.
+    const body = parseMachineSettingsCommand({ op: "machine_task_policy_set", patch, ifRevision, expiresAt: Date.now() + 30_000 },
+      { profiles: "profiles" in patch });
     await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
   }
 
@@ -371,7 +375,7 @@ export class CommandClient {
     attachments?: MessageInput["attachments"],
     descriptor?: NewThreadDescriptor): Promise<ProjectThreadResult> {
     messageText(text, !!attachments?.length);
-    const { machineId, runtime, mode = "approval_required", model, effort, fast } = input;
+    const { machineId, runtime, mode = "approval_required", model, effort, fast, profile } = input;
     const prepared = (value: ProjectThreadPrepared) => {
       try { onPrepared?.(value); } catch { /* An observer cannot interrupt a journaled operation. */ }
     };
@@ -385,6 +389,8 @@ export class CommandClient {
       const entry = await this.firstMessages.prepare({
         machineId, ...project, runtime, mode, ...(model === undefined ? {} : { model }),
         ...(effort === undefined ? {} : { effort }), ...(fast === undefined ? {} : { fast }),
+        // A replay must sign the same creation intent, profile included.
+        ...(profile === undefined ? {} : { profile }),
         ...attached,
         thread, nonce, text, createId, sendId,
       });
@@ -607,21 +613,34 @@ export class CommandClient {
     throw new ProtocolError("invalid", "Unexpected permission result");
   }
 
-  setTaskPolicy(target: string, source: string, rule: TaskPolicyRule, ifRevision: number): Promise<CommandResult> {
+  /**
+   * §8.6 `policy_set`. With `profiles` it is the seven-field form that only a writer advertising `taskProfileChildren` takes;
+   * without it, the six-field form keeps the profiles the rule already lists.
+   */
+  setTaskPolicy(target: string, source: string, rule: TaskPolicyRule, ifRevision: number, profiles?: readonly ProfileId[]): Promise<CommandResult> {
     if (!isPolicyRevision(ifRevision)) throw new ProtocolError("invalid", "Invalid policy revision");
     const { decision, maxMode, projects, runtimes } = rule;
-    return this.sendTo(target, { op: "policy_set", source: wireId(source, "source"), decision, maxMode, projects, runtimes, ifRevision });
+    if (profiles !== undefined && (profiles.length > MAX_PROFILE_LIST || new Set(profiles).size !== profiles.length ||
+      !profiles.every(isChildProfile))) throw new ProtocolError("invalid", "Invalid task policy profiles");
+    return this.sendTo(target, { op: "policy_set", source: wireId(source, "source"), decision, maxMode, projects, runtimes,
+      ...(profiles !== undefined && { profiles: [...profiles] }), ifRevision });
   }
 
-  decideTask(binding: TaskDecisionBinding, decision: "accept" | "decline", remember = false): Promise<CommandResult> {
-    const { target, task, attempt, request, spawnDigest } = binding;
+  /**
+   * §8.6 `task_decide`. A request that names a profile is decided with that exact `profile` and never remembered: the only way
+   * to accept a profile for later attempts is a signed policy edit.
+   */
+  decideTask(binding: TaskDecisionBinding & { profile?: ProfileId }, decision: "accept" | "decline", remember = false): Promise<CommandResult> {
+    const { target, task, attempt, request, spawnDigest, profile } = binding;
     if (!isSpawnDigest(spawnDigest) || !attempt.startsWith(task + ".") || attempt.length <= task.length + 1 ||
-      (decision !== "accept" && decision !== "decline") || typeof remember !== "boolean") {
+      (decision !== "accept" && decision !== "decline") || typeof remember !== "boolean" ||
+      (profile !== undefined && (!isChildProfile(profile) || remember))) {
       throw new ProtocolError("invalid", "Invalid task decision");
     }
     return this.sendTo(target, {
       op: "task_decide", task: wireId(task, "task"), attempt: wireId(attempt, "attempt"),
       request: wireId(request, "request"), spawnDigest, decision, ...(remember && { remember: true }),
+      ...(profile !== undefined && { profile }),
     });
   }
 
@@ -694,21 +713,37 @@ export class CommandClient {
     });
   }
 
+  /** §10.3 `thread_runtime_switch`. A switch to a runtime that runs only under a profile carries the profile the person consented to. */
   threadRuntimeSwitch(target: string, thread: string, expectedRuntimeEpoch: number, runtime: string,
-    { model, effort, fast }: ThreadSettings = {}): Promise<CommandResult> {
+    { model, effort, fast }: ThreadSettings = {}, profile?: ProfileId): Promise<CommandResult> {
     if (!Number.isSafeInteger(expectedRuntimeEpoch) || expectedRuntimeEpoch < 0) {
       throw new ProtocolError("invalid", "Invalid runtime epoch");
     }
+    if (profile !== undefined && (!isImplementedProfile(profile) || PROFILE_RUNTIMES[profile] !== runtime)) {
+      throw new ProtocolError("invalid", "Execution profile does not match the runtime");
+    }
     return this.sendTo(target, { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: wireId(runtime, "runtime"),
+      ...(profile !== undefined && { profile }),
       ...(model !== undefined && { model }), ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }) });
   }
 
-  /** §5.9 `thread_settings`: a patch of model, effort or fast output for the thread's next turn. */
-  async threadSettings(target: string, thread: string, settings: ThreadSettings): Promise<CommandResult> {
+  /**
+   * §5.9 `thread_settings`: a patch of model, effort or fast output for the thread's next turn. On a thread whose header holds a
+   * valid profile the patch names the runtime, its epoch and that profile (`fence`); the writer refuses any other change there.
+   */
+  async threadSettings(target: string, thread: string, settings: ThreadSettings, fence?: ProfileFence): Promise<CommandResult> {
     const { model, effort, fast } = settings;
     if (model === undefined && effort === undefined && fast === undefined) throw new ProtocolError("invalid", "Empty settings change");
-    return this.sendTo(target, { op: "thread_settings", thread,
+    return this.sendTo(target, { op: "thread_settings", thread, ...(fence && checkedFence(fence)),
       ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { effort }), ...(fast === undefined ? {} : { fast }) });
+  }
+
+  /**
+   * §5.9 adoption: a `thread_settings` whose settings are exactly `expectedRuntime`, `expectedRuntimeEpoch` and `profile`, and
+   * nothing else. Carrying `profile`, it is built with the device list's checkpoint (a sensitive operation, §11.2).
+   */
+  async adoptThreadProfile(target: string, thread: string, adoption: ProfileAdoption): Promise<CommandResult> {
+    return this.sendTo(target, { op: "thread_settings", thread, ...checkedFence(adoption) });
   }
 
   async interrupt(target: string, thread: string, run: string, force = false): Promise<CommandResult> {
@@ -717,12 +752,17 @@ export class CommandClient {
 
   approve(target: string, thread: string, binding: ApprovalBinding, decision: ApprovalDecision, options: ApprovalOptions): Promise<CommandResult> {
     const { request, bind, planHash } = binding;
-    const { scope = "once", mode, feedback } = options;
+    const { scope = "once", mode, feedback, profile } = options;
+    // A profile is signed only on a one-time approval of exactly that profile; a decline names none.
+    if (profile !== undefined && (!isChildProfile(profile) || decision !== "approve_once" || scope !== "once")) {
+      throw new ProtocolError("invalid", "An execution profile is approved once only");
+    }
     return this.sendTo(target, {
       op: "approve", thread, request, bind, decision, scope,
       ...(planHash === undefined ? {} : { planHash }),
       ...(mode === undefined ? {} : { mode }),
       ...(feedback === undefined ? {} : { feedback }),
+      ...(profile === undefined ? {} : { profile }),
     });
   }
 
@@ -1112,4 +1152,11 @@ export class CommandClient {
       }
     });
   }
+}
+
+/** The profile fence of a settings change or an adoption, checked before it is signed: a known profile of exactly that runtime. */
+function checkedFence({ expectedRuntime, expectedRuntimeEpoch, profile }: ProfileFence): ProfileFence {
+  if (!Number.isSafeInteger(expectedRuntimeEpoch) || expectedRuntimeEpoch < 0 || !isImplementedProfile(profile) ||
+      PROFILE_RUNTIMES[profile] !== expectedRuntime) throw new ProtocolError("invalid", "Invalid execution profile fence");
+  return { expectedRuntime: wireId(expectedRuntime, "expectedRuntime"), expectedRuntimeEpoch, profile };
 }

@@ -54,10 +54,13 @@ export class TaskApproval {
       ...(childKey && typeof childKey === "object" && "thread" in childKey ? { childThread: childKey.thread } : {}),
     };
     const action = { server: TASK_MCP_NAME, name: tool, input };
+    // A subtask that runs under a profile names it in the action, which the bind covers, and beside it for the card.
+    const profile = typeof details.profile === "string" ? details.profile : undefined;
     const bind = computeBind({ request, type: "tool", action, choices, scope, native: null, runtimeGen: caller.runtimeGen });
     const record = {
       item, run: caller.run, kind: "approval_request" as const, status: "waiting" as const, ts: this.now(),
-      data: { request, type: "tool", tool, action, choices, scope, bind, runtimeGen: caller.runtimeGen, native: null, ...(runtimeEpoch && { runtimeEpoch }) },
+      data: { request, type: "tool", tool, action, choices, scope, bind, runtimeGen: caller.runtimeGen, native: null,
+        ...(runtimeEpoch && { runtimeEpoch }), ...(profile !== undefined && { profile }) },
     };
     const resolved = { ...record, data: { ...record.data,
       resolution: { decision: "approve_once", by: "d".repeat(128), at: Number.MAX_SAFE_INTEGER },
@@ -80,7 +83,7 @@ export class TaskApproval {
               ? { resolution: { decision: approved ? "approve_once" : "decline", by: from, at: this.now() } }
               : { reason: caller.signal.reason === "turn_ended" ? "turn_ended" : "aborted" }) },
           }, commit && (() => {
-            if (approved) apply();
+            if (approved) apply(from);
             commit();
           }));
           resolve(approved);
@@ -99,7 +102,9 @@ export class TaskApproval {
         if (runtimeEpoch !== this.currentEpoch() || !sameBind(bind, cmd.bind) || !caller.current() || caller.signal.aborted ||
             (cmd.decision !== "approve_once" && cmd.decision !== "decline") ||
             (cmd.scope !== undefined && cmd.scope !== "once") ||
-            cmd.mode !== undefined || cmd.planHash !== undefined || cmd.feedback !== undefined) {
+            cmd.mode !== undefined || cmd.planHash !== undefined || cmd.feedback !== undefined ||
+            // An approval names exactly the card's profile, and a card without one takes none. A decline needs none.
+            (cmd.profile !== undefined || (profile !== undefined && cmd.decision === "approve_once")) && cmd.profile !== profile) {
           throw new CommandError("bind_mismatch");
         }
         settle(cmd.decision === "approve_once", from, commit);

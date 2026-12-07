@@ -25,7 +25,8 @@ import type { Store } from "../store";
 import { Badge, Button, Dot } from "./kit";
 import { createLoadPhase, SkeletonRows } from "./loadState";
 import { approvalKey, createSubtaskApprovalReview, SubtaskApprovalToolView } from "./SubtaskCard";
-import { SubtaskRetryControl } from "./SubtaskRetry";
+import { SubtaskApprovalLink, SubtaskRetryControl } from "./SubtaskRetry";
+import { incomingProfileView } from "../data/native-profiles";
 
 const DOT_CLASS: Readonly<Record<TaskDot, string>> = {
   attention: "bg-warning",
@@ -241,7 +242,10 @@ function Row(props: { card: () => TaskCard; first: boolean; store: Store; now: (
         </View>
       </If>
       <If when={card().parent}>
-        {(parent) => <SubtaskRetryControl store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />}
+        {(parent) => <>
+          <SubtaskRetryControl store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
+          <SubtaskApprovalLink store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
+        </>}
       </If>
       <If when={decision() === "offer" ? card().incoming : undefined}>
         {(request) => (
@@ -293,12 +297,24 @@ function OfferDecision(props: { id: string; request: IncomingTask; runtime: stri
       focusValid: true, targetName: s.machineLabel(request.target), now: props.now(), machines: s.machines(),
     }) : [];
   };
+  // A request that names a profile shows who asks and what the profile means on this machine before it can be accepted, once.
+  const profile = () => request.profile !== undefined
+    ? incomingProfileView({ source: s.machineLabel(request.source), target: s.machineLabel(request.target), profile: request.profile }) : undefined;
   return (
     <View testID={`task-offer:${props.id}`} class="gap-1.5">
       <Text testID={`task-offer-meta:${props.id}`} class="text-xs text-description">{meta()}</Text>
+      <If when={profile()}>
+        {(view) => (
+          <View testID={`task-offer-profile:${props.id}`} class="gap-1">
+            <Text class="text-xs font-medium text-title">{view().title}</Text>
+            <Each of={view().statement}>{(line) => <Text class="text-xs leading-4 text-description">{`· ${line()}`}</Text>}</Each>
+            <Text class="text-xs leading-4 text-subtitle">{view().footer}</Text>
+          </View>
+        )}
+      </If>
       <View ref={decide.rowRef} onLayout={decide.onLayout} class="flex-row items-center gap-2">
-        <Button testID={`task-accept:${props.id}`} label="接单" variant="secondary" compact disabled={disabled()} press={acceptPress} />
-        <Button testID={`task-decline:${props.id}`} label="拒绝" variant="tertiary" compact disabled={disabled()} press={declinePress} />
+        <Button testID={`task-accept:${props.id}`} label={profile()?.accept ?? "接单"} variant="secondary" compact disabled={disabled()} press={acceptPress} />
+        <Button testID={`task-decline:${props.id}`} label={profile()?.decline ?? "拒绝"} variant="tertiary" compact disabled={disabled()} press={declinePress} />
       </View>
       <Each of={notes()} key={(note) => note.testID}>
         {(note) => <Text testID={note().testID} class={note().tone === "warning" ? "text-xs text-warning-fg" : "text-xs text-description"}>{note().text}</Text>}

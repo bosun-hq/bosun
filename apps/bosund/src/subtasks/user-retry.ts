@@ -1,5 +1,5 @@
-import { commandDigest, normalizePermissionMode, parseRetryAction, type CommandEnvelope, type PermissionMode,
-  type ResultReason, type RetryAction } from "@bosun/protocol";
+import { commandDigest, isChildProfile, normalizePermissionMode, parseAnyRetryAction, runtimeProfile, type CommandEnvelope,
+  type PermissionMode, type ProfileId, type ResultReason, type RetryAction, type RetryActionV2 } from "@bosun/protocol";
 import { effectiveMode } from "../adapters/mode.ts";
 import type { BosunMode } from "../adapters/types.ts";
 import type { ParentAttempt, ResultClaim, Spawn } from "./journal.ts";
@@ -51,13 +51,15 @@ export interface UserRetryHost {
 }
 
 /** The part of the action fixed by the ended attempt alone. */
-export type RowAction = Omit<RetryAction, "model" | "modelSource"> & { model?: string };
+export type RowAction = (Omit<RetryAction, "model" | "modelSource"> | Omit<RetryActionV2, "model" | "modelSource">) & { model?: string };
 
 /**
  * Form the row-only part of the action (§8.8). This version covers a version-1 attempt sent its text unchanged with
- * no attachments, references, dependencies or peers, in an absent or shared workspace.
+ * no attachments, references, dependencies or peers, in an absent or shared workspace. On a writer that enforces
+ * profiles, an attempt whose runtime runs only under a profile gets the version-2 action naming that runtime's subtask
+ * profile, including an attempt sent before profiles existed; a runtime without a subtask profile offers no retry.
  */
-export function rowAction(row: ParentAttempt): RowAction | undefined {
+export function rowAction(row: ParentAttempt, profiles = false): RowAction | undefined {
   const plan = row.delegation;
   const input = plan?.input;
   if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
@@ -65,14 +67,18 @@ export function rowAction(row: ParentAttempt): RowAction | undefined {
       input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
       (input.workspace !== undefined && input.workspace !== "shared") || input.base !== undefined ||
       (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
-  const action: RowAction = {
-    v: 1, orchestrationVersion: 1, thread: row.parentThread, task: row.task, from: row.attempt, target: row.target,
+  const profile = profiles ? runtimeProfile(input.runtime) : undefined;
+  if (profile !== undefined && !isChildProfile(profile)) return;
+  const fields = {
+    thread: row.parentThread, task: row.task, from: row.attempt, target: row.target,
     project: input.project, runtime: input.runtime, ...(input.model !== undefined && { model: input.model }),
-    workspace: "shared", base: null, returns: input.returns === undefined ? null : commandDigest(input.returns),
-    text: commandDigest(row.sentText), attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+    workspace: "shared" as const, base: null, returns: input.returns === undefined ? null : commandDigest(input.returns),
+    text: commandDigest(row.sentText), attachments: [] as [], refs: [] as [], dependencies: [] as [], peers: [] as [], includeResults: false as const,
   };
+  const action: RowAction = profile === undefined ? { v: 1, orchestrationVersion: 1, ...fields }
+    : { v: 2, orchestrationVersion: 2, ...fields, profile };
   try {
-    parseRetryAction({ ...action, model: action.model ?? "default", modelSource: "sent" });
+    parseAnyRetryAction({ ...action, model: action.model ?? "default", modelSource: "sent" });
   } catch {
     return;
   }
@@ -80,23 +86,25 @@ export function rowAction(row: ParentAttempt): RowAction | undefined {
 }
 
 /** Complete the action with the sent model, or the single default the target publishes for that runtime. */
-export function resolveAction(partial: RowAction, targets: readonly TaskTarget[]): RetryAction | undefined {
+export function resolveAction(partial: RowAction, targets: readonly TaskTarget[]): RetryAction | RetryActionV2 | undefined {
   const { model, ...rest } = partial;
   const resolved = model ?? targets.find(target => target.device === partial.target)?.defaultModels?.[partial.runtime];
   if (resolved === undefined) return;
-  try { return parseRetryAction({ ...rest, model: resolved, modelSource: model === undefined ? "default" : "sent" }); }
+  try { return parseAnyRetryAction({ ...rest, model: resolved, modelSource: model === undefined ? "default" : "sent" }); }
   catch { return; }
 }
 
 /** Target admission shared by apply and dequeue, in the §5.5 order. */
 export function admitTarget(
-  action: Pick<RetryAction, "target" | "project" | "runtime">, host: Pick<UserRetryHost, "targets" | "unknownPolicyAdmitted">,
+  action: Pick<RetryAction, "target" | "project" | "runtime"> & { profile?: ProfileId },
+  host: Pick<UserRetryHost, "targets" | "unknownPolicyAdmitted">,
 ): ResultReason | undefined {
   const machine = host.targets().find(target => target.device === action.target);
   if (!machine) return "unknown_target";
   if (machine.policy === "reject") return "policy_rejected";
   if (machine.policy === "unknown" && !host.unknownPolicyAdmitted) return "runtime_unavailable";
   if (machine.taskOrchestrationV1 !== true) return "unsupported_target";
+  if (action.profile !== undefined && !profileChildTarget(machine, action.runtime, action.profile)) return "unsupported_target";
   if (!machine.projects.some(project => project.id === action.project)) return "unknown_project";
   if (!machine.runtimes.some(runtime => runtime.id === action.runtime)) return "runtime_unavailable";
 }
@@ -126,4 +134,13 @@ export function modeAtMost(mode: string, ceiling: string): boolean {
   const narrow = normalizePermissionMode(mode);
   const wide = normalizePermissionMode(ceiling);
   return narrow === mode && wide === ceiling && effectiveMode(narrow, wide) === narrow;
+}
+
+/**
+ * A profile attempt goes only to a target whose current advertisement admits profile subtasks and lists the profile on
+ * that runtime's row (§8.4): the accepted inventory under the active account key, or this machine's own inventory.
+ */
+export function profileChildTarget(machine: TaskTarget, runtime: string, profile: ProfileId): boolean {
+  return machine.taskProfileChildren === true &&
+    machine.runtimes.some(entry => entry.id === runtime && entry.profiles?.includes(profile) === true);
 }

@@ -1,6 +1,6 @@
 import type { MachineRemovalResult } from "../enrollment/device-removal";
 import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
-import type { MachineTaskPolicyPatch, PermissionCommand, PermissionMode, PermissionResult, Delivery, McpAuthResult, RuntimeBillingMode, RuntimeBillingRuntime, TerminalPolicyMode, WorkspaceCleanupAfter, WorkspaceAction, WorkspaceSelection } from "@bosun/protocol";
+import type { MachineTaskPolicyPatch, PermissionCommand, ProfileId, PermissionMode, PermissionResult, Delivery, McpAuthResult, RuntimeBillingMode, RuntimeBillingRuntime, TerminalPolicyMode, WorkspaceCleanupAfter, WorkspaceAction, WorkspaceSelection } from "@bosun/protocol";
 import type { ScratchSource } from "../data/scratch";
 import type { DiffAttempt, LiveDiffReply, ReviewableChange } from "../data/live-diff-notes";
 import type { SecretDecision, SecretRequestBinding } from "../data/types";
@@ -19,10 +19,18 @@ export type NewThread = {
   effort?: string;
   fast?: boolean;
   mode?: RuntimeMode | PermissionMode;
+  /** The execution profile the person consented to on the DSH sheet (§5.3); required for a runtime that runs only under one. */
+  profile?: ProfileId;
 } & ThreadProject;
 
 /** Next-turn patch of an existing thread (§5.9); an omitted field keeps its current value. */
 export type ThreadSettings = { model?: string; effort?: string; fast?: boolean };
+
+/** What a settings change on a thread with a recorded profile must name (§5.9): the runtime, its epoch and the profile it holds. */
+export type ProfileFence = { expectedRuntime: string; expectedRuntimeEpoch: number; profile: ProfileId };
+
+/** An adoption (§5.9): the header's runtime and epoch the person saw, and the profile they consented to. */
+export type ProfileAdoption = ProfileFence;
 
 export type ProjectThreadPrepared = { thread: string; item?: string };
 export type ProjectThreadResult = { thread: string; message: "accepted" | "unconfirmed" };
@@ -45,7 +53,10 @@ export type QueueEdit =
 export type ApprovalOptions = { scope?: "once" | "session" | "project" | "machine" | "server_readonly"; mode?: PlanApprovalMode; feedback?: string;
   /** The request and bind the person reviewed. The signed source reads the current record before sending and
    * rejects with `bind_mismatch`, sending nothing, when either has changed (a batch pins them when it starts). */
-  expectedBinding?: { request: string; bind: string } };
+  expectedBinding?: { request: string; bind: string };
+  /** The execution profile the person approved on a subtask card that names one (§8.4). The source re-reads the record and
+   * signs it only when the record names exactly this profile. */
+  profile?: ProfileId };
 export type QuestionAnswer = Record<string, { selected: string[]; other: string | null; note: string | null }>;
 export type SecretDelivery = "use" | "runtime_login" | "file";
 

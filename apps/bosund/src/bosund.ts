@@ -7,7 +7,7 @@ import { PreviewError, PreviewGitHub } from "./github-preview/provider.ts";
 import { openHistoricalClientCommand, parseThreadDeleteCommand, THREAD_DELETE, type ThreadDeletionHead, type ThreadDeleteState } from "@bosun/identity";
 import { checkpointThreadPurge, purgeThreadLocal, type RetiredWorkspace } from "./thread-deletion-local.ts";
 import { ThreadDeletionWriter, type DeletionDependency, type FrozenDeletion } from "./thread-deletion.ts";
-import { isImportSuppressed } from "./eventlog.ts";
+import { isImportSuppressed, syncSchemaVersion } from "./eventlog.ts";
 import { nativeHistoryScope } from "./native-history/index.ts";
 import { MAX_PERMISSION_RULES, progressTerminal, type RecordEnvelope } from "@bosun/protocol";
 import { classifyTool, READ_TOOLS } from "./adapters/claude/map.ts";
@@ -21,6 +21,10 @@ import { parseRecallGrant, RECALL_GRANT, RECALL_REGISTRATION, recallTools } from
 import { AccountSettingsSubscription, usageLimitDefaults } from "@bosun/identity/account-settings";
 import { buildRecoveryRotationSupport, Keyring, openGrant, verifyRecoveryRotationSupportRequest } from "@bosun/identity";
 import { resolveSettings } from "./thread-settings.ts";
+import { IMPLEMENTED_PROFILES, runtimeProfile, type ProfileId } from "@bosun/protocol";
+import { advertisedProfiles, headerProfile, profileMachine, profilesEnforced, type ProfileMachine } from "./profiles.ts";
+import { childRuntimeMatches, wireSpawn } from "./subtasks/profile-children.ts";
+import { profileChildTarget } from "./subtasks/user-retry.ts";
 import { MCP_CLIENT_OPS } from "@bosun/protocol";
 import { McpManagement, type ManagedMcpRegistration } from "./mcp/management.ts";
 import { McpRules } from "./mcp/rules.ts";
@@ -153,6 +157,8 @@ export interface BosundOptions {
   nativeHistoryEnv?: Env;
   nativeHistoryEnabled?: boolean;
   taskApprovalCap?: PermissionMode;
+  /** `nativeProfiles` from `config.json`, read once at startup (§11.5). */
+  nativeProfiles?: unknown;
   enrollmentFenced?: boolean;
   onEnrollmentRevoked?(verified: boolean): void;
   github?: GitHubOptions;
@@ -244,6 +250,8 @@ export class Bosund {
   private identityReady = false;
   readonly mcp: McpManagement;
   private readonly inventory: InventoryPublisher | undefined;
+  /** The native execution profiles this machine executes until the next start. */
+  private readonly profileMachine: ProfileMachine;
   private readonly retirement: ProjectRetirement | undefined;
   private projectRetirementReady = false;
   private inventoryTimer: ReturnType<typeof setInterval> | undefined;
@@ -337,6 +345,8 @@ export class Bosund {
 
   constructor(private readonly opts: BosundOptions) {
     this.nativeHistoryActive = !!opts.nativeHistoryEnv && (opts.nativeHistoryEnabled ?? true);
+    this.profileMachine = profileMachine(opts.nativeProfiles);
+    if (profilesEnforced()) this.fenceDisabledProfiles();
     this.settingsKeys = new Keyring(opts.identity.account);
     this.machineLabel = new MachineLabel(opts.store.log.db, opts.identity.account, opts.identity.machine.device);
     this.now = opts.limitClock?.now ?? opts.now ?? Date.now;
@@ -624,6 +634,9 @@ export class Bosund {
         scratchDirectoryManagement: () => this.scratchManagement?.available() === true,
         threadDeletion: () => this.canReconcileDeletion(),
         taskUserRetry: () => this.taskTools !== undefined,
+        runtimeProfiles: runtime => advertisedProfiles(runtime, this.profileMachine),
+        taskProfileChildren: () => true,
+        taskProfilePolicy: () => this.subtasks.taskProfilePolicy(),
         directLan: () => this.privateDirect?.inventory(),
         ...(opts.openAdapter.permissionModeCap && {
           permissionModeCap: runtime => opts.openAdapter.permissionModeCap?.(runtime),
@@ -676,6 +689,7 @@ export class Bosund {
       },
       supportedRuntime: (runtime: string) => RUNTIMES.some(({ id }) => id === runtime),
       runtimeCap: (runtime: string) => opts.openAdapter.permissionModeCap?.(runtime),
+      profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
     this.taskGrants = new TaskRefGrants(opts.store);
     this.reads = new ReadAccess(opts.store, opts.identity, opts.projects, this.taskGrants, this.now, (thread, checkout, signedPath) =>
@@ -694,6 +708,8 @@ export class Bosund {
       if (!machine) return "unknown_target";
       if (machine.policy === "reject") return "policy_rejected";
       if (!opts.taskMcp && machine.policy === "unknown") return "runtime_unavailable";
+      // A profile attempt goes only to a target that advertises profile subtasks and that runtime's profile now.
+      if (spawn.profile !== undefined && !profileChildTarget(machine, spawn.runtime, spawn.profile)) return "unsupported_target";
       if (effectiveMode(spawn.mode, cap) !== spawn.mode) return "invalid";
       if (!machine.projects.some(project => project.id === spawn.project)) return "unknown_project";
       if (!machine.runtimes.some(runtime => runtime.id === spawn.runtime &&
@@ -701,10 +717,12 @@ export class Bosund {
     };
     this.subtasks = new Subtasks(this.deviceId, new SubtaskJournal(opts.store.log.db), this.now, taskPolicy, directory ? {
         stage: (spawn, id, sealed) => {
-          if (stageRefusal(spawn)) throw new TaskToolError("declined");
+          const refusal = stageRefusal(spawn);
+          // An ineligible profile target keeps its reason, so the attempt says why it was never sent.
+          if (refusal) throw new TaskToolError(refusal === "unsupported_target" ? refusal : "declined");
           this.validateTaskContent(spawn.parentThread, spawn);
           if (sealed) this.recordSealedSpawn(spawn, id, sealed);
-          else this.sendTaskCommand(spawn.parentThread, spawn.target, { ...spawn, op: "task_spawn" }, { id, localOnly: true, defer: true });
+          else this.sendTaskCommand(spawn.parentThread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" }, { id, localOnly: true, defer: true });
           this.subtasks.journal.saveHeartbeatKey(spawn.attempt, spawn.childKey, opts.identity.list.checkpoint().seq);
         },
         retry: {
@@ -738,6 +756,8 @@ export class Bosund {
       acceptsStructured: runtime => !!directory && (runtime === "claude" || runtime === "codex" || runtime === "dsh"),
     });
     this.subtasks.journal.syncLocalPolicyCap(opts.taskApprovalCap ?? null);
+    // Child state written before profiles were enforced is settled or restaged before any task pump runs.
+    this.subtasks.migrateProfileChildren();
     if (directory) {
       const tasks = this.subtasks;
       this.taskTools = new TaskTools(tasks, {
@@ -2769,7 +2789,7 @@ export class Bosund {
           runtime.grantRecall(grant, envelope, () => persist({ kind: "final", result: applied }));
           result = applied;
         } else if (MACHINE_SETTINGS_NETWORK_OPS.has(op)) {
-          const command = parseMachineSettingsCommand(operation);
+          const command = parseMachineSettingsCommand(operation, { profiles: this.subtasks.journal.profiles });
           if (!this.inventory || command.op === "machine_remove") throw new CommandError("unsupported_op");
           const applied = { outcome: "accepted", disposition: "applied" } as const;
           result = store.atomic(() => {
@@ -3224,6 +3244,9 @@ export class Bosund {
 
   private authorizeCommand(opened: OpenedCommand): void {
     const { op, ckpt } = opened.body;
+    if (profilesEnforced() && op === "thread_create" && Object.hasOwn(opened.body, "profile")) {
+      this.opts.identity.list.approver(opened.sender.device);
+    }
     try {
       this.opts.identity.authorizeCommand(opened);
     } finally {
@@ -3616,7 +3639,7 @@ export class Bosund {
     if (!this.taskWriterReady(thread)) return { reason: "busy" };
     const at = this.now();
     try {
-      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...spawn, op: "task_spawn" }, { id, localOnly: true }, at);
+      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" }, { id, localOnly: true }, at);
       return { spawn: structuredClone(spawn), envelope, at };
     } catch (error) {
       const code = error instanceof CommandError || error instanceof ProtocolError ? error.code : undefined;
@@ -3633,7 +3656,7 @@ export class Bosund {
     if (sealed.envelope.id !== id || sealed.envelope.to !== spawn.target || !Bun.deepEquals(sealed.spawn, spawn, true)) {
       throw new RetryInvariantError();
     }
-    this.taskGrants.record(spawn.parentThread, sealed.envelope, { ...spawn, op: "task_spawn" }, [], sealed.at);
+    this.taskGrants.record(spawn.parentThread, sealed.envelope, { ...wireSpawn(spawn), op: "task_spawn" }, [], sealed.at);
   }
 
   /**
@@ -3734,7 +3757,8 @@ export class Bosund {
             }, this.now());
             this.opts.identity.createChildKey(spawn.childKey, start.parent);
             runtime = this.runtime(this.opts.store.thread(start.childThread)!);
-            const header = this.header(runtime.info);
+            // A profile child records its profile in the same transaction that creates it.
+            const header = this.header({ ...runtime.info, ...(profilesEnforced() && spawn.profile && { profile: spawn.profile }) });
             const title = cutUtf8(spawn.text.trim().split(/[\r\n]/, 1)[0]!.trimEnd(), 256);
             runtime.writer.write({ ...header, data: { ...header.data, title, parent: {
               thread: spawn.parentThread, task: spawn.task, attempt: spawn.attempt, run: spawn.parentRun,
@@ -3748,16 +3772,21 @@ export class Bosund {
         this.recovered.add(start.childThread);
         this.flushGrants();
       }
-      const header = this.opts.store.item(start.childThread, "itm_thread")?.data.parent;
+      const childHeader = this.opts.store.item(start.childThread, "itm_thread")?.data;
+      const header = childHeader?.parent;
       if (!header || !Bun.deepEquals(header, { thread: spawn.parentThread, task: spawn.task, attempt: spawn.attempt, run: spawn.parentRun }) ||
           runtime!.info.mode !== start.mode || runtime!.info.cwd !== cwd) throw new CommandError("invalid");
+      if (profilesEnforced() && !childRuntimeMatches(childHeader!, runtime!.info.runtime, spawn)) throw new CommandError("invalid");
       const result = await runtime!.startTask(start.input, () => {
         return this.identityReady && tasks.beginStart(token, start);
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
       });
-      if (result && "refused" in result) {
+      if (result && "refused" in result && result.gated) {
+        // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
+        tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
+      } else if (result && "refused" in result) {
         const inventory = this.opts.discovery?.inventory.inventory().find(entry => entry.id === spawn.runtime);
         const startFailure = inventory?.installed === false ? "runtime_missing"
           : inventory?.login === "logged_out" ? "runtime_logged_out"
@@ -4392,6 +4421,7 @@ export class Bosund {
       task: row.task, attempt: row.attempt, state: row.state, since: row.since,
       ...(row.state !== "queued" && { childThread: row.childThread }),
       ...(row.isolation && { isolation: row.isolation }), ...(row.queue && { queue: row.queue }),
+      ...(row.profile && { profile: row.profile }),
       ...(row.breaker && { breaker: row.breaker }), ...(row.lifecycle && { lifecycle: row.lifecycle }),
       ...(row.lastHeartbeat !== undefined && { lastHeartbeat: row.lastHeartbeat }),
       target: { machine: row.target, runtime: original.runtime, project: original.project },
@@ -4769,7 +4799,7 @@ export class Bosund {
     const workspaceRequest = body.workspace === "worktree"
       ? commandDigest({
           source: "client", project: body.project, runtime: body.runtime, mode: body.mode,
-          ...selection, model: body.model ?? null, base: body.base ?? null,
+          ...selection, model: body.model ?? null, base: body.base ?? null, ...(body.profile !== undefined && { profile: body.profile }),
         })
       : null;
     const existing = store.preparedThread(body.thread) ?? store.thread(body.thread);
@@ -4777,8 +4807,18 @@ export class Bosund {
       if (("nonce" in existing && existing.continuation) || store.importContinuation(body.thread)) throw new CommandError("thread_exists");
       const creation = ("nonce" in existing ? existing.creation?.selection : store.threadSettings(body.thread)?.creation)
         ?? (existing.model === null ? {} : { model: existing.model });
-      const creationRuntime = existing.scratch?.creationRuntime ?? store.item(body.thread, "itm_thread")?.data.runtime ?? existing.runtime;
-      const same = existing.project === body.project && creationRuntime === body.runtime &&
+      let creationRuntime = existing.scratch?.creationRuntime ?? store.item(body.thread, "itm_thread")?.data.runtime ?? existing.runtime;
+      let sameProfile = true;
+      if (profilesEnforced()) {
+        // Compare against the intent stored when the creation was signed, never the current header. A record committed
+        // before profiles were recorded keeps the earlier comparison and matches only a create without a profile.
+        const recorded = "nonce" in existing
+          ? { runtime: existing.scratch?.creationRuntime ?? existing.runtime, profile: existing.profile ?? null }
+          : store.profiles?.creation(body.thread) ?? { runtime: creationRuntime, profile: null };
+        creationRuntime = recorded.runtime;
+        sameProfile = recorded.profile === (body.profile ?? null);
+      }
+      const same = sameProfile && existing.project === body.project && creationRuntime === body.runtime &&
         creation.model === selection.model && creation.effort === selection.effort && creation.fast === selection.fast &&
         ("nonce" in existing ? existing.mode : store.creationPermissionMode(existing)) === body.mode && (!("nonce" in existing) || existing.nonce === body.nonce);
       if (!same || !this.workspaces.matches(body.thread, workspaceRequest)) throw new CommandError("thread_exists");
@@ -4791,6 +4831,7 @@ export class Bosund {
       persist({ kind: "thread_create" });
       return await this.completePreparedThread(existing, session);
     }
+    if (profilesEnforced()) this.admitCreateProfile(body);
     if (body.project === null) {
       if (!this.workspaces.matches(body.thread, null)) throw new CommandError("thread_exists");
       if (!this.scratch) throw new CommandError("unsupported_op");
@@ -4803,6 +4844,7 @@ export class Bosund {
       return await this.prepareGenesis({
         thread: body.thread, nonce: body.nonce, runtime: body.runtime, project: null, cwd,
         model: settings.model, mode: body.mode, createdAt: this.now(), creation: { selection, settings },
+        ...(body.profile !== undefined && { profile: body.profile as ProfileId }),
         scratch: { token: b64u(token), creationRuntime: body.runtime },
       }, persist, session, false);
     }
@@ -4819,9 +4861,25 @@ export class Bosund {
     const info: PreparedThread = {
       thread: body.thread, nonce: body.nonce, runtime: body.runtime, project: project.id,
       cwd, model: settings.model, mode: body.mode, createdAt: this.now(),
+      ...(body.profile !== undefined && { profile: body.profile as ProfileId }),
       creation: { selection, settings },
     };
     return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+  }
+
+  /**
+   * Create admission for profiles (§5.3): a profile for a runtime without one is `invalid`; a profile runtime needs its
+   * own profile and `approval_required` (`unsupported_setting`); a profile this writer does not execute now is
+   * `runtime_unavailable`.
+   */
+  private admitCreateProfile(body: Extract<CommandBody, { op: "thread_create" }>): void {
+    const profile = runtimeProfile(body.runtime);
+    if (!profile) {
+      if (body.profile !== undefined) throw new CommandError("invalid");
+      return;
+    }
+    if (body.profile !== profile || body.mode !== "approval_required") throw new CommandError("unsupported_setting");
+    if (!IMPLEMENTED_PROFILES.includes(profile) || !this.profileMachine.enabled(profile)) throw new CommandError("runtime_unavailable");
   }
 
   private async continueImport(
@@ -4844,6 +4902,8 @@ export class Bosund {
       return await this.completePreparedThread(prepared, session);
     }
     const source = importedSource(store, identity, body.sourceThread);
+    // An imported history continues only in a runtime that needs no execution profile.
+    if (profilesEnforced() && source.runtime !== "claude" && source.runtime !== "codex") throw new CommandError("runtime_unavailable");
     const project = projects.resolve(body.project);
     if (!project) throw new CommandError("unknown_project");
     const location = this.locateImportWorkspace(source.cwd, project);
@@ -5197,6 +5257,11 @@ export class Bosund {
   private writeGenesis(info: PreparedThread): void {
     const { store } = this.opts;
     store.createThread(info, info.createdAt);
+    if (store.profiles) {
+      store.profiles.recordCreation(info.thread, { runtime: info.scratch?.creationRuntime ?? info.runtime, profile: info.profile ?? null });
+      // A preparation recorded before profiles existed completes as the thread it was admitted as.
+      if (store.profiles.preparedException(info.thread)) store.profiles.convertPrepared(info.thread);
+    }
     if (info.creation) store.initializeThreadSettings(info.thread, info.creation.selection, info.creation.settings);
     if (info.continuation && info.project !== null) {
       store.saveImportContinuation(info.thread, info.continuation.sealed);
@@ -5218,8 +5283,23 @@ export class Bosund {
     this.log(`thread created thread=${info.thread} runtime=${info.runtime}`);
   }
 
+  /**
+   * The operator rows of the version-8 fence (§11.5): a profile the operator disabled at this start holds the database
+   * away from writers that would run it anyway; a start with it enabled removes the row. Written before any recovery.
+   */
+  private fenceDisabledProfiles(): void {
+    const { db } = this.opts.store.log;
+    this.opts.store.durable(() => {
+      for (const id of IMPLEMENTED_PROFILES) {
+        if (this.profileMachine.enabled(id)) db.query("DELETE FROM native_profile_fence WHERE kind = 'operator' AND key = ?").run(id);
+        else db.query("INSERT OR IGNORE INTO native_profile_fence (kind, key) VALUES ('operator', ?)").run(id);
+      }
+      syncSchemaVersion(db);
+    });
+  }
+
   /** Thread header: the first record of epoch 0 (protocol §3.3 `thread`). */
-  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation">) {
+  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation" | "profile">) {
     return {
       item: "itm_thread", kind: "thread" as const, ts: info.createdAt, status: "completed" as const,
       data: {
@@ -5229,6 +5309,7 @@ export class Bosund {
         ...(info.continuation && { runtimeEpoch: 0,
           continuedFrom: { sourceThread: info.continuation.sourceThread, method: info.continuation.method },
           ...(info.continuation.method === "context" && { continuationContext: info.continuation.context }) }),
+        ...(info.profile && { profile: headerProfile(info.profile, 0) }),
       },
     };
   }
@@ -5372,6 +5453,7 @@ export class Bosund {
     });
     const rt = new ThreadRuntime(info, writer, {
       store: this.opts.store,
+      profiles: this.profileMachine,
       importContext: () => {
         try {
           const intent = continuation();

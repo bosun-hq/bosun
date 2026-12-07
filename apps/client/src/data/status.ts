@@ -1,6 +1,7 @@
 import { USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
 import type { AccountSnapshot, AccountWindow } from "./limits";
 import { formatLimitReset } from "./limitReset";
+import { runtimeLabel } from "./runtime-identity";
 import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
@@ -52,7 +53,7 @@ export function projectStatus(threads: ReadonlyMap<ThreadId, ThreadSummary>): St
         parentThreadId: parent.id,
         subtaskItemId: task.id,
         title: task.title,
-        runtime: task.runtime === "Codex" || task.runtime === "DSH" ? task.runtime : "Claude Code",
+        runtime: runtimeLabel(task.runtime, true),
         machineId: task.machine,
         since: task.updatedAt ?? parent.updatedAt,
         ...(waitingFor && { waitingFor }),

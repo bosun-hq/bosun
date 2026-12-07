@@ -2,9 +2,10 @@
 // machine inventory the model sheet reads (Claude Code and Codex with their catalogs), the thread settings and runtime switch ports a
 // signed source has, and a log of what reached them. Params: `switch=0` (the source has no runtime switch), `settings=0` (no settings
 // port), `fail=1` (both ports reject), `efforts=none|one`, `fast=0`, `claudeFast=1` (the Claude models offer fast output too), `models=long`, `catalog=none` (the Claude catalog is empty), `only=codex` (the machine has no other runtime), `down=codex|dsh`
-// (that runtime's probe failed; `dsh` adds a third, failing runtime), `tokens=<n>`, `cap=<mode>`, `next=1` (the Codex thread has a next-turn effort), `shell=bare` (the phone shell without `Desktop`), `gate=off` (`runtimeSwitchGate.enabled = false`).
+// (that runtime's probe failed; `dsh` adds a third, failing runtime), `tokens=<n>`, `cap=<mode>`, `next=1` (the Codex thread has a next-turn effort), `shell=bare` (the phone shell without `Desktop`), `gate=off` (`runtimeSwitchGate.enabled = false`),
+// `dsh=offered|outdated` (a healthy DSH runtime whose row lists its execution profile, or an earlier writer's row without it).
 import type { ModelEffort, RuntimeModel, RuntimeSummary } from "@bosun/identity";
-import { host, mount, signal, Text } from "nsh";
+import { host, keymap, mount, signal, Text } from "nsh";
 import { Desktop } from "../Desktop";
 import { runtimeSwitchGate } from "../src/threadPicker";
 import { createStore } from "../src/store";
@@ -38,13 +39,15 @@ class Source extends FakeDataSource {
     });
     // The fake threads name their model as "Opus" and "GPT-5": the catalogs list those ids, so a thread's model is found in them.
     // `only=codex`: the machine has just the one runtime, so there is nothing to switch to.
-    const installed = host.params.only === "codex" ? ["codex"] : ["claude", "codex", ...(host.params.down === "dsh" ? ["dsh"] : [])];
+    const installed = host.params.only === "codex" ? ["codex"] : ["claude", "codex", ...(host.params.down === "dsh" || host.params.dsh ? ["dsh"] : [])];
     return (await super.machines()).map((machine) => !machine.online ? machine : {
       ...machine,
       runtimes: ([
         runtime("claude", host.params.catalog === "none" ? [] : models(claude, host.params.claudeFast === "1")),
         runtime("codex", models([["GPT-5", "GPT-6.2 Sol"], ["astra", "GPT-6.2 Astra"], ["luna", "GPT-6 Luna"]], true), host.params.down !== "codex"),
         ...(host.params.down === "dsh" ? [runtime("dsh", models([["dsh-1", "DSH 1"]], false), false)] : []),
+        ...(host.params.dsh ? [{ ...runtime("dsh", models([["dsh-1", "DSH 1"]], false)),
+          ...(host.params.dsh === "offered" && { profiles: ["dsh_native_default" as const] }) }] : []),
       ] as RuntimeSummary[]).filter((entry) => installed.includes(entry.id)),
     });
   }
@@ -63,13 +66,16 @@ mount(() => {
   const source = new Source({ connectDelayMs: 0, tokensPerSecond: Number(host.params.tokens ?? 40), permissions });
   // `next=1`: the Codex thread's writer has acknowledged a lower effort for its next turn.
   if (host.params.next) source.reportSummary("t-sync", { writerSettings: { record: "header:0", current: { runtime: "Codex", model: "GPT-5", effort: "high" }, nextTurn: { runtime: "Codex", model: "GPT-5", effort: "low" } } });
+  if (host.params.epochChange) {
+    keymap.bind({ "alt+v": () => source.reportSummary("t-sync", { runtimeEpoch: 2 }) }, { when: "always" });
+  }
   // `gate=off`: the one condition that removes 换 agent from both hosts.
   if (host.params.gate === "off") runtimeSwitchGate.enabled = false;
   if (host.params.settings === "0") (source as { setThreadSettings?: unknown }).setThreadSettings = undefined;
   if (host.params.switch !== "0") {
     Object.assign(source, {
-      switchThreadRuntime: async (thread: string, epoch: number, runtime: string, settings?: unknown) => {
-        source.calls.update((all) => [...all, `switch:${JSON.stringify({ thread, epoch, runtime, settings })}`]);
+      switchThreadRuntime: async (thread: string, epoch: number, runtime: string, settings?: unknown, profile?: string) => {
+        source.calls.update((all) => [...all, `switch:${JSON.stringify({ thread, epoch, runtime, settings, profile })}`]);
         if (host.params.fail) throw new Error("rejected");
       },
     });
