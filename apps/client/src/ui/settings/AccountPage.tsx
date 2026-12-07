@@ -43,6 +43,7 @@ export function Glyph(props: { name: GlyphName; size?: number; tint?: "descripti
  */
 export function Modal(props: {
   id: string; title: string; close: () => void; children: JSX.Element | ((request: () => void) => JSX.Element);
+  footer?: JSX.Element;
   height?: number; constrainHeight?: boolean; dismissable?: boolean;
   /** Whether closing now loses a typed value. Absent: the dialog holds nothing. */
   dirty?: () => boolean;
@@ -67,6 +68,7 @@ export function Modal(props: {
       <Scroll ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">
         {body()}
       </Scroll>
+      {props.footer}
     </>}><DiscardConfirm guard={guard} title={props.discardTitle} /></If>
     </View>
   </Dialog>;

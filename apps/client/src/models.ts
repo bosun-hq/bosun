@@ -2,7 +2,7 @@
 // these types are never serialized as commands or treated as a server capability.
 import type { Machine, Runtime } from "./data/types";
 import { runtimeNames } from "./data/runtime-labels";
-import { profileOffer, runtimeWireId } from "./data/native-profiles";
+import { AGY_RUNTIME, profileOffer, runtimeWireId } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
 export type ModelOption = {
@@ -187,9 +187,11 @@ export function choiceParts(choice: ModelChoice, catalogs: ModelCatalog[], prese
 export function withProfileOffers(catalogs: ModelCatalog[], machine: Machine | null | undefined, keep?: Runtime): ModelCatalog[] {
   if (!machine) return catalogs;
   return catalogs.map(catalog => {
-    // The thread's own runtime keeps its state; a runtime that is already unusable keeps its own reason.
-    if (catalog.runtime === keep || catalog.disabled) return catalog;
-    const offer = profileOffer(machine, runtimeWireId(catalog.runtime));
+    // The thread's own runtime keeps its state; a runtime that is already unusable keeps its own reason, except Antigravity,
+    // whose row says more exactly why its CLI cannot run (too old, stopped by Bosun, signed out).
+    const wire = runtimeWireId(catalog.runtime);
+    if (catalog.runtime === keep || (catalog.disabled && wire !== AGY_RUNTIME)) return catalog;
+    const offer = profileOffer(machine, wire);
     return offer && !offer.offered ? { ...catalog, disabled: true, unavailable: offer.reason } : catalog;
   });
 }

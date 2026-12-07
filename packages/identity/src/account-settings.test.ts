@@ -319,3 +319,10 @@ test("settings.storage.s3 encrypts user S3 config opaquely, matches protocol vec
   resetProjection.receive(cleared);
   expect(readUserS3StorageSetting(resetProjection.snapshot())).toEqual({ status: "none" });
 });
+
+test("the default runtime setting never names the Antigravity CLI", () => {
+  const ctx = setup();
+  expect(() => stageAccountSetting(ctx, journal(), phone, field, { value: "agy", hlc: clock(AT) }))
+    .toThrow(expect.objectContaining({ message: "unsupported account setting value" }));
+  expect(() => stageAccountSetting(ctx, journal(), phone, field, { value: "dsh", hlc: clock(AT) })).not.toThrow();
+});

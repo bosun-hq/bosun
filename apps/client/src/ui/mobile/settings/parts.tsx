@@ -144,7 +144,7 @@ export function PickerRow(props: {
 
 /** A bottom sheet with a title row and a close button, for the account page's actions and confirmations. */
 export function SheetFrame(props: {
-  open: boolean; title: string; onClose: () => void; testID?: string;
+  open: boolean; title: string; onClose: () => void; testID?: string; footer?: JSX.Element;
   /** The children may take `request`, which closes the way the cross does (asking first while `dirty`). */
   children: JSX.Element | ((request: () => void) => JSX.Element);
   /** A sheet that holds typed input passes this (#302): the scrim and a swipe then do nothing, and Escape and the cross ask
@@ -165,7 +165,7 @@ export function SheetFrame(props: {
       onOpenChange={(event) => { if (!event.open) props.onClose(); }}>
       <If when={guard.confirming()} else={
       <View testID={props.testID} class="min-h-0 shrink">
-        <View class="min-h-[52px] flex-row items-center gap-2 px-5">
+        <View class="min-h-[52px] flex-row items-center gap-2 px-5" classList={{ "shrink-0": !!props.footer }}>
           <Text role="header" class="min-w-0 flex-1 truncate text-xl font-bold text-title">{props.title}</Text>
           <View ref={touch(`${props.testID ?? "sheet"}:close`)} role="button" testID={`${props.testID ?? "sheet"}:close`} accessibilityLabel="关闭" onPress={close}
             class="shrink-0 items-center justify-center" style={{ width: TOUCH, height: TOUCH }}>
@@ -173,6 +173,7 @@ export function SheetFrame(props: {
           </View>
         </View>
         <Scroll class="min-h-0 shrink" contentClass="gap-3 px-5 pb-1">{body()}</Scroll>
+        {props.footer}
       </View>
       }><View class="px-5"><MobileDiscardConfirm guard={guard} title={props.discardTitle} /></View></If>
     </Sheet>

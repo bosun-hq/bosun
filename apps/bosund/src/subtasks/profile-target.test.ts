@@ -157,6 +157,27 @@ describe("admission of a profile spawn under the target's rule", () => {
     expect(ackOf(target, "tsk_off.a1")).toMatchObject({ state: "not_started", reason: "runtime_not_allowed" });
   });
 
+  test("an Antigravity spawn is refused at admission under every rule, with or without its profile", () => {
+    const target = coordinator(child.device, "target");
+    const agy = (task: string, extra: Partial<Spawn> = {}) =>
+      dshSpawn(task, { runtime: "agy", profile: "agy_native_default" as never, text: "Synthetic agy task", ...extra });
+    // Under the default rule, under an accept rule for all runtimes, and with a profile entry that cannot name it.
+    deliver(target, agy("tsk_agy_default"));
+    expect(result(policy(target, { runtimes: "all", profiles: [PROFILE] }))).toMatchObject({ outcome: "accepted" });
+    deliver(target, agy("tsk_agy_all"));
+    const { profile: _profile, ...bare } = agy("tsk_agy_bare");
+    deliver(target, bare);
+    for (const attempt of ["tsk_agy_default.a1", "tsk_agy_all.a1", "tsk_agy_bare.a1"]) {
+      expect(ackOf(target, attempt)).toMatchObject({ state: "not_started" });
+      expect(target.journal.target(attempt)?.state).not.toBe("requested");
+    }
+    // A policy cannot list it, and a profiles entry cannot name it.
+    expect(result(policy(target, { runtimes: ["agy"] }))).toMatchObject({ outcome: "rejected" });
+    expect(() => result(policy(target, { profiles: ["agy_native_default"] }))).not.toThrow();
+    expect(result(policy(target, { profiles: ["agy_native_default"] }))).not.toMatchObject({ outcome: "accepted" });
+    expect(cards(target).filter(card => card.data.runtime === "agy")).toEqual([]);
+  });
+
   test("a runtime cap below approval_required refuses", () => {
     const target = coordinator(child.device, "target");
     policy(target, { profiles: [PROFILE] });

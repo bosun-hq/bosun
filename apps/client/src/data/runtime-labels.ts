@@ -2,8 +2,14 @@ import { runtimeLimitIsCurrent, type RuntimeLimitSummary, type RuntimeSummary } 
 import type { Runtime } from "./types";
 
 export const runtimeNames: Record<RuntimeSummary["id"], Runtime> = {
-  claude: "Claude Code", codex: "Codex", dsh: "DSH",
+  claude: "Claude Code", codex: "Codex", dsh: "DSH", agy: "Antigravity",
 };
+
+/** Runtimes offered as experimental: every place that names a runtime for a choice marks them. */
+export const EXPERIMENTAL_RUNTIMES: ReadonlySet<string> = new Set<Runtime>(["Antigravity"]);
+export const EXPERIMENTAL_TAG = "实验性";
+/** A runtime label with its experimental tag where it has one ("Antigravity · 实验性"). */
+export const runtimeTitle = (label: string): string => EXPERIMENTAL_RUNTIMES.has(label) ? `${label} · ${EXPERIMENTAL_TAG}` : label;
 
 const loginLabels: Record<RuntimeSummary["login"], string> = {
   logged_in: "已登录", logged_out: "未登录", unknown: "登录状态未知",

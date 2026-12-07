@@ -97,7 +97,7 @@ export type SavedModelChoices = { machines: Record<string, ModelChoice>; threads
 
 function readSavedChoice(value: unknown): ModelChoice | null {
   const v = record(value);
-  if (v.runtime !== "Claude Code" && v.runtime !== "Codex" && v.runtime !== "DSH") return null;
+  if (v.runtime !== "Claude Code" && v.runtime !== "Codex" && v.runtime !== "DSH" && v.runtime !== "Antigravity") return null;
   return { runtime: v.runtime,
     ...(typeof v.model === "string" && { model: v.model }), ...(typeof v.effort === "string" && { effort: v.effort }),
     ...(typeof v.fast === "boolean" && { fast: v.fast }) };

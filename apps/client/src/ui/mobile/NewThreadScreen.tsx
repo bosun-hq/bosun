@@ -248,15 +248,16 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
               {/* 使用 DSH: shown every time before a DSH thread is created; cancel sends nothing. */}
               <If when={session.consent()}>
                 {(open) => (
-                  <SheetFrame open title={open().sheet.title} onClose={() => session.consent.set(null)} testID="new-thread-profile-consent">
+                  <SheetFrame open title={open().sheet.title} onClose={() => session.consent.set(null)} testID="new-thread-profile-consent" footer={
+                      <View class="shrink-0 gap-2 px-5 pt-1">
+                        <PillButton label={open().sheet.confirm} testID="new-thread-profile-confirm" variant="primary" onPress={confirmConsent} />
+                        <PillButton label={open().sheet.cancel} testID="new-thread-profile-cancel" onPress={() => session.consent.set(null)} />
+                      </View>
+                    }>
                     <View class="gap-3">
                       <Text class="text-[15px] leading-[22px] text-body">{open().sheet.intro}</Text>
                       <Consequences lines={open().sheet.lines} />
                       <Text class="text-[13px] leading-[18px] text-description">{open().sheet.footer}</Text>
-                      <View class="gap-2 pt-1">
-                        <PillButton label={open().sheet.confirm} testID="new-thread-profile-confirm" variant="primary" onPress={confirmConsent} />
-                        <PillButton label={open().sheet.cancel} testID="new-thread-profile-cancel" onPress={() => session.consent.set(null)} />
-                      </View>
                     </View>
                   </SheetFrame>
                 )}

@@ -166,6 +166,18 @@ export const ERROR_CODES = {
     "Resource not found."],
 } as const satisfies Readonly<Record<number, readonly [ErrorEntryTemplate, string]>>;
 
+/**
+ * One runtime's view of a tier table: the shared entries with some replaced by that runtime's own tier and reason.
+ * Only names the table already has may be replaced, so every runtime's view covers exactly the pinned schema.
+ */
+export function withTiers<Tier extends string, T extends Table<Tier>>(table: T,
+  changes: Partial<Record<keyof T, readonly [Tier, string]>>): Readonly<Record<keyof T, readonly [Tier, string]>> {
+  for (const name of Object.keys(changes)) {
+    if (!Object.hasOwn(table, name)) throw new Error(`ACP tier override names an unknown entry: ${name}`);
+  }
+  return Object.freeze({ ...table, ...changes }) as Readonly<Record<keyof T, readonly [Tier, string]>>;
+}
+
 export function tier<T extends Table<string>>(table: T, name: unknown): T[keyof T][0] | undefined {
   return typeof name === "string" && Object.hasOwn(table, name) ? table[name as keyof T]![0] : undefined;
 }

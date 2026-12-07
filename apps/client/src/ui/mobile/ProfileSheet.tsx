@@ -38,7 +38,12 @@ export function MobileProfileSheet(props: { store: Store }) {
   const adopting = () => s.profileExplainer()?.step === "adopt";
   const title = () => adopting() ? ready()?.title ?? "线程已经变化" : s.profileExplainerView()?.title ?? "执行配置";
   return (
-    <SheetFrame open title={title()} onClose={close} testID="profile-sheet">
+    <SheetFrame open title={title()} onClose={close} testID="profile-sheet" footer={<If when={adopting() ? ready() : undefined}>{(c) => (
+        <View class="shrink-0 gap-2 px-5 pt-1">
+          <PillButton label={c().confirm} testID="profile-adoption-confirm" variant="primary" onPress={confirm} />
+          <PillButton label={c().cancel} testID="profile-adoption-cancel" onPress={close} />
+        </View>
+      )}</If>}>
       <If when={adopting()} else={
         <If when={s.profileExplainerView()}>
           {(view) => (
@@ -68,13 +73,9 @@ export function MobileProfileSheet(props: { store: Store }) {
           {(c) => (
             <View class="gap-3">
               <Consequences lines={c().lines} />
-              <Text class="text-[13px] font-medium leading-[18px] text-subtitle">DSH 执行配置意味着：</Text>
+              <Text class="text-[13px] font-medium leading-[18px] text-subtitle">{c().meaning}</Text>
               <Consequences lines={c().statement} />
               <Each of={c().warnings}>{(line) => <Text class="text-[15px] leading-[22px] text-warning-fg">{line()}</Text>}</Each>
-              <View class="gap-2 pt-1">
-                <PillButton label={c().confirm} testID="profile-adoption-confirm" variant="primary" onPress={confirm} />
-                <PillButton label={c().cancel} testID="profile-adoption-cancel" onPress={close} />
-              </View>
             </View>
           )}
         </If>

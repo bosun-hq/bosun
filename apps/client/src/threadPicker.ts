@@ -5,6 +5,7 @@
 import type { Machine, Runtime } from "./data/types";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, withProfileOffers, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
 import { switchProfile, type SwitchProfile } from "./data/native-profiles";
+import { runtimeTitle } from "./data/runtime-labels";
 
 /** "Claude Code" → "Claude": the boards name a runtime by its product, not by its binary. */
 export const runtimeShort = (runtime: string): string => runtime === "Claude Code" ? "Claude" : runtime;
@@ -262,7 +263,7 @@ export function levelTwo(picker: ThreadPicker): Group[] {
   return picker.catalogs.filter((c) => picker.runtimeSwitch || c.runtime === own).map((c): Group => {
     const disabled = !picker.interactive || !!c.disabled;
     return {
-      runtime: c.runtime, label: runtimeShort(c.runtime), disabled, ...(c.loading && { loading: true }),
+      runtime: c.runtime, label: runtimeTitle(runtimeShort(c.runtime)), disabled, ...(c.loading && { loading: true }),
       reason: c.disabled ? (c.unavailable ?? `${runtimeShort(c.runtime)} 在这台机器上不可用`) : (c.unavailable ?? null),
       models: c.models.map((m: ModelOption) => ({
         id: m.id, name: m.name, selected: c.runtime === picker.shown.runtime && m.id === picker.shown.model,

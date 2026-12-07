@@ -12,7 +12,7 @@ import type { RuntimeId } from "../runtimes.ts";
 import { VERSION } from "../version.ts";
 import { AccountRegistry } from "./accounts.ts";
 import { RateLimitBook } from "./ratelimits.ts";
-import { type ProbeOptions, type ProbedRuntime, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
+import { currentAgyRow, type ProbeOptions, type ProbedRuntime, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
 import { extractRateLimitWait, type QuotaProbeOutcome } from "./runtime-quota-cadence.ts";
 import { currentClaudeQuota, freshQuotaTime, type CurrentRuntimeQuota } from "./runtime-quota-state.ts";
 import { normalizeClaudeQuotaEvent, type NativeClaudeQuotaWindow, type NativeRuntimeQuota } from "./runtime-quota-native.ts";
@@ -121,7 +121,7 @@ export class InventoryService {
     } else this.usage.close();
   }
 
-  /** Probe Claude Code, Codex and DSH. Labels go to the local registry only. */
+  /** Probe Claude Code, Codex, DSH and the Antigravity CLI. Labels go to the local registry only. */
   async refreshRuntimes(skipQuota = false): Promise<RuntimeInventory[]> {
     const result = await probeRuntimes({ ...this.probeOptions(), skipQuota });
     if (this.closed) return [];
@@ -338,10 +338,11 @@ export class InventoryService {
 
   /** Runtimes without local labels. Health reports the binary probe; quotas are separate. */
   inventory(): RuntimeInventory[] {
-    return this.runtimes.map(({ accounts, ...runtime }) => ({
+    const at = this.now();
+    return this.runtimes.map(({ accounts, ...runtime }) => currentAgyRow({
       ...runtime,
       accounts: accounts.map(({ label: _label, ...ref }) => ref),
-    }));
+    }, this.options.probe?.agy, at));
   }
 
   /** The object to seal into the machine's encrypted inventory (pending the #116 contract). */

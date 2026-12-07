@@ -313,6 +313,10 @@ export interface RuntimeAdapter {
   readonly nativeStateKey?: string | undefined;
   /** Releases a native conversation's writer at an idle turn boundary. */
   releaseIdleWriter?(): Promise<void>;
+  /** The writer closes an adapter that has had no work for this long (it reopens on the next message). */
+  readonly idleReleaseMs?: number;
+  /** A committed approval rule change; a runtime that cannot enforce rules stops a turn a restrictive rule now covers. */
+  rulesChanged?(): void;
   /** Previous Claude state key proven to describe this same resumed session. */
   readonly legacyNativeStateKey?: string | undefined;
   /** False when the adapter has reserved an ID but establishes its session on first use. */

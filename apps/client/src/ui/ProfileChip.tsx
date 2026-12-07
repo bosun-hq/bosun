@@ -62,7 +62,12 @@ export function ProfileExplainerDialog(props: { store: Store }) {
             )}
           </If>
         }>
-          <Modal id="profile-adoption" title={ready()?.title ?? "线程已经变化"} close={close} height={680} constrainHeight>
+          <Modal id="profile-adoption" title={ready()?.title ?? "线程已经变化"} close={close} height={680} constrainHeight footer={<If when={ready()}>{(c) => (
+            <View class="shrink-0 flex-row justify-end gap-2">
+              <Button testID="profile-adoption-cancel" label={c().cancel} variant="tertiary" onPress={close} />
+              <Button testID="profile-adoption-confirm" label={c().confirm} variant="primary" onPress={confirm} />
+            </View>
+          )}</If>}>
             <If when={ready()} else={
               <View class="gap-3.5">
                 <Text testID="profile-adoption-changed" class="text-sm leading-[22px] text-subtitle">
@@ -77,15 +82,11 @@ export function ProfileExplainerDialog(props: { store: Store }) {
                 <View class="gap-3.5">
                   <Bullets lines={c().lines} />
                   <View class="gap-1.5">
-                    <Text class="text-xs font-medium leading-4 text-subtitle">DSH 执行配置意味着：</Text>
+                    <Text class="text-xs font-medium leading-4 text-subtitle">{c().meaning}</Text>
                     <Bullets lines={c().statement} />
                   </View>
                   <View testID="profile-adoption-warnings" class="gap-1">
                     <Each of={c().warnings}>{(line) => <Text class="text-sm leading-[22px] text-warning-fg">{line()}</Text>}</Each>
-                  </View>
-                  <View class="mt-1.5 flex-row justify-end gap-2">
-                    <Button testID="profile-adoption-cancel" label={c().cancel} variant="tertiary" onPress={close} />
-                    <Button testID="profile-adoption-confirm" label={c().confirm} variant="primary" onPress={confirm} />
                   </View>
                 </View>
               )}

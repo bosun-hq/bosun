@@ -1,7 +1,7 @@
 // Which runtime a thread header or task record names, as the client labels it (§11.5).
 import type { Runtime } from "./types";
 
-const LABELS: Readonly<Record<string, Runtime>> = { claude: "Claude Code", codex: "Codex", dsh: "DSH" };
+const LABELS: Readonly<Record<string, Runtime>> = { claude: "Claude Code", codex: "Codex", dsh: "DSH", agy: "Antigravity" };
 const KNOWN: ReadonlySet<string> = new Set(Object.values(LABELS));
 const RUNTIME_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
 
@@ -17,7 +17,7 @@ export function runtimeLabel(value: unknown, labels = false): Runtime {
   return RUNTIME_ID.test(value) ? value as Runtime : "Claude Code";
 }
 
-/** A label this build knows: Claude Code, Codex or DSH. */
+/** A label this build knows: Claude Code, Codex, DSH or Antigravity. */
 export function isKnownRuntime(label: string): boolean {
   return KNOWN.has(label);
 }

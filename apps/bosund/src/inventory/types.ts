@@ -66,6 +66,8 @@ export interface RuntimeInventory {
   models?: RuntimeModel[];
   catalogProblem?: ModelCatalogProblem;
   health: HealthCheck;
+  /** Why an installed Antigravity CLI cannot run: an outdated or quarantined reported version. */
+  buildState?: "outdated" | "quarantined" | "quarantine_unsaved";
 }
 
 /** Latest known state of one account's limit window (#116 §6 "account snapshot"). */

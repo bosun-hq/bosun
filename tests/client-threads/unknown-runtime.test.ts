@@ -17,38 +17,44 @@ describe("runtimeLabel", () => {
     expect(runtimeLabel("claude")).toBe("Claude Code");
     expect(runtimeLabel("codex")).toBe("Codex");
     expect(runtimeLabel("dsh")).toBe("DSH");
+    expect(runtimeLabel("agy")).toBe("Antigravity");
     expect(runtimeLabel(undefined)).toBe("Claude Code");
     expect(runtimeLabel("")).toBe("Claude Code");
-    expect(runtimeLabel("agy")).toBe("agy" as never);
+    expect(runtimeLabel("nova")).toBe("nova" as never);
     expect(runtimeLabel("Codex")).toBe("Codex" as never);
     expect(runtimeLabel("Codex", true)).toBe("Codex");
     expect(runtimeLabel("bad id with spaces")).toBe("Claude Code");
     expect(isKnownRuntime("DSH")).toBe(true);
-    expect(isKnownRuntime("agy")).toBe(false);
+    expect(isKnownRuntime("Antigravity")).toBe(true);
+    expect(isKnownRuntime("nova")).toBe(false);
   });
 });
 
 for (const [name, summary] of [["live", live], ["cached", cached]] as const) {
   test(`${name}: an unknown runtime shows its id and offers no model or effort settings`, () => {
-    const unknown = summary({ runtime: "agy", runtimeEpoch: 0, model: "gemini", effort: "high", mode: "approval_required",
-      profile: { id: "agy_native_default", runtimeEpoch: 0 } });
-    expect(unknown.location.runtime).toBe("agy" as never);
+    const unknown = summary({ runtime: "nova", runtimeEpoch: 0, model: "synthetic", effort: "high", mode: "approval_required" });
+    expect(unknown.location.runtime).toBe("nova" as never);
     expect(unknown.writerSettings).toBeUndefined();
     const known = summary({ runtime: "codex", model: "gpt", effort: "high" });
     expect(known.location.runtime).toBe("Codex");
     expect(known.writerSettings?.current).toMatchObject({ runtime: "Codex", model: "gpt" });
     expect(summary({}).location.runtime).toBe("Claude Code");
+    // Antigravity is known: its label, and the profile its header records.
+    const agy = summary({ runtime: "agy", runtimeEpoch: 0, model: "synthetic", mode: "approval_required",
+      profile: { id: "agy_native_default", runtimeEpoch: 0 } });
+    expect(agy.location.runtime).toBe("Antigravity");
+    expect(agy.executionProfile).toEqual({ kind: "valid", profile: "agy_native_default" });
   });
 }
 
 test("a task naming an unknown runtime keeps the id", () => {
   const item = taskItem({ item: "tsk_1", kind: "task", status: "running", ts: 1,
-    data: { title: "t", target: { machine: "dev_mini", runtime: "agy", project: "prj_x" }, state: "running" } });
-  expect(item.target).toBe("dev_mini · agy · prj_x");
+    data: { title: "t", target: { machine: "dev_mini", runtime: "nova", project: "prj_x" }, state: "running" } });
+  expect(item.target).toBe("dev_mini · nova · prj_x");
 });
 
 test("no model catalog exists for an unknown runtime", () => {
-  const catalogs = runtimeCatalogs({ id: "dev_mini", runtimes: [] } as never, ["agy" as never]);
+  const catalogs = runtimeCatalogs({ id: "dev_mini", runtimes: [] } as never, ["nova" as never]);
   expect(catalogs.map(catalog => catalog.models.length)).toEqual([0]);
   expect(catalogs[0]!.disabled).toBe(false);
 });

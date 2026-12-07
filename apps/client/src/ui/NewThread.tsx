@@ -10,7 +10,7 @@ import { projectKey, type Project } from "../data/projects";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
 import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
-import { dshConsentSheet, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
+import { consentSheet, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { Bullets, Modal } from "./settings/AccountPage";
 import { threadTarget, type Picker } from "../projects/picker";
@@ -178,7 +178,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (offer && (!offer.offered || profile !== offer.profile)) {
       if (!offer.offered || !machine()) return;
       consent.set({ text, attached, key: consentKey(), profile: offer.profile,
-        sheet: dshConsentSheet(machine()!.name, target.project !== null && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
+        sheet: consentSheet(offer.profile, machine()!.name, target.project !== null && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
       return;
     }
     const projectPart = target.project !== null
@@ -441,11 +441,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       </View>
       <If when={consent()}>
         {(open) => (
-          <Modal id="new-thread-profile-consent" title={open().sheet.title} close={() => consent.set(null)} height={560} constrainHeight>
-            <Text class="text-sm leading-[22px] text-body">{open().sheet.intro}</Text>
-            <Bullets lines={open().sheet.lines} />
-            <Text class="text-xs leading-5 text-description">{open().sheet.footer}</Text>
-            <View class="mt-1.5 flex-row justify-end gap-2">
+          <Modal id="new-thread-profile-consent" title={open().sheet.title} close={() => consent.set(null)} height={560} constrainHeight footer={
+            <View class="shrink-0 flex-row justify-end gap-2">
               <Button testID="new-thread-profile-cancel" label={open().sheet.cancel} variant="tertiary" onPress={() => consent.set(null)} />
               <Button testID="new-thread-profile-confirm" label={open().sheet.confirm} variant="primary" onPress={() => {
                 const shown = consent();
@@ -456,6 +453,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 void dispatchMessage(shown.text, shown.attached, shown.profile);
               }} />
             </View>
+          }>
+            <Text class="text-sm leading-[22px] text-body">{open().sheet.intro}</Text>
+            <Bullets lines={open().sheet.lines} />
+            <Text class="text-xs leading-5 text-description">{open().sheet.footer}</Text>
           </Modal>
         )}
       </If>

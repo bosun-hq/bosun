@@ -55,6 +55,7 @@ export function runtimeName(value: unknown): string {
   if (value === "codex") return "Codex";
   if (value === "claude") return "Claude Code";
   if (value === "dsh") return "DSH";
+  if (value === "agy") return "Antigravity";
   return id(value) ?? "";
 }
 

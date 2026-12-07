@@ -45,6 +45,7 @@ import { createCommandLock } from "./commandLock";
 import { ApprovalReceipt } from "./ApprovalReceipt";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
 import { ToolSearchLines } from "./ToolSearchLines";
+import { ExactRows } from "./ExactRows";
 import { heldKeyGuard } from "./heldKey";
 import { decisionGuard } from "../decisionGuard";
 import { approvalGuardKey, reviewedFrame } from "./reviewedFrame";
@@ -83,7 +84,8 @@ function AllowMoreMenu(props: {
     allowScope(s, props.item(), scope);
   };
   return (
-    <If when={!s.readOnlyChild()}>
+    // A request that can only be allowed once (Antigravity) offers nothing more: no remembered scope, no 本线程不再询问.
+    <If when={!s.readOnlyChild() && !props.item().onceOnly}>
       <Menu
         placement="bottom"
         align="start"
@@ -159,7 +161,8 @@ export function CompactApproval(props: {
   const state = () => props.item().state;
   const historical = () => state() === "pending" && s.approvalReadOnly();
   const covered = () => Boolean(props.covered?.());
-  const isCommand = () => !props.item().type || props.item().type === "command";
+  // A mediated runtime's command is shown by its exact rows, not as a command line.
+  const isCommand = () => (!props.item().type || props.item().type === "command") && !props.item().exact;
   const command = () => props.item().command;
   const unfolded = () => s.card<boolean>(id(), "unfolded", false);
   const cmd = createCommandLock({
@@ -250,7 +253,10 @@ export function CompactApproval(props: {
         </If>
         <If when={props.item().toolSearch}><Text class="text-xs text-description">{TOOL_SEARCH_NOTE}</Text></If>
         {/* The same exact subject as the full card: an MCP tool's arguments, a file change's size. */}
-        <If when={props.item().type === "tool" ? props.item().tool : undefined}>
+        <If when={props.item().exact}>
+          {(exact) => <ExactRows testID={`subagent-approval-exact:${id()}`} sections={() => exact().sections} />}
+        </If>
+        <If when={props.item().type === "tool" && !props.item().exact ? props.item().tool : undefined}>
           {(tool) => (
             <View testID={`subagent-approval-args:${id()}`} class="gap-0.5">
               <Each of={tool().args} key="index">
@@ -479,6 +485,32 @@ function ApprovalToolBody(props: { id: () => string; item: () => ApprovalItem; s
   );
 }
 
+/** A mediated runtime's request: its title line, then every bound field exactly (ExactRows). */
+function ApprovalExactBody(props: { id: () => string; item: () => ApprovalItem; store: Store; exact: () => NonNullable<ApprovalItem["exact"]> }) {
+  return (
+    <>
+      <View class="flex-row items-center gap-2.5">
+        <View class="h-7 w-7 items-center justify-center rounded-lg bg-primary">
+          <Text class="text-xs font-semibold text-primary-foreground">{props.exact().title.slice(0, 1).toUpperCase()}</Text>
+        </View>
+        <View class="flex-1">
+          <Text class="select-text text-sm font-semibold text-title">{props.exact().title}</Text>
+          <If when={props.exact().note}><Text class="text-xs text-description">{props.exact().note}</Text></If>
+        </View>
+      </View>
+      <ExactRows testID={`tool-args:${props.id()}`} sections={() => props.exact().sections} />
+      {/* What the approval covers, in plain words (an edit replaces one piece of text, or writes the whole file). */}
+      <Each of={props.exact().notes ?? []} key="index">
+        {(note) => <Text testID={`exact-note:${props.id()}`} class="text-xs text-description">{note()}</Text>}
+      </Each>
+      <If when={props.item().reason}>
+        <Text class="text-xs text-description">{`原因：${props.item().reason}`}</Text>
+      </If>
+      <RawData store={props.store} itemId={props.id()} raw={props.item().raw} label="查看原始参数" />
+    </>
+  );
+}
+
 /** A spawn approval that names an execution profile: where it runs, what the profile means, that it is once only, and what the
  * target machine is expected to do; or, for a profile this client cannot show, why it cannot be approved here. */
 function ApprovalProfileBody(props: { id: () => string; shown: () => { view?: SourceApprovalView; blocked?: string } }) {
@@ -672,7 +704,7 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
   // Shared folding + fail-closed render verification: every command starts locked until complete visible layout is verified.
   const command = () => props.item().command;
   const cmd = createCommandLock({
-    active: () => type() === "command",
+    active: () => type() === "command" && !props.item().exact,
     text: command,
     identity: () => approvalGuardKey(props.item()),
     unfolded,
@@ -721,16 +753,20 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
         header={<Origin what={props.item().networkHost ? NETWORK_TITLE : props.item().toolSearch ? TOOL_SEARCH_TITLE : "需要批准"} machine={where().machine} runtime={where().runtime} />}
         badge={<Badge text={historical() ? "历史审批" : "等你批准"} tone={historical() ? "muted" : "warning"} />}
       >
-        <If when={type() === "command"}>
+        {/* A mediated runtime's request (Antigravity, DSH) is shown exactly, in place of the usual body. */}
+        <If when={props.item().exact}>
+          {(exact) => <ApprovalExactBody id={id} item={props.item} store={s} exact={exact} />}
+        </If>
+        <If when={type() === "command" && !props.item().exact}>
           <ApprovalCommandBody id={id} item={props.item} project={project} machine={() => where().machine} command={command} unfolded={unfolded} cmd={cmd} />
         </If>
-        <If when={type() === "file_change"}>
+        <If when={type() === "file_change" && !props.item().exact}>
           <ApprovalFileChangeBody id={id} item={props.item} />
         </If>
         <If when={type() === "network"}>
           <ApprovalNetworkBody item={props.item} />
         </If>
-        <If when={type() === "tool" ? props.item().tool : undefined}>
+        <If when={type() === "tool" && !props.item().exact ? props.item().tool : undefined}>
           {(tool) => <ApprovalToolBody id={id} item={props.item} store={s} tool={tool} />}
         </If>
         <If when={profileView()}>

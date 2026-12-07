@@ -32,8 +32,9 @@ type Level = { kind: "one" } | { kind: "two" } | { kind: "three"; confirmation: 
 
 /** The runtime's mark in its series colour (the desktop's `RuntimeMark` at the sheet's size). */
 export function RuntimeGlyph(props: { runtime: string; size?: number }) {
-  const color = () => props.runtime === "Codex" ? token("series-codex") : props.runtime === "DSH" ? token("series-dsh") : token("series-claude");
-  return <Icon name={props.runtime === "Codex" ? "hexagonDot" : "asterisk"} size={props.size ?? 20} color={color()} />;
+  const color = () => props.runtime === "Codex" ? token("series-codex") : props.runtime === "DSH" ? token("series-dsh")
+    : props.runtime === "Antigravity" ? token("description") : token("series-claude");
+  return <Icon name={props.runtime === "Codex" ? "hexagonDot" : props.runtime === "Antigravity" ? "prompt" : "asterisk"} size={props.size ?? 20} color={color()} />;
 }
 
 /** The effort as a discrete slider: exactly one stop per effort the catalog lists, drag snaps, a press on the track picks the stop under
@@ -279,6 +280,13 @@ function ModelLevelThree(props: {
 }) {
   const consent = () => { const profile = props.confirmation().profile; return profile && "sheet" in profile ? profile.sheet : undefined; };
   const blocked = () => { const profile = props.confirmation().profile; return profile && "blocked" in profile ? profile.blocked : undefined; };
+  const Confirm = () => (
+    <View ref={touch("model-switch-confirm")} role="button" testID="model-switch-confirm" accessibilityLabel={consent()?.confirm ?? "交接"} disabled={props.busy() || !!blocked()}
+      accessibilityState={{ disabled: props.busy() || !!blocked() }} onPress={() => { if (!blocked()) void props.onHandOver(props.confirmation()); }}
+      class="shrink-0 items-center justify-center rounded-full bg-primary active:bg-primary-pressed" classList={{ "opacity-[.45]": props.busy() || !!blocked() }} style={{ minHeight: TOUCH }}>
+      <Text class="text-base font-semibold text-primary-foreground">{props.busy() ? "交接中…" : consent()?.confirm ?? "交接"}</Text>
+    </View>
+  );
   return (
     <View testID="model-switch" class="min-h-0 shrink gap-2">
       <NavBar title={`换到 ${runtimeShort(props.confirmation().choice.runtime)}`} onBack={props.onBack} />
@@ -307,13 +315,10 @@ function ModelLevelThree(props: {
               </Card>
             )}
           </If>
-          <View ref={touch("model-switch-confirm")} role="button" testID="model-switch-confirm" accessibilityLabel={consent()?.confirm ?? "交接"} disabled={props.busy() || !!blocked()}
-            accessibilityState={{ disabled: props.busy() || !!blocked() }} onPress={() => { if (!blocked()) void props.onHandOver(props.confirmation()); }}
-            class="items-center justify-center rounded-full bg-primary active:bg-primary-pressed" classList={{ "opacity-[.45]": props.busy() || !!blocked() }} style={{ minHeight: TOUCH }}>
-            <Text class="text-base font-semibold text-primary-foreground">{props.busy() ? "交接中…" : consent()?.confirm ?? "交接"}</Text>
-          </View>
+          <If when={!consent()}><Confirm /></If>
         </View>
       </Scroll>
+      <If when={consent()}><Confirm /></If>
     </View>
   );
 }

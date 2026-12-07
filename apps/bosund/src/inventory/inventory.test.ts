@@ -87,6 +87,7 @@ test("nothing installed: every runtime is runtime_unavailable", async () => {
     ["claude", false, "runtime_unavailable"],
     ["codex", false, "runtime_unavailable"],
     ["dsh", false, "runtime_unavailable"],
+    ["agy", false, "runtime_unavailable"],
   ]);
 });
 

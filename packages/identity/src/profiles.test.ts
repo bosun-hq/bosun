@@ -38,9 +38,20 @@ describe("inventory readers", () => {
       { id: "codex", login: "logged_in", accountCount: 1, profiles: ["dsh_native_default"] },
       { id: "agy", login: "logged_in", profiles: ["agy_native_default"] },
     ])!;
-    expect(rows.map(row => row.id)).toEqual(["codex", "dsh"]);
+    expect(rows.map(row => row.id)).toEqual(["codex", "dsh", "agy"]);
     expect(rows.find(row => row.id === "dsh")!.profiles).toEqual(["dsh_native_default"]);
     expect(rows.find(row => row.id === "codex")).not.toHaveProperty("profiles");
+    expect(rows.find(row => row.id === "agy")!.profiles).toEqual(["agy_native_default"]);
+  });
+
+  test("an Antigravity row keeps its build state only when it is a known value", () => {
+    const rows = readRuntimeSummaries([
+      { id: "agy", login: "unknown", version: "1.5.26", healthy: false, buildState: "outdated", profiles: ["agy_native_default"] },
+      { id: "dsh", login: "logged_in", buildState: "outdated" },
+    ])!;
+    expect(rows.find(row => row.id === "agy")).toMatchObject({ version: "1.5.26", healthy: false, buildState: "outdated" });
+    expect(rows.find(row => row.id === "dsh")).not.toHaveProperty("buildState");
+    expect(readRuntimeSummaries([{ id: "agy", login: "unknown", buildState: "maybe" }])![0]).not.toHaveProperty("buildState");
   });
 
   test("taskProfileChildren and taskProfilePolicy are read only from a machine, and only when well formed", () => {

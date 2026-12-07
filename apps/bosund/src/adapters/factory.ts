@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { NativeSessionMissing } from "./types.ts";
 // Production adapter factory: maps a thread's runtime to its adapter on the shared RuntimeAdapter
-// contract: Claude (BOS-103), Codex (BOS-301) and DSH (BOS-302).
+// contract: Claude (BOS-103), Codex (BOS-301), DSH (BOS-302) and the Antigravity CLI.
 import type { RuntimeStatus } from "../runtimes.ts";
 import { discoverRuntimes, runtimeEnv } from "../runtimes.ts";
 import type { AdapterFactory } from "../thread.ts";
@@ -13,6 +13,8 @@ import { claudeNativeFork } from "./claude/native-fork.ts";
 import { type CodexOptions, openCodexAdapter } from "./codex/index.ts";
 import type { CodexForkRuntime } from "./codex/reference-fork.ts";
 import { openDshAdapter, type DshAdapterConfig } from "./dsh/adapter.ts";
+import { agyStateKey, openAgyAdapter, type AgyAdapterConfig } from "./agy/adapter.ts";
+import type { AgyState } from "./agy/state.ts";
 import { probeClaude } from "../inventory/runtimes-probe.ts";
 import { dshAccount } from "../inventory/accounts.ts";
 import { runArgv } from "../exec.ts";
@@ -36,6 +38,11 @@ export interface FactoryOptions {
   /** Extra Codex options (tests inject `argv` for the fake app-server). */
   codex?: Partial<CodexOptions>;
   dsh?: Partial<DshAdapterConfig>;
+  /**
+   * The Antigravity CLI: the machine's shared state (version gate, quarantine, catalog) and its launch environment.
+   * Without a state agy cannot run.
+   */
+  agy?: { state: AgyState; env?: Record<string, string | undefined> } & Partial<Pick<AgyAdapterConfig, "binary" | "log" | "timing">>;
 }
 
 /** Native Codex approval knobs. An untrusted command is routed to Bosun for a single decision. */
@@ -122,6 +129,20 @@ export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory
         }
         return openDshAdapter({ ...config, ...opts.dsh, binary, env, nativeStateKey, activeAccount });
       }
+      case "agy": {
+        const state = opts.agy?.state;
+        const status = (await runtimes()).find(r => r.id === "agy");
+        const binary = opts.agy?.binary ?? status?.path;
+        if (!state || !binary || mode !== "approval_required") throw new Error("Antigravity is unavailable for this permission mode");
+        const env = { ...process.env, ...opts.agy?.env };
+        const nativeStateKey = agyStateKey(env);
+        if (config.resume && config.expectedSession && config.expectedSession.state !== nativeStateKey) throw new NativeSessionMissing();
+        const { state: _state, env: _env, ...rest } = opts.agy!;
+        return openAgyAdapter({
+          ...config, ...rest, binary, env, state, nativeStateKey,
+          ...(status && { discoveredVersion: status.version }),
+        });
+      }
       default:
         throw new Error(`runtime ${thread.runtime} has no adapter yet`);
     }
@@ -132,6 +153,7 @@ export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory
       if (verifier) return { localCredential: () => opts.localBillingCredential?.(runtime), busy: () => false };
     };
   }
+  if (opts.agy) factory.agy = opts.agy.state;
   factory.permissionModeCap = runtime => runtime === "claude" ? normalizeApprovalMode(opts.modeCap ?? "full_access") : undefined;
   factory.creationModeCap = () => opts.modeCap ?? "approval_required";
   factory.claudeNativeFork = async () => {

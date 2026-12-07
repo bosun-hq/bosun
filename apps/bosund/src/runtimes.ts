@@ -4,7 +4,7 @@ import { type Env, userHome } from "./config.ts";
 import { type Runner, runArgv } from "./exec.ts";
 import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "./runtime-launch-env.ts";
 
-export type RuntimeId = "claude" | "codex" | "dsh";
+export type RuntimeId = "claude" | "codex" | "dsh" | "agy";
 export type LoginState = "logged_in" | "logged_out" | "unknown";
 
 /** Bosun's ACP launch policy, enforced by the final DSH patch and launch environment. */
@@ -118,6 +118,7 @@ export function defaultExtraCandidates(env: Env = process.env): Record<RuntimeId
     claude: [join(home, ".claude", "local", "claude")],
     codex: [CODEX_APP_BINARY, join(home, CODEX_APP_BINARY)],
     dsh: [DSH_APP_BINARY, join(home, DSH_APP_BINARY)],
+    agy: [],
   };
 }
 
@@ -216,7 +217,18 @@ const dsh: RuntimeSpec = {
   },
 };
 
-export const RUNTIMES: readonly RuntimeSpec[] = [claude, codex, dsh];
+const agy: RuntimeSpec = {
+  id: "agy",
+  name: "Antigravity",
+  command: "agy",
+  async login() {
+    // Bosun never reads the Antigravity CLI's credential files. The inventory asks the CLI itself over ACP, and only
+    // when its reported version is one this writer supports and has not quarantined.
+    return { state: "unknown", method: null, detail: "checked over ACP by the runtime inventory" };
+  },
+};
+
+export const RUNTIMES: readonly RuntimeSpec[] = [claude, codex, dsh, agy];
 
 async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOptions, "nativeEnv">>): Promise<RuntimeStatus> {
   const { env, run, extraDirs, extraCandidates, timeoutMs } = options;
@@ -254,7 +266,7 @@ async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOp
   return { ...base, installed: true, path: binary, version, login, error };
 }
 
-/** Locate Claude Code, Codex and DSH, read their versions and login state. */
+/** Locate Claude Code, Codex, DSH and the Antigravity CLI, read their versions and login state. */
 export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<RuntimeStatus[]> {
   const env = options.env ?? process.env;
   const resolved: Required<Omit<DiscoveryOptions, "nativeEnv">> = {

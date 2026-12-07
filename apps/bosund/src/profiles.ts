@@ -173,7 +173,14 @@ const CEILING: Failure = {
   class: "permission_error", retryable: false, message: "The thread's permission ceiling does not allow its execution profile",
 };
 
-const GATE_FAILURES: ReadonlySet<Failure> = new Set([UNAUTHORIZED, DISABLED, CEILING]);
+const GATE_FAILURES = new WeakSet<Failure>([UNAUTHORIZED, DISABLED, CEILING]);
+
+/** An Antigravity refusal of the gate: an outdated or quarantined version, or a restrictive rule. */
+function runtimeRefusal(failure: Failure): Failure {
+  const refusal = { ...failure, retryable: false };
+  GATE_FAILURES.add(refusal);
+  return refusal;
+}
 
 /** The gate failure a refused submission carries, if it was refused by the gate. */
 export function gateFailure(failure: Failure | undefined): Failure | undefined {
@@ -198,11 +205,21 @@ export interface GateInput {
   header: { runtime?: unknown; runtimeEpoch?: unknown; profile?: unknown } | undefined;
 }
 
+/** What the gate checks for a runtime with an operational state of its own (the Antigravity CLI, §10.5). */
+export interface RuntimeChecks {
+  /** The installed version is outdated, unparsable or quarantined, or the CLI is signed out: `runtime_unavailable`. */
+  build?(): Failure | undefined;
+  /** An applicable `deny` or `ask` rule the runtime cannot enforce: `permission_error`. */
+  rules?(): Failure | undefined;
+}
+
 /**
- * The writer gate (§5.3): authorization, then the operator setting, then the ceiling. Runtimes that need no profile
- * always pass. Returns the refusal, or `undefined` when the thread may run.
+ * The writer gate (§5.3): authorization, then the operator setting, then the runtime's build, then the ceiling, then
+ * rules the runtime cannot enforce. Runtimes that need no profile always pass. Returns the refusal, or `undefined` when
+ * the thread may run.
  */
-export function profileGate(input: GateInput, machine: ProfileMachine, store: ProfileStore | undefined): ProfileRefusal | undefined {
+export function profileGate(input: GateInput, machine: ProfileMachine, store: ProfileStore | undefined,
+  checks: RuntimeChecks = {}): ProfileRefusal | undefined {
   if (!profilesEnforced() || !isProfileRuntime(input.runtime)) return;
   const header = input.header;
   const profile = runtimeProfile(input.runtime)!;
@@ -211,7 +228,11 @@ export function profileGate(input: GateInput, machine: ProfileMachine, store: Pr
     !!header && !!store && input.runtime === "dsh" && store.exceptionHolds(input.thread, header);
   if (!authorized) return new ProfileRefusal(UNAUTHORIZED);
   if (!IMPLEMENTED_PROFILES.includes(profile) || !machine.enabled(profile)) return new ProfileRefusal(DISABLED);
+  const build = checks.build?.();
+  if (build) return new ProfileRefusal(runtimeRefusal(build));
   if (effectiveMode(input.mode, "auto") === "read_only") return new ProfileRefusal(CEILING);
+  const rules = checks.rules?.();
+  if (rules) return new ProfileRefusal(runtimeRefusal(rules));
   return;
 }
 

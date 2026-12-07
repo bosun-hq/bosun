@@ -886,7 +886,7 @@ export class FakeDataSource implements DataSource {
       location: {
         machineId: task.machineId,
         runtime: childRuntime,
-        model: { "Claude Code": "Opus", Codex: "GPT-5", DSH: "DeepSeek" }[childRuntime],
+        model: { "Claude Code": "Opus", Codex: "GPT-5", DSH: "DeepSeek", Antigravity: "Synthetic" }[childRuntime],
         project: path.split("/").at(-1) ?? parentLocation.project,
         path,
         branch: parentLocation.branch,

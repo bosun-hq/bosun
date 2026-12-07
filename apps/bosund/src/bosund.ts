@@ -54,7 +54,8 @@ import { canonicalize, ed25519Verify, recordSigningHash, type BlobReference } fr
 import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3OutboxStatus } from "./s3-outbox.ts";
 import { DaemonUserS3Storage } from "./s3-storage.ts";
-import { defaultNewId, type AdapterSink, type BosunMode, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
+import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
+import { restrictiveRules } from "./adapters/agy/adapter.ts";
 import { effectiveMode } from "./adapters/mode.ts";
 import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
@@ -221,8 +222,12 @@ const IMPORT_CONTINUED = { outcome: "accepted", disposition: "applied" } as cons
 type LivePath = "relay" | PrivateRoute;
 type SelfGrantOutcome = "stored" | "retry" | ResultReason;
 
+
+const AGY_NOT_INSTALLED: Failure = { class: "runtime_unavailable", retryable: false, message: "Antigravity is not installed on this machine" };
+const AGY_SIGNED_OUT: Failure = { class: "runtime_unavailable", retryable: false, message: "Antigravity requires sign-in" };
 export class Bosund {
   readonly threads = new Map<string, ThreadRuntime>();
+  private agyChanges: (() => void) | undefined;
   readonly uplink: Uplink;
   readonly subtasks: Subtasks;
   readonly artifacts: ArtifactService;
@@ -687,7 +692,8 @@ export class Bosund {
         catch (error) { return error instanceof ProtocolError && error.code === "unknown_project"
           ? "unknown_project" as const : "unavailable" as const; }
       },
-      supportedRuntime: (runtime: string) => RUNTIMES.some(({ id }) => id === runtime),
+      // The Antigravity CLI is not a subtask runtime in this version: a policy cannot name it.
+      supportedRuntime: (runtime: string) => runtime !== "agy" && RUNTIMES.some(({ id }) => id === runtime),
       runtimeCap: (runtime: string) => opts.openAdapter.permissionModeCap?.(runtime),
       profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
@@ -933,6 +939,12 @@ export class Bosund {
 
   /** Open local state, then recover writable threads after the relay device-list sync. */
   async start(): Promise<void> {
+    // A quarantine or a reason to check the Antigravity CLI again changes what this machine advertises at once.
+    this.agyChanges ??= this.opts.openAdapter.agy?.onChange(() => {
+      this.publishInventory();
+      void this.opts.discovery?.inventory.refreshRuntimes(true).then(() => this.publishInventory())
+        .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
+    });
     if (this.opts.identity.list.get(this.deviceId)?.revokedSeq !== undefined) {
       this.stopForRevocation(true);
       return;
@@ -1057,6 +1069,10 @@ export class Bosund {
 
   async stop(signingOut = false, revoked = false): Promise<void> {
     this.stopping = true;
+    this.agyChanges?.();
+    this.agyChanges = undefined;
+    // A quarantine that could not be saved yet gets a last attempt.
+    this.opts.openAdapter.agy?.quarantine.flush();
     clearTimeout(this.deletionRetry);
     for (const probe of this.deletionHeadProbes.values()) probe.settle(null);
     for (const settle of this.deletionReceipts.values()) settle();
@@ -2929,6 +2945,7 @@ export class Bosund {
               persist({ kind: "final", result: applied });
               return applied;
             });
+            if (cmd.op !== "permission_rule_list") this.approvalRulesChanged();
           }
         } else if (WORKSPACE_CLIENT_OPS.has(op)) {
           const body = parseWorkspaceCommand(operation);
@@ -4880,6 +4897,34 @@ export class Bosund {
     }
     if (body.profile !== profile || body.mode !== "approval_required") throw new CommandError("unsupported_setting");
     if (!IMPLEMENTED_PROFILES.includes(profile) || !this.profileMachine.enabled(profile)) throw new CommandError("runtime_unavailable");
+    if (body.runtime === "agy") {
+      // An outdated, unparsable or quarantined version, a missing CLI or a signed-out one cannot run.
+      if (this.agyUnavailable()) throw new CommandError("runtime_unavailable");
+      // The Antigravity CLI cannot enforce Bosun approval rules: any applicable deny or ask rule refuses it.
+      const rules = body.project === null ? [] : this.approvalRules.list({ thread: body.thread, project: body.project, session: "" });
+      if (restrictiveRules(rules)) throw new CommandError("unsupported_setting");
+    }
+  }
+
+  /**
+   * Why the Antigravity CLI cannot run on this machine now (§10.5), from the latest inventory and the shared state:
+   * not installed, an outdated, unparsable or quarantined reported version, or signed out.
+   */
+  private agyUnavailable(): Failure | undefined {
+    const state = this.opts.openAdapter.agy;
+    const row = this.opts.discovery?.inventory.inventory().find(entry => entry.id === "agy");
+    if (!state || !row?.installed) return AGY_NOT_INSTALLED;
+    const gate = state.versionGate(row.version);
+    if (gate) return gate.failure;
+    if (row.login === "logged_out") return AGY_SIGNED_OUT;
+    return;
+  }
+
+  /** A committed approval rule change reaches every open thread, so an adapter that cannot enforce it stops in time. */
+  private approvalRulesChanged(): void {
+    for (const runtime of this.threads.values()) {
+      try { runtime.rulesChanged(); } catch { /* Every thread is told. */ }
+    }
   }
 
   private async continueImport(
@@ -5290,7 +5335,8 @@ export class Bosund {
   private fenceDisabledProfiles(): void {
     const { db } = this.opts.store.log;
     this.opts.store.durable(() => {
-      for (const id of IMPLEMENTED_PROFILES) {
+      // Only DSH: earlier writers have no Antigravity adapter, so disabling it needs no fence against them.
+      for (const id of IMPLEMENTED_PROFILES.filter(profile => profile === "dsh_native_default")) {
         if (this.profileMachine.enabled(id)) db.query("DELETE FROM native_profile_fence WHERE kind = 'operator' AND key = ?").run(id);
         else db.query("INSERT OR IGNORE INTO native_profile_fence (kind, key) VALUES ('operator', ?)").run(id);
       }
@@ -5454,6 +5500,7 @@ export class Bosund {
     const rt = new ThreadRuntime(info, writer, {
       store: this.opts.store,
       profiles: this.profileMachine,
+      agyUnavailable: () => this.agyUnavailable(),
       importContext: () => {
         try {
           const intent = continuation();

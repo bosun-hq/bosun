@@ -48,7 +48,7 @@ export {
 } from "./pairing.ts";
 export { MemoryRendezvous, PAIR_MAX_BYTES, PAIR_MAX_MESSAGES, PairMailbox, waitForPair, type PairLink, type Rendezvous, type RendezvousLink } from "./rendezvous.ts";
 export { prepareFirstDevice } from "./first-device.ts";
-export { LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeSummary } from "./runtime-inventory.ts";
+export { AGY_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type AgyBuildState, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeSummary } from "./runtime-inventory.ts";
 export { PairSocket, WebSocketRendezvous } from "./pair-socket.ts";
 export { directRelayOffer, LiveRelayConnection, relayCloseDiagnostic, RELAY_TRANSPORT_VERSION } from "./live-relay.ts";
 export { isStagingAccountOrigin, stagingAccountEndpoint, stagingRelayEndpoints } from "./staging-relay.ts";

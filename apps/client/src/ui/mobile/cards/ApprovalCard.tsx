@@ -29,6 +29,7 @@ import { DiffBlock } from "../../Code";
 import { CodeLine, Icon } from "../../kit";
 import { RawLines } from "../../RawLines";
 import { ToolSearchLines } from "../../cards/ToolSearchLines";
+import { ExactRows } from "../../cards/ExactRows";
 import { BUILTIN_SERVER } from "../../../data/tool-labels";
 import { touch } from "../touch";
 import { imeComposing } from "../../ime";
@@ -207,6 +208,38 @@ function MobileApprovalNetworkBody(props: { item: () => ApprovalItem }) {
   );
 }
 
+/** A mediated runtime's request: its title line, then every bound field exactly (ExactRows). */
+function MobileApprovalExactBody(props: { id: () => string; item: () => ApprovalItem; store: Store; exact: () => NonNullable<ApprovalItem["exact"]> }) {
+  const { id, item, store, exact } = props;
+  return (
+    <View class="gap-2">
+      <View>
+        <Text class="select-text text-[15px] font-semibold leading-5 text-title">{exact().title}</Text>
+        <If when={exact().note}><Caption>{exact().note}</Caption></If>
+      </View>
+      <ExactRows testID={`tool-args:${id()}`} sections={() => exact().sections} mobile />
+      {/* What the approval covers, in plain words (an edit replaces one piece of text, or writes the whole file). */}
+      <Each of={exact().notes ?? []} key="index">
+        {(note) => <Caption testID={`exact-note:${id()}`}>{note()}</Caption>}
+      </Each>
+      <If when={item().reason}><Caption>{`原因：${item().reason}`}</Caption></If>
+      <If when={item().raw}>
+        {(raw) => (
+          <>
+            <LinkRow testID={`raw:${id()}`} label={store.card<boolean>(id(), "raw", false) ? "收起原始参数" : "查看原始参数"}
+              onPress={() => store.setCard(id(), { raw: !store.card<boolean>(id(), "raw", false) })} />
+            <If when={store.card<boolean>(id(), "raw", false)}>
+              <View class="rounded-lg bg-fill-weak px-2.5 py-2">
+                <RawLines raw={raw()} name="原始参数" textClass="font-mono text-[13px] leading-[18px] text-subtitle" />
+              </View>
+            </If>
+          </>
+        )}
+      </If>
+    </View>
+  );
+}
+
 function MobileApprovalToolBody(props: {
   id: () => string;
   item: () => ApprovalItem;
@@ -365,7 +398,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
   const unfolded = () => s.card<boolean>(id(), "unfolded", false);
   const command = () => item().command;
   const cmd = createCommandLock({
-    active: () => type() === "command",
+    active: () => type() === "command" && !item().exact,
     text: command,
     identity: () => approvalGuardKey(item()),
     unfolded,
@@ -407,16 +440,20 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
         title={[item().networkHost ? NETWORK_TITLE : item().toolSearch ? TOOL_SEARCH_TITLE : "需要批准", where().runtime].filter(Boolean).join(" · ")}
         badge={badge}
       >
-        <If when={type() === "command"}>
+        {/* A mediated runtime's request (Antigravity, DSH) is shown exactly, in place of the usual body. */}
+        <If when={item().exact}>
+          {(exact) => <MobileApprovalExactBody id={id} item={item} store={s} exact={exact} />}
+        </If>
+        <If when={type() === "command" && !item().exact}>
           <MobileApprovalCommandBody id={id} item={item} store={s} machine={() => where().machine} command={command} unfolded={unfolded} cmd={cmd} />
         </If>
-        <If when={type() === "file_change"}>
+        <If when={type() === "file_change" && !item().exact}>
           <MobileApprovalFileChangeBody id={id} item={item} />
         </If>
         <If when={type() === "network"}>
           <MobileApprovalNetworkBody item={item} />
         </If>
-        <If when={type() === "tool" ? item().tool : undefined}>
+        <If when={type() === "tool" && !item().exact ? item().tool : undefined}>
           {(tool) => <MobileApprovalToolBody id={id} item={item} store={s} builtin={builtin} tool={tool} />}
         </If>
         <If when={profileApprovalView(s, item())}>
@@ -444,7 +481,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
             <If when={!profileApprovalView(s, item())?.blocked}>
               <CardButton testID={`approve:${id()}`} variant="primary" label={profileApprovalView(s, item())?.view?.approve ?? "批准一次"} grow disabled={locked() || commandLocked()} press={approvePress} />
             </If>
-            <If when={!s.readOnlyChild() && !item().profile}>
+            <If when={!s.readOnlyChild() && !item().profile && !item().onceOnly}>
               <CardButton testID={`allow-menu:${id()}`} label="允许更多" disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
             </If>
             <If when={reject() === "decline"}>
@@ -454,7 +491,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
               <CardButton testID={`stop-turn:${id()}`} label={STOP_TURN_LABEL} grow disabled={locked()} press={stopPress} />
             </If>
           </View>
-          <If when={moreOpen() && !remember.asking() && !s.readOnlyChild()}>
+          <If when={moreOpen() && !remember.asking() && !s.readOnlyChild() && !item().onceOnly}>
             <MobileAllowMorePanel id={id} item={item} scopes={scopes} fa={fa} locked={locked} onCloseMore={() => moreOpen.set(false)} onOpenFullAccess={() => fullAccessOpen.set(true)} />
           </If>
           <FullAccessConfirmDialog open={fullAccessOpen} item={item} store={s} reviewed={getReviewed} commandLocked={commandLocked} onClose={() => fullAccessOpen.set(false)} mobile />
@@ -493,7 +530,8 @@ export function MobileCompactApproval(props: {
   const state = () => item().state;
   const historical = () => state() === "pending" && s.approvalReadOnly();
   const approved = () => state() === "approved";
-  const isCommand = () => !item().type || item().type === "command";
+  // A mediated runtime's command is shown by its exact rows, not as a command line.
+  const isCommand = () => (!item().type || item().type === "command") && !item().exact;
   const command = () => item().command;
   const unfolded = () => s.card<boolean>(id(), "unfolded", false);
   const cmd = createCommandLock({
@@ -553,7 +591,10 @@ export function MobileCompactApproval(props: {
           </If>
         </If>
         <If when={item().toolSearch}><Caption>{TOOL_SEARCH_NOTE}</Caption></If>
-        <If when={item().type === "tool" ? item().tool : undefined}>
+        <If when={item().exact}>
+          {(exact) => <ExactRows testID={`subagent-approval-exact:${id()}`} sections={() => exact().sections} mobile />}
+        </If>
+        <If when={item().type === "tool" && !item().exact ? item().tool : undefined}>
           {(tool) => (
             <View testID={`subagent-approval-args:${id()}`} class="gap-0.5">
               <Each of={tool().args} key="index">
@@ -567,7 +608,7 @@ export function MobileCompactApproval(props: {
         </If>
         <View ref={rowRef} onLayout={onLayout} class="flex-row flex-wrap gap-2">
           <CardButton testID={`subagent-approve:${id()}`} variant="primary" label="批准一次" grow disabled={locked() || commandLocked()} press={approvePress} />
-          <If when={!s.readOnlyChild()}>
+          <If when={!s.readOnlyChild() && !item().onceOnly}>
             <CardButton testID={`allow-menu:${id()}`} label="允许更多" disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
           </If>
           <If when={rejectDecision(item()) === "decline"}>
@@ -580,7 +621,7 @@ export function MobileCompactApproval(props: {
         <If when={remaining() > 0 && onOpenReview && (props.reviewCount?.() ?? 0) >= 2}>
           <LinkRow testID={`subagent-review-all:${id()}`} label={`审阅全部（${props.reviewCount?.() ?? 0}）`} onPress={() => onOpenReview?.()} />
         </If>
-        <If when={moreOpen() && !remember.asking() && !s.readOnlyChild()}>
+        <If when={moreOpen() && !remember.asking() && !s.readOnlyChild() && !item().onceOnly}>
           <MobileAllowMorePanel id={id} item={item} scopes={scopes} fa={fa} locked={locked} onCloseMore={() => moreOpen.set(false)} onOpenFullAccess={() => fullAccessOpen.set(true)} compact />
         </If>
         <If when={remember.asking()}>

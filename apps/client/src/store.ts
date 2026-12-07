@@ -1,4 +1,4 @@
-import { ProtocolError, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
+import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
 import { comparePosition } from "./data/types";
@@ -2429,6 +2429,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const runtimeId = (label: string) => Object.entries(runtimeNames).find(([, name]) => name === label)?.[0] ?? label;
   const capsOf = (machine: string | undefined, runtime: string | undefined): PermissionCaps | null => {
     permissionRevision();
+    // A runtime that runs only under an execution profile (DSH, Antigravity) runs in 需审批 only: its mode is never offered for a
+    // change, whatever a writer advertises for it.
+    if (runtime && runtimeProfile(runtimeId(runtime)) !== undefined) return null;
     return machine && runtime && source.permissions ? source.permissions.caps(machine, runtimeId(runtime)) : null;
   };
   type ModeRequest = { mode: PermissionMode; from: string | undefined; state: "waiting" | "sending" | "held" | "applied"; effective?: PermissionMode };
@@ -2629,7 +2632,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (!open || open.step !== "adopt" || !source.adoptThreadProfile) return;
     profileExplainer.set(null);
     if (!adoptionCurrent(open) || !offer?.offered || !canAdoptProfile()) {
-      adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText("changed") });
+      adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText("changed", runtimeLabel(open.runtime)) });
       return;
     }
     holdThread(open.thread, true);
@@ -2641,7 +2644,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const failure = error as { result?: { reason?: unknown }; code?: unknown };
       code = typeof failure.result?.reason === "string" ? failure.result.reason : typeof failure.code === "string" ? failure.code : "unknown";
     } finally { holdThread(open.thread, false); }
-    if (!disposed && adoptionNotice()?.thread === open.thread) adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText(code) });
+    if (!disposed && adoptionNotice()?.thread === open.thread) adoptionNotice.set({ thread: open.thread, text: adoptionOutcomeText(code, runtimeLabel(open.runtime)) });
   };
   const adoptionNoticeText = () => { const notice = adoptionNotice(); return notice && notice.thread === selectedId() ? notice : undefined; };
 

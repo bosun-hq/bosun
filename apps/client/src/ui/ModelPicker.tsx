@@ -7,6 +7,7 @@ import { Button, Icon } from "./kit";
 import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker";
 import type { ProfileId } from "@bosun/protocol";
 import type { SwitchProfile } from "../data/native-profiles";
+import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
 import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
 
@@ -40,6 +41,8 @@ export type ModelPickerProps = {
 };
 
 export function RuntimeMark(props: { runtime: string }) {
+  // Antigravity has no series colour or mark of its own: the neutral prompt glyph.
+  if (props.runtime === "Antigravity") return <Icon name="prompt" size={14} color={token("description")} />;
   return <Icon name={props.runtime === "Codex" ? "hexagonDot" : "asterisk"} size={14}
     color={props.runtime === "Codex" ? token("series-codex") : props.runtime === "DSH" ? token("series-dsh") : token("series-claude")} />;
 }
@@ -172,6 +175,9 @@ export function ModelPicker(props: ModelPickerProps) {
         </View>}</Each>
       </View></If>
       <View classList={{ "pt-2": sameRuntimeOnly() }}>
+        <If when={catalog() && EXPERIMENTAL_RUNTIMES.has(catalog()!.runtime)}>
+          <Text testID="model-runtime-experimental" class="px-3 pb-1 text-xs text-description">{`${catalog()!.runtime} 是实验性运行时`}</Text>
+        </If>
         <If when={catalog()?.disabled && catalog()?.models.length ? catalog()?.unavailable : undefined}>
           {(reason) => <Text class="px-3 pb-1 text-xs text-description">{reason()}</Text>}
         </If>
@@ -234,6 +240,7 @@ export function ModelPicker(props: ModelPickerProps) {
       </If>
     </View>;
   };
+  const consentHeight = () => Math.min(760, windowSize().height - 48);
   // A thread whose source cannot change settings shows the model as plain text, not a control.
   const Static = () => <View testID={props.testID ?? "model-picker-trigger"} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 px-2.5"
     style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }}>
@@ -259,10 +266,10 @@ export function ModelPicker(props: ModelPickerProps) {
     </If>
     <Dialog open={!!pending()} onOpenChange={({ open }) => { if (!open && !busy()) pending.set(null); }}
       accessibilityLabel={switchCopy(pending()?.choice.runtime ?? "运行时").title} backdropClass="bg-overlay"
-      style={{ width: Math.min(480, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 480) / 2), marginTop: Math.max(24, (windowSize().height - 320) / 2) }}
+      style={{ width: Math.min(480, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 480) / 2), marginTop: Math.max(24, (windowSize().height - (pendingConsent() ? consentHeight() : 320)) / 2), maxHeight: pendingConsent() ? consentHeight() : undefined }}
       class="max-w-full gap-4 rounded-2xl bg-surface p-6 shadow-lg">
-      <Text class="text-lg font-medium leading-[26px] text-title">{switchCopy(pending()?.choice.runtime ?? "运行时").title}</Text>
-      <Scroll style={{ maxHeight: Math.max(120, windowSize().height - 200) }} contentClass="gap-4">
+      <Text class="shrink-0 text-lg font-medium leading-[26px] text-title">{switchCopy(pending()?.choice.runtime ?? "运行时").title}</Text>
+      <Scroll testID="model-switch-scroll" class="min-h-0 shrink" style={{ maxHeight: pendingConsent() ? undefined : Math.max(120, windowSize().height - 200) }} contentClass="gap-4">
         <Text class="text-sm leading-6 text-body">{switchCopy(pending()?.choice.runtime ?? "运行时").body}</Text>
         {/* A switch to DSH shows the consent in full, every time; confirming it signs the switch with the profile. */}
         <If when={pendingConsent()} else={
@@ -285,7 +292,7 @@ export function ModelPicker(props: ModelPickerProps) {
         </View>
         <If when={error()}>{e => <Text class="text-sm text-danger">{e()}</Text>}</If>
       </Scroll>
-      <View class="flex-row flex-wrap justify-end gap-2">
+      <View class="shrink-0 flex-row flex-wrap justify-end gap-2">
         <Button label="取消" testID="model-switch-cancel" variant="tertiary" disabled={busy()} onPress={() => pending.set(null)} />
         <View tooltip={props.disabledReason ?? (!pendingValid() ? "目标或模型目录已改变，请重新选择" : undefined)}>
           <Button label={busy() ? "切换中…" : pendingConsent() ? pendingConsent()!.sheet.confirm : "切换"} testID="model-switch-confirm" variant="primary"

@@ -8,6 +8,7 @@ import type { ReadPosition } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
 import type { NetworkApproval } from "./network-approval";
 import type { TaskResultDelivery } from "./task-result-delivery";
+import type { ExactView } from "./exact-display";
 import type { SubtaskRetryView } from "./subtask-retry";
 import type { LocalImage } from "./attachments";
 import type { BlobReference } from "@bosun/crypto";
@@ -26,7 +27,7 @@ import type { ContinueMethod, ImportedThreadHeader } from "./t3";
 export type MachineId = string;
 export type ThreadId = string;
 
-export type Runtime = "Claude Code" | "Codex" | "DSH";
+export type Runtime = "Claude Code" | "Codex" | "DSH" | "Antigravity";
 
 export type Machine = {
   id: MachineId;
@@ -457,6 +458,13 @@ export type ApprovalItem = {
   approvalBind?: string;
   /** A bosun subtask approval that names an execution profile (§8.4): approved once, with that profile, or not here at all. */
   profile?: ApprovalProfile;
+  /** A request that can only be allowed once (an Antigravity request, §10.5): no remembered scope and no 本线程不再询问 is offered. */
+  onceOnly?: true;
+  /** A request of a runtime whose own permission requests Bosun mediates under a signed profile (Antigravity, DSH): it is
+   * shown by `exact` and decided only on its own card, never in a batch. */
+  mediated?: true;
+  /** The bound call or action exactly as the card shows it (data/exact-display.ts); drawn instead of the usual body. */
+  exact?: ExactView;
   /** tool: the runtime's tool-use id of the call the approval is for. A subagent's card carries the same id, so the
    * approval of the call that spawned it is known (it belongs to the parent run, not to the subagent's transcript). */
   toolUse?: string;

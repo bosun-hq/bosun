@@ -6,10 +6,15 @@
 //   the protocol T3 Code reads too. No `codex login status` fallback.
 // Login state is information only: it never marks a runtime unhealthy or hides it.
 // - DSH: the existing credentials-file check (runtimes.ts); pay-as-you-go, no account or window.
+// - Antigravity CLI: a parsable `--version` below the supported minimum or quarantined ends the probe. Otherwise a
+//   short-lived `agy acp` answers `initialize`, whose reported version must be at least the minimum and not
+//   quarantined (a check that ends before it reports one leaves the row unavailable), and only then `session/list` for sign-in (adapters/agy/login.ts). Never a turn, never a session,
+//   never its credential files.
 // Binaries are resolved exactly like the adapters resolve them (runtimes.ts `findBinary`).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
+import { agyLaunchEnv } from "../adapters/agy/launch.ts";
 import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
 import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
 import { type Env, userHome } from "../config.ts";
@@ -34,6 +39,8 @@ import {
   type NativeCodexResetCredits, type NativeRuntimeQuota,
 } from "./runtime-quota-native.ts";
 import type { AccountRef, HealthCheck, ModelCatalogProblem, RuntimeInventory, RuntimeModel } from "./types.ts";
+import { checkAgyLogin, type AgyLoginResult } from "../adapters/agy/login.ts";
+import { AgyState } from "../adapters/agy/state.ts";
 
 /** What the probe learned about an account; `label` stays on this machine (AccountRegistry). */
 export interface ProbedAccount extends AccountRef {
@@ -76,7 +83,64 @@ export interface ProbeOptions {
   now?: () => number;
   /** The daemon drives background usage reads independently of catalog refresh. */
   skipQuota?: boolean;
+  /** The machine's Antigravity CLI state. Without it, an in-memory state with no quarantine. */
+  agy?: AgyState;
+  /** Replaces the Antigravity sign-in check (tests). */
+  checkAgyLogin?: (options: Parameters<typeof checkAgyLogin>[0]) => Promise<AgyLoginResult>;
 }
+
+let defaultAgy: AgyState | undefined;
+
+const gateHealth = (at: number, failure: { class: string; retryable: boolean; message: string }): HealthCheck =>
+  failed(at, { class: failure.class as NonNullable<HealthCheck["failure"]>["class"], retryable: failure.retryable, message: failure.message });
+
+/**
+ * The Antigravity CLI row: version gate, then the cached or fresh sign-in check, then the catalog of that version.
+ * `version` is the literal first line `agy --version` printed, or null when the invocation failed. It may only end the
+ * probe early, for a parsable version below the minimum or a quarantined one; a failed invocation, or an empty or
+ * unparsable first line, starts the process, and the version `initialize` reports decides (§10.5).
+ */
+async function probeAgy(binary: string, env: Env, version: string | null, options: ProbeOptions, timeoutMs: number, at: number) {
+  const state = options.agy ?? (defaultAgy ??= new AgyState({ cacheDirectory: null }));
+  // What the row shows of a printed line that did not decide: bounded, and nothing for an empty one.
+  const shown = (reported: string | null) => reported === null ? null : reported.slice(0, 80) || null;
+  const gated = (reported: string | null, gate: NonNullable<ReturnType<AgyState["versionGate"]>>) => ({
+    login: "unknown" as const, version: shown(reported), health: gateHealth(at, gate.failure), ...(gate.state && { buildState: gate.state }),
+  });
+  const early = state.versionGate(version);
+  if (early?.state) return gated(version, early);
+  let login = early ? undefined : state.cachedLogin(binary, version!);
+  let reported = version;
+  if (login === undefined) {
+    const result = await (options.checkAgyLogin ?? checkAgyLogin)({ binary, env, cwd: userHome(env), state, timeoutMs });
+    // Only a version `initialize` reported makes the row healthy: a printed one alone was never checked over ACP.
+    if (result.version === null) return gated(version, state.versionGate(null)!);
+    reported = result.version;
+    if (result.gate) return gated(reported, result.gate);
+    login = result.login;
+    if (!early && reported === version) state.rememberLogin(binary, version!, login);
+  }
+  // The quarantine may have changed while the check ran.
+  const final = state.versionGate(reported);
+  if (final) return gated(reported, final);
+  const models = state.catalog.models(reported);
+  return { login, version: reported, health: healthy(at), ...(models && { models }) };
+}
+
+/** The Antigravity CLI row as the quarantine stands now, which may be later than its probe. */
+export function currentAgyRow<T extends RuntimeInventory>(row: T, state: AgyState | undefined, at: number): T {
+  if (row.id !== "agy" || !row.installed || !state) return row;
+  const gate = state.versionGate(row.version);
+  if (!gate) return row;
+  const { models: _models, ...rest } = row;
+  return { ...rest, health: gateHealth(at, gate.failure), ...(gate.state && { buildState: gate.state }) } as T;
+}
+
+/** The literal first line of `output`, without its line terminator (`\n` or `\r\n`) and nothing else removed. */
+const firstLine = (output: string): string => {
+  const line = output.split("\n", 1)[0]!;
+  return line.endsWith("\r") && output.length > line.length ? line.slice(0, -1) : line;
+};
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined =>
@@ -421,9 +485,18 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
       }
       const versionEnv = spec.id === "codex" ? env
         : spec.id === "dsh" ? dshRuntimeLaunchEnv(env)
+        : spec.id === "agy" ? agyLaunchEnv(env)
         : scrubRuntimeLaunchEnv(runtimeEnv(env));
       const versionRes = await run([binary, "--version"], { env: versionEnv, timeoutMs });
-      const version = versionRes.exitCode === 0 ? (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr)) : null;
+      if (spec.id === "agy") {
+        // agy's version is the literal first line it printed: the one version grammar of §10.5 applies to it unchanged.
+        // A failed invocation does not decide either: the process is started and `initialize` reports the version.
+        const printed = versionRes.timedOut || versionRes.exitCode !== 0 ? null : firstLine(versionRes.stdout);
+        // Health also says whether this release may run the reported version (§10.5).
+        const agy = await probeAgy(binary, env, printed, options, timeoutMs, at);
+        return { ...base, installed: true, path: binary, accounts: [], ...agy };
+      }
+      const version = versionRes.exitCode !== 0 ? null : (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr));
       if (versionRes.timedOut || versionRes.exitCode !== 0) {
         return {
           ...base, installed: true, path: binary, version: null, login: "unknown", accounts: [],

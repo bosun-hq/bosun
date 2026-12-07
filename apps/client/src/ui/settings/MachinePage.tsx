@@ -14,8 +14,13 @@ import { Choice, Section, SettingRow, Toggle } from "./parts";
 import type { LocalService } from "../local-service/service";
 import { LocalServiceSection } from "../local-service/SettingsSection";
 import { ScratchSection } from "./ScratchSection";
+import { EXPERIMENTAL_TAG, runtimeNames } from "../../data/runtime-labels";
+import { agyRowBlock } from "../../data/native-profiles";
 
-const runtimeNames = { claude: "Claude Code", dsh: "DSH", codex: "Codex" } as const;
+
+
+/** Antigravity is listed only on a machine that reports it (an experimental runtime is not shown as missing everywhere). */
+export const reportsAgy = (machine: Machine) => !!machine.runtimes?.some(runtime => runtime.id === "agy");
 
 /** One runtime of one machine, as the board draws it. Shared by the machine page and the runtimes page. */
 export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean }) {
@@ -34,9 +39,13 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
       <View class="flex-row flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <Text class="shrink-0 text-sm font-medium" classList={{ "text-title": !!runtime(), "text-subtitle": !runtime() }}>{runtimeNames[props.id]}</Text>
         <If when={runtime()?.version}><Text class="min-w-0 shrink font-mono text-xs text-description">{runtime()?.version}</Text></If>
+        <If when={props.id === "agy"}><Text testID={`settings-runtime-tag:${props.id}`} class="shrink-0 text-xs text-description">{EXPERIMENTAL_TAG}</Text></If>
       </View>
       <If when={runtime()} else={<Text class="text-xs leading-4 text-description">这台机器上未安装</Text>}>
         <If when={props.id === "dsh" && privacy()}><Text class="text-xs leading-4 text-description">{privacy()}</Text></If>
+        <If when={props.id === "agy" ? agyRowBlock(runtime(), "") : undefined}>
+          {(reason) => <Text testID={`settings-runtime-blocked:${props.machine.id}:${props.id}`} class="text-xs leading-4 text-warning-fg">{reason()}</Text>}
+        </If>
         <If when={limit()}>{(item) => {
           const fillPct = () => Math.round(Math.max(0, Math.min(1, item().remaining ?? 0)) * 100);
           return <View class="mt-1 flex-row flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -171,7 +180,8 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
       <Section title="运行时">
         <RuntimeRow id="claude" machine={props.machine} install />
         <RuntimeRow id="dsh" machine={props.machine} install />
-        <RuntimeRow id="codex" machine={props.machine} install last />
+        <RuntimeRow id="codex" machine={props.machine} install last={!reportsAgy(props.machine)} />
+        <If when={reportsAgy(props.machine)}><RuntimeRow id="agy" machine={props.machine} install last /></If>
       </Section>
     </If>
     <If when={props.store}>{store => <>

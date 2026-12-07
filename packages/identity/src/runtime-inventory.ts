@@ -1,7 +1,7 @@
 // BOS-303's machine runtime summary inside the encrypted §11.5 discovery body.
 import { readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
 
-export const RUNTIME_IDS = ["claude", "codex", "dsh"] as const;
+export const RUNTIME_IDS = ["claude", "codex", "dsh", "agy"] as const;
 export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
 export const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ModelEffort = typeof MODEL_EFFORTS[number];
@@ -41,7 +41,15 @@ export interface RuntimeSummary {
   models?: RuntimeModel[];
   /** Native-mediated profiles (§5.3) the writer executes for this runtime now; only ids known for the runtime are kept. */
   profiles?: ProfileId[];
+  /**
+   * Why an installed Antigravity CLI cannot run (§10.5): its reported version is below the writer's supported minimum,
+   * the writer quarantined that version, or the writer could not save a quarantine it applied. Only kept for `agy`.
+   */
+  buildState?: AgyBuildState;
 }
+
+export const AGY_BUILD_STATES = ["outdated", "quarantined", "quarantine_unsaved"] as const;
+export type AgyBuildState = typeof AGY_BUILD_STATES[number];
 
 /** The local probe can fall back to arbitrary CLI output. Publish only version numbers. */
 export function runtimeVersion(value: unknown): string | null {
@@ -115,8 +123,10 @@ export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
     const telemetry = privacy?.telemetry;
     const models = readRuntimeModels(row.models);
     const profiles = readRuntimeProfiles(id, row.profiles);
+    const buildState = id === "agy" && (AGY_BUILD_STATES as readonly unknown[]).includes(row.buildState)
+      ? row.buildState as AgyBuildState : undefined;
     return [{ id, version: runtimeVersion(row.version), login, accountCount: count, limits,
-      ...(models && { models }), ...(profiles && { profiles }),
+      ...(models && { models }), ...(profiles && { profiles }), ...(buildState && { buildState }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
       ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
         ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),

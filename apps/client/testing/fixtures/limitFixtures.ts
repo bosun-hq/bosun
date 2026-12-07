@@ -269,7 +269,7 @@ export const USAGE_SEED_DAYS = 30;
 
 /** Dollars per million input tokens of the price table the estimate uses; the other token types are
  * multiples of it (cache read 0.1x, cache write 1.25x, output 5x). */
-const PRICE: Record<Runtime, number> = { "Claude Code": 3, Codex: 1.25, DSH: 0.28 };
+const PRICE: Record<Runtime, number> = { "Claude Code": 3, Codex: 1.25, DSH: 0.28, Antigravity: 1 };
 const TYPE_PRICE = { cacheRead: 0.1, cacheWrite: 1.25, input: 1, output: 5 } as const;
 /** Share of a row's cost by token type. */
 const TYPE_SHARE = { cacheRead: 0.6, cacheWrite: 0.16, input: 0.11, output: 0.13 } as const;
@@ -289,6 +289,7 @@ const MODELS: Record<Runtime, { model: string; weight: number; priced?: false; f
     { model: "codex-auto-review", weight: 0.2, priced: false },
   ],
   DSH: [{ model: "deepseek-v4-pro", weight: 1 }],
+  Antigravity: [],
 };
 
 const STREAMS: { machineId: string; runtime: Runtime; account: string; base: number; spread: number; from: number; seed: number }[] = [

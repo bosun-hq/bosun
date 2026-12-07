@@ -3,7 +3,8 @@
 // MCP tool) whose details are all there, and only with requests of the EXACT same scope: the same command
 // line in the same directory, the same network endpoint, the same one file and change, the same tool with the same
 // arguments. Different contents never share a group or a label. `permissions` requests, plan reviews, secret
-// requests, requests that change several files and a subagent's own approvals never join a batch.
+// requests, requests that change several files, a subagent's own approvals and a mediated runtime's requests (Antigravity,
+// DSH) never join a batch.
 // What the person confirms is a snapshot (thread, request and bind of every entry); it is signed as it was
 // shown, and a decision counts as done only when its record shows `approve_once` for that request.
 import type { ApprovalItem } from "./types";
@@ -58,6 +59,9 @@ export function batchKey(item: ApprovalItem): BatchKey | null {
   if (item.state !== "pending" || !item.offeredScopes?.includes("once") || !item.request || !item.approvalBind) return null;
   // A request that names an execution profile is consented to on its own card, never in a batch (§8.4).
   if (item.profile) return null;
+  // A mediated runtime's request (Antigravity, DSH) is bound to its exact call, which only its own card shows in full: each is
+  // approved there, one at a time.
+  if (item.mediated || item.onceOnly || item.exact) return null;
   // A subagent's own approvals (#396) belong to its card and panel, never to the thread's batch.
   if ((item as { subagent?: string }).subagent) return null;
   const type = item.recordType ?? item.type ?? "command";

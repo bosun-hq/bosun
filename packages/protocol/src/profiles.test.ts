@@ -12,7 +12,7 @@ import {
 import { parseTaskRequest } from "./task-policy.ts";
 
 describe("profile ids", () => {
-  test("each profile belongs to one runtime; only DSH is implemented and child-capable", () => {
+  test("each profile belongs to one runtime; DSH and Antigravity are implemented, only DSH is child-capable", () => {
     expect(PROFILE_IDS).toEqual(["dsh_native_default", "agy_native_default"]);
     expect(profileRuntime("dsh_native_default")).toBe("dsh");
     expect(profileRuntime("agy_native_default")).toBe("agy");
@@ -21,9 +21,10 @@ describe("profile ids", () => {
     expect(runtimeProfile("claude")).toBeUndefined();
     expect(runtimeProfile("codex")).toBeUndefined();
     expect(isProfileRuntime("agy")).toBe(true);
-    expect(implementedProfileRuntime("agy")).toBe(false);
+    expect(implementedProfileRuntime("agy")).toBe(true);
     expect(implementedProfileRuntime("dsh")).toBe(true);
-    expect(IMPLEMENTED_PROFILES).toEqual(["dsh_native_default"]);
+    expect(IMPLEMENTED_PROFILES).toEqual(["dsh_native_default", "agy_native_default"]);
+    expect(runtimeProfile("agy")).toBe("agy_native_default");
     expect(CHILD_PROFILES).toEqual(["dsh_native_default"]);
   });
 });

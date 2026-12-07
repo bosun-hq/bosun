@@ -27,6 +27,8 @@ function RuntimeRow(props: { facts: RuntimeFacts }) {
             <If when={f().version}><Text ref={measured(`row:runtime:${f().id}:version`)} class="min-w-0 shrink truncate font-mono text-[13px] text-description">{f().version}</Text></If>
           </View>
           <If when={f().privacy}><Text testID={`runtime-privacy:${f().id}`} class="text-[13px] leading-[18px] text-description">{f().privacy}</Text></If>
+          <If when={f().tag}><Text testID={`runtime-tag:${f().id}`} class="text-[13px] leading-[18px] text-description">{f().tag}</Text></If>
+          <If when={f().blocked}><Text testID={`runtime-blocked:${f().id}`} class="text-[13px] leading-[18px] text-warning-fg">{f().blocked}</Text></If>
         </View>
         <Text ref={measured(`row:runtime:${f().id}:login`)} class="shrink-0 text-[15px] text-description">{f().installed ? f().login ?? "" : "未安装"}</Text>
       </View>

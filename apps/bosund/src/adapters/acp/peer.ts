@@ -21,6 +21,8 @@ export class AcpRpcError extends Error {
   readonly status: unknown;
   readonly retryAfter: unknown;
   readonly sessionFailure: SessionFailure | undefined;
+  /** The runtime's error message, for matching a known error only; it may carry user text and is never logged. */
+  readonly detail: unknown;
 
   /** `runtime` is the display name the message starts with. */
   constructor(raw: unknown, readonly receivedAt: number, runtime: string) {
@@ -30,6 +32,7 @@ export class AcpRpcError extends Error {
     const response = object(data.response);
     const headers = object(data.headers ?? response.headers);
     this.code = error.code;
+    this.detail = error.message;
     this.status = data.status ?? data.statusCode ?? response.status ?? (error.code === 429 ? 429 : undefined);
     this.retryAfter = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
     this.sessionFailure = typeof error.message === "string" ? classifySessionFailure(error.message, this.status) : undefined;
@@ -46,6 +49,11 @@ export interface AcpLaunch {
   tempPrefix: string;
   /** The command line and environment; may write launch files into the temporary directory first. */
   command(directory: string): Promise<{ cmd: string[]; env: Record<string, string> }>;
+  /**
+   * Close by ending stdin first, then SIGTERM after `termAfterMs` and SIGKILL `killAfterMs` later, resolving once the
+   * process has exited. Without it, close kills the process at once.
+   */
+  graceful?: { termAfterMs: number; killAfterMs: number };
 }
 
 /** Launches an ACP runtime over stdio and speaks newline-delimited JSON-RPC 2.0 with it. */
@@ -112,7 +120,12 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
 
   const portLaunch = options.portGeneration ? capturePortLaunch(child.pid, options.portGeneration) : undefined;
   let nextId = 0;
-  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  const pending = new Map<number, {
+    resolve(value: unknown): void;
+    reject(error: Error): void;
+    /** Runs synchronously when the response line is dispatched, before the next line is. */
+    dispatched?: ((response: Record<string, unknown>) => void) | undefined;
+  }>();
   const send = (message: object) => {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
     child.stdin.flush();
@@ -153,6 +166,7 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
       return;
     }
     pending.delete(message.id as number);
+    waiter.dispatched?.(message);
     if (message.error) waiter.reject(new AcpRpcError(message.error, (options.now ?? Date.now)(), launch.runtime));
     else waiter.resolve(message.result);
   };
@@ -181,25 +195,51 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
   })();
   void ended.catch(() => {});
 
+  const exited = async (ms: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = await Promise.race([
+      ended.then(() => true, () => true),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), ms); }),
+    ]);
+    clearTimeout(timer);
+    return done;
+  };
+
   return {
     get portLaunch() { return child.exitCode === null && child.signalCode === null ? portLaunch : undefined; },
-    request(method: string, params: object): Promise<unknown> {
+    /**
+     * `written` runs once the request line has been handed to the runtime's stdin. `dispatched` runs with the response
+     * at its position in the stream, before any line after it is dispatched; the returned promise settles later.
+     */
+    request(method: string, params: object, written?: () => void,
+      dispatched?: (response: Record<string, unknown>) => void): Promise<unknown> {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        pending.set(id, { resolve, reject, dispatched });
         try {
           send({ id, method, params });
         } catch (error) {
           pending.delete(id);
           reject(error);
+          return;
         }
+        written?.();
       });
     },
     notify: (method: string, params: object) => send({ method, params }),
     reply: (id: RpcId, result: object) => send({ id, result }),
     reject: (id: RpcId, code: number, message: string) => send({ id, error: { code, message } }),
     async close() {
-      child.kill("SIGKILL");
+      const graceful = launch.graceful;
+      if (graceful) {
+        try { await child.stdin.end(); } catch { /* Already closed. */ }
+        if (!await exited(graceful.termAfterMs)) {
+          try { child.kill("SIGTERM"); } catch { /* Already gone. */ }
+          if (!await exited(graceful.killAfterMs)) child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
       await ended.catch(() => {});
     },
   };

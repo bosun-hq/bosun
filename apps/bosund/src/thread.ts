@@ -1,4 +1,4 @@
-import { headerProfileState, IMPLEMENTED_PROFILES, normalizePermissionMode, runtimeProfile, type PermissionMode, type ProfileId } from "@bosun/protocol";
+import { headerProfileState, IMPLEMENTED_PROFILES, isProfileRuntime, normalizePermissionMode, runtimeProfile, type PermissionMode, type ProfileId } from "@bosun/protocol";
 import type { BindInput } from "./adapters/bind.ts";
 import type { RememberedApprovalAction } from "./remembered-approval.ts";
 import type { ApprovalPolicyRule } from "./approval-policy.ts";
@@ -61,7 +61,9 @@ import type { ClaudeNativeFork } from "./adapters/claude/native-fork.ts";
 import type { CodexForkRuntime, CodexImportedFork } from "./adapters/codex/reference-fork.ts";
 import type { RuntimeBillingAdapterLookup, RuntimeBillingAdmission, RuntimeBillingPreferences } from "./billing/preferences.ts";
 import { billingFailure, RuntimeBillingUnavailable, type PriorBillingSession } from "./billing/dispatch.ts";
-import { ALL_PROFILES, gateFailure, headerProfile, profileGate, ProfileRefusal, profilesEnforced, type ProfileMachine } from "./profiles.ts";
+import { ALL_PROFILES, gateFailure, headerProfile, profileGate, ProfileRefusal, profilesEnforced, type ProfileMachine, type RuntimeChecks } from "./profiles.ts";
+import { restrictiveRules } from "./adapters/agy/adapter.ts";
+import type { Failure } from "./adapters/types.ts";
 
 /** Opens the runtime adapter for a thread (`openClaudeAdapter` in production, a fake in tests). */
 export type AdapterFactory = {
@@ -72,6 +74,8 @@ export type AdapterFactory = {
   codexNativeFork?(): Promise<CodexForkRuntime | undefined>;
   /** Publish only when the factory enforces billing on that runtime’s native requests. */
   runtimeBillingState?: RuntimeBillingAdapterLookup;
+  /** The machine's Antigravity CLI state, when the factory can run it. */
+  agy?: import("./adapters/agy/state.ts").AgyState;
 };
 
 export interface ThreadDeps {
@@ -127,7 +131,15 @@ export interface ThreadDeps {
   taskAnswered?(run: string, runtimeGen: string, request: string, item: string): void;
   /** The native execution profiles this machine executes, fixed at startup (§11.5). */
   profiles?: ProfileMachine;
+  /**
+   * Why the Antigravity CLI cannot run on this machine now: not installed, an outdated, unparsable or quarantined reported version,
+   * or signed out (§10.5). Undefined when it can.
+   */
+  agyUnavailable?(): Failure | undefined;
 }
+
+const AGY_MISSING: Failure = { class: "runtime_unavailable", retryable: false, message: "Antigravity is unavailable on this machine" };
+const AGY_RULES: Failure = { class: "permission_error", retryable: false, message: "Antigravity cannot enforce Bosun approval rules" };
 
 /** How a command was applied; becomes the sealed `command_result` (§5.5). Rejections throw CommandError. */
 export type ApplyResult =
@@ -171,6 +183,10 @@ export class ThreadRuntime {
   get portLaunch() { return this.adapter?.portLaunch; }
   private opening: Promise<RuntimeAdapter> | null = null;
   private closingIdleAdapter = false;
+  /** Releases an adapter that declares `idleReleaseMs` once it has been without work that long. */
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A native process still exiting; the same conversation is not reopened before it has. */
+  private nativeClosing: Promise<void> | undefined;
   private secretMcp: ReturnType<typeof serveSecretMcp> | undefined;
   private artifactMcp: ReturnType<typeof serveArtifactMcp> | undefined;
   private artifactSessionToken: { token: string; revoke: () => void } | undefined;
@@ -732,6 +748,9 @@ export class ThreadRuntime {
     if (this.closed) throw new CommandError("closed");
     if (this.opening) return await this.opening;
     const opening = this.opening = (async () => {
+      // A runtime that serves one conversation per process must have exited before it is opened again.
+      while (this.nativeClosing) await this.nativeClosing;
+      if (this.closed) throw new CommandError("closed");
       const { store } = this.deps;
       const epoch = this.runtimeEpoch;
       const previousPending = PENDING_KINDS.flatMap(k => store.items(this.thread, k, "waiting"));
@@ -853,8 +872,10 @@ export class ThreadRuntime {
         this.attachTaskMcp(config);
         this.attachManagedMcp(config);
         this.attachArtifactMcp(config);
-        const secrets = this.info.runtime !== "dsh" && this.deps.secrets();
-        const access = this.deps.recall;
+        // No runtime that runs under a native-mediated profile gets the secret broker; the Antigravity CLI gets no Bosun
+        // MCP server at all.
+        const secrets = !isProfileRuntime(this.info.runtime) && this.deps.secrets();
+        const access = this.info.runtime === "agy" ? undefined : this.deps.recall;
         if (secrets || access) {
           const live = (): RecallSessionBinding | undefined => {
             const adapter = this.adapter;
@@ -922,6 +943,7 @@ export class ThreadRuntime {
         }
         this.adapter = opened;
         this.replacement = replacement;
+        this.armIdleRelease();
         const cache = evaluatePromptCache(this.info.runtime, prior, this.deps.now(), {
           reusedSession: Boolean(resume && prior?.native === id && hasPriorTurnActivity(prior) && !replacement),
           replaced: Boolean(replacement),
@@ -1013,8 +1035,51 @@ export class ThreadRuntime {
   private closeNativeAdapter(adapter: RuntimeAdapter, terminateEnrollment = false): Promise<void> {
     const close = () => terminateEnrollment && adapter.terminateEnrollment ? adapter.terminateEnrollment() : adapter.close();
     const billing = this.billingAdapters.get(adapter);
-    if (!billing) return close();
-    return billing.closing ??= close().then(() => billing.admission.release());
+    const closing = billing ? billing.closing ??= close().then(() => billing.admission.release()) : close();
+    if (adapter.idleReleaseMs !== undefined) {
+      const exited: Promise<void> = closing.catch(() => {}).finally(() => {
+        if (this.nativeClosing === exited) this.nativeClosing = undefined;
+      });
+      this.nativeClosing = exited;
+    }
+    return closing;
+  }
+
+  /** Arms (or re-arms) the idle release of an adapter that declares one. */
+  private armIdleRelease(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    const adapter = this.adapter;
+    const ms = adapter?.idleReleaseMs;
+    if (!adapter || ms === undefined || this.closed) return;
+    this.idleTimer = setTimeout(() => void this.releaseIdle(adapter), ms);
+    this.idleTimer.unref?.();
+  }
+
+  /**
+   * The idle timer expired: close the process if nothing needs it, otherwise wait another period. A message held
+   * after a refusal does not count as work, so a held queue cannot keep the process open.
+   */
+  private async releaseIdle(adapter: RuntimeAdapter): Promise<void> {
+    if (this.closed || this.adapter !== adapter || adapter.isClosed) return;
+    const { store } = this.deps;
+    const busy = this.activeRun !== null || !!this.opening || !!this.locked || !!this.starting || this.fetchingQueued ||
+      this.limit.resuming || this.doneByRun.size > 0 || this.closingIdleAdapter || adapter.activeRunId !== null ||
+      PENDING_KINDS.some(kind => store.items(this.thread, kind, "waiting").length > 0) ||
+      store.items(this.thread, "user_message", "running").length > 0 ||
+      this.pendingQueue().some(body => dispatchState(body) !== "refused");
+    if (busy) {
+      this.armIdleRelease();
+      return;
+    }
+    this.closingIdleAdapter = true;
+    try {
+      await this.closeNativeAdapter(adapter);
+      this.evict(adapter);
+    } finally {
+      this.closingIdleAdapter = false;
+    }
+    this.deps.log(`idle adapter released thread=${this.thread}`);
   }
 
   private hasUnresolvedDelivery(): boolean {
@@ -1028,9 +1093,9 @@ export class ThreadRuntime {
         this.deps.store.sessionReplacement(this.thread) || this.hasUnresolvedDelivery()) throw new CommandError("busy");
     const settings = this.runSettings();
     if (runtime === this.info.runtime && model === (settings ? settings.model : this.info.model)) return;
-    if (!["codex", "claude", "dsh"].includes(runtime)) throw new CommandError("runtime_unavailable");
     // A local route change carries no client signature, so it can never select a runtime that needs a profile.
-    if (profilesEnforced() && runtime === "dsh") throw new CommandError("unsupported_target");
+    if (profilesEnforced() && isProfileRuntime(runtime)) throw new CommandError("unsupported_target");
+    if (!["codex", "claude", "dsh"].includes(runtime)) throw new CommandError("runtime_unavailable");
     this.locked = "route";
     try {
       await this.closeAdapter();
@@ -1067,12 +1132,19 @@ export class ThreadRuntime {
     }
     if (this.limit.held || store.sessionReplacement(this.thread)) throw new CommandError("busy");
     if (!RUNTIMES.some(spec => spec.id === cmd.runtime) ||
-        (cmd.runtime === "dsh" && effectiveMode(this.info.mode, "auto") === "read_only")) {
+        (isProfileRuntime(cmd.runtime) && effectiveMode(this.info.mode, "auto") === "read_only")) {
       throw new CommandError("unsupported_target");
     }
     const target = this.deps.runtimeTarget?.(cmd.runtime);
     if (!target?.installed || target.login === "logged_out" ||
         (!target.health.ok && target.health.failure?.class !== "unknown")) throw new CommandError("runtime_unavailable");
+    if (cmd.runtime === "agy" && (this.deps.agyUnavailable ? this.deps.agyUnavailable() : AGY_MISSING)) {
+      throw new CommandError("runtime_unavailable");
+    }
+    // Antigravity cannot enforce Bosun approval rules: any applicable deny or ask rule refuses the switch.
+    if (cmd.runtime === "agy" && restrictiveRules(this.deps.approvalRules?.(this.adapter?.runtimeGen ?? ""))) {
+      throw new CommandError("unsupported_target");
+    }
     if ((cmd.effort !== undefined && !MODEL_EFFORTS.includes(cmd.effort as ModelEffort)) ||
         (cmd.runtime === "dsh" && (cmd.effort !== undefined || cmd.fast === true))) throw new CommandError("unsupported_target");
     let settings: RunSettings;
@@ -1370,7 +1442,7 @@ export class ThreadRuntime {
   private attachArtifactMcp(config: AdapterConfig): void {
     this.closeArtifactMcp();
     const service = this.deps.artifacts;
-    if (this.closed || !service) return;
+    if (this.closed || !service || this.info.runtime === "agy") return;
     const live = () => {
       const adapter = this.adapter;
       return !this.closed && !this.outputRevoked && this.deps.canWrite?.() !== false &&
@@ -1570,7 +1642,7 @@ export class ThreadRuntime {
         return input.canDispatch?.() ?? true;
       },
     } : input;
-    const guardedInput = profilesEnforced() && adapter.runtime === "dsh"
+    const guardedInput = profilesEnforced() && isProfileRuntime(adapter.runtime)
       ? { ...boundInput, profileFailure: () => this.profileRefusal()?.failure } : boundInput;
     const starting = this.startWithHandoff(adapter, guardedInput);
     this.starting = starting;
@@ -1659,7 +1731,21 @@ export class ThreadRuntime {
     return profileGate({
       thread: this.thread, runtime: this.info.runtime, mode: this.info.mode,
       header: this.deps.store.item(this.thread, "itm_thread")?.data,
-    }, this.deps.profiles ?? ALL_PROFILES, this.deps.store.profiles);
+    }, this.deps.profiles ?? ALL_PROFILES, this.deps.store.profiles, this.runtimeChecks());
+  }
+
+  /** The Antigravity CLI's own conditions (§10.5): a runnable version, and no rule it cannot enforce. */
+  private runtimeChecks(): RuntimeChecks {
+    if (this.info.runtime !== "agy") return {};
+    return {
+      build: () => this.deps.agyUnavailable ? this.deps.agyUnavailable() : AGY_MISSING,
+      rules: () => restrictiveRules(this.deps.approvalRules?.(this.adapter?.runtimeGen ?? "")) ? AGY_RULES : undefined,
+    };
+  }
+
+  /** A committed approval rule change reaches the open adapter, which stops a turn it can no longer mediate. */
+  rulesChanged(): void {
+    this.adapter?.rulesChanged?.();
   }
 
   /** The gate at the final native submission, after every asynchronous preparation: a definite refusal. */
@@ -1724,8 +1810,11 @@ export class ThreadRuntime {
     const next = resolveSettings(this.deps.models?.(), cmd, current);
     const result = { outcome: "accepted", disposition: "applied" } as const;
     if (current.model === next.model && current.effort === next.effort && current.fast === next.fast) return result;
-    // Both adapters apply overrides on native turn start while retaining their session.
-    if (this.info.runtime !== "codex" && this.info.runtime !== "claude") throw new CommandError("unsupported_setting");
+    // These adapters apply overrides on native turn start while retaining their session; the Antigravity CLI sets the
+    // model and thought level again before every prompt.
+    if (this.info.runtime !== "codex" && this.info.runtime !== "claude" && this.info.runtime !== "agy") {
+      throw new CommandError("unsupported_setting");
+    }
     const after = this.activeRun ?? this.deps.store.latestRun(this.thread);
     const notice: RecordBody = {
       kind: "notice", item: defaultNewId("ntc"), status: "completed", ts: this.deps.now(),
@@ -2732,6 +2821,7 @@ export class ThreadRuntime {
       this.deps.workspaceRun?.();
       this.deps.log(`run ended thread=${this.thread} run=${outcome.run} status=${outcome.status}`);
       void this.dispatchNext();
+      if (this.adapter === adapter) this.armIdleRelease();
     });
   }
 
@@ -2831,6 +2921,7 @@ export class ThreadRuntime {
     this.outputRevoked ||= revokeOutput;
     if (revokeOutput) this.writer.retire();
     this.closed = true;
+    clearTimeout(this.idleTimer);
     this.closeTaskMcp();
     this.limit.close();
     clearTimeout(this.folderRetry);

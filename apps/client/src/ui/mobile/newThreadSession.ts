@@ -9,7 +9,7 @@ import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
 import { modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
-import { dshConsentSheet, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
+import { consentSheet, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { imeComposing } from "../ime";
 import { newThreadPicker } from "../../threadPicker";
@@ -92,7 +92,7 @@ export function createNewThreadSession(env: MobileEnv) {
     const offer = profileOffer(machine()!, runtimeId);
     if (offer && (!offer.offered || offer.profile !== profile)) {
       if (offer.offered) consent.set({ key: consentKey(), profile: offer.profile,
-        sheet: dshConsentSheet(machine()!.name, { kind: "create", project: picker.displayName(project) }) });
+        sheet: consentSheet(offer.profile, machine()!.name, { kind: "create", project: picker.displayName(project) }) });
       return null;
     }
     const text = state.draft().trim();

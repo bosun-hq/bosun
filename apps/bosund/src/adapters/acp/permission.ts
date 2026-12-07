@@ -14,6 +14,11 @@ export interface AcpTurn {
 export interface AcpPermissionHooks<T extends AcpTurn> {
   /** `action.server` of every card. */
   server: string;
+  /**
+   * `action.cwd` of every card: the working directory the runtime's session runs in, bound with the action. Absent
+   * for a runtime whose cards do not carry it, whose actions are then bound exactly as before.
+   */
+  cwd?: string;
   /** Runtime name in the card's fallback action name and in notices. */
   displayName: string;
   /** Notice code written when a request cannot be reviewed. */
@@ -27,6 +32,28 @@ export interface AcpPermissionHooks<T extends AcpTurn> {
   managedRules(): Failure | undefined;
   /** The options a card offers, by the decision that selects each, from the request's `options`. */
   choices(options: unknown): Map<ApprovalChoice, string>;
+  /**
+   * A runtime that binds a card only when the full effect of the call is known: the merged tool call of a request,
+   * returning false for one that cannot be reviewed. Its request is then answered `cancelled` with the notice.
+   */
+  bindable?(toolCall: Record<string, unknown>): boolean;
+  /**
+   * Presentation fields added to a card beside the bound data. They never take part in the bind. Called once for every
+   * card published, a replacement included, with the tool call ID and the request it answers.
+   */
+  display?(toolCall: Record<string, unknown>, tool: string, id: RpcId): Record<string, unknown>;
+  /**
+   * Called once a request is closed: the option selected, or `cancelled`. `delivered` is false when the reply was not
+   * sent (the runtime is gone) or could not be written. The request has already left the open set, so nothing this
+   * hook triggers can answer it again.
+   */
+  answered?(tool: string, id: RpcId, outcome: "allow_once" | "reject_once" | "cancelled", toolCall: Record<string, unknown>,
+    delivered: boolean): void;
+  /**
+   * Checked immediately before `allow_once` is written. False answers the request `cancelled` instead, and the card
+   * closes as cancelled with `data.reason = "not_grantable"`.
+   */
+  mayGrant?(tool: string, id: RpcId): boolean;
   reply(id: RpcId, result: object): void;
   record(turn: T, kind: RecordBody["kind"], status: RecordBody["status"], data: RecordBody["data"],
     item?: string, ids?: Partial<RecordBody["native"]>): RecordBody;
@@ -68,23 +95,24 @@ export class AcpPermissions<T extends AcpTurn> {
   /** Handles a `session/request_permission` request of the running turn. */
   request(turn: T, id: RpcId, params: Record<string, unknown>) {
     const hooks = this.hooks;
+    const { toolCallId: tool, ...input } = object(params.toolCall);
     if (hooks.managedRules()) {
-      hooks.reply(id, { outcome: { outcome: "cancelled" } });
+      this.cancelRequest(id, typeof tool === "string" ? tool : undefined, { ...(typeof tool === "string" && turn.tools.get(tool)), ...input });
       return;
     }
-    const { toolCallId: tool, ...input } = object(params.toolCall);
     if (typeof tool === "string" && hooks.isRecallCall({ ...turn.tools.get(tool), ...input })) {
       // ACP does not authenticate native approval labels as broker registrations.
       hooks.reply(id, { outcome: { outcome: "cancelled" } });
       return;
     }
     const options = hooks.choices(params.options);
-    if (typeof tool !== "string" || (!turn.tools.has(tool) && input.rawInput == null) || options.size === 0) {
+    if (typeof tool !== "string" || (!turn.tools.has(tool) && input.rawInput == null) || options.size === 0 ||
+        (hooks.bindable && !hooks.bindable({ ...turn.tools.get(tool), ...input, toolCallId: tool }))) {
       hooks.emit(hooks.record(turn, "notice", "completed", {
         level: "warning", code: hooks.notice,
         text: `${hooks.displayName} did not provide a reviewable one-time permission request`,
       }));
-      hooks.reply(id, { outcome: { outcome: "cancelled" } });
+      this.cancelRequest(id, typeof tool === "string" ? tool : undefined, { ...(typeof tool === "string" && turn.tools.get(tool)), ...input });
       return;
     }
     turn.tools.set(tool, { ...turn.tools.get(tool), ...input });
@@ -106,6 +134,14 @@ export class AcpPermissions<T extends AcpTurn> {
       const tuple = this.tuple(turn, request, pending);
       if (sameBind(String(pending.record.data.bind), computeBind(tuple))) continue;
       this.finish(request, pending, "cancelled", { reason: "action_changed" });
+      if (this.hooks.bindable && !this.hooks.bindable({ ...invocation, toolCallId: tool })) {
+        this.hooks.emit(this.hooks.record(turn, "notice", "completed", {
+          level: "warning", code: this.hooks.notice,
+          text: `${this.hooks.displayName} did not provide a reviewable one-time permission request`,
+        }));
+        this.cancelRequest(pending.id, tool, invocation);
+        continue;
+      }
       this.publish(turn, pending.id, tool, pending.input, pending.options);
     }
   }
@@ -123,12 +159,23 @@ export class AcpPermissions<T extends AcpTurn> {
     if (!tuple.choices.includes(input.decision)) return { ok: false, code: "choice_not_offered" };
     if (input.scope !== "once") return { ok: false, code: "scope_not_offered" };
     const cancelled = input.decision === "cancel";
+    const outcome = cancelled ? "cancelled" : input.decision === "decline" ? "reject_once" : "allow_once";
+    const toolCall = { ...pending.input, ...turn.tools.get(pending.tool) };
+    if (outcome === "allow_once" && this.hooks.mayGrant && !this.hooks.mayGrant(pending.tool, pending.id)) {
+      this.pending.delete(input.request);
+      this.cancelRequest(pending.id, pending.tool, toolCall);
+      this.finish(input.request, pending, "cancelled", { reason: "not_grantable" });
+      return { ok: false, code: "unknown_request", message: "The request can no longer be approved" };
+    }
     try {
       this.hooks.reply(pending.id, { outcome: cancelled ? { outcome: "cancelled" } :
         { outcome: "selected", optionId: pending.options.get(input.decision) } });
     } catch {
       return { ok: false, code: "runtime_error" };
     }
+    // Answered: out of the open set before any hook runs, so nothing can answer it a second time.
+    this.pending.delete(input.request);
+    this.hooks.answered?.(pending.tool, pending.id, outcome, toolCall, true);
     this.finish(input.request, pending, cancelled ? "cancelled" : input.decision === "decline" ? "declined" : "completed",
       { resolution: { decision: input.decision, by: input.by, at: this.hooks.now() } });
     return { ok: true };
@@ -141,16 +188,47 @@ export class AcpPermissions<T extends AcpTurn> {
   cancelAll(reason: string, reply: boolean): boolean {
     let sent = true;
     for (const [request, pending] of this.pending) {
-      if (reply) {
-        try {
-          this.hooks.reply(pending.id, { outcome: { outcome: "cancelled" } });
-        } catch {
-          sent = false;
-        }
-      }
-      this.finish(request, pending, "cancelled", { reason });
+      sent = this.close(request, pending, reason, reply) && sent;
     }
     return sent;
+  }
+
+  /** Cancels the open cards of one tool call with `reason`, answering each request `cancelled`. */
+  cancelTool(tool: string, reason: string): void {
+    for (const [request, pending] of this.pending) {
+      if (pending.tool === tool) this.close(request, pending, reason, true);
+    }
+  }
+
+  /** Closes one card: out of the open set first, then the reply, the hook and the record. False if the reply failed. */
+  private close(request: string, pending: PendingApproval, reason: string, reply: boolean): boolean {
+    this.pending.delete(request);
+    let delivered = false;
+    if (reply) {
+      try {
+        this.hooks.reply(pending.id, { outcome: { outcome: "cancelled" } });
+        delivered = true;
+      } catch { /* Reported to the caller. */ }
+    }
+    this.hooks.answered?.(pending.tool, pending.id, "cancelled", pending.input as Record<string, unknown>, delivered);
+    this.finish(request, pending, "cancelled", { reason });
+    return delivered || !reply;
+  }
+
+  /**
+   * Answers a request that has no open card `cancelled`. A runtime without the `answered` hook sees a failed reply
+   * throw, as before; with it, the hook learns instead whether the reply was delivered.
+   */
+  private cancelRequest(id: RpcId, tool: string | undefined, toolCall: Record<string, unknown>): void {
+    let delivered = false;
+    try {
+      this.hooks.reply(id, { outcome: { outcome: "cancelled" } });
+      delivered = true;
+    } catch (error) {
+      if (!this.hooks.answered) throw error;
+    } finally {
+      if (tool !== undefined) this.hooks.answered?.(tool, id, "cancelled", toolCall, delivered);
+    }
   }
 
   private publish(turn: T, id: RpcId, tool: string, input: object, options: Map<ApprovalChoice, string>) {
@@ -159,7 +237,8 @@ export class AcpPermissions<T extends AcpTurn> {
     const record = hooks.record(turn, "approval_request", "waiting", { request }, hooks.newId("itm"), { item: tool, requestId: id });
     const pending: PendingApproval = { id, tool, input, options, record };
     const bind = this.tuple(turn, request, pending);
-    record.data = { ...bind, bind: computeBind(bind) };
+    const display = hooks.display?.({ ...input, ...turn.tools.get(tool) }, tool, id) ?? {};
+    record.data = { ...display, ...bind, bind: computeBind(bind) };
     this.pending.set(request, pending);
     hooks.emit(record);
   }
@@ -170,7 +249,10 @@ export class AcpPermissions<T extends AcpTurn> {
     const scope = ["once"];
     return {
       request, type: "tool" as const, choices, scope, native: pending.record.native, runtimeGen: this.hooks.runtimeGen,
-      action: { server: this.hooks.server, name: tool.title ?? tool.kind ?? `${this.hooks.displayName} tool`, input: tool },
+      action: {
+        server: this.hooks.server, name: tool.title ?? tool.kind ?? `${this.hooks.displayName} tool`, input: tool,
+        ...(this.hooks.cwd !== undefined && { cwd: this.hooks.cwd }),
+      },
     };
   }
 

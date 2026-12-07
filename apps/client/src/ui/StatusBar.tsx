@@ -35,7 +35,7 @@ const relayChip: Partial<Record<ConnectionState, string>> = {
 const relayState: Record<ConnectionState, string> = {
   connected: "端到端加密", connecting: "正在连接", reconnecting: "重新连接中", needs_recovery: "需要恢复同步", offline: "离线",
 };
-const blockTitle: Record<Runtime, string> = { "Claude Code": "Claude 额度", Codex: "Codex 额度", DSH: "DSH 用量" };
+const blockTitle: Record<Runtime, string> = { "Claude Code": "Claude 额度", Codex: "Codex 额度", DSH: "DSH 用量", Antigravity: "Antigravity 用量" };
 
 function StatusText(props: { children: string; tone?: "normal" | "warning" | "muted" | "danger"; testID?: string; class?: string }) {
   return (

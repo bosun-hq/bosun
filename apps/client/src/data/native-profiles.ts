@@ -1,6 +1,6 @@
 // Native-mediated execution profiles (§§5.3, 8.4, 8.6, 10.5): a runtime that decides by itself which of its actions ask for
-// permission (DSH) runs only under a named profile that a client device signs for. This module holds every rule the client
-// applies to them and every sentence it says about them: when DSH is offered for a new thread or a switch, what a thread's
+// permission (DSH, Antigravity) runs only under a named profile that a client device signs for. This module holds every rule the
+// client applies to them and every sentence it says about them: when such a runtime is offered for a new thread or a switch, what a thread's
 // header says about its profile, the confirmation that records a profile on an older thread (adoption), what a spawn approval
 // card, an incoming task request and a task card carry, what the policy editor and the delegation picker may offer, and the
 // words for each refusal. Pure TypeScript with no UI imports, so `bun test` covers it from tests/client-profiles; the desktop
@@ -21,9 +21,12 @@ import type { Machine } from "./types";
 
 export type { ProfileId };
 
-/** The one profile this release offers: DSH threads and DSH subtasks. */
+/** DSH threads and DSH subtasks. */
 export const DSH_PROFILE: ProfileId = "dsh_native_default";
 export const DSH_RUNTIME = "dsh";
+/** Antigravity threads only: never a subtask, and no thread runs Antigravity without it. Experimental. */
+export const AGY_PROFILE: ProfileId = "agy_native_default";
+export const AGY_RUNTIME = "agy";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -61,6 +64,29 @@ export function dshStatement(machine: string): string[] {
 /** A one-line summary of the statement, for places that link to the full text (the thread chip's explainer). */
 export const DSH_SUMMARY = "DSH 自行决定哪些操作要先问你；Bosun 只能审批它发来的请求，不核实它不经询问执行的操作。";
 
+/**
+ * What the Antigravity profile means, read before every signature that names it: the consent sheet of a new thread or a switch,
+ * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity.
+ */
+export function agyStatement(machine: string): string[] {
+  return [
+    "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
+    "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
+    "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
+    `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,
+    "你的提示词和项目内容会发送到 Antigravity 的模型和搜索服务，包括它提供的非 Google 模型。它的对话记录由 CLI 保存在 Bosun 之外，Bosun 无法删除。",
+    "Antigravity 是实验性的。",
+  ];
+}
+
+/** The statement of a profile, for the sentences every profile shares (consent, explainer, adoption). */
+export function profileStatement(profile: ProfileId, machine: string): string[] {
+  return profile === AGY_PROFILE ? agyStatement(machine) : dshStatement(machine);
+}
+
+/** The runtime label of a profile ("DSH", "Antigravity"). */
+const profileRuntimeLabel = (profile: ProfileId) => PROFILE_RUNTIME_LABEL[PROFILE_RUNTIMES[profile]] ?? PROFILE_RUNTIMES[profile];
+
 // ---- Offering a profile runtime (new thread, scratch thread, switch, adoption) ----------------------------------------
 
 export type ProfileOffer =
@@ -89,13 +115,48 @@ export function profileOffer(machine: Pick<Machine, "name" | "runtimes" | "taskP
   const label = PROFILE_RUNTIME_LABEL[runtime] ?? runtime;
   if (!isImplementedProfile(profile)) return { offered: false, reason: offerReasons.unsupported(label) };
   const row = machine.runtimes?.find(entry => entry.id === runtime);
+  // Antigravity says why its CLI cannot run (not installed, signed out, too old, stopped) before anything about the profile.
+  const blocked = runtime === AGY_RUNTIME ? agyRowBlock(row, machine.name) : undefined;
+  if (blocked) return { offered: false, reason: blocked };
   if (row?.profiles?.includes(profile)) return { offered: true, profile };
   return { offered: false, reason: profileAware(machine) ? offerReasons.disabled(machine.name, label) : offerReasons.outdated(machine.name, label) };
 }
 
 /** The wire id of a runtime label ("DSH" → "dsh"); labels this module does not know map to themselves. */
 export function runtimeWireId(label: string): string {
-  return label === "Claude Code" ? "claude" : label === "Codex" ? "codex" : label === "DSH" ? "dsh" : label;
+  return label === "Claude Code" ? "claude" : label === "Codex" ? "codex" : label === "DSH" ? "dsh" : label === "Antigravity" ? "agy" : label;
+}
+
+/** The Antigravity CLI version Bosun runs at the least (§10.5); an older one is reported `outdated`. */
+export const AGY_MIN_VERSION = "1.5.25";
+
+/** "mac-mini 上", or "这台机器上" where the line sits under the machine's own name (`machine` empty). */
+const on = (machine: string) => machine ? `${machine} 上` : "这台机器上";
+
+/** Why the Antigravity CLI on a machine cannot run now, one line each; `notInstalled` is for a machine whose inventory has no row. */
+export const agyReasons = {
+  notInstalled: (machine: string) => `${on(machine)}没有安装 Antigravity CLI。`,
+  signedOut: (machine: string) => `${on(machine)}的 Antigravity CLI 未登录，登录后再用。`,
+  outdated: (machine: string) => `${on(machine)}的 Antigravity CLI 版本过旧（需要 ${AGY_MIN_VERSION} 或更新），在终端运行 agy update 后再用。`,
+  quarantined: (machine: string) => `Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。${machine ? `${machine} 上的` : "这台机器上的"} Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。`,
+  unavailable: (machine: string) => `${on(machine)}的 Antigravity CLI 现在不能使用。`,
+} as const;
+
+/**
+ * Why the Antigravity row of a verified inventory cannot run, or undefined when nothing in the row stops it (whether the writer
+ * advertises the profile is checked after this). A build state this client does not know is read as unavailable. `machine` is the
+ * machine's name, or empty where the line is shown under it.
+ */
+export function agyRowBlock(row: NonNullable<Machine["runtimes"]>[number] | undefined, machine: string): string | undefined {
+  if (!row) return agyReasons.notInstalled(machine);
+  // Read as a plain string: the writer may report a state this client was not built with.
+  const state: string | undefined = row.buildState;
+  if (state === "outdated") return agyReasons.outdated(machine);
+  if (state === "quarantined" || state === "quarantine_unsaved") return agyReasons.quarantined(machine);
+  if (state !== undefined) return agyReasons.unavailable(machine);
+  if (row.login === "logged_out") return agyReasons.signedOut(machine);
+  if (row.healthy === false) return agyReasons.unavailable(machine);
+  return undefined;
 }
 
 // ---- The consent sheet ----------------------------------------------------------------------------------------------
@@ -117,19 +178,29 @@ export type ProfileConsentSheet = {
   cancel: string;
 };
 
-/** The sheet shown each time DSH is picked for a new thread, a scratch thread or a switch. Confirm signs the command with the profile. */
-export function dshConsentSheet(machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
-  const intro = purpose.kind === "create" ? `在 ${machine} 上用 DSH 新建线程（项目：${purpose.project}），线程会记录 DSH 执行配置。`
-    : purpose.kind === "scratch" ? `在 ${machine} 上用 DSH 新建临时线程，线程会记录 DSH 执行配置。`
-    : `把线程“${purpose.thread}”从 ${purpose.from} 换成 DSH（在 ${machine} 上），线程会记录 DSH 执行配置。`;
+/**
+ * The sheet shown each time a profile runtime (DSH, Antigravity) is picked for a new thread, a scratch thread or a switch. Confirm
+ * signs the command with `profile`.
+ */
+export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
+  const runtime = profileRuntimeLabel(profile);
+  const name = profileName(profile) ?? "执行配置";
+  const intro = purpose.kind === "create" ? `在 ${machine} 上用 ${runtime} 新建线程（项目：${purpose.project}），线程会记录 ${name}。`
+    : purpose.kind === "scratch" ? `在 ${machine} 上用 ${runtime} 新建临时线程，线程会记录 ${name}。`
+    : `把线程“${purpose.thread}”从 ${purpose.from} 换成 ${runtime}（在 ${machine} 上），线程会记录 ${name}。`;
   return {
-    title: "使用 DSH",
+    title: profile === AGY_PROFILE ? `使用 ${runtime}（实验性）` : `使用 ${runtime}`,
     intro,
-    lines: dshStatement(machine),
-    footer: "每次选择 DSH 时都会显示这些说明。确认后才会发出，取消则什么都不发送。",
-    confirm: "使用 DSH",
+    lines: profileStatement(profile, machine),
+    footer: `每次选择 ${runtime} 时都会显示这些说明。确认后才会发出，取消则什么都不发送。`,
+    confirm: `使用 ${runtime}`,
     cancel: "取消",
   };
+}
+
+/** The DSH sheet (`consentSheet` for the DSH profile). */
+export function dshConsentSheet(machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
+  return consentSheet(DSH_PROFILE, machine, purpose);
 }
 
 // ---- A thread's header profile --------------------------------------------------------------------------------------
@@ -171,17 +242,24 @@ export type ThreadProfileExplainer = {
 /** The explainer under the chip or marker: what the state means, and whether adoption is offered and why not. */
 export function threadProfileExplainer(profile: ThreadProfile, input: { machine: string; offer: ProfileOffer | undefined; writable: boolean }): ThreadProfileExplainer | undefined {
   if (profile.kind === "valid") {
+    const runtime = profileRuntimeLabel(profile.profile);
     return { title: profileName(profile.profile) ?? "执行配置", lines: [
-      "这个线程在 DSH 执行配置下运行，是你在新建或换成 DSH 时签名同意的。",
-      ...dshStatement(input.machine),
+      `这个线程在 ${profileName(profile.profile) ?? "执行配置"}下运行，是你在新建或换成 ${runtime} 时签名同意的。`,
+      ...profileStatement(profile.profile, input.machine),
     ] };
   }
   if (profile.kind !== "missing") return undefined;
+  const label = PROFILE_RUNTIME_LABEL[profile.runtime] ?? profile.runtime;
+  const named = profileName(runtimeProfile(profile.runtime)) ?? "执行配置";
+  // Antigravity has no pre-upgrade exception: a thread without its profile never runs it.
+  const agy = profile.runtime === AGY_RUNTIME;
   const lines = [
     profile.recorded
-      ? "这个线程记录的执行配置已不适用于它现在的 DSH 运行（运行时换过，或记录无效）。在重新记录执行配置或换成其他运行时之前，它不会再运行，发出的消息会留在队列里。"
-      : "这个线程是在 Bosun 记录执行配置之前开始的。机器把它登记为升级前已有的 DSH 线程时，它可以照旧运行；没有登记时，在记录执行配置或换成其他运行时之前，它不会再运行，发出的消息会留在队列里。",
-    "记录执行配置后，这个线程按 DSH 执行配置运行。",
+      ? `这个线程记录的执行配置已不适用于它现在的 ${label} 运行（运行时换过，或记录无效）。在重新记录执行配置或换成其他运行时之前，它不会再运行，发出的消息会留在队列里。`
+      : agy
+        ? `这个线程没有记录 ${named}。在记录执行配置或换成其他运行时之前，它不会运行 ${label}，发出的消息会留在队列里。`
+        : "这个线程是在 Bosun 记录执行配置之前开始的。机器把它登记为升级前已有的 DSH 线程时，它可以照旧运行；没有登记时，在记录执行配置或换成其他运行时之前，它不会再运行，发出的消息会留在队列里。",
+    `记录执行配置后，这个线程按 ${named}运行。`,
   ];
   if (!input.writable) return { title: "未记录执行配置", lines, unavailable: "这个线程现在不能在这台设备上修改。" };
   if (!input.offer) return { title: "未记录执行配置", lines };
@@ -205,7 +283,12 @@ export type AdoptionInput = {
   queued: number;
 };
 
-export type AdoptionConfirmation = { title: string; lines: string[]; statement: string[]; warnings: string[]; confirm: string; cancel: string };
+export type AdoptionConfirmation = {
+  title: string; lines: string[];
+  /** The heading over `statement` ("DSH 执行配置意味着："). */
+  meaning: string;
+  statement: string[]; warnings: string[]; confirm: string; cancel: string;
+};
 
 /**
  * The full confirmation before an adoption is signed: which thread, on which machine and runtime, what its header says now,
@@ -213,6 +296,8 @@ export type AdoptionConfirmation = { title: string; lines: string[]; statement: 
  * time; nothing else (a settings save, an earlier consent on another thread) records a profile.
  */
 export function adoptionConfirmation(input: AdoptionInput): AdoptionConfirmation {
+  const profile = runtimeProfile(runtimeWireId(input.runtime)) ?? DSH_PROFILE;
+  const name = profileName(profile) ?? "执行配置";
   return {
     title: "为这个线程记录执行配置？",
     lines: [
@@ -220,10 +305,11 @@ export function adoptionConfirmation(input: AdoptionInput): AdoptionConfirmation
       input.recorded
         ? "它记录过的执行配置已不适用于现在的运行（运行时换过，或记录无效），现在没有有效的执行配置。"
         : "这个线程是在 Bosun 记录执行配置之前开始的，至今没有记录过执行配置。",
-      `确认后，这台设备签名同意它以后在 DSH 执行配置下运行。签名只对这个线程现在的 ${input.runtime} 运行有效；换过运行时再换回来，需要重新同意。`,
+      `确认后，这台设备签名同意它以后在 ${name}下运行。签名只对这个线程现在的 ${input.runtime} 运行有效；换过运行时再换回来，需要重新同意。`,
       "记录不会改变正在运行的这一轮，也不改变模型、思考强度或权限模式。",
     ],
-    statement: dshStatement(input.machine),
+    meaning: `${name}意味着：`,
+    statement: profileStatement(profile, input.machine),
     warnings: [
       input.queued > 0
         ? `这个线程有 ${input.queued} 条排队的消息。记录之后，它们和其他被暂停的工作可能会接着运行。`
@@ -241,8 +327,8 @@ export type ProfileCommandKind = "create" | "switch" | "settings" | "adopt";
 const PROFILE_REFUSALS: Readonly<Record<string, string>> = {
   stale_runtime: "线程的运行时已经变化，这次什么都没有改动。看过线程现在的状态再决定。",
   unsupported_setting: "机器不接受这个执行配置，这次什么都没有改动。",
-  unsupported_target: "机器现在不能在这个线程上使用 DSH 执行配置（模式是只读，或执行配置不匹配），这次什么都没有改动。",
-  runtime_unavailable: "这台机器现在不能运行 DSH 执行配置（已关闭、未登录或不可用），这次什么都没有改动。",
+  unsupported_target: "机器现在不能在这个线程上使用 RUNTIME 执行配置（模式是只读，或执行配置不匹配），这次什么都没有改动。",
+  runtime_unavailable: "这台机器现在不能运行 RUNTIME 执行配置（已关闭、未登录或不可用），这次什么都没有改动。",
   denied: "机器拒绝了这次操作：这台设备没有被允许这样做。",
   invalid: "机器认为这次请求无效（它可能还不支持执行配置），这次什么都没有改动。",
   missing_checkpoint: "设备列表需要先同步，这次没有发出。稍后再试。",
@@ -251,21 +337,22 @@ const PROFILE_REFUSALS: Readonly<Record<string, string>> = {
   busy: "线程正忙，这次什么都没有改动。这一轮结束后再试。",
 };
 
-/** The words for a refused profile command, or undefined for a code this module has no words for (the caller's generic line). */
-export function profileRefusalText(code: unknown): string | undefined {
-  return typeof code === "string" && Object.hasOwn(PROFILE_REFUSALS, code) ? PROFILE_REFUSALS[code] : undefined;
+/** The words for a refused profile command, or undefined for a code this module has no words for (the caller's generic line).
+ * `runtime` is the label the sentence names ("DSH", "Antigravity"). */
+export function profileRefusalText(code: unknown, runtime = "DSH"): string | undefined {
+  return typeof code === "string" && Object.hasOwn(PROFILE_REFUSALS, code) ? PROFILE_REFUSALS[code]!.replace("RUNTIME", runtime) : undefined;
 }
 
-/** The answer an adoption got, as the explainer shows it. */
-export function adoptionOutcomeText(code: string | undefined): string {
+/** The answer an adoption got, as the explainer shows it. `runtime` is the thread's runtime label. */
+export function adoptionOutcomeText(code: string | undefined, runtime = "DSH"): string {
   if (code === undefined) return "已发出，等待机器确认。线程的标记会在机器的记录更新后变化。";
   if (code === "stale_runtime") return "线程的运行时已经变化，这次没有记录。看过线程现在的状态再决定。";
   if (code === "unsupported_setting") return "机器不接受这个执行配置，这次没有记录。";
-  if (code === "runtime_unavailable") return "这台机器现在不能运行 DSH 执行配置（已关闭或不可用），这次没有记录。";
+  if (code === "runtime_unavailable") return `这台机器现在不能运行 ${runtime} 执行配置（已关闭或不可用），这次没有记录。`;
   if (code === "denied") return "机器拒绝了这次记录：这台设备没有被允许这样做。";
   if (code === "changed") return "线程已经变化（运行时、记录或写入机器不同了），这次什么都没有发出。看过线程现在的状态再决定。";
   if (code === "not_sent" || code === "offline") return "没有送达，这次没有记录。连接恢复后可以再试。";
-  return profileRefusalText(code) ?? "不确定记录有没有送达，机器可能仍在处理。等线程的标记更新；一直没有变化再试一次。";
+  return profileRefusalText(code, runtime) ?? "不确定记录有没有送达，机器可能仍在处理。等线程的标记更新；一直没有变化再试一次。";
 }
 
 // ---- The source approval card (spawn_task, spawn_tasks, retry_task) ---------------------------------------------------
@@ -593,8 +680,8 @@ export function switchProfile(machine: Pick<Machine, "name" | "runtimes" | "task
   runtime: string, thread: string, from: string): SwitchProfile | undefined {
   const wire = runtimeWireId(runtime);
   if (runtimeProfile(wire) === undefined) return undefined;
-  if (!machine) return { blocked: "还不知道这台机器是否支持 DSH 执行配置。" };
+  if (!machine) return { blocked: `还不知道这台机器是否支持 ${runtime} 执行配置。` };
   const offer = profileOffer(machine, wire)!;
   if (!offer.offered) return { blocked: offer.reason };
-  return { profile: offer.profile, sheet: dshConsentSheet(machine.name, { kind: "switch", thread, from }) };
+  return { profile: offer.profile, sheet: consentSheet(offer.profile, machine.name, { kind: "switch", thread, from }) };
 }

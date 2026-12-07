@@ -3,12 +3,15 @@
 // empty list and the page does not draw that piece: nothing here is made up.
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
 import type { Machine } from "../../../data/types";
-import { runtimeNames } from "../../../data/runtime-labels";
+import { EXPERIMENTAL_TAG, runtimeNames } from "../../../data/runtime-labels";
+import { agyRowBlock } from "../../../data/native-profiles";
 import type { AccountChatSettings } from "../../../data/chatSettings";
 import type { SettingsAccount, SettingsDevice } from "../../settings/AccountPage";
 import { resetText } from "../../settings/machine-model";
 
 const RUNTIME_ORDER: readonly RuntimeSummary["id"][] = ["claude", "dsh", "codex"];
+/** Shown only where a machine reports it: an experimental runtime is not listed as missing everywhere. */
+const REPORTED_ONLY: readonly RuntimeSummary["id"][] = ["agy"];
 
 /** "2 小时前" reads "2 小时" after the word 离线 ("离线 2 小时"); anything else (刚刚, empty) says nothing about how long. */
 function offlineFor(lastSeen: string): string | undefined {
@@ -24,7 +27,7 @@ export const machineIsOnline = (machine: Pick<Machine, "online" | "presenceUnkno
 /** The runtimes a machine reports as installed: "Claude Code、DSH". */
 export function installedRuntimes(machine: Pick<Machine, "runtimes">): string[] {
   const reported = machine.runtimes ?? [];
-  return RUNTIME_ORDER.filter(id => reported.some(runtime => runtime.id === id)).map(id => runtimeNames[id]);
+  return [...RUNTIME_ORDER, ...REPORTED_ONLY].filter(id => reported.some(runtime => runtime.id === id)).map(id => runtimeNames[id]);
 }
 
 /** The second line of a machine row (Mobile-Settings): "在线 · Claude Code、DSH", "离线 2 小时". */
@@ -50,6 +53,10 @@ export type RuntimeFacts = {
   login?: "已登录" | "未登录";
   /** DSH only: what the machine reports about log upload and telemetry. */
   privacy?: string;
+  /** Antigravity: "实验性". */
+  tag?: string;
+  /** Antigravity: why its CLI cannot run on this machine now (too old, stopped by Bosun, signed out). */
+  blocked?: string;
   quota?: { remaining: number; text: string };
 };
 
@@ -68,11 +75,13 @@ export function privacyText(privacy: RuntimeSummary["privacy"] | undefined): str
 export function runtimeFacts(machine: Pick<Machine, "runtimes">, id: RuntimeSummary["id"], now: number): RuntimeFacts {
   const runtime = machine.runtimes?.find(entry => entry.id === id);
   const name = runtimeNames[id];
-  if (!runtime) return { id, name, installed: false };
+  const tag = id === "agy" ? { tag: EXPERIMENTAL_TAG } : {};
+  if (!runtime) return { id, name, installed: false, ...tag };
+  const blocked = id === "agy" ? agyRowBlock(runtime, "") : undefined;
   const dshPrivacy = privacyText(runtime.privacy);
   const limit = runtime.limits.find(entry => entry.remaining !== null && runtimeLimitIsCurrent(entry, now));
   return {
-    id, name, installed: true,
+    id, name, installed: true, ...tag, ...(blocked && { blocked }),
     ...(runtime.version && { version: runtime.version }),
     ...(runtime.login !== "unknown" && { login: runtime.login === "logged_in" ? "已登录" as const : "未登录" as const }),
     ...(id === "dsh" && dshPrivacy && { privacy: dshPrivacy }),
@@ -85,9 +94,13 @@ export function runtimeFacts(machine: Pick<Machine, "runtimes">, id: RuntimeSumm
   };
 }
 
-/** All three runtimes in the board's order, or none while the machine has reported no inventory at all. */
+/** All three runtimes in the board's order and Antigravity where the machine reports it, or none while the machine has reported
+ * no inventory at all. */
 export function runtimeSection(machine: Pick<Machine, "runtimes">, now: number): RuntimeFacts[] {
-  return machine.runtimes ? RUNTIME_ORDER.map(id => runtimeFacts(machine, id, now)) : [];
+  const runtimes = machine.runtimes;
+  if (!runtimes) return [];
+  const ids = [...RUNTIME_ORDER, ...REPORTED_ONLY.filter(id => runtimes.some(runtime => runtime.id === id))];
+  return ids.map(id => runtimeFacts(machine, id, now));
 }
 
 // ---- the account ----

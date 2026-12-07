@@ -87,6 +87,7 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
       ...(models && { models }),
       ...(id === "dsh" && { privacy: DSH_PRIVACY }),
       ...(executable?.length && { profiles: [...executable] }),
+      ...(id === "agy" && runtime.buildState && { buildState: runtime.buildState }),
     };
   });
 }
@@ -494,6 +495,7 @@ export class InventoryPublisher {
       const projects = readProjectSummaries(body.projects);
       const defaultModels: Record<string, string> = {};
       const runtimes = Array.isArray(body.runtimes) ? body.runtimes.flatMap(runtime => {
+        // The Antigravity CLI is not a subtask runtime in this version, so it is never a task target.
         if (!runtime || typeof runtime.id !== "string" || !["claude", "codex", "dsh"].includes(runtime.id)) return [];
         // Only a structured catalog with exactly one default names one; a legacy list of ids has none.
         const catalog = readRuntimeModels(runtime.models);

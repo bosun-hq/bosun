@@ -97,7 +97,7 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
 
 `profile` is present only on a thread that runs under a native-mediated
 execution profile (§5.3): the closed object
-`{ "id": "dsh_native_default", "runtimeEpoch": n }`. It is valid only
+`{ "id": "dsh_native_default" | "agy_native_default", "runtimeEpoch": n }`. It is valid only
 when `id` is the profile of the header's `runtime` and `runtimeEpoch`
 equals the header's `runtimeEpoch` (absent counts as 0). The writer sets
 it in the write that creates the thread, switches it to a runtime that
@@ -106,7 +106,8 @@ in the write that switches the thread to a runtime without one. Because a
 switch raises the epoch, a profile left on a header by an earlier writer
 that switched the thread away and back is never valid. A DSH thread
 recorded by an earlier writer may instead hold the legacy exception of
-§10.4, which is local writer state and not a header field. A reader that
+§10.4, which is local writer state and not a header field; an `agy`
+thread has no such exception (§10.5). A reader that
 does not know a profile id offers no model, effort or mode change for the
 thread.
 
@@ -780,7 +781,7 @@ While streaming, text arrives as frames (section 4); this record is written when
 
 `command` is one of two shapes:
 - `string[]`: real argv, when the runtime supplies it (Claude Bash tool input is shell source, see below; DSH and bosund-run tools supply argv).
-- `{ "shell": "<exact source>" }`: shell source as the runtime reported it (Codex app-server, Claude `Bash`). The string is preserved byte-for-byte and is **never split, parsed or executed by Bosun**; it exists for display and for hashing into `bind`. Approving it lets the *runtime* run its own command; bosund never builds or runs shell strings (hard rule 5).
+- `{ "shell": "<exact source>" }`: shell source as the runtime reported it (Codex app-server, Claude `Bash`, agy `run_command`). The string is preserved byte-for-byte and is **never split, parsed or executed by Bosun**; it exists for display and for hashing into `bind`. Approving it lets the *runtime* run its own command; bosund never builds or runs shell strings (hard rule 5).
 
 Clients render `string[]` joined with shell-style quoting for display only, and `{shell}` verbatim in a monospace block.
 
@@ -1310,7 +1311,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `op` | Fields | Effect on the writer machine |
 |---|---|---|
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace` and requested `base` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4): `profile` is required for `dsh` and must be `dsh_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace` and requested `base` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
 | `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
@@ -2129,12 +2130,24 @@ configuration and withhold the affected capability.
   `approval_required` states the Bosun-side mode within the profile, not
   that Bosun mediates every invocation. DSH has no Bosun-configured
   confinement, and any applicable managed rule blocks it (§10.4).
+- **agy (Antigravity CLI).** Native-mediated: it runs only under the
+  profile in §10.5 and has no legacy exception. The CLI decides which
+  actions ask, and Bosun does not check the actions it runs without
+  asking. Bosun grants a request only with a client-device-signed
+  approval bound to that call, and stops the version for every thread
+  this writer runs when ACP reports an approved call changed, a call
+  that asked was reported complete without a grant, or a refused call was
+  still reported running when its turn's result arrived. Detection is
+  limited to what ACP reports, as reported, and effects may already have
+  occurred. No Bosun confinement is configured, and any
+  applicable `deny` or `ask` rule blocks it (§10.5).
 
 **Native-mediated execution profiles.** A native-mediated execution
 profile is a named configuration, defined by this contract, in which the
 native runtime and not Bosun decides which invocations produce a
-permission request. This version defines one profile,
-`dsh_native_default` for the `dsh` runtime (§10.4). A further profile
+permission request. This version defines two profiles:
+`dsh_native_default` for the `dsh` runtime (§10.4) and, by amendment,
+`agy_native_default` for the `agy` runtime (§10.5). A further profile
 requires a named amendment of this contract and its own signed
 authorization. The profile section states which decisions the runtime
 makes without Bosun, what Bosun mediates, and what is unknown. A
@@ -2186,10 +2199,17 @@ conveys capability only, never authorization.
   with `dispatch.state = "refused"` (§5.4) beside a `failed` run that
   carries the failure; a refused result injection leaves the result with
   its task, undelivered (§8.4); a refused child start ends `not_started`
-  with `runtime_not_allowed` (§8.6).
+  with `runtime_not_allowed` (§8.6). For `agy` the gate also refuses,
+  after the operator setting and before the ceiling, a CLI that is not
+  installed, is signed out, or reports a version that is unparsable,
+  below the supported minimum or quarantined (`runtime_unavailable`),
+  and, after
+  the ceiling, any applicable `deny` or `ask` rule (`permission_error`,
+  reason `denied`) (§10.5).
 - New DSH threads, switches into DSH and DSH subtasks require the
   profile. An existing DSH thread may run without a recorded profile only
-  under the legacy exception that §10.4 records at upgrade.
+  under the legacy exception that §10.4 records at upgrade. agy requires
+  a valid recorded profile in every case.
 
 **Claude shell execution.** Bosun leaves the sandbox options unset. Claude
 Code applies the sandbox policy and defaults from its configured settings
@@ -2449,6 +2469,10 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
   different profile toward a runtime that runs under one, or a thread
   whose effective mode is `read_only`; `runtime_unavailable` for a profile
   the writer does not currently execute; then `same_runtime` (§10.3).
+  Toward `agy` it then checks `runtime_unavailable` for a CLI that is not
+  installed, is signed out, or reports an outdated, unparsable or quarantined version,
+  and last `unsupported_target` for an applicable `deny` or `ask` rule
+  (§10.5).
 - `thread_create` also uses `unsupported_setting` and, for a profile the
   writer does not currently execute, `runtime_unavailable` (§§5.2, 5.3).
 - `thread_settings` uses `invalid`, `denied`, `busy`, `too_large`,
@@ -3115,7 +3139,7 @@ A usage limit pauses the work; it does not fail it. The native session continues
 - **Schedule.** `resumeAt = resetAt + jitter`, where jitter is a uniform random integer in [0, 90 000] ms. It is drawn once per schedule and stored durably in bosund before the record is written, so a restart keeps the same time. Timers fire only after the mailbox drain (`mailbox_end`, §9), so a `limit_resume { enabled: false }` or a `task_cancel` queued while the machine was offline always wins over the timer.
 - **Probe first.** At `resumeAt`, the adapter probes the quota and answers `available`, `limited` (with a new `resetAt` or `null`), or `unknown`. A probe never starts a turn, never writes to the native session, and never spends reset credits. Per runtime (table below):
   - A runtime with a turn-free probe (Codex) answers `available` only on positive evidence. Anything else is `limited` or `unknown`.
-  - A runtime without one (Claude, DSH) always answers `unknown`.
+  - A runtime without one (Claude, DSH, agy) always answers `unknown`.
 - **Account check.** The continue must run on the same account. If the runtime's active account is not `account` (logged out or switched), no continue is sent for any probe result. For a timer, auto-resume stops (see *Stop*). A manual command returns `runtime_unavailable` and preserves the pause and any existing schedule.
 - **Outcomes:**
   - **`available`, or `unknown` on a runtime without a turn-free probe:** send one continue run (below). For `unknown`, that is exactly one attempt per scheduled time. If it hits the limit, that counts as a postponement, using the new failure's `resetAt`.
@@ -3145,12 +3169,12 @@ A usage limit pauses the work; it does not fail it. The native session continues
 
 Runtime sources (adapters convert every time to milliseconds once, at the adapter boundary; nothing else from the error text is used). Only a resettable account-window limit gets a reset time. Transient throttling, hard spend limits and per-session budgets are reported as `usage_limit` with `window.kind: "unknown"` and `resetAt: null`, so they pause without auto-resume.
 
-| | Claude Agent SDK | Codex app-server | DSH |
-|---|---|---|---|
-| Detect | `rate_limit_event` with `rate_limit_info.status: "rejected"`, or the limit error `result` | a terminal `codexErrorInfo: "usageLimitExceeded"` (a string discriminator). An `error` with `willRetry: true` leaves the turn active and is not a limit | HTTP 429 (pay-as-you-go, so usually no window) |
-| `window` | `bucket` = `rateLimitType` as reported. `kind`: `five_hour` → `five_hour`, `seven_day*` → `weekly`, otherwise `unknown` | `bucket` = `limitId` (read `rateLimitsByLimitId` when present; use the legacy `rateLimits` view only when it is known to be the same bucket). `slot` = `primary` \| `secondary`. `kind` from `windowDurationMins` in either slot: 300 → `five_hour`, 10080 → `weekly`, else `other` with `minutes`; `unknown` if the blocking slot cannot be attributed | `kind: "unknown"`, no bucket |
-| `resetAt` | `rate_limit_info.resetsAt`. Without a structured field, the result text "You've hit your limit · resets 6pm (TZ)" is parsed for the reset time only, and never for anything else. Unparsable → `null` | `TurnError` has no typed reset time, so it comes from a fresh quota snapshot for the same account and bucket. `resetsAt` is Unix **seconds**. If several known windows block, it is the latest of their resets; an unknown blocking reset gives `null` | `Retry-After` (seconds or HTTP date) from the time the response arrived; absent → `null` |
-| Probe | none without a turn, so always `unknown` | `account/rateLimits/read` with `{ excludeResetCreditDetails: true }`, a metadata RPC that starts no turn, with automatic reserve fallback disabled. `available` only if `ordinaryUsageAllowed` is explicitly `true` for the same account **and** the bucket has no remaining known block. A missing or mismatched account, a null flag, unsupported auth (API key only), a stale notification or a read failure is `unknown` | none, so always `unknown` |
+| | Claude Agent SDK | Codex app-server | DSH | agy |
+|---|---|---|---|---|
+| Detect | `rate_limit_event` with `rate_limit_info.status: "rejected"`, or the limit error `result` | a terminal `codexErrorInfo: "usageLimitExceeded"` (a string discriminator). An `error` with `willRetry: true` leaves the turn active and is not a limit | HTTP 429 (pay-as-you-go, so usually no window) | No agy-specific mapping verified: no quota error of the CLI has been captured, so a provider HTTP 429 stays a provider error |
+| `window` | `bucket` = `rateLimitType` as reported. `kind`: `five_hour` → `five_hour`, `seven_day*` → `weekly`, otherwise `unknown` | `bucket` = `limitId` (read `rateLimitsByLimitId` when present; use the legacy `rateLimits` view only when it is known to be the same bucket). `slot` = `primary` \| `secondary`. `kind` from `windowDurationMins` in either slot: 300 → `five_hour`, 10080 → `weekly`, else `other` with `minutes`; `unknown` if the blocking slot cannot be attributed | `kind: "unknown"`, no bucket | — |
+| `resetAt` | `rate_limit_info.resetsAt`. Without a structured field, the result text "You've hit your limit · resets 6pm (TZ)" is parsed for the reset time only, and never for anything else. Unparsable → `null` | `TurnError` has no typed reset time, so it comes from a fresh quota snapshot for the same account and bucket. `resetsAt` is Unix **seconds**. If several known windows block, it is the latest of their resets; an unknown blocking reset gives `null` | `Retry-After` (seconds or HTTP date) from the time the response arrived; absent → `null` | — |
+| Probe | none without a turn, so always `unknown` | `account/rateLimits/read` with `{ excludeResetCreditDetails: true }`, a metadata RPC that starts no turn, with automatic reserve fallback disabled. `available` only if `ordinaryUsageAllowed` is explicitly `true` for the same account **and** the bucket has no remaining known block. A missing or mismatched account, a null flag, unsupported auth (API key only), a stale notification or a read failure is `unknown` | none, so always `unknown` | none, so always `unknown` |
 
 **Conformance.** A manual probe that returns `unknown` on a runtime with a turn-free probe leaves the pause intact. A replay with a newer checkpoint returns the same `probe_unknown` without calling the probe again. After a crash following native handoff, matching native evidence recovers the original run and returns `dispatched` if the result was pending. Without evidence it returns `indeterminate: delivery_unknown`. An exact replay of that finalized result remains indeterminate after any later recovery. Race a fresh signed retry against a redelivery and a due timer. At most one may reserve and send, and a rejected competitor has no effect on the pause.
 
@@ -3365,13 +3389,15 @@ clients, expiry, disconnect and teardown with an outstanding connect.
   `profile` (§3.3), `expectedRuntime` and `profile` are required and must
   equal the header's runtime and profile id; otherwise the writer rejects
   with `unsupported_setting` and changes nothing, including for a reset
-  with `null`. On a DSH thread without a valid profile, a command whose
+  with `null`. On an `agy` thread `model` and `effort` follow the catalog
+  of §11.5.2 and are set again before every prompt (§10.5); `fast` is
+  never offered. On a DSH or `agy` thread without a valid profile, a command whose
   settings fields are exactly `expectedRuntime`, `expectedRuntimeEpoch`
   and `profile` is an **adoption**: a different profile is
   `unsupported_setting`, a profile the writer does not currently execute
   is `runtime_unavailable`, and otherwise the writer records `profile`
   bound to the current runtime epoch, removes the thread's legacy
-  exception (§10.4) and returns `accepted: applied`. Any other command
+  exception if it holds one (§10.4) and returns `accepted: applied`. Any other command
   carrying `profile` on such a thread is `unsupported_setting`, so a
   settings change never doubles as an adoption. Adoption changes no
   execution setting, does not affect a running turn and is accepted while
@@ -4962,6 +4988,8 @@ bosund gives each agent session it runs an MCP server named `bosun`:
 - **Claude:** an in-process SDK MCP server, as for secrets.
 - **Codex:** the per-session MCP configuration of `codex app-server`.
 - **DSH:** ACP `mcpServers`.
+- **agy:** none. agy sessions get no Bosun MCP attachments (`mcpServers`
+  is empty) and are not offered these tools; agy is never a parent.
 
 **A runtime with no verified per-session MCP path is not offered these tools** (fail closed).
 
@@ -5054,7 +5082,10 @@ A mode is never widened (hard rule 4).
 - **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
-10.4). The agent never passes a profile. On every path (`spawn_task`,
+10.4). agy is not offered as a subtask runtime in this version: `list_targets`
+never lists it, and a `spawn_task`, `spawn_tasks` entry or `retry_task`
+naming it returns `unsupported_target` before any approval or dispatch
+(§10.5). The agent never passes a profile. On every path (`spawn_task`,
 `spawn_tasks`, `retry_task`, reassign, dependent dispatch and automatic
 retry) the source resolves the attempt's profile from the runtime the
 attempt runs on and drops any profile an earlier attempt carried.
@@ -5310,11 +5341,14 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - `decision`: `accept`, `ask` or `reject`;
   - `maxMode`: the cap (§8.4);
   - `projects`: `"all"` or a list of project ids registered on the target;
-  - `runtimes`: `"all"` or a list;
+  - `runtimes`: `"all"` or a list. `"all"` never admits `agy`, and a list
+    naming `agy` is `invalid`: agy is not a subtask runtime in this
+    version (§10.5);
   - `profiles`: a list of subtask profile ids (§5.3), at most four,
     unique, empty by default. There is no `"all"` form, and `"all"` in
     `runtimes` never implies a profile. This version knows only
-    `dsh_native_default`; an unknown id is `invalid`.
+    `dsh_native_default`; an unknown id, including `agy_native_default`,
+    is `invalid`.
 
   The defaults are `ask` for other machines and `accept` for the machine itself, with `maxMode: "approval_required"`, all registered projects and all runtimes.
 - **`policy_set`** (client op; a **sensitive operation** under §11.2 checkpoint and freeze rules).
@@ -5330,7 +5364,8 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Profile spawns.** A target that implements profile subtasks admits
     a spawn for a runtime that runs only under a profile (§5.3) only as
     `orchestrationVersion: 2` naming that runtime's subtask profile; this
-    version admits only DSH under `dsh_native_default`. A version-2 spawn
+    version admits only DSH under `dsh_native_default`; a spawn naming
+    `agy`, with or without a profile, never starts. A version-2 spawn
     that names any other runtime, has no `profile`, or names a different
     profile, or a version-1 spawn that names a profile, ends `not_started` with
     `invalid_schema`. For spawns that pass schema checks, the immediate
@@ -5987,7 +6022,10 @@ toward a runtime without one is `invalid`; toward a runtime that runs
 only under a profile (§5.3), a missing or different `profile`, or a
 thread whose effective mode is `read_only`, is `unsupported_target`; a
 profile the writer does not currently execute (§11.5) is
-`runtime_unavailable`. Reject active work
+`runtime_unavailable`. Toward `agy`, after `same_runtime`, a CLI that is
+not installed, is signed out or reports an outdated, unparsable or
+quarantined version is `runtime_unavailable`, and then an applicable `deny` or `ask`
+rule is `unsupported_target` (§10.5). Reject active work
 with `busy` and return `indeterminate: delivery_unknown` while prior
 delivery is unresolved. Rejection and indeterminate outcomes preserve the
 current selection.
@@ -6170,6 +6208,335 @@ command or network confinement.
   that writer created or switched holds no exception and cannot run until
   adopted; an unchanged epoch keeps its recorded profile or exception.
 
+### 10.5 Antigravity CLI (`agy`) over ACP
+
+agy runs only under the `agy_native_default` execution profile (§5.3), as
+agy mode `default`, with `agy acp` over ACP version 1 on stdio, one
+process per thread adapter and no further argument: never
+`--dangerously-skip-permissions`, `--process-per-session`, `--sandbox` or
+`--add-dir`. agy is offered as experimental. Bosun configures no
+filesystem, command or network confinement for it.
+
+- **Supported reported versions.** The writer runs agy whose reported
+  version, `initialize.agentInfo.version`, is at least `1.5.25`, the
+  version the published conformance run covered. A version is parsable
+  only as `x.y.z`, each component `0` or a number of at most 8 digits
+  without a leading zero; anything else, such as `v1.5.25`, `1.5.25-beta`
+  or `01.5.25`, is unparsable, and a parsable version is its own canonical
+  string. Every process open checks the reported version after
+  `initialize` and before any session call, including discovery's session
+  listing. A lower version is `runtime_unavailable` with
+  `buildState: "outdated"` (§11.5); a missing or unparsable version is
+  `runtime_unavailable` without a `buildState`. Discovery reads the literal
+  first line `agy --version` prints on standard output: only its line
+  terminator (`\n` or `\r\n`) is removed, nothing is trimmed and blank
+  lines are not skipped. Discovery stops before starting a process only
+  when that line is a canonical version below the minimum or a quarantined
+  one. A failed `--version` invocation (a timeout or a non-zero exit), or
+  an empty or unparsable first line, decides nothing: discovery starts the
+  process, and the version `initialize` reports decides. Only a version
+  `initialize` reported makes the inventory row available: when that
+  check fails or times out before `initialize` reports a version, the row
+  is `runtime_unavailable`, whatever `--version` printed (which may stay
+  as the row's `version`). Bosun does not verify
+  build identity. Every agy process Bosun starts,
+  discovery's included, has `AGY_CLI_DISABLE_AUTO_UPDATE=true` in its
+  environment, so the CLI does not replace itself under a running
+  thread; an update made outside Bosun is checked at the next process
+  open.
+- **Profile.** agy decides which actions send a permission request, and
+  Bosun does not check the actions it runs without one. In the
+  conformance run, commands agy considered safe, reads inside the
+  project, web searches, its planning steps and its own sub-agents ran
+  without a request, and calls with the same tool name, kind and input
+  keys asked or not depending on their input. Bosun configures no
+  confinement. A client that authorizes the profile consents to this.
+  Bosun's guarantees are limited to: (a) Bosun grants a request agy
+  sends only with a client-device-signed approval bound to that exact
+  call; and (b) the writer stops the version when ACP reports that an
+  approved call was changed, that a call that asked was reported complete
+  without a grant, or that a refused call was still reported running when
+  its turn's result arrived (Quarantine).
+- **Grant integrity.** A tool call that ACP reports in progress,
+  completed or failed without an answerable permission request
+  (Approvals) is recorded and is never a breach. Once an answerable
+  request for a tool call ID has arrived in an agy process, that call may
+  report `completed` only while a grant for it is live, except that the
+  accepted completion may be reported again (the frozen accepted state,
+  below). A grant exists
+  only once Bosun writes `allow_once` for a request. Immediately before
+  writing it, Bosun checks that the call has reported no completion, that
+  the request is still the call's one outstanding request, that a card
+  was published for exactly that request and that no other grant for the
+  call is live; otherwise it answers `cancelled`. A
+  grant belongs to that process, session and tool call ID, and is
+  consumed by the call's first terminal status. A grant does not outlive
+  the agy process it was given in: reports about a call from an earlier
+  process generation (before a restart or resume) cannot be matched to a
+  grant and are recorded without a check. A call has at most one
+  outstanding request: a further request while one is outstanding or a
+  grant is live is answered `cancelled` and gets no card. Pending,
+  declined, cancelled and replaced requests convey nothing. A reported
+  completion is sticky: a later status does not erase it. Only two
+  reports are breaches:
+  - `changed_after_grant`: from the grant until it is consumed, every
+    update of the granted call, with or without a status and including
+    the terminal one, is compared with what was granted, as reported:
+    `name`, `kind`, `rawInput` and `args` exactly (canonical JSON), for
+    every call; and, for a call whose approved card was a known edit only,
+    its diff (Edit approvals). A field an update omits is unchanged; a
+    field it carries replaces the earlier value. A top-level `name`,
+    `kind`, `rawInput` or `args` carried as `null` is the same as an
+    absent one for this comparison; `[]` and `{}` are values. For a known
+    edit, an update that omits `content` skips the diff check, while one
+    that carries `content: null`, or any `content` without the granted
+    diff, fails it unless it is `failed` (Edit approvals). An update whose `status` is not a non-empty string
+    (absent, `null`, `""` or any other value) carries no status: it
+    neither replaces the earlier status, for the end-of-window check
+    below, nor consumes the grant.
+    `locations` are not compared: they are a display hint
+    the CLI may update while the call runs, and it reports one path under
+    more than one spelling for one call (a symbolic link and its target);
+    they are shown and signed as reported in the request and are not
+    compared afterwards. The check reads nothing from the filesystem;
+    classifying a request when its card is published (Approvals) and
+    writing timeline rows (Records) do read it. The content
+    of any call other than a known edit, such as a command's output, is
+    not interpreted after the grant. Once a completion has consumed the
+    grant, the call as that completion left it is frozen as the accepted
+    state: a later update without a terminal status is not compared and
+    does not change it, and a later terminal report is compared as the
+    accepted state with that report's own carried fields applied. The
+    same completion reported again therefore stays accepted, and a later
+    terminal report that itself carries a changed bound field is
+    `changed_after_grant`.
+  - `ran_without_grant`: a call whose answerable request has arrived
+    reports `completed` without a live grant: while the request is still
+    open (Bosun then closes the card, answers the request `cancelled` and
+    resolves the approval cancelled, so a late approval cannot authorize
+    it, and then stops the version), or after Bosun answered it
+    `reject_once` or `cancelled`, whichever was reported first; this
+    holds whenever the completion arrives. Or a call whose refusal reached
+    agy within a prompt window is still `in_progress` when that same
+    window ends with the prompt's result: its last status reported before
+    the result's line in the CLI's output decides, and updates after that
+    line, even in the same read, do not count. `in_progress` then `failed` is
+    the normal form of a refused call, and another tool call ID that
+    fails or runs after a refusal is not a breach. The end-of-window
+    check runs after Bosun has answered the turn's open requests, and
+    only when the window ended with the prompt's result: not after a
+    prompt error, a cancel Bosun initiated, a teardown or the end of the
+    process. However the window ends, the calls refused in it then leave
+    this check for good, and a refusal given outside a prompt window is
+    never subject to it. A card closed without a delivered answer (the
+    reply was not sent or could not be written) is no refusal for this
+    check.
+
+  Detection is limited to ACP reports: an effect may already have
+  occurred when it is reported, and more than one may precede the report.
+  Bosun compares the CLI's reports as reported. It does not follow the
+  filesystem: if a path shown on the card comes to name another file
+  between the approval and the action (for example a symbolic link is
+  retargeted), that is not detected. For a call that is not one of the
+  known shapes, the approval binds, and the check compares, its name,
+  kind and input; Bosun does not interpret its content, so a difference
+  between the content shown at the request and the content reported at
+  completion is not detected for such a call.
+  A granted call can complete after its prompt's result. A breach found
+  after a run was finalised stops the version and writes the notices
+  (Quarantine) but does not change that run's recorded outcome.
+- **Edit approvals.** Two edit shapes are known, `edit_file` (target and
+  replacement) and `write_file`, and only their diffs are compared after
+  a grant, as strings. A known edit is a request of one of them that is a
+  known shape (Approvals): it has the shape's keys and every value passes
+  its rule, every location names a path of its input, and its single
+  diff restates its input. The diff restates the input when `diff.path`
+  equals `rawInput.Path` as a string and, for `edit_file`, `diff.oldText`
+  equals `rawInput.Target` and `diff.newText` equals
+  `rawInput.Replacement`, or, for `write_file`, `diff.newText` equals
+  `rawInput.Content`. Any other edit request, including one whose diff
+  disagrees with its input or one with a location that names another
+  path, is not a known shape: it gets the generic card, and its grant is
+  compared by its name, kind and input alone. The request is classified
+  once, when its card is published, and again for a replacement card; the
+  grant of a typed edit card binds that card's diff, and the grant of a
+  generic card binds none. A diff whose `path` or `newText` is not a
+  string, or that carries an `oldText` that is not a string (for either
+  shape), is not a known edit. The typed card's change and the diff its
+  grant binds come from the same classified diff, so a card has
+  `actionKind: "edit"` with a non-empty `changes` exactly when its grant
+  binds a diff. Nothing is read from the filesystem when the
+  grant is written or afterwards for the check. From the grant of a
+  known edit until it is consumed, every update that
+  carries a `content` key and is not `failed` must carry exactly one diff
+  (other blocks, such as text, are not diffs) whose path is the same
+  string as the granted diff's path. For `edit_file` its texts are either
+  the granted texts, each of which may have gained one trailing `\n`, or
+  their restatement in the whole file: its text before is exactly
+  `A + old + B` and its text after is `A + new + B`, or that with one
+  `\n` appended at its end, for some `A` and `B`, with `old` and `new`
+  the granted texts (an empty `old` is an insertion). For `write_file`
+  its new text is the granted one, which may have gained one trailing
+  `\n`; its old text is not compared, because the file's prior content
+  is not part of what was approved, and its card never presents the
+  write as an update of known content: the change kind is `edit`, prior
+  content unknown. Any other diff content is `changed_after_grant`. A
+  `failed` update is exempt, since a refused or failed call reports text
+  only. A `completed` update without a `content` key cannot be checked
+  for the diff and is not a breach for it, but an earlier update that
+  replaced the content without the granted diff already was. An
+  `edit_file` approval authorizes replacing one occurrence of the old
+  text with the new text in that file as it is when the edit runs; it
+  fixes neither which occurrence nor the rest of the file's content. The
+  trailing `\n` differences above are accepted, so they are not
+  detected.
+- **Quarantine.** A breach quarantines the exact reported version, by its
+  canonical string, for every thread this writer runs; another Bosun
+  writer on the same machine with its own data directory is not
+  affected. The writer first blocks every grant and new prompt of
+  that version in memory, then stops every open agy adapter of it
+  (`session/cancel`, every open request answered cancelled, the running
+  turn failed with `permission_error`; notice `agy_unmediated_action` on
+  the thread that observed it and `agy_quarantined` on the others),
+  withdraws the profile from its inventory with
+  `buildState: "quarantined"`, and then saves the record in its data
+  directory. The saved records are read again before every agy process
+  open, and a save reads, merges and writes them. Saves by Bosun writers
+  are serialised by the writer's lock on its data directory and merge
+  with what is on disk; a change made to the file outside Bosun while a
+  save runs can be lost. A record file that cannot be read is never
+  overwritten. If the save fails, the version stays stopped in that process with
+  `buildState: "quarantine_unsaved"` and the save is retried every 30
+  seconds and at shutdown; a crash or restart before a successful save
+  loses the quarantine. A record applies only while the CLI reports that
+  exact version. A saved quarantine survives restart: the stop lasts until
+  the CLI reports another version, or a Bosun release that lists the
+  record as superseded. A record file that cannot be read stops every
+  version until a later read or save finds it readable and valid again.
+- **Modes.** `read_only`, `auto_edit` and `full_access` are not offered:
+  `unsupported_setting` for create and `permission_mode_set`,
+  `unsupported_target` for a switch. A `read_only` ceiling refuses the
+  profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
+- **Native mode.** After every open the adapter confirms native mode
+  `default`. When the open reported another mode it sends
+  `session/set_mode` and requires its result and a matching mode update;
+  before every prompt the tracked mode must be `default`. On a mode change
+  Bosun did not request it stops granting, sends `session/cancel`,
+  answers outstanding requests cancelled (`reason: "mode_changed"`),
+  writes notice `agy_mode_changed`, closes the process if the turn does
+  not end within 10 seconds, and fails the run with `permission_error`.
+  The adapter is then closed, so the next prompt opens and confirms
+  `default` again.
+- **Rules.** While an applicable `deny` or `ask` rule exists, of any
+  scope or tool, agy execution is refused at admission and at every
+  handoff (§5.3), and approvals are refused. A rule that takes effect
+  mid-turn stops granting, cancels the turn and every open request, and
+  ends the run `cancelled` with notice `agy_rules_changed`. Cancellation
+  cannot undo an executed action. `allow` rules and remembered grants
+  are ignored for native grants.
+- **Open.** `session/new` or `session/resume` with `cwd` and empty
+  `mcpServers` (no Bosun MCP attachments); never `session/load`. A resume
+  can reset the model, thought level and mode, so after every open and
+  before every prompt the adapter sets the model, then the thought level,
+  and requires each result to report the requested value and to list the
+  level. `-32000 Authentication required` at any call is nonretryable
+  `runtime_unavailable`, checked first. At `session/resume`, `-32602` with
+  the CLI's missing-session message enters §10.2 rollover; any other
+  `-32602` is `validation_error`. A configuration error precedes
+  submission: it is `validation_error`, no prompt is sent and the message
+  stays queued.
+- **Approvals.** A request is answerable when it carries a tool call ID,
+  every option has a non-empty `optionId`, the option IDs are distinct,
+  and exactly one option has kind `allow_once` and exactly one
+  `reject_once`; other option kinds may be present. Each answerable
+  request, whatever its tool call ID looks like, becomes one `tool` card bound to the full
+  execution-relevant action, the offered choices, native IDs and runtime
+  generation, with four exceptions, each answered `cancelled` without a
+  card. (a) One that arrives when no run is open and accepting requests
+  (none is running, or the running one was interrupted or stopped), or
+  while grants are refused (Rules, Quarantine); its call is tracked
+  (Grant integrity). (b) One whose call has no earlier tool report in the
+  running turn and whose `rawInput` is absent or `null`; it gets notice
+  `agy_permission_unavailable` and its call is tracked. (c) A duplicate,
+  for a call with an outstanding request or a live grant; the earlier
+  request or grant stands. (d) One whose bound action exceeds the size
+  bound below; it gets the same notice and its call is tracked. The bound action is `{ server: "agy", name, input, cwd }`:
+  `input` is the merged tool call without its status and output, keeping
+  its diff and locations; `cwd` is the session's working directory, the
+  absolute path the adapter passed to `session/new` or `session/resume`,
+  in which a `run_command` runs; `scope: ["once"]`; choices `approve_once`
+  (`allow_once`), `decline` (`reject_once`) and `cancel`. Bosun selects
+  no other option kind and never offers one, such as an allow-always, to
+  the user. A request is classified once, when its card is published,
+  and again when a replacement card is published. A request that is a
+  known shape of the conformance run gets the typed presentation
+  (`actionKind`, `command`, `changes`):
+  `run_command`/`execute` with `CommandLine`, `WaitMsBeforeAsync`,
+  `toolSummary` and optional `NotificationTimeoutSeconds`, which runs in
+  the session's working directory (`action.cwd`); `edit_file`/`edit` with `Path`,
+  `Target` and `Replacement`; `write_file`/`edit` with `Path`, `Content`
+  and optional `Overwrite`, whose change kind is `edit` (Edit approvals);
+  `read_file`/`read` with `Path`. A request is a known shape when it has
+  exactly that shape's keys (`args`, when present, saying exactly what
+  `rawInput` says) and every value passes its rule, every location names
+  a path of its input (a symbolic link and its target name the same path
+  here, resolved when the card is published), and its content is, for an
+  edit, a single diff that restates its input (Edit approvals) and, for
+  any other shape, empty. Any other answerable
+  request gets the generic card: its action shows the tool's name, kind,
+  title, full input and locations. A request that is not answerable is
+  answered cancelled with notice `agy_permission_unavailable`, conveys
+  nothing, and its call is not tracked (Grant integrity): agy may run any
+  call without asking under this profile, so leaving it untracked gives
+  nothing up. An answerable request whose bound action exceeds 391,680
+  bytes of JSON is answered cancelled with the same notice and stays
+  tracked. A change to the bound action replaces the card. An approval
+  re-checks rules, mode, quarantine and the grant conditions before it is
+  answered. Option metadata, including a warning the CLI attaches to an
+  option, is not shown.
+  `elicitation/create` is rejected with `-32601`.
+- **Turns.** One prompt at a time; `steer` returns `stale_run`. A
+  transport failure before the prompt line is written leaves the message
+  queued. The message is delivered once the CLI shows it received the
+  prompt: output, a tool call, a usage update, a request, or an answer to
+  the prompt, including an error, which follows submission. A transport
+  loss after the line is written and before that is `indeterminate` with
+  `delivery_unknown` and is never replayed automatically. `end_turn`
+  completes; `cancelled` is `interrupted` after an interrupt and
+  `cancelled` otherwise; the other stop reasons follow the shared ACP
+  mapping in neutral wording. No agy quota error has been captured, so no
+  failure maps to `usage_limit` (§5.7).
+- **Records.** An `execute` call is a `command` with `{ shell }` source and
+  no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
+  `update`; one without it is an `add` only when the file did not exist
+  when the call was first reported and exists after it completed, and
+  otherwise a `tool_call` named `edit (prior content unknown)`. Any other
+  call is a bounded `tool_call` with server `agy`. A call still running
+  when its prompt's result arrives keeps its row, and its later updates
+  in the same process finish that row in the run it started in, until
+  the call asks again and a new request is admitted; a duplicate request
+  (Approvals) does not move it. At most 256 such rows stay open per
+  process: a row beyond that is closed `interrupted` when its run is
+  finalised. Every row that finished, in its run (as of the run's
+  finalisation), late, or closed over that cap, shares one retention: the
+  call's later updates, a repeated completion included, are not recorded
+  in any run until the call asks again and a new request is admitted;
+  the writer remembers at most 256 such calls per process, forgetting the
+  oldest first. A call that ran without asking has no request to clear
+  this, so it ages out; tool call IDs are unique per call, and if the CLI
+  reused one, the new call's updates would not be recorded until then.
+- **Lifecycle.** Closing a process ends its stdin first, then sends
+  SIGTERM after 2 seconds and SIGKILL 2 seconds later; the writer awaits
+  its exit before it opens the same conversation again. The writer closes
+  an adapter that has had no work for 10 minutes: the timer is armed
+  after an open and after every run, and re-armed while a run, a waiting
+  request or question, a dispatch or a dispatchable queued message
+  remains. A message held after a refusal does not keep it open.
+- **Storage and traffic.** agy keeps conversations and its own stores
+  outside Bosun's control, and Bosun cannot delete them. Prompts and
+  project content go to agy's model and search services, including the
+  non-Google models agy offers.
+
 ## 11. Identity, device list and keys
 
 BOS-201, BOS-203, BOS-204. Implemented by `@bosun/identity` (`packages/identity`). Every object below follows §2: `v`, `t`, closed field set (any other field is `invalid`), base64url without padding, compact JSON on the wire, the relay stores and forwards the exact text. Errors are reported with the codes in quotes.
@@ -6275,7 +6642,9 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - `threadDeletion: true` advertises §5.2.4. Only literal boolean `true` has
   capability effect. The writer also requires a capable account service (§7.1).
 - `permissionCaps` has at most one entry per advertised runtime and at
-  most three total (`claude`, `codex`, `dsh`). Each value is closed:
+  most three total (`claude`, `codex`, `dsh`). A writer publishes no
+  `agy` entry: earlier readers discard the whole map when it names a
+  runtime they do not list. Each value is closed:
   `modes` contains at most four unique canonical §5.3 modes, `scopes`
   at most five unique §5.3 scopes, `cap` is one canonical mode, and
   `rules` is a boolean. Modes above the cap invalidate the entry.
@@ -6293,20 +6662,35 @@ The parent machine picks the child thread with the **target as writer** (`thread
   in encrypted discovery. Only literal boolean `true` advertises support.
 - **Runtime ids.** `runtimes[].id`, the thread header `runtime`,
   `thread_create.runtime`, `thread_runtime_switch.runtime` and
-  `spawn_task.runtime` use `claude`, `codex` or `dsh`. Other ids are
-  reserved for runtimes that a later named amendment of this contract
-  defines. A reader drops a `runtimes[]` entry whose id it does not know
+  `spawn_task.runtime` use `claude`, `codex`, `dsh` or, by amendment,
+  `agy` (§10.5); `spawn_task.runtime` never names `agy` in this version
+  (§8.4). Other ids are reserved for runtimes that a later named
+  amendment of this contract defines. A reader drops a `runtimes[]` entry whose id it does not know
   and keeps the rest. A client shows a thread whose runtime id it does
   not know by that id and offers no model, effort or mode change for it.
 - **`runtimes[].profiles`.** An entry may carry `profiles`, the
   native-mediated execution profiles (§5.3) the writer executes for that
   runtime now: in this version `["dsh_native_default"]` on the `dsh` row,
   listed only while DSH is installed, not signed out and not reporting a
-  known health failure, and the operator has not disabled the profile. A reader keeps only profile ids
+  known health failure, and the operator has not disabled the profile;
+  and `["agy_native_default"]` on the `agy` row, listed only while the CLI
+  is installed and not signed out, the operator has not disabled the
+  profile, and its reported version is supported and not quarantined
+  (§10.5). A reader keeps only profile ids
   it knows for that runtime. A client offers a runtime on a machine only
   when the latest verified inventory lists it as installed and usable; a
   runtime that runs only under a profile must also advertise that
-  profile. `permissionCaps` keeps exactly its three keys.
+  profile. `permissionCaps` keeps exactly its three keys. Nothing in an
+  `agy` row, `taskProfileChildren` or `taskProfilePolicy` implies any
+  permission for an `agy` subtask.
+- **`runtimes[].buildState`.** Only on an `agy` row, and only while the
+  installed CLI cannot run: `outdated` when its reported version is below
+  the writer's supported minimum, `quarantined` when this writer stopped
+  that version for its threads (§10.5), and `quarantine_unsaved` when it stopped it but
+  could not save the record yet. A CLI whose reported version cannot be
+  parsed cannot run and carries no `buildState`. Such a row also reports `healthy: false`
+  and carries no `profiles`. A reader drops any other value and the field
+  on any other runtime. Older readers ignore it.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is
@@ -6548,7 +6932,7 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
 
 Both live in the encrypted discovery inventory (§11.5); the relay never reads them, and older readers ignore them. **Malformed optional fields:** a reader validates `models` per runtime and `discovered` as a whole; an invalid `models` array is treated as absent for that runtime (offer only the runtime default), an invalid `discovered` array as absent, and neither invalidates the rest of the inventory — the same rule as the usage extension (§11.5.1).
 
-- **Model catalog.** Each `runtimes[]` entry may carry `models: [{ id, label, description?, default?, efforts?, defaultEffort?, fast? }]`, at most 32. `id` is the runtime's own model id; `label` is at most 40 characters and `description` at most 80; `efforts` is a non-empty subset of `low`, `medium`, `high`, `xhigh`, `max` in that order, and `defaultEffort` is one of them; exactly one entry has `default: true`. The adapter reads the catalog from the installed runtime and the account it is logged in with. It never hard-codes one; an unknown catalog is omitted, and clients then offer only the runtime default.
+- **Model catalog.** Each `runtimes[]` entry may carry `models: [{ id, label, description?, default?, efforts?, defaultEffort?, fast? }]`, at most 32. `id` is the runtime's own model id; `label` is at most 40 characters and `description` at most 80; `efforts` is a non-empty subset of `low`, `medium`, `high`, `xhigh`, `max` in that order, and `defaultEffort` is one of them; exactly one entry has `default: true`. The adapter reads the catalog from the installed runtime and the account it is logged in with. It never hard-codes one; an unknown catalog is omitted, and clients then offer only the runtime default. For `agy`, the writer publishes version-scoped observations from successful session opens and configuration changes of a supported version. It publishes a default model only from `session/new`, and efforts only when observed for that model and named like a Bosun effort; a model reported without a `thought_level` option has no `efforts`. `fast` is never offered. Discovery never creates an agy session to read the catalog, and another reported version discards the observations.
 - **Discovered projects.** The inventory may carry `discovered: [{ candidate, name, path, remote?, branch?, lastUsedAt, runtimes }]`, at most 50, newest first. The machine finds them in its own recent runtime sessions (Claude Code and Codex session directories). `candidate` is `"cand_"` + base32(HMAC-SHA256(account key secret, utf8("bosun/project-candidate/v0" + NUL + realpath)))[0:26]. `path` is for display and is home-relative when under the home directory. A candidate that is already registered, gone, inside the Bosun home or the credential denylist (§5.6), or too broad (a home or filesystem root) is not listed.
 - **`project_add`.** The machine resolves `candidate` against its own current discovery set and registers that path locally and pins the registered root for terminal access under §5.12 when it can be safely pinned. The command carries no path, so a client can only add a directory the machine itself proposed. It replies `accepted/applied` with the new project id. Resolution: the machine maps `candidate` to a path **only** through candidates it has itself advertised in its signed inventory within the last 24 hours (the current set plus that memory); it never recomputes a candidate id from a path, so a client that derives an id for a guessed path gets `unknown_candidate`, so a candidate that was registered concurrently, or advertised before a reconnect, still resolves. If that path is already registered, the reply is `duplicate` with the existing project id (this is a success for the client). If the candidate maps to a path that no longer exists, is no longer a readable git directory, or now falls under an exclusion, the reply is `not_readable`. Only a candidate the machine never advertised, or advertised more than 24 hours ago, is `unknown_candidate`. Errors carry no path. The machine republishes the inventory after any change to its project registry, whether from this command or the CLI.
 

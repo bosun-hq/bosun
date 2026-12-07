@@ -17,6 +17,8 @@ export function reviewEligible(item: ReviewApprovalItem): boolean {
   if (!item.request || !item.approvalBind) return false;
   // A request that names an execution profile is consented to on its own card only.
   if ((item as { profile?: unknown }).profile) return false;
+  // A mediated runtime's request (Antigravity, DSH) is bound to its exact call, which only its own card shows in full.
+  if (item.mediated || item.onceOnly || item.exact) return false;
   if (item.offeredScopes && !item.offeredScopes.includes("once")) return false;
   const recordType = item.recordType ?? item.type ?? "command";
   if (EXCLUDED_RECORD_TYPES.has(recordType)) return false;

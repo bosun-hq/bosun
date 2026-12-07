@@ -13,10 +13,14 @@ export const PROFILE_RUNTIMES: Readonly<Record<ProfileId, string>> = {
   agy_native_default: "agy",
 };
 
-/** Profiles this release implements: a writer can execute them, a client can offer them. */
-export const IMPLEMENTED_PROFILES: readonly ProfileId[] = ["dsh_native_default"];
+/**
+ * Profiles this release implements: a writer can execute them, a client can offer them. A writer still advertises a
+ * profile only while its runtime is usable: `agy_native_default` needs an installed Antigravity CLI whose reported
+ * version the writer lists as tested and has not quarantined (§10.5).
+ */
+export const IMPLEMENTED_PROFILES: readonly ProfileId[] = ["dsh_native_default", "agy_native_default"];
 
-/** Profiles a subtask can run under (§§8.4, 8.6). */
+/** Profiles a subtask can run under (§§8.4, 8.6). Antigravity is not admitted as a subtask in this version. */
 export const CHILD_PROFILES: readonly ProfileId[] = ["dsh_native_default"];
 
 /** At most this many profile ids in a list: one per profile runtime, with room for later ones. */

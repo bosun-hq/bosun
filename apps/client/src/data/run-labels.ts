@@ -28,8 +28,8 @@ export type HeaderEvent = RunSegment & { runtimeEpoch: number };
 /** Row positions as the projection keeps them: the latest version, and the first appearance when it moved. */
 export type RowPosition = { epoch: number; seq: number; firstEpoch?: number; firstSeq?: number; seedOrder?: number };
 
-const RUNTIMES: Record<string, Runtime> = { claude: "Claude Code", codex: "Codex", dsh: "DSH" };
-const KNOWN: readonly Runtime[] = ["Claude Code", "Codex", "DSH"];
+const RUNTIMES: Record<string, Runtime> = { claude: "Claude Code", codex: "Codex", dsh: "DSH", agy: "Antigravity" };
+const KNOWN: readonly Runtime[] = ["Claude Code", "Codex", "DSH", "Antigravity"];
 const START: LogPoint = { epoch: 0, seq: 0 };
 
 const object = (value: unknown): Record<string, unknown> =>
