@@ -8,7 +8,7 @@
 // NoRemoteFetch.test.tsx covers the real network and needs the macOS host.
 import { expect, open, test } from "nsh/test";
 
-const ALLOWED = "relay-staging.6ah33l.apps.douni.one";
+const ALLOWED = "relay-staging-preview.6ah33l.apps.douni.one";
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0));
 const start = () => open("./testing/RemoteImageApp.tsx", {
   platform: "macos", width: 800, height: 900, clock: {},

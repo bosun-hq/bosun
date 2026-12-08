@@ -15,7 +15,7 @@ Choose the approved Bosun **Developer ID Application** identity. Set its public 
 ```sh
 export BOSUN_MACOS_SIGNING_IDENTITY='<approved 40-hex certificate fingerprint>'
 bun install --frozen-lockfile
-bun run package:macos --staging wss://relay-staging.6ah33l.apps.douni.one/ws
+bun run package:macos --staging wss://relay-staging-preview.6ah33l.apps.douni.one/ws
 ```
 
 ### Release storage and signing checks
@@ -291,7 +291,7 @@ arm64 app and widget from the tagged production source before signing starts.
 The signed IPA is retained as a workflow artifact and uploaded to TestFlight
 through ASC CLI 6.6.1.
 
-**Bosun Staging** uses `relay-staging.6ah33l.apps.douni.one` for the relay and
+**Bosun Staging** uses `relay-staging-preview.6ah33l.apps.douni.one` for the relay and
 permits that host in the packaged NSH network capability. The app and extension retain the production bundle
 IDs, so installing one channel replaces the other. Staging uses the existing
 iOS development SQLCipher directory `dev.bosun.client.dev` and the

@@ -89,7 +89,7 @@ test("fails closed when another valid certificate is available", async () => {
 });
 
 test.each(["", "https://release.example.test/ws", "wss://release.example.test", "wss://release.example.test/ws?x",
-  "wss://localhost/ws", "wss://user@release.example.test/ws", "wss://relay-staging.6ah33l.apps.douni.one/ws",
+  "wss://localhost/ws", "wss://user@release.example.test/ws", "wss://relay-staging-preview.6ah33l.apps.douni.one/ws",
 ])("rejects an invalid production relay endpoint %s", (value) => {
   expect(() => productionRelayEndpoint(value)).toThrow("BOSUN_PRODUCTION_RELAY_URL");
 });

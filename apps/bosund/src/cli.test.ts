@@ -215,7 +215,7 @@ test("macOS staging service selects the default or explicit staging home even wi
   expect(stdout).toContain(`<key>BOSUN_HOME</key>\n    <string>${join(home, ".bosun-staging")}</string>`);
   expect(stdout).toContain("<key>BOSUN_STAGING_LOCAL</key>\n    <string>1</string>");
   expect(stdout).toContain(`<key>HOME</key>\n    <string>${home}</string>`);
-  expect(stdout).toContain("<key>BOSUN_RELAY_URL</key>\n    <string>wss://relay-staging.6ah33l.apps.douni.one/ws</string>");
+  expect(stdout).toContain("<key>BOSUN_RELAY_URL</key>\n    <string>wss://relay-staging-preview.6ah33l.apps.douni.one/ws</string>");
   expect(stdout).not.toContain("<key>BOSUN_LIVE_RELAY_URL</key>");
   expect(stdout).toContain('/dev.bosun.bosund.staging"]');
   stdout = "";
@@ -250,7 +250,7 @@ test.skipIf(process.getuid?.() === 0)("Linux staging previews a separate headles
   expect(await main(["service", "install", "--staging", "--dry-run", "--bin", "/usr/local/bin/bosun"], fixture)).toBe(0);
   expect(stdout).toContain("systemd/user/bosund-staging.service");
   expect(stdout).toContain(`Environment=BOSUN_HOME=${join(fixture.env.HOME!, ".bosun-staging")}`);
-  expect(stdout).toContain("Environment=BOSUN_RELAY_URL=wss://relay-staging.6ah33l.apps.douni.one/ws");
+  expect(stdout).toContain("Environment=BOSUN_RELAY_URL=wss://relay-staging-preview.6ah33l.apps.douni.one/ws");
   expect(stdout).not.toContain("Environment=BOSUN_LIVE_RELAY_URL=");
   expect(stdout).toContain("enables loginctl lingering");
   expect(stdout).not.toContain("prod.example.test");
