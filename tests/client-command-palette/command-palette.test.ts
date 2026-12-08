@@ -141,3 +141,18 @@ describe("sections and selection", () => {
     expect(queryWords("   ")).toEqual([]);
   });
 });
+
+describe("任务视图", () => {
+  const base: PaletteState = {
+    query: "", includeArchived: false, threads: [], mod: "⌘", sidebarOpen: true, threadOpen: false, splitOpen: false,
+    terminalAvailable: false, terminalOpen: false, appearance: null, waiting: false, canArchiveCurrent: false,
+  };
+  test("列表 / 编排图 is offered only while 任务 is on screen, named for where it goes, with the registry's key", () => {
+    expect(availableCommands(base).some((c) => c.id === "task-view")).toBe(false);
+    const list = availableCommands({ ...base, tasksOpen: true, taskView: "list" }).find((c) => c.id === "task-view");
+    expect(list?.label).toBe("任务：切换到编排图");
+    expect(list?.shortcut).toBe("⌘ ⇧ M");
+    expect(availableCommands({ ...base, tasksOpen: true, taskView: "map" }).find((c) => c.id === "task-view")?.label).toBe("任务：切换到列表");
+    expect(matchCommands({ ...base, tasksOpen: true, query: "编排图" }).map((c) => c.id)).toContain("task-view");
+  });
+});

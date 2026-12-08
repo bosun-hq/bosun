@@ -24,7 +24,7 @@ export type PaletteCommandId =
   | "new-thread" | "tasks" | "machines" | "usage" | "settings"
   | "toggle-sidebar" | "toggle-split" | "toggle-terminal"
   | "appearance-light" | "appearance-dark" | "appearance-system"
-  | "next-waiting" | "archive-thread";
+  | "next-waiting" | "archive-thread" | "task-view";
 
 export type PaletteCommand = { id: PaletteCommandId; label: string; keywords: readonly string[]; shortcut?: string };
 
@@ -49,6 +49,9 @@ export type PaletteState = {
   waiting: boolean;
   /** The thread on screen can be archived now (the source can archive, and it is not archived yet). */
   canArchiveCurrent: boolean;
+  /** The 任务 view is on screen, and how it shows its cards (列表 or 编排图). */
+  tasksOpen?: boolean;
+  taskView?: "list" | "map";
 };
 
 export type PaletteRow =
@@ -107,6 +110,8 @@ export function availableCommands(state: PaletteState): PaletteCommand[] {
     state.waiting && { id: "next-waiting", label: "下一个等你处理的事项", keywords: ["next", "waiting", "attention", "inbox", "等你处理", "待处理"], shortcut: key("next-waiting") },
     { id: "new-thread", label: "新建线程", keywords: ["new", "thread", "create", "新线程", "会话"], shortcut: key("new-thread") },
     { id: "tasks", label: "打开任务", keywords: ["task", "tasks", "board", "任务"] },
+    !!state.tasksOpen && { id: "task-view", label: state.taskView === "map" ? "任务：切换到列表" : "任务：切换到编排图",
+      keywords: ["task", "map", "graph", "orchestration", "list", "任务", "编排图", "列表"], shortcut: key("task-view") },
     { id: "machines", label: "机器与设备", keywords: ["machine", "machines", "device", "devices", "机器", "设备"] },
     { id: "usage", label: "用量", keywords: ["usage", "limit", "limits", "quota", "额度"] },
     { id: "settings", label: "设置", keywords: ["settings", "preferences", "prefs", "options"], shortcut: key("settings") },

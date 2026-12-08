@@ -406,6 +406,12 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Collapsed project groups. */
   const collapsed = signal<ReadonlySet<string>>(new Set());
   const view = signal<View>("thread");
+  /** How the 任务 view shows its cards: 列表 (the default) or 编排图. Kept for the window while it is open, as the 用量 view keeps
+   * its tab; another window starts with 列表. */
+  const taskView = signal<"list" | "map">("list");
+  /** What the 编排图 is asked to show once: an orchestration's root and the node to select in it (会话关系's 在编排图中查看).
+   * The map takes it when it shows (`takeTaskMapFocus`), so going back to the view later does not re-apply it. */
+  const taskMapFocus = signal<{ root: ThreadId; node: string | null } | null>(null);
   const incomingFocus = signal<(IncomingTaskFocus) | null>(null);
   const incomingSurfaceOpen = signal(false);
   const replyCompletion = signal(0);
@@ -3824,6 +3830,19 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         return next;
       }),
     view,
+    taskView,
+    taskMapFocus,
+    /** Opens 任务 as 编排图 on `root`, with `node` selected there. */
+    openOrchestrationMap: (root: ThreadId, node: string | null) => batch(() => {
+      taskMapFocus.set({ root, node });
+      taskView.set("map");
+      view.set("tasks");
+    }),
+    takeTaskMapFocus: () => {
+      const focus = untracked(taskMapFocus);
+      if (focus) taskMapFocus.set(null);
+      return focus;
+    },
     screen,
     selectedId,
     loadedId,

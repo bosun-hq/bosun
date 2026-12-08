@@ -163,6 +163,8 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
       waiting: s.waiting().length > 0,
       // The thread's "…" menu offers 归档 only with the port, and runs it only while connected.
       canArchiveCurrent: !!current && !current.archived && s.canArchive() && s.connection() === "connected",
+      tasksOpen: s.view() === "tasks",
+      taskView: s.taskView(),
     };
   });
   // Nothing is computed while the overlay is closed.
@@ -202,6 +204,7 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
       case "next-waiting": return goToNextWaiting(s);
       case "new-thread": return host.onNewThread ? host.onNewThread() : s.view.set("new");
       case "tasks": return s.view.set("tasks");
+      case "task-view": return s.taskView.update((view) => view === "map" ? "list" : "map");
       case "machines": return host.onMachines ? host.onMachines() : s.openMachines();
       case "usage": return s.view.set("usage");
       case "settings": return host.onSettings ? host.onSettings() : s.openSettingsSection("chat");

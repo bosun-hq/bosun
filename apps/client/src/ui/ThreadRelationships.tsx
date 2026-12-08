@@ -1,5 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
 import { splitPrevious } from "../data/detailsRows";
+import { nodeOfThread, rootOf } from "../data/orchestration-map";
 import { runningRelationships, threadRelationships, type RelationshipRow } from "../data/threadRelationships";
 import type { SubtaskState } from "../data/types";
 import type { Store } from "../store";
@@ -29,6 +30,12 @@ export function ThreadRelationships(props: { store: Store; onReveal?: ((item: st
     return thread ? threadRelationships(thread, store.relationships(), store.threads()) : [];
   });
   const running = computed(() => runningRelationships(rows()));
+  // A thread that belongs to an orchestration (a root that dispatched tasks, or a verified child of one) opens it in the 编排图.
+  const mapInput = computed(() => ({ threads: store.threads(), incoming: store.incomingTasks?.entries() ?? [], machines: store.machines(), now: Date.now() }));
+  const mapRoot = computed(() => {
+    const thread = parent();
+    return thread ? rootOf(mapInput(), thread.id) : null;
+  });
   // The thread's earlier agent sessions are one row, `之前的智能体 2`, that opens the list (Desktop-Thread, Desktop-Panels).
   const split = computed(() => splitPrevious(rows()));
   // Open for the thread it was opened on only: another thread's list starts closed.
@@ -54,7 +61,18 @@ export function ThreadRelationships(props: { store: Store; onReveal?: ((item: st
   return (
     <If when={parent()}>
       <View testID="thread-relationships" class="mx-3.5 gap-1 border-t border-hairline py-3">
-        <Text class="pb-1 text-xs text-description">{running() ? `会话关系 · ${running()} 个运行中` : "会话关系"}</Text>
+        <View class="flex-row items-center gap-2 pb-1">
+          <Text class="min-w-0 flex-1 text-xs text-description">{running() ? `会话关系 · ${running()} 个运行中` : "会话关系"}</Text>
+          <If when={mapRoot()}>
+            {(root) => (
+              <View role="button" testID="open-orchestration-map" accessibilityLabel="在编排图中查看"
+                onPress={() => { const thread = parent(); if (thread) store.openOrchestrationMap(root(), nodeOfThread(mapInput(), thread.id)); }}
+                class="shrink-0 rounded-md px-1.5 py-0.5 hover:bg-fill-weak active:bg-fill">
+                <Text class="text-xs text-subtitle">在编排图中查看</Text>
+              </View>
+            )}
+          </If>
+        </View>
         <If when={rows().length === 0}>
           <Text class="text-[13px] text-helper">没有子任务</Text>
         </If>

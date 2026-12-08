@@ -26,14 +26,16 @@ export type ShortcutContext =
   | "palette"
   | "model-picker"
   | "project-picker"
-  | "dialog";
+  | "dialog"
+  | "tasks"
+  | "orchestration-map";
 
-type View = "thread" | "new-thread" | "settings";
+type View = "thread" | "new-thread" | "settings" | "tasks";
 
 /** The views each context can be live in. Two contexts can be live together when they share a view, unless they are a
  * pair in `EXCLUSIVE` (both need the keyboard focus in different places, or one covers the other). */
 const VIEWS: Record<ShortcutContext, readonly View[]> = {
-  window: ["thread", "new-thread", "settings"],
+  window: ["thread", "new-thread", "settings", "tasks"],
   thread: ["thread"],
   "new-thread": ["new-thread"],
   settings: ["settings"],
@@ -50,7 +52,10 @@ const VIEWS: Record<ShortcutContext, readonly View[]> = {
   palette: ["thread", "new-thread"],
   "model-picker": ["thread", "new-thread"],
   "project-picker": ["new-thread"],
-  dialog: ["thread", "new-thread", "settings"],
+  dialog: ["thread", "new-thread", "settings", "tasks"],
+  // The 任务 view, and the 编排图 in it (its tiles take the arrows while one has the focus).
+  tasks: ["tasks"],
+  "orchestration-map": ["tasks"],
 };
 
 const EXCLUSIVE: readonly (readonly [ShortcutContext, ShortcutContext])[] = [
@@ -131,6 +136,7 @@ export const SHORTCUTS = [
   { id: "prompt-previous", label: "上一条提示词", chord: "alt+up", contexts: ["thread"], when: "default", repeat: false },
   { id: "prompt-next", label: "下一条提示词", chord: "alt+down", contexts: ["thread"], when: "default", repeat: false },
   { id: "approve-batch", label: "确认批准有焦点的一组", chord: "mod+shift+enter", contexts: ["card-focus"], when: "notEditing", repeat: false, submits: true, focus: true },
+  { id: "task-view", label: "任务视图：切换列表或编排图", chord: "mod+shift+m", contexts: ["tasks"], when: "always", repeat: false },
   { id: "dismiss", label: "关闭最上层的菜单、弹窗或搜索", chord: "escape", contexts: ["window"], when: "always", repeat: false, layered: true },
 ] as const satisfies readonly (Omit<ShortcutAction, "id"> & { id: string })[];
 
@@ -262,6 +268,7 @@ export const CONTEXT_KEYS: readonly ContextKey[] = [
   ...keys("file-search", ["escape"], ["file-panel"], "always", true),
   ...keys("details", ["escape"], ["details"], "always", true),
   ...keys("dialog", ["escape"], ["dialog"], "always", true),
+  ...keys("orchestration-map", ["up", "down", "left", "right"], ["orchestration-map"], "notEditing", undefined, true),
 ];
 
 const editingWindows = (rule: EditingRule): readonly ("editing" | "idle")[] =>
