@@ -188,7 +188,8 @@ pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
         | Credential::EnrollmentWipe
         | Credential::RemovalJournal(_)
         | Credential::RecoveryRotationJournal(_)
-        | Credential::PendingEnrollment(_) => ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly,
+        | Credential::PendingEnrollment(_)
+        | Credential::WebsitePublish(_) => ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly,
         Credential::Notification | Credential::Host(_) => {
             ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly
         }
