@@ -79,6 +79,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           bun install --frozen-lockfile
+      - name: Install the release scripts' dependencies
+        working-directory: release
+        run: bun install --frozen-lockfile
       - name: Allocate the next App Store Connect build number
         id: build
         env:

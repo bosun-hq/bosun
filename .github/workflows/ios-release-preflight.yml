@@ -36,6 +36,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           bun install --frozen-lockfile
+      - name: Install the release scripts' dependencies
+        working-directory: release
+        run: bun install --frozen-lockfile
       - name: Build the unsigned iPhoneOS app and widget
         env:
           PYTHONDONTWRITEBYTECODE: "1"
