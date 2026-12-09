@@ -198,7 +198,7 @@ test("staging service install, status and uninstall select a separate launchd jo
   expect(unitFile).toBe(join(dirname(productionFile), "dev.bosun.bosund.staging.plist"));
   const installed = readFileSync(unitFile, "utf8");
   expect(installed).toContain(`<key>BOSUN_HOME</key>\n    <string>${stagingHome}</string>`);
-  expect(installed).toContain("wss://relay-staging-preview.6ah33l.apps.douni.one/ws");
+  expect(installed).toContain("wss://bosun-relay.douni.one/ws");
   expect(installed).not.toContain("BOSUN_LIVE_RELAY_URL");
   expect(calls).toEqual([
     ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", productionFile],

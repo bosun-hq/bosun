@@ -122,7 +122,7 @@ nsh test SubagentScreenshots.test.tsx --target macos # screenshots/claude-ui-578
 nsh test Charts.test.ts        # chart / table parsing, fallbacks, sorting, CSV (no UI)
 nsh test Media.test.ts         # image layout, file types, chip states, lightbox and line selection
 bun testing/loopback.mjs       # NoRemoteFetch.test.tsx on the macOS host against a loopback listener
-bun run --cwd ../.. package:macos --staging wss://relay-staging-preview.6ah33l.apps.douni.one/ws # requires the Developer ID pin from docs/packaging.md
+bun run --cwd ../.. package:macos --staging wss://bosun-relay.douni.one/ws # requires the Developer ID pin from docs/packaging.md
 nsh test LongThread.test.tsx --filter short                        # 5,000 messages, headless (~30 s)
 nsh test LongThread.test.tsx --filter full --target macos --fps -v # the BOS-006 fps run (~1 min, opens a window)
 ```
@@ -223,7 +223,7 @@ The live and demo entries use the same `DataSource` interface.
 
 ## Live desktop
 
-Development builds default to `wss://relay-staging-preview.6ah33l.apps.douni.one/ws`.
+Development builds default to `wss://bosun-relay.douni.one/ws`.
 Production builds require `BOSUN_PRODUCTION_RELAY_URL` at packaging time. The
 packager embeds the configured WebSocket URL and replaces the packaged NSH
 network allowlist with its hostname alone.

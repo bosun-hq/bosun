@@ -12,7 +12,7 @@ import { testerAddressAttempts, testerTotalAttempts } from "./staging-otp-state.
 const staging = {
   BOSUN_ACCOUNT_FIXED_OTP: "1",
   BOSUN_DEPLOYMENT_ENV: "staging",
-  BOSUN_ACCOUNT_ORIGIN: "https://relay-staging-preview.6ah33l.apps.douni.one",
+  BOSUN_ACCOUNT_ORIGIN: "https://bosun-relay.douni.one",
 };
 
 test.each([undefined, "0"])("fixed OTP stays disabled with flag %s", flag => {
@@ -42,6 +42,7 @@ test.each(["BOSUN_DEPLOYMENT_ENV", "BERTH_ENV", "BERTH_ENVIRONMENT", "NODE_ENV"]
 test.each([
   undefined, "https://relay-production.example.test", "https://production.preview.example.test",
   "https://bosun.example.test", "http://staging.example.test", "https://staging.example.test/",
+  "http://bosun-relay.douni.one", "https://other.douni.one", "https://bosun-relay.evumi.dev",
 ])("fixed OTP rejects an unsafe or ambiguous account origin (%s)", origin => {
   expect(() => configureStagingOtp({ ...staging, BOSUN_ACCOUNT_ORIGIN: origin })).toThrow("matching staging account origin");
 });
@@ -54,14 +55,14 @@ test("fixed OTP rejects a mismatched ingress route and an unused relay origin", 
 test("fixed OTP split routing accepts a separate WSS port on the staging account host", () => {
   const warn = mock();
   expect(configureStagingOtp({ ...staging, BOSUN_ACCOUNT_RELAY_TRANSPORT: "1",
-    BOSUN_LIVE_RELAY_ORIGIN: "wss://relay-staging-preview.6ah33l.apps.douni.one:8443" }, warn)).toBe(true);
+    BOSUN_LIVE_RELAY_ORIGIN: "wss://bosun-relay.douni.one:8443" }, warn)).toBe(true);
   expect(warn).toHaveBeenCalledTimes(1);
 });
 
 test.each([
   undefined, "wss://production.example.test:8443", "wss://other-staging.example.test:8443",
-  "wss://relay-staging-preview.6ah33l.apps.douni.one", "ws://relay-staging-preview.6ah33l.apps.douni.one:8443",
-  "wss://relay-staging-preview.6ah33l.apps.douni.one:8443/ws",
+  "wss://bosun-relay.douni.one", "ws://bosun-relay.douni.one:8443",
+  "wss://bosun-relay.douni.one:8443/ws",
 ])("fixed OTP rejects an unsafe split relay origin (%s)", live => {
   expect(() => configureStagingOtp({ ...staging, BOSUN_ACCOUNT_RELAY_TRANSPORT: "1",
     BOSUN_LIVE_RELAY_ORIGIN: live })).toThrow("requires a distinct WSS port on the staging account host");
