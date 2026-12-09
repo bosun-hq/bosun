@@ -38,7 +38,7 @@
     },
     "apps/bosund": {
       "name": "@bosun/bosund",
-      "version": "0.0.0",
+      "version": "0.1.0",
       "bin": {
         "bosun": "./src/cli.ts",
       },
@@ -80,7 +80,7 @@
     },
     "packages/crypto": {
       "name": "@bosun/crypto",
-      "version": "0.0.0",
+      "version": "0.1.0",
       "dependencies": {
         "@noble/ciphers": "2.4.0",
         "@noble/curves": "2.4.0",
