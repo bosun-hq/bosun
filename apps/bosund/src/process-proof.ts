@@ -187,6 +187,7 @@ export interface ProofRow {
   /** Empty while the boot could not be read at capture; it is stamped from the first readable one. */
   boot: string;
   process: BoundProcess | null;
+  delivery?: string;
 }
 
 export type ProofEvidence = "never_written" | "exited" | "rebooted";
@@ -200,7 +201,8 @@ export function evaluate(row: ProofRow, inFlight: boolean, system: ProofSystem =
   verified: readonly (Omit<VerifiedContainment, "runtime"> & { runtime: string })[] = VERIFIED_CONTAINMENT): ProofEvidence | null {
   // Binding is durable before the first byte of a turn and refused once its start call returned, so a row of this
   // feature that is still unbound afterwards was never written to any process. A legacy obligation was never bound.
-  if (!row.process && !inFlight && row.purpose !== "legacy") return "never_written";
+  // A receipt means the turn was written, so such a row is never unwritten even if it was not bound.
+  if (!row.process && !inFlight && row.purpose !== "legacy" && row.delivery !== "accepted") return "never_written";
   const boot = system.bootId();
   if (boot === null || row.boot === "") return null;
   if (boot !== row.boot) return "rebooted";

@@ -77,14 +77,15 @@ const queuedRetry: ParentAttempt = {
 
 // ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
 
-test("the production registry is empty and adds no SQL, no guard and no name to any commit", () => {
-  expect(LOCAL_FENCES).toEqual([]);
+test("the production registry adds its guards but no name and no version while nothing is held", () => {
+  expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["runtime_submission_open"]);
   const store = new DaemonStore(new SqliteEventLog(path));
   const db = store.log.db;
   const journal = new SubtaskJournal(db);
   journal.putParent(queuedRetry);
   store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
-  expect(db.query("SELECT COUNT(*) AS n FROM temp.sqlite_schema").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT DISTINCT tbl_name AS name FROM temp.sqlite_schema WHERE type = 'trigger' ORDER BY name").all())
+    .toEqual([{ name: "required_feature" }, { name: "runtime_submission" }]);
   expect(names(db)).toEqual([]);
   expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
   expect(requiredSchemaVersion(db)).toBe(legacyRequiredVersion(db));

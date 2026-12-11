@@ -47,7 +47,8 @@ export function purgeThreadLocal(store: DaemonStore, identity: IdentityProvider,
       remove("thread_delete_stage", "thread", thread);
 
       for (const table of ["thread_prepare", "thread_creation_modes", "thread_import_continuation", "native_sessions",
-        "session_replacement", "runtime_handoff", "thread_settings", "limit_runtime", "dsh_legacy_exception",
+        "session_replacement", "runtime_handoff", "thread_settings", "limit_runtime", "runtime_submission",
+        "runtime_submission_witness", "dsh_legacy_exception",
         "thread_creation_intent"]) remove(table, "thread", thread);
       purgeTaskRows(store, thread);
       remove("approval_policy_rules", "thread", thread);
