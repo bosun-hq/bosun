@@ -133,3 +133,32 @@ jobs:
           if [[ -n "${BOSUN_CI_NSH_DIR:-}" ]]; then
             rm -rf -- "$BOSUN_CI_NSH_DIR"
           fi
+  ios-native:
+    # Compiles the client's native crates for iOS; macOS and Linux builds do not compile their iOS-only code.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      # The PDF preview crate embeds a file from node_modules.
+      - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain with the iOS targets
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      - name: Check the native crates for iPhoneOS and the iOS Simulator
+        working-directory: apps/client/ext
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/bosun-ios-cargo"
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo check --locked --workspace --target "$target"
+            cargo check --manifest-path live-activity/Cargo.toml --target "$target"
+          done
