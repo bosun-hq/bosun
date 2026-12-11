@@ -1,7 +1,7 @@
 import { sha256 } from "@bosun/crypto";
 import { b64u, durableMessageText, fromB64u, messageTextSelection, normalizePermissionMode, parsePrDiff, prDiffStats, ProtocolError, readTerminalPolicy, selectReferenceLines, terminalOutput, timelineProvenance, timelineReferenceUri, type PermissionMode, type PrDiffTarget, type RecordBody, type TimelineSelection, type TimelineSource } from "@bosun/protocol";
 import {
-  contextFromInitialMessage, contextFromTask, questionOptions, subtaskPlanReview, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion,
+  contextFromInitialMessage, contextFromTask, neverSent, questionOptions, subtaskPlanReview, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion,
 } from "../data/subtask-records";
 import { forkPreview } from "../data/thread-fork";
 import type { ThreadForkPort } from "../data/source";
@@ -1223,6 +1223,8 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     if (this.records.activeMachine) {
       if (!this.records.activeMachine(threadId, machine)) return;
       const sent = contextFromTask(task);
+      // A replacement that never left has no context the child received.
+      if (neverSent(task)) return;
       if (sent) return sent;
     }
     const child = await this.verifiedChild(threadId, task);

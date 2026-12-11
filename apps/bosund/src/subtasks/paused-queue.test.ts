@@ -158,8 +158,8 @@ for (const end of ["cancelled", "expired"] as const) {
     expect(f.p.reassignCard(current("tsk_1"))).toBeUndefined();
     expect(f.p.retirementCard(current("tsk_1")).retirement)
       .toEqual({ attempt: old.attempt, target: old.target, proof: "awaited" });
-    // The proof admits each path again. The replacement never left, so it has no sent text for a user retry to repeat:
-    // the signed retry is refused for that, no longer as busy.
+    // The proof admits each path again: the signed retry is no longer busy (a digest that is not the card's is refused as
+    // such; the card's own offer is applied in paused-unsent.test.ts).
     expect(confirmCancel(old)).toBe(true);
     expect(f.p.taskRetirementPending("tsk_1")).toBe(false);
     const row = current("tsk_1");

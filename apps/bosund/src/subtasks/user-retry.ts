@@ -60,6 +60,19 @@ export interface UserRetryHost {
   pauseActions?(): boolean;
 }
 
+/**
+ * A replacement that ended before it was sent, behind an attempt it was waiting for (§8.2): cancelled or expired while
+ * the old attempt retired. Nothing of it ran, so it is as eligible for the person's retry and reassign as an ended one.
+ */
+export function endedUnsent(row: ParentAttempt): boolean {
+  return row.retiring !== undefined && row.proof === "unsent" && row.sentText === undefined;
+}
+
+/** The text a retry or reassign repeats: what the attempt was sent, or, for one that ended unsent, what it was to send. */
+export function offeredText(row: ParentAttempt): string | undefined {
+  return row.sentText ?? (endedUnsent(row) ? row.delegation?.input.text : undefined);
+}
+
 /** The part of the action fixed by the ended attempt alone. */
 export type RowAction = (Omit<RetryAction, "model" | "modelSource"> | Omit<RetryActionV2, "model" | "modelSource">) & { model?: string };
 
@@ -73,7 +86,8 @@ export type RowAction = (Omit<RetryAction, "model" | "modelSource"> | Omit<Retry
 export function rowAction(row: ParentAttempt, profiles = false): RowAction | undefined {
   const plan = row.delegation;
   const input = plan?.input;
-  if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
+  const sent = offeredText(row);
+  if (row.orchestrationVersion !== 1 || !plan || !input || sent === undefined || sent !== input.text ||
       plan.dependencies.length || plan.includeResults !== false || row.dependencyAttempts?.length ||
       input.handoff !== undefined || input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
       (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
@@ -88,7 +102,7 @@ export function rowAction(row: ParentAttempt, profiles = false): RowAction | und
     thread: row.parentThread, task: row.task, from: row.attempt, target: row.target,
     project: input.project, runtime: input.runtime, ...(input.model !== undefined && { model: input.model }),
     workspace: worktree ? "worktree" as const : "shared" as const, base: worktree ? input.base! : null, returns: input.returns === undefined ? null : commandDigest(input.returns),
-    text: commandDigest(row.sentText), attachments: [] as [], refs: [] as [], dependencies: [] as [], peers: [] as [], includeResults: false as const,
+    text: commandDigest(sent), attachments: [] as [], refs: [] as [], dependencies: [] as [], peers: [] as [], includeResults: false as const,
   };
   const action: RowAction = profile === undefined ? { v: 1, orchestrationVersion: 1, ...fields }
     : { v: 2, orchestrationVersion: 2, ...fields, profile };

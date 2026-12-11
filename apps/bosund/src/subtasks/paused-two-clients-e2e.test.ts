@@ -261,7 +261,14 @@ test("with the old machine offline the reservation holds, other tasks run, and a
   await t.startTargetAgain();
   await until(() => old().state === "cancelled", 15_000, "old attempt acknowledged");
   expect(t.parent.bosund.subtasks.taskRetirementPending(t.task)).toBe(false);
-  expect(await call(retry)).not.toMatchObject({ reason: "busy" });
+  // The card now offers the person's retry and reassign again, with the text the replacement was to send marked as unsent.
+  const card = await t.fx.client.waitFor(t.thread, item => item.item === t.task && item.data.attempt === replacement() &&
+    item.data.retry !== undefined && item.data.reassign !== undefined, "card with the offers", 10_000);
+  expect(card.data.contextSent).toMatchObject({ text: old().sentText, unsent: true });
+  expect(card.data.state).toBe("cancelled");
+  const offered = card.data.retry as { action: Parameters<typeof retryActionDigest>[0]; mode: string };
+  expect(await call({ ...retry, action: retryActionDigest(offered.action), mode: offered.mode }))
+    .toMatchObject({ outcome: "accepted", disposition: "applied" });
 });
 
 test("a continue that finishes first keeps its result to the old attempt, and the replacement still runs", async () => {

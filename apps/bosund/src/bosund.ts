@@ -62,7 +62,7 @@ import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode, modeRank } from "./adapters/mode.ts";
 import { withinContextBudget } from "./session-context.ts";
 import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
-import { type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
+import { endedUnsent, offeredText, type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
 import { DirectQueueBudget, newThread, isDeviceId, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
@@ -4739,12 +4739,17 @@ export class Bosund {
       } : outcome?.result !== undefined && { result: { summary: outcome.result } }),
       ...(outcome?.failure && { failure: outcome.failure }),
     } };
-    if (row.sentText !== undefined) {
+    // A replacement that ended before it was sent has nothing sent. The text it was to send stays beside its offers, so
+    // that a reader can check them, marked as never sent.
+    const unsent = row.sentText === undefined && endedUnsent(row);
+    const text = offeredText(row);
+    if (text !== undefined) {
       const withContext = { ...card, data: { ...card.data, contextSent: {
-        text: row.sentText,
+        text,
         refs: original.refs.map(ref => ref.ref),
         attachments: original.attachments.map(attachment => attachment.id),
         parentHistory: false,
+        ...(unsent && { unsent: true }),
       } } };
       // A reader checks the retry action against the exact text sent, so the action needs the context beside it.
       // The reassign action binds that text too.
@@ -4754,7 +4759,7 @@ export class Bosund {
         { ...withContext, data: { ...withContext.data, ...(retry && { retry }), ...(reassign && { reassign }) } };
       // Keep the state and prompt bindings intact when the child record is needed for the full context.
       if (withRetry && rt.writer.measure(withRetry, true) <= rt.writer.maxBytes) card = withRetry;
-      else if (rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
+      else if (!unsent && rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
     }
     const previous = this.opts.store.item(row.parentThread, row.task);
     if (Bun.deepEquals(previous, card)) return;
