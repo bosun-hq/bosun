@@ -158,6 +158,9 @@ export interface PausedChild {
   child: ChildRuntime;
   target: { bosund: Bosund; store: DaemonStore; identity: MachineIdentity };
   parent: { bosund: Bosund; store: DaemonStore };
+  /** Stops the parent machine's daemon, and starts it again on the same database. */
+  stopParent(): Promise<void>;
+  startParent(): Promise<void>;
   thread: string;
   childThread: string;
   task: string;
@@ -194,7 +197,7 @@ export interface PausedChild {
 export interface PausedChildOptions {
   pauseActions?: boolean;
   /** What the parent machine's runtime does with a start; the default fake accepts it. */
-  parentStart?: (input: StartRunInput) => StartRunResult | undefined;
+  parentStart?: (input: StartRunInput) => StartRunResult | Promise<StartRunResult> | undefined;
 }
 
 export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
@@ -239,7 +242,7 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       });
     },
   });
-  const parent = await startParent();
+  let parent = await startParent();
   const thread = await fx.createThread("claude", { mode: "auto" });
   await fx.client.call({ op: "send", thread, text: "hold parent", delivery: "new" });
   let calls = 0;
@@ -267,7 +270,7 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
   const context: PausedChild = {
     fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!, parentStarts,
     get target() { return target; },
-    parent,
+    get parent() { return parent; },
     tool,
     call: command => client.call(command) as unknown as Promise<Record<string, unknown>>,
     resume: () => client.call({
@@ -294,6 +297,11 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       await until(() => parent.bosund.subtasks.journal.parent(attempt)?.state === state, 3000, "parent has the terminal ack");
     },
     stopped: () => until(() => !journal().stopRequested(attempt) && journal().openSubmissions(attempt).length === 0, 3000, "stop complete"),
+    stopParent: async () => {
+      await parent.bosund.stop();
+      parent.store.close();
+    },
+    startParent: async () => { parent = await startParent(); },
     restart: async () => {
       await target.bosund.stop();
       target.store.close();

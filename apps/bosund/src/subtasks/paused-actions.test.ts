@@ -11,8 +11,11 @@ import type { DeviceList as Revocations } from "@bosun/identity";
 import { commandDigest } from "@bosun/protocol";
 import { LOCAL_STATE_VERSION, SqliteEventLog } from "../eventlog.ts";
 import { presentFences } from "../local-fences.ts";
+import { TaskRefGrants } from "../refs/task-grants.ts";
+import type { IdentityProvider } from "../identity.ts";
 import { DaemonStore } from "../store.ts";
 import { downgradeReopen, preMechanismBuild, setTestBuild } from "../testing/local-fences.ts";
+import { purgeThreadLocal } from "../thread-deletion-local.ts";
 import { retirementOpen, Subtasks } from "./index.ts";
 import { SubtaskJournal, type ParentAttempt, type Spawn, type TargetAttempt } from "./journal.ts";
 import { REASSIGN_RETIRING } from "./reassign-fence.ts";
@@ -67,7 +70,7 @@ function fixture() {
     return id;
   };
   let commands = 0;
-  const command = (body: Record<string, unknown>, id = `cmd_c${++commands}`) => {
+  const command = (body: Record<string, unknown> & { op: string }, id = `cmd_c${++commands}`) => {
     const opened = openCommand(buildCommand({ list, from: client, to: machine.device, id, body }), { list, me: machine });
     const receipt = p.receiveCommand(opened.sender, opened.envelope.id, opened.body);
     if (receipt.kind === "drop") throw new Error("dropped");
@@ -195,10 +198,10 @@ test("the fence's first predicate is the retirement predicate over every state o
 });
 
 /** A reassigned pair as the apply transaction leaves it, written through owned transactions. */
-function reservation(journal: SubtaskJournal, atomic: <T>(work: () => T) => T) {
+function reservation(journal: SubtaskJournal, atomic: <T>(work: () => T) => T, oldTarget = "dev_t") {
   const base = { target: "dev_t", parentThread, parentRun: "run", since: 1, requestedAt: 1 };
   const old: ParentAttempt = { ...base, task: "tsk_f", attempt: "tsk_f.a1", childThread: "thr_a", spawnCommand: "cmd_a",
-    state: "cancelling", current: false };
+    state: "cancelling", current: false, target: oldTarget };
   const next: ParentAttempt = { ...base, task: "tsk_f", attempt: "tsk_f.a2", childThread: "thr_b", spawnCommand: "cmd_b",
     state: "blocked", current: true, retiring: old.attempt };
   atomic(() => {
@@ -317,4 +320,101 @@ test("a destination refuses a malformed or oversize handoff and records the bloc
   const good = receive(4, handoff);
   expect(good.row?.state).not.toBe("not_started");
   expect(good.incoming).toEqual({ accepted: false, selection: null });
+});
+
+test("a replacement spawn the relay has not taken, and a carried one whose end is not applied, keep the fence", () => {
+  const f = fixture();
+  const pair = reservation(f.journal, work => store!.atomic(work));
+  const proven = { retirementProven: { attempt: pair.old.attempt, at: 2 } };
+  const sent: ParentAttempt = { ...pair.next, ...proven, state: "accepted",
+    outcome: { task: "tsk_f", attempt: pair.next.attempt, state: "accepted" } };
+  store!.atomic(() => {
+    store!.log.db.run(`INSERT INTO ref_task_outbox (id, task, attempt, envelope, not_after) VALUES ('cmd_b', 'tsk_f', 'tsk_f.a2', '{}', 9)`);
+    f.journal.putParent(sent);
+  });
+  // H3: the relay has not taken the sealed spawn.
+  expect(names()).toEqual([FENCE]);
+  new TaskRefGrants(store!).markQueued("cmd_b");
+  expect(names()).toEqual([]);
+
+  // H5: a carried spawn may still need the `accepted → failed` edge, until the terminal acknowledgement is applied.
+  store!.atomic(() => f.journal.putParent({ ...sent, carriedFirstTurn: true }));
+  expect(names()).toEqual([FENCE]);
+  // Revocation alone releases nothing.
+  store!.atomic(() => f.journal.putParent({ ...sent, carriedFirstTurn: true, state: "failed", proof: "revoked",
+    outcome: { task: "tsk_f", attempt: pair.next.attempt, state: "failed", reason: "target_revoked" } }));
+  expect(names()).toEqual([FENCE]);
+  store!.atomic(() => f.journal.putParent({ ...sent, carriedFirstTurn: true, state: "failed", proof: "target_ack",
+    outcome: { task: "tsk_f", attempt: pair.next.attempt, state: "failed", reason: "delivery_unconfirmed" } }));
+  expect(names()).toEqual([]);
+
+  // A reservation that never left needs no support for the edge.
+  store!.atomic(() => f.journal.putParent({ ...pair.next, ...proven, carriedFirstTurn: true, state: "cancelled", proof: "unsent" }));
+  expect(names()).toEqual([]);
+});
+
+/** Closes the store, opens it as the release before named fences, and opens it again as this build. */
+function reopenOlder() {
+  expect(names()).toEqual([]);
+  store!.close();
+  downgradeReopen(path, preMechanismBuild(), (_older, journal) => journal.parents());
+  store = new DaemonStore(new SqliteEventLog(path));
+}
+
+test("giving up on the replaced attempt releases the fence, with the replacement ended unsent or settled", () => {
+  for (const settled of [false, true]) {
+    const f = fixture();
+    const pair = reservation(f.journal, work => store!.atomic(work), f.target.device);
+    f.revoke();
+    expect(f.row(pair.old.attempt)).toMatchObject({ state: "failed", proof: "revoked" });
+    store!.atomic(() => f.journal.putParent(settled
+      ? { ...pair.next, state: "done", proof: "target_ack", outcome: { task: "tsk_f", attempt: pair.next.attempt, state: "done" } }
+      : { ...pair.next, state: "cancelled", proof: "unsent" }));
+    // Revocation alone releases nothing.
+    expect(names()).toEqual([FENCE]);
+    expect(f.giveUp(pair.old.attempt)).toMatchObject({ outcome: "accepted", disposition: "applied" });
+    reopenOlder();
+    store!.close();
+    store = undefined;
+    rmSync(path, { force: true });
+    rmSync(`${path}-wal`, { force: true });
+    rmSync(`${path}-shm`, { force: true });
+  }
+});
+
+const noKeys = { forgetThreadKeys: () => {} } as unknown as IdentityProvider;
+
+/** The local part of thread deletion, with the tables it reads that only a whole daemon creates. */
+function purge(thread: string) {
+  new TaskRefGrants(store!);
+  store!.log.db.run("CREATE TABLE IF NOT EXISTS t3_publication (writer_thread TEXT, staged_thread TEXT)");
+  purgeThreadLocal(store!, noKeys, thread, undefined, () => {});
+}
+
+test("deleting the parent thread removes the reassignment and its fence", () => {
+  const f = fixture();
+  reservation(f.journal, work => store!.atomic(work));
+  expect(names()).toEqual([FENCE]);
+  purge(parentThread);
+  reopenOlder();
+});
+
+test("deleting a retired attempt's child records the proof first, so the settled replacement releases the fence", () => {
+  const f = fixture();
+  const pair = reservation(f.journal, work => store!.atomic(work), f.machine.device);
+  const old: ParentAttempt = { ...pair.old, state: "cancelled", proof: "target_ack" };
+  store!.atomic(() => {
+    f.journal.putParent(old);
+    f.journal.putTarget({ task: old.task, attempt: old.attempt, parent: f.machine.device, state: "cancelled", childThread: old.childThread });
+  });
+  expect(store!.atomic(() => f.p.recordDeletionRetirement(new Set([old.childThread])))).toBe(true);
+  purge(old.childThread);
+  expect(f.journal.parent(old.attempt)).toBeNull();
+  // The proof stands in for the purged row, while the replacement is still unsettled.
+  expect(f.p.taskRetirementPending("tsk_f")).toBe(false);
+  expect(names()).toEqual([FENCE]);
+  const next = f.row(pair.next.attempt);
+  store!.atomic(() => f.journal.putParent({ ...next, state: "done", proof: "target_ack",
+    outcome: { task: "tsk_f", attempt: next.attempt, state: "done" } }));
+  reopenOlder();
 });

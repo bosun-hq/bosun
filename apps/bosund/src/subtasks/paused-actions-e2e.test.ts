@@ -4,8 +4,10 @@ import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { commandDigest, parseHandoffText, parseTaskHandoffNotice, parseTaskReassign, reassignAction, retryActionDigest,
   type HandoffPreview } from "@bosun/protocol";
 import { presentFences } from "../local-fences.ts";
+import { bosunPaths } from "../config.ts";
 import { transportGate, type StartRunInput, type StartRunResult } from "../adapters/types.ts";
 import { until } from "../testing/e2e.ts";
+import { downgradeReopen, preMechanismBuild } from "../testing/local-fences.ts";
 import { pausedChild, type PausedChild, type PausedChildOptions } from "../testing/stop-proof.ts";
 
 setDefaultTimeout(40_000);
@@ -131,4 +133,51 @@ test("a carried turn of unknown delivery stays accepted until its process is pro
   expect(target()?.outcome?.startFailure).toBeUndefined();
   expect(t.parent.store.item(replacementRow()!.childThread, `ntc_task_handoff_${replacement()}`)).toBeNull();
   expect(t.parentStarts.filter(input => input.submission && input.message.text === "hit limit")).toHaveLength(1);
+});
+
+test("a carried attempt cancelled while its start call is unresolved holds the store until the exit is confirmed", async () => {
+  const held = Promise.withResolvers<StartRunResult>();
+  const hang = (input: StartRunInput) => {
+    if (!input.submission || input.message.text !== "hit limit") return;
+    const gate = transportGate(input, process.pid);
+    return gate ? { ok: false as const, code: gate, delivery: "refused" as const } : held.promise;
+  };
+  const { preview, command, pauseId } = await paused({ parentStart: hang });
+  const excerpt = (await preview()).handoff!;
+  expect(await command({ carry: { pauseId, boundary: excerpt.boundary, excerpt: excerpt.excerpt } }))
+    .toMatchObject({ outcome: "accepted" });
+  await until(() => t.parentStarts.some(input => input.submission && input.message.text === "hit limit"), 10_000, "start call");
+  expect(await t.fx.client.call({ op: "task_cancel", thread: t.thread, task: t.task, attempt: replacement(), origin: "user" }))
+    .toMatchObject({ outcome: "accepted" });
+
+  const path = bosunPaths(t.fx.dir).stateDb;
+  const refused = () => {
+    expect(() => downgradeReopen(path, preMechanismBuild(), () => {})).toThrow("is newer than this bosun");
+    expect(() => downgradeReopen(path, { fences: [] }, () => {})).toThrow(FENCE);
+  };
+  const stopped = t.stopParent();
+  held.resolve({ ok: false, code: "runtime_error", delivery: "unknown",
+    failure: { class: "transport_error", retryable: false, message: "lost" } });
+  await stopped;
+  refused();
+
+  // Restarting on the same boot proves nothing: the receiving process may still live.
+  await t.startParent();
+  t.clock.period();
+  await Bun.sleep(200);
+  expect(submissions()[0]!.closed_at).toBeNull();
+  expect(t.parent.bosund.subtasks.journal.target(replacement())?.state).not.toBe("cancelled");
+  await t.stopParent();
+  refused();
+
+  t.child.boot = "boot-2";
+  await t.startParent();
+  await until(() => { t.clock.period(); return replacementRow()?.state === "cancelled"; }, 10_000, "cancel settled");
+  await until(() => !fences().includes(FENCE), 8000, "fence released");
+  expect(submissions()[0]!.closed_at).not.toBeNull();
+  await t.stopParent();
+  const starts = t.parentStarts.length;
+  downgradeReopen(path, preMechanismBuild(), (_older, journal) => journal.parents());
+  expect(t.parentStarts).toHaveLength(starts);
+  await t.startParent();
 });
