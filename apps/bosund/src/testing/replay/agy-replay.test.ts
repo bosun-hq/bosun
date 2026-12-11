@@ -149,7 +149,7 @@ class Scenario {
       ...extra,
     });
     matchRecording(join(RECORDINGS, `${this.name}.json`), scrub(recording, {
-      [this.root]: "<root>", [tmpdir()]: "<tmp>", [process.execPath]: "<bun>",
+      [this.root]: "<root>", [process.execPath]: "<bun>",
     }));
   }
 }
