@@ -286,6 +286,8 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
     "结果会在父线程可以接收时交给 agent，最多交一次；agent 也可以自己查询任务状态。",
   ];
   const warnings = [
+    // A carried first turn of unknown delivery may have run in part (§8.8).
+    ...(input.reason === "delivery_unconfirmed" ? ["上一次尝试可能已经执行过。"] : []),
     ...(base !== undefined && (input.reason === "invalid_base" || input.reason === "not_a_repo")
       ? ["上一次尝试在那台机器上无法使用这个 ID 或项目。"] : []),
     retry.turnsSince > 0 ? `上一次尝试结束后，父线程已经运行了 ${retry.turnsSince} 个回合。` : "上一次尝试结束后，父线程还没有运行新的回合。",

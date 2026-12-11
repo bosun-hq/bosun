@@ -148,9 +148,8 @@ export function createPausedStore(deps: Deps) {
     const item = current?.items[0];
     const offer = current && item ? offerOf(current.parent, item) : undefined;
     if (!current || !target || !item || !offer) return;
-    const card = row(current.parent, item);
     return reassignConfirmation({ offer, row: target, mode: offer.mode, carry: current.carry,
-      ...(card?.paused?.deliveryUnconfirmed && { deliveryUnconfirmed: true }) });
+      ...(current.items.some(id => row(current.parent, id)?.paused?.deliveryUnconfirmed) && { deliveryUnconfirmed: true }) });
   };
 
   /** Every carried attempt's excerpt is here, and one that leaves its machine was read to its end. */

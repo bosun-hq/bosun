@@ -314,9 +314,6 @@ export function deliveryText(input: {
   return state === "not_started" ? "上下文未送入" : "上下文：待确认";
 }
 
-/** Shown while a carried start of unknown delivery waits for its runtime to end. */
-export const WAITING_FOR_RUNTIME = "正在等待运行时结束，可能需要重启设备。";
-
 // --- a paused top-level thread -----------------------------------------------------------------------------------
 
 export const SWITCH_LABEL = "换个运行时";
