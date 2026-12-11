@@ -64,7 +64,7 @@ import {
   cancelPreviousPending,
   defaultNewId,
   dispatchRefusal,
-  attachmentPaths, taskReferenceHint, provenanceHeader,
+  attachmentPaths, taskReferenceHint, provenanceHeader, withDelivery,
 } from "../types.ts";
 import { InputQueue } from "./input.ts";
 import { taskResultReceipt, type TaskMcp } from "../../subtasks/mcp.ts";
@@ -293,9 +293,11 @@ interface RunState {
   unanswered: string[];
   /** The first pushed message and the item ids it carries (several when a batch shares one native message). */
   firstMessageReceipt?: { uuid: string; items: readonly string[] };
-  strict?: { bodies?: RecordBody[]; acknowledge(accepted: boolean): void; confirmed: boolean; resumed: boolean };
+  strict?: { bodies?: RecordBody[]; acknowledge(accepted: boolean): void; confirmed: boolean; resumed: boolean; received?: true };
   sessionFailure?: SessionFailure;
   ambiguousResumeRejection?: true;
+  /** The process never started, so it cannot have read the prompt. */
+  spawnFailed?: true;
   /** Input closed or interrupt requested: steers are `stale_run` from here on. */
   ending: boolean;
   interruptRequested: boolean;
@@ -490,6 +492,10 @@ export class ClaudeAdapter implements RuntimeAdapter {
   // ── commands ────────────────────────────────────────────────────────────────
 
   async startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, await this.submitRun(input));
+  }
+
+  private async submitRun(input: StartRunInput): Promise<StartRunResult> {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.activeRunId !== null || this.billingStarting) return { ok: false, code: "busy" };
     if (this.sessionStarted && this.config.executable) {
@@ -531,7 +537,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       this.model = settings.model;
       this.reportedModel = null;
     }
-    const strict = !continuation && input.requireNativeReceipt
+    const strict: RunState["strict"] = !continuation && input.requireNativeReceipt
       ? { acknowledge: ack.resolve, confirmed: false, resumed: this.sessionStarted } : undefined;
     const r: RunState = {
       ...(settings && { settings }),
@@ -613,14 +619,19 @@ export class ClaudeAdapter implements RuntimeAdapter {
     if (!continuation && !strict) return { ok: true, done };
     const timer = setTimeout(() => ack.resolve(false), 30_000);
     try {
-      if (await ack.promise) return { ok: true, done };
+      if (await ack.promise) return { ok: true, done, ...(strict && { delivery: "accepted" as const }) };
       if (!r.finished) this.forceStop(r, "cancelled");
-      if (r.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: r.sessionFailure };
+      const delivery = (proven: boolean) => strict && { delivery: strict.received ? "accepted" as const : proven ? "refused" as const : "unknown" as const };
+      if (r.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: r.sessionFailure, ...delivery(true) };
       const { failure } = await done;
+      // The prompt was handed to the process. Only the runtime's own refusal of this turn, or a process that never
+      // started, proves it was not executed; an unavailable runtime reported after the write does not.
+      const refused = !!strict && !!failure && (r.spawnFailed === true ||
+        ["usage_limit", "permission_error", "validation_error"].includes(failure.class));
       return { ok: false, code: "runtime_error",
         ...(r.ambiguousResumeRejection && { ambiguousResumeRejection: true }),
-        failure: strict && failure && ["usage_limit", "runtime_unavailable", "permission_error", "validation_error"].includes(failure.class)
-          ? failure : { class: "transport_error", retryable: false, message: "Claude delivery could not be confirmed" } };
+        ...delivery(refused || r.ambiguousResumeRejection === true),
+        failure: refused ? failure : { class: "transport_error", retryable: false, message: "Claude delivery could not be confirmed" } };
     } finally {
       clearTimeout(timer);
     }
@@ -1015,6 +1026,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
     if (!strict?.bodies || strict.confirmed) return;
     for (const { item, data } of strict.bodies) {
       this.put(r, item, "user_message", "completed", data);
+      // The receipt now exists, whatever the host's callback does with it.
+      strict.received = true;
       this.sink.nativeMessageAccepted?.(r.id, item);
     }
     delete r.firstMessageReceipt;
@@ -1098,6 +1111,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       return;
     }
     // No interrupt was requested for this run, so an error result or a throw is a failure.
+    const code = (thrown as { code?: unknown } | null | undefined)?.code;
+    if (r.strict && res === undefined && (code === "ENOENT" || code === "EACCES")) r.spawnFailed = true;
     if (r.strict?.resumed && !r.strict.confirmed && !r.quotaLimit &&
         (!r.assistantError || ["invalid_request", "model_not_found"].includes(r.assistantError.error))) {
       const text = [r.assistantError?.text, res?.subtype === "success" ? res.result : res?.errors?.join("\n")].filter(Boolean).join("\n");

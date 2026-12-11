@@ -7,7 +7,7 @@ import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import { nearContextLimit } from "../session-failure.ts";
 import {
-  attachmentPaths, cancelPreviousPending, defaultNewId, dispatchRefusal, NativeSessionMissing,
+  attachmentPaths, cancelPreviousPending, defaultNewId, dispatchRefusal, withDelivery, NativeSessionMissing,
   type AdapterConfig, type ApprovalChoice, type CommandResult, type Failure, type InterruptInput, type RecordBody,
   type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedApproval,
 } from "../types.ts";
@@ -431,6 +431,10 @@ class AgyAdapter implements RuntimeAdapter {
   }
 
   async startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, await this.submitRun(input));
+  }
+
+  private async submitRun(input: StartRunInput): Promise<StartRunResult> {
     const refused = this.startRefusal(input);
     if (refused) return refused;
     const { message } = input;
@@ -476,11 +480,11 @@ class AgyAdapter implements RuntimeAdapter {
     const done = this.prompt(run, result);
     const timer = setTimeout(() => ack.resolve(false), this.timing.receiptMs);
     try {
-      if (await ack.promise) return { ok: true, done };
+      if (await ack.promise) return { ok: true, done, ...(input.requireNativeReceipt && { delivery: "accepted" as const }) };
       // The prompt was written but the runtime never showed it arrived: delivery is unknown, never replayed.
       if (this.run === run) await this.close();
       await done;
-      return { ok: false, code: "runtime_error", failure: UNCONFIRMED };
+      return { ok: false, code: "runtime_error", failure: UNCONFIRMED, ...(input.requireNativeReceipt && { delivery: "unknown" as const }) };
     } finally {
       clearTimeout(timer);
     }

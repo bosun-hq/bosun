@@ -2330,7 +2330,7 @@ test.each([
   });
   try {
     expect(await t.adapter.startRun({ run: "run_1", trigger: "user", delivery: "new",
-      requireNativeReceipt: true, message: user() })).toEqual({ ok: false, code: "runtime_error", sessionFailure });
+      requireNativeReceipt: true, message: user() })).toEqual({ ok: false, code: "runtime_error", sessionFailure, delivery: "refused" });
     expect(t.ofKind("user_message")).toHaveLength(0);
   } finally {
     await t.adapter.close();
@@ -2576,4 +2576,63 @@ test("command-kind tool results seal image blocks and data URIs as attachments w
   } finally {
     await t.adapter.close();
   }
+});
+
+describe("delivery of a receipt-required turn", () => {
+  const turn = { run: "run_1", trigger: "user", delivery: "new", requireNativeReceipt: true } as const;
+  const outcome = async (script: Script, extra: Partial<ClaudeAdapterConfig> = {}) => {
+    const t = setup(script, extra);
+    try {
+      const result = await t.adapter.startRun({ ...turn, message: user() });
+      return { delivery: result.delivery, failure: result.ok ? undefined : result.failure?.class, messages: t.ofKind("user_message").length };
+    } finally {
+      await t.adapter.close();
+    }
+  };
+
+  test("a receipt is accepted, even when the turn then fails", async () => {
+    expect(await outcome(async q => {
+      await q.nextInput();
+      q.emit(sdk.assistant("msg_1", [sdk.text("working")]), sdk.result({ isError: true, text: "boom" }));
+    })).toEqual({ delivery: "accepted", failure: undefined, messages: 1 });
+  });
+
+  test("the runtime's own refusal of the turn is refused", async () => {
+    expect(await outcome(async q => {
+      await q.nextInput();
+      q.emit(sdk.rateLimit("rejected", 1_795_580_000), sdk.assistant("msg_1", [sdk.text("Limit reached")], { error: "rate_limit" }),
+        sdk.result({ isError: true }));
+    })).toEqual({ delivery: "refused", failure: "usage_limit", messages: 0 });
+  });
+
+  test("a process that never started is refused", async () => {
+    expect(await outcome(async () => {}, {
+      query: () => { throw Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }); },
+    })).toMatchObject({ delivery: "refused", messages: 0 });
+  });
+
+  test("an unavailable runtime reported after the write is unknown", async () => {
+    expect(await outcome(async q => {
+      await q.nextInput();
+      q.emit(sdk.assistant("msg_1", [sdk.text("Invalid API key")], { error: "authentication_failed" }),
+        sdk.result({ isError: true, text: "Invalid API key" }));
+    })).toEqual({ delivery: "unknown", failure: "transport_error", messages: 0 });
+  });
+
+  test("a turn that ends with no receipt is unknown", async () => {
+    expect(await outcome(async q => {
+      await q.nextInput();
+      q.emit(sdk.init("sess_1"));
+    })).toEqual({ delivery: "unknown", failure: "transport_error", messages: 0 });
+  });
+
+  test("a refusal before the prompt is written is refused", async () => {
+    const t = setup(async () => {});
+    try {
+      expect(await t.adapter.startRun({ ...turn, message: user(), canDispatch: () => false }))
+        .toEqual({ ok: false, code: "closed", delivery: "refused" });
+    } finally {
+      await t.adapter.close();
+    }
+  });
 });

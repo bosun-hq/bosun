@@ -1,7 +1,7 @@
 import { isRecallTool } from "../../recall/tools.ts";
 import { nearContextLimit } from "../session-failure.ts";
 import {
-  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, NativeSessionMissing,
+  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, withDelivery, NativeSessionMissing,
   type AdapterConfig, type CommandResult, type Failure,
   type InterruptInput, type RecordBody, type RunOutcome, type RuntimeAdapter,
   type SessionFailure, type StartRunInput, type StartRunResult, type VerifiedApproval,
@@ -10,7 +10,7 @@ import { AcpRpcError, object, type Peer } from "../acp/peer.ts";
 import {
   CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, SESSION_UPDATES, TOOL_CONTENT, logName, tier,
 } from "../acp/acp.ts";
-import { promptError, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
+import { promptError, rejectedBeforeExecution, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
 import { AcpPermissions, oneTimeChoices } from "../acp/permission.ts";
 import { DSH_OUTCOMES } from "./outcome.ts";
 import { openPeer } from "./launch.ts";
@@ -41,6 +41,8 @@ interface Run {
   account?: string;
   pendingMessage?: StartRunInput;
   sessionFailure?: SessionFailure;
+  /** The prompt was answered with a rejection that proves no turn ran. */
+  rejected?: true;
   tools: Map<string, Record<string, unknown>>;
   contextUsage?: { used: number; size: number };
   /** Prompt text blocks and image count, to check a user_message_chunk echo. */
@@ -208,6 +210,10 @@ class DshAdapter implements RuntimeAdapter {
   private emit(record: RecordBody) { this.config.sink.record(record); }
 
   async startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, await this.submitRun(input));
+  }
+
+  private async submitRun(input: StartRunInput): Promise<StartRunResult> {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.config.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.run || this.openingRun) return { ok: false, code: "busy" };
@@ -253,11 +259,13 @@ class DshAdapter implements RuntimeAdapter {
     if (!run.accepted && !input.resumes && !input.requireNativeReceipt) return { ok: true, done };
     const timer = setTimeout(() => ack.resolve(false), 30_000);
     try {
-      if (await ack.promise) return { ok: true, done };
+      if (await ack.promise) return { ok: true, done, ...(input.requireNativeReceipt && !input.resumes && { delivery: "accepted" as const }) };
       if (this.run === run) await this.close();
       const outcome = await done;
-      if (run.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: run.sessionFailure };
-      return { ok: false, code: "runtime_error", failure: outcome.failure ?? unconfirmedDelivery(DSH_OUTCOMES) };
+      const delivery = !input.resumes && input.requireNativeReceipt
+        ? { delivery: run.rejected ? "refused" as const : "unknown" as const } : {};
+      if (run.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: run.sessionFailure, ...delivery };
+      return { ok: false, code: "runtime_error", failure: outcome.failure ?? unconfirmedDelivery(DSH_OUTCOMES), ...delivery };
     } finally {
       clearTimeout(timer);
     }
@@ -309,6 +317,7 @@ class DshAdapter implements RuntimeAdapter {
         failure = mapped.failure;
       } else if (mapped.kind === "rpc") {
         if (run.pendingMessage && run.accepted && mapped.error.sessionFailure) run.sessionFailure = mapped.error.sessionFailure;
+        if (run.accepted && rejectedBeforeExecution(mapped.error)) run.rejected = true;
         failure = mapped.failure;
         if (mapped.unknownCode) this.trace(run, `error_code ${mapped.unknownCode}`);
       } else {

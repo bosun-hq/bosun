@@ -261,9 +261,27 @@ export interface RunOutcome {
  */
 export type SessionFailure = "resume_failed" | "session_size" | "model_changed";
 
+/**
+ * What a receipt-required turn proves about delivery. `accepted`: the runtime showed it received the turn and the
+ * completed `user_message` record was emitted. `refused`: nothing reached the runtime, or its answer proves the turn
+ * was rejected before execution. `unknown`: everything else. A correlated receipt takes precedence over any error.
+ */
+export type StartDelivery = "accepted" | "refused" | "unknown";
+
 export type StartRunResult =
-  | { ok: true; done: Promise<RunOutcome> }
-  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true };
+  | { ok: true; done: Promise<RunOutcome>; delivery?: StartDelivery }
+  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true;
+      delivery?: StartDelivery };
+
+/** Report a receipt-required turn's delivery. A refusal an adapter did not classify happened before its write. */
+export function withDelivery(input: Pick<StartRunInput, "requireNativeReceipt" | "resumes">, result: StartRunResult): StartRunResult {
+  return !input.requireNativeReceipt || input.resumes || result.delivery || result.ok ? result : { ...result, delivery: "refused" };
+}
+
+/** Whether the turn is proven not delivered. The host decides on `delivery`, not on `ok`, when the adapter reports it. */
+export function startRefused(result: StartRunResult): boolean {
+  return result.delivery ? result.delivery === "refused" : !result.ok && result.failure?.class !== "transport_error";
+}
 
 export interface RuntimeRoute {
   provider: string;

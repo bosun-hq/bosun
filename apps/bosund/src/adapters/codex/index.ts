@@ -16,7 +16,7 @@ import { CODEX_CLOSED_TOOL_PATH, codexLaunch, createCodexBunPath } from "./launc
 import { parseRecordBody, progressTerminal, progressTime, type ChildProgressStatus, type ItemKind, type ItemStatus, type NativeIds, type LimitWindow, type ProgressTerminal, type RecordBody } from "@bosun/protocol";
 import { computeBind, computeQuestionBind, sameBind } from "../bind.ts";
 import {
-  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader,
+  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, withDelivery,
   NativeImportUnavailable, NativeSessionMissing, type AdapterConfig, type BosunMode, type CommandResult,
   type Failure, type InterruptInput, type RunOutcome, type RuntimeAdapter, type StartRunInput,
   type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer, type VerifiedApproval,
@@ -169,6 +169,8 @@ interface Dispatch {
   turn?: string;
   nativeItem?: string;
   accepted?: boolean;
+  /** `turn/start` or `turn/steer` was handed to the app-server. */
+  written?: boolean;
   emitted?: boolean;
   emittedNativeItem?: string;
   early?: RpcEvent[];
@@ -536,7 +538,12 @@ class CodexAdapter implements RuntimeAdapter {
     return { ok: true as const, done };
   }
 
-  async startRun({ run, trigger, delivery, message, batch, resumes, account, canDispatch, recoveredContext, settings }: StartRunInput): Promise<StartRunResult> {
+  async startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, await this.submitRun(input));
+  }
+
+  private async submitRun({ run, trigger, delivery, message, batch, resumes, account, canDispatch, recoveredContext, settings,
+    requireNativeReceipt }: StartRunInput): Promise<StartRunResult> {
     if (this.closed || this.closing) return { ok: false, code: "closed" };
     if (this.options.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.current || this.submitting) return { ok: false, code: "busy" };
@@ -546,6 +553,10 @@ class CodexAdapter implements RuntimeAdapter {
     if (!submission) return { ok: false, code: "runtime_error", message: "Invalid or duplicate Codex input" };
     submission.settings = settings;
     let dispatchAttempted = false;
+    // The receipt of a Codex turn is its emitted `user_message`; an accepted dispatch without one proves nothing.
+    const reported = (rejected: boolean) => requireNativeReceipt && !resumes && {
+      delivery: submission.emitted ? "accepted" as const : rejected ? "refused" as const : "unknown" as const,
+    };
     this.submitting = (async () => {
       const managedApi = this.options.authorizeBilling && this.options.billingMode === "api_key";
       if (managedApi) {
@@ -581,10 +592,10 @@ class CodexAdapter implements RuntimeAdapter {
     })();
     try {
       await this.submitting;
-      return { ok: true, done };
+      return { ok: true, done, ...reported(false) };
     } catch (error) {
       // turn/started is also proof of dispatch, even if the RPC answer never arrived.
-      if (submission.accepted) return { ok: true, done };
+      if (submission.accepted) return { ok: true, done, ...reported(false) };
       if (!dispatchAttempted && error instanceof CodexAdapterError && error.code === "scratch_unavailable") {
         return { ok: false, code: "unavailable" };
       }
@@ -600,10 +611,13 @@ class CodexAdapter implements RuntimeAdapter {
         this.record("run", run, "failed", { trigger, steerSemantics: this.steerSemantics,
           failure, startedAt: at, endedAt: at }, this.native(), at, run);
         resolveDone({ run, status: "failed", failure });
-        return { ok: true, done };
+        return { ok: true, done, ...reported(false) };
       }
-      if (error instanceof NativeSessionMissing) return { ok: false, code: "runtime_error", sessionFailure: error.reason };
-      return this.commandFailure(error);
+      if (error instanceof NativeSessionMissing) return { ok: false, code: "runtime_error", sessionFailure: error.reason, ...reported(true) };
+      // Refused only if nothing was written, or the app-server answered the request with an error.
+      const rejected = !submission.written || error instanceof CodexAdapterError &&
+        (error.code === "runtime_request_failed" || error.code === codexThreadWriterConflict);
+      return { ...this.commandFailure(error), ...reported(rejected) };
     } finally {
       this.submitting = undefined;
       if (!submission.accepted && this.last) await this.releaseIdleWriter().catch(() => {});
@@ -686,6 +700,7 @@ class CodexAdapter implements RuntimeAdapter {
     const showTaskResult = this.options.childThread && this.taskMcpHttp && this.options.taskMcp?.resultSchema !== undefined;
     this.dispatches.set(message.item, submission);
     try {
+      submission.written = true;
       await this.call(expectedTurn ? "turn/steer" : "turn/start", {
         threadId: this.nativeThreadId, input, clientUserMessageId: message.item,
         ...(expectedTurn ? { expectedTurnId: expectedTurn } : {

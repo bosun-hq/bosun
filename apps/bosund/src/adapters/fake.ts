@@ -87,7 +87,7 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
       const at = this.now();
       const lost: Run = { id: input.run, trigger: input.trigger, startedAt: at, hold: false, ending: true, finished: false, resolve };
       this.finish(lost, "failed");
-      return { ok: true, done };
+      return { ok: true, done, ...(input.requireNativeReceipt && { delivery: "unknown" as const }) };
     }
     const run: Run = { id: input.run, trigger: input.trigger, startedAt: this.now(), hold: text.startsWith("hold"), ending: false, finished: false, resolve };
     this.run = run;
@@ -101,7 +101,7 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
     }
     this.put(run, run.id, "run", "running", { trigger: run.trigger, startedAt: run.startedAt, steerSemantics: this.steerSemantics });
     setTimeout(() => this.act(run, text), 1);
-    return { ok: true, done };
+    return { ok: true, done, ...(input.requireNativeReceipt && { delivery: "accepted" as const }) };
   }
 
   private act(run: Run, text: string): void {

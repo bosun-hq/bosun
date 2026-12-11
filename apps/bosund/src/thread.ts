@@ -40,7 +40,7 @@ import {
 import type {
   AdapterConfig, AdapterSink, BosunMode, CommandResult, DeltaFrame, NativeChildBinding, NativeChildSink, RunOutcome, RuntimeAdapter, SessionFailure, StartRunInput, StartRunResult, UserInput,
 } from "./adapters/types.ts";
-import { defaultNewId, dispatchRefusal, NativeImportUnavailable, NativeSessionMissing } from "./adapters/types.ts";
+import { defaultNewId, dispatchRefusal, NativeImportUnavailable, NativeSessionMissing, startRefused } from "./adapters/types.ts";
 import { type CommandBody, CommandError } from "./commands.ts";
 import type { SecretEndpoint, SecretService } from "./secrets/index.ts";
 import { serveSecretMcp } from "./secrets/mcp.ts";
@@ -1719,7 +1719,7 @@ export class ThreadRuntime {
     }
     this.taggedHandoff = { run: input.run, receipt: { ...receipt, method: "tagged_prefix" } };
     const result = await adapter.startRun({ ...input, recoveredContext, requireNativeReceipt: true });
-    if (!result.ok && result.failure?.class !== "transport_error" && store.runtimeHandoff(this.thread)?.epoch === receipt.epoch) {
+    if (startRefused(result) && store.runtimeHandoff(this.thread)?.epoch === receipt.epoch) {
       setAttempt(false);
       this.taggedHandoff = undefined;
     }
@@ -2650,7 +2650,7 @@ export class ThreadRuntime {
         advanceAfterExpiry = true;
         return null;
       }
-      if (res && !res.ok && res.failure?.class === "usage_limit" && !codexFirstTurn) {
+      if (res && !res.ok && res.delivery !== "unknown" && res.failure?.class === "usage_limit" && !codexFirstTurn) {
         const { dispatch: _dispatch, ...data } = current.data;
         this.writer.atomic(() => {
           this.limit.recordRun({
@@ -2660,7 +2660,7 @@ export class ThreadRuntime {
         });
         return queued;
       }
-      if (res && !res.ok && res.failure?.class !== "transport_error") {
+      if (res && !res.ok && startRefused(res)) {
         if (res.code === "runtime_unavailable") {
           if (codexFirstTurn) await releaseUnusedImport();
           if (ctx) {
