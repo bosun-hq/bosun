@@ -3,7 +3,7 @@
 // the daemon's per-runtime gates in thread creation, runtime switch, local route change, settings, subtask targets,
 // task policy and the published inventory. The recordings in `parity/` were made before the registry existed.
 import { afterAll, afterEach, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agyLaunchEnv } from "../../adapters/agy/launch.ts";
@@ -23,7 +23,8 @@ import { fixture, type Fixture } from "../e2e.ts";
 import { RUNTIME_ROWS, ScriptedNative } from "../profile-harness.ts";
 import { matchRecording, scrub } from "./record.ts";
 
-const ROOT = join(realpathSync(tmpdir()), "bosun-runtime-parity");
+// A fresh root per run, so two checkouts sharing TMPDIR never touch each other's fixtures or evidence.
+const ROOT = mkdtempSync(join(realpathSync(tmpdir()), "bosun-runtime-parity-"));
 const RECORDINGS = join(import.meta.dir, "parity");
 const IDS = ["claude", "codex", "dsh", "agy"] as const;
 const PROFILE = { claude: undefined, codex: undefined, dsh: "dsh_native_default", agy: "agy_native_default" } as const;

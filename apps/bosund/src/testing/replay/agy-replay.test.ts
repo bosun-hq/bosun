@@ -4,7 +4,7 @@
 // and the bytes of the quarantine and catalog files. The recordings in `agy/` were made before the adapter was moved
 // onto the generic managed-ACP adapter, and must replay byte for byte.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
@@ -15,7 +15,8 @@ import { currentAgyRow, probeRuntimes } from "../../inventory/runtimes-probe.ts"
 import { advertisedProfiles, profileMachine } from "../../profiles.ts";
 import { checkedBinds, matchRecording, scrub } from "./record.ts";
 
-const ROOT = join(realpathSync(tmpdir()), "bosun-agy-replay");
+// A fresh root per run, so two checkouts sharing TMPDIR never touch each other's fixtures or evidence.
+const ROOT = mkdtempSync(join(realpathSync(tmpdir()), "bosun-agy-replay-"));
 const FIXTURE = join(import.meta.dir, "..", "..", "adapters", "agy", "fixture.ts");
 const RECORDINGS = join(import.meta.dir, "agy");
 const SESSION = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
