@@ -198,6 +198,10 @@ export interface PausedChildOptions {
   pauseActions?: boolean;
   /** What the parent machine's runtime does with a start; the default fake accepts it. */
   parentStart?: (input: StartRunInput) => StartRunResult | Promise<StartRunResult> | undefined;
+  /** What the parent machine's native history answers about one message of a thread (§8.1 late receipts). */
+  parentConfirms?: (item: string) => boolean;
+  /** Each runtime the parent machine opens, with the sink it records through. */
+  parentOpened?: (config: AdapterConfig) => void;
 }
 
 export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
@@ -231,10 +235,12 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
     },
     openAdapter: async (_info, config) => {
       binding ??= config.taskMcp;
+      options.parentOpened?.(config);
       const adapter = await FakeRuntimeAdapter.open(config);
       const start = adapter.startRun.bind(adapter);
       return Object.assign(adapter, {
         route: { provider: "claude", model: null, mode: "full_access" as const },
+        ...(options.parentConfirms && { confirmsMessage: async (item: string) => options.parentConfirms!(item) }),
         startRun: async (input: StartRunInput) => {
           parentStarts.push(input);
           return options.parentStart?.(input) ?? start(input);
