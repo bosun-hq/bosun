@@ -9,6 +9,7 @@
 //   BOSUN_PRE_FENCE_BINARY=/path/to/bosun  the older daemon of the downgrade case
 //   BOSUN_PARTB_DOWNGRADE_RUNTIME=codex    its runtime: one that signs in from its own home variable, not from HOME
 //   BOSUN_PARTB_FAKE=1                     check the harness itself with doubles; proves nothing about the runtimes
+//   BOSUN_PARTB_FAKE_UNUSABLE=claude       with it: that double answers an authentication error, to check the preflight
 //
 // Two machines: one runs the relay, the client and the parent (`BOSUN_PARTB_REMOTE=1`), the other only the second daemon
 // (`BOSUN_PARTB_ROLE=second`). Both take BOSUN_PARTB_RELAY=<LAN address>:<port> and the same BOSUN_PARTB_SEED, from which
@@ -64,6 +65,7 @@ const REMOTE_RUNTIMES = runtimeList(env.BOSUN_PARTB_REMOTE_RUNTIMES);
 const CASES = new Set((env.BOSUN_PARTB_CASES ?? "delivery,race,reassign,downgrade").split(",").map(name => name.trim()));
 const [LAN_HOST, LAN_PORT] = env.BOSUN_PARTB_RELAY ? env.BOSUN_PARTB_RELAY.split(":") : [undefined, undefined];
 const LAN = LAN_HOST && LAN_PORT ? { host: LAN_HOST, port: Number(LAN_PORT) } : undefined;
+const FAKE_UNUSABLE = runtimeList(env.BOSUN_PARTB_FAKE_UNUSABLE);
 const PRE_BINARY = env.BOSUN_PRE_FENCE_BINARY;
 const DOWNGRADE_RUNTIME = runtimeList(env.BOSUN_PARTB_DOWNGRADE_RUNTIME)[0] ?? "codex";
 const TEXT = "Reply with the single word DONE. Do not use any tools and do not change any files.";
@@ -160,6 +162,12 @@ async function openReal(info: Parameters<AdapterFactory>[0], config: AdapterConf
       await hooks?.startup?.();
       if (exited) return q.fail(new Error("Claude Code process exited"));
       const session = q.options.resume ?? q.options.sessionId ?? "sess_gate";
+      if (FAKE_UNUSABLE.includes("claude")) {
+        q.emit(sdk.init(session), sdk.textDelta(0, "x", session),
+          sdk.assistant("msg_gate", [sdk.text("Invalid API key")], { error: "authentication_failed", session }),
+          sdk.result({ subtype: "success", isError: true, text: "Invalid API key", session }));
+        return;
+      }
       q.emit(sdk.init(session), sdk.textDelta(0, "DONE", session),
         sdk.assistant("msg_gate", [sdk.text("DONE")], { session }), sdk.result({ text: "DONE", session }));
     }).fn;
@@ -190,9 +198,12 @@ async function openReal(info: Parameters<AdapterFactory>[0], config: AdapterConf
         if (key === Symbol.asyncIterator) {
           return async function* () {
             for await (const message of target) {
-              const m = message as { type: string; subtype?: string; error?: unknown };
+              const m = message as { type: string; subtype?: string; error?: unknown; is_error?: boolean };
+              // Which kind of error the CLI reported: a name from a closed list, never its text.
+              if (m.type === "assistant" && typeof m.error === "string" && /^[a-z_]{1,40}$/.test(m.error)) seen.events.push(`error:assistant:${m.error}`);
+              else if (m.type === "result" && m.is_error && m.subtype) seen.events.push(`error:result:${m.subtype}`);
               const receipt = m.type === "user" || m.type === "stream_event" || m.type === "assistant" && !m.error ||
-                m.type === "result" && m.subtype === "success" && !(m as { is_error?: boolean }).is_error;
+                m.type === "result" && m.subtype === "success" && !m.is_error;
               seen.events.push(`${receipt ? "receipt" : "sdk"}:${m.type}${m.subtype ? `/${m.subtype}` : ""}`);
               yield message;
             }
@@ -315,6 +326,26 @@ async function deliveryCase(runtime: Runtime, variant: Variant) {
     await adapter?.close().catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * One plain turn per runtime and process, before anything is judged on it: the first delivery case, or one of its own when
+ * a later case is run alone. A runtime that cannot finish it here (not signed in, an account the model is closed to) says
+ * nothing about Bosun, so the case stops at once with that reason instead of waiting for a pause that never comes.
+ */
+const plainTurns = new Map<Runtime, ReturnType<typeof deliveryCase>>();
+const plainTurn = (runtime: Runtime) => {
+  let turn = plainTurns.get(runtime);
+  if (!turn) plainTurns.set(runtime, turn = deliveryCase(runtime, "accepted"));
+  return turn;
+};
+async function usable(runtime: Runtime): Promise<void> {
+  const turn = await plainTurn(runtime);
+  const why = "openRefused" in turn ? "the runtime refused to open" : turn.outcome === "completed" ? undefined : `${turn.failure ?? turn.outcome ?? "no outcome"}`;
+  if (why === undefined) return;
+  line({ case: "unusable", runtime, why });
+  throw new Error(`${runtime} cannot complete a plain turn on this machine (${why}): sign it in or name a model it offers; ` +
+    "this says nothing about the paused-attempt actions");
 }
 
 // ---- two daemons ----
@@ -794,12 +825,14 @@ describe("release gate for the actions at a usage-limit pause", () => {
     describe.skipIf(!host || !RUNTIMES.includes(runtime))(runtime, () => {
       test.skipIf(!local || !CASES.has("delivery"))("a first turn is accepted with a receipt, and no message is recorded before it",
         async () => {
-          const run = await deliveryCase(runtime, "accepted");
+          const run = await plainTurn(runtime);
           expect(run).toMatchObject({ delivery: "accepted", recorded: true, receiptBeforeRecord: true });
+          await usable(runtime);
         }, TURN + 60_000);
 
       test.skipIf(!local || !CASES.has("delivery"))("a model the runtime does not have is refused only on the runtime's proof",
         async () => {
+          await usable(runtime);
           const run = await deliveryCase(runtime, "invalid model");
           if ("openRefused" in run) return; // Refused before anything could be written.
           if (run.delivery === "accepted") expect(run).toMatchObject({ recorded: true, receiptBeforeRecord: true });
@@ -815,6 +848,7 @@ describe("release gate for the actions at a usage-limit pause", () => {
       for (const cancelAt of ["as the continue starts", "after the continue's receipt"] as const) {
         // Antigravity names no account, so Bosun never continues its pause: there is no continue to race.
         test.skipIf(!local || !CASES.has("race") || runtime === "agy")(`a cancel ${cancelAt} never settles before the native end`, async () => {
+          await usable(runtime);
           const run = await raceCase(runtime, cancelAt);
           expect(run.cancelledBeforeNativeEnd).toBe(false);
           if (run.target === "cancelled") {
@@ -833,6 +867,7 @@ describe("release gate for the actions at a usage-limit pause", () => {
         // A subtask runs only on a runtime the daemon admits as one (not Antigravity).
         test.skipIf(!host || !CASES.has("reassign") || !covered || !can(runtime, "subtaskTarget"))(`a reassign ${direction} delivers the carried excerpt and retires the old attempt`,
           async () => {
+            await usable(runtime);
             const run = await reassignCase(runtime, direction);
             expect(run).toMatchObject({ card: "done", attempt: "done", oldAttempt: "cancelled", retirement: false, fenceReleased: true,
               delivered: { matchesExcerpt: true, dropped: 0 } });
