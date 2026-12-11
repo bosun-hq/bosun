@@ -1,5 +1,5 @@
 import type { ThreadMetaView } from "@bosun/identity";
-import type { ReadPosition } from "@bosun/protocol";
+import type { ReadPosition, WorkStatus } from "@bosun/protocol";
 import type { DataEvent, ThreadMetadata } from "./types";
 
 type Entry = {
@@ -11,9 +11,11 @@ type Entry = {
 };
 
 function display(view: ThreadMetaView, ownDevice: string): ThreadMetadata | null {
-  const { title, pinned, archived, readUpTo } = view.fields;
+  const { title, ticket, workStatus, pinned, archived, readUpTo } = view.fields;
   const metadata: ThreadMetadata = {};
   if (typeof title?.value === "string" && title.value.trim()) metadata.title = title.value;
+  if (ticket) metadata.ticket = typeof ticket.value === "string" && ticket.value.trim() ? ticket.value.trim() : null;
+  if (workStatus) metadata.workStatus = workStatus.value as WorkStatus | null;
   if (typeof pinned?.value === "boolean") metadata.pinned = pinned.value;
   if (typeof archived?.value === "boolean") metadata.archived = archived.value;
   // The verifier checks the exact readUpTo schema. This position is for display only.

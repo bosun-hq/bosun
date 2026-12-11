@@ -56,6 +56,17 @@ describe("threads", () => {
     expect(found.length).toBe(THREAD_LIMIT);
     expect(found[0]).toBe("x00");
   });
+
+  test("matches ticket keys and branch names and ranks ticket matches first", () => {
+    const tagged: PaletteThread[] = [
+      thread("a", "Fix auth callback", 100, { ticket: "BOS-412", branch: "feat/bos-412-auth" }),
+      thread("b", "Mention 412 in older notes", 300, { branch: "main" }),
+      thread("c", "Refactor worker", 200, { branch: "feat/worker-split" }),
+    ];
+    expect(ids(matchThreads(state({ query: "BOS-412", threads: tagged })))).toEqual(["a"]);
+    expect(ids(matchThreads(state({ query: "worker-split", threads: tagged })))).toEqual(["c"]);
+    expect(ids(matchThreads(state({ query: "bos", threads: tagged })))).toEqual(["a"]);
+  });
 });
 
 describe("commands", () => {

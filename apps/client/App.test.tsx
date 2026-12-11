@@ -76,6 +76,7 @@ test("sidebar tree: waiting items, projects, nested subtasks, offline and import
   expect(app.shows("id:thread:t-berth")).toBe(true);
   // Imported history (T3, Claude Code, Codex) sits in its project's group beside the ordinary
   // threads, marked with its source and original time. There is no section of its own.
+  if (app.shows("id:group-more:pay-gateway@mac-mini")) await app.press("id:group-more:pay-gateway@mac-mini");
   for (const id of ["t-pay", "t-long", "t-imp-retry", "t-imp-claude"]) expect(app.shows(`id:thread:${id}`)).toBe(true);
   expect(app.shows("id:thread:t-imp-retry >> text:/T3 · \\d/")).toBe(true);
   expect(app.shows("id:thread:t-imp-claude >> text:/Claude · \\d/")).toBe(true);

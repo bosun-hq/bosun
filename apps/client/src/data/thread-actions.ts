@@ -6,12 +6,18 @@
 // Archiving is reversible and needs no confirmation. Deletion is the signed `thread_delete` command (§5.2.4, #731); its
 // entry is drawn only for a thread whose writer machine advertises `threadDeletion: true` in its signed inventory.
 
-export type ThreadMenuEntryId = "rename" | "pin" | "unpin" | "archive" | "unarchive" | "delete";
+import type { WorkStatus } from "@bosun/protocol";
+import type { TaskStatus } from "./sidebar-tasks";
+
+export type ThreadMenuEntryId = "rename" | "status_todo" | "status_review" | "status_clear" | "pin" | "unpin" | "archive" | "unarchive" | "delete";
 
 export type ThreadMenuEntry = { id: ThreadMenuEntryId; label: string; danger?: true; disabled?: true };
 
 export const threadMenuLabels: Record<ThreadMenuEntryId, string> = {
   rename: "重命名",
+  status_todo: "标记为待做",
+  status_review: "标记为待验收",
+  status_clear: "恢复默认状态",
   pin: "置顶",
   unpin: "取消置顶",
   archive: "归档",
@@ -28,10 +34,16 @@ export function threadMenuEntries(input: {
   /** Rename and pin are the same kind of signed edit as archive; a thread that cannot take one (imported history for a
    * title, a revoked writer, a read-only source) leaves them out. Absent means not offered. */
   pinned?: boolean; canPin?: boolean; canRename?: boolean;
+  canWorkStatus?: boolean; workStatus?: WorkStatus | null; taskStatus?: TaskStatus;
 }): ThreadMenuEntry[] {
   const entries: ThreadMenuEntry[] = [];
   const edit = (entry: ThreadMenuEntry): ThreadMenuEntry => input.connected ? entry : { ...entry, disabled: true };
   if (input.canRename) entries.push(edit({ id: "rename", label: threadMenuLabels.rename }));
+  if (input.canWorkStatus && !input.archived) {
+    if (input.taskStatus !== "todo" && input.workStatus !== "todo") entries.push(edit({ id: "status_todo", label: threadMenuLabels.status_todo }));
+    if (input.taskStatus !== "review" && input.workStatus !== "review") entries.push(edit({ id: "status_review", label: threadMenuLabels.status_review }));
+    if (input.workStatus != null || input.taskStatus === "review") entries.push(edit({ id: "status_clear", label: threadMenuLabels.status_clear }));
+  }
   if (input.canPin) entries.push(edit(input.pinned ? { id: "unpin", label: threadMenuLabels.unpin } : { id: "pin", label: threadMenuLabels.pin }));
   if (input.canArchive) {
     const entry: ThreadMenuEntry = input.archived ? { id: "unarchive", label: threadMenuLabels.unarchive } : { id: "archive", label: threadMenuLabels.archive };

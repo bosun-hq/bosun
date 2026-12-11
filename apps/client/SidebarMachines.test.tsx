@@ -183,7 +183,7 @@ test("a very long project name is cut only by the sidebar width, whatever the ma
   const app = await start("long");
   await app.waitFor("id:group:platform-web@lab");
   const at = await measure(app);
-  const keys = ["payments-gateway-callback-signature-verification-service@mac-mini", "payments-gateway-callback-signature-verification-service@qa", "platform-web@lab"];
+  const keys = ["project:payments-gateway-callback-signature-verification-service", "platform-web@lab"];
   for (const key of keys) {
     const { header, name, machine } = at(key);
     expect(name.width).toBe(header.width - GUTTER);
@@ -195,16 +195,18 @@ test("a very long project name is cut only by the sidebar width, whatever the ma
   expect(app.shows("id:group-machine:platform-web@lab >> text:Build lab workstation in the second floor server room")).toBe(true);
 });
 
-test("one project on two machines is one group per machine, each with its own machine line", async () => {
+test("one project on two machines merges into one project group with both machines on its line and machine per row", async () => {
   const app = await start("twins");
-  await app.waitFor("id:group:pay-gateway@dev-vm");
-  expect(app.shows("id:group:pay-gateway@mac-mini")).toBe(true);
-  expect(app.shows("id:group-machine:pay-gateway@mac-mini >> text:Mac mini")).toBe(true);
-  expect(app.shows("id:group-machine:pay-gateway@dev-vm >> text:dev-vm")).toBe(true);
-  // Their threads stay under their own group.
+  await app.waitFor("id:group:project:pay-gateway");
+  expect(app.shows("id:group:pay-gateway@mac-mini")).toBe(false);
+  expect(app.shows("id:group:pay-gateway@dev-vm")).toBe(false);
+  expect(app.shows("id:group-machine:project:pay-gateway >> text:/Mac mini.*dev-vm|dev-vm.*Mac mini/")).toBe(true);
+  // Their threads stay under the single consolidated group and show their machine on the row.
+  expect(app.shows("id:thread:t-pay")).toBe(true);
   expect(app.shows("id:thread:t-sync")).toBe(true);
+  expect(app.shows("id:thread:t-sync >> text:dev-vm")).toBe(true);
   const at = await measure(app);
-  expect(at("pay-gateway@mac-mini").name.width).toBe(at("pay-gateway@dev-vm").name.width);
+  expect(at("project:pay-gateway").name.width).toBe(at("berth@mac-mini").name.width);
 });
 
 test("unknown presence is neither online nor offline; a machine the inventory lacks is 另一台机器, never its id", async () => {

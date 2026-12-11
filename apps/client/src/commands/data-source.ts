@@ -833,6 +833,8 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   get setThreadArchived() { return this.source.setThreadArchived; }
   get setThreadPinned() { return this.source.setThreadPinned; }
   get setThreadTitle() { return this.source.setThreadTitle; }
+  get setThreadTicket() { return this.source.setThreadTicket; }
+  get setThreadWorkStatus() { return this.source.setThreadWorkStatus; }
   get setThreadReadUpTo() { return this.source.setThreadReadUpTo; }
   get accountThreadDeletion() { return this.source.accountThreadDeletion; }
 

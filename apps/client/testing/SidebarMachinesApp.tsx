@@ -16,6 +16,8 @@ import { AppShell } from "../src/AppShell";
 import type { DataEvent, Machine, ThreadIndexEntry } from "../src/data/types";
 import type { Project, ProjectSource } from "../src/data/projects";
 import { createStore } from "../src/store";
+import { buildSidebarGroups } from "../src/data/sidebar-tasks";
+import { topLevelThreads } from "../src/data/thread-tree";
 import { frameOf } from "../src/ui/measure";
 import { FakeDataSource } from "./fixtures/fake";
 
@@ -137,11 +139,18 @@ mount(() => {
   const out = signal("");
   const measure = async () => {
     const rows = (testID: string) => [`sidebar-row:${testID}`, `sidebar-row-tile:${testID}`];
+    const groups = buildSidebarGroups({
+      threads: topLevelThreads(store.threads().filter((t) => !t.archived && !t.relationshipHeader?.codexChild)),
+      registered,
+      machines: store.machines(),
+      machineLabel: store.machineLabel,
+      statusOf: store.taskStatusOf,
+      filter: store.sidebarFilter(),
+      expandedGroups: store.expandedGroups(),
+    });
     const names = [
-      ...store.projects().flatMap(g => [`sidebar-group:${g.key}`, `sidebar-group-chevron:${g.key}`, `sidebar-group-name:${g.key}`, `sidebar-group-machine:${g.key}`,
-        ...g.threads.flatMap(t => [...rows(`thread:${t.id}`), ...t.subtasks.flatMap(st => rows(`subtask-row:${st.id}`))])]),
-      // A registered project without a thread is a group of the sidebar too: its key is `<name>@<machine>`.
-      ...registered.flatMap(p => [`sidebar-group:${p.name}@${p.machineId}`, `sidebar-group-chevron:${p.name}@${p.machineId}`, `sidebar-group-name:${p.name}@${p.machineId}`, `sidebar-group-machine:${p.name}@${p.machineId}`]),
+      ...groups.flatMap(g => [`sidebar-group:${g.key}`, `sidebar-group-chevron:${g.key}`, `sidebar-group-name:${g.key}`, `sidebar-group-machine:${g.key}`,
+        ...g.visibleThreads.flatMap(t => [...rows(`thread:${t.id}`), ...t.subtasks.flatMap(st => rows(`subtask-row:${st.id}`))])]),
       ...store.waiting().flatMap(a => rows(`attention:${a.key}`)),
       "hover-card", "hover-card:title", "hover-card:project", "hover-card:machine", "hover-card:branch", "hover-card:model", "hover-card:counts",
     ];

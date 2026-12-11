@@ -35,8 +35,8 @@ export { preparePatchSource } from "./diff-source.ts";
 export { isPrCommit, isPrDiffTarget, parsePrDiff, PR_DIFF_BYTES, prDiffStats, prDiffFilePatches, type PrDiff, type PrDiffTarget } from "./pr-diff.ts";
 export { matchesLimitResume, onInconclusiveLimitProbe, recoverLimitContinue, type ConfirmedLimitTurn, type LimitContinueIntent } from "./limit.ts";
 export {
-  authenticateMeta, buildMeta, META_FUTURE_MS, parseMetaBody, parseMetaEnvelope,
-  type DraftAttachment, type DraftReference, type MetaDraft, type MetaUpdate, type ReadPosition,
+  authenticateMeta, buildMeta, isWorkStatus, META_FUTURE_MS, parseMetaBody, parseMetaEnvelope, TICKET_MAX, WORK_STATUSES,
+  type DraftAttachment, type DraftReference, type MetaDraft, type MetaUpdate, type ReadPosition, type WorkStatus,
 } from "./meta.ts";
 export { isRelayLoopback, relayAuthDigest, relayAuthResponse, type RelayAuthMode, type RelayChallenge } from "./relay-auth.ts";
 
