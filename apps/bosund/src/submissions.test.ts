@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { LIMIT_ITEM, type TaskState } from "@bosun/protocol";
 import { LOCAL_STATE_VERSION, SqliteEventLog } from "./eventlog.ts";
 import { presentFences } from "./local-fences.ts";
-import { bootId } from "./process-proof.ts";
+import { bootId, evaluate, HOST_PROOF } from "./process-proof.ts";
 import { DaemonStore } from "./store.ts";
 import { submissionFence } from "./submissions.ts";
 import { SubtaskJournal, type TargetAttempt } from "./subtasks/journal.ts";
@@ -247,7 +247,7 @@ test.skipIf(!PRE_FENCE_BINARY)("downgrade, overwrite and delete, re-upgrade arou
   const reopen = () => new DaemonStore(new SqliteEventLog(file));
   const status = async () => {
     const child = Bun.spawn([PRE_FENCE_BINARY!, "status", "--json"],
-      { env: { ...process.env, BOSUN_HOME: home, NODE_ENV: "" }, stdout: "pipe", stderr: "pipe" });
+      { env: { PATH: process.env.PATH!, HOME: home, BOSUN_HOME: home, NODE_ENV: "" }, stdout: "pipe", stderr: "pipe" });
     return { code: await child.exited, err: await new Response(child.stderr).text() };
   };
 
@@ -290,4 +290,18 @@ test.skipIf(!PRE_FENCE_BINARY)("downgrade, overwrite and delete, re-upgrade arou
   expect(journal.acks()).toEqual([]);
   store.close();
   expect((await status()).code).not.toBe(0);
+
+  store = reopen();
+  const obligations = store.submissions.open({ attempt: "tsk_1.a1" });
+  store.atomic(() => {
+    for (const obligation of obligations) {
+      const proof = evaluate(obligation, false, { ...HOST_PROOF, bootId: () => "fixture-reboot" });
+      expect(proof).toBe("rebooted");
+      store.submissions.settle(obligation.run, proof!, 3);
+      store.submissions.close(obligation.run, 3);
+    }
+  });
+  expect(new SubtaskJournal(store.log.db).acks()).toHaveLength(1);
+  store.close();
+  expect((await status()).code).toBe(0);
 }, 60_000);

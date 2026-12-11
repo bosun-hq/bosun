@@ -4,6 +4,8 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { THREAD_DELETE, type ThreadDeleteCommand } from "@bosun/identity";
 import { commandDigest } from "@bosun/protocol";
+import { ClaudeAdapter } from "./adapters/claude/adapter.ts";
+import { fakeQueryFn, sdk } from "./adapters/claude/fake-query.ts";
 import { until } from "./testing/e2e.ts";
 import { ThreadDeletionWriter } from "./thread-deletion.ts";
 import { pausedChild, type PausedChild } from "./testing/stop-proof.ts";
@@ -229,6 +231,60 @@ test("the stop holds while a follow-up of the attempt is being dispatched, and a
   runtime.writer.write(followup());
   await periods(() => !t.target.bosund.subtasks.journal.stopRequested(t.attempt));
   await cancelled();
+});
+
+test("Claude's rate-limit rejection without a result leaves an accepted submission open", async () => {
+  const account = "acct_fixture";
+  let starts = 0;
+  t = await pausedChild({
+    runtime: "claude",
+    openAdapter: async (_info, config) => {
+      const { fn } = fakeQueryFn(async q => {
+        const continuing = starts++ > 0;
+        // Only the local launcher runs. The fake SDK supplies every message.
+        const receiver = continuing ? q.options.spawnClaudeCodeProcess!({
+          command: "/bin/sleep", args: ["5"], cwd: config.cwd, env: {}, signal: new AbortController().signal,
+        }) : undefined;
+        try {
+          await q.nextInput();
+          q.emit(sdk.rateLimit("rejected", Math.floor(config.now!() / 1000) + 3600));
+          if (!continuing) q.emit(sdk.result({ isError: true }));
+        } finally {
+          receiver?.kill("SIGTERM");
+        }
+      });
+      const adapter = new ClaudeAdapter({ ...config, account, query: fn, resume: "sess_1" });
+      return Object.assign(adapter, { checkLimit: async () => ({ account, quota: { state: "available" as const } }) });
+    },
+  });
+  expect(await t.resume()).toMatchObject({ outcome: "accepted" });
+  await until(() => t.limit().run !== t.pauseRun && t.limit().status === "waiting", 3000, "second Claude pause");
+  expect(rows()).toMatchObject([{ delivery: "accepted", settled: null, closed_at: null }]);
+  await t.cancel();
+  expect(await t.held()).toBe(true);
+  await reboot();
+  await cancelled();
+});
+
+test("an unknown queued follow-up keeps the cancel held after a verified reboot", async () => {
+  t = await pausedChild();
+  t.child.next = "unknown";
+  expect(await t.resume()).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  const runtime = t.target.bosund.threads.get(t.childThread)!;
+  runtime.writer.write({
+    item: "itm_followup", kind: "user_message", status: "pending", ts: t.clock.now(),
+    data: { text: "later", origin: "agent", from: t.thread, delivery: "queue", queue: { position: 1 },
+      clientTaskAttempt: t.attempt, dispatch: { state: "unknown" } },
+  });
+  await t.cancel();
+  expect(await t.held()).toBe(true);
+  t.child.boot = "boot-2";
+  await periods(() => rows().some(row => row.settled === "rebooted"));
+  expect(await t.held()).toBe(true);
+  expect(t.target.bosund.subtasks.journal.stopRequested(t.attempt)).toBe(true);
+  expect(t.target.store.item(t.childThread, "itm_followup")).toMatchObject({
+    status: "pending", data: { dispatch: { state: "unknown" } },
+  });
 });
 
 test("a missing worktree settles through the owner, closes no row and keeps the acknowledgement held", async () => {

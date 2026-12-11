@@ -200,6 +200,29 @@ describe.each(OLDER)("rolled back to %s", (_name, build) => {
     });
   }, 30_000);
 
+  test("an orphaned fork intent is removed on re-upgrade and cannot answer a fenced replay", async () => {
+    const command = h.fork(source, anchor);
+    expect(await h.fx.client.call(command)).toMatchObject({ outcome: "accepted" });
+    await h.fx.follow(command.thread);
+    await send(command.thread, "settle the fork seed");
+    await until(() => !h.daemon.store.forkSeed(command.thread), "receipt");
+    await older(build, async () => {
+      const db = h.daemon.store.log.db;
+      expect(h.daemon.store.forkIntent(command.thread)).toBeDefined();
+      // The older release can remove the thread but knows nothing about its fork intent.
+      db.query("DELETE FROM thread_state WHERE thread = ?").run(command.thread);
+      expect(h.daemon.store.forkIntent(command.thread)).toBeDefined();
+    });
+    expect(h.daemon.store.forkIntent(command.thread)).toBeUndefined();
+    const fenced = h.daemon.store.deletionFenced.bind(h.daemon.store);
+    const fence = spyOn(h.daemon.store, "deletionFenced").mockImplementation(id => id === command.thread || fenced(id));
+    try {
+      expect(await h.fx.client.call(command)).toMatchObject({ outcome: "rejected", reason: "thread_exists" });
+    } finally {
+      fence.mockRestore();
+    }
+  }, 30_000);
+
   test("after permanent deletion: deletion recovery and workspace cleanup", async () => {
     const thread = await fork();
     expect(state().names).toEqual(["thread_fork_seed"]);
