@@ -85,8 +85,8 @@ export function Bullets(props: { lines: (string | undefined)[] }) {
 }
 
 /** `.btn-danger`: the destructive confirmation pill. */
-export function DangerButton(props: { id: string; label: string; text?: string; busy?: boolean; onPress: () => void }) {
-  return <View ref={measured(`desk:danger:${props.id}`)} testID={props.id} role="button" accessibilityLabel={props.label} onPress={props.onPress}
+export function DangerButton(props: { id: string; label: string; text?: string; busy?: boolean; disabled?: boolean; onPress: () => void }) {
+  return <View ref={measured(`desk:danger:${props.id}`)} testID={props.id} role="button" accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress}
     class="h-8 min-w-0 max-w-full shrink items-center justify-center rounded-full bg-danger-bg px-3.5" classList={{ "opacity-40": !!props.busy }}>
     <Text class="min-w-0 max-w-full truncate text-sm font-medium text-danger">{props.text ?? props.label}</Text>
   </View>;

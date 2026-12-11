@@ -7,7 +7,7 @@ import type { Project } from "../src/data/projects";
 import type { Machine } from "../src/data/types";
 import { FirstRun, healthyMachine } from "./firstRun";
 
-const scratch: Machine = { ...healthyMachine, scratchThreads: true };
+const scratch: Machine = { ...healthyMachine, scratchThreads: true, ...(host.params.worktree && { worktreeWorkspace: true }) };
 if (host.params.dsh) {
   scratch.runtimes = [...(scratch.runtimes ?? []), {
     id: "dsh", version: "fixture", login: "logged_in", accountCount: 1, limits: [],
@@ -21,5 +21,5 @@ const projects: Project[] = host.params.projects
   : [];
 
 const change = host.params.change;
-mount(() => <FirstRun machines={machines} projects={projects} refuse={!!host.params.refuse}
+mount(() => <FirstRun sharers={!!host.params.sharers} machines={machines} projects={projects} refuse={!!host.params.refuse}
   {...((change === "project" || change === "machine" || change === "runtime") && { profileChange: change })} />);

@@ -33,12 +33,13 @@ test("a subtask's worktree, the checkout with sharers, and a scratch directory",
   expect(checkout.shows("id:workspace-chip >> text:+2")).toBe(true);
   const scratch = await start({ kind: "scratch" });
   await scratch.waitFor("id:workspace-chip >> text:临时目录");
+  expect(scratch.count("id:composer-project")).toBe(0);
 });
 
 test("the popover lists the synced sharers, running first, and opens one", async () => {
   const app = await start({ kind: "checkout", sharers: "3" });
   await openChip(app);
-  expect(app.shows("id:workspace-sharers >> text:已同步的线程中，另有 2 个使用此目录")).toBe(true);
+  await app.waitFor("text:本机已同步的线程中，另有 2 个使用此目录");
   // The checkout has no item: no state and no actions.
   expect(app.count("id:workspace-state")).toBe(0);
   expect(app.count("id:workspace-action:pin")).toBe(0);
@@ -48,7 +49,7 @@ test("pin and unpin send the exact action to the thread's writer", async () => {
   const app = await start();
   await openChip(app);
   await app.press("id:workspace-action:pin");
-  await app.waitFor("id:workspace-message >> text:已固定，不会自动清理");
+  await app.waitFor("text:已固定，不会自动清理");
   expect(sent(app)).toEqual(['action:mac-mini:{"action":"pin","workspace":"t-pay"}']);
   await app.waitFor("id:workspace-action:unpin");
   await app.press("id:workspace-action:unpin");
@@ -64,7 +65,7 @@ test("立即清理 asks first; accepted but kept reads 已检查，未清理 wit
   expect(sent(app)).toEqual([]);
   await app.press("id:workspace-clean-confirm-button");
   await app.waitFor('text:action:mac-mini:{"action":"clean_now","workspace":"t-pay"}');
-  await app.waitFor("id:workspace-message >> text:已检查，未清理：分支尚未合并");
+  await app.waitFor("text:已检查，未清理：分支尚未合并");
 });
 
 test("立即清理 that removes the worktree reads 已清理 with what it freed", async () => {
@@ -82,11 +83,11 @@ test("a refusal reads its reason", async () => {
   expect(app.shows("id:workspace-blocker:stash")).toBe(true);
   await app.press("id:workspace-action:clean_now");
   await app.press("id:workspace-clean-confirm-button");
-  await app.waitFor("id:workspace-message >> text:不能清理：有未提交的改动、有 stash");
+  await app.waitFor("text:不能清理：有未提交的改动、有 stash");
   const busy = await start({ answer: "busy" });
   await openChip(busy);
   await busy.press("id:workspace-action:pin");
-  await busy.waitFor("id:workspace-message >> text:线程正在运行或工作树正被使用");
+  await busy.waitFor("text:线程正在运行或工作树正被使用");
 });
 
 test("丢弃… shows what is thrown away and sends the bind it was confirmed against", async () => {
@@ -95,7 +96,7 @@ test("丢弃… shows what is thrown away and sends the bind it was confirmed ag
   await app.press("id:workspace-action:discard");
   await app.waitFor("id:workspace-discard-confirm");
   expect(app.texts()).toContain("丢弃 89abcde 上的 3 个已修改文件和 1 个未跟踪文件。未合并的分支会保留。");
-  expect(app.shows("id:workspace-discard-validity >> text:2 分钟内有效")).toBe(true);
+  expect(app.shows("text:2 分钟内有效")).toBe(true);
   await app.press("id:workspace-discard-confirm-button");
   await app.waitFor(`text:action:mac-mini:{"action":"discard","workspace":"t-pay","discardBind":"${"A".repeat(43)}"}`);
   await app.waitFor("text:已丢弃并清理");
@@ -105,8 +106,8 @@ test("the discard confirmation disables at expiry and sends nothing", async () =
   const app = await start({ state: "eligible", discard: "1500" });
   await openChip(app);
   await app.press("id:workspace-action:discard");
-  await app.waitFor("id:workspace-discard-validity >> text:等待机器刷新", { timeout: 5000 });
-  await app.press("id:workspace-discard-confirm-button");
+  await app.waitFor("text:等待机器刷新", { timeout: 5000 });
+  expect(app.enabled("id:workspace-discard-confirm-button")).toBe(false);
   expect(sent(app)).toEqual([]);
 });
 

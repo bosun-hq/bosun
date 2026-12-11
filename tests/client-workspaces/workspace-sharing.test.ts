@@ -125,10 +125,10 @@ describe("index", () => {
 describe("copy", () => {
   test("the 主目录 label and the running warning", () => {
     expect(sharedLabel(0)).toBe("主目录");
-    expect(sharedLabel(2)).toBe("主目录 · 另有 2 个已同步线程");
+    expect(sharedLabel(2)).toBe("主目录 · 另有 2 个本机已同步线程");
     expect(sharersLine(0)).toBeNull();
-    expect(sharersLine(3)).toBe("已同步的线程中，另有 3 个使用此目录");
+    expect(sharersLine(3)).toBe("本机已同步的线程中，另有 3 个使用此目录");
     expect(runningWarning(0)).toBeNull();
-    expect(runningWarning(1)).toBe("已同步的线程中有 1 个正在主目录运行，可能互相改动文件");
+    expect(runningWarning(1)).toBe("本机已同步的线程中有 1 个正在主目录运行，可能互相改动文件");
   });
 });

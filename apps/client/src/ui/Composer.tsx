@@ -562,10 +562,12 @@ export function Composer(props: {
         <If when={settings().device.showExecutionLocation ? location() : null}>
           {(l) => (
             <>
-              <View testID="composer-project" class="min-w-0 max-w-full shrink flex-row items-center gap-1.5" tooltip={l().path || undefined}>
-                <View class="shrink-0"><Icon name="folder" size={13} color={ink.description} /></View>
-                <Text class="min-w-0 shrink truncate text-xs text-description">{l().project}</Text>
-              </View>
+              <If when={chipOf(s, s.summary())?.kind !== "scratch"}>
+                <View testID="composer-project" class="min-w-0 max-w-full shrink flex-row items-center gap-1.5" tooltip={l().path || undefined}>
+                  <View class="shrink-0"><Icon name="folder" size={13} color={ink.description} /></View>
+                  <Text class="min-w-0 shrink truncate text-xs text-description">{l().project}</Text>
+                </View>
+              </If>
               {/* Where the thread works: its worktree, the checkout or a scratch directory, with state and actions. A thread
                   whose directory is not known keeps the plain branch label. */}
               <If when={!!chipOf(s, s.summary())} else={

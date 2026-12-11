@@ -12,10 +12,10 @@ export type PresenceWorkspace = { branch: string; sharers: number };
 /** `⎇ bosun/thr_…`, plus `+N` when shared; "" without a branch. */
 export function workspaceSuffix(workspace: PresenceWorkspace | null | undefined): string {
   if (!workspace?.branch) return "";
-  return [`⎇ ${workspace.branch}`, workspace.sharers > 0 ? `+${workspace.sharers}` : ""].filter(Boolean).join(" · ");
+  return [`⎇ ${workspace.branch}`, workspace.sharers > 0 ? `+${workspace.sharers} 本机已同步` : ""].filter(Boolean).join(" · ");
 }
 
-/** "Mac mini · pay-gateway · ⎇ main · +2" with the machine's dot; a machine the account has not heard of is called 另一台机器 and
+/** "Mac mini · pay-gateway · ⎇ main · +2 本机已同步" with the machine's dot; a machine the account has not heard of is called 另一台机器 and
  * counts as offline. */
 export function presence(machine: Pick<Machine, "name" | "online"> | null | undefined, machineId: string, project: string,
   workspace?: PresenceWorkspace | null): Presence {

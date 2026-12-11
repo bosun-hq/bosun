@@ -19,6 +19,6 @@ test("the workspace suffix: the branch, plus +N when other synced threads share 
   expect(workspaceSuffix({ branch: "", sharers: 2 })).toBe("");
   expect(workspaceSuffix({ branch: "bosun/thr_1", sharers: 0 })).toBe("⎇ bosun/thr_1");
   expect(presence({ name: "Mac mini", online: true }, "m", "pay-gateway", { branch: "main", sharers: 2 })).toEqual({
-    text: "Mac mini · pay-gateway · ⎇ main · +2", machine: "Mac mini", project: "pay-gateway", workspace: "⎇ main · +2", online: true,
+    text: "Mac mini · pay-gateway · ⎇ main · +2 本机已同步", machine: "Mac mini", project: "pay-gateway", workspace: "⎇ main · +2 本机已同步", online: true,
   });
 });

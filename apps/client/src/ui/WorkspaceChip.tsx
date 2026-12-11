@@ -42,9 +42,9 @@ export function WorkspaceChip(props: { store: Store }) {
     <If when={chip()}>
       {(c) => (
         <>
-          <Popover open={open()} onOpenChange={({ open: next }) => open.set(next)} placement="top" align="start"
+          <Popover open={open()} onOpenChange={({ open: next }) => { if (!actions.confirming()) open.set(next); }} placement="top" align="start"
             trigger={
-              <View testID="workspace-chip" role="button" accessibilityLabel={`工作区：${c().text}${chipBadges(c()).length ? `，${chipBadges(c()).join("，")}` : ""}`}
+              <View testID="workspace-chip" role="button" accessibilityLabel={[`工作区：${c().text}`, ...chipBadges(c()), sharersLine(c().sharers)].filter(Boolean).join("，")}
                 tooltip={c().sharers > 0 ? SHARING_LIMITS : undefined}
                 class="min-w-0 max-w-full shrink flex-row items-center gap-1.5 rounded-full px-1 hover:bg-fill-weak active:bg-fill">
                 <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
@@ -177,7 +177,7 @@ export function WorkspaceConfirmDialogs(props: { actions: WorkspaceActions }) {
                 <View class="mt-1.5 flex-row items-center justify-end gap-2">
                   <Button testID="workspace-discard-cancel" label="取消" variant="tertiary" onPress={a.cancel} />
                   <DangerButton id="workspace-discard-confirm-button" label="丢弃" text={validity().expired ? "等待机器刷新" : "丢弃"}
-                    busy={validity().expired} onPress={() => { if (!validity().expired) a.confirm(now()); }} />
+                    busy={validity().expired} disabled={validity().expired} onPress={() => { if (!validity().expired) a.confirm(now()); }} />
                 </View>
               </Modal>
             );

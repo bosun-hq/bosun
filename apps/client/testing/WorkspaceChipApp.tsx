@@ -72,7 +72,7 @@ mount(() => {
   const internals = fake as unknown as { get(id: string): { summary: ThreadSummary }; setSummary(t: { summary: ThreadSummary }, patch: Partial<ThreadSummary>): void };
   const republish = (action: WorkspaceAction) => {
     const thread = internals.get("t-pay");
-    const current = thread.summary.workspace;
+    const current = thread.summary.workspace ?? item();
     if (!current) return;
     let next: WorkspaceView = current;
     if (action.action === "pin" || action.action === "unpin") next = { ...current, pinned: action.action === "pin", cleanAt: null };

@@ -74,17 +74,17 @@ export function runningSharers<T extends Pick<Shareable, "badge">>(list: readonl
 /** What the tooltip says about the count's limits. */
 export const SHARING_LIMITS = "只统计这台设备已同步、能确定所在目录的线程；同一目录登记为多个项目时分开计算";
 
-/** `主目录 · 另有 N 个已同步线程`, or just 主目录 when no synced thread uses it. */
+/** `主目录 · 另有 N 个本机已同步线程`, or just 主目录 when no synced thread uses it. */
 export function sharedLabel(count: number): string {
-  return count > 0 ? `主目录 · 另有 ${count} 个已同步线程` : "主目录";
+  return count > 0 ? `主目录 · 另有 ${count} 个本机已同步线程` : "主目录";
 }
 
 /** The chip's line: how many other synced threads use this directory. */
 export function sharersLine(count: number): string | null {
-  return count > 0 ? `已同步的线程中，另有 ${count} 个使用此目录` : null;
+  return count > 0 ? `本机已同步的线程中，另有 ${count} 个使用此目录` : null;
 }
 
 /** The warning under the choice when some sharers are running; null otherwise. Information only: sending is never blocked. */
 export function runningWarning(running: number): string | null {
-  return running > 0 ? `已同步的线程中有 ${running} 个正在主目录运行，可能互相改动文件` : null;
+  return running > 0 ? `本机已同步的线程中有 ${running} 个正在主目录运行，可能互相改动文件` : null;
 }

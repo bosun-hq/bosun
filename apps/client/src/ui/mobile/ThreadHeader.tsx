@@ -31,14 +31,16 @@ export function ThreadHeader(props: {
         <Text ref={measured("header:title")} class="max-w-full min-w-0 shrink truncate text-[17px] font-semibold leading-[22px] text-title">{props.title}</Text>
         <If when={props.presence}>
           {(line) => (
-            // One text for machine and project: the end gives way first, so the project is cut before the machine is.
+            // Keep the workspace suffix readable as the machine and project run out of room.
             <View accessible ref={measured("header:presence")} testID="thread-presence" accessibilityLabel={line().text} class="max-w-full min-w-0 flex-row items-center gap-1">
               <View ref={measured("header:dot")} class="shrink-0"><Dot color={line().online ? "bg-success" : "bg-fill-strong"} size={6} /></View>
               <Text ref={measured("header:presence-text")} class="min-w-0 shrink truncate text-xs leading-4 text-description">
                 <Text>{line().machine}</Text>
                 <Text>{line().project ? ` · ${line().project}` : ""}</Text>
-                <Text>{line().workspace ? ` · ${line().workspace}` : ""}</Text>
               </Text>
+              <If when={line().workspace}>
+                {(workspace) => <Text class="max-w-[65%] min-w-0 shrink-0 truncate text-xs leading-4 text-description">{`· ${workspace()}`}</Text>}
+              </If>
             </View>
           )}
         </If>

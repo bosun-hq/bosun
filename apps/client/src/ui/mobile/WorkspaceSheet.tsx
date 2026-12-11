@@ -27,11 +27,11 @@ export function WorkspaceStrip(props: { store: Store; onOpen: () => void }) {
   return (
     <If when={chipOf(s, s.summary())}>
       {(chip) => (
-        <View ref={touch("workspace-strip")} role="button" testID="workspace-strip" accessibilityLabel={`工作区：${stripText(chip())}`}
+        <View ref={touch("workspace-strip")} role="button" testID="workspace-strip" accessibilityLabel={`工作区：${[stripText(chip()), sharersLine(chip().sharers)].filter(Boolean).join("，")}`}
           onPress={props.onOpen} class="mx-5 mb-2 flex-row items-center gap-2 rounded-xl bg-fill-weak px-3 active:bg-fill" style={{ minHeight: TOUCH }}>
           <View class="shrink-0"><Icon name="branch" size={14} color={token("subtitle")} /></View>
           <Text class="min-w-0 flex-1 truncate text-[15px] text-title">{stripText(chip())}</Text>
-          <If when={chip().sharers > 0}><Text class="shrink-0 text-[13px] text-description">{`+${chip().sharers}`}</Text></If>
+          <If when={chip().sharers > 0}><Text class="shrink-0 text-[13px] text-description">{`+${chip().sharers} 本机已同步`}</Text></If>
           <View class="shrink-0"><Icon name="chevronRight" size={14} color={token("helper")} /></View>
         </View>
       )}

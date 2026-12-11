@@ -26,7 +26,7 @@ test("the presence line ends with the branch, and +N when synced threads share t
   await owned.waitFor("id:thread-presence");
   expect(owned.shows("label:/⎇ bosun\\/t-pay$/")).toBe(true);
   const checkout = await thread({ kind: "checkout", sharers: "3" });
-  await checkout.waitFor("label:/⎇ main · \\+2$/");
+  await checkout.waitFor("label:/⎇ main · \\+2 本机已同步$/");
 });
 
 test("the strip in 文件 names the workspace and opens the 工作区 sheet", async () => {
@@ -37,14 +37,14 @@ test("the strip in 文件 names the workspace and opens the 工作区 sheet", as
   await app.press("id:workspace-strip");
   await app.waitFor("id:workspace-sheet");
   expect(app.shows("id:workspace-sheet-blocker:changes")).toBe(true);
-  expect(app.shows("id:workspace-sheet-facts >> text:/占用 2 MB/")).toBe(true);
+  expect(app.shows("text:/占用 2 MB/")).toBe(true);
 });
 
 test("actions are full-width rows and send the exact action", async () => {
   const app = await thread();
   await openSheet(app);
   await app.press("id:workspace-sheet-action:pin");
-  await app.waitFor("id:workspace-sheet-message >> text:已固定，不会自动清理");
+  await app.waitFor("text:已固定，不会自动清理");
   expect(sent(app)).toEqual(['action:mac-mini:{"action":"pin","workspace":"t-pay"}']);
 });
 
@@ -54,9 +54,13 @@ test("立即清理 confirms in a card sheet; accepted but kept reads 已检查�
   await app.press("id:workspace-sheet-action:clean_now");
   await app.waitFor("id:workspace-clean-sheet");
   expect(sent(app)).toEqual([]);
+  await app.press("id:workspace-clean-sheet >> id:choice:cancel");
+  await app.waitFor("id:workspace-sheet");
+  expect(sent(app)).toEqual([]);
+  await app.press("id:workspace-sheet-action:clean_now");
   await app.press("id:workspace-clean-sheet >> id:choice:confirm");
   await app.waitFor('text:action:mac-mini:{"action":"clean_now","workspace":"t-pay"}');
-  await app.waitFor("id:workspace-sheet-message >> text:已检查，未清理：分支尚未合并");
+  await app.waitFor("text:已检查，未清理：分支尚未合并");
 });
 
 test("丢弃… confirms with what is thrown away and disables at expiry", async () => {
@@ -75,6 +79,13 @@ const newThread = async (params: Record<string, string> = {}): Promise<App> => {
   await app.waitFor("id:new-thread");
   await app.press("id:new-thread");
   await app.waitFor("id:new-thread-screen");
+  if (params.workspace) {
+    await app.waitUntil(() => app.shows("id:new-thread-pick") || app.shows("id:new-thread-project"));
+    await app.press(app.shows("id:new-thread-pick") ? "id:new-thread-pick" : "id:new-thread-project");
+    await app.waitFor("id:project:mac-mini/prj_pay-gateway");
+    await app.press("id:project:mac-mini/prj_pay-gateway");
+    await app.waitFor("id:new-thread-workspace");
+  }
   return app;
 };
 const created = (app: App): Record<string, unknown> => {
