@@ -555,6 +555,14 @@ describe("the sign-in sheet's terminal shortcut", () => {
     expect(t.transport.handles[0]!.inputs).toEqual([]);
   });
 
+  test("adds none when a panel opened the first terminal while the thread was brought on screen", () => {
+    const t = setup();
+    // The thread had none; its panel mounted with the thread and opened one before the shortcut looked.
+    t.tabs.add();
+    openNewTerminalTab(t.tabs, () => {}, 0);
+    expect(t.transport.handles).toHaveLength(1);
+  });
+
   test("adds a tab beside the terminals a thread already has, after attaching them again", () => {
     const t = setup();
     t.tabs.add();

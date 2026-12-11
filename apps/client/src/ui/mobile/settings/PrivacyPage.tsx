@@ -1,6 +1,7 @@
 // 隐私与加密: what the product guarantees (end-to-end encryption, no telemetry) and what the client observes (the relay
 // connection, each machine's DSH privacy report). The same facts as the desktop page, in the phone's rows.
 import { Text, View } from "nsh";
+import { UPDATE_PRIVACY_TEXT } from "../../../data/runtime-updates";
 import type { ConnectionState } from "../../../data/types";
 import type { Store } from "../../../store";
 import { Dot } from "../../kit";
@@ -82,6 +83,7 @@ export function PrivacyPage(props: { store: Store; relay?: string; onBack: () =>
             </LabelValue>
           </GroupRow>
         </Block>
+        <Block label="CLI 版本检查" testID="privacy-updates" footnote={UPDATE_PRIVACY_TEXT} hideCard><View /></Block>
         <Each of={PRIVACY_RUNTIMES}>{(runtime) => <RuntimePrivacy store={props.store} runtime={runtime()} />}</Each>
       </>
     </PageFrame>

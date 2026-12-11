@@ -1342,6 +1342,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `machine_remove` | `machine`, `expiresAt` | Authorizes revocation of that machine at the signing client's local enrollment controller (§5.13). Local client op, sensitive. |
 | `terminal_policy_set` | `mode` (`account`\|`disabled`), `ifRevision`, `expiresAt` | Saves the selected machine's terminal preference (§5.12). Client op, sensitive. |
 | `runtime_billing_set` | `runtime`, `mode`, `ifRevision`, `expiresAt` | Saves the selected machine's runtime billing preference (§5.14). Client op, sensitive. |
+| `runtime_update_checks_set` | `enabled`, `ifRevision`, `expiresAt` | Turns the selected machine's runtime CLI update checks on or off (§5.16). Client op, sensitive. |
 | `codex_reset_credit_details` | `account`, `expiresAt` | Reads the selected machine's current Codex reset-credit details (§5.15). Client op, sensitive. |
 | `read_ref` | `ref`, optional `range: [first,last]` | Reads an authorized reference at its source. The private result and access checks are in §5.5.1. |
 | `fs.listTree` | `thread`, `epoch`, `path` | Lists the thread project's directory, bounded by depth and count (§5.6). |
@@ -1383,7 +1384,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -2455,6 +2456,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
   or a rejection as enumerated in §5.2.4.
 - `machine_status_get`, `machine_rename` and `machine_task_policy_set` return the private results and rejections in §5.13. Only a successful `machine_status_get` result carries `machineStatus`. `machine_remove` uses the local result registry in §5.13.
 - `terminal_policy_set` returns `accepted: applied` on a saved preference (§5.12). Its rejections are `expired`, `stale_revision`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op`, `unavailable` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, a transient pause with no result or acknowledgment (§5.1);
+- `runtime_update_checks_set` returns `accepted: applied` on a saved setting (§5.16), with no extra field. Its rejections are `invalid`, `expired`, `stale_revision`, `unavailable`, `not_client`, `missing_checkpoint`, `wrong_account`, `fork`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment;
 - `runtime_billing_set` returns `accepted: applied` on a saved runtime preference (§5.14). Its rejections are `expired`, `stale_revision`, `busy`, `unavailable`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment.
 - `codex_reset_credit_details` returns `accepted: applied` with `codexResetCredits` (§5.15). Only that successful op carries the field. Its rejections are `expired`, `invalid`, `unsupported_op`, `not_client`, `unavailable`, `busy`, `internal_error` and the authenticated identity outcomes above. `list_behind` remains transient (§5.1).
 - other operation-specific reasons as enumerated by the contract for that operation.
@@ -4383,6 +4385,206 @@ persistence and logs. Keep projected details out of logs and out of local
 storage except for the sealed result and the §5.1 replay ledger. No operation consumes or redeems a reset, takes a model
 turn, signs in, opts into a reserve, or changes the account. In particular,
 the writer never calls `account/rateLimitResetCredit/consume` for Bosun.
+
+### 5.16 Runtime CLI update checks
+
+A writer can find out whether a newer release of each installed runtime CLI
+exists and publish the answer (§11.5). The client shows it with the vendor's
+own update command or documentation page, for the person to run. For this
+feature the writer MUST NOT start a package manager, an updater, an
+installer or any other program, and no client or writer sends terminal
+input. Nothing is installed.
+
+An offer is a point-in-time observation: what one public source reported at
+`checkedAt`. It is neither a capability nor a promise of what a command
+installs later. Whether an installed copy runs is still decided by the
+runtime's own gate at every process open (§10), however it was updated.
+
+#### 5.16.1 Setting
+
+`runtimeUpdateChecks` and the command below are the whole setting. Checks
+are **effective** only with a saved `enabled: true` and without the
+operator's local switch. A fresh enrollment starts off, at revision 0.
+`runtimeUpdateChecks` in the writer's `config.json` is read at startup
+only: absent follows the saved setting, any value other than `true` turns
+checks off (`localOff`), and no value or command can force them on.
+
+`{ op: "runtime_update_checks_set", ckpt, enabled, ifRevision, expiresAt }`
+is closed and every key is required: `enabled` is a boolean, `ifRevision` a
+nonnegative safe integer, `expiresAt` a safe integer. It is a client op and
+sensitive (§11.2). The deadline applies to new admissions: at or before now
+is `expired`, more than 60,000 ms ahead is `invalid`; an exact replay
+returns the stored result even after expiry. The §5.1 rules apply
+unchanged, and the result is persisted before acknowledgment. Admission
+order is: invalid body, deadline, unreadable state (`unavailable`),
+`ifRevision` mismatch (`stale_revision`). The same value at the matching
+revision is `applied` with no increment. A change commits atomically with
+the disposition: the value, the next revision, a new generation (§5.16.4)
+and, when turning off, the deletion of every cached result; the writer then
+publishes. While `localOff` the value is stored and nothing is asked. A
+writer without the feature answers `unsupported_op`; clients send the
+command only to a machine advertising a valid `runtimeUpdateChecks`.
+
+#### 5.16.2 Detection
+
+Detection runs on the writer for the exact binary it runs. It starts no
+process, opens no connection and reads file contents only as below;
+everything else is `realpath`, `lstat`, `stat` and access checks. It uses
+the environment runtime discovery uses.
+
+The kind is `native`, `npm_global`, `homebrew`, `app_bundle`,
+`system_package` or `unknown`, decided in this order:
+
+1. A copy inside a registered project or worktree root, or under a
+   `node_modules` other than `<P>/lib/node_modules` outside an application
+   bundle, is `unknown` (`ambiguous_copy`).
+2. The symbolic-link chain has at most 8 hops, and every element is owned
+   by the daemon or root and not group- or world-writable (on a platform
+   that gives every link mode 0777, a link is judged by its owner);
+   otherwise `unknown`.
+3. Under `*.app/Contents/` or equal to a known application copy:
+   `app_bundle`.
+4. A root-owned file under `/usr/` (not `/usr/local/`), `/bin/`, `/sbin/`,
+   `/snap/` or `/opt/` outside the Homebrew prefixes: `system_package`.
+5. Under `<H>/Caskroom/<token>/` or `<H>/Cellar/<formula>/` of a Homebrew
+   prefix, for a token the runtime's routes name: `homebrew`.
+6. Under `<P>/lib/node_modules/<pkg>/` for the runtime's package, with a
+   manifest naming that package and the discovered version: `npm_global`,
+   or `unknown` (`version_managed`) when `<P>` lies in a version-manager
+   tree.
+7. A vendor standalone-installer layout confirmed for that runtime:
+   `native`. Otherwise `unknown`.
+
+**Bounded reads.** Exactly two kinds of file contents are read: the npm
+manifest `<P>/lib/node_modules/<pkg>/package.json` (`name`, `version`) and
+the Homebrew receipt `.metadata/INSTALL_RECEIPT.json` of a cask or
+`<version>/INSTALL_RECEIPT.json` of a formula (`source.tap`,
+`source.versions`). The installation directory and every directory above it
+MUST be resolved, owned by the daemon or root and not group- or
+world-writable; each component below it is checked without following links;
+the file is opened with `O_NOFOLLOW | O_NONBLOCK`, MUST be the regular file
+that was checked (`dev`, `ino`), and is read up to 64 KiB. More, invalid
+UTF-8, a repeated key on the way to a named field, a missing field or a
+wrong type make the metadata ambiguous: a manifest leaves the copy
+`unknown`, a receipt leaves it `homebrew` with no known source. Contents are
+never logged, stored or published.
+
+A consequence of the directory rule: where a Homebrew `Caskroom` is
+group-writable, no receipt beneath it is read and casks there are not
+checked.
+
+#### 5.16.3 Source, evidence and offer
+
+An installation is compared only with the source that would update that
+copy. A source the writer cannot establish is `unknown_source`: no request
+is made for it and nothing is claimed.
+
+- **npm** requires: the first `npm` on the search path resolves to
+  `<M>/lib/node_modules/npm/bin/npm-cli.js` and the first `node` is the
+  regular file `<M>/bin/node`; no variable matching `/^npm_config_/i`,
+  `PREFIX` or `NODE_OPTIONS` is set; and none of `~/.npmrc`,
+  `<M>/etc/npmrc` and `<M>/lib/node_modules/npm/npmrc` exists. These files
+  are checked for existence only. `~` MUST resolve, and any failed `lstat`
+  other than absence counts against the source.
+- **Homebrew** requires: `<H>/bin/brew` exists; the receipt's `source.tap`
+  is `homebrew/cask`; neither `HOMEBREW_NO_INSTALL_FROM_API` nor
+  `HOMEBREW_API_DOMAIN` is set; and none of `~/.homebrew/brew.env`,
+  `$XDG_CONFIG_HOME/homebrew/brew.env`, `<H>/etc/homebrew/brew.env` and
+  `/etc/homebrew/brew.env` exists.
+- A `native` copy has `no_source`, an application copy `app_managed`, a
+  system package `system_managed`.
+
+**Command evidence.** `hint: "command"` requires all of the following,
+established anew on every status computation:
+
+1. The whole search order discovery uses holds one real file for the
+   command (`ambiguous_copy`).
+2. The installation directory, its parent and the manager's `bin`
+   directory are owned by and writable for the daemon (`needs_elevation`).
+3. The manager matches the copy (`manager_unverified`). npm: `<M>` is the
+   copy's prefix `<P>`, the binary is `<P>/bin/<command>` or links to it,
+   and that resolves into the package. Homebrew: the first `brew` on the
+   search path is `<H>/bin/brew`, the binary is `<H>/bin/<command>` or
+   links to it, and no other Homebrew prefix holds both `bin/brew` and the
+   same cask. Native: the launcher resolves into the versions directory.
+4. The channel is the route's: the cask token's, or the dist-tag asked.
+5. A runtime with a minimum, quarantine or exact-tested gate whose route
+   cannot install a named version is documentation-only
+   (`unpinnable_gated`).
+6. No vendor "disable all updates" variable is set (Claude Code:
+   `DISABLE_UPDATES`, unless empty, `0` or `false`); otherwise `hint:
+   "none"`, `updates_disabled`.
+
+This evidence is about the writer's login environment. A terminal can
+resolve another `npm` or `brew`, so the client shows a check line with
+every command.
+
+| Runtime | Route | Channel | Looked up | Command (client table) |
+| --- | --- | --- | --- | --- |
+| `claude` | native | none | no | `claude update`, once the layout is confirmed |
+| `claude` | npm `@anthropic-ai/claude-code` | `latest` | npm | `npm install --global @anthropic-ai/claude-code@<offer>` |
+| `claude` | cask `claude-code` | `stable` | Homebrew | `brew upgrade --cask claude-code` |
+| `claude` | cask `claude-code@latest` | `latest` | Homebrew | `brew upgrade --cask claude-code@latest` |
+| `codex` | npm `@openai/codex` | `latest` | npm | `npm install --global @openai/codex@<offer>` |
+| `codex` | cask `codex` | `latest` | Homebrew | `brew upgrade --cask codex` |
+| `codex` | application bundle | none | no | none |
+| `dsh` | application bundle | none | no | none |
+| `agy` | native | none | no | none |
+| `agy` | cask `antigravity-cli` | `latest` | Homebrew | none (gated, cannot name a version) |
+
+The writer never sends a command, a package name or a path.
+
+**Offer.** With installed version `i` and looked-up version `L > i`: a
+runtime with no gate offers `L`; Antigravity offers `L` only if it is at
+least the supported minimum and no quarantine record covers it (`held` with
+`below_minimum` or `quarantined` otherwise, and nothing is offered while the
+records cannot be read); a runtime with an exact-tested list offers the
+greatest tested `t` with `i < t ≤ L` (`held`, `untested` without one). A
+feed can name a valid but unwanted version: the fixed table and version
+grammar prevent command injection, not that.
+
+Every compared version matches
+`^(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$` and is
+compared numerically. Pre-releases, build metadata, prefixes, two-part
+versions and leading zeros never parse.
+
+#### 5.16.4 Requests, cache and cadence
+
+The feature makes two HTTPS GET requests and no other outbound traffic:
+
+- `https://registry.npmjs.org/-/package/<encodeURIComponent(pkg)>/dist-tags`,
+  reading the member the channel names;
+- `https://formulae.brew.sh/api/cask/<token>.json`, requiring `token` to be
+  the token asked and reading `version`.
+
+URLs come from the table alone. Only status 200 succeeds; redirects are not
+followed. One 15-second deadline covers resolution, connection, TLS,
+headers and body. The body is streamed and abandoned past 64 KiB (npm) or
+256 KiB (Homebrew), decoded as strict UTF-8 and parsed as JSON. The version
+is at most 64 bytes and matches the grammar above. Only public addresses
+are used, the first one pinned, TLS verified against the hostname, with no
+proxy. The headers are `Accept: application/json` and `User-Agent: bosund`;
+there are no cookies, no authorization and no conditional headers. The
+request carries no machine, device, account, project or thread identifier,
+no path, installed version, credential or configuration value.
+
+A request is made only while checks are effective and only for an artifact
+some installation is eligible for at that moment. Results are shared per
+artifact and used only by an installation that re-establishes its source and
+evidence. For one artifact, a successful request is not repeated within 6
+hours; up to 60 minutes of jitter is only added. The first request after
+checks become effective waits at least 2 to 10 minutes. After a failure the
+wait is 1 hour doubling to 24, or `Retry-After` of a 429 or 503 if longer,
+capped at 24 hours, and the last good result and its time are kept. At most
+8 requests are made in any hour. Request times and the hourly count survive
+restart and disable and hold no version. A result older than 7 days is not
+used (`check_failed`).
+
+Each disable, enable and startup with checks not effective starts a new
+generation. A response is stored only if its generation is still current;
+disable and such a startup abort requests in flight and delete every cached
+result before the next publication. Logs record the source and a status
+class, never an address, artifact, version, path or configuration value.
 
 ## 6. Multi-writer thread state (`meta`)
 
@@ -6588,12 +6790,12 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `scratch_list`, `scratch_remove`, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
   - `meta` (§6) and `acct` (§6.1): an active client.
-  - Commands: an active device, limited by the per-operation rules of §5.2. Client ops, including `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `secret_*`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview` and `github.previewPage`, come only from an active client. Task ops are machine to machine.
+  - Commands: an active device, limited by the per-operation rules of §5.2. Client ops, including `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `secret_*`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview` and `github.previewPage`, come only from an active client. Task ops are machine to machine.
   - What happens on revocation is in §11.9.
 - **Relay.** `dev` appends: the relay applies the same verification (no secret is needed) and answers `{ "t": "dev_appended", account, seq }` or `{ "t": "rejected", account, seq, code, head }`. The append path rejects `recovery_rotate` with `recovery_rotate_only` (§11.10.1). `{ "v": 0, "t": "devs", "account", "after": 0 }` returns up to one page (200) of entries with `seq > after`, in order, then `{ "t": "devs_end", account, after, count, next, more, head: { seq, hash } | null }`. Under send backpressure a page ends early with `more: true`; the client asks again from `next`. After the page with `more: false` the relay forwards new `dev` and `disc` messages of that account to the socket. Clients never rely on the relay's check.
 
@@ -6748,6 +6950,49 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - A machine supporting §5.14 publishes optional `runtimeBilling` in the
   signed and sealed inventory body. Invalid runtime entries are ignored
   independently under §5.14. Older readers ignore the extension.
+- A machine supporting §5.16 publishes `runtimeUpdateChecks:
+  { v: 1, enabled, revision, localOff }` whenever it can read the setting,
+  off included. The object is closed, every key is required and it is at
+  most 96 canonical bytes. A missing or invalid one offers no switch; only
+  one from an active `machine` counts.
+- While checks are effective, each installed row of such a machine MAY
+  carry `update`, closed and at most 256 canonical bytes: `v` (1), `kind`
+  (§5.16.2), `source` (`npm`, `homebrew`, `none`), `channel` (`latest`,
+  `stable`, null), `status` (`current`, `newer`, `held`, `unchecked`),
+  `hint` (`command`, `docs`, `app`, `none`) and, where the table says,
+  `latest`, `offer`, `reason` and `checkedAt` (when the source reported
+  `latest`). A row not yet looked up has none. Only these combinations are
+  published; a reader drops any other object as a whole and keeps the row.
+
+  | `status` | `source` | `latest`, `checkedAt` | `offer` | `hint` | `reason` |
+  | --- | --- | --- | --- | --- | --- |
+  | `newer` | `npm`, `homebrew` | required | above `version`, not above `latest` | `command` | absent |
+  | `newer` | `npm`, `homebrew` | required | same | `docs` | `ambiguous_copy`, `needs_elevation`, `manager_unverified`, `unpinnable_gated` |
+  | `newer` | `npm`, `homebrew` | required | same | `none` | `updates_disabled` |
+  | `current` | `npm`, `homebrew` | required, `latest` not above `version` | absent | `none` | absent |
+  | `held` | `npm`, `homebrew` | required, `latest` above `version` | absent | `none`, `docs` | `quarantined`, `below_minimum`, `untested` |
+  | `unchecked` | any | absent | absent | `docs`, `app`, `none` | `unknown_source`, `no_source`, `version_managed`, `ambiguous_copy`, `needs_elevation`, `app_managed`, `system_managed`, `check_failed`, `unparsable`, `updates_disabled` |
+
+  `source: none` appears only on `unchecked`, `hint: app` only with `kind:
+  app_bundle`, `hint: command` only with `native`, `npm_global` or
+  `homebrew`. `version` MUST be canonical (§5.16.3) for `newer`, `current`
+  and `held`. A reader also drops an Antigravity `offer` below its own copy
+  of the supported minimum.
+- A reader treats `update` as `unchecked` / `check_failed` when `checkedAt`
+  is more than 5 minutes after the inventory's `at` or after its own clock,
+  or when its own clock is past `checkedAt` plus 7 days. It then shows no
+  `latest`, no `offer` and no command (a `command` hint becomes `docs`, or
+  `none` where the runtime has no documentation page). This applies at the
+  time of display, without waiting for a new inventory.
+- `update` objects have the lowest priority in the envelope budget. They are
+  attached last, removed from every row at once before anything else is
+  reduced, and never cause another field to be trimmed;
+  `runtimeUpdateChecks` is removed after them. Older readers ignore both.
+- Active account devices see, per machine and runtime, the kind, source,
+  channel, installed, latest and offered versions, check time and reason.
+  Paths, prefixes, receipt contents, tap names and configuration and
+  environment values stay on the writer. The relay and account service see
+  ciphertext only.
 - `runtimeQuotaV1: true` advertises the private detail read in §5.15.
 - `sendNotAfter: true` in the encrypted inventory advertises enforcement of signed `send.notAfter` deadlines (§§5.2, 5.4, #918). Only literal boolean `true` from an active `machine` has capability effect.
   The optional `runtimeQuota` provides the bounded encrypted views in

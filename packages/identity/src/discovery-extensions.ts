@@ -53,6 +53,27 @@ function hasDuplicateMembers(text: string, start: number): boolean {
   return false;
 }
 
+/**
+ * Whether each member along each of `paths` appears at most once in its object, for JSON that has already passed
+ * JSON.parse. JSON.parse keeps only the last of a repeated key, so a repeated one makes the value ambiguous.
+ */
+export function hasUniqueJsonMembers(text: string, paths: readonly (readonly string[])[]): boolean {
+  return paths.every(path => {
+    let at = skipWhitespace(text, 0);
+    for (const name of path) {
+      let found: number | undefined;
+      for (const [key, valueAt] of objectMembers(text, at)) {
+        if (key !== name) continue;
+        if (found !== undefined) return false;
+        found = valueAt;
+      }
+      if (found === undefined) return true;
+      at = found;
+    }
+    return true;
+  });
+}
+
 /** JSON.parse retains only the last value. Check keys in the authenticated raw inventory, bounded by its ciphertext cap. */
 export function readInventoryRuntimeBilling(text: string, billing: RuntimeBillingSnapshot): RuntimeBillingSnapshot | undefined {
   let start: number | undefined;

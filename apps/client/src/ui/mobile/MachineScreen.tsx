@@ -5,6 +5,7 @@ import { Scroll, signal, Text, token, View } from "nsh";
 import { runtimeById } from "../../data/runtime-registry";
 import { cleanupOptions } from "../settings/machine-model";
 import { privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
+import { RuntimeUpdateLines, RuntimeUpdateSuggestion, updateChecksControl } from "../RuntimeUpdate";
 import { Dot, Icon, seriesColor } from "../kit";
 import { measured } from "../measure";
 import type { MobileEnv } from "./env";
@@ -18,7 +19,7 @@ import { machineIsOnline, machinePresenceText, presenceKnown, runtimeSection, ty
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
 
-function RuntimeRow(props: { facts: RuntimeFacts; signIn: () => void }) {
+function RuntimeRow(props: { facts: RuntimeFacts; machine: Machine; signIn: () => void }) {
   const f = () => props.facts;
   const clamped = (value: number) => Math.max(0, Math.min(1, value));
   return (
@@ -43,6 +44,8 @@ function RuntimeRow(props: { facts: RuntimeFacts; signIn: () => void }) {
         </View>
         <Text testID={`runtime-quota:${f().id}`} class="text-[13px] leading-[18px] text-description">{quota().text}</Text>
       </>}</If>
+      {/* The phone shows the same lines and offers Copy only. */}
+      <If when={f().installed}><RuntimeUpdateLines id={f().id} machine={props.machine} touch /></If>
       <If when={f().installed && signInCommands(f().id).length > 0}>
         <View ref={touch(`sign-in:${f().id}`)} role="button" testID={`sign-in:${f().id}`} accessibilityLabel={`${f().name} 登录方式`}
           onPress={props.signIn} class="-my-1 self-start justify-center active:opacity-70" style={{ minHeight: 44, minWidth: 44 }}>
@@ -65,6 +68,22 @@ function CleanupGroup(props: { machine: () => Machine; store: Store }) {
       </Block>
     </If>
   );
+}
+
+function UpdateChecksGroup(props: { machine: () => Machine; store: Store }) {
+  const control = updateChecksControl(props.machine, props.store);
+  return <>
+    <If when={control.state() === "operator_off"}>
+      <Text testID="runtime-updates-operator-off" class="px-3.5 text-[13px] leading-[18px] text-description">运行时更新检查：已由这台机器的管理员关闭。</Text>
+    </If>
+    <If when={control.available()}>
+      <Block testID="machine-runtime-updates">
+        <SwitchRow testID="runtime-updates" label="检查运行时更新" checked={control.value()} disabled={control.disabled()}
+          onChange={value => void control.change(value)} />
+        <If when={control.failed()}><Text class="px-3.5 pb-3 text-[15px] text-danger">未能保存，请重试。</Text></If>
+      </Block>
+    </If>
+  </>;
 }
 
 function PrivateNetworkGroup(props: { machine: () => Machine; store: Store }) {
@@ -104,10 +123,12 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
               <Block label="运行时" testID="machine-runtimes" footnote={RUNTIME_CREDENTIAL_STATEMENT}>
                 <Each of={runtimeSection(current(), props.env.now())} key={(facts) => facts.id}>{(facts, index) => <>
                   <If when={index() > 0}><Rule /></If>
-                  <RuntimeRow facts={facts()} signIn={() => signingIn.set(facts().id)} />
+                  <RuntimeRow facts={facts()} machine={current()} signIn={() => signingIn.set(facts().id)} />
                 </>}</Each>
               </Block>
             </If>
+            <RuntimeUpdateSuggestion machine={current()} store={store} />
+            <UpdateChecksGroup machine={current} store={store} />
             <CleanupGroup machine={current} store={store} />
             <PrivateNetworkGroup machine={current} store={store} />
           </>}

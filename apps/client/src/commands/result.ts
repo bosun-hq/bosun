@@ -7,7 +7,7 @@ import { THREAD_DELETE, parseThreadDeleteReply } from "../data/thread-deletion";
 import { TASK_CANCEL, TASK_REOPEN, parseTaskCommandReply } from "../data/subtask-actions";
 import { TASK_RETRY, TASK_RETRY_REJECTIONS } from "../data/subtask-retry";
 import { CONTINUE_IMPORT } from "./import-continuation";
-import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
+import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -118,7 +118,7 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
       : { ...common, outcome: "rejected", reason: wireId(reason, "reason") };
   }
   if (body.githubPreview !== undefined || body.retryAt !== undefined) throw new ProtocolError("invalid", "Unexpected GitHub preview result");
-  if (op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET) {
+  if (op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET) {
     const field = outcome === "accepted" ? "disposition" : "reason";
     const fields = [...MACHINE_PREFERENCE_RESULT_FIELDS, field];
     const valid = outcome === "accepted" ? disposition === "applied"

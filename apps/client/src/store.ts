@@ -3879,6 +3879,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     },
     screen,
     selectedId,
+    /** Threads viewed on this client, most recent first. */
+    recentThreads: (): ThreadId[] => history.slice().reverse(),
     loadedId,
     summary,
     runLabelOf,
@@ -4009,8 +4011,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         }
       });
     },
-    /** The sign-in sheet's shortcut: that thread, with a new tab in its bottom terminal. Nothing is typed into it. */
+    /** The sign-in and update sheets' shortcut: that thread, with a new tab in its bottom terminal. Nothing is typed into it. */
     openSignInTerminal: (id: ThreadId) => {
+      // Counted before the thread opens: a terminal view that mounts on the way opens a thread's first terminal itself.
+      const before = terminals.get(resolveThread(id))?.getSnapshot().tabs.length ?? 0;
       void open(id);
       const tabs = terminal();
       if (!tabs || !terminalEntry()) return;
@@ -4018,7 +4022,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         split.restoreMain();
         split.close("terminal");
         setTerminalOpen(true);
-      }));
+      }), before);
     },
     closeTerminal: () => batch(() => {
       setTerminalOpen(false);

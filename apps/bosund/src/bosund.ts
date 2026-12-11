@@ -67,6 +67,7 @@ import {
   isClientTaskCancellation, parseTaskClientCommand, makeTaskOutputData, parseTaskAckOrchestration, TASK_OUTPUT_ENVELOPE_BYTES,
   SCRATCH_DIRECTORY_OPS, parseScratchCommand, MAX_TERMINAL_POLICY_TTL_MS, parseTerminalPolicySet, TERMINAL_POLICY_SET,
   MAX_RUNTIME_BILLING_TTL_MS, parseRuntimeBillingSet, RUNTIME_BILLING_SET,
+  MAX_RUNTIME_UPDATE_CHECKS_TTL_MS, parseRuntimeUpdateChecksSet, RUNTIME_UPDATE_CHECKS_SET,
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
   type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
@@ -100,6 +101,7 @@ import type { TerminalAccount } from "./terminal/account.ts";
 import type { LocalTerminalPolicy } from "./terminal/policy.ts";
 import { TerminalPreferenceStore } from "./terminal/preference.ts";
 import { RuntimeBillingPreferences } from "./billing/preferences.ts";
+import { RuntimeUpdates, type RuntimeUpdatesHost } from "./runtime-updates/service.ts";
 import { RuntimeBillingUnavailable } from "./billing/dispatch.ts";
 import { probeTerminalDirectory, sameTerminalDirectory, verifyDirectoryName, verifyTerminalDirectory } from "./terminal/cwd.ts";
 import { ThreadTerminals } from "./terminal/service.ts";
@@ -154,6 +156,8 @@ export interface BosundOptions {
   limitClock?: LimitClock;
   quota?: AdapterSink["quota"];
   discovery?: DiscoveryOptions;
+  /** §5.16: what the runtime CLI update checks need of this machine. Without it the writer offers no setting. */
+  runtimeUpdates?: RuntimeUpdatesHost;
   mcpRegistrations?: () => readonly ManagedMcpRegistration[];
   nativeHistoryEnv?: Env;
   nativeHistoryEnabled?: boolean;
@@ -280,6 +284,7 @@ export class Bosund {
   private readonly terminals: ThreadTerminals | undefined;
   private readonly terminalPreferences: TerminalPreferenceStore | undefined;
   private readonly billingPreferences: RuntimeBillingPreferences;
+  private readonly runtimeUpdates: RuntimeUpdates | undefined;
   private readonly privateDirect: DirectLan | undefined;
   private readonly livePaths = new Map<string, LivePath>();
   private readonly mailboxRetry: MailboxRetry;
@@ -615,6 +620,20 @@ export class Bosund {
     if (opts.discovery && relay) {
       const inventoryProjects = () => readProjectSummaries(opts.projects instanceof FileProjectRegistry
         ? opts.projects.list(true) : opts.projects.list?.());
+      // Constructed first: with checks not effective, its cache is cleared before anything is published.
+      if (opts.runtimeUpdates) {
+        const source = opts.discovery.inventory;
+        // The same canonical root the isolated workspaces are created under.
+        const worktrees = join(realpathSync(opts.home), "worktrees");
+        this.runtimeUpdates = new RuntimeUpdates({
+          host: opts.runtimeUpdates, db: opts.store.log.db, paths: bosunPaths(opts.home),
+          account: opts.identity.account, machine: this.deviceId, now: this.now,
+          runtimes: () => source.inventory(),
+          projectRoots: () => [...opts.projects.list?.().map(project => project.path) ?? [], worktrees],
+          changed: () => this.publishInventory(),
+          log: opts.log,
+        });
+      }
       this.inventory = new InventoryPublisher({
         ...opts.discovery, allowLegacyAccountKey: opts.relay?.token !== undefined,
         ...(developmentPorts && { developmentPortPreviews: true }),
@@ -635,6 +654,7 @@ export class Bosund {
         terminalInstance: () => this.terminals?.terminalInstance,
         terminalPolicy: () => this.terminalSettings(),
         runtimeBilling: () => this.billingPreferences.snapshot(),
+        runtimeUpdates: () => this.runtimeUpdates?.publication(),
         scratchThreads: () => this.scratch?.available() === true,
         scratchDirectoryManagement: () => this.scratchManagement?.available() === true,
         threadDeletion: () => this.canReconcileDeletion(),
@@ -1038,6 +1058,7 @@ export class Bosund {
     this.workspaceTimer.unref();
     this.ports?.start();
     this.terminals?.start();
+    this.runtimeUpdates?.start();
     this.relay?.start();
     this.resumeThreadDeletions();
     if (!this.relay) {
@@ -1090,6 +1111,7 @@ export class Bosund {
     this.s3Outbox.stop();
     this.taskReferenceReads.disconnect();
     this.ports?.stop();
+    this.runtimeUpdates?.stop();
     const terminalShutdown = this.terminals?.stop();
     const runtimeShutdown = revoked ? Promise.allSettled([...this.threads.values()].map(rt =>
       rt.close({ revokeOutput: true, terminateEnrollment: true }))) : undefined;
@@ -1185,6 +1207,7 @@ export class Bosund {
       void refreshProjects();
     }
     void this.inventory?.refresh().then(() => {
+      void this.runtimeUpdates?.refresh();
       this.publishInventory();
       this.refreshRuntimeQuota();
     })
@@ -2592,7 +2615,7 @@ export class Bosund {
                  (!(scratchOperation || operation.op === CAPTURE_REF) || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(isPrReadOperation(operation.op) || isGitHubPreviewOp(operation.op)) || known.outcome !== "accepted:applied") &&
                  (!known.resultQueued || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
-                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
+                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
                    (operation.op === "thread_create" && typeof operation.thread === "string" && store.scratchRemoval(operation.thread)) ||
                     operation.op === PROJECT_REMOVE || operation.op === RECALL_GRANT || checkout || deletion || isGitHubPreviewOp(operation.op))) {
         this.sendMailbox(known.result);
@@ -2751,6 +2774,23 @@ export class Bosund {
           if (checkedState) this.publishInventory();
         }
         result = applied;
+      } else if (op === RUNTIME_UPDATE_CHECKS_SET) {
+        if (rejection) throw new CommandError(rejection);
+        const updates = this.runtimeUpdates;
+        if (!updates) throw new CommandError("unsupported_op");
+        const command = parseRuntimeUpdateChecksSet(signedBody);
+        const applied = { outcome: "accepted", disposition: "applied" } as const;
+        const changed = store.durable(() => {
+          const now = this.now();
+          if (command.expiresAt <= now) throw new CommandError("expired");
+          if (command.expiresAt - now > MAX_RUNTIME_UPDATE_CHECKS_TTL_MS) throw new CommandError("invalid");
+          const changed = updates.set(command.enabled, command.ifRevision);
+          persist({ kind: "final", result: applied });
+          return changed;
+        });
+        if (changed) updates.applied();
+        result = applied;
+        this.publishInventory();
       } else if (op === CODEX_RESET_CREDIT_DETAILS) {
         if (rejection) throw new CommandError(rejection);
         result = await this.readCodexResetCredits(opened, session);
@@ -4733,7 +4773,7 @@ export class Bosund {
     const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS;
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;

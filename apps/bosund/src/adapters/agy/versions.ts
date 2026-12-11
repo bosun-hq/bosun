@@ -3,6 +3,8 @@
 // one cannot run either. `initialize.agentInfo.version` is the authoritative report; `agy --version` only lets
 // discovery stop early for a parsable lower version or a quarantined one.
 
+import { CANONICAL_VERSION } from "@bosun/identity";
+
 /** The oldest reported version this release runs. */
 export const AGY_MINIMUM_VERSION = "1.5.25";
 
@@ -28,7 +30,7 @@ type Triple = readonly [number, number, number];
  * leading zero. Nothing else parses: no prefix, suffix, pre-release or build tag. A parsable version is its own
  * canonical string, which is how quarantine records are keyed.
  */
-export const VERSION_GRAMMAR = /^(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$/;
+export const VERSION_GRAMMAR = CANONICAL_VERSION;
 
 /** `x.y.z` as numbers; undefined for anything else. */
 export function parseVersion(version: unknown): Triple | undefined {

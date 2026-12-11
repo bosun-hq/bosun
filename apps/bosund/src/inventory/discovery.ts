@@ -1,5 +1,6 @@
 import { envelopeBytes, MAX_ENVELOPE_BYTES, PERMISSION_MODES, readRuntimeQuota, RUNTIME_QUOTA_FRESHNESS_MS, type DirectLanInventory, type MachineSettings, type PermissionCaps, type PermissionMode, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type TaskPolicySummary, type TerminalPolicySnapshot } from "@bosun/protocol";
 import type { McpManagement } from "../mcp/management.ts";
+import type { RuntimeUpdatePublication } from "../runtime-updates/service.ts";
 import type { NativeImportReport, UsageSummary } from "@bosun/identity";
 import type { Database } from "bun:sqlite";
 import type { WorkspaceCleanup } from "@bosun/protocol";
@@ -92,6 +93,30 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
   });
 }
 
+/** §5.16 hints have the lowest priority: they go before anything else is trimmed, from every row at once. */
+function dropRuntimeUpdates(body: Inventory): boolean {
+  const rows = body.runtimes?.filter(row => row.update !== undefined) ?? [];
+  for (const row of rows) delete row.update;
+  return rows.length > 0;
+}
+
+/** The setting goes after the rows' hints, so that an off switch still shows when it fits. */
+function dropRuntimeUpdateChecks(body: Inventory): boolean {
+  const present = body.runtimeUpdateChecks !== undefined;
+  delete body.runtimeUpdateChecks;
+  return present;
+}
+
+function attachRuntimeUpdates(body: Inventory, publication: RuntimeUpdatePublication, budget: number): void {
+  if (publication.checks) body.runtimeUpdateChecks = publication.checks;
+  for (const row of body.runtimes ?? []) {
+    const update = publication.updates.get(row.id);
+    if (update) row.update = update;
+  }
+  if (envelopeBytes(body) > budget) dropRuntimeUpdates(body);
+  if (envelopeBytes(body) > budget) dropRuntimeUpdateChecks(body);
+}
+
 export class InventoryPublisher {
   private readonly keys = new Map<string, CommittedKey>();
   private readonly peers = new Map<string, { inventory: Inventory; key: string; seq: number }>();
@@ -122,7 +147,7 @@ export class InventoryPublisher {
   private quotaAccounts?: Record<"claude" | "codex", string>;
 
   constructor(
-    private readonly options: DiscoveryOptions & { allowLegacyAccountKey: boolean; runtimeProfiles?(runtime: RuntimeInventory): readonly ProfileId[]; taskProfileChildren?(): boolean; taskProfilePolicy?(): TaskProfilePolicy | undefined; projects?(): TaskTarget["projects"]; refreshProjectStates?(): Promise<boolean | void>; candidates?(): Promise<ProjectCandidate[]>; registeredPaths?(): readonly string[]; pickedPaths?(): readonly string[]; candidateGeneration?(path: string): string | undefined; workspaceCleanup?(): WorkspaceCleanup; terminalInstance?(): string | undefined; terminalPolicy?(): TerminalPolicySnapshot | undefined; runtimeBilling?(): RuntimeBillingSnapshot | undefined; mcpServers?(): ReturnType<McpManagement["inventory"]>; directLan?(): DirectLanInventory | undefined },
+    private readonly options: DiscoveryOptions & { allowLegacyAccountKey: boolean; runtimeProfiles?(runtime: RuntimeInventory): readonly ProfileId[]; taskProfileChildren?(): boolean; taskProfilePolicy?(): TaskProfilePolicy | undefined; projects?(): TaskTarget["projects"]; refreshProjectStates?(): Promise<boolean | void>; candidates?(): Promise<ProjectCandidate[]>; registeredPaths?(): readonly string[]; pickedPaths?(): readonly string[]; candidateGeneration?(path: string): string | undefined; workspaceCleanup?(): WorkspaceCleanup; terminalInstance?(): string | undefined; terminalPolicy?(): TerminalPolicySnapshot | undefined; runtimeBilling?(): RuntimeBillingSnapshot | undefined; mcpServers?(): ReturnType<McpManagement["inventory"]>; directLan?(): DirectLanInventory | undefined; runtimeUpdates?(): RuntimeUpdatePublication | undefined },
     private readonly identity: IdentityProvider,
     private readonly db: Database,
     private readonly send: (envelope: ReturnType<typeof buildDiscovery>) => boolean,
@@ -681,7 +706,10 @@ export class InventoryPublisher {
     if (this.ready && this.supportsRuntimeQuota() && envelopeBytes({ ...body, runtimeQuotaV1: true }) <= budget) {
       body.runtimeQuotaV1 = true;
     }
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
+    // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
+    const updates = this.options.runtimeUpdates?.();
+    if (updates) attachRuntimeUpdates(body, updates, budget);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));
@@ -708,8 +736,16 @@ export class InventoryPublisher {
     });
     if (!normal && !quota) return;
     seq ??= nextDiscoverySeq(this.db);
-    const seal = () => buildDiscovery({ account, author: machine, seq, accountKey: key, inventory: body });
-    const base = seal();
+    const seal = (inventory = body) => buildDiscovery({ account, author: machine, seq, accountKey: key, inventory });
+    // Quota is fitted as if there were no update hints, so that they never take its room.
+    const hinted = body.runtimeUpdateChecks !== undefined || !!body.runtimes?.some(row => row.update !== undefined);
+    let plain = body;
+    if (hinted) {
+      plain = { ...body, ...(body.runtimes && { runtimes: body.runtimes.map(({ update: _update, ...row }) =>
+        row as NonNullable<Inventory["runtimes"]>[number]) }) };
+      delete plain.runtimeUpdateChecks;
+    }
+    const base = seal(plain);
     const overhead = envelopeBytes(base) - base.ct.length;
     const cipherBytes = Math.floor(base.ct.length * 3 / 4);
     const fitting = fitRuntimeQuota(quota ? { ...carried, ...latest! } : carried, candidate => {
@@ -724,7 +760,13 @@ export class InventoryPublisher {
     }) : [];
     const refreshed = refreshedRuntimes.length > 0;
     if (!normal && !refreshed) return;
-    let envelope = fitting ? seal() : base;
+    let envelope = fitting || hinted ? seal() : base;
+    for (const drop of [dropRuntimeUpdates, dropRuntimeUpdateChecks]) {
+      if (envelopeBytes(envelope) <= MAX_ENVELOPE_BYTES || !drop(body)) continue;
+      summary = summarize();
+      if (alreadySent(summary)) return;
+      envelope = seal();
+    }
     if ((body.runtimeQuota || body.runtimeQuotaV1) && envelopeBytes(envelope) > MAX_ENVELOPE_BYTES) {
       delete body.runtimeQuota;
       delete body.runtimeQuotaV1;

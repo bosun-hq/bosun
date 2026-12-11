@@ -389,6 +389,11 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
           name: config.machineName, inventory,
           sshHost: env.BOSUN_SSH_HOST || hostname(), homeDirectory: userHome(env),
         } }),
+        ...(inventory && { runtimeUpdates: {
+          env: nativeEnv, dshEnv: env,
+          localOff: config.runtimeUpdateChecks !== undefined && config.runtimeUpdateChecks !== true,
+          ...(agyState && { quarantine: (version: string) => agyState!.quarantine.state(version) }),
+        } }),
         github: {
           env,
           ...(env.BOSUN_GH_EXECUTABLE && { executable: env.BOSUN_GH_EXECUTABLE }),

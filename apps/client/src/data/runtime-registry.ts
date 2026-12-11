@@ -84,6 +84,27 @@ export type SignInCommand = { readonly command: string; readonly note?: string }
 
 export type RuntimeNotice = { code: string } & ({ line: string } | { tone: "warning" | "danger"; title: string; body: string });
 
+/** One route a CLI is updated by (§5.16), named by install kind and channel as a machine reports them. The commands are the
+ * vendor's own, shown as text to copy: Bosun runs none of them. */
+export type UpdateRoute =
+  /** A vendor standalone install. `directory`: where its command sits, under the home directory. */
+  | { kind: "native"; channel: null; command: string; directory: string }
+  /** A global npm install; the command names the offered version. */
+  | { kind: "npm_global"; channel: "latest"; package: string }
+  | { kind: "homebrew"; channel: "latest" | "stable"; cask: string };
+
+/** What the client knows about updating a runtime's CLI. */
+export type RuntimeUpdates = {
+  /** The command a person types to run the CLI, which a check line names. */
+  cliName?: string;
+  /** The routes a command is shown for. A route without one here gets the documentation page or nothing. */
+  routes?: readonly UpdateRoute[];
+  /** The vendor's install and update page. */
+  docs?: string;
+  /** What a row says for a copy that sits inside an application, which updates it. */
+  updatedBy?: string;
+};
+
 type RuntimeSpec = {
   /** The name it is shown and keyed by. */
   label: string;
@@ -126,6 +147,7 @@ type RuntimeSpec = {
   secretLogin?: true;
   /** The runtime's own sign-in commands, in the order shown. Without any, none is offered and nothing is guessed. */
   signIn?: readonly SignInCommand[];
+  updates?: RuntimeUpdates;
   /** Its built-in tools are recorded under its id as the server. */
   builtinTools?: true;
   /** The title of its own consent card for a subtask dispatch. */
@@ -163,6 +185,16 @@ const ENTRIES = {
     ],
     builtinTools: true,
     spawnConsentLabel: "Claude Code 请求派发子任务",
+    updates: {
+      cliName: "claude",
+      routes: [
+        { kind: "native", channel: null, command: "claude update", directory: ".local/bin" },
+        { kind: "npm_global", channel: "latest", package: "@anthropic-ai/claude-code" },
+        { kind: "homebrew", channel: "stable", cask: "claude-code" },
+        { kind: "homebrew", channel: "latest", cask: "claude-code@latest" },
+      ],
+      docs: "https://code.claude.com/docs/en/setup",
+    },
   },
   codex: {
     label: "Codex",
@@ -182,6 +214,14 @@ const ENTRIES = {
       { command: "codex login --device-auth", note: "没有浏览器的机器上用这一条" },
     ],
     spawnConsentLabel: "Codex 请求派发子任务",
+    updates: {
+      cliName: "codex",
+      routes: [
+        { kind: "npm_global", channel: "latest", package: "@openai/codex" },
+        { kind: "homebrew", channel: "latest", cask: "codex" },
+      ],
+      updatedBy: "由 Codex 桌面应用更新",
+    },
     records: {
       addDiffIsContent: true,
       namesNativeChildren: true,
@@ -196,6 +236,7 @@ const ENTRIES = {
     mark: { icon: "asterisk", color: "series-dsh" },
     series: { match: "DSH", precedence: 2, dot: "bg-series-dsh", tile: "bg-series-dsh/15", ink: "series-dsh", chart: "fish-3" },
     settings: { rank: 1, dot: "bg-helper", privacy: true },
+    updates: { updatedBy: "由 DeepSeek Harness 应用更新" },
     usage: { title: "DSH 用量", series: true, noHistory: true, accountName: "DeepSeek", hiddenWhenNarrow: true },
     subtaskTarget: true,
     approvals: {},
@@ -224,6 +265,8 @@ const ENTRIES = {
     settings: { rank: 3, onlyWhenReported: true },
     usage: { title: "Antigravity 用量" },
     subtaskTarget: false,
+    // Gated and unpinnable: no command is ever shown for it.
+    updates: { docs: "https://antigravity.google/docs/cli/install" },
     approvals: {
       onceOnly: true,
       boundCwd: true,

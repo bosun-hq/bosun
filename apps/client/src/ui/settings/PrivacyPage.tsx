@@ -2,6 +2,7 @@
 // (AGENTS.md: end-to-end encryption, no telemetry) and what the client observes (relay connection, the
 // DSH privacy report). A row without a value is not drawn, and no row carries a description.
 import { Text, View } from "nsh";
+import { UPDATE_PRIVACY_TEXT } from "../../data/runtime-updates";
 import type { Store } from "../../store";
 import { Button, Dot } from "../kit";
 import { formatBytes } from "../media/model";
@@ -49,6 +50,9 @@ export function PrivacyPage(props: { store: Store; relay?: string }) {
           />
         </View>
       </SettingRow>
+    </Section>
+    <Section title="CLI 版本检查">
+      <Text testID="settings-privacy-updates" class="px-1 py-3 text-xs leading-4 text-description">{UPDATE_PRIVACY_TEXT}</Text>
     </Section>
     <Each of={PRIVACY_RUNTIMES}>{runtime => <RuntimePrivacy store={props.store} runtime={runtime()} />}</Each>
   </View>;

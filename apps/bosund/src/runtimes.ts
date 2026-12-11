@@ -157,6 +157,18 @@ export function findBinary(
   return null;
 }
 
+/** Every executable `findBinary` would consider for `command`, in its order. */
+export function findAllBinaries(
+  command: string,
+  env: Env,
+  extraDirs: readonly string[],
+  candidates: readonly string[] = [],
+): string[] {
+  const pathDirs = (env.PATH ?? "").split(delimiter).filter((d) => d.length > 0);
+  const paths = [...new Set([...pathDirs, ...extraDirs])].map(dir => join(dir, command));
+  return [...paths, ...candidates].filter(isExecutableFile);
+}
+
 /** Pull a version number out of `--version` output, falling back to the first line. */
 export function parseVersion(output: string): string | null {
   const firstLine = output.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "";

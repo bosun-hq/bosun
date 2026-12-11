@@ -125,46 +125,64 @@ export function terminalAvailability(
   return machine.inventorySeq === undefined ? "offline" : "unsupported";
 }
 
-/** Where a terminal for signing a runtime in can open on one machine: a thread, or one per project to choose from. */
-export type SignInTerminalTarget =
-  | { kind: "thread"; thread: ThreadId }
-  | { kind: "pick"; candidates: readonly { thread: ThreadId; projectId: string; project: string }[] };
+/** A thread that can carry a new terminal on a machine, standing for its project. */
+export type TerminalCandidate = { thread: ThreadId; projectId: string; project: string };
+
+export type TerminalContext = {
+  threads: readonly ThreadSummary[];
+  projects: readonly Project[];
+  connection: ConnectionState;
+  /** Leaves out threads this client cannot open a terminal on. */
+  writable: (thread: ThreadSummary) => boolean;
+  /** Threads viewed on this client, most recent first. They come before the others. */
+  recent?: readonly ThreadId[];
+};
+
+type TerminalHost = Pick<Machine, "id" | "online" | "terminalInstance" | "terminalInventoryPending" | "inventorySeq" | "terminalPolicy">;
 
 /**
  * §5.12's rules for a terminal on `machine`: it advertises one, its effective mode is `account`, and a thread in a project
- * registered there (never a scratch thread) can carry it. Each project is represented by its most recently used thread;
- * `writable` leaves out threads this client cannot open a terminal on. Undefined where no terminal is allowed.
+ * registered there (never a scratch thread) can carry it. Each project is represented by its most recently viewed, else most
+ * recently used, thread. Empty where no terminal is allowed.
  */
-export function signInTerminalTarget(
-  machine: Pick<Machine, "id" | "online" | "terminalInstance" | "terminalInventoryPending" | "inventorySeq" | "terminalPolicy">,
-  context: {
-    threads: readonly ThreadSummary[];
-    projects: readonly Project[];
-    connection: ConnectionState;
-    writable: (thread: ThreadSummary) => boolean;
-  },
-): SignInTerminalTarget | undefined {
+export function terminalCandidates(machine: TerminalHost, context: TerminalContext): TerminalCandidate[] {
   const policy = machine.terminalPolicy;
   if (terminalAvailability(machine, context.connection) !== "available" ||
-      !policy || (policy.localOverride ?? policy.mode) !== "account") return undefined;
+      !policy || (policy.localOverride ?? policy.mode) !== "account") return [];
   const registered = new Map(context.projects.filter(project => project.machineId === machine.id)
     .map(project => [project.id, project.name]));
+  const recent = context.recent ?? [];
+  const rank = (thread: ThreadSummary) => {
+    const at = recent.indexOf(thread.id);
+    return at < 0 ? recent.length : at;
+  };
   const latest = new Map<string, ThreadSummary>();
-  for (const thread of [...context.threads].sort((a, b) => b.updatedAt - a.updatedAt)) {
+  for (const thread of [...context.threads].sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt)) {
     const { machineId, projectId, scratch } = thread.location;
     if (machineId !== machine.id || scratch || !projectId || !registered.has(projectId) || latest.has(projectId) ||
         thread.archived || !context.writable(thread)) continue;
     latest.set(projectId, thread);
   }
-  const candidates = [...latest].map(([projectId, thread]) =>
-    ({ thread: thread.id, projectId, project: registered.get(projectId)! }));
+  return [...latest].map(([projectId, thread]) => ({ thread: thread.id, projectId, project: registered.get(projectId)! }));
+}
+
+/** Where a terminal for signing a runtime in can open on one machine: a thread, or one per project to choose from. */
+export type SignInTerminalTarget =
+  | { kind: "thread"; thread: ThreadId }
+  | { kind: "pick"; candidates: readonly TerminalCandidate[] };
+
+export function signInTerminalTarget(machine: TerminalHost, context: TerminalContext): SignInTerminalTarget | undefined {
+  const candidates = terminalCandidates(machine, context);
   if (candidates.length === 0) return undefined;
   return candidates.length === 1 ? { kind: "thread", thread: candidates[0]!.thread } : { kind: "pick", candidates };
 }
 
-/** Shows a thread's terminals through `show` and leaves one new tab focused. It sends no input to any of them. */
-export function openNewTerminalTab(tabs: TerminalTabs, show: () => void): void {
-  const before = tabs.getSnapshot().tabs.length;
+/**
+ * Shows a thread's terminals through `show` and leaves one new tab focused. It sends no input to any of them. `before` is
+ * how many the thread had before it was brought on screen: a terminal view that mounted on the way has already opened the
+ * first one.
+ */
+export function openNewTerminalTab(tabs: TerminalTabs, show: () => void, before = tabs.getSnapshot().tabs.length): void {
   show();
   // A panel that appeared with no tabs has already opened one itself.
   if (before === 0 && tabs.getSnapshot().tabs.length > 0) return;

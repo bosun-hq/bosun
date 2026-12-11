@@ -583,6 +583,14 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.setRuntimeBilling(machineId, runtime, mode, ifRevision);
   };
 
+  readonly setRuntimeUpdateChecks: CommandClient["setRuntimeUpdateChecks"] = async (machineId, enabled, ifRevision) => {
+    const machine = (await this.source.machines()).find(row => row.id === machineId);
+    if (!machine?.runtimeUpdateChecks) {
+      throw new ProtocolError("unsupported_op", "The selected machine has not advertised update checks");
+    }
+    await this.client.setRuntimeUpdateChecks(machineId, enabled, ifRevision);
+  };
+
   readonly workspaceAction: CommandClient["workspaceAction"] = async (machineId, action) => {
     if (action.action !== "clean_completed" && await this.writer(action.workspace) !== machineId) {
       throw new ProtocolError("not_target", "Workspace belongs to another machine");

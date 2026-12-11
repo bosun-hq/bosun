@@ -19,9 +19,11 @@ import { runtimeRowBlock } from "../../data/native-profiles";
 import { runtimeById, settingsRuntimes } from "../../data/runtime-registry";
 import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
 import { SignInButton } from "../SignInSheet";
+import { RuntimeUpdateLines, RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
 /** One runtime of one machine, as the board draws it. Shared by the machine page and the runtimes page. */
-export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean }) {
+export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean;
+  /** For the update hint's actions; `leave` closes the page when a terminal opens. */ store?: Store | undefined; leave?: (() => void) | undefined }) {
   const runtime = () => props.machine.runtimes?.find(runtime => runtime.id === props.id);
   const limit = () => runtime()?.limits.find(limit => limit.remaining !== null && runtimeLimitIsCurrent(limit, Date.now()));
   const privacy = () => {
@@ -54,6 +56,7 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
             <Text class="shrink-0 text-xs leading-4 text-description">{`剩余 ${Math.round((item().remaining ?? 0) * 100)}%${item().resetAt ? `，${resetText(item().resetAt!, Date.now())}` : ""}`}</Text>
           </View>;
         }}</If>
+        <RuntimeUpdateLines id={props.id} machine={props.machine} store={props.store} leave={props.leave} />
       </If>
     </View>
     <If when={runtime()?.login === "logged_in" || runtime()?.login === "logged_out"}>
@@ -151,14 +154,15 @@ function PrivateNetworkRow(props: { machine: Machine; store: Store }) {
 }
 
 /** One machine's runtime rows, in settings order: a runtime listed only where it is reported has none elsewhere. */
-export function RuntimeRows(props: { machine: Machine; install?: boolean }) {
+export function RuntimeRows(props: { machine: Machine; install?: boolean; store?: Store | undefined; leave?: (() => void) | undefined }) {
   const listed = () => settingsRuntimes(props.machine.runtimes ?? []);
   return <Each of={listed()}>{(runtime, index) =>
-    <RuntimeRow id={runtime().id} machine={props.machine} install={props.install} last={index() === listed().length - 1} />}</Each>;
+    <RuntimeRow id={runtime().id} machine={props.machine} install={props.install} last={index() === listed().length - 1}
+      store={props.store} leave={props.leave} />}</Each>;
 }
 
 /** Header, runtimes, the board's intake and removal sections, and workspace cleanup. */
-export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void;
+export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void; leave?: () => void;
   /** Given only to the page of this Mac, and only where the host supplies the local-service port. */ localService?: LocalService }) {
   const status = () => machineStatus(props.machine);
   const editor = props.store ? machineEditor(() => props.machine, props.store) : undefined;
@@ -184,8 +188,12 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
     <If when={props.localService}>{service => <LocalServiceSection service={service()} />}</If>
     <If when={props.machine.runtimes}>
       <Section title="运行时">
-        <RuntimeRows machine={props.machine} install />
+        <RuntimeRows machine={props.machine} install store={props.store} leave={props.leave} />
         <View class="px-1 pt-3"><Text testID="settings-runtimes-statement" class="text-xs leading-4 text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text></View>
+        <If when={props.store}>{store => <>
+          <RuntimeUpdateSuggestion machine={props.machine} store={store()} />
+          <RuntimeUpdateSettingRow machine={props.machine} store={store()} />
+        </>}</If>
       </Section>
     </If>
     <If when={props.store}>{store => <>
