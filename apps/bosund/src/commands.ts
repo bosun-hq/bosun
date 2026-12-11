@@ -38,7 +38,7 @@ export type CommandBody =
     /** The profile a subtask approval names (§8.4); kept only by a writer that enforces profiles. */
     profile?: string;
   }
-  | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user" };
+  | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user"; decline?: true };
 
 export class CommandError extends Error {
   constructor(readonly code: string, message = code) {
@@ -266,7 +266,9 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
     }
     case "answer":
       if (body.origin !== "user") throw new CommandError("invalid", "answer origin must be user");
-      return { op: "answer", thread, item: text(body, "item"), request: id(body, "request"), bind: text(body, "bind"), answer: answers(body, "answer"), origin: "user" };
+      if (body.decline !== undefined && body.decline !== true) throw new CommandError("invalid", "decline must be true");
+      return { op: "answer", thread, item: text(body, "item"), request: id(body, "request"), bind: text(body, "bind"), answer: answers(body, "answer"), origin: "user",
+        ...(body.decline === true && { decline: true as const }) };
     default:
       throw new CommandError("unsupported_op", `op ${String(body.op).slice(0, 32)} is not handled yet`);
   }

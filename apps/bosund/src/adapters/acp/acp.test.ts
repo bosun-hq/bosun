@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
   ACP_SCHEMA_TAG, AGENT_METHODS, CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, ERROR_CODES, MESSAGE_CONTENT, PERMISSION_OPTIONS,
-  PERMISSION_OUTCOMES, SESSION_UPDATES, STOP_REASONS, TOOL_CONTENT, TOOL_STATUSES,
+  PERMISSION_OUTCOMES, SESSION_UPDATES, STOP_REASONS, TOOL_CONTENT, TOOL_STATUSES, elicitationTiers, tier,
 } from "./acp.ts";
 
 type Json = Record<string, any>;
@@ -31,6 +31,20 @@ test("every agent-to-client request and notification has one tier", () => {
   expect(keys(CLIENT_REQUESTS)).toEqual(methods("AgentRequest"));
   expect(keys(CLIENT_NOTIFICATIONS)).toEqual(sorted([...methods("AgentNotification"), ...Object.values(meta.protocolMethods)]));
   expect(sorted([...Object.keys(CLIENT_REQUESTS), ...methods("AgentNotification")])).toEqual(sorted(Object.values(meta.clientMethods)));
+});
+
+test("both elicitation views cover exactly the pinned schema, and only the form view answers or consumes", () => {
+  for (const capability of ["form", "reject"] as const) {
+    const { requests, notifications } = elicitationTiers(capability);
+    expect(keys(requests)).toEqual(methods("AgentRequest"));
+    expect(keys(notifications)).toEqual(sorted([...methods("AgentNotification"), ...Object.values(meta.protocolMethods)]));
+    for (const [name, [, reason]] of Object.entries({ ...requests, ...notifications })) expect(`${name}: ${reason}`).toMatch(/: \S.{8,}/);
+    expect([tier(requests, "elicitation/create"), tier(notifications, "$/cancel_request")])
+      .toEqual(capability === "form" ? ["answered", "consumed"] : ["refused", "unhandled"]);
+    expect(tier(notifications, "elicitation/complete")).toBe("unhandled");
+  }
+  // The shared tables, which runtimes without a view of their own use, stay the refusing ones.
+  expect(elicitationTiers("reject")).toEqual({ requests: CLIENT_REQUESTS, notifications: CLIENT_NOTIFICATIONS });
 });
 
 test("every discriminator and enum value of the pinned schema has one tier", () => {

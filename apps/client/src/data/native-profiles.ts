@@ -66,22 +66,24 @@ export const DSH_SUMMARY = "DSH 自行决定哪些操作要先问你；Bosun 只
 
 /**
  * What the Antigravity profile means, read before every signature that names it: the consent sheet of a new thread or a switch,
- * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity.
+ * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity. `relaysQuestions` is that
+ * machine saying it relays the CLI's questions (§10.5): no writer publishes that yet, so nothing passes it.
  */
-export function agyStatement(machine: string): string[] {
+export function agyStatement(machine: string, relaysQuestions = false): string[] {
   return [
     "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
     "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
     "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
     `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,
     "你的提示词和项目内容会发送到 Antigravity 的模型和搜索服务，包括它提供的非 Google 模型。它的对话记录由 CLI 保存在 Bosun 之外，Bosun 无法删除。",
+    ...(relaysQuestions ? ["Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。"] : []),
     "Antigravity 是实验性的。",
   ];
 }
 
 /** The statement of a profile, for the sentences every profile shares (consent, explainer, adoption). */
-export function profileStatement(profile: ProfileId, machine: string): string[] {
-  return profile === AGY_PROFILE ? agyStatement(machine) : dshStatement(machine);
+export function profileStatement(profile: ProfileId, machine: string, relaysQuestions = false): string[] {
+  return profile === AGY_PROFILE ? agyStatement(machine, relaysQuestions) : dshStatement(machine);
 }
 
 /** The runtime label of a profile ("DSH", "Antigravity"). */
@@ -182,7 +184,7 @@ export type ProfileConsentSheet = {
  * The sheet shown each time a profile runtime (DSH, Antigravity) is picked for a new thread, a scratch thread or a switch. Confirm
  * signs the command with `profile`.
  */
-export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
+export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose, relaysQuestions = false): ProfileConsentSheet {
   const runtime = profileRuntimeLabel(profile);
   const name = profileName(profile) ?? "执行配置";
   const intro = purpose.kind === "create" ? `在 ${machine} 上用 ${runtime} 新建线程（项目：${purpose.project}），线程会记录 ${name}。`
@@ -191,7 +193,7 @@ export function consentSheet(profile: ProfileId, machine: string, purpose: Conse
   return {
     title: profile === AGY_PROFILE ? `使用 ${runtime}（实验性）` : `使用 ${runtime}`,
     intro,
-    lines: profileStatement(profile, machine),
+    lines: profileStatement(profile, machine, relaysQuestions),
     footer: `每次选择 ${runtime} 时都会显示这些说明。确认后才会发出，取消则什么都不发送。`,
     confirm: `使用 ${runtime}`,
     cancel: "取消",
@@ -240,12 +242,13 @@ export type ThreadProfileExplainer = {
 };
 
 /** The explainer under the chip or marker: what the state means, and whether adoption is offered and why not. */
-export function threadProfileExplainer(profile: ThreadProfile, input: { machine: string; offer: ProfileOffer | undefined; writable: boolean }): ThreadProfileExplainer | undefined {
+export function threadProfileExplainer(profile: ThreadProfile,
+  input: { machine: string; offer: ProfileOffer | undefined; writable: boolean; relaysQuestions?: boolean }): ThreadProfileExplainer | undefined {
   if (profile.kind === "valid") {
     const runtime = profileRuntimeLabel(profile.profile);
     return { title: profileName(profile.profile) ?? "执行配置", lines: [
       `这个线程在 ${profileName(profile.profile) ?? "执行配置"}下运行，是你在新建或换成 ${runtime} 时签名同意的。`,
-      ...profileStatement(profile.profile, input.machine),
+      ...profileStatement(profile.profile, input.machine, input.relaysQuestions),
     ] };
   }
   if (profile.kind !== "missing") return undefined;
@@ -281,6 +284,8 @@ export type AdoptionInput = {
   recorded: boolean;
   /** Messages waiting in the thread's queue. */
   queued: number;
+  /** The writer machine says it relays the runtime's questions (see `agyStatement`). */
+  relaysQuestions?: boolean;
 };
 
 export type AdoptionConfirmation = {
@@ -309,7 +314,7 @@ export function adoptionConfirmation(input: AdoptionInput): AdoptionConfirmation
       "记录不会改变正在运行的这一轮，也不改变模型、思考强度或权限模式。",
     ],
     meaning: `${name}意味着：`,
-    statement: profileStatement(profile, input.machine),
+    statement: profileStatement(profile, input.machine, input.relaysQuestions),
     warnings: [
       input.queued > 0
         ? `这个线程有 ${input.queued} 条排队的消息。记录之后，它们和其他被暂停的工作可能会接着运行。`

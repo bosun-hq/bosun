@@ -275,12 +275,14 @@ export function questionRow(body: RecordBody): QuestionItem | undefined {
       ? { selected: [legacy], other: null } : { selected: [], other: legacy }]];
   }));
   // Codex's async question is attached to a completed message. There is no waiting RPC.
-  const state = activeStatus(body) ? "waiting" : body.status !== "completed" ? "skipped"
-    : Object.keys(answer).length ? "answered" : "unanswered";
+  const state = activeStatus(body) ? "waiting" : body.status === "declined" ? "declined"
+    : body.status !== "completed" ? "skipped" : Object.keys(answer).length ? "answered" : "unanswered";
   return {
     kind: "question", id, machine: "", runtime: "", questions, state,
     ...(state === "answered" && { answer }),
-    ...(state === "unanswered" && data.delivery === "follow_up" && { note: "可在输入框回复此提问。" }),
+    ...(state === "waiting" && data.declinable === true && { declinable: true }),
+    ...(state === "unanswered" && data.delivery === "follow_up" && { note: "这不是答题卡：在输入框发送的内容会作为一条新消息发给智能体。" }),
+    ...(state === "declined" && { note: "你选择了不回答" }),
     ...(state === "skipped" && { note: (Object.hasOwn(interruption, text(data.reason)) ? interruption[text(data.reason)] : undefined) ?? "已跳过。" }),
   };
 }
