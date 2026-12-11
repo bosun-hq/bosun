@@ -327,10 +327,12 @@ test("an unanswerable request is answered cancelled, conveys nothing and is not 
 });
 
 test("an answerable request answered cancelled without a card, outside a run or without input, leaves its call tracked", async () => {
-  // After the turn ended: no run accepts requests.
+  // After the turn ended, even in the same stdout read chunk: no run accepts requests.
   const late = await peer();
-  const ended = await late.start(script({ end: { stopReason: "end_turn" } }, toolCall("c9", command()), permission("late", "c9"),
-    { wait: "late", expect: { outcome: "cancelled" } }, toolUpdate("c9", { status: "completed" })));
+  const ended = await late.start(script(
+    { together: [{ end: { stopReason: "end_turn" } }, toolCall("c9", command()), permission("late", "c9")] },
+    { wait: "late", expect: { outcome: "cancelled" } }, toolUpdate("c9", { status: "completed" }),
+  ));
   if (!ended.ok) throw new Error(ended.code);
   expect((await ended.done).status).toBe("completed");
   await until(() => late.state.versionGate("1.5.25")?.state === "quarantined", "quarantine");

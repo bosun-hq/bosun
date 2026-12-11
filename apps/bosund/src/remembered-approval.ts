@@ -9,6 +9,7 @@ import { computeBind, sameBind, type BindInput } from "./adapters/bind.ts";
 import { classifyApprovalPath } from "./approval-path-policy.ts";
 import { projectRelativeApprovalPath } from "./approval-policy.ts";
 import type { OpenedCommand } from "./identity.ts";
+import { CLAUDE } from "./runtimes/claude.ts";
 
 export interface RememberedApprovalContext {
   thread: string;
@@ -170,7 +171,7 @@ export function canRememberApproval(context: RememberedApprovalContext, input: R
     });
   }
   if (input.type === "tool") {
-    if (action.server !== "claude" || typeof action.name !== "string" || !SAFE_CLAUDE_READ_TOOLS.has(action.name)) {
+    if (action.server !== CLAUDE.id || typeof action.name !== "string" || !SAFE_CLAUDE_READ_TOOLS.has(action.name)) {
       return false;
     }
     const toolInput = object(action.input);

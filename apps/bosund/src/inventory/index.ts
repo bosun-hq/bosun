@@ -25,6 +25,9 @@ import {
   type RateLimitState,
   type RuntimeInventory,
 } from "./types.ts";
+import { CLAUDE } from "../runtimes/claude.ts";
+import { CODEX } from "../runtimes/codex.ts";
+import type { QuotaRuntime } from "./runtime-quota-cadence.ts";
 
 export * from "./types.ts";
 export { accountId } from "./accounts.ts";
@@ -125,10 +128,10 @@ export class InventoryService {
   async refreshRuntimes(skipQuota = false): Promise<RuntimeInventory[]> {
     const result = await probeRuntimes({ ...this.probeOptions(), skipQuota });
     if (this.closed) return [];
-    const codex = this.accountFor("codex");
-    const claude = this.accountFor("claude");
-    const previous = this.runtimes.find(runtime => runtime.id === "codex");
-    const current = result.runtimes.find(runtime => runtime.id === "codex");
+    const codex = this.accountFor(CODEX.id);
+    const claude = this.accountFor(CLAUDE.id);
+    const previous = this.runtimes.find(runtime => runtime.id === CODEX.id);
+    const current = result.runtimes.find(runtime => runtime.id === CODEX.id);
     const problem = current?.catalogProblem;
     if (current && problem) {
       if (problem !== "empty" && problem !== "account_changed" &&
@@ -141,11 +144,11 @@ export class InventoryService {
       }
     }
     this.runtimes = result.runtimes;
-    if (this.accountFor("codex") !== codex) {
+    if (this.accountFor(CODEX.id) !== codex) {
       this.codexAccountGeneration++;
       delete this.nativeQuota.codex;
     }
-    if (this.accountFor("claude") !== claude) {
+    if (this.accountFor(CLAUDE.id) !== claude) {
       this.claudeAccountGeneration++;
       this.claudeWindows.clear();
       delete this.nativeQuota.claude;
@@ -155,7 +158,7 @@ export class InventoryService {
     for (const runtime of result.runtimes) {
       const active = runtime.accounts[0];
       if (active) {
-        if (runtime.id === "codex") this.usage.noteCodexAccount(active.id);
+        if (runtime.id === CODEX.id) this.usage.noteCodexAccount(active.id);
         if (!skipQuota) this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
       }
       for (const account of runtime.accounts) {
@@ -221,22 +224,22 @@ export class InventoryService {
     return this.runtimes.find((r) => r.id === runtime)?.accounts[0]?.id ?? "unknown";
   }
 
-  private quotaLogin(runtime: "claude" | "codex"): ProbedRuntime | undefined {
+  private quotaLogin(runtime: QuotaRuntime): ProbedRuntime | undefined {
     const active = this.runtimes.find(row => row.id === runtime);
     const account = active?.accounts[0];
     if (active?.path && active.login === "logged_in" &&
-        (runtime === "claude" ? account?.method === "claude.ai" && account.label : account?.method === "chatgpt")) return active;
+        (runtime === CLAUDE.id ? account?.method === "claude.ai" && account.label : account?.method === "chatgpt")) return active;
   }
 
-  canProbeRuntimeQuota(runtime: "claude" | "codex"): boolean {
+  canProbeRuntimeQuota(runtime: QuotaRuntime): boolean {
     return !this.closed && !!this.quotaLogin(runtime);
   }
 
-  async refreshRuntimeQuotaDetailed(runtime: "claude" | "codex", connected: () => boolean): Promise<QuotaProbeOutcome> {
+  async refreshRuntimeQuotaDetailed(runtime: QuotaRuntime, connected: () => boolean): Promise<QuotaProbeOutcome> {
     const active = this.quotaLogin(runtime);
     const expected = active?.accounts[0];
     if (!active?.path || !expected || !connected()) return { ok: false };
-    const generation = () => runtime === "codex" ? this.codexAccountGeneration : this.claudeAccountGeneration;
+    const generation = () => runtime === CODEX.id ? this.codexAccountGeneration : this.claudeAccountGeneration;
     const before = generation();
     let result: Awaited<ReturnType<typeof probeRuntimeQuota>>;
     try {
@@ -257,7 +260,7 @@ export class InventoryService {
     return { ok: true };
   }
 
-  async refreshRuntimeQuota(runtime: "claude" | "codex", connected: () => boolean): Promise<boolean> {
+  async refreshRuntimeQuota(runtime: QuotaRuntime, connected: () => boolean): Promise<boolean> {
     return (await this.refreshRuntimeQuotaDetailed(runtime, connected)).ok;
   }
 
@@ -265,14 +268,14 @@ export class InventoryService {
   runtimeQuota(now = this.now()): CurrentRuntimeQuota {
     if (this.closed) return {};
     const currentCodex = this.currentCodexQuota(now);
-    const account = this.accountFor("claude");
+    const account = this.accountFor(CLAUDE.id);
     const currentClaude = account === "unknown" ? undefined : currentClaudeQuota(account, this.nativeQuota.claude, this.claudeWindows.values(), now);
     return { ...(currentCodex && { codex: currentCodex }), ...(currentClaude && { claude: currentClaude }) };
   }
 
   private currentCodexQuota(now: number) {
     const codex = this.nativeQuota.codex;
-    if (!codex || codex.account !== this.accountFor("codex") || !freshQuotaTime(codex.observedAt, now)) return;
+    if (!codex || codex.account !== this.accountFor(CODEX.id) || !freshQuotaTime(codex.observedAt, now)) return;
     const liveSpendBlock = this.book.list(now).some(row => row.account === codex.account &&
       row.native === "spend_control" && row.at >= codex.observedAt && row.limited);
     return liveSpendBlock ? { ...codex, spendControlReached: true, access: "blocked" as const } : codex;
@@ -291,7 +294,7 @@ export class InventoryService {
   }
 
   private observeClaudeQuota(snapshot: QuotaSnapshot): void {
-    const account = this.accountFor("claude");
+    const account = this.accountFor(CLAUDE.id);
     if (account === "unknown" || snapshot.account !== account) return;
     const event = normalizeClaudeQuotaEvent(snapshot);
     const now = this.now();
@@ -315,8 +318,8 @@ export class InventoryService {
   quotaSink(): (snapshot: QuotaSnapshot) => void {
     return (snapshot) => {
       if (this.closed) return;
-      const account = snapshot.account ?? (snapshot.runtime === "codex" ? null : this.accountFor(snapshot.runtime));
-      if (snapshot.runtime === "claude") this.observeClaudeQuota(snapshot);
+      const account = snapshot.account ?? (snapshot.runtime === CODEX.id ? null : this.accountFor(snapshot.runtime));
+      if (snapshot.runtime === CLAUDE.id) this.observeClaudeQuota(snapshot);
       if (account && this.book.observeQuota(account, snapshot)) this.saveRateLimits();
     };
   }
@@ -333,7 +336,7 @@ export class InventoryService {
 
   rateLimits(): RateLimitState[] {
     return this.book.list(this.now()).filter(limit =>
-      limit.runtime !== "codex" || this.usage.hasCodexAccount(limit.account));
+      limit.runtime !== CODEX.id || this.usage.hasCodexAccount(limit.account));
   }
 
   /** Runtimes without local labels. Health reports the binary probe; quotas are separate. */

@@ -1,0 +1,146 @@
+{
+ "empty": {
+  "runtimes": [
+   {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
+   {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+  ],
+  "rateLimits": [],
+  "runtimeQuota": {}
+ },
+ "signedIn": {
+  "runtimes": [
+   {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"logged_in","accounts":[{"id":"acct_uy37rfc6rqb7i7oo462trrht5l","runtime":"claude","plan":null,"method":"claude.ai","label":"user@example.invalid"}],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
+   {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_in","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+  ],
+  "rateLimits": [],
+  "runtimeQuota": {}
+ },
+ "credentialsFiles": {
+  "runtimes": [
+   {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
+   {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+  ],
+  "rateLimits": [],
+  "runtimeQuota": {}
+ },
+ "unreadableConfig": {
+  "runtimes": [
+   {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
+   {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+  ],
+  "rateLimits": [],
+  "runtimeQuota": {}
+ },
+ "reads": {
+  "empty": {
+   "agy": {"binary":"<root>/probe/bin/agy","cwd":"<root>/probe/homes/empty","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "claude": {"binary":"<root>/probe/bin/claude","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "codex": {"binary":"<root>/probe/bin/codex","mode":"inventory","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}}
+  },
+  "signedIn": {
+   "agy": {"binary":"<root>/probe/bin/agy","cwd":"<root>/probe/homes/signed-in","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "claude": {"binary":"<root>/probe/bin/claude","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "codex": {"binary":"<root>/probe/bin/codex","mode":"inventory","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}}
+  },
+  "credentialsFiles": {
+   "agy": {"binary":"<root>/probe/bin/agy","cwd":"<root>/probe/homes/credentials-files","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "claude": {"binary":"<root>/probe/bin/claude","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "codex": {"binary":"<root>/probe/bin/codex","mode":"inventory","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}}
+  },
+  "unreadableConfig": {
+   "agy": {"binary":"<root>/probe/bin/agy","cwd":"<root>/probe/homes/unreadable-config","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "claude": {"binary":"<root>/probe/bin/claude","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}},
+   "codex": {"binary":"<root>/probe/bin/codex","mode":"inventory","env":{"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}}
+  }
+ },
+ "launches": [
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/credentials-files","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/empty","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/signed-in","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
+  }
+ ]
+}

@@ -32,6 +32,7 @@ import type { RelayMessage } from "./relay-client.ts";
 import type { DaemonStore, WriterPosition } from "./store.ts";
 import { affectsRunProgress, ThreadRunProgress } from "./run-progress.ts";
 import type { ScratchPrivacy } from "./scratch/privacy.ts";
+import { CODEX } from "./runtimes/codex.ts";
 
 /** `hash(record)` (§3.1) of a stored envelope. */
 export function envelopeHash(env: RecordEnvelope): Uint8Array {
@@ -305,7 +306,7 @@ export class ThreadWriter {
     let size = envelopeBytes(built.envelope);
     if (clean.kind === "ref" && size > MAX_REFERENCE_ENVELOPE_BYTES) throw new RecordTooLargeError(size);
     if (size <= this.maxBytes && clean.kind === "approval_request" && clean.status === "waiting" &&
-        clean.native?.provider === "codex" && clean.data.type === "file_change") {
+        clean.native?.provider === CODEX.id && clean.data.type === "file_change") {
       // Reserve the longest Codex resolution and a future sequence and timestamp before exposing the bind.
       const maxTimestamp = Number.MAX_SAFE_INTEGER;
       const resolution = { decision: "approve_session", by: "dev_" + "a".repeat(26), at: maxTimestamp };

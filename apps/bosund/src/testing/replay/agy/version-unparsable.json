@@ -1,0 +1,36 @@
+{
+ "results": [
+  {
+   "next": {"error":"AgyUnavailable","failure":{"class":"runtime_unavailable","retryable":false,"message":"Antigravity did not report a version Bosun can check"},"message":"Antigravity did not report a version Bosun can check"}
+  },
+  {
+   "prerelease": {"error":"AgyUnavailable","failure":{"class":"runtime_unavailable","retryable":false,"message":"Antigravity did not report a version Bosun can check"},"message":"Antigravity did not report a version Bosun can check"}
+  },
+  {
+   "prefixed": {"error":"AgyUnavailable","failure":{"class":"runtime_unavailable","retryable":false,"message":"Antigravity did not report a version Bosun can check"},"message":"Antigravity did not report a version Bosun can check"}
+  }
+ ],
+ "stream": [],
+ "logs": [],
+ "processes": {
+  "peer1": {
+   "launches": [{"argv":["acp"],"env":{"PATH":"/usr/bin:/bin","HOME":"<root>/peer1/home","LANG":"C.UTF-8","USER":"replay","XDG_CONFIG_HOME":"<root>/peer1/home/.config","GEMINI_API_KEY":"kept-by-today's-scrubber","AGY_CLI_DISABLE_AUTO_UPDATE":"true","DSH_TELEMETRY_DISABLED":"1"}}],
+   "toAgent": [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"bosun","version":"0.1.0"}}}],
+   "fromAgent": [{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"next"},"agentCapabilities":{"loadSession":true,"load_session":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"authMethods":[{"id":"oauth-personal","name":"oauth-personal"},{"id":"oauth-business","name":"oauth-business"},{"id":"gemini-api-key","name":"gemini-api-key"},{"id":"agent-platform","name":"agent-platform"}]}}]
+  },
+  "peer2": {
+   "launches": [{"argv":["acp"],"env":{"PATH":"/usr/bin:/bin","HOME":"<root>/peer2/home","LANG":"C.UTF-8","USER":"replay","XDG_CONFIG_HOME":"<root>/peer2/home/.config","GEMINI_API_KEY":"kept-by-today's-scrubber","AGY_CLI_DISABLE_AUTO_UPDATE":"true","DSH_TELEMETRY_DISABLED":"1"}}],
+   "toAgent": [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"bosun","version":"0.1.0"}}}],
+   "fromAgent": [{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25-rc.1"},"agentCapabilities":{"loadSession":true,"load_session":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"authMethods":[{"id":"oauth-personal","name":"oauth-personal"},{"id":"oauth-business","name":"oauth-business"},{"id":"gemini-api-key","name":"gemini-api-key"},{"id":"agent-platform","name":"agent-platform"}]}}]
+  },
+  "peer3": {
+   "launches": [{"argv":["acp"],"env":{"PATH":"/usr/bin:/bin","HOME":"<root>/peer3/home","LANG":"C.UTF-8","USER":"replay","XDG_CONFIG_HOME":"<root>/peer3/home/.config","GEMINI_API_KEY":"kept-by-today's-scrubber","AGY_CLI_DISABLE_AUTO_UPDATE":"true","DSH_TELEMETRY_DISABLED":"1"}}],
+   "toAgent": [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"bosun","version":"0.1.0"}}}],
+   "fromAgent": [{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"v1.5.25"},"agentCapabilities":{"loadSession":true,"load_session":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"authMethods":[{"id":"oauth-personal","name":"oauth-personal"},{"id":"oauth-business","name":"oauth-business"},{"id":"gemini-api-key","name":"gemini-api-key"},{"id":"agent-platform","name":"agent-platform"}]}}]
+  }
+ },
+ "files": {
+  "agy-quarantine.json": null,
+  "agy-catalog.json": null
+ }
+}

@@ -11,6 +11,7 @@ import { gateFailure, ProfileRefusal } from "./profiles.ts";
 import type { CommandDisposition, DaemonStore, ThreadInfo } from "./store.ts";
 import type { ApplyResult, CommandContext } from "./thread.ts";
 import type { ThreadWriter } from "./writer.ts";
+import { CODEX } from "./runtimes/codex.ts";
 
 export interface LimitClock {
   now(): number;
@@ -313,13 +314,13 @@ export class ThreadLimit {
     }
     if (!current()) return this.stale(ctx);
     if (result.account !== state.data.account &&
-      !(adapter.runtime === "codex" && result.account === null && result.quota.state === "unknown")) {
+      !(adapter.runtime === CODEX.id && result.account === null && result.quota.state === "unknown")) {
       if (ctx) throw new CommandError("runtime_unavailable");
       this.stop(state, false);
       return;
     }
     if (result.quota.state === "limited") return this.stillLimited(state, result.quota.resetAt, ctx);
-    if (result.quota.state === "unknown" && adapter.runtime === "codex") {
+    if (result.quota.state === "unknown" && adapter.runtime === CODEX.id) {
       if (ctx) throw new CommandError("probe_unknown");
       const next = onInconclusiveLimitProbe(state.data, "timer", this.opts.clock.now());
       if (next.outcome === "stopped") this.stop(state, false);
@@ -344,7 +345,7 @@ export class ThreadLimit {
       ctx?.persist({ kind: "handoff", accepted: dispatched(run), limit: { pauseId: handoff.pauseId, run } });
     });
 
-    const guarded = adapter.runtime === "codex" ? { ...input, canDispatch: current } : input;
+    const guarded = adapter.runtime === CODEX.id ? { ...input, canDispatch: current } : input;
     const started = await (this.opts.start ? this.opts.start(adapter, guarded) : adapter.startRun(guarded)).catch(() => null);
     if (this.confirmed(input)) {
       if (started?.ok) this.opts.track(adapter, started, run);

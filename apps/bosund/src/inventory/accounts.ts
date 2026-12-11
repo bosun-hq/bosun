@@ -105,16 +105,3 @@ export class AccountRegistry {
     renameSync(tmp, this.file);
   }
 }
-
-/** DSH exposes no account API. Record an opaque credential and configuration identity for the active route. */
-export async function dshAccount(env: Env): Promise<string | null> {
-  const directory = env.DSH_HOME ?? join(userHome(env), ".dsh");
-  try {
-    const credentials = await Bun.file(join(directory, ".credentials.yaml")).text();
-    if (!credentials.trim()) return null;
-    const settings = await Bun.file(join(directory, "settings.yaml")).text().catch(() => "");
-    return accountId("dsh", JSON.stringify([credentials, settings]));
-  } catch {
-    return null;
-  }
-}

@@ -1,0 +1,151 @@
+// The daemon's runtime descriptor registry: the only closed list of runtime ids in the daemon. Every other module asks
+// a descriptor what a runtime is, where it is installed, how its login is read, how it launches and which of Bosun's
+// features it takes part in. What a runtime does once it runs (launch details, authentication, permission semantics,
+// typed shapes, catalog, outcome mapping, resume and notices) stays in its own modules under `adapters/<id>/` and
+// `runtimes/<id>.ts`. The wire validators in `@bosun/protocol` and `@bosun/identity` keep their own closed lists.
+import type { ProfileId } from "@bosun/protocol";
+import type { Env } from "../config.ts";
+import type { Runner } from "../exec.ts";
+import type { AdapterConfig, BosunMode, RuntimeAdapter } from "../adapters/types.ts";
+import type { FactoryOptions } from "../adapters/factory.ts";
+import type { AdapterFactory } from "../thread.ts";
+import type { ProbeContext, ProbeRow } from "../inventory/runtimes-probe.ts";
+import type { RuntimeStatus } from "../runtimes.ts";
+import { AGY } from "./agy.ts";
+import { CLAUDE } from "./claude.ts";
+import { CODEX } from "./codex.ts";
+import { DSH } from "./dsh.ts";
+
+export type LoginState = "logged_in" | "logged_out" | "unknown";
+
+export interface LoginInfo {
+  state: LoginState;
+  /** Short, non-secret method label (e.g. "claude.ai", "auth.json"). */
+  method: string | null;
+  /** Human-readable explanation. Never contains credential contents. */
+  detail: string;
+}
+
+export interface LoginContext {
+  env: Env;
+  home: string;
+  binary: string;
+  run: Runner;
+  timeoutMs: number;
+}
+
+/** What an adapter opener gets from the production factory. */
+export interface OpenContext {
+  thread: Parameters<AdapterFactory>[0];
+  config: AdapterConfig;
+  /** The thread's mode, narrowed by the continuation route and the writer's cap. */
+  mode: BosunMode;
+  /** The writer's cap that narrowed `mode`. */
+  modeCap: BosunMode;
+  /** The production factory's options. */
+  options: FactoryOptions;
+  /** This runtime's cached discovery status. */
+  status(): Promise<RuntimeStatus | undefined>;
+}
+
+export interface RuntimeDescriptor {
+  readonly id: RuntimeId;
+  /** Display name, used in discovery rows and in neutral failure text. */
+  readonly name: string;
+  readonly binary: {
+    /** The command looked up in `PATH`, then in the extra directories. */
+    readonly command: string;
+    /** This runtime's own absolute install locations, tried last. */
+    candidates(home: string): string[];
+  };
+  /** Discovery and the inventory probe run this runtime in the writer's login-shell environment when one is given. */
+  readonly loginShellEnv: boolean;
+  /** The environment of `--version`, in runtime discovery and in the inventory probe. */
+  readonly versionEnv: { discovery(env: Env): Env; probe(env: Env): Env };
+  /**
+   * How the inventory probe reads `--version`: parsed loosely from stdout or stderr, or as its literal first line, which
+   * the runtime's own version gate then checks (`probe`).
+   */
+  readonly version: "parsed" | "first_line";
+  /** Read-only login check from the runtime's own files; it never reads secret values. */
+  login(ctx: LoginContext): Promise<LoginInfo>;
+  /** The inventory probe after `--version`: login, accounts, catalog and quota. Without it, `login` alone. */
+  probe?(ctx: ProbeContext): Promise<ProbeRow>;
+  /** Where the model catalog comes from. */
+  readonly catalog: "sdk_init" | "app_server_list" | "observed" | "none";
+  /** The privacy launch policy the discovery row publishes. */
+  readonly privacy?: { readonly sessionLogUpload: false; readonly telemetry: false };
+  /** The execution profile this runtime runs only under. */
+  readonly profile?: ProfileId;
+  /** Its discovery row publishes the runtime's own build state (version gate and quarantine). */
+  readonly buildState: boolean;
+  readonly capabilities: {
+    /** A writer-local route change, which carries no client signature, may select it. */
+    readonly localRoute: boolean;
+    /** A runtime switch may choose its effort and fast mode. */
+    readonly switchEffort: boolean;
+    /** `thread_settings` applies to its live session. */
+    readonly liveSettings: boolean;
+    /** Bosun's task tools are attached. */
+    readonly taskTools: boolean;
+    /** How Bosun's MCP servers reach it: called in process by its SDK, or served on a loopback endpoint. */
+    readonly mcpTransport: "in_process" | "endpoint";
+    /** Task tool calls are bounded by Bosun's tool timeout. */
+    readonly taskToolTimeout: boolean;
+    /** It can be a subtask target, and a task policy can name it. */
+    readonly subtaskTarget: boolean;
+    /** A child on it can return a structured result. */
+    readonly structuredResults: boolean;
+    /** Bosun's recall and artifact MCP servers are attached. */
+    readonly bosunMcp: boolean;
+    /** Project MCP registrations are forwarded to it. */
+    readonly projectMcp: boolean;
+    /** Bosun permission modes and approval rules apply, beyond `approval_required`; published as `permissionCaps`. */
+    readonly permissionModes: boolean;
+    /** Imported native history continues on it. */
+    readonly nativeHistory: boolean;
+    /**
+     * The writer checks the runtime's own conditions at creation, switch and every turn: a version its shared state
+     * lets run, and no applicable approval rule it cannot enforce.
+     */
+    readonly runtimeGate: boolean;
+    /** A profile-absent thread recorded before profiles existed keeps its behaviour. */
+    readonly legacyProfileException: boolean;
+  };
+  /** Opens its adapter for one thread. */
+  open(ctx: OpenContext): Promise<RuntimeAdapter>;
+}
+
+/** The id of every runtime this daemon knows; `descriptors()` holds exactly one descriptor for each. */
+export type RuntimeId = "claude" | "codex" | "dsh" | "agy";
+
+type Descriptors = readonly RuntimeDescriptor[];
+
+let known: Descriptors | undefined;
+
+/**
+ * Every runtime this daemon knows, in discovery order. The list is built on first use: the per-runtime modules import
+ * modules that import this one, so nothing here reads them while modules are still loading.
+ */
+export function descriptors(): Descriptors {
+  return known ??= [CLAUDE, CODEX, DSH, AGY];
+}
+
+/** The descriptor of `id`, or undefined for a runtime this daemon does not know. */
+export function descriptor(id: unknown): RuntimeDescriptor | undefined {
+  return descriptors().find(entry => entry.id === id);
+}
+
+export function isRuntimeId(id: unknown): id is RuntimeId {
+  return descriptor(id) !== undefined;
+}
+
+/** The ids of the runtimes a capability holds for, in discovery order. */
+export function runtimeIds(where: (entry: RuntimeDescriptor) => boolean = () => true): RuntimeId[] {
+  return descriptors().filter(where).map(entry => entry.id);
+}
+
+/** Whether `id` is a known runtime whose capability `key` holds. */
+export function can(id: unknown, key: keyof RuntimeDescriptor["capabilities"]): boolean {
+  return !!descriptor(id)?.capabilities[key];
+}

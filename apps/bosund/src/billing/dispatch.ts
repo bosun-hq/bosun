@@ -1,6 +1,7 @@
 import { isRuntimeBillingMode, type RuntimeBillingMode, type RuntimeBillingRuntime } from "@bosun/protocol";
 import { CommandError } from "../commands.ts";
 import { accountId } from "../inventory/accounts.ts";
+import { CLAUDE } from "../runtimes/claude.ts";
 
 /** Persisted only in writer-local native session state. */
 export interface SessionBillingBinding {
@@ -49,7 +50,7 @@ const subscriptionRoutes = {
 export function eligibleCredential(runtime: RuntimeBillingRuntime, credential: LocalBillingCredential | undefined): credential is LocalBillingCredential {
   if (!credential || !generationId.test(credential.generation) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(credential.provider)) return false;
   const { source, endpoint } = credential;
-  if (runtime === "claude" ? source !== "anthropic_env" && source !== "anthropic_user_settings"
+  if (runtime === CLAUDE.id ? source !== "anthropic_env" && source !== "anthropic_user_settings"
     : source !== "openai_env" && source !== "codex_env" && source !== "codex_auth_store") return false;
   try {
     const url = new URL(endpoint);

@@ -14,26 +14,20 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
-import { agyLaunchEnv } from "../adapters/agy/launch.ts";
 import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
 import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
 import { type Env, userHome } from "../config.ts";
 import { type Runner, runArgv } from "../exec.ts";
-import {
-  RUNTIMES,
-  type RuntimeId,
-  defaultExtraCandidates,
-  defaultExtraDirs,
-  findBinary,
-  parseVersion,
-  runtimeEnv,
-} from "../runtimes.ts";
-import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
+import { defaultExtraCandidates, defaultExtraDirs, findBinary, parseVersion } from "../runtimes.ts";
+import { descriptors, type RuntimeId } from "../runtimes/registry.ts";
+import { CLAUDE } from "../runtimes/claude.ts";
+import { CODEX } from "../runtimes/codex.ts";
+import { AGY } from "../runtimes/agy.ts";
 import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
 import { claudeUsageObservations, readClaudeUsage, type ClaudeUsageReader } from "./claude-usage.ts";
 import { normalizeModelCatalog, readClaudeModels, type ClaudeModelReader } from "./model-catalog.ts";
 import { codexProbeObservations, type RateLimitObservation } from "./ratelimits.ts";
-import { extractRateLimitWait } from "./runtime-quota-cadence.ts";
+import { extractRateLimitWait, type QuotaRuntime } from "./runtime-quota-cadence.ts";
 import {
   normalizeClaudeQuota, normalizeCodexQuota, normalizeCodexResetCredits,
   type NativeCodexResetCredits, type NativeRuntimeQuota,
@@ -129,7 +123,7 @@ async function probeAgy(binary: string, env: Env, version: string | null, option
 
 /** The Antigravity CLI row as the quarantine stands now, which may be later than its probe. */
 export function currentAgyRow<T extends RuntimeInventory>(row: T, state: AgyState | undefined, at: number): T {
-  if (row.id !== "agy" || !row.installed || !state) return row;
+  if (row.id !== AGY.id || !row.installed || !state) return row;
   const gate = state.versionGate(row.version);
   if (!gate) return row;
   const { models: _models, ...rest } = row;
@@ -302,8 +296,8 @@ async function readCodexResetCreditDetailsViaAppServer(binary: string, env: Env,
 export async function readCodexResetCreditDetails(options: ProbeOptions, expectedLocalAccount: string): Promise<(NativeCodexResetCredits & { account: string }) | null> {
   const inherited = options.env ?? process.env;
   const env = options.nativeEnv ?? inherited;
-  const binary = findBinary("codex", env, options.extraDirs ?? defaultExtraDirs(inherited),
-    (options.extraCandidates ?? defaultExtraCandidates(inherited)).codex ?? []);
+  const binary = findBinary(CODEX.binary.command, env, options.extraDirs ?? defaultExtraDirs(inherited),
+    (options.extraCandidates ?? defaultExtraCandidates(inherited))[CODEX.id] ?? []);
   if (binary === null) return null;
   const result = await (options.readCodexResetCreditDetails ?? readCodexResetCreditDetailsViaAppServer)(
     binary, env, Math.min(options.timeoutMs ?? 10_000, 10_000), options.now ?? Date.now, expectedLocalAccount,
@@ -314,7 +308,7 @@ export async function readCodexResetCreditDetails(options: ProbeOptions, expecte
 export function activeCodexAccount(raw: unknown): string | null {
   const identity = codexIdentity(raw);
   const type = obj(obj(raw)?.account)?.type;
-  return identity && type === "chatgpt" ? accountId("codex", identity) : null;
+  return identity && type === "chatgpt" ? accountId(CODEX.id, identity) : null;
 }
 
 export function matchedCodexQuota(response: CodexAccountResponse): Json | null {
@@ -371,8 +365,8 @@ export async function probeClaude(_binary: string, inherited: Env, _run: Runner,
   // `claude auth status` reads). The plan is not recorded there, so it stays unknown.
   if (!oauth.accountUuid) return { login: "unknown" as const, accounts: [] as ProbedAccount[], problem: null };
   const account: ProbedAccount = {
-    id: accountId("claude", claudeAccountKey(oauth.accountUuid)),
-    runtime: "claude",
+    id: accountId(CLAUDE.id, claudeAccountKey(oauth.accountUuid)),
+    runtime: CLAUDE.id,
     plan: null,
     method: "claude.ai",
     label: oauth.emailAddress ?? null,
@@ -410,7 +404,7 @@ async function probeCodex(
   if (!account) return { login: catalogProblem === "account_changed" && !Object.hasOwn(result, "account")
     ? "unknown" as const : "logged_out" as const, accounts: [], rateLimits: [], problem: null, catalogProblem };
   const type = safe(account.type);
-  const models = normalizeModelCatalog(response.models, "codex");
+  const models = normalizeModelCatalog(response.models, CODEX.id);
   const modelProblem = catalogProblem ?? (Array.isArray(response.models) && !models
     ? response.models.every(row => obj(row)?.hidden === true) ? "empty" : "invalid_response"
     : undefined);
@@ -418,7 +412,7 @@ async function probeCodex(
   if (!id) return { login: "logged_in" as const, accounts: [], rateLimits: [], problem: null, models, catalogProblem: modelProblem };
   const probed: ProbedAccount = {
     id,
-    runtime: "codex",
+    runtime: CODEX.id,
     plan: safe(account.planType),
     method: type,
     label: str(account.email) ?? (type === "apiKey" ? "API key" : null),
@@ -436,12 +430,12 @@ async function probeCodex(
 
 /** Read the subscribed runtime only, without catalog, login, or turn work. */
 export async function probeRuntimeQuota(
-  runtime: "claude" | "codex", binary: string, expected: ProbedAccount, options: ProbeOptions,
+  runtime: QuotaRuntime, binary: string, expected: ProbedAccount, options: ProbeOptions,
 ): Promise<{ quota: NativeRuntimeQuota; rateLimits: RateLimitObservation[] } | undefined> {
   const env = options.nativeEnv ?? options.env ?? process.env;
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? 15_000;
-  if (runtime === "codex") {
+  if (runtime === CODEX.id) {
     const result = await probeCodex(binary, env, timeoutMs, options.readCodexAccount ?? readCodexAccountViaAppServer, now, "quota", expected.id);
     if (result.accounts[0]?.id !== expected.id || !result.runtimeQuota) return;
     return { quota: { codex: result.runtimeQuota }, rateLimits: result.rateLimits };
@@ -458,6 +452,59 @@ export async function probeRuntimeQuota(
   return { quota: { claude }, rateLimits: claudeUsageObservations(expected.id, raw, at) };
 }
 
+/** What a runtime's inventory probe gets: its binary, environment and the result sinks of this probe. */
+export interface ProbeContext {
+  binary: string;
+  env: Env;
+  run: Runner;
+  timeoutMs: number;
+  at: number;
+  now: () => number;
+  options: ProbeOptions;
+  rateLimits: RateLimitObservation[];
+  runtimeQuota: NativeRuntimeQuota;
+  /** For a runtime that reads `--version` as its literal first line: that line, or null when the invocation failed. */
+  printed: string | null;
+}
+
+/** What a runtime's probe adds to its row. */
+export type ProbeRow = { [K in Exclude<keyof ProbedRuntime, "id" | "name" | "installed" | "path">]?: ProbedRuntime[K] | undefined };
+
+/** Claude Code: its recorded account, the SDK's model catalog and, unless skipped, its plan utilization. */
+export async function probeClaudeRow({ binary, env, run, timeoutMs, now, options, rateLimits, runtimeQuota }: ProbeContext) {
+  let { login, accounts } = await probeClaude(binary, env, run, timeoutMs);
+  const active = accounts[0];
+  const usage = !options.skipQuota && active?.label
+    ? (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, active.label).catch(() => undefined)
+    : undefined;
+  const [catalog, snapshot] = await Promise.all([(options.readClaudeModels ?? readClaudeModels)(binary, env, timeoutMs).catch(() => undefined), usage]);
+  const models = normalizeModelCatalog(catalog, CLAUDE.id);
+  if (active && usage) {
+    const current = await probeClaude(binary, env, run, timeoutMs);
+    if (current.accounts[0]?.id === active.id && current.accounts[0]?.label === active.label) {
+      const observedAt = now();
+      const normalized = normalizeClaudeQuota(active.id, snapshot, observedAt);
+      if (normalized) runtimeQuota.claude = normalized;
+      rateLimits.push(...claudeUsageObservations(active.id, snapshot, observedAt));
+    } else ({ login, accounts } = current);
+  }
+  return { login, accounts, models };
+}
+
+/** Codex: one app-server read of account, catalog and, unless skipped, quota. */
+export async function probeCodexRow({ binary, env, timeoutMs, now, options, rateLimits, runtimeQuota }: ProbeContext) {
+  const codex = await probeCodex(binary, env, timeoutMs, options.readCodexAccount ?? readCodexAccountViaAppServer, now,
+    options.skipQuota ? "inventory" : "both");
+  rateLimits.push(...codex.rateLimits);
+  if (codex.runtimeQuota) runtimeQuota.codex = codex.runtimeQuota;
+  return { login: codex.login, accounts: codex.accounts, models: codex.models, catalogProblem: codex.catalogProblem };
+}
+
+/** The Antigravity CLI: its version gate, then the cached or fresh sign-in check over ACP. */
+export function probeAgyRow({ binary, env, printed, options, timeoutMs, at }: ProbeContext) {
+  return probeAgy(binary, env, printed, options, timeoutMs, at);
+}
+
 /** Locate each runtime, read its version, login and account, and run a health check. */
 export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeResult> {
   const inheritedEnv = options.env ?? process.env;
@@ -465,36 +512,30 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
   const extraDirs = options.extraDirs ?? defaultExtraDirs(inheritedEnv);
   const extraCandidates = options.extraCandidates ?? defaultExtraCandidates(inheritedEnv);
   const timeoutMs = options.timeoutMs ?? 15_000;
-  const read = options.readCodexAccount ?? readCodexAccountViaAppServer;
-  const readClaude = options.readClaudeModels ?? readClaudeModels;
   const now = options.now ?? Date.now;
   const rateLimits: RateLimitObservation[] = [];
   const runtimeQuota: NativeRuntimeQuota = {};
 
   const runtimes = await Promise.all(
-    RUNTIMES.map(async (spec): Promise<ProbedRuntime> => {
-      const env = spec.id === "dsh" ? inheritedEnv : options.nativeEnv ?? inheritedEnv;
+    descriptors().map(async (spec): Promise<ProbedRuntime> => {
+      const env = spec.loginShellEnv ? options.nativeEnv ?? inheritedEnv : inheritedEnv;
       const at = now();
       const base = { id: spec.id, name: spec.name };
-      const binary = findBinary(spec.command, env, extraDirs, extraCandidates[spec.id] ?? []);
+      const binary = findBinary(spec.binary.command, env, extraDirs, extraCandidates[spec.id] ?? []);
       if (binary === null) {
         return {
           ...base, installed: false, path: null, version: null, login: "unknown", accounts: [],
           health: failed(at, { class: "runtime_unavailable", retryable: false, message: "not installed" }),
         };
       }
-      const versionEnv = spec.id === "codex" ? env
-        : spec.id === "dsh" ? dshRuntimeLaunchEnv(env)
-        : spec.id === "agy" ? agyLaunchEnv(env)
-        : scrubRuntimeLaunchEnv(runtimeEnv(env));
-      const versionRes = await run([binary, "--version"], { env: versionEnv, timeoutMs });
-      if (spec.id === "agy") {
-        // agy's version is the literal first line it printed: the one version grammar of §10.5 applies to it unchanged.
-        // A failed invocation does not decide either: the process is started and `initialize` reports the version.
+      const versionRes = await run([binary, "--version"], { env: spec.versionEnv.probe(env), timeoutMs });
+      const context: ProbeContext = { binary, env, run, timeoutMs, at, now, options, rateLimits, runtimeQuota, printed: null };
+      if (spec.version === "first_line") {
+        // The literal first line printed is the version the runtime's own grammar checks. A failed invocation does not
+        // decide either: the runtime's probe starts the process and the version it reports decides.
         const printed = versionRes.timedOut || versionRes.exitCode !== 0 ? null : firstLine(versionRes.stdout);
-        // Health also says whether this release may run the reported version (§10.5).
-        const agy = await probeAgy(binary, env, printed, options, timeoutMs, at);
-        return { ...base, installed: true, path: binary, accounts: [], ...agy };
+        const row = await spec.probe!({ ...context, printed });
+        return { ...base, installed: true, path: binary, accounts: [], ...row } as ProbedRuntime;
       }
       const version = versionRes.exitCode !== 0 ? null : (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr));
       if (versionRes.timedOut || versionRes.exitCode !== 0) {
@@ -510,29 +551,8 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
       let accounts: ProbedAccount[] = [];
       let models: RuntimeModel[] | undefined;
       let catalogProblem: ModelCatalogProblem | undefined;
-      let problem: "transport" | null = null;
-      if (spec.id === "claude") {
-        ({ login, accounts, problem } = await probeClaude(binary, env, run, timeoutMs));
-        const active = accounts[0];
-        const usage = !options.skipQuota && active?.label
-          ? (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, active.label).catch(() => undefined)
-          : undefined;
-        const [catalog, snapshot] = await Promise.all([readClaude(binary, env, timeoutMs).catch(() => undefined), usage]);
-        models = normalizeModelCatalog(catalog, "claude");
-        if (active && usage) {
-          const current = await probeClaude(binary, env, run, timeoutMs);
-          if (current.accounts[0]?.id === active.id && current.accounts[0]?.label === active.label) {
-            const observedAt = now();
-            const normalized = normalizeClaudeQuota(active.id, snapshot, observedAt);
-            if (normalized) runtimeQuota.claude = normalized;
-            rateLimits.push(...claudeUsageObservations(active.id, snapshot, observedAt));
-          } else ({ login, accounts } = current);
-        }
-      } else if (spec.id === "codex") {
-        const codex = await probeCodex(binary, env, timeoutMs, read, now, options.skipQuota ? "inventory" : "both");
-        ({ login, accounts, problem, models, catalogProblem } = codex);
-        rateLimits.push(...codex.rateLimits);
-        if (codex.runtimeQuota) runtimeQuota.codex = codex.runtimeQuota;
+      if (spec.probe) {
+        ({ login, accounts, models, catalogProblem } = await spec.probe(context) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] });
       } else {
         const info = await spec
           .login({ env, home: userHome(env), binary, run, timeoutMs })
@@ -542,7 +562,6 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
 
       // Health means the installed CLI runs (`--version` answered above). Login and account reads are
       // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
-      void problem;
       const health: HealthCheck = healthy(at);
       return { ...base, installed: true, path: binary, version, login, accounts, health,
         ...(models && { models }), ...(catalogProblem && { catalogProblem }) };

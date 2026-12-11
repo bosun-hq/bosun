@@ -52,7 +52,7 @@ export class RuntimeBillingPreferences {
       db.run(`CREATE TABLE IF NOT EXISTS bosun_runtime_billing (
         account TEXT NOT NULL,
         machine TEXT NOT NULL,
-        runtime TEXT NOT NULL CHECK (runtime IN ('claude', 'codex')),
+        runtime TEXT NOT NULL CHECK (runtime IN (${RUNTIME_BILLING_RUNTIMES.map(runtime => `'${runtime}'`).join(", ")})),
         mode TEXT NOT NULL CHECK (mode IN ('subscription', 'api_key')),
         revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
         PRIMARY KEY (account, machine, runtime)
@@ -95,7 +95,7 @@ export class RuntimeBillingPreferences {
 
   /** Reserve the selected mode synchronously before an adapter starts acquiring a native process. */
   admit(runtime: string): RuntimeBillingAdmission | undefined {
-    if (runtime !== "claude" && runtime !== "codex") return;
+    if (!isBillingRuntime(runtime)) return;
     let selected: RuntimeBillingPreference;
     let adapter: RuntimeBillingAdapterState | undefined;
     try {
@@ -164,4 +164,9 @@ export class RuntimeBillingPreferences {
       throw new ProtocolError("unavailable", "Runtime billing preference could not be saved");
     }
   }
+}
+
+/** A runtime whose billing mode the protocol lets a machine select. */
+function isBillingRuntime(runtime: string): runtime is RuntimeBillingRuntime {
+  return (RUNTIME_BILLING_RUNTIMES as readonly string[]).includes(runtime);
 }

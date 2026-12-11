@@ -4,7 +4,9 @@ import type { RememberedApprovalAction } from "./remembered-approval.ts";
 import type { ApprovalPolicyRule } from "./approval-policy.ts";
 import { resolveSettings, type RunSettings } from "./thread-settings.ts";
 import { MODEL_EFFORTS, type ModelEffort, type RuntimeInventory, type RuntimeModel } from "./inventory/types.ts";
-import { RUNTIMES } from "./runtimes.ts";
+import { can, descriptor, isRuntimeId } from "./runtimes/registry.ts";
+import { CLAUDE } from "./runtimes/claude.ts";
+import { CODEX } from "./runtimes/codex.ts";
 import { compareWorkspaces, describeWorkspace, type HandoffWorkspaceMatch } from "./handoff-workspace.ts";
 import type { CommandEnvelope } from "@bosun/protocol";
 import type { McpManagement } from "./mcp/management.ts";
@@ -62,7 +64,7 @@ import type { CodexForkRuntime, CodexImportedFork } from "./adapters/codex/refer
 import type { RuntimeBillingAdapterLookup, RuntimeBillingAdmission, RuntimeBillingPreferences } from "./billing/preferences.ts";
 import { billingFailure, RuntimeBillingUnavailable, type PriorBillingSession } from "./billing/dispatch.ts";
 import { ALL_PROFILES, gateFailure, headerProfile, profileGate, ProfileRefusal, profilesEnforced, type ProfileMachine, type RuntimeChecks } from "./profiles.ts";
-import { restrictiveRules } from "./adapters/agy/adapter.ts";
+import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import type { Failure } from "./adapters/types.ts";
 
 /** Opens the runtime adapter for a thread (`openClaudeAdapter` in production, a fake in tests). */
@@ -258,7 +260,7 @@ export class ThreadRuntime {
     this.sink = {
       nativeChild: binding => {
         const valid = () => !this.outputRevoked && !this.closed && this.deps.canWrite?.() !== false &&
-          this.adapter?.runtime === "codex" && this.adapter.runtimeGen === binding.generation &&
+          this.adapter?.runtime === CODEX.id && this.adapter.runtimeGen === binding.generation &&
           this.binding?.native === binding.parentSession;
         if (!valid()) return;
         const child = this.deps.nativeChild?.(binding, this.writer);
@@ -272,7 +274,7 @@ export class ThreadRuntime {
       subagentRecord: (session, child) => {
         const { store } = this.deps;
         const matches = (body: RecordBody) => body.kind === "subagent" &&
-          body.native?.provider === "codex" && body.native.thread === session &&
+          body.native?.provider === CODEX.id && body.native.thread === session &&
           body.data.origin === "native" && body.data.nativeChild === child;
         const current = store.item(this.thread, "codex:child:" + child);
         if (current && matches(current)) return current;
@@ -326,7 +328,7 @@ export class ThreadRuntime {
           const delivered = run && previous && run === (previous.data.dispatch as { run?: string } | undefined)?.run;
           const tagged = body.kind === "user_message" && body.status === "completed" && this.taggedHandoff?.run === run
             ? this.taggedHandoff : undefined;
-          if (run && (delivered || tagged) && this.adapter?.runtime !== "claude") {
+          if (run && (delivered || tagged) && this.adapter?.runtime !== CLAUDE.id) {
             this.acceptedContext.add(run);
             const handoff = tagged?.receipt;
             if (handoff) this.commitHandoff(handoff, () => {
@@ -347,7 +349,7 @@ export class ThreadRuntime {
       nativeMessageAccepted: (run, item) => {
         if (this.outputRevoked || this.deps.canWrite?.() === false) return;
         const adapter = this.adapter;
-        if (adapter?.runtime !== "claude" || adapter.activeRunId !== run) return;
+        if (adapter?.runtime !== CLAUDE.id || adapter.activeRunId !== run) return;
         this.acceptedContext.add(run);
         const handoff = this.taggedHandoff?.run === run ? this.taggedHandoff.receipt : undefined;
         if (handoff) this.commitHandoff(handoff, () => this.commitReplacement());
@@ -751,7 +753,7 @@ export class ThreadRuntime {
     await this.deps.checkProject?.();
     if (this.deps.scratchAvailable?.(false) === false) throw new CommandError("unavailable");
     if (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) throw new CommandError("unavailable");
-    if (this.info.runtime === "codex" && this.nativeImportFirstTurn() && !importAuthority?.()) throw new CommandError("unavailable");
+    if (this.info.runtime === CODEX.id && this.nativeImportFirstTurn() && !importAuthority?.()) throw new CommandError("unavailable");
     // Every open and every reuse of a cached adapter passes the profile gate: restored work, restart and rollover.
     const refusal = this.profileRefusal();
     if (refusal) throw refusal;
@@ -782,8 +784,8 @@ export class ThreadRuntime {
       let endpointNative: string | undefined;
       let recall: RecallSession | undefined;
       const nativeFirstTurn = this.nativeImportFirstTurn();
-      const codexFork = nativeFirstTurn && this.info.runtime === "codex" ? this.deps.importedCodexFork?.() : undefined;
-      if (nativeFirstTurn && this.info.runtime === "codex" && (!codexFork || !resume || !prior || replacement || saved)) {
+      const codexFork = nativeFirstTurn && this.info.runtime === CODEX.id ? this.deps.importedCodexFork?.() : undefined;
+      if (nativeFirstTurn && this.info.runtime === CODEX.id && (!codexFork || !resume || !prior || replacement || saved)) {
         throw new NativeSessionMissing();
       }
       const config: AdapterConfig = {
@@ -791,7 +793,7 @@ export class ThreadRuntime {
         ...(freshSession && { freshSession }), ...(saved && { continuationRoute: saved.route }),
         ...(!saved && resume && prior && !replacement && { expectedSession: {
           account: prior.account, state: prior.state,
-          ...(this.info.runtime === "claude" && !nativeFirstTurn && { allowLegacyClaudeState: true }),
+          ...(this.info.runtime === CLAUDE.id && !nativeFirstTurn && { allowLegacyClaudeState: true }),
           ...(codexFork && { codexFork }),
         } }),
         ...(reconcile && replacement?.state !== undefined && replacement.account !== undefined &&
@@ -887,7 +889,7 @@ export class ThreadRuntime {
         // No runtime that runs under a native-mediated profile gets the secret broker; the Antigravity CLI gets no Bosun
         // MCP server at all.
         const secrets = !isProfileRuntime(this.info.runtime) && this.deps.secrets();
-        const access = this.info.runtime === "agy" ? undefined : this.deps.recall;
+        const access = descriptor(this.info.runtime)?.capabilities.bosunMcp === false ? undefined : this.deps.recall;
         if (secrets || access) {
           const live = (): RecallSessionBinding | undefined => {
             const adapter = this.adapter;
@@ -913,7 +915,7 @@ export class ThreadRuntime {
         account = billing?.mode === "api_key" ? null : await opened.activeAccount?.() ?? null;
         state = opened.nativeStateKey ?? null;
         const expected = config.expectedSession;
-        const migrated = expected?.allowLegacyClaudeState && expected.state !== null && opened.runtime === "claude" &&
+        const migrated = expected?.allowLegacyClaudeState && expected.state !== null && opened.runtime === CLAUDE.id &&
           resume && resume === (native ?? opened.nativeThreadId) && expected.state === opened.legacyNativeStateKey;
         if (expected && ((expected.account !== undefined && expected.account !== account) ||
             (expected.state !== state && !migrated))) {
@@ -1107,7 +1109,7 @@ export class ThreadRuntime {
     if (runtime === this.info.runtime && model === (settings ? settings.model : this.info.model)) return;
     // A local route change carries no client signature, so it can never select a runtime that needs a profile.
     if (profilesEnforced() && isProfileRuntime(runtime)) throw new CommandError("unsupported_target");
-    if (!["codex", "claude", "dsh"].includes(runtime)) throw new CommandError("runtime_unavailable");
+    if (!can(runtime, "localRoute")) throw new CommandError("runtime_unavailable");
     this.locked = "route";
     try {
       await this.closeAdapter();
@@ -1143,22 +1145,22 @@ export class ThreadRuntime {
       return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
     }
     if (this.limit.held || store.sessionReplacement(this.thread)) throw new CommandError("busy");
-    if (!RUNTIMES.some(spec => spec.id === cmd.runtime) ||
+    if (!isRuntimeId(cmd.runtime) ||
         (isProfileRuntime(cmd.runtime) && effectiveMode(this.info.mode, "auto") === "read_only")) {
       throw new CommandError("unsupported_target");
     }
     const target = this.deps.runtimeTarget?.(cmd.runtime);
     if (!target?.installed || target.login === "logged_out" ||
         (!target.health.ok && target.health.failure?.class !== "unknown")) throw new CommandError("runtime_unavailable");
-    if (cmd.runtime === "agy" && (this.deps.agyUnavailable ? this.deps.agyUnavailable() : AGY_MISSING)) {
+    if (can(cmd.runtime, "runtimeGate") && (this.deps.agyUnavailable ? this.deps.agyUnavailable() : AGY_MISSING)) {
       throw new CommandError("runtime_unavailable");
     }
-    // Antigravity cannot enforce Bosun approval rules: any applicable deny or ask rule refuses the switch.
-    if (cmd.runtime === "agy" && restrictiveRules(this.deps.approvalRules?.(this.adapter?.runtimeGen ?? ""))) {
+    // A runtime that cannot enforce Bosun approval rules: any applicable deny or ask rule refuses the switch.
+    if (can(cmd.runtime, "runtimeGate") && restrictiveRules(this.deps.approvalRules?.(this.adapter?.runtimeGen ?? ""))) {
       throw new CommandError("unsupported_target");
     }
     if ((cmd.effort !== undefined && !MODEL_EFFORTS.includes(cmd.effort as ModelEffort)) ||
-        (cmd.runtime === "dsh" && (cmd.effort !== undefined || cmd.fast === true))) throw new CommandError("unsupported_target");
+        (!can(cmd.runtime, "switchEffort") && (cmd.effort !== undefined || cmd.fast === true))) throw new CommandError("unsupported_target");
     let settings: RunSettings;
     try {
       const { effort, model, fast } = cmd;
@@ -1332,7 +1334,7 @@ export class ThreadRuntime {
   private attachTaskMcp(config: AdapterConfig): void {
     const tools = this.deps.taskTools;
     const runtime = this.info.runtime;
-    if (this.closed || !tools || (runtime !== "claude" && runtime !== "codex" && runtime !== "dsh")) return;
+    if (this.closed || !tools || !can(runtime, "taskTools")) return;
     const resultSchema = this.deps.taskResultSchema?.();
     // Fence a failed resume even if the fallback shares the adapter generation for old approvals.
     const live = new AbortController();
@@ -1363,7 +1365,7 @@ export class ThreadRuntime {
           ...(typeof parentMeta?.attempt === "string" && { attempt: parentMeta.attempt }),
           ...(resultSchema !== undefined && { resultSchema }),
           ...(deliverySession && { deliverySession }),
-          toolTimeoutSec: runtime === "dsh" ? Number.NaN : TASK_TOOL_TIMEOUT_SEC,
+          toolTimeoutSec: can(runtime, "taskToolTimeout") ? TASK_TOOL_TIMEOUT_SEC : Number.NaN,
           signal: AbortSignal.any([live.signal, cancel.signal]),
           current: () => run !== endedRun && !this.closed && !adapter.isClosed && this.adapter === adapter &&
             adapter.activeRunId === run && adapter.nativeThreadId === native && adapter.route?.mode === adapterMode,
@@ -1375,7 +1377,7 @@ export class ThreadRuntime {
     const call: TaskMcp["call"] = (name, args, id, signal) =>
       session()?.(name, args, id, signal) ?? Promise.resolve(toolResult(JSON.stringify({ error: "declined" }), true));
 
-    const endpoint = runtime === "claude" ? undefined : serveTaskMcp(call, resultSchema);
+    const endpoint = descriptor(runtime)?.capabilities.mcpTransport === "in_process" ? undefined : serveTaskMcp(call, resultSchema);
     config.taskMcp = {
       call,
       ...(resultSchema !== undefined && { resultSchema }),
@@ -1408,7 +1410,7 @@ export class ThreadRuntime {
     this.closeManagedMcp();
     const management = this.deps.mcp;
     const project = this.info.project;
-    if (project === null || !management || (this.info.runtime !== "claude" && this.info.runtime !== "codex")) return;
+    if (project === null || !management || !can(this.info.runtime, "projectMcp")) return;
     const registrations = management.forProject(project);
     if (!registrations.length) return;
     const broker = new McpSession(management, this.writer, this.thread, () => {
@@ -1454,7 +1456,7 @@ export class ThreadRuntime {
   private attachArtifactMcp(config: AdapterConfig): void {
     this.closeArtifactMcp();
     const service = this.deps.artifacts;
-    if (this.closed || !service || this.info.runtime === "agy") return;
+    if (this.closed || !service || descriptor(this.info.runtime)?.capabilities.bosunMcp === false) return;
     const live = () => {
       const adapter = this.adapter;
       return !this.closed && !this.outputRevoked && this.deps.canWrite?.() !== false &&
@@ -1468,7 +1470,7 @@ export class ThreadRuntime {
       if (!live()) return undefined;
       return { thread: this.thread, readOnly: isReadOnly(), live };
     });
-    if (this.info.runtime === "claude") {
+    if (descriptor(this.info.runtime)?.capabilities.mcpTransport === "in_process") {
       // Claude calls the in-process SDK MCP server directly; avoid opening an unused loopback HTTP listener.
       config.artifactMcp = {
         name: ARTIFACTS_MCP_NAME,
@@ -1638,15 +1640,15 @@ export class ThreadRuntime {
     const binding = this.binding;
     const { approvalProjectRoot, scratchAvailable } = this.deps;
     const nativeFirstTurn = this.nativeImportFirstTurn();
-    const signedImportAuthority = approvalProjectRoot && adapter.runtime === "codex" && nativeFirstTurn ? input.canDispatch : undefined;
+    const signedImportAuthority = approvalProjectRoot && adapter.runtime === CODEX.id && nativeFirstTurn ? input.canDispatch : undefined;
     if (approvalProjectRoot && (signedImportAuthority ? signedImportAuthority() !== true : !approvalProjectRoot())) {
       return { ok: false, code: "runtime_error" };
     }
-    const guardDispatch = !!scratchAvailable || adapter.runtime === "codex" || (adapter.runtime === "claude" && nativeFirstTurn);
+    const guardDispatch = !!scratchAvailable || adapter.runtime === CODEX.id || (adapter.runtime === CLAUDE.id && nativeFirstTurn);
     const managedApi = this.billingAdapters.get(adapter)?.admission.mode === "api_key";
     const boundInput: StartRunInput = guardDispatch ? {
       ...input,
-      ...(adapter.runtime === "codex" && !input.resumes && binding && !managedApi && { account: binding.account }),
+      ...(adapter.runtime === CODEX.id && !input.resumes && binding && !managedApi && { account: binding.account }),
       canDispatch: () => {
         if (scratchAvailable?.(true) === false) return "unavailable";
         if (signedImportAuthority) return signedImportAuthority() === true && this.canDispatchHandoff(adapter, input);
@@ -1748,7 +1750,7 @@ export class ThreadRuntime {
 
   /** The Antigravity CLI's own conditions (§10.5): a runnable version, and no rule it cannot enforce. */
   private runtimeChecks(): RuntimeChecks {
-    if (this.info.runtime !== "agy") return {};
+    if (!can(this.info.runtime, "runtimeGate")) return {};
     return {
       build: () => this.deps.agyUnavailable ? this.deps.agyUnavailable() : AGY_MISSING,
       rules: () => restrictiveRules(this.deps.approvalRules?.(this.adapter?.runtimeGen ?? "")) ? AGY_RULES : undefined,
@@ -1824,7 +1826,7 @@ export class ThreadRuntime {
     if (current.model === next.model && current.effort === next.effort && current.fast === next.fast) return result;
     // These adapters apply overrides on native turn start while retaining their session; the Antigravity CLI sets the
     // model and thought level again before every prompt.
-    if (this.info.runtime !== "codex" && this.info.runtime !== "claude" && this.info.runtime !== "agy") {
+    if (!can(this.info.runtime, "liveSettings")) {
       throw new CommandError("unsupported_setting");
     }
     const after = this.activeRun ?? this.deps.store.latestRun(this.thread);
@@ -1934,7 +1936,7 @@ export class ThreadRuntime {
     ctx: CommandContext,
     task: { parent: string; origin: "agent" | "user"; followUp: boolean; attemptFence?: string },
   ): Promise<ApplyResult> {
-    if (cmd.delivery === "steer" && this.adapter?.runtime !== "codex") throw new CommandError("runtime_unavailable");
+    if (cmd.delivery === "steer" && this.adapter?.runtime !== CODEX.id) throw new CommandError("runtime_unavailable");
     return this.send({ op: "send", thread: this.thread, ...cmd }, ctx, task);
   }
 
@@ -2269,8 +2271,8 @@ export class ThreadRuntime {
   private steerTaskResult(): void {
     const adapter = this.adapter;
     const run = adapter?.activeRunId;
-    const behind = adapter?.runtime === "claude" && adapter.awaitingBackground === true;
-    if (!adapter || !run || (adapter.runtime !== "codex" && !behind) || adapter.isClosed || this.closed || this.locked !== null ||
+    const behind = adapter?.runtime === CLAUDE.id && adapter.awaitingBackground === true;
+    if (!adapter || !run || (adapter.runtime !== CODEX.id && !behind) || adapter.isClosed || this.closed || this.locked !== null ||
         this.fetchingQueued || this.limit.held || this.limit.waiting || !this.deps.canDispatch() ||
         this.deps.store.sessionReplacement(this.thread) || this.deps.scratchAvailable?.(true) === false ||
         (this.deps.approvalProjectRoot && !this.deps.approvalProjectRoot()) || this.profileRefusal()) return;
@@ -2404,7 +2406,7 @@ export class ThreadRuntime {
     const { store } = this.deps;
     const importedHandoff = store.runtimeHandoff(this.thread)?.imported === true;
     const nativeFirstTurn = this.nativeImportFirstTurn();
-    const codexFirstTurn = nativeFirstTurn && this.info.runtime === "codex";
+    const codexFirstTurn = nativeFirstTurn && this.info.runtime === CODEX.id;
     const reserved = store.sessionReplacement(this.thread);
     const retry = reserved?.turn;
     if (reserved && (!retry || retry.item !== message.item || retry.attempted)) return null;
@@ -2616,7 +2618,7 @@ export class ThreadRuntime {
         res = await replaceAndStart(replacement);
       }
       const current = store.item(this.thread, item)!;
-      const pendingClaudeReceipt = res?.ok && adapter?.runtime === "claude" && typeof resultGen === "string" ? resultGen : undefined;
+      const pendingClaudeReceipt = res?.ok && adapter?.runtime === CLAUDE.id && typeof resultGen === "string" ? resultGen : undefined;
       if (res?.ok && adapter) {
         this.track(adapter, res.done, items, pendingClaudeReceipt);
         this.retain(prepared, run);
@@ -2842,7 +2844,7 @@ export class ThreadRuntime {
     if (!header || this.closed || this.deps.canWrite?.() === false) {
       throw new CommandError("busy");
     }
-    if (this.info.runtime !== "claude" || header.data.parent) throw new CommandError("unsupported_setting");
+    if (!can(this.info.runtime, "permissionModes") || header.data.parent) throw new CommandError("unsupported_setting");
     const cap = this.deps.openAdapter.permissionModeCap?.(this.info.runtime);
     if (!cap) throw new CommandError("unsupported_setting");
     const adapter = this.adapter;

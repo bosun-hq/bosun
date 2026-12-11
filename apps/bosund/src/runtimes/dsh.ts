@@ -1,0 +1,54 @@
+// DSH: its descriptor, read-only login check and account identity. Its adapter opener is `dsh-open.ts`, loaded on first
+// open; the adapter is `adapters/dsh/`. This module imports only leaf modules, so any module may import it.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { userHome, type Env } from "../config.ts";
+import { dshRuntimeLaunchEnv } from "../runtime-launch-env.ts";
+import { accountId } from "../inventory/accounts.ts";
+import type { LoginInfo, RuntimeDescriptor } from "./registry.ts";
+
+/** Bosun's ACP launch policy, enforced by the final DSH patch and launch environment. */
+export const DSH_PRIVACY = { sessionLogUpload: false, telemetry: false } as const;
+
+export const DSH_APP_BINARY = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
+
+export const DSH = {
+  id: "dsh",
+  name: "DeepSeek Harness",
+  binary: { command: "dsh", candidates: home => [DSH_APP_BINARY, join(home, DSH_APP_BINARY)] },
+  // DSH runs in the inherited environment, never the login shell's.
+  loginShellEnv: false,
+  versionEnv: { discovery: env => dshRuntimeLaunchEnv(env), probe: env => dshRuntimeLaunchEnv(env) },
+  version: "parsed",
+  async login(ctx): Promise<LoginInfo> {
+    const dshHome = ctx.env.DSH_HOME || join(ctx.home, ".dsh");
+    const hasCredentials = existsSync(join(dshHome, ".credentials.yaml"));
+    const hasSettings = existsSync(join(dshHome, "settings.yaml"));
+    if (hasCredentials) return { state: "logged_in", method: "credentials file", detail: "credentials file present" };
+    if (hasSettings) return { state: "logged_out", method: null, detail: "configured, no credentials file" };
+    return { state: "logged_out", method: null, detail: "not configured" };
+  },
+  catalog: "none",
+  privacy: DSH_PRIVACY,
+  profile: "dsh_native_default",
+  buildState: false,
+  capabilities: {
+    localRoute: true, switchEffort: false, liveSettings: false, taskTools: true, mcpTransport: "endpoint", taskToolTimeout: false,
+    subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: false, permissionModes: false,
+    nativeHistory: false, runtimeGate: false, legacyProfileException: true,
+  },
+  open: async ctx => (await import("./dsh-open.ts")).openDsh(ctx),
+} as const satisfies RuntimeDescriptor;
+
+/** DSH exposes no account API. Record an opaque credential and configuration identity for the active route. */
+export async function dshAccount(env: Env): Promise<string | null> {
+  const directory = env.DSH_HOME ?? join(userHome(env), ".dsh");
+  try {
+    const credentials = await Bun.file(join(directory, ".credentials.yaml")).text();
+    if (!credentials.trim()) return null;
+    const settings = await Bun.file(join(directory, "settings.yaml")).text().catch(() => "");
+    return accountId(DSH.id, JSON.stringify([credentials, settings]));
+  } catch {
+    return null;
+  }
+}
