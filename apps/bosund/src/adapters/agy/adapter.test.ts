@@ -329,10 +329,13 @@ test("an unanswerable request is answered cancelled, conveys nothing and is not 
 test("an answerable request answered cancelled without a card, outside a run or without input, leaves its call tracked", async () => {
   // After the turn ended: no run accepts requests.
   const late = await peer();
-  const ended = await late.start(script({ end: { stopReason: "end_turn" } }, toolCall("c9", command()), permission("late", "c9"),
-    { wait: "late", expect: { outcome: "cancelled" } }, toolUpdate("c9", { status: "completed" })));
+  // The request is sent only once the run's end is recorded, so it can never be read together with the turn's result.
+  const gate = join(late.cwd, ".run-ended");
+  const ended = await late.start(script({ end: { stopReason: "end_turn" } }, { waitFile: gate }, toolCall("c9", command()),
+    permission("late", "c9"), { wait: "late", expect: { outcome: "cancelled" } }, toolUpdate("c9", { status: "completed" })));
   if (!ended.ok) throw new Error(ended.code);
   expect((await ended.done).status).toBe("completed");
+  await writeFile(gate, "");
   await until(() => late.state.versionGate("1.5.25")?.state === "quarantined", "quarantine");
   expect(late.records.some(record => record.kind === "approval_request")).toBe(false);
   // No earlier report of the call in the turn and no input to bind.

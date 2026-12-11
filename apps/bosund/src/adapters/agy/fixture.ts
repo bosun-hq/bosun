@@ -79,6 +79,8 @@ type Step =
   | { wait: string; expect?: { outcome?: string; optionId?: string; action?: string; content?: object; code?: number } }
   | { waitCancel: true }
   | { sleep: number }
+  /** Holds the script until the file exists: the test writes it once it has observed what must come first. */
+  | { waitFile: string }
   | { write: { path: string; text: string } }
   | { end: { stopReason: string; usage?: object } | { error: object } }
   /** Several lines in one write, so they reach Bosun in one read: messages, and `end` for the prompt's answer. */
@@ -118,6 +120,8 @@ async function runScript(steps: Step[]) {
       if (!cancelSeen) await new Promise<void>(resolve => { cancelled = resolve; });
     } else if ("sleep" in step) {
       await Bun.sleep(step.sleep);
+    } else if ("waitFile" in step) {
+      while (!await Bun.file(step.waitFile).exists()) await Bun.sleep(10);
     } else if ("write" in step) {
       await Bun.write(step.write.path, step.write.text);
     } else if ("end" in step) {
