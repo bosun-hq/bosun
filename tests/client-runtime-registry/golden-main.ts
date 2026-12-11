@@ -5,5 +5,5 @@ const NOW = Date.UTC(2026, 11, 10, 12, 0, 0);
 Date.now = () => NOW;
 install();
 const { collect } = await import("./collect");
-process.stdout.write(JSON.stringify(await collect(NOW)));
+await Bun.write(Bun.stdout, JSON.stringify(await collect(NOW)));
 process.exit(0);
