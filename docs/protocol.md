@@ -5413,6 +5413,14 @@ not_started     → cancelled                      (the target never started it;
 - A reassign of a paused attempt is a cancel (`paused → cancelling → cancelled`) plus a new attempt, as for any state. There is no `reassigned` state.
 - Every MCP tool result about the attempt (BOS-401) reports `{ "state": "paused", "reason": "usage_limit", "window", "resetAt", "resumeAt" }` and never `failed`, so the parent agent does not redo the work itself. A `paused` ack is not injected into the parent agent as a new turn (§8.1 step 5 applies to terminal states only).
 
+For a carried first turn, `accepted → failed` is permitted only with
+`reason: "delivery_unconfirmed"`. The target settles the exact claim in the
+transaction that closes its submission after confirmed exit. The parent applies
+the transition only on an authenticated terminal acknowledgement from the
+target for that carried attempt. The parent writer must support this transition
+before it sends a carried spawn and must retain that support, including across
+downgrade, until it has durably applied the terminal acknowledgement.
+
 There is no edge from `requested` or `not_delivered` straight to `cancelled`: every cancel of a possibly-delivered attempt goes through `cancelling` and leaves it only with a terminal ack or a successful relay revoke (8.1a). A reassign is a cancel of the old attempt (following these rules) plus a new attempt; it adds no transitions of its own. The remaining direct `→ cancelled` edges (from `pending_policy`, `accepted`, `running`, `waiting_*`, `stalled`, `paused`, `not_started`) are written only by the **target**, as its own terminal state; the parent reaches `cancelled` from those states only via `cancelling`.
 
 Effective runtime mode for the child: the strictest of the caller's live mode, its inherited ceiling, the requested mode and the target's cap (§8.4).

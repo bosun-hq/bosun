@@ -213,6 +213,13 @@ describe("task state machine", () => {
     expect(isTerminal(s)).toBe(true);
   });
   test("cancel rules (§8.1a)", () => {
+    const carried = { carriedFirstTurn: true, reason: "delivery_unconfirmed" };
+    expect(canTransition("accepted", "failed")).toBe(false);
+    expect(canTransition("accepted", "failed", { reason: carried.reason })).toBe(false);
+    expect(canTransition("accepted", "failed", { ...carried, reason: "transport_error" })).toBe(false);
+    expect(canTransition("accepted", "failed", carried)).toBe(true);
+    expect(canTransition("accepted", "failed", { ...carried, by: "parent" })).toBe(false);
+    expect(canTransition("accepted", "failed", { ...carried, by: "parent", terminalAck: true })).toBe(true);
     expect(canTransition("not_delivered", "cancelled")).toBe(false);
     expect(canTransition("requested", "cancelled", { by: "parent", revoked: true })).toBe(false);
     expect(canTransition("not_delivered", "cancelling", { by: "parent" })).toBe(true);
