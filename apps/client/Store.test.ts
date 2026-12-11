@@ -2023,3 +2023,19 @@ test("C4: detached retry keeps recovery copy on unconfirmed timeout without muta
     f.client.close();
   }
 });
+
+test("pull and image-quote controls follow what the source can do", async () => {
+  const fake = new FakeDataSource({ connectDelayMs: 0 });
+  const full = createStore(fake);
+  expect(full.canFetchFile).toBe(true);
+  expect(full.canCreateImageReference).toBe(true);
+
+  const source = new FakeDataSource({ connectDelayMs: 0 });
+  Object.defineProperty(source, "fetchFile", { value: undefined });
+  const live = createStore(Object.assign(source, { commandActions: {} }) as unknown as FakeDataSource);
+  // A signed (live) source has no pull operation and no image capture: both controls are hidden, nothing throws.
+  expect(live.canFetchFile).toBe(false);
+  expect(live.canCreateImageReference).toBe(false);
+  await live.select("t-media");
+  await live.fetchFile("media-a1", "f-bin");
+});

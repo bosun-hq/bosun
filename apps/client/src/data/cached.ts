@@ -318,5 +318,4 @@ export class CachedDataSource extends CachedHistory implements DataSource {
   runScript = unavailable;
   stopScript = unavailable;
   uploadAttachment = unavailable;
-  fetchFile = unavailable;
 }

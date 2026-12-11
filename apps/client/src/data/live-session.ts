@@ -88,6 +88,11 @@ async function unsupported(): Promise<never> {
   throw new ProtocolError("unsupported_op", "This action needs a live service that is not connected");
 }
 
+/** `capture_ref` (§5.2) has no `file_range` or `image` capture, and live threads list no preview sources. */
+async function referenceCaptureUnavailable(): Promise<never> {
+  throw new ProtocolError("unsupported_op", "Capturing a file or image reference is not part of the protocol yet");
+}
+
 /** Owns one verified identity, transport and projection for a live desktop session. */
 export class LiveSession {
   readonly source: SignedCommandDataSource;
@@ -531,7 +536,8 @@ export class LiveSession {
       }
       return availability();
     };
-    const files = new LiveFilePreviews(identity, this.commands, () => this.relay.connection(), rasterizePdf);
+    const files = new LiveFilePreviews(identity, this.commands, () => this.relay.connection(), rasterizePdf,
+      machine => this.directory.machines().find(entry => entry.id === machine)?.name);
     const chatSettings = settings && sqliteChatSettings(settings, identity.account);
     const checkArtifact = async (thread: string, artifact: Parameters<ArtifactSourcePort["loadBytes"]>[1]) => {
       const record = await projection.record(thread, artifact.artifact);
@@ -730,8 +736,8 @@ export class LiveSession {
       listFiles: (...args) => files.listFiles(...args),
       readFile: (...args) => files.readFile(...args),
       readProjectBlob: (...args) => files.readProjectBlob(...args),
-      searchFiles: unsupported,
-      openFileInEditor: unsupported,
+      searchFiles: (...args) => files.searchFiles(...args),
+      openFileInEditor: (...args) => files.openFileInEditor(...args),
       prepareNewThreadScope: (machineId) => {
         if (!isDeviceId(machineId)) return undefined;
         const { thread, nonce } = newThread(identity.account, machineId);
@@ -860,9 +866,11 @@ export class LiveSession {
       ...(artifactPlatform && { artifactPlatform }),
       loadArtifactBytes,
       ...(artifactPublisher && { artifactPublisher }),
-      fetchFile: unsupported,
-      previewSource: unsupported,
-      createReference: unsupported,
+      // No `fetchFile`: a live message carries its files as relay blobs (`readAttachment`), and §5 has no operation that
+      // pulls a file kept on a machine. The thread snapshot offers no preview sources, and `capture_ref` captures only
+      // timeline selections (the command source handles those), so a file range or image reaches here only by mistake.
+      previewSource: referenceCaptureUnavailable,
+      createReference: referenceCaptureUnavailable,
       limits: {
         now: Date.now,
         snapshot: () => projection.limits(),

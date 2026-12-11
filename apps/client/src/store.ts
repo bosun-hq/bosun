@@ -4409,7 +4409,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       newThreadAttachments.set([]);
       if (!opts?.keepLocal) newThreadScope = null;
     },
-    /** True only when the active source supports creating image references (fake/demo source; live-session does not yet). */
+    /** Quoting an image is drawn only for a source that can capture one. A signed (live) source cannot: `capture_ref` captures
+     * only terminal output and message text, and an image reference needs the source machine to seal it. */
     canCreateImageReference: !source.commandActions,
     sendWhenUploaded: (text: string, queue: boolean) =>
       withThread(async (id) => {
@@ -4503,7 +4504,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       addQuote({ id: `${p.file.id}:${p.selection.from}-${p.selection.to}`, label: linesLabel(p.file.name, p.selection) });
       preview.set(null);
     },
-    fetchFile: (itemId: string, fileId: string) => withThread((id) => source.fetchFile(id, itemId, fileId)),
+    /** Whether a file or image kept on its machine can be pulled or asked for again (`source.fetchFile`). */
+    canFetchFile: !!source.fetchFile,
+    fetchFile: (itemId: string, fileId: string) => withThread((id) => source.fetchFile?.(id, itemId, fileId) ?? Promise.resolve()),
     resources,
     previewCacheBytes,
     previewCacheMaxBytes: resources.cache.maxBytes,

@@ -155,7 +155,11 @@ export interface DataSource extends ServerDiscoverySource {
   readFile(threadId: ThreadId, path: string, signal?: AbortSignal, onProgress?: (loadedBytes: number, totalBytes?: number) => void): Promise<FilePreview | undefined>;
   /** Reads raw verified bytes of a project file via §5.6 `fs.readBlob` (never direct local filesystem access). */
   readProjectBlob?(threadId: ThreadId, path: string, signal?: AbortSignal, onProgress?: (loadedBytes: number, totalBytes?: number) => void): Promise<{ bytes: Uint8Array; digest: string; truncated: boolean }>;
-  searchFiles(threadId: ThreadId, query: string, mode: FileSearchMode): Promise<FileMatch[]>;
+  /** Searches the thread's project by name or content. The live source reads only through §5.6 (`fs.listTree`, capped
+   * `fs.readFile` samples); aborting `signal` rejects with `cancelled`. */
+  searchFiles(threadId: ThreadId, query: string, mode: FileSearchMode, signal?: AbortSignal): Promise<FileMatch[]>;
+  /** Opens the file in an editor, or answers with a message to show instead (for example why it cannot be opened from
+   * here). The desktop file panel opens editors through `store.editors`, which knows whether the machine is this computer. */
   openFileInEditor(threadId: ThreadId, path: string): Promise<string | undefined>;
   status?(): StatusSnapshot;
   /** Requests a rate-limited live quota probe from online machine(s). */
@@ -252,8 +256,9 @@ export interface DataSource extends ServerDiscoverySource {
   /** Pre-derives a deterministic `(thread, nonce)` bound to `machineId` for new-thread attachment scoping. */
   prepareNewThreadScope?(machineId: string): { thread: string; nonce: string } | undefined;
   /** Fetches a file or image that stays on its machine: pulls a file over 100 MB, asks again for
-   * an image that went missing. The item arrives again as it changes. */
-  fetchFile(threadId: ThreadId, itemId: string, fileId: string): Promise<void>;
+   * an image that went missing. The item arrives again as it changes. Absent: the protocol has no operation for a
+   * machine-held message file (the live source), so no 拉取 / 重新请求 control is drawn. */
+  fetchFile?: ((threadId: ThreadId, itemId: string, fileId: string) => Promise<void>) | undefined;
   /** Reads an attachment from its authenticated message and verifies the complete object. */
   readAttachment?(threadId: ThreadId, itemId: string, attachmentId: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; name: string; mime: string }>;
 

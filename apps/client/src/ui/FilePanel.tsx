@@ -263,7 +263,8 @@ export function FilePanel(props: { store: Store; thread: ThreadId; path?: () => 
     });
   };
 
-  // Filename search only (full-project content search is deferred per protocol design doc).
+  // Filename search over the loaded tree. Content search exists only as a source capability (`source.searchFiles`): live it
+  // costs one framed file read per file, so the panel does not offer it.
   const search = (value: string) => {
     query.set(value);
     matches.set([]);
@@ -357,7 +358,8 @@ export function FilePanel(props: { store: Store; thread: ThreadId; path?: () => 
     if (path) untracked(() => show(path, line));
   });
 
-  /** Opens in local editor via `store.editors` (never calls unwired `source.openFileInEditor`). Falls back to in-app viewer. */
+  /** Opens in an editor via `store.editors` (this computer through the local bosund, other machines over SSH), not
+   * `source.openFileInEditor`, which on a live thread only answers why it cannot start one. Falls back to the in-app viewer. */
   const openEditor = (path: string, line?: number) => {
     const sum = props.store.summary();
     const machine = sum ? props.store.machine(sum.location.machineId) : undefined;

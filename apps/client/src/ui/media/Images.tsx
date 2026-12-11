@@ -215,16 +215,18 @@ function AgentImage(props: { image: () => ImageRef; itemId: () => string; store:
         <View class={center}>
           <Glyph name="imageOff" size={18} color={ink.description} />
           <Text class="text-center text-xs text-subtitle">文件已被删除或移动</Text>
-          <View
-            role="button"
-            testID={`refetch:${props.image().id}`}
-            accessibilityLabel="重新请求"
-            onPress={() => void props.store.fetchFile(props.itemId(), props.image().id)}
-            class="h-6 flex-row items-center gap-1.5 rounded-full bg-fill px-2 active:bg-fill-medium"
-          >
-            <Glyph name="refresh" size={14} />
-            <Text class="text-[11px] font-medium text-title">重新请求</Text>
-          </View>
+          <If when={props.store.canFetchFile}>
+            <View
+              role="button"
+              testID={`refetch:${props.image().id}`}
+              accessibilityLabel="重新请求"
+              onPress={() => void props.store.fetchFile(props.itemId(), props.image().id)}
+              class="h-6 flex-row items-center gap-1.5 rounded-full bg-fill px-2 active:bg-fill-medium"
+            >
+              <Glyph name="refresh" size={14} />
+              <Text class="text-[11px] font-medium text-title">重新请求</Text>
+            </View>
+          </If>
         </View>
       </If>
     </View>

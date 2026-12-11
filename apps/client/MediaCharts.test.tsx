@@ -121,6 +121,17 @@ test("desktop composer: a pasted image becomes an attachment chip; pasted text s
   expect(app.count("id:composer-attachments >> text:callback-checklist.png")).toBe(1);
 });
 
+test("a source that cannot pull a machine-held file draws no 拉取 or 重新请求, and says why", async () => {
+  const app = await start("t-media", "./testing/NoFetchMediaApp.tsx");
+  expect(app.shows("id:file:f-bin >> text:1.8 GB · 超过 100 MB，留在 dev-vm 上，按需拉取")).toBe(true);
+  expect(app.shows("id:pull:f-bin")).toBe(false);
+  expect(app.shows("id:pull-unavailable:f-bin")).toBe(true);
+  expect(app.shows("id:file:f-bin >> text:无法从这里拉取")).toBe(true);
+  await app.scroll("id:timeline", -600);
+  expect(app.shows("id:agent-image:m-agent-4 >> text:文件已被删除或移动")).toBe(true);
+  expect(app.shows("id:refetch:m-agent-4")).toBe(false);
+});
+
 test("files: cards by type, a text preview whose selected lines become a quote, pulling a large file", async () => {
   const app = await start("t-media");
   expect(app.shows("id:file:f-zip >> text:ZIP")).toBe(true);

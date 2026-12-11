@@ -241,7 +241,10 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   uploadAttachment(...args: Parameters<DataSource["uploadAttachment"]>) { return this.source.uploadAttachment(...args); }
   cancelAttachmentUpload(threadId: string, attachmentId: string) { this.source.cancelAttachmentUpload?.(threadId, attachmentId); }
   prepareNewThreadScope(machineId: string) { return this.source.prepareNewThreadScope?.(machineId); }
-  fetchFile(...args: Parameters<DataSource["fetchFile"]>) { return this.source.fetchFile(...args); }
+  get fetchFile(): DataSource["fetchFile"] {
+    const fetch = this.source.fetchFile;
+    return fetch && ((thread, item, file) => fetch.call(this.source, thread, item, file));
+  }
   readAttachment(thread: string, item: string, id: string, signal?: AbortSignal) {
     return this.source.readAttachment?.(thread, item, id, signal) ?? Promise.reject(new ProtocolError("attachment_unavailable", "Attachment is unavailable"));
   }

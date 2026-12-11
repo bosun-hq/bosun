@@ -1,11 +1,11 @@
 import { canonicalBytes } from "@bosun/crypto";
 import { ProtocolError } from "@bosun/protocol";
 import type { CommandClient } from "../commands/client";
-import type { FileRequest } from "../commands/file-results";
+import type { FileRequest, VerifiedFileResult } from "../commands/file-results";
 import type { ClientIdentityPort } from "../identity";
 import { verifyAttachment } from "./attachments";
 import { highlightFile } from "./file-highlighting";
-import { releasePreview, type FileNode, type FilePreview, type FilePreviewSource } from "./files";
+import { releasePreview, searchFiles, type FileMatch, type FileNode, type FilePreview, type FilePreviewSource, type FileSearchMode } from "./files";
 import { detectMagicFile, validateRasterBytes } from "./media-safety";
 import { maxPdfInput, previewPdf, type PdfRasterizer } from "./pdf-preview";
 import type { ConnectionState } from "./types";
@@ -14,6 +14,13 @@ export type VerifiedProjectBlob = { bytes: Uint8Array; digest: string; truncated
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** The §5.6 project path grammar: slash-separated, no empty, `.` or `..` component, no backslash or NUL, ≤ 4,096 bytes. */
+function validProjectPath(path: string): boolean {
+  return !!path && encoder.encode(path).length <= 4096 && !/[\\\0]/.test(path) &&
+    path.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
 const invalid = () => new ProtocolError("invalid", "Invalid project file result");
 const cancelled = () => new ProtocolError("cancelled", "File read cancelled");
 
@@ -67,18 +74,140 @@ function decodeTree(bytes: Uint8Array, truncated: boolean, rootPath = ""): FileN
 const rasterExtensions = /\.(?:png|jpe?g|gif|webp)$/i;
 const pdfHeader = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
 
+/** Bounds of a content search over §5.6 reads. Every file costs one framed `fs.readFile` (a 1 MiB sample) through the
+ * relay, so the search reads files one at a time, leaving the second read slot of the machine to the file preview. */
+export type LiveSearchLimits = {
+  readonly matches: number; readonly files: number; readonly bytes: number;
+  readonly deadlineMs: number; readonly busyRetries: number; readonly busyDelayMs: number;
+};
+export const LIVE_SEARCH_LIMITS: LiveSearchLimits = {
+  /** Same cap as the pure `searchFiles`. */
+  matches: 100,
+  /** Files read for one query, in tree order. */
+  files: 200,
+  /** Sampled text bytes read for one query. */
+  bytes: 8 * 1024 * 1024,
+  /** Wall time for one query; the matches found so far are returned when it runs out. */
+  deadlineMs: 60_000,
+  /** A `busy` read (the machine's two read slots are taken) waits and tries again this many times. */
+  busyRetries: 20,
+  busyDelayMs: 250,
+};
+
+/** Files whose content is never text worth reading for a search. */
+const binaryExtensions = /\.(?:png|jpe?g|gif|webp|bmp|ico|icns|tiff?|heic|psd|pdf|zip|gz|tgz|bz2|xz|zst|7z|rar|jar|war|class|o|a|so|dylib|dll|exe|bin|wasm|woff2?|ttf|otf|eot|mp[34]|m4a|mov|avi|mkv|webm|wav|flac|ogg|sqlite3?|db|lockb)$/i;
+/** Per-file outcomes that skip the file instead of ending the search (§5.5.2 shared read errors). */
+const skippedReadErrors = new Set(["not_found", "denied", "too_large", "unavailable", "invalid_path", "invalid"]);
+
+function filePaths(nodes: readonly FileNode[], into: string[] = []): string[] {
+  for (const node of nodes) {
+    if (node.kind === "directory") filePaths(node.children, into);
+    else into.push(node.path);
+  }
+  return into;
+}
+
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(cancelled());
+    const done = () => { signal.removeEventListener("abort", stop); resolve(); };
+    const timer = setTimeout(done, ms);
+    const stop = () => { clearTimeout(timer); reject(cancelled()); };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** The file tab owns the lifetime of verified, in-memory preview handles. */
 export class LiveFilePreviews implements FilePreviewSource {
+  /** Replaced only by tests. */
+  searchLimits: LiveSearchLimits = LIVE_SEARCH_LIMITS;
+
   constructor(
     private readonly identity: Pick<ClientIdentityPort, "recordContext">,
     private readonly commands: Pick<CommandClient, "readFile">,
     private readonly connection: () => ConnectionState,
     private readonly rasterizePdf?: PdfRasterizer,
+    private readonly machineName?: (machine: string) => string | undefined,
   ) {}
 
   async listFiles(thread: string, signal?: AbortSignal, path = ""): Promise<FileNode[]> {
     const { bytes, truncated } = await this.read({ op: "fs.listTree", thread, path }, signal);
     try { return decodeTree(bytes, truncated, path); } finally { bytes.fill(0); }
+  }
+
+  /**
+   * Searches the thread's registered project on its writer machine, only through §5.6 reads: `fs.listTree` for the
+   * names, then capped `fs.readFile` samples for contents (`LIVE_SEARCH_LIMITS`). Files the writer refuses (denied, too
+   * large, gone since the listing) are skipped. Aborting `signal` rejects with `cancelled`; running out of time while reading
+   * files returns the matches found so far (before the listing arrives it is a `timeout`). A thread whose writer or epoch changed, or a lost connection, rejects.
+   */
+  async searchFiles(thread: string, query: string, mode: FileSearchMode, signal?: AbortSignal): Promise<FileMatch[]> {
+    if (signal?.aborted) throw cancelled();
+    if (!query.trim()) return [];
+    const limits = this.searchLimits;
+    const search = new AbortController();
+    let timedOut = false;
+    const stop = () => search.abort();
+    signal?.addEventListener("abort", stop, { once: true });
+    const timer = setTimeout(() => { timedOut = true; search.abort(); }, limits.deadlineMs);
+    try {
+      const tree = await this.retryBusy(() => this.listFiles(thread, search.signal), search.signal);
+      if (mode === "names") return searchFiles(tree, () => undefined, query, "names");
+      const matches: FileMatch[] = [];
+      let budget: number = limits.bytes;
+      const paths = filePaths(tree).filter(path => !binaryExtensions.test(path)).slice(0, limits.files);
+      for (const path of paths) {
+        if (matches.length >= limits.matches || budget <= 0) break;
+        let result: VerifiedFileResult;
+        try {
+          result = await this.retryBusy(() => this.read({ op: "fs.readFile", thread, path }, search.signal), search.signal);
+        } catch (error) {
+          if (signal?.aborted) throw cancelled();
+          if (timedOut) break;
+          if (error instanceof ProtocolError && skippedReadErrors.has(error.code)) continue;
+          throw error;
+        }
+        try {
+          if (result.format !== "utf8") continue;
+          budget -= result.bytes.length;
+          let text: string;
+          try { text = decodeText(result.bytes); } catch { continue; }
+          const name = path.slice(path.lastIndexOf("/") + 1);
+          const found = searchFiles([{ name, path, kind: "file" }], () => ({ kind: "text", text, format: "code" }), query, "contents");
+          matches.push(...found.slice(0, limits.matches - matches.length));
+        } finally { result.bytes.fill(0); }
+      }
+      return matches;
+    } catch (error) {
+      if (signal?.aborted) throw cancelled();
+      if (timedOut) throw new ProtocolError("timeout", "File search timed out");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+    }
+  }
+
+  /** The source never starts programs on a machine: there is no wire operation for it. The desktop shell opens this
+   * computer's projects in a local editor and other machines' projects over SSH (`editors.ts`); this answers with the
+   * reason, shown as a message, instead of failing. */
+  async openFileInEditor(thread: string, path: string): Promise<string> {
+    let writer: string | undefined;
+    try { writer = this.binding(thread).target; } catch { /* Unknown or unreadable thread. */ }
+    if (!writer || !validProjectPath(path)) return "无法确定项目或文件位置";
+    const name = this.machineName?.(writer);
+    return `文件在 ${name || "线程所在的机器"} 上，实时连接不能在那台机器上启动编辑器`;
+  }
+
+  private async retryBusy<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await read();
+      } catch (error) {
+        if (!(error instanceof ProtocolError) || error.code !== "busy" || attempt >= this.searchLimits.busyRetries) throw error;
+        await wait(this.searchLimits.busyDelayMs, signal);
+      }
+    }
   }
 
   async readProjectBlob(

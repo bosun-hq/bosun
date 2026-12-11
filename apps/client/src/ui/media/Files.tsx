@@ -63,7 +63,9 @@ export function FileCard(props: { file: () => FileRef; itemId: () => string; sto
         when={!pull()}
         else={
           <If when={f().state !== "pulling"}>
-            <View class="shrink-0"><Button testID={`pull:${f().id}`} label="拉取" compact onPress={() => void s.fetchFile(props.itemId(), f().id)} /></View>
+            <If when={s.canFetchFile} else={<Text testID={`pull-unavailable:${f().id}`} class="shrink-0 text-xs text-description">无法从这里拉取</Text>}>
+              <View class="shrink-0"><Button testID={`pull:${f().id}`} label="拉取" compact onPress={() => void s.fetchFile(props.itemId(), f().id)} /></View>
+            </If>
           </If>
         }
       >
