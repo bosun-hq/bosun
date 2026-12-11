@@ -4,7 +4,7 @@
  * Whether this build forks threads. While it is off, the writer refuses both fork commands, creates neither fork fence
  * table, does not know their names (a store that holds one is refused) and does not advertise `threadFork`.
  */
-export const THREAD_FORK_ENABLED = false;
+export const THREAD_FORK_ENABLED = true;
 
 let enabled = THREAD_FORK_ENABLED;
 

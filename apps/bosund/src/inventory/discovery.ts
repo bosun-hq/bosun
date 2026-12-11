@@ -58,6 +58,7 @@ export type DiscoveryOptions = {
   threadDeletion?(): boolean;
   /** This machine applies `task_retry` as a parent writer (§8.8). */
   taskUserRetry?(): boolean;
+  threadFork?(): boolean;
 };
 
 const CANDIDATE_TTL = 24 * 60 * 60_000;
@@ -554,6 +555,7 @@ export class InventoryPublisher {
     return { name: label ?? name, at, ...(machineSettings && { machineSettings: settings as MachineSettings }),
       taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, prCheckoutRefusalDetails: true, sendNotAfter: true,
       ...(this.options.taskUserRetry?.() === true && { taskUserRetry: true as const }),
+      ...(this.options.threadFork?.() === true && { threadFork: true as const }),
       ...(profileChildren && { taskProfileChildren: true as const }),
       ...(taskProfilePolicy && { taskProfilePolicy }),
       ...(sshHost && { sshHost }), ...(homeDirectory && { homeDirectory }),
@@ -681,7 +683,7 @@ export class InventoryPublisher {
     if (this.ready && this.supportsRuntimeQuota() && envelopeBytes({ ...body, runtimeQuotaV1: true }) <= budget) {
       body.runtimeQuotaV1 = true;
     }
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

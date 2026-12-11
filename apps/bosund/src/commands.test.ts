@@ -73,7 +73,7 @@ describe("thread fork commands", () => {
     expect(code(() => parseCommandBody({ ...fork, base: "main" }))).toBe("invalid_base");
   });
 
-  test("neither op is accepted until the daemon admits it", () => {
+  test("the daemon admits both ops behind the build switch, not through the general list", () => {
     expect(CLIENT_OPS.has("thread_fork")).toBe(false);
     expect(CLIENT_OPS.has("thread_fork_seed_settle")).toBe(false);
   });

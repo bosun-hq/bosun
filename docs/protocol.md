@@ -6952,6 +6952,11 @@ The parent machine picks the child thread with the **target as writer** (`thread
   session-bound submission tool when a schema is present.
 - Parent writers that accept §8.8 user retry publish `taskUserRetry: true`
   in encrypted discovery. Only literal boolean `true` advertises support.
+- A writer that forks threads ([Thread fork](#thread-fork)) publishes
+  `threadFork: true` in encrypted discovery. Only literal boolean `true`
+  advertises support; a client offers `thread_fork` and
+  `thread_fork_seed_settle` only for a writer that publishes it.
+  `runtimes[].nativeBranch` is reserved and is not published or read.
 - **Runtime ids.** `runtimes[].id`, the thread header `runtime`,
   `thread_create.runtime`, `thread_runtime_switch.runtime` and
   `spawn_task.runtime` use `claude`, `codex`, `dsh` or, by amendment,

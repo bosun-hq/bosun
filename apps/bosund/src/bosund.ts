@@ -646,6 +646,7 @@ export class Bosund {
         scratchDirectoryManagement: () => this.scratchManagement?.available() === true,
         threadDeletion: () => this.canReconcileDeletion(),
         taskUserRetry: () => this.taskTools !== undefined,
+        threadFork: () => threadForkEnabled(),
         runtimeProfiles: runtime => advertisedProfiles(runtime, this.profileMachine),
         taskProfileChildren: () => true,
         taskProfilePolicy: () => this.subtasks.taskProfilePolicy(),
