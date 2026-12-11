@@ -103,7 +103,8 @@ test("the production registry adds its guards but no name and no version while n
   journal.putParent(queuedRetry);
   store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
   expect(db.query("SELECT DISTINCT tbl_name AS name FROM temp.sqlite_schema WHERE type = 'trigger' ORDER BY name").all())
-    .toEqual(["required_feature", "runtime_submission", "subtask_parent", "subtask_target", "subtask_user_retry"]
+    .toEqual(["required_feature", "runtime_submission", "subtask_parent", "subtask_target", "subtask_user_retry", "thread_fork_prepare",
+      "thread_fork_seed", "workspace_attachments"]
       .map(name => ({ name })));
   expect(names(db)).toEqual([]);
   expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);

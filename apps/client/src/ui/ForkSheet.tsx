@@ -38,7 +38,7 @@ function ForkBody(props: { store: Store; view: () => ForkView; phone?: boolean }
   const s = props.store;
   const view = props.view;
   const chooseWorkspace = (id: NewThreadWorkspaceChoice) => {
-    if (id !== "scratch") s.updateFork({ workspace: id, dirtyDefault: false });
+    if (id === "shared" || id === "worktree") s.updateFork({ workspace: id, dirtyDefault: false });
   };
   return (
     <View class="gap-3">

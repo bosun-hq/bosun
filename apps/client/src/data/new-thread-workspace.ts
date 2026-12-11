@@ -87,6 +87,9 @@ export function workspaceOptions(caps: WorkspaceCaps): WorkspaceOption[] {
 /** The thread_create fields of a project-thread choice: `workspace: "worktree"` (with its `base`) only when chosen and
  * offered, `"attach"` with the chosen worktree. 主目录 omits it. Scratch is not a project field: it is `projectId: null` and
  * is built by the caller. Null while 已有工作树 has no worktree chosen. */
+export function workspaceField(choice: "worktree" | "shared", caps: WorkspaceCaps): { workspace?: "worktree" };
+export function workspaceField(choice: NewThreadWorkspaceChoice, caps: WorkspaceCaps, picked?: { worktree?: string; base?: string | null }):
+  { workspace?: "worktree"; base?: string } | { workspace: "attach"; worktree: string } | null;
 export function workspaceField(choice: NewThreadWorkspaceChoice, caps: WorkspaceCaps, picked: { worktree?: string; base?: string | null } = {}):
   { workspace?: "worktree"; base?: string } | { workspace: "attach"; worktree: string } | null {
   if (choice === "attach") return caps.attach && picked.worktree ? { workspace: "attach", worktree: picked.worktree } : null;

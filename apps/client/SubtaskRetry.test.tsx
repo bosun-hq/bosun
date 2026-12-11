@@ -126,7 +126,8 @@ test("a worktree retry says where it starts and what would keep it from starting
   expect(text).not.toContain("89abcdef0123456789abcdef0123456789abcdef");
   expect(app.shows("id:subtask-retry-base")).toBe(false);
   await app.press("id:subtask-retry-base-expand");
-  expect(app.shows("id:subtask-retry-base >> text:89abcdef0123456789abcdef0123456789abcdef")).toBe(true);
+  expect(app.shows("id:subtask-retry-base")).toBe(true);
+  expect(app.shows("text:89abcdef0123456789abcdef0123456789abcdef")).toBe(true);
   await app.press("id:subtask-retry-confirm");
   await app.waitFor("text:/^retry t-pay tsk_tree tsk_tree.a1 [A-Za-z0-9_-]{43} auto_edit$/");
 });

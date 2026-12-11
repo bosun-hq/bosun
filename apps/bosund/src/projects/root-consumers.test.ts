@@ -25,10 +25,9 @@ const PATTERNS = ["accessRoot(", "blocked(", "importRoots(", "info.cwd", "openEd
 const AUDIT: Record<string, [number, string]> = {
   "adapters/claude/history.ts info.cwd": [2, "none: the native session's own recorded directory"],
   "adapters/claude/plan-file.ts openProjectRoot(": [1, "none: the runtime's configuration directory, not the thread's"],
-  "adapters/factory.ts projectGit(": [1, "P at launch: the runtime's root, checked before its first input"],
   "adapters/tool-images.ts openProjectRoot(": [1, "D"],
   "artifacts/pack.ts openProjectRoot(": [2, "D; packDirectoryAsSite takes a caller's own directory"],
-  "bosund.ts blocked(": [7, "pre-check"],
+  "bosund.ts blocked(": [8, "pre-check"],
   "bosund.ts importRoots(": [2, "none: native history grouping, managed rows only"],
   "bosund.ts info.cwd": [31, "verified through verifiedRoot, readRoot or verifyRuntimeFolder"],
   "bosund.ts openEditor(": [1, "accepted"],
@@ -36,7 +35,8 @@ const AUDIT: Record<string, [number, string]> = {
   "bosund.ts projectGit(": [2, "P: subtask base lookup and the attached branch observation"],
   "bosund.ts recordedRoot(": [2, "wire comparison, no disk access"],
   "bosund.ts registeredRoot(": [3, "readRoot and its two existence checks"],
-  "bosund.ts verifiedRoot(": [11, "the resolver"],
+  "bosund.ts verifiedRoot(": [12, "the resolver"],
+  "bosund.ts workspaceGit(": [1, "P: a fork's source status, discarded if its directory changed"],
   "files/descriptor.ts openProjectRoot(": [1, "D: the opener"],
   "files/worker.ts openProjectRoot(": [1, "D"],
   "handoff-workspace.ts workspaceGit(": [1, "P: a handoff summary of the thread's own directory"],
@@ -50,17 +50,19 @@ const AUDIT: Record<string, [number, string]> = {
   "projects/workspace-git.ts projectGit(": [2, "the Git command builder"],
   "projects/workspace-git.ts workspaceGit(": [2, "the Git command builder"],
   "projects/workspaces.ts accessRoot(": [2, "the resolver's registration check"],
-  "projects/workspaces.ts blocked(": [8, "pre-check"],
+  "projects/workspaces.ts blocked(": [9, "pre-check"],
   "projects/workspaces.ts importRoots(": [1, "none: native history grouping"],
   "projects/workspaces.ts owns(": [1, "binding check"],
   "projects/workspaces.ts recordedRoot(": [1, "wire comparison, no disk access"],
   "projects/workspaces.ts verifiedRoot(": [2, "the resolver"],
-  "projects/workspaces.ts workspaceGit(": [6, "P: cleanup reads"],
+  "projects/workspaces.ts workspaceGit(": [7, "P: cleanup reads, and a launch's checks of its own new tree"],
   "prs/checkout.ts projectGit(": [2, "P: inspection and fetch, bracketed by the binding's identity pins"],
   "prs/checkout.ts withTerminalCwd(": [1, "F: the owner's switch"],
   "prs/watchers.ts projectGit(": [1, "P: watcher reads, re-verified per batch"],
   "refs/access.ts registeredRoot(": [2, "read admission"],
   "refs/index.ts projectGit(": [1, "P: reference base lookup"],
+  "runtime-updates/status.ts blocked(": [3, "none: why a release is held back, no directory"],
+  "runtimes/claude-open.ts projectGit(": [1, "P at launch: the runtime's root, checked before its first input"],
   "scratch/removal.ts info.cwd": [1, "none: scratch directories"],
   "scratch/removal.ts owns(": [4, "none: scratch ownership"],
   "store.ts info.cwd": [1, "none: storage"],
@@ -240,6 +242,18 @@ test("subtask base lookup: a commit read from a replaced directory is discarded"
     expect(await host.resolveWorktreeBase({ thread: h.thread })).toMatch(/^[a-f0-9]{40}$/);
     h.replaceAfter("subtask");
     await expect(host.resolveWorktreeBase({ thread: h.thread })).rejects.toThrow("unavailable");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("fork: a source status read from a replaced directory is unknown", async () => {
+  const h = await owned();
+  try {
+    const changes = () => h.daemon.bosund["forkSourceChanges"](h.thread, h.cwd);
+    expect(await changes()).toBe(true);
+    h.replaceAfter("read");
+    expect(await changes()).toBe("unknown");
   } finally {
     await h.cleanup();
   }

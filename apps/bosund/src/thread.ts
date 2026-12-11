@@ -667,6 +667,9 @@ export class ThreadRuntime {
     let adapter: RuntimeAdapter;
     try { adapter = await this.ensureAdapter(); } catch (error) {
       if (error instanceof CommandError && !(error instanceof ProfileRefusal) && (error.code === "not_readable" || error.code === "busy")) throw error;
+      // A tree that changed while the session was prepared stops the open (§5.11). The launch's final check then names
+      // what happened to it (§8.4.1), and throws; nothing was handed off.
+      if (!(error instanceof ProfileRefusal) && launch?.prepare) await launch.prepare();
       // The profile gate refused before any handoff: a definite refusal, never a failed start.
       return { refused: true, ...(error instanceof ProfileRefusal && { gated: true as const }) };
     }

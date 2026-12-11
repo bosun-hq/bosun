@@ -5204,8 +5204,7 @@ export class Bosund {
     const cwd = workspaceRequest
       ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path;
     const directory = this.forkSource(body).source.cwd;
-    const changesNotCopied = cwd === directory ? false : await workspaceStatus(directory, workspaceGit(directory))
-      .then(status => status.modified + status.untracked > 0, () => "unknown" as const);
+    const changesNotCopied = cwd === directory ? false : await this.forkSourceChanges(body.sourceThread, directory);
 
     // The final snapshot. Nothing awaits from here to the prepare commit.
     const { source, cut } = this.forkSource(body);
@@ -5317,6 +5316,17 @@ export class Bosund {
     } catch {
       return false;
     }
+  }
+
+  /** Whether a fork's source has changes the fork leaves behind. A thread bound to a worktree is read only in its
+   * verified directory, and the answer is discarded if the directory changed meanwhile (§5.11). */
+  private async forkSourceChanges(thread: string, directory: string): Promise<boolean | "unknown"> {
+    const bound = this.workspaces.bound(thread);
+    const root = bound ? this.workspaces.verifiedRoot(thread, "read") : undefined;
+    if (bound && root?.path !== directory) return "unknown";
+    const changed = await workspaceStatus(directory, workspaceGit(directory))
+      .then(status => status.modified + status.untracked > 0, () => "unknown" as const);
+    return root && !this.workspaces.unchanged(root) ? "unknown" : changed;
   }
 
   private attachHost(): ListingHost {
