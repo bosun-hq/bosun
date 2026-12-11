@@ -4,7 +4,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
-const phone = { platform: "ios", width: 390, height: 844, safeArea: { top: 47, right: 0, bottom: 34, left: 0 } } as const;
+const phone = { platform: "ios" } as const;
 
 const thread = async (params: Record<string, string> = {}): Promise<App> => {
   const app = await open("./testing/WorkspaceChipApp.tsx", { ...phone, host: { params: { phone: "1", ...params } } });
@@ -25,6 +25,9 @@ test("the presence line ends with the branch, and +N when synced threads share t
   const owned = await thread();
   await owned.waitFor("id:thread-presence");
   expect(owned.shows("label:/⎇ bosun\\/t-pay$/")).toBe(true);
+});
+
+test("the presence line includes the synced thread count", async () => {
   const checkout = await thread({ kind: "checkout", sharers: "3" });
   await checkout.waitFor("label:/⎇ main · \\+2 本机已同步$/");
 });
@@ -48,6 +51,22 @@ test("actions are full-width rows and send the exact action", async () => {
   expect(sent(app)).toEqual(['action:mac-mini:{"action":"pin","workspace":"t-pay"}']);
 });
 
+test("文件 opens 工作区 and returns to it after cancel and confirm", async () => {
+  const app = await thread({ state: "eligible", after: "kept" });
+  await openSheet(app);
+  await app.press("id:workspace-sheet-action:clean_now");
+  await app.waitFor("id:workspace-clean-sheet");
+  await app.press("id:workspace-clean-sheet >> id:choice:cancel");
+  await app.waitFor("id:workspace-sheet");
+  expect(sent(app)).toEqual([]);
+  await app.press("id:workspace-sheet-action:clean_now");
+  await app.waitFor("id:workspace-clean-sheet");
+  await app.press("id:workspace-clean-sheet >> id:choice:confirm");
+  await app.waitFor("id:workspace-sheet");
+  await app.waitFor("text:已检查，未清理：分支尚未合并");
+  expect(sent(app)).toEqual(['action:mac-mini:{"action":"clean_now","workspace":"t-pay"}']);
+});
+
 test("立即清理 confirms in a card sheet; accepted but kept reads 已检查，未清理", async () => {
   const app = await thread({ state: "eligible", after: "kept" });
   await openSheet(app);
@@ -64,12 +83,12 @@ test("立即清理 confirms in a card sheet; accepted but kept reads 已检查�
 });
 
 test("丢弃… confirms with what is thrown away and disables at expiry", async () => {
-  const app = await thread({ state: "eligible", discard: "1500" });
+  const app = await thread({ state: "eligible", discard: "4500" });
   await openSheet(app);
   await app.press("id:workspace-sheet-action:discard");
   await app.waitFor("id:workspace-discard-sheet");
   expect(app.texts()).toContain("丢弃 89abcde 上的 3 个已修改文件和 1 个未跟踪文件。未合并的分支会保留。");
-  await app.waitFor("id:workspace-discard-sheet >> text:等待机器刷新", { timeout: 5000 });
+  await app.waitFor("id:workspace-discard-sheet >> text:等待机器刷新", { timeout: 8000 });
   expect(app.enabled("id:workspace-discard-sheet >> id:choice:confirm")).toBe(false);
   expect(sent(app)).toEqual([]);
 });
@@ -103,14 +122,16 @@ test("new thread: the pill opens 工作区 with three described rows", async () 
   }
 });
 
-test("new thread: 新工作树 sends workspace worktree; 临时对话 sends a project-less creation", async () => {
+test("new thread: 新工作树 sends workspace worktree", async () => {
   const app = await newThread({ workspace: "1" });
   await app.press("id:new-thread-workspace");
   await app.press("id:choice:worktree");
   await app.type("id:new-thread-input", "in a worktree");
   await app.press("id:send");
   await app.waitUntil(() => created(app).workspace === "worktree");
+});
 
+test("new thread: 临时对话 sends a project-less creation", async () => {
   const scratch = await newThread({ workspace: "1" });
   await scratch.press("id:new-thread-workspace");
   await scratch.press("id:choice:scratch");

@@ -1,8 +1,5 @@
-// The phone's 工作区 sheet (Part A of the workspace design), opened from the strip at the top of the 文件 sheet: where the open
-// thread works (its worktree, the checkout or a scratch directory), the item's state, deadline, size and blockers, the other
-// synced threads in the same directory, and the actions as full-width rows. 立即清理 and 丢弃 confirm in a card sheet, shown
-// in place of this one and returning to it with the answer.
-import { cleanup, signal, Text, token, View } from "nsh";
+import { cleanup, effect, safeArea, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { Sheet } from "nsh/base";
 import type { ThreadSummary } from "../../data/types";
 import {
   ACTION_LABEL, CLEAN_CONFIRM, cleanAtText, discardConfirmText, discardValidity, type WorkspaceChip,
@@ -11,9 +8,11 @@ import { indexedSharers, SHARING_LIMITS, sharersLine } from "../../data/workspac
 import type { Store } from "../../store";
 import { Icon } from "../kit";
 import { chipOf, threadWorkspaceActions } from "../WorkspaceChip";
-import { ChoiceSheet } from "./ChoiceSheet";
+import { FilePanel } from "../FilePanel";
+import { ChoiceRows, type Choice } from "./ChoiceSheet";
+import { SheetHeader } from "./ThreadSheets";
 import { StatePill, TOUCH } from "./kit";
-import { ActionRow, SheetFrame } from "./settings/parts";
+import { ActionRow } from "./settings/parts";
 import { touch } from "./touch";
 
 /** `⎇ bosun/thr_… · 新工作树 · 活跃`: the strip's text. */
@@ -39,7 +38,14 @@ export function WorkspaceStrip(props: { store: Store; onOpen: () => void }) {
   );
 }
 
-export function WorkspaceSheet(props: { store: Store; open: boolean; onClose: () => void; onOpenThread: (id: string) => void }) {
+export function ThreadFilesSheet(props: {
+  store: Store;
+  step: "files" | "workspace";
+  onClose: () => void;
+  onWorkspace: () => void;
+  onBack?: () => void;
+  onOpenThread: (id: string) => void;
+}) {
   const s = props.store;
   const summary = (): ThreadSummary | null => s.summary();
   const actions = threadWorkspaceActions(s, summary);
@@ -51,71 +57,98 @@ export function WorkspaceSheet(props: { store: Store; open: boolean; onClose: ()
   const confirm = () => actions.confirming();
   const discard = () => { const open = confirm(); return open?.action === "discard" ? open : null; };
   const validity = () => { const open = discard(); return open ? discardValidity(open.expiresAt, now()) : null; };
+  const files = () => props.step === "files";
+  const title = () => files() ? "文件" : confirm()?.action === "clean_now" ? "立即清理工作树？" : discard() ? "丢弃工作树的改动？" : "工作区";
+  const testID = () => files() ? "files-sheet" : confirm()?.action === "clean_now" ? "workspace-clean-sheet" : discard() ? "workspace-discard-sheet" : "workspace-sheet";
+  const choices = (): Choice[] => [
+    discard() ? {
+      id: "confirm", label: validity()?.expired ? "等待机器刷新" : "丢弃", disabled: !!validity()?.expired,
+      description: discardConfirmText(discard()!), note: validity()?.text,
+    } : { id: "confirm", label: "立即清理", description: CLEAN_CONFIRM },
+    { id: "cancel", label: "取消" },
+  ];
+  let heading: ViewRef | null = null;
+  effect(() => { title(); heading?.focus?.(); });
+  // UIKit needs one presentation across the files, workspace and confirmation steps.
   return (
-    <>
-      <SheetFrame open={props.open && !confirm()} title="工作区" testID="workspace-sheet" onClose={props.onClose}>
-        <If when={chip()} else={<Text class="text-[15px] text-description">这个线程没有可显示的工作区</Text>}>
-          {(c) => (
-            <View class="gap-3 pb-2">
-              <View class="gap-1">
-                <View class="flex-row items-center gap-2">
-                  <View class="shrink-0"><Icon name="branch" size={16} color={token("subtitle")} /></View>
-                  <Text class="min-w-0 flex-1 text-[17px] font-medium text-title">{c().branch || c().kindLabel}</Text>
-                  <If when={c().stateLabel}>{(label) => <View class="shrink-0"><StatePill text={label()} tone={c().stateTone ?? "neutral"} /></View>}</If>
-                </View>
-                <Text testID="workspace-sheet-facts" class="text-[13px] leading-[18px] text-description">
-                  {[c().kindLabel, c().baseCommit && `基于 ${c().baseCommit}`, cleanAtText(c(), now()), c().size && `占用 ${c().size}`,
-                    c().pinned && "已固定"].filter(Boolean).join(" · ")}
-                </Text>
-              </View>
-              <Each of={c().blockers}>{(blocker) => (
-                <Text testID={`workspace-sheet-blocker:${blocker().code}`} class="text-[15px] leading-[22px] text-subtitle">{`${blocker().title}：${blocker().step}`}</Text>
-              )}</Each>
-              <If when={sharersLine(c().sharers)}>
-                {(line) => (
-                  <View class="gap-1">
-                    <Text testID="workspace-sheet-sharers" class="text-[13px] leading-[18px] text-description">{line()}</Text>
-                    <Text class="text-[13px] leading-[18px] text-helper">{SHARING_LIMITS}</Text>
-                    <Each of={others()} key={(t) => t.id}>{(thread) => (
-                      <View ref={touch(`workspace-sheet-sharer:${thread().id}`)} role="link" testID={`workspace-sheet-sharer:${thread().id}`}
-                        accessibilityLabel={`打开 ${thread().title}`} onPress={() => props.onOpenThread(thread().id)}
-                        class="flex-row items-center gap-2 border-b border-hairline active:bg-fill-weak" style={{ minHeight: TOUCH }}>
-                        <Text class="min-w-0 flex-1 truncate text-[15px] text-title">{thread().title}</Text>
-                        <Text class="shrink-0 text-[13px] text-description">{s.machineLabel(thread().location.machineId)}</Text>
-                        <If when={thread().badge === "running" || thread().badge === "waiting_approval"}>
-                          <View class="shrink-0"><StatePill text="运行中" tone="success" /></View>
-                        </If>
-                      </View>
-                    )}</Each>
-                  </View>
-                )}
-              </If>
-              <If when={actions.available() && c().actions.length > 0}>
-                <View>
-                  <Each of={c().actions}>{(action) => (
-                    <ActionRow testID={`workspace-sheet-action:${action()}`} label={ACTION_LABEL[action()]} danger={action() === "discard"}
-                      onPress={() => { if (actions.busy() === null && !actions.checking()) actions.press(action()); }} />
-                  )}</Each>
-                </View>
-              </If>
-              <If when={actions.checking()}><Text testID="workspace-sheet-checking" class="text-[13px] text-description">正在确认结果…</Text></If>
-              <If when={actions.message()}>
-                {(m) => <Text testID="workspace-sheet-message" class={`text-[15px] leading-[22px] ${m().tone === "danger" ? "text-danger" : "text-description"}`}>{m().text}</Text>}
-              </If>
-            </View>
-          )}
+    <Sheet open accessibilityLabel={title()} detents={["large"]} defaultDetent="large" closeOnSwipe
+      popupClass="rounded-t-[20px] bg-background" backdropClass="bg-overlay"
+      onOpenChange={(event) => { if (!event.open) props.onClose(); }}>
+      <View testID={testID()} class="min-h-0 flex-1" style={{ paddingBottom: files() ? 0 : Math.max(safeArea().bottom, 20) }}>
+        <SheetHeader title={title()} closeID={files() ? "files-close" : confirm() ? "choice-close" : "workspace-sheet:close"}
+          headingRef={(view) => { heading = view; }}
+          onBack={!files() && !confirm() ? props.onBack : undefined}
+          onClose={confirm() ? actions.cancel : props.onClose} />
+        <If when={files()}>
+          <WorkspaceStrip store={s} onOpen={props.onWorkspace} />
+          <Each of={s.selectedId() ? [s.selectedId()!] : []} key={(id) => id}>
+            {(id) => <FilePanel store={s} thread={id()} path={() => s.mobileFilesRequest()?.path} line={() => s.mobileFilesRequest()?.line} />}
+          </Each>
         </If>
-      </SheetFrame>
-      <ChoiceSheet variant="card" open={props.open && confirm()?.action === "clean_now"} title="立即清理工作树？" testID="workspace-clean-sheet" selected={null}
-        choices={[{ id: "confirm", label: "立即清理", description: CLEAN_CONFIRM }, { id: "cancel", label: "取消" }]}
-        onSelect={(id) => { if (id === "confirm") actions.confirm(); else actions.cancel(); }} onClose={actions.cancel} />
-      <ChoiceSheet variant="card" open={props.open && !!discard()} title="丢弃工作树的改动？" testID="workspace-discard-sheet" selected={null}
-        choices={[
-          { id: "confirm", label: validity()?.expired ? "等待机器刷新" : "丢弃", disabled: !!validity()?.expired,
-            description: discard() ? discardConfirmText(discard()!) : "", note: validity()?.text },
-          { id: "cancel", label: "取消" },
-        ]}
-        onSelect={(id) => { if (id === "confirm") actions.confirm(now()); else actions.cancel(); }} onClose={actions.cancel} />
-    </>
+        <If when={!files() && !confirm()}>
+          <Scroll class="min-h-0 shrink" contentClass="gap-3 px-5 pb-1">
+            <If when={chip()} else={<Text class="text-[15px] text-description">这个线程没有可显示的工作区</Text>}>
+              {(c) => (
+                <View class="gap-3 pb-2">
+                  <View class="gap-1">
+                    <View class="flex-row items-center gap-2">
+                      <View class="shrink-0"><Icon name="branch" size={16} color={token("subtitle")} /></View>
+                      <Text class="min-w-0 flex-1 text-[17px] font-medium text-title">{c().branch || c().kindLabel}</Text>
+                      <If when={c().stateLabel}>{(label) => <View class="shrink-0"><StatePill text={label()} tone={c().stateTone ?? "neutral"} /></View>}</If>
+                    </View>
+                    <Text testID="workspace-sheet-facts" class="text-[13px] leading-[18px] text-description">
+                      {[c().kindLabel, c().baseCommit && `基于 ${c().baseCommit}`, cleanAtText(c(), now()), c().size && `占用 ${c().size}`,
+                        c().pinned && "已固定"].filter(Boolean).join(" · ")}
+                    </Text>
+                  </View>
+                  <Each of={c().blockers}>{(blocker) => (
+                    <Text testID={`workspace-sheet-blocker:${blocker().code}`} class="text-[15px] leading-[22px] text-subtitle">{`${blocker().title}：${blocker().step}`}</Text>
+                  )}</Each>
+                  <If when={sharersLine(c().sharers)}>
+                    {(line) => (
+                      <View class="gap-1">
+                        <Text testID="workspace-sheet-sharers" class="text-[13px] leading-[18px] text-description">{line()}</Text>
+                        <Text class="text-[13px] leading-[18px] text-helper">{SHARING_LIMITS}</Text>
+                        <Each of={others()} key={(t) => t.id}>{(thread) => (
+                          <View ref={touch(`workspace-sheet-sharer:${thread().id}`)} role="link" testID={`workspace-sheet-sharer:${thread().id}`}
+                            accessibilityLabel={`打开 ${thread().title}`} onPress={() => props.onOpenThread(thread().id)}
+                            class="flex-row items-center gap-2 border-b border-hairline active:bg-fill-weak" style={{ minHeight: TOUCH }}>
+                            <Text class="min-w-0 flex-1 truncate text-[15px] text-title">{thread().title}</Text>
+                            <Text class="shrink-0 text-[13px] text-description">{s.machineLabel(thread().location.machineId)}</Text>
+                            <If when={thread().badge === "running" || thread().badge === "waiting_approval"}>
+                              <View class="shrink-0"><StatePill text="运行中" tone="success" /></View>
+                            </If>
+                          </View>
+                        )}</Each>
+                      </View>
+                    )}
+                  </If>
+                  <If when={actions.available() && c().actions.length > 0}>
+                    <View>
+                      <Each of={c().actions}>{(action) => (
+                        <ActionRow testID={`workspace-sheet-action:${action()}`} label={ACTION_LABEL[action()]} danger={action() === "discard"}
+                          onPress={() => { if (actions.busy() === null && !actions.checking()) actions.press(action()); }} />
+                      )}</Each>
+                    </View>
+                  </If>
+                  <If when={actions.checking()}><Text testID="workspace-sheet-checking" class="text-[13px] text-description">正在确认结果…</Text></If>
+                  <If when={actions.message()}>
+                    {(m) => <Text testID="workspace-sheet-message" class={`text-[15px] leading-[22px] ${m().tone === "danger" ? "text-danger" : "text-description"}`}>{m().text}</Text>}
+                  </If>
+                </View>
+              )}
+            </If>
+          </Scroll>
+        </If>
+        <If when={!files() && !!confirm()}>
+          <Scroll class="min-h-0 shrink px-5">
+            <View class="mb-3 overflow-hidden rounded-2xl border border-hairline bg-surface">
+              <ChoiceRows choices={choices()} card selected={null}
+                onSelect={(id) => { if (id === "confirm") actions.confirm(now()); else actions.cancel(); }} />
+            </View>
+          </Scroll>
+        </If>
+      </View>
+    </Sheet>
   );
 }

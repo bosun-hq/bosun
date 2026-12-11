@@ -1,16 +1,14 @@
 // The two header buttons of Mobile-Thread open a sheet each: 子任务 lists the thread's child sessions (a row shows its card in the
 // conversation), 文件 browses the thread's project files with the desktop's file panel, which lays itself out as a column on a phone.
-import { computed, safeArea, Scroll, Text, token, View } from "nsh";
+import { computed, safeArea, Scroll, Text, token, View, type ViewRef } from "nsh";
 import { Sheet } from "nsh/base";
 import { runningRelationships, threadRelationships, type RelationshipRow } from "../../data/threadRelationships";
 import type { SubtaskState } from "../../data/types";
 import type { Store } from "../../store";
 import { Dot, Icon, seriesColor } from "../kit";
-import { FilePanel } from "../FilePanel";
 import { subtaskLook } from "../SubtaskCard";
 import { StatePill, TOUCH } from "./kit";
 import { touch } from "./touch";
-import { WorkspaceStrip } from "./WorkspaceSheet";
 
 /** The rows of the open thread's 会话关系, once its snapshot is the one loaded. */
 export function relationshipRows(store: Store): RelationshipRow[] {
@@ -23,14 +21,22 @@ export function relationshipRows(store: Store): RelationshipRow[] {
 const destination = (store: Store, row: RelationshipRow): string | undefined =>
   row.revealItem ?? (row.subagentItem && store.subagent(row.subagentItem) ? row.subagentItem : undefined);
 
-export function SheetHeader(props: { title: string; closeID: string; onClose: () => void }) {
+export function SheetHeader(props: { title: string; closeID: string; onClose: () => void; headingRef?: (view: ViewRef | null) => void; onBack?: () => void }) {
   return (
     <View class="min-h-[52px] flex-row items-center gap-2 px-5">
-      <Text role="header" class="min-w-0 flex-1 truncate text-xl font-bold text-title">{props.title}</Text>
-      <View ref={touch(props.closeID)} role="button" testID={props.closeID} accessibilityLabel="关闭" onPress={props.onClose}
-        class="shrink-0 items-center justify-center" style={{ width: TOUCH, height: TOUCH }}>
-        <View class="h-[30px] w-[30px] items-center justify-center rounded-full bg-fill"><Icon name="x" size={14} /></View>
-      </View>
+      <If when={props.onBack}>{(back) => (
+        <View ref={touch("workspace-back")} role="button" testID="workspace-back" accessibilityLabel="返回文件"
+          onPress={() => back()()} class="h-11 w-11 items-center justify-center">
+          <Icon name="chevronLeft" size={18} />
+        </View>
+      )}</If>
+      <Text ref={props.headingRef} role="header" class="min-w-0 flex-1 truncate text-xl font-bold text-title">{props.title}</Text>
+      <Each of={[props.closeID]} key={(id) => id}>{(id) => (
+        <View ref={touch(id())} role="button" testID={id()} accessibilityLabel="关闭" onPress={props.onClose}
+          class="shrink-0 items-center justify-center" style={{ width: TOUCH, height: TOUCH }}>
+          <View class="h-[30px] w-[30px] items-center justify-center rounded-full bg-fill"><Icon name="x" size={14} /></View>
+        </View>
+      )}</Each>
     </View>
   );
 }
@@ -70,35 +76,6 @@ export function RelationshipsSheet(props: { store: Store; open: boolean; onClose
             }}
           </Each>
         </Scroll>
-      </View>
-    </Sheet>
-  );
-}
-
-export function FilesSheet(props: {
-  store: Store;
-  open: boolean;
-  path?: () => string | undefined;
-  line?: () => number | undefined;
-  onClose: () => void;
-  /** The strip at the top opens the 工作区 sheet. */
-  onWorkspace?: () => void;
-}) {
-  const s = props.store;
-  return (
-    <Sheet open={props.open} accessibilityLabel="文件" detents={["large"]} defaultDetent="large" closeOnSwipe
-      popupClass="rounded-t-[20px] bg-background" backdropClass="bg-overlay"
-      onOpenChange={(event) => { if (!event.open) props.onClose(); }}>
-      <View testID="files-sheet" class="min-h-0 flex-1">
-        <SheetHeader title="文件" closeID="files-close" onClose={props.onClose} />
-        <If when={props.onWorkspace}>{(open) => <WorkspaceStrip store={s} onOpen={open()} />}</If>
-        <If when={props.open ? s.selectedId() : null}>
-          {(thread) => (
-            <Each of={[thread()]} key={(id) => id}>
-              {(id) => <FilePanel store={s} thread={id()} path={props.path} line={props.line} />}
-            </Each>
-          )}
-        </If>
       </View>
     </Sheet>
   );

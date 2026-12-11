@@ -21,29 +21,8 @@ export function ChoiceSheet(props: {
   variant?: "card";
 }) {
   const card = () => props.variant === "card";
-  const rows = () => (
-    <Each of={props.choices} key={(choice) => choice.id ?? "all"}>
-      {(choice, i) => (
-        <View ref={touch(`choice:${choice().id ?? "all"}`)} role="button" testID={`choice:${choice().id ?? "all"}`} accessibilityLabel={choice().label}
-          accessibilityState={{ selected: props.selected === choice().id, disabled: !!choice().disabled }} disabled={choice().disabled}
-          onPress={() => { if (choice().disabled) return; props.onSelect(choice().id); props.onClose(); }}
-          class="flex-row items-center gap-3 py-2.5 active:bg-fill-weak"
-          classList={{ "border-b border-hairline": !card(), "border-t border-hairline": card() && i() > 0 }} style={{ minHeight: card() ? 48 : TOUCH, paddingHorizontal: card() ? 16 : 0 }}>
-          <If when={choice().description || choice().note} else={
-            <Text class="min-w-0 flex-1 text-[17px] text-title" classList={{ "font-medium": props.selected === choice().id, "opacity-40": !!choice().disabled }}>{choice().label}</Text>
-          }>
-            <View class="min-w-0 flex-1 gap-0.5" classList={{ "opacity-40": !!choice().disabled }}>
-              <Text class="text-[17px] text-title" classList={{ "font-medium": props.selected === choice().id }}>{choice().label}</Text>
-              <If when={choice().description}>{(line) => <Text class="text-[13px] leading-[18px] text-description">{line()}</Text>}</If>
-              <If when={choice().note}>{(line) => <Text class="text-[13px] leading-[18px] text-warning-fg">{line()}</Text>}</If>
-            </View>
-          </If>
-          <If when={choice().detail}>{(detail) => <Text class="shrink-0 text-[13px] text-description">{detail()}</Text>}</If>
-          <If when={props.selected === choice().id}><View class="shrink-0"><Icon name="check" size={18} color={token("title")} /></View></If>
-        </View>
-      )}
-    </Each>
-  );
+  const rows = () => <ChoiceRows choices={props.choices} selected={props.selected} card={card()}
+    onSelect={(id) => { props.onSelect(id); props.onClose(); }} />;
   return (
     <Sheet open={props.open} accessibilityLabel={props.title} closeOnSwipe
       grabber={card()} grabberAccessibilityLabel="拖动关闭" grabberClass="mb-1 mt-1.5 h-[5px] w-9 self-center rounded-full bg-fill-strong"
@@ -66,5 +45,38 @@ export function ChoiceSheet(props: {
         </Scroll>
       </View>
     </Sheet>
+  );
+}
+
+
+export function ChoiceRows(props: {
+  choices: readonly Choice[];
+  selected: string | null;
+  card: boolean;
+  onSelect: (id: string | null) => void;
+}) {
+  const card = () => props.card;
+  return (
+    <Each of={props.choices} key={(choice) => choice.id ?? "all"}>
+      {(choice, i) => (
+        <View ref={touch(`choice:${choice().id ?? "all"}`)} role="button" testID={`choice:${choice().id ?? "all"}`} accessibilityLabel={choice().label}
+          accessibilityState={{ selected: props.selected === choice().id, disabled: !!choice().disabled }} disabled={choice().disabled}
+          onPress={() => { if (choice().disabled) return; props.onSelect(choice().id); }}
+          class="flex-row items-center gap-3 py-2.5 active:bg-fill-weak"
+          classList={{ "border-b border-hairline": !card(), "border-t border-hairline": card() && i() > 0 }} style={{ minHeight: card() ? 48 : TOUCH, paddingHorizontal: card() ? 16 : 0 }}>
+          <If when={choice().description || choice().note} else={
+            <Text class="min-w-0 flex-1 text-[17px] text-title" classList={{ "font-medium": props.selected === choice().id, "opacity-40": !!choice().disabled }}>{choice().label}</Text>
+          }>
+            <View class="min-w-0 flex-1 gap-0.5" classList={{ "opacity-40": !!choice().disabled }}>
+              <Text class="text-[17px] text-title" classList={{ "font-medium": props.selected === choice().id }}>{choice().label}</Text>
+              <If when={choice().description}>{(line) => <Text class="text-[13px] leading-[18px] text-description">{line()}</Text>}</If>
+              <If when={choice().note}>{(line) => <Text class="text-[13px] leading-[18px] text-warning-fg">{line()}</Text>}</If>
+            </View>
+          </If>
+          <If when={choice().detail}>{(detail) => <Text class="shrink-0 text-[13px] text-description">{detail()}</Text>}</If>
+          <If when={props.selected === choice().id}><View class="shrink-0"><Icon name="check" size={18} color={token("title")} /></View></If>
+        </View>
+      )}
+    </Each>
   );
 }
