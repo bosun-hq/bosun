@@ -15,7 +15,17 @@ beforeEach(() => { m = machine(); });
 afterEach(() => m.cleanup());
 /** macOS's `admin` group. */
 const ADMIN = 80;
-const on = (platform: NodeJS.Platform) => ({ ...m.fs, platform });
+const on = (platform: NodeJS.Platform) => ({
+  ...m.fs,
+  platform,
+  // Linux symlinks always carry mode 0777; when simulating macOS on Linux, give non-overridden links a macOS mode.
+  lstat: (path: string) => {
+    const stat = m.fs.lstat(path);
+    return platform === "darwin" && stat.isSymbolicLink() && !m.overrides.has(path) && (stat.mode & 0o777) === 0o777
+      ? statAs(stat, { mode: (stat.mode & ~0o777) | 0o755 })
+      : stat;
+  },
+});
 
 function npmClaude(version = "2.1.0"): InstalledCli {
   m.nodeInstall(m.prefix);

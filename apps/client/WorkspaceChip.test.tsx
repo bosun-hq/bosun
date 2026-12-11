@@ -126,3 +126,18 @@ test("the details panel shows the same block", async () => {
   expect(app.shows("id:details-workspace >> text:保留")).toBe(true);
   expect(app.shows("id:details-workspace >> id:workspace-blocker:detached_commits")).toBe(true);
 });
+
+test("switching threads resets workspace messages and pending clean checks", async () => {
+  const app = await start({ state: "eligible", second: "1", after: "same" });
+  await openChip(app);
+  await app.press("id:workspace-action:clean_now");
+  await app.waitFor("id:workspace-clean-confirm");
+  await app.press("id:workspace-clean-confirm-button");
+  await app.waitFor("id:workspace-checking");
+  // Switch to another worktree thread before t-pay's clean republishes: its popover must not report t-pay's check on t-berth.
+  await app.press("id:thread:t-berth");
+  await app.waitFor("id:workspace-chip >> text:bosun/t-berth · 新工作树");
+  await openChip(app);
+  expect(app.shows("id:workspace-checking")).toBe(false);
+  expect(app.shows("id:workspace-message")).toBe(false);
+});

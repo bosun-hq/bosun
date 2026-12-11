@@ -64,7 +64,8 @@ function TerminalSheet(props: {
     <View class="flex-row items-center gap-2">
       <Text class="shrink-0 text-sm text-body">项目</Text>
       <Choice id="settings-runtime-terminal-project" label="终端所在的项目" value={chosen()}
-        options={props.destinations.map(entry => ({ value: entry.projectId, label: entry.project }))} onChange={chosen.set} />
+        options={props.destinations.map(entry => ({ value: entry.projectId, label: entry.project }))}
+        onChange={value => { chosen.set(value); changed.set(false); }} />
     </View>
     <Text class="text-xs leading-4 text-description">终端使用这台机器的 shell，它找到的 npm 或 brew 可能和 Bosun 的不同。请先运行检查命令。</Text>
     <Text class="text-xs leading-4 text-description">命令会复制到剪贴板，由你自己粘贴和运行。</Text>
@@ -84,6 +85,20 @@ export function RuntimeUpdateLines(props: {
   const row = runtimeUpdateRowSignal(() => props.machine.runtimes?.find(runtime => runtime.id === props.id));
   const copied = signal(false);
   const sheet = signal<{ command: string; destinations: TerminalCandidate[] } | null>(null);
+  let seenRow = `${props.machine.id}\0${props.id}\0${row()?.command?.text ?? ""}`;
+  effect(() => {
+    const command = row()?.command?.text ?? "";
+    const key = `${props.machine.id}\0${props.id}\0${command}`;
+    if (key !== seenRow) {
+      seenRow = key;
+      untracked(() => {
+        copied.set(false);
+        sheet.set(null);
+      });
+    } else if (!command) {
+      untracked(() => sheet.set(null));
+    }
+  });
   const text = () => props.touch ? "text-[13px] leading-[18px]" : "text-xs leading-4";
   // The thread terminal exists on the desktop only.
   const destinations = () => {
@@ -132,31 +147,45 @@ export function RuntimeUpdateLines(props: {
 
 /** The saved setting. A newer inventory is the confirmation, as for the other machine preferences. */
 export function updateChecksControl(machine: () => Machine, store: Store) {
-  const inFlight = signal(false);
+  const inFlight = signal<string | null>(null);
   const failed = signal(false);
   const saved = signal<boolean | undefined>(undefined);
-  let seen = machine().runtimeUpdateChecks?.revision;
+  let seenMachine = machine().id;
+  let seenRevision = machine().runtimeUpdateChecks?.revision;
   effect(() => {
+    const id = machine().id;
     const revision = machine().runtimeUpdateChecks?.revision;
-    if (seen !== revision) { seen = revision; saved.set(undefined); }
+    if (id !== seenMachine) {
+      seenMachine = id;
+      seenRevision = revision;
+      untracked(() => { saved.set(undefined); failed.set(false); });
+    } else if (seenRevision !== revision) {
+      seenRevision = revision;
+      untracked(() => saved.set(undefined));
+    }
   });
   const set = () => store.source.commandActions?.setRuntimeUpdateChecks;
   const state = () => updateChecksState(machine());
   const value = () => saved() ?? machine().runtimeUpdateChecks?.enabled ?? false;
   const available = () => !!set() && (state() === "on" || state() === "off");
-  const disabled = () => inFlight() || !machine().online || machine().presenceUnknown === true;
-  const change = async (enabled: boolean) => {
+  const disabled = () => inFlight() === machine().id || !machine().online || machine().presenceUnknown === true;
+  const change = async (enabled: boolean): Promise<boolean> => {
     const send = set();
     const checks = machine().runtimeUpdateChecks;
-    if (!send || !checks || !available() || disabled() || enabled === value()) return;
+    if (!send || !checks || !available() || disabled() || enabled === value()) return false;
     const id = machine().id;
     failed.set(false);
-    inFlight.set(true);
+    inFlight.set(id);
     try {
       await send(id, enabled, checks.revision);
       if (id === machine().id) saved.set(enabled);
-    } catch { failed.set(true); }
-    finally { inFlight.set(false); }
+      return true;
+    } catch {
+      if (id === machine().id) failed.set(true);
+      return false;
+    } finally {
+      inFlight.update(current => current === id ? null : current);
+    }
   };
   return { state, value, available, disabled, failed, change };
 }
@@ -166,7 +195,11 @@ export function updateSuggestion(machine: () => Machine) {
   const stored = signal<{ machine: string; value: string | null } | undefined>(undefined);
   effect(() => {
     const id = machine().id;
-    void Storage.getItem(suggestionKey(id)).then(value => stored.set({ machine: id, value: value ?? null }), () => {});
+    let active = true;
+    void Storage.getItem(suggestionKey(id)).then(value => {
+      if (active) stored.set({ machine: id, value: value ?? null });
+    }, () => {});
+    return () => { active = false; };
   });
   const shown = () => stored()?.machine === machine().id && showsSuggestion(machine(), stored()!.value);
   const dismiss = () => {
@@ -184,12 +217,12 @@ export function RuntimeUpdateSuggestion(props: { machine: Machine; store: Store 
 function Suggestion(props: { machine: Machine; store: Store }) {
   const control = updateChecksControl(() => props.machine, props.store);
   const suggestion = updateSuggestion(() => props.machine);
-  return <If when={control.available() && suggestion.shown()}>
+  return <If when={control.available() && !control.value() && suggestion.shown()}>
     <View testID={`runtime-update-suggestion:${props.machine.id}`} class="gap-2 px-1 py-3">
       <Text class="text-xs leading-4 text-description">{suggestionText(props.machine.name)}</Text>
       <View class="flex-row gap-2">
         <Button testID={`runtime-update-suggestion-on:${props.machine.id}`} label="开启" variant="secondary" compact
-          disabled={control.disabled()} onPress={() => void control.change(true)} />
+          disabled={control.disabled()} onPress={() => void control.change(true).then(ok => { if (ok) suggestion.dismiss(); })} />
         <Button testID={`runtime-update-suggestion-dismiss:${props.machine.id}`} label="以后再说" variant="tertiary" compact
           onPress={suggestion.dismiss} />
       </View>

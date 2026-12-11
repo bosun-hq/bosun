@@ -50,6 +50,13 @@ function shape<T extends ThreadSummary>(t: T, index: number): T {
       location: own ? { ...checkout, path: "", branch: BRANCH } : checkout };
   }
   const sharers = Number(params.sharers ?? 0);
+  if (params.second === "1" && t.id === "t-berth") {
+    const other: WorkspaceView = {
+      id: "t-berth", owner: "mac-mini", branch: "bosun/t-berth", baseCommit: "fedcba9876543210".padEnd(40, "0"),
+      pinned: false, state: "active", cleanAt: null,
+    };
+    return { ...t, workspace: other, location: { ...t.location, projectId: "prj_berth", path: "", branch: "bosun/t-berth" } };
+  }
   if (kind === "checkout" && t.location.machineId === "mac-mini" && index <= sharers) {
     return { ...t, location: checkout, ...(index === 1 && { badge: "running" as const }), ...(index === sharers && { archived: true }) };
   }

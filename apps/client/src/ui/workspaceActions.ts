@@ -15,79 +15,121 @@ export const REPUBLISH_WAIT_MS = 8_000;
 export type WorkspaceConfirm = { action: "clean_now" } | ({ action: "discard" } & WorkspaceDiscard);
 
 export function createWorkspaceActions(store: Store, target: () => { machineId: string; item: WorkspaceView | undefined } | null) {
-  const busy = signal<WorkspaceChipAction | null>(null);
-  const message = signal<{ text: string; tone: "info" | "danger" } | null>(null);
-  const confirming = signal<WorkspaceConfirm | null>(null);
+  const targetKey = () => {
+    const current = target();
+    return current?.item ? `${current.machineId}\0${current.item.id}` : null;
+  };
+  const busyState = signal<{ key: string; action: WorkspaceChipAction } | null>(null);
+  const messageState = signal<{ key: string; text: string; tone: "info" | "danger" } | null>(null);
+  const confirmState = signal<{ key: string; open: WorkspaceConfirm } | null>(null);
   /** An accepted clean or discard waiting for the republished item. */
-  const waiting = signal<{ action: "clean_now" | "discard"; before: WorkspaceView; settled: boolean } | null>(null);
+  const waiting = signal<{ key: string; action: "clean_now" | "discard"; before: WorkspaceView; settled: boolean } | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
 
+  // Switching to another thread or workspace drops stale confirmations, messages and clean waits.
+  let seenKey = targetKey();
+  effect(() => {
+    const key = targetKey();
+    if (key === seenKey) return;
+    seenKey = key;
+    untracked(() => {
+      clearTimeout(timer);
+      confirmState.set(null);
+      waiting.set(null);
+      messageState.set(null);
+    });
+  });
+
   effect(() => {
     const pending = waiting();
-    if (!pending) return;
+    if (!pending || targetKey() !== pending.key) return;
     const after = target()?.item;
+    if (after && after.id !== pending.before.id) return;
     const explain = pending.action === "discard" ? explainAfterDiscard : explainAfterClean;
     const text = explain(pending.before, after, pending.settled);
     if (text === null) return;
     untracked(() => {
       clearTimeout(timer);
       waiting.set(null);
-      message.set({ text, tone: "info" });
+      messageState.set({ key: pending.key, text, tone: "info" });
     });
   });
 
   const available = () => !!store.source.commandActions?.workspaceAction;
+  const busy = (): WorkspaceChipAction | null => {
+    const current = busyState();
+    return current && current.key === targetKey() ? current.action : null;
+  };
+  const message = (): { text: string; tone: "info" | "danger" } | null => {
+    const current = messageState();
+    return current && current.key === targetKey() ? { text: current.text, tone: current.tone } : null;
+  };
+  const confirming = (): WorkspaceConfirm | null => {
+    const current = confirmState();
+    return current && current.key === targetKey() ? current.open : null;
+  };
 
   /** Sends one action. 立即清理 and 丢弃 run only from their confirmation (`confirmed`). */
-  const run = async (action: WorkspaceChipAction, discardBind?: string) => {
+  const run = async (action: WorkspaceChipAction, discardBind?: string, expectedKey?: string) => {
     const current = target();
+    const key = current?.item ? `${current.machineId}\0${current.item.id}` : null;
     const send = store.source.commandActions?.workspaceAction;
-    if (!current?.item || !send || busy()) return;
+    if (!current?.item || !key || (expectedKey && key !== expectedKey) || !send || busyState()?.key === key) return;
     const before = current.item;
-    busy.set(action);
-    message.set(null);
+    busyState.set({ key, action });
+    messageState.set(null);
     try {
       await send.call(store.source.commandActions, current.machineId, actionBody(action, before.id, discardBind));
-      if (action === "pin" || action === "unpin") message.set({ text: explainAfterPin(action), tone: "info" });
+      if (targetKey() !== key) return;
+      if (action === "pin" || action === "unpin") messageState.set({ key, text: explainAfterPin(action), tone: "info" });
       else {
-        waiting.set({ action, before, settled: false });
+        waiting.set({ key, action, before, settled: false });
         clearTimeout(timer);
-        timer = setTimeout(() => waiting.update(now => now && { ...now, settled: true }), REPUBLISH_WAIT_MS);
+        timer = setTimeout(() => waiting.update(now => now && now.key === key ? { ...now, settled: true } : now), REPUBLISH_WAIT_MS);
       }
     } catch (error) {
-      message.set({ text: actionRejection(action, error, target()?.item ?? before), tone: "danger" });
+      if (targetKey() === key) {
+        messageState.set({ key, text: actionRejection(action, error, target()?.item ?? before), tone: "danger" });
+      }
     } finally {
-      busy.set(null);
+      busyState.update(now => now?.key === key ? null : now);
     }
   };
 
   /** 立即清理 and 丢弃… open their confirmation; 固定 and 取消固定 are sent at once. */
   const press = (action: WorkspaceChipAction) => {
-    const item = target()?.item;
-    if (!item) return;
-    if (action === "clean_now") confirming.set({ action });
+    const current = target();
+    const item = current?.item;
+    if (!current || !item) return;
+    const key = `${current.machineId}\0${item.id}`;
+    if (action === "clean_now") confirmState.set({ key, open: { action } });
     else if (action === "discard") {
       if (item.discardBind === undefined) return;
-      confirming.set({ action, bind: item.discardBind, head: item.head.slice(0, 7), modified: item.statusSummary.modified,
-        untracked: item.statusSummary.untracked, expiresAt: item.discardExpiresAt, expired: false });
-    } else void run(action);
+      confirmState.set({
+        key,
+        open: {
+          action, bind: item.discardBind, head: item.head.slice(0, 7), modified: item.statusSummary.modified,
+          untracked: item.statusSummary.untracked, expiresAt: item.discardExpiresAt, expired: false,
+        },
+      });
+    } else void run(action, undefined, key);
   };
 
   /** Sends what the confirmation was opened for; an expired discard bind sends nothing (the dialog says 等待机器刷新). */
   const confirm = (now = Date.now()) => {
-    const open = confirming();
-    if (!open || (open.action === "discard" && open.expiresAt <= now)) return;
-    confirming.set(null);
-    void run(open.action, open.action === "discard" ? open.bind : undefined);
+    const entry = confirmState();
+    if (!entry || entry.key !== targetKey() || (entry.open.action === "discard" && entry.open.expiresAt <= now)) return;
+    confirmState.set(null);
+    void run(entry.open.action, entry.open.action === "discard" ? entry.open.bind : undefined, entry.key);
   };
 
   return {
     available, busy, message, confirming, press, confirm,
     /** Still waiting to read what an accepted clean did. */
-    checking: () => waiting() !== null,
-    cancel: () => confirming.set(null),
-    dismiss: () => message.set(null),
+    checking: () => { const pending = waiting(); return !!pending && pending.key === targetKey(); },
+    cancel: () => confirmState.set(null),
+    dismiss: () => messageState.set(null),
   };
 }
 export type WorkspaceActions = ReturnType<typeof createWorkspaceActions>;

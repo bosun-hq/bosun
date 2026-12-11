@@ -38,12 +38,25 @@ const update = (): RuntimeUpdate => {
 class Source extends FakeDataSource {
   override async machines(): Promise<Machine[]> {
     const checks = param("checks", "on");
-    return (await super.machines()).map(machine => machine.id !== "mac-mini" ? machine : {
-      ...machine, inventorySeq: 1,
-      terminalPolicy: { mode: param("policy", "account") as "account" | "disabled", revision: 1, localOverride: null },
-      ...(checks !== "none" && { runtimeUpdateChecks: { v: 1 as const, enabled: checks === "on", revision: 1, localOff: checks === "operator" } }),
-      runtimes: [{ id: "claude" as const, version: "2.0.0", login: "logged_in" as const, accountCount: 1, limits: [], healthy: true,
-        ...(checks === "on" && { update: update() }) }],
+    const second = param("second", "0") === "1";
+    return (await super.machines()).map(machine => {
+      if (machine.id === "mac-mini") {
+        return {
+          ...machine, inventorySeq: 1,
+          terminalPolicy: { mode: param("policy", "account") as "account" | "disabled", revision: 1, localOverride: null },
+          ...(checks !== "none" && { runtimeUpdateChecks: { v: 1 as const, enabled: checks === "on", revision: 1, localOff: checks === "operator" } }),
+          runtimes: [{ id: "claude" as const, version: "2.0.0", login: "logged_in" as const, accountCount: 1, limits: [], healthy: true,
+            ...(checks === "on" && { update: update() }) }],
+        };
+      }
+      if (second && machine.id === "dev-vm") {
+        return {
+          ...machine, online: true, inventorySeq: 1,
+          runtimeUpdateChecks: { v: 1 as const, enabled: false, revision: 1, localOff: false },
+          runtimes: [{ id: "claude" as const, version: "2.0.0", login: "logged_in" as const, accountCount: 1, limits: [], healthy: true }],
+        };
+      }
+      return machine;
     });
   }
   override async threads() {

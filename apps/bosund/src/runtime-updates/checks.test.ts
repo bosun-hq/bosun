@@ -260,6 +260,35 @@ describe("cadence", () => {
     expect(h.requests).toHaveLength(2);
   });
 
+  test("an unsettled request after a cached result still holds the 6-hour spacing across restart", async () => {
+    let h = await started(harness());
+    await h.step(10 * 60_000);
+    expect(h.requests).toHaveLength(1);
+    // Advance past the first cycle's 6-hour window and claim a second request that never settles.
+    const second = Promise.withResolvers<Response>();
+    h.state.respond = () => second.promise;
+    h.state.now += 6 * HOUR;
+    const flight = h.checks.tick();
+    await Bun.sleep(1);
+    expect(h.requests).toHaveLength(2);
+    const claimed = h.state.now;
+    h = h.restart();
+    second.resolve(json({ latest: "2.2.0" }));
+    await flight;
+    // Restore normal responses and confirm the restarted daemon waits 6 hours from the unsettled claim.
+    h.state.respond = () => json({ latest: "2.2.0" });
+    await started(h);
+    h.state.now = claimed + 10 * 60_000;
+    await h.checks.tick();
+    expect(h.requests).toHaveLength(2);
+    h.state.now = claimed + 6 * HOUR - 1;
+    await h.checks.tick();
+    expect(h.requests).toHaveLength(2);
+    h.state.now = claimed + 6 * HOUR;
+    await h.checks.tick();
+    expect(h.requests).toHaveLength(3);
+  });
+
   test.each([[429, "7200", 2], [503, "1", 1], [429, "999999", 24], [500, "7200", 1]])(
     "status %d with Retry-After %s waits %d hours", async (status, header, hours) => {
       const h = harness();

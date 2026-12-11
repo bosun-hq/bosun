@@ -36,7 +36,9 @@ test("a held release never shows a command", async () => {
 test("a command expires on this device's clock with no new inventory", async () => {
   const app = await ready({ row: "expiring" });
   await app.waitFor("id:runtime-update-command:mac-mini:claude");
+  await openSheet(app);
   await app.wait(61_000);
+  await app.waitFor("id:settings-runtime-terminal", { state: "gone" });
   await app.waitFor("id:runtime-update-command:mac-mini:claude", { state: "gone" });
   expect(app.shows("id:runtime-update-check:mac-mini:claude")).toBe(false);
   expect(app.texts()).toContain("上次检查失败，或结果已超过 7 天。");
@@ -49,13 +51,30 @@ test("the switch signs the change with the revision shown", async () => {
   expect(sent(app)[0]).toBe(`call ${JSON.stringify({ op: "runtime_update_checks_set", machine: "mac-mini", enabled: true, ifRevision: 1 })}`);
 });
 
-test("the suggestion names the hosts, and 以后再说 dismisses it", async () => {
+test("toggling one machine does not carry its unsaved switch state to another machine with the same revision", async () => {
+  const app = await ready({ checks: "off", second: "1" });
+  await app.press("id:settings-runtime-updates");
+  await app.waitUntil(() => sent(app).length === 1);
+  await app.press("id:settings-machine:dev-vm");
+  await app.waitFor("id:settings-runtime:dev-vm:claude");
+  await app.press("id:settings-runtime-updates");
+  await app.waitUntil(() => sent(app).length === 2);
+  expect(sent(app)[1]).toBe(`call ${JSON.stringify({ op: "runtime_update_checks_set", machine: "dev-vm", enabled: true, ifRevision: 1 })}`);
+});
+
+test("the suggestion names the hosts, 以后再说 dismisses it, and 开启 hides it once accepted", async () => {
   const app = await ready({ checks: "off" });
   await app.waitFor("id:runtime-update-suggestion:mac-mini");
   expect(app.texts().some(text => text.includes("registry.npmjs.org") && text.includes("formulae.brew.sh"))).toBe(true);
   await app.press("id:runtime-update-suggestion-dismiss:mac-mini");
   await app.waitFor("id:runtime-update-suggestion:mac-mini", { state: "gone" });
   expect(sent(app)).toEqual([]);
+
+  const enable = await ready({ checks: "off" });
+  await enable.waitFor("id:runtime-update-suggestion:mac-mini");
+  await enable.press("id:runtime-update-suggestion-on:mac-mini");
+  await enable.waitUntil(() => sent(enable).length === 1);
+  await enable.waitFor("id:runtime-update-suggestion:mac-mini", { state: "gone" });
 });
 
 test("the operator's switch and an older machine offer no switch and no suggestion", async () => {
@@ -110,16 +129,23 @@ test("a destination that changed keeps Copy only", async () => {
   expect(app.shows("id:terminal-dock")).toBe(false);
 });
 
-// What a refused terminal says is the terminal's own business (§5.12), unchanged by this feature. Today only `denied` has its
-// own words on screen; the other refusals are retried and end in the generic line. Whatever it says, nothing is typed.
-for (const error of ["denied", "terminal_denied", "terminal_disabled", "terminal_unpinned"]) test(`a ${error} refusal is the terminal's own, and nothing is typed`, async () => {
+// Terminal refusals (§5.12) end immediately with their own message rather than retrying, and nothing is typed.
+const refusalText: Record<"terminal_denied" | "terminal_disabled" | "terminal_unpinned", string> = {
+  terminal_denied: "这台设备没有此项目的终端权限",
+  terminal_disabled: "这台机器已关闭终端访问",
+  terminal_unpinned: "无法验证项目文件夹",
+};
+for (const error of ["denied", "terminal_denied", "terminal_disabled", "terminal_unpinned"] as const) test(`a ${error} refusal is shown at once, and nothing is typed`, async () => {
   const app = await ready({ error });
   await openSheet(app);
   await app.press("id:settings-runtime-terminal-open");
   await app.waitFor("id:terminal-view");
-  await app.wait(60_000);
-  expect(error === "denied" ? app.shows("id:terminal-access-allow") || app.shows("id:terminal-access-instruction")
-    : app.shows("id:terminal-status")).toBe(true);
+  if (error === "denied") {
+    await app.waitUntil(() => app.shows("id:terminal-access-allow") || app.shows("id:terminal-access-instruction"));
+  } else {
+    await app.waitFor("id:terminal-status");
+    expect(app.texts().join("\n")).toContain(refusalText[error]);
+  }
   expect(app.texts()).toContain("input 0");
 });
 

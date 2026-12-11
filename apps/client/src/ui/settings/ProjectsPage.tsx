@@ -84,7 +84,10 @@ function WorkspaceListRow(props: { store: Store; row: MachineWorkspaceRow; openT
       </View>
       <If when={actions.available() && chip().actions.length > 0}>
         <RowMenu id={`workspace-row:${props.row.thread}`} label={`${chip().branch} 的操作`}
-          items={chip().actions.map(action => ({ id: action, label: ACTION_LABEL[action], danger: action === "discard", run: () => actions.press(action) }))} />
+          items={chip().actions.map(action => ({
+            id: action, label: ACTION_LABEL[action], danger: action === "discard",
+            run: () => { if (actions.busy() === null && !actions.checking()) actions.press(action); },
+          }))} />
       </If>
     </View>
     <If when={actions.checking()}><Text class="text-xs text-description">正在确认结果…</Text></If>
