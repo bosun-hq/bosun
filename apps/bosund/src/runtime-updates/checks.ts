@@ -290,8 +290,11 @@ export class UpdateChecks {
       `SELECT MAX(nextAt) AS nextAt FROM bosun_runtime_update_latest
        WHERE account = ? AND machine = ? AND source = ? AND artifact = ?`,
     ).get(account, machine, source, artifact)?.nextAt;
-    // A cached row carries the schedule, back-off included. Without one, as after a disable, the spacing still holds.
-    return Math.max(first.after, next ?? Math.max(first.spaced, last === undefined ? 0 : last + REQUEST_SPACING_MS));
+    // A cached row carries the schedule, back-off included, only while it reflects the latest claim. Without one, or
+    // after an unsettled claim (abort/restart before settle), the per-artifact spacing still holds.
+    const scheduled = next !== null && next !== undefined && (last === undefined || next > last)
+      ? next : Math.max(first.spaced, last === undefined ? 0 : last + REQUEST_SPACING_MS);
+    return Math.max(first.after, scheduled);
   }
 
   /** Claim the request in one transaction: checks still effective, the key not just asked, the hour not full. */
@@ -329,7 +332,7 @@ export class UpdateChecks {
         // A request that succeeded is never repeated within the spacing; a failed one backs off, doubling to a day.
         const nextAt = result.status === "200"
           ? claim.at + REQUEST_SPACING_MS + this.jitter(0, REQUEST_JITTER_MS)
-          : now + Math.min(MAX_BACKOFF_MS, Math.max(2 ** (failures - 1) * HOUR, result.retryAfterMs ?? 0));
+          : Math.max(now, claim.at) + Math.min(MAX_BACKOFF_MS, Math.max(2 ** (failures - 1) * HOUR, result.retryAfterMs ?? 0));
         db.run(`INSERT INTO bosun_runtime_update_latest
           (account, machine, source, artifact, channel, latest, okAt, failures, nextAt, generation)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

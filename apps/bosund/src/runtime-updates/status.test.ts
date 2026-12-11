@@ -104,6 +104,7 @@ describe("unchecked rows", () => {
     ["an unparsable version", { version: "2.0.0-beta.1" }, { reason: "unparsable" }],
     ["a failed first check", { cached: { latest: null, okAt: null, failures: 1 } }, { reason: "check_failed", source: "npm" }],
     ["a result older than 7 days", { cached: { latest: "9.0.0", okAt: NOW - 7 * 86_400_000 - 1, failures: 0 } }, { reason: "check_failed" }],
+    ["a cached result more than 5 minutes ahead of now", { cached: { latest: "9.0.0", okAt: NOW + 5 * 60_000 + 1, failures: 0 } }, { reason: "check_failed", hint: "docs" }],
   ];
 
   test.each(cases)("%s", (_name, patch, expected) => {

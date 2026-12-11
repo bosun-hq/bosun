@@ -93,5 +93,5 @@ function build(input: StatusInput): RuntimeUpdate | undefined {
 /** The `update` object of one row, or nothing: nothing is published that a reader would drop. */
 export function runtimeUpdateStatus(input: StatusInput): RuntimeUpdate | undefined {
   const update = build(input);
-  return update && readRuntimeUpdate(update, { id: input.runtime, version: input.version });
+  return update && readRuntimeUpdate(update, { id: input.runtime, version: input.version }, input.now);
 }
