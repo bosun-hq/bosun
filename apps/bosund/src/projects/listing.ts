@@ -60,7 +60,7 @@ async function pooled<T, R>(items: readonly T[], work: (item: T) => Promise<R>):
   return results;
 }
 
-const bounded: Runner = (argv, options) => runArgv(argv, { ...options, timeoutMs: STATUS_MS });
+const bounded: Runner = (argv, options) => runArgv(argv, { ...(options?.env && { env: options.env }), cwd: "/", timeoutMs: STATUS_MS });
 
 /** Read by path, and discarded if the directory changed meanwhile. */
 async function dirty(path: string): Promise<boolean | null> {
