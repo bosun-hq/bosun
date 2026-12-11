@@ -78,8 +78,18 @@ async function peer(options: Options = {}) {
     answer: Object.fromEntries(Object.entries(picks).map(([id, selected]): [string, QuestionAnswer] => [id, { selected, other: null, note: null }])),
     ...extra,
   });
+  const until = async (condition: () => boolean | Promise<boolean>, what: string) => {
+    for (let i = 0; i < 500; i++) {
+      if (await condition()) return;
+      await Bun.sleep(10);
+    }
+    throw new Error(`Timed out waiting for ${what}`);
+  };
+  /** A file a script waits for (`waitFile`): `open` lets it go on, once the test has seen what must come first. */
+  const gate = { waitFile: join(cwd, ".gate") };
   return {
-    adapter, state, records, logs, lines, cards, waiting, answer,
+    adapter, state, records, logs, lines, cards, waiting, answer, until, gate,
+    open: () => writeFile(gate.waitFile, ""),
     notices: () => records.filter(record => record.kind === "notice" && record.data.level === "warning").map(record => String(record.data.code)),
     rows: () => records.filter(record => record.kind === "tool_call"),
     followUps: () => cards().filter(card => card.data.delivery === "follow_up"),
@@ -260,11 +270,11 @@ test("E5b, E5c and E5d: outside the grammar, five questions and a fifth open car
   await p.turn([
     questionCall("n1"), form("x", "n1", { q1: { type: "number", title: "How many?" }, q1_other: { type: "string" } }), reply("x", { action: "cancel" }),
     questionCall("n2"), form("y", "n2", five), reply("y", { action: "cancel" }),
-    ...calls, reply("e5", { action: "cancel" }), { sleep: 500 }, END,
+    ...calls, reply("e5", { action: "cancel" }), p.gate, END,
   ], async () => {
     await p.card(4);
-    await Bun.sleep(200);
     expect(p.waiting()).toHaveLength(4);
+    await p.open();
   });
   // The turn's result closes the four open cards, each answered `cancel`.
   expect(p.cards().filter(card => card.data.declinable).map(card => [card.status, card.data.reason]))
@@ -372,9 +382,10 @@ test("a duplicate carrying metadata of a granted call leaves the grant as it was
 
 test("a question call writes nothing while its run goes on; unrelayed, it ends as a row without its input", async () => {
   const p = await peer({ setting: false });
-  await p.turn([CALL, update("c1", "tool_call_update", { status: "pending" }), { sleep: 300 }, END], async () => {
-    await Bun.sleep(150);
+  await p.turn([CALL, update("c1", "tool_call_update", { status: "pending" }), p.gate, END], async () => {
+    // The run was confirmed by the call's first report.
     expect(p.records.filter(record => record.kind !== "user_message" && record.kind !== "run")).toEqual([]);
+    await p.open();
   });
   expect(p.rows()).toMatchObject([{ status: "cancelled", native: { item: "c1" },
     data: { server: "agy", name: "ask_question", input: { withheld: "question not shown" }, output: null } }]);
@@ -471,23 +482,27 @@ test("a stop, a prompt result, a prompt error, a lost process and a close each e
       async () => {}, "skipped", true],
     ["rules", [{ waitCancel: true }, reply("e1", { action: "cancel" }), { end: { stopReason: "cancelled" } }],
       async () => {}, "skipped", true],
-    ["prompt result", [{ sleep: 200 }, END], async () => {}, "skipped", true],
-    ["prompt error", [{ sleep: 200 }, { end: { error: { code: -32603, message: "failed" } } }], async () => {}, "runtime_restarted", true],
-    ["process exit", [{ sleep: 200 }, { exit: 3 }], async () => {}, "runtime_restarted", false],
+    ["prompt result", [END], async () => {}, "skipped", true],
+    ["prompt error", [{ end: { error: { code: -32603, message: "failed" } } }], async () => {}, "runtime_restarted", true],
+    ["process exit", [{ exit: 3 }], async () => {}, "runtime_restarted", false],
     ["close", [{ hang: true }], p => p.adapter.close(), "runtime_restarted", false],
   ];
   for (const [what, rest, act, reason, replied] of cases) {
     let ruled = false;
     const p = await peer({ rules: () => ruled ? [{ id: "r", effect: "ask" } as ApprovalPolicyRule] : [] });
-    const drift = what === "mode drift" ? [{ sleep: 200 }, send({ method: "session/update",
+    const drift = what === "mode drift" ? [send({ method: "session/update",
       params: { sessionId: "$S", update: { sessionUpdate: "current_mode_update", currentModeId: "plan" } } })] : [];
-    await p.turn([...open, ...drift, ...rest], async () => {
+    await p.turn([...open, p.gate, ...drift, ...rest], async () => {
       await p.card();
+      await p.open();
       if (what === "rules") { ruled = true; p.adapter.rulesChanged(); }
       await act(p);
     });
     expect([what, p.cards().map(card => [card.status, card.data.reason])]).toEqual([what, [["cancelled", reason]]]);
-    expect([what, (await p.sent()).some(line => typeof line === "object" && line.action === "cancel")]).toEqual([what, replied]);
+    const cancelled = async () => (await p.sent()).some(line => typeof line === "object" && line.action === "cancel");
+    // The process notes a reply when it reads it, which may be after the turn is over here.
+    if (replied) await p.until(cancelled, `${what}: the cancel reply`);
+    expect([what, await cancelled()]).toEqual([what, replied]);
     // A late answer finds no request.
     expect(await p.answer(p.cards()[0]!)).toEqual({ ok: false, code: "stale_question" });
   }
@@ -496,11 +511,12 @@ test("a stop, a prompt result, a prompt error, a lost process and a close each e
 test("$/cancel_request closes its card with -32800, and loses to an answer that came first", async () => {
   const p = await peer();
   await p.turn([
-    CALL, form("e1", "c1"), { sleep: 200 }, send({ method: "$/cancel_request", params: { requestId: "e1" } }), reply("e1", { code: -32800 }),
+    CALL, form("e1", "c1"), p.gate, send({ method: "$/cancel_request", params: { requestId: "e1" } }), reply("e1", { code: -32800 }),
     questionCall("c2"), form("e2", "c2"), reply("e2", { action: "accept" }), send({ method: "$/cancel_request", params: { requestId: "e2" } }), END,
   ], async () => {
     await p.card();
-    await Bun.sleep(400);
+    await p.open();
+    await p.until(() => p.waiting()[0]?.native?.item === "c2", "the second card");
     expect(await p.answer(await p.card())).toEqual({ ok: true });
   });
   expect(p.cards().map(card => [card.status, card.data.reason])).toEqual([["cancelled", "skipped"], ["completed", undefined]]);
