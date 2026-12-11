@@ -64,6 +64,7 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
   signal?: AbortSignal;
   onMessage(message: Record<string, unknown>): void;
   onExit(): void;
+  observeWire?(direction: "sent" | "received", message: Readonly<Record<string, unknown>>): void;
   /** Daemon log for transport oddities. Lines carry counts and sizes, never message content. */
   log?: (message: string) => void;
   now?: () => number;
@@ -126,9 +127,10 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
     /** Runs synchronously when the response line is dispatched, before the next line is. */
     dispatched?: ((response: Record<string, unknown>) => void) | undefined;
   }>();
-  const send = (message: object) => {
+  const send = (message: Record<string, unknown>) => {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
     child.stdin.flush();
+    options.observeWire?.("sent", message);
   };
 
   // A line that is not a JSON-RPC 2.0 message (a stray log line, a torn write) is skipped, not fatal:
@@ -153,6 +155,7 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
       invalid("envelope", line.length);
       return;
     }
+    options.observeWire?.("received", message);
     if (typeof message.method === "string") {
       options.onMessage(message);
       return;
