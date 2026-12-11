@@ -44,6 +44,7 @@ import { Bosund } from "../bosund.ts";
 import { MachineIdentity } from "../identity.ts";
 import { presentFences } from "../local-fences.ts";
 import { StaticProjectRegistry } from "../projects.ts";
+import { can } from "../runtimes/registry.ts";
 import { fixture, fixtureStore, TestClient, until, type Fixture, type FixtureIdentities } from "../testing/e2e.ts";
 import { ChildRuntime, Clock } from "../testing/stop-proof.ts";
 import { decodeReply, fixtureRepo } from "../testing/worktree-tasks.ts";
@@ -535,7 +536,8 @@ async function reassign(w: World, task: string, attempt: string, to: { target: s
   const offer = parseTaskReassign(card.data.reassign);
   const pauseId = (card.data.limit as { pauseId: string }).pauseId;
   const destination = { target: to.target, project: PROJECT, runtime: to.runtime };
-  const action = reassignAction(offer.action, destination, modelOf(to.runtime))!;
+  const action = reassignAction(offer.action, destination, modelOf(to.runtime));
+  if (!action) throw new Error(`a subtask cannot be reassigned to ${to.runtime}: this build admits no subtask on it`);
   // The paused machine's acknowledgement can overtake its records on the way to the relay (they upload one at a time).
   // Until the relay holds the pause the writer answers `unavailable`, and the client asks the user to try again.
   const asked = Date.now();
@@ -828,7 +830,8 @@ describe("release gate for the actions at a usage-limit pause", () => {
 
       for (const direction of ["to second", "from second"] as const) {
         const covered = !REMOTE || direction === "from second";
-        test.skipIf(!host || !CASES.has("reassign") || !covered)(`a reassign ${direction} delivers the carried excerpt and retires the old attempt`,
+        // A subtask runs only on a runtime the daemon admits as one (not Antigravity).
+        test.skipIf(!host || !CASES.has("reassign") || !covered || !can(runtime, "subtaskTarget"))(`a reassign ${direction} delivers the carried excerpt and retires the old attempt`,
           async () => {
             const run = await reassignCase(runtime, direction);
             expect(run).toMatchObject({ card: "done", attempt: "done", oldAttempt: "cancelled", retirement: false, fenceReleased: true,
@@ -840,7 +843,7 @@ describe("release gate for the actions at a usage-limit pause", () => {
   }
 
   for (const runtime of ALL) {
-    test.skipIf(!host || !REMOTE || !REMOTE_RUNTIMES.includes(runtime) || !CASES.has("reassign"))(
+    test.skipIf(!host || !REMOTE || !REMOTE_RUNTIMES.includes(runtime) || !CASES.has("reassign") || !can(runtime, "subtaskTarget"))(
       `a reassign to the second machine's ${runtime} delivers the carried excerpt`, async () => {
         const run = await reassignCase(runtime, "to second");
         expect(run).toMatchObject({ card: "done", attempt: "done", oldAttempt: "cancelled", retirement: false, fenceReleased: true,

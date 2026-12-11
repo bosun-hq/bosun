@@ -278,7 +278,7 @@ Name the installed runtimes out of `claude`, `codex`, `dsh` and `agy`, and give 
 
 - `delivery` (no relay): a first turn is `accepted` with its receipt before its record; a model the runtime does not have is `refused` only on the runtime's proof, and otherwise `accepted` with a receipt or `unknown`; a runtime killed as the turn is written is `unknown`.
 - `race`: a paused child's real continue against a cancel, once as it starts and once after its receipt. The cancel never settles before the native end. Antigravity is skipped: its pause is never continued.
-- `reassign`: a paused attempt moves to the other daemon with its context, in both directions. The excerpt reaches the runtime, the old attempt retires and the parent card ends `done`.
+- `reassign`: a paused attempt moves to the other daemon with its context, in both directions. Antigravity is not run: this build admits no subtask on it. The excerpt reaches the runtime, the old attempt retires and the parent card ends `done`.
 - `downgrade`: an older daemon (`BOSUN_PRE_FENCE_BINARY`) takes the spawn and the parent says 上下文：待确认. It runs in a temporary `HOME`, so its runtime (`BOSUN_PARTB_DOWNGRADE_RUNTIME`, default `codex`) must sign in from its own home directory. It is skipped without the binary.
 
 `delivery` takes up to two provider turns per runtime, `race` up to four, `reassign` two and `downgrade` one. `BOSUN_PARTB_FAKE=1` checks the harness against doubles without a provider (the older binary is not run).
