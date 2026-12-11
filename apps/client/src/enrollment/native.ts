@@ -40,17 +40,18 @@ export function nativeEnrollment(
   liveRelayUrl?: string,
   localMachine = true,
   stagingApp = false,
+  bundledService = true,
 ): EnrollmentAdapter {
   if (!endpoint) return unavailableEnrollment;
   let relay: ReturnType<typeof provisioningRelay>;
   try { relay = provisioningRelay(endpoint, nativeAccountFetch); } catch { return unavailableEnrollment; }
 
   const useLocalMachine = platform.os === "macos" && localMachine;
-  const useStagingMachine = platform.os === "macos" && stagingApp;
+  const useStagingMachine = platform.os === "macos" && stagingApp && bundledService;
   const android = platform.os === "android";
   if (android && !relay.socketUrl.startsWith("wss:")) return unavailableEnrollment;
   const desktop = platform.os === "macos" || platform.os === "linux" || platform.os === "windows";
-  const localUpgrade = platform.os === "macos" || platform.os === "linux";
+  const localUpgrade = (platform.os === "macos" || platform.os === "linux") && bundledService;
   const adapter = desktopEnrollment({
     relay, cache: localStore, stores: { secureStore, localStore }, localUpgrade,
     ...(desktop && { clearDesktopNotifications }),
@@ -195,6 +196,7 @@ export function nativeEnrollment(
   });
   return {
     ...adapter,
+    ...(!bundledService && { withoutLocalService: true }),
     ...(desktop && {
       async openLocalSession(signal: AbortSignal, options?: { existingOnly?: boolean }) {
         const channel = stagingApp ? "staging" : "production";
@@ -205,6 +207,7 @@ export function nativeEnrollment(
           secureStore,
           localStore,
           channel,
+          ...(!bundledService && { bundledService }),
           ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform.bind(null, accountHttp) }),
           rasterizePdf,
           previewPlatform: { host: nativePreviewHost },

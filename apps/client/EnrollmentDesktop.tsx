@@ -1,7 +1,7 @@
 import { cleanup, effect, platform, signal, Text, untracked, View } from "nsh";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "./src/enrollment/adapter";
 import type { LinuxDaemonInstall } from "./src/enrollment/linuxServer";
-import type { LocalOnlySession } from "./src/enrollment/local-mode";
+import { NO_BUNDLED_SERVICE_REASON, type LocalOnlySession } from "./src/enrollment/local-mode";
 import { onboarding } from "./src/enrollment/onboarding";
 import { sponsor } from "./src/enrollment/sponsor";
 import { createDesktopStore, Desktop } from "./Desktop";
@@ -30,14 +30,15 @@ function LocalDesktop(props: { session: LocalOnlySession; store: Store; onSignIn
 }
 
 function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; localStore(): Store | null; onboarding: Onboarding;
-  signOut: () => Promise<void>; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null }) {
+  signOut: () => Promise<void>; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null; withoutLocalService: boolean }) {
   const details = props.account.details;
   const flow = sponsor(props.account.pairing, false, (device, label) => { void details?.remember(device, label).catch(() => {}); });
   const localVisible = signal(false);
   const legacy = () => !props.account.localAttachment || props.onboarding.localSessionAbsent();
   const service = signal<LocalService | undefined>(undefined);
   effect(() => {
-    const port = props.account.localMachine ?? props.onboarding.localSession()?.localMachine ??
+    // A build with no local service has nothing to say about this Mac once an account is open.
+    const port = props.withoutLocalService ? undefined : props.account.localMachine ?? props.onboarding.localSession()?.localMachine ??
       (legacy() ? props.account.stagingLocalService : undefined);
     if (port && port === props.account.stagingLocalService && props.account.localAttachment) {
       void port.update();
@@ -126,7 +127,9 @@ function workspaceStore(source: () => DataSource | undefined) {
 /** `linuxInstall` is for tests only: the app itself shows the installer command from `LINUX_DAEMON_INSTALL`. */
 export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null }) {
   const hasLocal = !!props.adapter.openLocalSession;
-  const flow = onboarding(props.adapter, { openDialogOnSignedOut: !hasLocal, showCached: true });
+  const withoutLocalService = !!props.adapter.withoutLocalService;
+  // With no local service the signed-out workspace cannot run anything, so sign-in opens over it.
+  const flow = onboarding(props.adapter, { openDialogOnSignedOut: !hasLocal || withoutLocalService, showCached: true });
   const localStore = workspaceStore(() => flow.localSession()?.source);
   const accountStore = workspaceStore(() => {
     const screen = flow.screen();
@@ -138,17 +141,24 @@ export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: R
       renderCached={source => <Desktop source={source} />}
       renderLocal={props.adapter.openLocalSession ? (session, openSignIn) => (
         <If when={session()} else={
-          <View testID="local-mode-loading" class="flex-1 items-center justify-center gap-3 bg-background">
-            <Spinner size={18} />
-            <Text class="text-xs text-description">正在启动本机…</Text>
-          </View>
+          <If when={withoutLocalService} else={
+            <View testID="local-mode-loading" class="flex-1 items-center justify-center gap-3 bg-background">
+              <Spinner size={18} />
+              <Text class="text-xs text-description">正在启动本机…</Text>
+            </View>
+          }>
+            <View testID="local-service-absent" class="flex-1 items-center justify-center gap-3 bg-background px-6">
+              <Text class="text-center text-xs text-description">{NO_BUNDLED_SERVICE_REASON}</Text>
+              <Button testID="reopen-sign-in" label="登录" variant="primary" onPress={openSignIn} />
+            </View>
+          </If>
         }>
           {current => <If when={localStore()}>{store => <LocalDesktop session={current()} store={store()} onSignIn={openSignIn} />}</If>}
         </If>
       ) : undefined}
       render={(account, signOut) => (
         <If when={accountStore()}>{store => <VerifiedDesktop account={account} store={store()} localStore={localStore} onboarding={flow}
-          signOut={signOut} relay={props.relay} linuxInstall={props.linuxInstall} />}</If>
+          signOut={signOut} relay={props.relay} linuxInstall={props.linuxInstall} withoutLocalService={withoutLocalService} />}</If>
       )}
     />
   );

@@ -18,6 +18,12 @@ bun install --frozen-lockfile
 bun run package:macos --staging wss://bosun-relay.douni.one/ws
 ```
 
+**This command builds an app with no local service.** The app contains the `bosund` helper only when both `--live-relay <origin>` and `BOSUN_STAGING_BUILD_NUMBER` are given. Without either one there is no `Contents/Helpers/bosund`, and the app does not start or contact a daemon on this Mac. The user sees:
+
+- The sign-in dialog on first launch.
+- After closing it, an empty composer with the line "此版本未内置本机服务。请登录账号，再在要运行 Agent 的机器上执行 bosun join。" The same reason appears under 设置 › 机器 › 这台 Mac.
+- After signing in, no local service for this Mac. To run threads, connect a machine: run `bosun join --relay wss://bosun-relay.douni.one/ws` on it and approve it in the app.
+
 ### Release storage and signing checks
 
 For QA of the release bundle ID, signing, and storage continuity, use a disposable macOS user and account. Set the approved endpoint for the release-style test build and pin the test signing identity. An approved self-signed identity can be used for this local check. Reuse the same identity for both builds.

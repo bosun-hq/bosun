@@ -6,6 +6,7 @@ import {
 import { afterEvent, emptyDrafts, type DraftEvent, type Drafts } from "./drafts";
 import { enrollmentTask } from "./task";
 import { signInDirty } from "./dirty";
+import { logEnrollmentError } from "./diagnostics";
 
 import type { DataSource } from "../data/source";
 import { localAttachmentProblem, LocalAccountDetachError, type LocalOnlySession } from "./local-mode";
@@ -116,6 +117,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         attachLocalAccount();
       } else localSessionAbsent.set(true);
     }).catch(error => {
+      if (!ac.signal.aborted) logEnrollmentError("local.open", error);
       if (!ac.signal.aborted && verified?.localAttachment) localAttachmentError.set(localAttachmentProblem(error));
     }).finally(() => { localOpening = undefined; });
   }

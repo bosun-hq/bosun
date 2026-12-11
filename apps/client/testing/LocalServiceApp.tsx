@@ -5,7 +5,7 @@ import { EnrollmentDesktop } from "../EnrollmentDesktop";
 import { Desktop } from "../Desktop";
 import { FakeDataSource } from "./fixtures/fake";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "../src/enrollment/adapter";
-import type { LocalMachinePort, LocalMachineState, LocalOnlySession, OtherDataDirectory } from "../src/enrollment/local-mode";
+import { absentLocalMachine, type LocalMachinePort, type LocalMachineState, type LocalOnlySession, type OtherDataDirectory } from "../src/enrollment/local-mode";
 import { localService } from "../src/ui/local-service/service";
 import { ThisMacPage } from "../src/ui/local-service/SettingsSection";
 import { accountDetails } from "../src/enrollment/account";
@@ -176,6 +176,40 @@ mount(() => {
           })}
           class="absolute right-4 top-14 h-7 items-center justify-center rounded bg-fill px-2"
         ><Text class="text-[11px] text-helper">就绪</Text></View>
+        <Text testID="fixture-actions" class="absolute bottom-0 left-0 text-[10px]">{actions().join(",")}</Text>
+      </View>
+    );
+  }
+
+  // A package built without the helper. "unopened" is the same build whose local session cannot be opened.
+  if (mode === "no-local-service" || mode === "no-local-service-unopened") {
+    const verified: VerifiedEnrollment = {
+      kind: "verified",
+      source: makeLocalDataSource(true),
+      accountLabel: "acc_" + "a".repeat(26),
+      deviceLabel: "这台 Mac",
+      pairing: {
+        canPairLocal: false,
+        subscribe: () => () => {},
+        async compare() { throw new Error("unused"); },
+        async decline() {},
+        async prepareMachine() { throw new Error("unused"); },
+      },
+      close() {},
+    };
+    const unserved: EnrollmentAdapter = {
+      withoutLocalService: true,
+      async resume() { return null; },
+      async openLocalSession(): Promise<LocalOnlySession> {
+        if (mode === "no-local-service-unopened") throw new Error("fixture: the local session cannot open");
+        return { kind: "local", source: makeLocalDataSource(false), localMachine: absentLocalMachine(), close() {} };
+      },
+      async sendSignInCode(email) { logAction(`code:${email}`); },
+      async signIn() { return verified; },
+    };
+    return (
+      <View class="flex-1">
+        <EnrollmentDesktop adapter={unserved} />
         <Text testID="fixture-actions" class="absolute bottom-0 left-0 text-[10px]">{actions().join(",")}</Text>
       </View>
     );

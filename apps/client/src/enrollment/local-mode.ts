@@ -26,7 +26,8 @@ export type LocalMachineState =
       otherDataDirs: readonly OtherDataDirectory[];
     }
   | { status: "restarting"; device?: string; version?: string; otherDataDirs: readonly OtherDataDirectory[] }
-  | { status: "disabled"; version?: string; otherDataDirs: readonly OtherDataDirectory[] }
+  /** Turned off by the person, or, with `reason`, a build that has no service to turn on. */
+  | { status: "disabled"; reason?: string; version?: string; otherDataDirs: readonly OtherDataDirectory[] }
   | { status: "newer_version_running"; runningVersion: string; otherDataDirs: readonly OtherDataDirectory[] }
   | { status: "schema_too_new"; schemaVersion: number; otherDataDirs: readonly OtherDataDirectory[] }
   | { status: "failed"; reason: string; version?: string; otherDataDirs: readonly OtherDataDirectory[] };
@@ -79,12 +80,21 @@ export function localStartupBanner(state: LocalMachineState, now: number): Local
     case "failed":
       return { kind: "failed", text: state.reason || "本机服务启动失败", canRetry: true };
     case "disabled":
-      return { kind: "disabled", text: "已停用这台 Mac，可在「设置 → 这台 Mac」重新启用" };
+      return { kind: "disabled", text: state.reason ?? "已停用这台 Mac，可在「设置 → 这台 Mac」重新启用" };
     case "newer_version_running":
       return { kind: "newer_version", text: `已有新版本 Bosun（${state.runningVersion}）在运行，请使用该版本` };
     case "schema_too_new":
       return { kind: "schema_too_new", text: "本机数据由更新版本的 Bosun 创建，请更新 Bosun 后再打开" };
   }
+}
+
+export const NO_BUNDLED_SERVICE_REASON = "此版本未内置本机服务。请登录账号，再在要运行 Agent 的机器上执行 bosun join。";
+
+/** The port of a build packaged without its helper: nothing to start, so the state is settled from the first read. */
+export function absentLocalMachine(): LocalMachinePort {
+  const state: LocalMachineState = { status: "disabled", reason: NO_BUNDLED_SERVICE_REASON, otherDataDirs: [] };
+  const settled = async () => state;
+  return { snapshot: () => state, subscribe: () => () => {}, ensureReady: settled, restart: settled, disable: settled, enable: settled };
 }
 
 /**

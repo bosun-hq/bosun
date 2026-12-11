@@ -54,7 +54,8 @@ export async function packageMacos(
   try {
     if (endpoint && entry) {
       const path = join(client, entry);
-      writeFileSync(path, `import { mountClient } from "./ClientApp";\nmountClient(${JSON.stringify(endpoint.href)}, ${JSON.stringify(relay?.live)}, true);\n`, { flag: "wx" });
+      // Only a release with `stagingService` gets Contents/Helpers/bosund below. The client is told when it has none.
+      writeFileSync(path, `import { mountClient } from "./ClientApp";\nmountClient(${JSON.stringify(endpoint.href)}, ${JSON.stringify(relay?.live)}, true${stagingService ? "" : ", false"});\n`, { flag: "wx" });
       generated = path;
     }
     const build = (directory: string) => run([
