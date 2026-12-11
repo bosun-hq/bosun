@@ -14,7 +14,7 @@ function Session() {
   const source = new FakeDataSource({ connectDelayMs: 0 });
   const machines = source.machines.bind(source);
   source.machines = async () => (await machines()).map(machine => machine.id === "mac-mini"
-    ? { ...machine, worktreeWorkspace: true, workspaceAttach: params.noattach !== "1" } : machine);
+    ? { ...machine, worktreeWorkspace: true as const, ...(params.noattach !== "1" && { workspaceAttach: true as const }) } : machine);
   const resume = source.continueImportedThread.bind(source);
   source.continueImportedThread = (id, method) => available
     ? resume(id, method) : Promise.resolve({ ok: false, reason: "session-unavailable" });
