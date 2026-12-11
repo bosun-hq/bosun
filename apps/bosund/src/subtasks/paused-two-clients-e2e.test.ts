@@ -255,6 +255,12 @@ test("with the old machine offline the reservation holds, other tasks run, and a
   expect(await call({ op: "task_cancel", thread: t.thread, task: t.task, attempt: replacement(), origin: "user" }))
     .toMatchObject({ outcome: "accepted" });
   expect(next()).toMatchObject({ state: "cancelled", proof: "unsent" });
+  // Its card already says it was never sent, before the old attempt has stopped and before any offer exists.
+  const waiting = await t.fx.client.waitFor(t.thread, item => item.item === t.task && item.data.attempt === replacement() &&
+    item.data.state === "cancelled", "cancelled card", 10_000);
+  expect(waiting.data.contextSent).toMatchObject({ text: old().sentText, unsent: true });
+  expect(waiting.data.retry).toBeUndefined();
+  expect(waiting.data.reassign).toBeUndefined();
   const retry = { op: "task_retry", thread: t.thread, task: t.task, attempt: replacement(), action: "A".repeat(43),
     mode: "approval_required", origin: "user" };
   expect(await call(retry)).toMatchObject({ reason: "busy" });

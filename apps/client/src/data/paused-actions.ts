@@ -34,6 +34,8 @@ export type SubtaskPausedFields = {
   dispatchUnknown?: true;
   /** The attempt ended without a proven delivery of its carried first turn. */
   deliveryUnconfirmed?: true;
+  /** A replacement that ended before it was sent: nothing of it, context included, ever reached a runtime. */
+  neverSent?: true;
 };
 
 function read<T>(value: unknown, parse: (value: unknown) => T): T | undefined {
@@ -70,6 +72,7 @@ export function pausedFieldsOf(body: RecordBody, parent: string): SubtaskPausedF
     ...(reassign && { reassign }), ...(retirement && { retirement }), ...(giveUp && { giveUp }), ...(abandoned && { abandoned }),
     ...(body.data.state === "paused" && object(body.data.limit).dispatch !== undefined && { dispatchUnknown: true as const }),
     ...(body.data.reason === "delivery_unconfirmed" && { deliveryUnconfirmed: true as const }),
+    ...(neverSent(body) && (body.data.state === "cancelled" || body.data.state === "not_started") && { neverSent: true as const }),
   };
 }
 
@@ -312,15 +315,17 @@ export function deliveryText(input: {
   carried: boolean;
   state: SubtaskState;
   deliveryUnconfirmed?: boolean | undefined;
+  /** The attempt ended before it was sent, whatever its state says. */
+  neverSent?: boolean | undefined;
 }): string | undefined {
-  const { notice, carried, state, deliveryUnconfirmed } = input;
+  const { notice, carried, state, deliveryUnconfirmed, neverSent } = input;
   if (notice) {
     return notice.delivered ? `上下文已送入（${notice.entries - notice.dropped} 段，略去 ${notice.dropped} 段）`
       : "上下文未送入：超出该运行时的预算";
   }
   if (deliveryUnconfirmed) return "上下文是否送达无法确认；这次尝试可能已经执行过一部分。不会自动重发。";
   if (!carried) return;
-  return state === "not_started" ? "上下文未送入" : "上下文：待确认";
+  return state === "not_started" || neverSent ? "上下文未送入" : "上下文：待确认";
 }
 
 // --- a paused top-level thread -----------------------------------------------------------------------------------

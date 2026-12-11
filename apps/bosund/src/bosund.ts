@@ -4739,8 +4739,8 @@ export class Bosund {
       } : outcome?.result !== undefined && { result: { summary: outcome.result } }),
       ...(outcome?.failure && { failure: outcome.failure }),
     } };
-    // A replacement that ended before it was sent has nothing sent. The text it was to send stays beside its offers, so
-    // that a reader can check them, marked as never sent.
+    // A replacement that ended before it was sent has nothing sent. The text it was to send stays on its card, marked as
+    // never sent: a reader checks the offers against it, and says its context never arrived.
     const unsent = row.sentText === undefined && endedUnsent(row);
     const text = offeredText(row);
     if (text !== undefined) {
@@ -4759,7 +4759,7 @@ export class Bosund {
         { ...withContext, data: { ...withContext.data, ...(retry && { retry }), ...(reassign && { reassign }) } };
       // Keep the state and prompt bindings intact when the child record is needed for the full context.
       if (withRetry && rt.writer.measure(withRetry, true) <= rt.writer.maxBytes) card = withRetry;
-      else if (!unsent && rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
+      else if (rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
     }
     const previous = this.opts.store.item(row.parentThread, row.task);
     if (Bun.deepEquals(previous, card)) return;

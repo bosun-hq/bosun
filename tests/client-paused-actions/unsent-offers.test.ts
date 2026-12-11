@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { commandDigest, retryActionDigest, type RecordBody, type RetryAction } from "@bosun/protocol";
 import { taskItem } from "../../apps/client/src/data/record-view";
-import { CARRY_NOT_SENT, carryBlocked, pausedFieldsOf, reassignConfirmation, reassignRows } from "../../apps/client/src/data/paused-actions";
+import { CARRY_NOT_SENT, carryBlocked, deliveryText, pausedFieldsOf, reassignConfirmation, reassignRows } from "../../apps/client/src/data/paused-actions";
 import { subtaskRetryOf } from "../../apps/client/src/data/subtask-retry";
 import type { Machine } from "../../apps/client/src/data/types";
 
@@ -75,4 +75,24 @@ test("the card never says the context was taken along, and nothing can be carrie
   expect(reassignConfirmation({ offer: paused, row: row!, mode: "auto_edit", carry: false }).lines.join(""))
     .toContain("原尝试会被停止");
   expect(carryBlocked(paused, machines, row!)).toBeUndefined();
+});
+
+test("a carried replacement that never left says its context was not delivered, with or without offers", () => {
+  const notice = { entries: 2, dropped: 0, delivered: "block" };
+  for (const state of ["cancelled", "not_started"] as const) {
+    // The card of a replacement whose old attempt has not retired has the marker and no offers yet.
+    const waiting = card({ state, retry: undefined, reassign: undefined });
+    expect(pausedFieldsOf(waiting, PARENT)).toMatchObject({ neverSent: true });
+    expect(pausedFieldsOf(waiting, PARENT).reassign).toBeUndefined();
+    expect(deliveryText({ carried: true, state, neverSent: pausedFieldsOf(waiting, PARENT).neverSent === true }))
+      .toBe("上下文未送入");
+  }
+  // Only a card that says so: another ended attempt that was sent still waits to be confirmed.
+  expect(pausedFieldsOf(card({}, {}), PARENT).neverSent).toBeUndefined();
+  expect(deliveryText({ carried: true, state: "cancelled" })).toBe("上下文：待确认");
+  // The destination's notice is stronger than anything the card says, and an attempt this device did not carry says nothing.
+  expect(deliveryText({ notice, carried: true, state: "cancelled", neverSent: true })).toBe("上下文已送入（2 段，略去 0 段）");
+  expect(deliveryText({ carried: false, state: "cancelled", neverSent: true })).toBeUndefined();
+  // The marker says nothing for a state that may have run.
+  expect(pausedFieldsOf(card({ state: "done" }), PARENT).neverSent).toBeUndefined();
 });
