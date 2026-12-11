@@ -198,6 +198,26 @@ test("a cancel of an attempt whose lost turn history confirms still completes", 
   await until(() => { t.clock.period(); return row()?.state === "cancelled"; }, 10_000, "cancel settled");
 });
 
+test("after a restart, a receipt that native history holds is published and nothing is sent again", async () => {
+  const known = new Set<string>();
+  const call = held(true);
+  await carried({ parentStart: call.start, parentConfirms: item => known.has(item) });
+  await submitted();
+  const input = carriedStarts()[0]!;
+  const stopped = t.stopParent();
+  call.resolve(lost);
+  await stopped;
+  // The runtime's history gained the turn while the daemon was down.
+  known.add(input.message.item);
+  t.child.boot = "boot-2";
+  await t.startParent();
+  await until(() => { t.clock.period(); return notice() !== null; }, 10_000, "notice after restart");
+  await unconfirmed();
+  expect(notices()).toHaveLength(1);
+  expect(target()).toMatchObject({ state: "failed", outcome: { reason: "delivery_unconfirmed" } });
+  expect(carriedStarts()).toHaveLength(1);
+});
+
 test("after a restart, an acceptance record without its notice is completed from the stored claim", async () => {
   const call = held(true);
   const excerpt = await carried({ parentStart: call.start });

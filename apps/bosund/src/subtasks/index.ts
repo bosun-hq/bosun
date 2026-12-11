@@ -2605,7 +2605,7 @@ export class Subtasks {
         row.firstTurnRun = first.run;
         this.journal.putIncoming(row.attempt);
         this.journal.claimIncoming(row.attempt, { claim: start.claim, run: first.run, fromAttempt, excerpt,
-          ...selectCarried(text, first.fits) });
+          message: start.input, ...selectCarried(text, first.fits) });
         this.journal.runtimeSubmissions.insert({ run: first.run, thread: start.childThread, attempt: row.attempt,
           purpose: "first_turn", runtime: row.spawn.runtime, boot: first.boot, createdAt: this.now() });
       }

@@ -471,6 +471,7 @@ export class ThreadRuntime {
     const carried = this.deps.carried?.pending();
     const accepted = carried && store.item(this.thread, `itm:${carried.claim}`);
     if (accepted) this.acceptFirstTurn(accepted);
+    else if (carried) await this.recoverFirstReceipt(carried);
     const live = store.items(this.thread, "run").filter((r) => LIVE_RUN.has(r.status) && r.item !== this.limit.handoffRun);
     for (const run of live) {
       this.writer.write({ ...run, ts: now(), status: "cancelled", data: { ...run.data, endedAt: now(), reason: "server_restarted" } });
@@ -758,7 +759,7 @@ export class ThreadRuntime {
     }
   }
 
-  private firstTurnNotice(selection: Omit<CarriedSelection, "claim">, attempt: string): RecordBody {
+  private firstTurnNotice(selection: Omit<CarriedSelection, "claim" | "message">, attempt: string): RecordBody {
     const { run, fromAttempt, excerpt, bytes, entries, dropped, delivered } = selection;
     return {
       item: `ntc_task_handoff_${attempt}`, kind: "notice", run, ts: this.deps.now(), status: "completed",
@@ -828,6 +829,23 @@ export class ThreadRuntime {
     if (evidence) this.deps.carried!.unconfirmed(carried.attempt, row.run);
   }
 
+  /** Native history that names the turn is its receipt. Unavailable history proves nothing. */
+  private async acceptFromHistory(adapter: RuntimeAdapter, input: UserInput, run: string): Promise<void> {
+    if (adapter.isClosed || !await adapter.confirmsMessage?.(input.item).catch(() => false)) return;
+    this.acceptFirstTurn({ item: input.item, kind: "user_message", run, ts: this.deps.now(), status: "completed",
+      data: { text: input.text, from: input.from, origin: input.origin, delivery: "new", attachments: input.attachments ?? [],
+        refs: input.refs ?? [] } });
+  }
+
+  /** After a restart, a claim of unknown delivery is looked up in native history once. */
+  private async recoverFirstReceipt(carried: CarriedSelection): Promise<void> {
+    if (this.deps.store.submissions.get(carried.run)?.delivery !== "unknown") return;
+    try {
+      await this.acceptFromHistory(await this.ensureAdapter(), carried.message, carried.run);
+    } catch { /* A runtime that cannot be opened leaves delivery unconfirmed. */ }
+    await this.closeAdapter().catch(() => {});
+  }
+
   /** What the start answered for a carried first turn. Delivery decides, never the run's outcome. */
   private async finishFirstTurn(
     adapter: RuntimeAdapter, input: UserInput, run: string, carried: CarriedSelection, result: StartRunResult,
@@ -868,11 +886,7 @@ export class ThreadRuntime {
     const { submissions } = this.deps.store;
     this.writer.atomic(() => submissions.markDelivery(run, "unknown"));
     // Native history correlated to this exact submission supersedes the delivery statement, not the attempt.
-    if (!adapter.isClosed && await adapter.confirmsMessage?.(input.item).catch(() => false)) {
-      this.acceptFirstTurn({ item: input.item, kind: "user_message", run, ts: this.deps.now(), status: "completed",
-        data: { text: input.text, from: input.from, origin: input.origin, delivery: "new", attachments: input.attachments ?? [],
-          refs: input.refs ?? [] } });
-    }
+    await this.acceptFromHistory(adapter, input, run);
     await this.haltStopped();
     await turn.done();
     return { unconfirmed: true };
