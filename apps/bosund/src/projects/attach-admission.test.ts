@@ -423,7 +423,7 @@ test("listing refuses a machine and replays the saved client answer", async () =
     expect(saved.resultQueued).toBe(true);
     const send = spyOn(bosund as unknown as { sendMailbox(message: unknown): void }, "sendMailbox");
     try {
-      await bosund.handleCommand(envelope);
+      await bosund.handleCommand(envelope as unknown as Record<string, unknown>);
       expect(send).toHaveBeenCalledWith(saved.result);
       expect(store.ledger(f.client.keys.device, id)).toEqual(saved);
     } finally {
