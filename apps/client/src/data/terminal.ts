@@ -296,6 +296,8 @@ export type TerminalTabsOptions = {
   now?: () => number;
   schedule?: (callback: () => void, ms: number) => Unsubscribe;
   newId?: () => string;
+  /** Hears the writer refuse a terminal for want of the thread's directory, and a terminal that opens. */
+  onWorktreeAccess?: (refused: boolean) => void;
 };
 
 export interface TerminalTabs {
@@ -577,6 +579,7 @@ export function createTerminalTabs(options: TerminalTabsOptions): TerminalTabs {
           tab.cancelRetry?.();
           delete tab.cancelRetry;
           tab.state = "live";
+          options.onWorktreeAccess?.(false);
           if (reattached || tab.cols !== tab.sentCols || tab.rows !== tab.sentRows) {
             if (handle.buffersInput) handle.resize(tab.cols, tab.rows);
             else tab.pendingResize = true;
@@ -641,6 +644,8 @@ export function createTerminalTabs(options: TerminalTabsOptions): TerminalTabs {
       }),
       handle.onError((code) => {
         if (!current()) return;
+        // A writer that cannot verify an attached thread's directory refuses its terminal with one of these (§5.12).
+        if (code === "unavailable" || code === "terminal_unpinned") options.onWorktreeAccess?.(true);
         if (ended(tab)) {
           stopExitReplay(tab);
           if (code === "denied" || code === "stale") finish(tab, code);

@@ -734,6 +734,7 @@ export class LiveSession {
       around: (...args) => projection.around(...args),
       searchMessages: (...args) => projection.searchMessages(...args),
       status: () => projection.status(),
+      watchWorktreeAccess: (listener) => files.watchWorktreeAccess(listener),
       listFiles: (...args) => files.listFiles(...args),
       readFile: (...args) => files.readFile(...args),
       readProjectBlob: (...args) => files.readProjectBlob(...args),

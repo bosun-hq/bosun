@@ -3,6 +3,7 @@
 //   phone=1     the iPhone shell instead of the desktop
 //   noattach=1  the machine does not advertise `workspaceAttach`
 //   thread      open this thread (t-pay) shaped as: attached | manual | missing | held; absent opens the new-thread page
+//   access=1    two buttons report a file read of the thread as refused or served
 import { cleanup, host, mount, signal, Text, View } from "nsh";
 import type { ProjectWorkspaces, WorkspaceView } from "@bosun/protocol";
 import { AppShell } from "../src/AppShell";
@@ -74,13 +75,26 @@ mount(() => {
       return { thread: "fixture-thread", message: "unconfirmed" };
     },
   };
-  const source: DataSource = Object.assign(fake, { commandActions });
+  /** The stores' listeners for how file reads end; the two buttons stand in for a read refused and one served. */
+  const listeners = new Set<(thread: string, refused: boolean) => void>();
+  const watchWorktreeAccess: DataSource["watchWorktreeAccess"] = (listener) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  };
+  const access = (refused: boolean) => { for (const listener of listeners) listener("t-pay", refused); };
+  const source: DataSource = Object.assign(fake, { commandActions, watchWorktreeAccess });
   const store = createStore(source);
   cleanup(() => store.dispose());
   void store.load().then(() => kind ? store.select("t-pay") : store.view.set("new"));
   return (
     <View class="flex-1">
       <Text testID="created-input" class="absolute opacity-0">{created()}</Text>
+      <If when={params.access}>
+        <View class="flex-row gap-2">
+          <View testID="refuse-file" role="button" accessibilityLabel="refuse-file" onPress={() => access(true)}><Text>refuse-file</Text></View>
+          <View testID="reach-file" role="button" accessibilityLabel="reach-file" onPress={() => access(false)}><Text>reach-file</Text></View>
+        </View>
+      </If>
       {params.phone === "1"
         ? <><MobileShell store={store} projectSource={new FakeProjectSource()} /><TouchProbe /></>
         : <AppShell store={store} projectSource={new FakeProjectSource()} />}

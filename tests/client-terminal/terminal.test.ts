@@ -60,13 +60,14 @@ class FakeSink implements TerminalSink {
   reset(): void { this.resets++; this.text = ""; }
 }
 
-function setup(overrides: { limits?: Partial<TerminalLimits>; online?: boolean; supported?: boolean } = {}) {
+function setup(overrides: { limits?: Partial<TerminalLimits>; online?: boolean; supported?: boolean; access?: boolean[] } = {}) {
   let time = 1_000;
   const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
   const state = { online: overrides.online ?? true, supported: overrides.supported ?? true, pending: false, instance: INSTANCE };
   const transport = new FakeTransport();
   const limits = { ...DEFAULT_TERMINAL_LIMITS, ...overrides.limits };
   const tabs: TerminalTabs = createTerminalTabs({
+    onWorktreeAccess: refused => overrides.access?.push(refused),
     threadId: "thr_1",
     transport,
     machine: () => ({ id: "dev_m", online: state.online, inventorySeq: 1,
@@ -227,6 +228,27 @@ describe("tabs", () => {
     expect(tabs.getSnapshot()).not.toBe(before);
     expect(tabs.getSnapshot().tabs[0]!.state).toBe("live");
     expect(tabs.getSnapshot()).toBe(tabs.getSnapshot());
+  });
+});
+
+describe("worktree access", () => {
+  test.each(["unavailable", "terminal_unpinned"] as const)("a %s refusal is reported, and an opened terminal withdraws it", code => {
+    const access: boolean[] = [];
+    const { tabs, transport, live } = setup({ access });
+    tabs.add();
+    transport.handles[0]!.emitError(code);
+    expect(access).toEqual([true]);
+    tabs.add();
+    live(transport.handles.length - 1);
+    expect(access).toEqual([true, false]);
+  });
+
+  test("a refusal that is not about the directory is not reported", () => {
+    const access: boolean[] = [];
+    const { tabs, transport } = setup({ access });
+    tabs.add();
+    transport.handles[0]!.emitError("terminal_denied");
+    expect(access).toEqual([]);
   });
 });
 

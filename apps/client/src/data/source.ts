@@ -173,6 +173,9 @@ export interface DataSource extends ServerDiscoverySource {
   /** Reads verified work-log metadata, including an in-progress reasoning preview when available. */
   workLogActivity?(threadId: ThreadId, itemId: string): Promise<WorkLogActivity | undefined>;
   searchMessages(query: string, threadId: ThreadId | null, limit: number, includeArchived?: boolean): Promise<SearchHit[]>;
+  /** §3.3: hears how each project file read ended, `refused` when the writer could not reach the thread's directory
+   * (`unavailable` or `not_readable`). Returns the unsubscribe. */
+  watchWorktreeAccess?(listener: (threadId: ThreadId, refused: boolean) => void): () => void;
   listFiles(threadId: ThreadId, signal?: AbortSignal, path?: string): Promise<FileNode[]>;
   readFile(threadId: ThreadId, path: string, signal?: AbortSignal, onProgress?: (loadedBytes: number, totalBytes?: number) => void): Promise<FilePreview | undefined>;
   /** Reads raw verified bytes of a project file via §5.6 `fs.readBlob` (never direct local filesystem access). */

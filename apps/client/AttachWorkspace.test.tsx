@@ -88,6 +88,16 @@ test("a user-made attachment has no actions, and a missing one replaces the comp
   expect(missing.shows("id:missing-new-thread")).toBe(true);
 });
 
+test("a refused file read marks an attached thread's worktree unreachable until a read is served", async () => {
+  const app = await start({ thread: "manual", access: "1" });
+  await app.waitFor("id:workspace-chip >> text:feature · 手动工作树");
+  expect(app.shows("text:暂时无法访问工作树")).toBe(false);
+  await app.press("id:refuse-file");
+  await app.waitFor("id:workspace-chip >> text:暂时无法访问工作树");
+  await app.press("id:reach-file");
+  expect(app.shows("text:暂时无法访问工作树")).toBe(false);
+});
+
 test("on the phone the 工作区 sheet leads to the worktrees and the base", async () => {
   const app = await start({ phone: "1" });
   await app.waitFor("id:new-thread");

@@ -255,6 +255,9 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   workLogActivity(thread: string, item: string) { return this.source.workLogActivity?.(thread, item) ?? Promise.resolve(undefined); }
   around(...args: Parameters<DataSource["around"]>) { return this.source.around(...args); }
   searchMessages(...args: Parameters<DataSource["searchMessages"]>) { return this.source.searchMessages(...args); }
+  watchWorktreeAccess(...args: Parameters<NonNullable<DataSource["watchWorktreeAccess"]>>) {
+    return this.source.watchWorktreeAccess?.(...args) ?? (() => {});
+  }
   listFiles(...args: Parameters<FilePreviewSource["listFiles"]>) { return this.source.listFiles(...args); }
   readFile(...args: Parameters<DataSource["readFile"]>) { return this.source.readFile(...args); }
   readProjectBlob(
