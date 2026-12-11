@@ -610,6 +610,7 @@ export class Subtasks {
       ...(peers?.length && { peers: [...peers] }),
       ...(retiring && { retiring, supersedes: retiring }),
       ...(userRetry && { userRetry: { from: userRetry.old.attempt }, supersedes: userRetry.old.attempt }),
+      ...(spawn.handoff && { carriedFirstTurn: true }),
       ...(spawn.returns !== undefined && { structured: true }),
       ...(spawn.orchestrationVersion && { orchestrationVersion: spawn.orchestrationVersion }),
       ...(spawn.profile && { profile: spawn.profile }),
@@ -861,7 +862,13 @@ export class Subtasks {
         !!ack.run && ack.run === previous?.run && !Bun.deepEquals(ack.pending, previous.pending);
       const updatingPause = row.state === "paused" && samePause(previous, ack);
       const nextRun = ack.state === "running" && row.state === "running" && !!ack.run && ack.run !== row.outcome?.run;
-      const opts = row.state === "cancelling" ? { by: "parent" as const, terminalAck: isTerminal(ack.state) } : {};
+      if (ack.reason === "delivery_unconfirmed" &&
+          (ack.state !== "failed" || !row.carriedFirstTurn || ack.startFailure ||
+           (row.state !== "accepted" && row.state !== "cancelling"))) return false;
+      const opts = row.state === "cancelling" || ack.reason === "delivery_unconfirmed"
+        ? { by: "parent" as const, terminalAck: isTerminal(ack.state),
+            carriedFirstTurn: row.carriedFirstTurn === true, ...(ack.reason && { reason: ack.reason }) }
+        : {};
       if (!updatingPause && !replacingApproval && !nextRun && !canTransition(row.state, ack.state, opts)) return false;
       const wasCancelling = row.state === "cancelling";
       if (!updatingPause) this.setParentState(row, ack.state);
@@ -2173,6 +2180,32 @@ export class Subtasks {
     });
   }
 
+  /** Close an unconfirmed first turn only when its own submission has proven exit. */
+  settleUnconfirmedFirstTurn(launch: ChildLaunch, run: string): boolean {
+    return this.journal.atomic(() => {
+      const row = this.matchingLaunch(launch);
+      if (row?.state !== "accepted" || !row.spawn?.handoff || row.startHandoff !== true ||
+          row.firstTurnRun !== run) return false;
+      const submissions = this.journal.runtimeSubmissions;
+      const submission = submissions.get(run);
+      if (submission?.purpose !== "first_turn" || submission.attempt !== row.attempt ||
+          submission.thread !== row.childThread || submission.runtime !== row.spawn.runtime ||
+          submission.delivery !== "unknown" || submission.receipt !== null || submission.closedAt !== null ||
+          (submission.settled !== "native_end" && submission.settled !== "rebooted" &&
+           submission.settled !== "exited")) return false;
+      const reason = "delivery_unconfirmed";
+      if (row.cancellingAt !== undefined) {
+        this.recordTarget(row, { ...launch.id, state: "cancelled" });
+      } else {
+        if (!canTransition(row.state, "failed", { carriedFirstTurn: true, reason })) return false;
+        this.recordTarget(row, { ...launch.id, state: "failed", reason,
+          failure: { class: "transport_error", retryable: false, message: "delivery could not be confirmed" } });
+      }
+      submissions.close(run, this.now());
+      return true;
+    });
+  }
+
   private matchingRun(ref: ChildRun): TargetAttempt | null {
     const row = this.matchingLaunch(ref);
     return row?.run === ref.run && row.runtimeGen === ref.runtimeGen ? row : null;
@@ -2305,7 +2338,7 @@ export class Subtasks {
   runtimeState(launch: ChildLaunch | ChildRun, incoming: TaskAck): boolean {
     requirePair(incoming);
     const ack = normalizePause(incoming);
-    if (!ack || ack.state === "waiting_input" || ack.state === "accepted" || ack.state === "pending_policy") return false;
+    if (!ack || ack.reason === "delivery_unconfirmed" || ack.state === "waiting_input" || ack.state === "accepted" || ack.state === "pending_policy") return false;
     if ((ack.state === "done" && ack.resultFormat !== "json" && typeof ack.result !== "string") || (ack.state === "failed" && !ack.failure) ||
       (ack.state === "not_started" && !ack.reason) ||
       (ack.state === "waiting_approval" && (!ack.pending || !("approval" in ack.pending)))) return false;

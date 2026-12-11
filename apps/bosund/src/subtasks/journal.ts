@@ -45,6 +45,7 @@ export interface Spawn extends AttemptId, TaskOrchestrationSpawn {
   attachments: readonly AttachmentMeta[];
   childKey: { thread: string; nonce: string; key: string; secret: string };
   notAfter: number;
+  handoff?: { fromAttempt: string; excerpt: string; text: string };
   /**
    * The subtask profile the child runs under (§§8.4, 8.6). A journal spawn with a profile keeps orchestration version 1;
    * only its wire form says version 2.
@@ -117,6 +118,7 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   target: string;
   childThread: string;
   spawnCommand: string;
+  carriedFirstTurn?: true;
   state: ParentState;
   delegation?: Delegation;
   peers?: string[];
@@ -162,6 +164,7 @@ export interface TargetAttempt extends AttemptId {
   /** The spawn required an exact start (version 3); kept after the spawn is dropped at settlement. */
   exactStart?: true;
   spawn?: Spawn;
+  firstTurnRun?: string;
   spawnDigest?: string;
   isolated?: { base?: string };
   orchestrationVersion?: 1;
@@ -454,6 +457,8 @@ export class SubtaskJournal {
   }
 
   /** The outermost call owns the commit and syncs the local fences before it (local-fences.ts). */
+  get runtimeSubmissions(): Submissions { return new Submissions(this.db); }
+
   atomic<T>(work: () => T): T { return ownedTransaction(this.db, work); }
 
   parent(attempt: string): ParentAttempt | null {
