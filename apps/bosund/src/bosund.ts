@@ -3763,7 +3763,7 @@ export class Bosund {
       if (workspaceRequest) {
         cwd = await this.workspaces.reserve(start.childThread, spawn.project, start.directory, spawn.base, workspaceRequest,
           spawn.orchestrationVersion);
-        await this.workspaces.provision(start.childThread);
+        await this.workspaces.provision(start.childThread, { exact: spawn.exactStart === true });
       } else if (!this.workspaces.matches(start.childThread, null)) throw new CommandError("thread_exists");
       if (!runtime) {
         try {
@@ -3799,8 +3799,13 @@ export class Bosund {
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
-      });
-      if (result && "refused" in result && result.gated) {
+      }, "new", workspaceRequest ? {
+        ...(spawn.exactStart && { prepare: () => this.workspaces.verifyInitial(start.childThread, { exact: true }) }),
+      } : undefined);
+      if (result && "deferred" in result) {
+        // The runtime session changed during preparation: the claim is released below and taken again.
+        deferred = true;
+      } else if (result && "refused" in result && result.gated) {
         // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
       } else if (result && "refused" in result) {
@@ -3809,15 +3814,15 @@ export class Bosund {
           : inventory?.login === "logged_out" ? "runtime_logged_out"
             : result.failedStart ? "native_start_refused" : undefined;
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_unavailable",
-          ...(spawn.orchestrationVersion === 1 && startFailure && { startFailure }) });
+          // An exact start has no failed-start successor: it would not carry the requirement the user approved.
+          ...(spawn.orchestrationVersion === 1 && !spawn.exactStart && startFailure && { startFailure }) });
       }
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
-      const row = tasks.journal.target(start.id.attempt);
+      // A stale launch, whose attempt was claimed again, records nothing and delays nothing.
+      const row = tasks.launchRow(start);
       if (row?.startHandoff === false && (error instanceof CommandError || error instanceof ProtocolError) &&
           (error.code === "not_readable" || error.code === "busy")) {
-        this.childFolderRetry.set(start.childThread, this.now() + 2_000);
-        tasks.releaseUnstarted(token, start);
         deferred = true;
         return;
       }
@@ -3828,6 +3833,13 @@ export class Bosund {
     } finally {
       if (!deferred) this.workspaces.observe(start.childThread);
       if (runtime && (runtime !== this.threads.get(start.childThread) || !this.opts.identity.canWriteThread(start.childThread))) {
+        tasks.releaseUnstarted(token, start);
+      }
+      // A claim this launch still owns, neither handed off nor settled, is released and taken again. The journal row
+      // decides: `beginStart` may have consumed the ticket without settling.
+      const owned = this.stopping ? null : tasks.launchRow(start);
+      if (owned?.state === "accepted" && owned.startHandoff === false) {
+        this.childFolderRetry.set(start.childThread, this.now() + 2_000);
         tasks.releaseUnstarted(token, start);
       }
     }

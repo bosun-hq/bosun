@@ -2034,6 +2034,11 @@ export class Subtasks {
     if (gate.state === "not_started") return gate.reason;
   }
 
+  /** The attempt's row while it still carries this launch's claim. */
+  launchRow(launch: ChildLaunch): TargetAttempt | null {
+    return this.matchingLaunch(launch);
+  }
+
   private matchingLaunch(launch: ChildLaunch): TargetAttempt | null {
     const row = this.journal.target(launch.id.attempt);
     return row && row.task === launch.id.task && row.childThread === launch.childThread &&
