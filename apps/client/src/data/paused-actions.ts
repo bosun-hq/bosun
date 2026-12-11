@@ -135,6 +135,7 @@ export const CARRY_NOTE = "文件内容不会复制。";
 export const CARRY_SECRET = "该子会话处理过密钥，不能带上下文";
 export const CARRY_UNSUPPORTED = "该机器不支持带上下文";
 export const VIEW_EXCERPT = "查看摘要";
+export const PREVIEW_RETRY_LABEL = "重试";
 export const SCROLL_TO_END = "看到摘要末尾后才能确认。";
 
 /** Why the carry toggle is disabled for a destination, or undefined when it can be turned on. */

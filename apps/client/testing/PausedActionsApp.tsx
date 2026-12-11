@@ -3,6 +3,8 @@
 //   noCarry=1   the paused child asked for a secret
 //   cap=none    no machine advertises `pauseActions`
 //   phone=1     the iPhone shell instead of the desktop one
+//   unreadable=N  the first N excerpt reads answer `unavailable`
+//   group=1     a second paused child on the same account, so the two are shown as one group
 // Every port call is printed in `fixture-calls`.
 import { host, mount, signal, Text, View } from "nsh";
 import { commandDigest, type RecordBody, type RetryAction } from "@bosun/protocol";
@@ -40,6 +42,9 @@ const records: RecordBody[] = [
   card("stuck", "failed", { retirement: { attempt: "tsk_stuck.a0", target: "gone", proof: "unobtainable" },
     giveUp: { attempt: "tsk_stuck.a0", target: "gone" } }),
   card("lost", "failed", { reason: "delivery_unconfirmed" }),
+  ...(params.group ? [card("paused2", "paused", { limit: { pauseId: "pause_2", account: "acct", window: { kind: "five_hour" },
+    resetAt: null, autoResume: false, resumeAt: null, postponed: 0 },
+    reassign: { used: 0, limit: 3, mode: "approval_required", action: action("tsk_paused2") } })] : []),
 ];
 
 const projects: Project[] = ["dev-vm", "mac-mini"].map(machineId => ({
@@ -55,6 +60,7 @@ const EXCERPT = ["[[bosun-handoff v1 entry=0 kind=header bytes=6]]\nheader\n",
 mount(() => {
   const calls = signal<string[]>([]);
   const record = (line: string) => calls.set([...calls(), line]);
+  let unreadable = Number(params.unreadable ?? 0);
   class Source extends FakeDataSource {
     override async threads() {
       return (await super.threads()).map(thread => {
@@ -81,7 +87,11 @@ mount(() => {
     subscribe: listener => limits.subscribe(listener),
     snapshot: () => {
       const snapshot = limits.snapshot();
-      return { ...snapshot, threads: { ...snapshot.threads, [PARENT]: { account: snapshot.accounts[0]!.account,
+      const grouped = params.group ? Object.fromEntries(["r_paused", "r_paused2"].map(attempt => [attempt, { attempt,
+        thread: PARENT, state: "paused" as const, reason: "usage_limit" as const, window: "five_hour" as const,
+        account: snapshot.accounts[0]!.account, resetAt: limits.now() + 3_600_000, autoResume: false, resumeAt: null, attempts: 0,
+        since: limits.now() }])) : {};
+      return { ...snapshot, attempts: { ...snapshot.attempts, ...grouped }, threads: { ...snapshot.threads, [PARENT]: { account: snapshot.accounts[0]!.account,
         window: "five_hour", resetAt: limits.now() + 3_600_000, autoResume: false, resumeAt: null, attempts: 0, run: "run_pay",
         since: limits.now(), pauseId: "pause_thread" } } };
     },
@@ -97,6 +107,10 @@ mount(() => {
     },
     async preview(_parent, binding) {
       record(`preview ${binding.attempt}`);
+      if (unreadable > 0) {
+        unreadable--;
+        return { kind: "unavailable" };
+      }
       return { preview: { fromAttempt: binding.attempt, pauseId: "pause_1", boundary: { epoch: 0, seq: 9, hash: commandDigest("h") },
         text: EXCERPT, bytes: EXCERPT.length, entries: 61, excerpt: commandDigest(EXCERPT) } };
     },

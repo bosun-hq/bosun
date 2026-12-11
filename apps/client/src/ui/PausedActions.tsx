@@ -6,8 +6,8 @@ import { type JSX, signal, Scroll, Text, View, windowSize } from "nsh";
 import { Dialog, Sheet } from "nsh/base";
 import {
   abandonedText, ACCOUNT_NOTE, CARRY_LABEL, CARRY_NOTE, carryStatements, CARRY_ON_LABEL, DISPATCH_UNKNOWN, END_LABEL,
-  excerptSize, GIVE_UP_LABEL, giveUpConfirmation, mustReadExcerpt, REASSIGN_LABEL, REASSIGN_TITLE, REASSIGN_TO_LABEL,
-  retirementText, SCROLL_TO_END, SWITCH_LABEL, VIEW_EXCERPT, type ReassignRow,
+  excerptSize, GIVE_UP_LABEL, giveUpConfirmation, mustReadExcerpt, PREVIEW_RETRY_LABEL, REASSIGN_LABEL, REASSIGN_TITLE,
+  REASSIGN_TO_LABEL, retirementText, SCROLL_TO_END, SWITCH_LABEL, VIEW_EXCERPT, type ReassignRow,
 } from "../data/paused-actions";
 import type { SubtaskState, ThreadId } from "../data/types";
 import type { Store } from "../store";
@@ -118,6 +118,22 @@ function DestinationRow(props: { row: () => ReassignRow; picked: boolean; onPick
   );
 }
 
+/** An excerpt not here yet: being read, or why it could not be, with 重试 where asking again can help. */
+function Unread(props: { store: Store; items: string[] }) {
+  const p = props.store.paused;
+  const failure = () => p.previewFailure(props.items);
+  return (
+    <View class="gap-1">
+      <Text testID="reassign-excerpt-status" class="text-xs text-description">{failure()?.failed ?? "正在读取摘要…"}</Text>
+      <If when={failure()?.retry}>
+        <View class="flex-row">
+          <Button testID="reassign-excerpt-retry" label={PREVIEW_RETRY_LABEL} variant="tertiary" compact onPress={p.retryPreviews} />
+        </View>
+      </If>
+    </View>
+  );
+}
+
 /** The excerpt itself: shown in full and read to its end when it leaves the machine, else behind 查看摘要. */
 function Excerpt(props: { store: Store; item: string }) {
   const p = props.store.paused;
@@ -143,9 +159,7 @@ function Excerpt(props: { store: Store; item: string }) {
     </Scroll>
   );
   return (
-    <If when={preview()} else={
-      <Text class="text-xs text-description">{(() => { const current = entry(); return current && "failed" in current ? current.failed : "正在读取摘要…"; })()}</Text>
-    }>
+    <If when={preview()} else={<Unread store={props.store} items={[props.item]} />}>
       {(current) => (
         <View class="gap-1.5">
           <Text testID={`reassign-excerpt-size:${props.item}`} class="text-xs text-description">{excerptSize(current())}</Text>
@@ -199,8 +213,9 @@ function ReassignDialog(props: { store: Store }) {
             <If when={sheet().carry}>
               <View class="gap-2">
                 <Each of={statements()}>{(line) => <Text class="text-sm leading-[22px] text-warning-fg">{line()}</Text>}</Each>
-                {/* A group's excerpts are fetched for their signatures and not displayed. */}
+                {/* A group's excerpts are fetched for their signatures and not displayed; only a failed read is said. */}
                 <If when={!group()}><Excerpt store={props.store} item={sheet().items[0]!} /></If>
+                <If when={group() && p.previewFailure(sheet().items)}><Unread store={props.store} items={sheet().items} /></If>
                 <If when={across() && !sheet().readToEnd}>
                   <Text testID="reassign-scroll-note" class="text-xs text-description">{SCROLL_TO_END}</Text>
                 </If>
