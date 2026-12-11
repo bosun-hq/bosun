@@ -75,9 +75,12 @@ const capabilities = { resume: {}, close: {}, load: {}, list: {}, additionalDire
 type Step =
   | { method: string }
   | { send: object | string }
-  | { wait: string; expect?: { outcome?: string; optionId?: string } }
+  /** `action` and `content` check an elicitation reply, `code` an error one. */
+  | { wait: string; expect?: { outcome?: string; optionId?: string; action?: string; content?: object; code?: number } }
   | { waitCancel: true }
   | { sleep: number }
+  /** Holds the script until the file exists: the test writes it once it has observed what must come first. */
+  | { waitFile: string }
   | { write: { path: string; text: string } }
   | { end: { stopReason: string; usage?: object } | { error: object } }
   /** Several lines in one write, so they reach Bosun in one read: messages, and `end` for the prompt's answer. */
@@ -103,12 +106,22 @@ async function runScript(steps: Step[]) {
     } else if ("wait" in step) {
       const reply = answered.get(step.wait) ?? await new Promise<Record<string, any>>(resolve => replies.set(step.wait, resolve));
       const outcome = reply.result?.outcome;
-      if (step.expect?.outcome !== undefined && outcome?.outcome !== step.expect.outcome) process.exit(11);
-      if (step.expect?.optionId !== undefined && outcome?.optionId !== step.expect.optionId) process.exit(12);
+      // A reply the script did not expect ends the process, and says so where the received lines are kept.
+      const mismatch = (code: number) => {
+        if (options.received) appendFileSync(options.received, JSON.stringify({ fixtureMismatch: code, wait: step.wait }) + "\n");
+        process.exit(code);
+      };
+      if (step.expect?.outcome !== undefined && outcome?.outcome !== step.expect.outcome) mismatch(11);
+      if (step.expect?.optionId !== undefined && outcome?.optionId !== step.expect.optionId) mismatch(12);
+      if (step.expect?.action !== undefined && reply.result?.action !== step.expect.action) mismatch(14);
+      if (step.expect?.content !== undefined && !Bun.deepEquals(reply.result?.content, step.expect.content, true)) mismatch(15);
+      if (step.expect?.code !== undefined && reply.error?.code !== step.expect.code) mismatch(16);
     } else if ("waitCancel" in step) {
       if (!cancelSeen) await new Promise<void>(resolve => { cancelled = resolve; });
     } else if ("sleep" in step) {
       await Bun.sleep(step.sleep);
+    } else if ("waitFile" in step) {
+      while (!await Bun.file(step.waitFile).exists()) await Bun.sleep(10);
     } else if ("write" in step) {
       await Bun.write(step.write.path, step.write.text);
     } else if ("end" in step) {

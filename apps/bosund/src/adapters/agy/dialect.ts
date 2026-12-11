@@ -5,6 +5,7 @@ import { AGY, agyLaunchEnv } from "../../runtimes/agy.ts";
 import type { Failure } from "../types.ts";
 import type { ManagedAcpDialect } from "../managed-acp/dialect.ts";
 import { ManagedAcpUnavailable } from "../managed-acp/errors.ts";
+import { AGY_QUESTIONS } from "./questions.ts";
 import { AGY_OUTCOMES, AGY_SESSION_UPDATES, AGY_TOOL_CONTENT, authenticationRequired, missingSession } from "./outcome.ts";
 import { CARD_ACTION_BYTES, canonicalPath, classify, editEffects, exactFields, sameEdit, type GrantedEdit } from "./shapes.ts";
 import { AGY_MEDIATION_REVISION, AGY_MINIMUM_VERSION, AGY_QUARANTINE_CLEARS } from "./versions.ts";
@@ -52,6 +53,7 @@ export const AGY_DIALECT: ManagedAcpDialect<GrantedEdit> = {
   toolContent: AGY_TOOL_CONTENT,
   authenticationRequired,
   missingSession,
+  questions: AGY_QUESTIONS,
   shapes: {
     classify, exactFields, sameEdit, editEffects, canonicalPath, cardActionBytes: CARD_ACTION_BYTES,
     // A command's shell source is its `CommandLine`; it names no directory and runs in the session's.

@@ -18,6 +18,18 @@ export const AGY_MEDIATION_REVISION = 1;
 /** Quarantine records this release supersedes. Empty: no record is cleared. */
 export const AGY_QUARANTINE_CLEARS: readonly QuarantineClear[] = Object.freeze([]);
 
+/**
+ * The exact reported versions whose questions are relayed (§10.5, Questions). A release adds one only with a recorded
+ * passing run of Bosun's conformance kit for it. Empty: no version is relayed.
+ */
+export const AGY_QUESTION_VERSIONS: readonly string[] = Object.freeze([]);
+
+/**
+ * Whether the kit showed, on a supported version, that an ordinary message runs a normal turn after `ask_question` ended a
+ * turn unanswered. Until it did, an unshown question is a tool call without its input, never a follow-up.
+ */
+export const AGY_FOLLOW_UPS_VERIFIED = false;
+
 /** Whether a reported version may run: `supported`, `outdated` (below the minimum) or `unparsable`. */
 export function versionSupport(version: unknown): "supported" | "outdated" | "unparsable" {
   return support(version, AGY_MINIMUM_VERSION);

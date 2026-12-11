@@ -45,6 +45,23 @@ export const CLIENT_NOTIFICATIONS = {
   "$/cancel_request": ["unhandled", "A cancelled permission request stays open until the turn ends."],
 } as const satisfies Table<"consumed" | "unhandled">;
 
+/** What a runtime's descriptor says Bosun does with `elicitation/create`: relay forms as questions, or refuse every one. */
+export type ElicitationCapability = "form" | "reject";
+
+/** The request and notification tiers of one runtime. The tables above are the `reject` view. */
+export function elicitationTiers(capability: ElicitationCapability) {
+  const form = capability === "form";
+  return {
+    requests: withTiers<"answered" | "refused", typeof CLIENT_REQUESTS>(CLIENT_REQUESTS, form ? {
+      "elicitation/create": ["answered", "A form becomes a question card; any other request of this method is cancelled."],
+    } : {}),
+    notifications: withTiers<"consumed" | "unhandled", typeof CLIENT_NOTIFICATIONS>(CLIENT_NOTIFICATIONS, form ? {
+      "elicitation/complete": ["unhandled", "Only URL elicitations complete this way, and Bosun opens no URL."],
+      "$/cancel_request": ["consumed", "Closes the question card of the cancelled request and answers it with error -32800."],
+    } : {}),
+  };
+}
+
 /** `session/update` discriminators (`SessionUpdate.sessionUpdate`). */
 export const SESSION_UPDATES = {
   "agent_message_chunk": ["rendered", "One assistant_message record and text frame per chunk."],

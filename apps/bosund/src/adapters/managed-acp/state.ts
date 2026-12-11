@@ -12,7 +12,7 @@ import { versionSupport } from "./versions.ts";
 export type ManagedAcpLogin = "logged_in" | "logged_out" | "unknown";
 
 /** What the shared state takes from the runtime's dialect. */
-export type StateDialect = Pick<ManagedAcpDialect, "displayName" | "logPrefix" | "versions" | "files" | "config" | "loginTtlMs">;
+export type StateDialect = Pick<ManagedAcpDialect, "displayName" | "logPrefix" | "versions" | "files" | "config" | "loginTtlMs" | "questions">;
 
 export interface ManagedAcpStateOptions {
   /** `BOSUN_HOME/runtime-cache`; null keeps everything in memory. */
@@ -21,6 +21,11 @@ export interface ManagedAcpStateOptions {
   log?: (line: string) => void;
   /** Replaces the quarantine file write (tests of a failing save). */
   writeQuarantine?: (file: string, text: string) => void;
+  /**
+   * The operator's `config.json` switch for relaying questions, as read at startup. Absent or `true` relays them on the
+   * dialect's listed versions; anything else turns the relay off.
+   */
+  questions?: unknown;
 }
 
 export interface VersionGate {
@@ -35,9 +40,11 @@ export class ManagedAcpState {
   private readonly listeners = new Set<() => void>();
   private login: { key: string; at: number; state: ManagedAcpLogin } | undefined;
   readonly now: () => number;
+  private readonly questionSwitch: boolean;
 
   constructor(private readonly dialect: StateDialect, options: ManagedAcpStateOptions) {
     this.now = options.now ?? Date.now;
+    this.questionSwitch = options.questions === undefined || options.questions === true;
     const directory = options.cacheDirectory;
     this.quarantine = new ManagedAcpQuarantine({
       file: directory ? join(directory, dialect.files.quarantine) : null, clears: dialect.versions.clears, now: this.now,
@@ -77,6 +84,15 @@ export class ManagedAcpState {
         ? `${name} ${version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request`
         : `${name} ${version} is stopped on this writer, and the stop could not be saved`,
     } };
+  }
+
+  /**
+   * Whether this writer relays the questions of a reported version: the switch is on, the dialect lists exactly that
+   * version, and it may run.
+   */
+  relaysQuestions(version: string | null | undefined): boolean {
+    return this.questionSwitch && typeof version === "string" && !!this.dialect.questions?.versions.includes(version) &&
+      !this.versionGate(version);
   }
 
   /** Before every process open: the saved quarantine records are read again, keeping every record already held. */

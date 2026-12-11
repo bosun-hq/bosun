@@ -1,10 +1,11 @@
 // What one managed ACP runtime supplies to the generic adapter (protocol §10.5): its launch, names, version rule,
-// configuration option ids, the files its shared state keeps, its outcome mapping and error predicates, and its typed
-// shapes. Everything else (version gate, quarantine, grant integrity, cards, modes, rules, turns, records, lifecycle)
+// configuration option ids, the files its shared state keeps, its outcome mapping and error predicates, its typed
+// shapes and, when it asks questions, how they read. Everything else (version gate, quarantine, grant integrity, cards, modes, rules, turns, records, lifecycle)
 // is the generic adapter's. The Antigravity CLI (`adapters/agy/dialect.ts`) is the only dialect.
 import type { Env } from "../../config.ts";
 import type { RuntimeId } from "../../runtimes/registry.ts";
 import type { SESSION_UPDATES, TOOL_CONTENT } from "../acp/acp.ts";
+import type { QuestionHooks } from "../acp/elicitation.ts";
 import type { AcpOutcomeProfile } from "../acp/outcome.ts";
 import type { Failure } from "../types.ts";
 import type { QuarantineClear } from "./versions.ts";
@@ -101,6 +102,8 @@ export interface ManagedAcpDialect<GrantedEdit = unknown> {
   /** `session/resume` reported the session missing. */
   missingSession(error: unknown): boolean;
   readonly shapes: ShapeRules<GrantedEdit>;
+  /** Its questions (§10.5, Questions): absent for a runtime whose questions Bosun neither relays nor presents. */
+  readonly questions?: QuestionHooks;
   /** The error an open refused before any session call throws. */
   unavailable(failure: Failure): Error;
 }

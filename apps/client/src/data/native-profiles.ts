@@ -59,15 +59,21 @@ export const DSH_SUMMARY = SUBTASK_PROFILE_RUNTIME.profile.summary!;
 
 /**
  * What the Antigravity profile means, read before every signature that names it: the consent sheet of a new thread or a switch,
- * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity.
+ * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity. `relaysQuestions` is that
+ * machine saying it relays the CLI's questions (`machineRelaysQuestions`).
  */
-export function agyStatement(machine: string): string[] {
-  return ANTIGRAVITY.profile.statement(machine);
+export function agyStatement(machine: string, relaysQuestions = false): string[] {
+  return ANTIGRAVITY.profile.statement(machine, relaysQuestions);
+}
+
+/** Whether a machine's verified inventory says it relays the questions of a profile's runtime (§11.5). */
+export function machineRelaysQuestions(machine: Pick<Machine, "runtimes"> | undefined, profile: ProfileId): boolean {
+  return !!machine?.runtimes?.some(row => row.id === PROFILE_RUNTIMES[profile] && row.relaysQuestions === true);
 }
 
 /** The statement of a profile, for the sentences every profile shares (consent, explainer, adoption). */
-export function profileStatement(profile: ProfileId, machine: string): string[] {
-  return (runtimeOfProfile(profile) ?? SUBTASK_PROFILE_RUNTIME).profile.statement(machine);
+export function profileStatement(profile: ProfileId, machine: string, relaysQuestions = false): string[] {
+  return (runtimeOfProfile(profile) ?? SUBTASK_PROFILE_RUNTIME).profile.statement(machine, relaysQuestions);
 }
 
 /** The runtime label of a profile ("DSH", "Antigravity"). */
@@ -163,7 +169,7 @@ export type ProfileConsentSheet = {
  * The sheet shown each time a profile runtime (DSH, Antigravity) is picked for a new thread, a scratch thread or a switch. Confirm
  * signs the command with `profile`.
  */
-export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
+export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose, relaysQuestions = false): ProfileConsentSheet {
   const runtime = profileRuntimeLabel(profile);
   const name = profileName(profile) ?? "执行配置";
   const intro = purpose.kind === "create" ? `在 ${machine} 上用 ${runtime} 新建线程（项目：${purpose.project}），线程会记录 ${name}。`
@@ -172,7 +178,7 @@ export function consentSheet(profile: ProfileId, machine: string, purpose: Conse
   return {
     title: runtimeOfProfile(profile)?.experimental ? `使用 ${runtime}（实验性）` : `使用 ${runtime}`,
     intro,
-    lines: profileStatement(profile, machine),
+    lines: profileStatement(profile, machine, relaysQuestions),
     footer: `每次选择 ${runtime} 时都会显示这些说明。确认后才会发出，取消则什么都不发送。`,
     confirm: `使用 ${runtime}`,
     cancel: "取消",
@@ -221,12 +227,13 @@ export type ThreadProfileExplainer = {
 };
 
 /** The explainer under the chip or marker: what the state means, and whether adoption is offered and why not. */
-export function threadProfileExplainer(profile: ThreadProfile, input: { machine: string; offer: ProfileOffer | undefined; writable: boolean }): ThreadProfileExplainer | undefined {
+export function threadProfileExplainer(profile: ThreadProfile,
+  input: { machine: string; offer: ProfileOffer | undefined; writable: boolean; relaysQuestions?: boolean }): ThreadProfileExplainer | undefined {
   if (profile.kind === "valid") {
     const runtime = profileRuntimeLabel(profile.profile);
     return { title: profileName(profile.profile) ?? "执行配置", lines: [
       `这个线程在 ${profileName(profile.profile) ?? "执行配置"}下运行，是你在新建或换成 ${runtime} 时签名同意的。`,
-      ...profileStatement(profile.profile, input.machine),
+      ...profileStatement(profile.profile, input.machine, input.relaysQuestions),
     ] };
   }
   if (profile.kind !== "missing") return undefined;
@@ -261,6 +268,8 @@ export type AdoptionInput = {
   recorded: boolean;
   /** Messages waiting in the thread's queue. */
   queued: number;
+  /** The writer machine says it relays the runtime's questions (see `agyStatement`). */
+  relaysQuestions?: boolean;
 };
 
 export type AdoptionConfirmation = {
@@ -289,7 +298,7 @@ export function adoptionConfirmation(input: AdoptionInput): AdoptionConfirmation
       "记录不会改变正在运行的这一轮，也不改变模型、思考强度或权限模式。",
     ],
     meaning: `${name}意味着：`,
-    statement: profileStatement(profile, input.machine),
+    statement: profileStatement(profile, input.machine, input.relaysQuestions),
     warnings: [
       input.queued > 0
         ? `这个线程有 ${input.queued} 条排队的消息。记录之后，它们和其他被暂停的工作可能会接着运行。`
@@ -663,5 +672,6 @@ export function switchProfile(machine: Pick<Machine, "name" | "runtimes" | "task
   if (!machine) return { blocked: `还不知道这台机器是否支持 ${runtime} 执行配置。` };
   const offer = profileOffer(machine, wire)!;
   if (!offer.offered) return { blocked: offer.reason };
-  return { profile: offer.profile, sheet: consentSheet(offer.profile, machine.name, { kind: "switch", thread, from }) };
+  return { profile: offer.profile, sheet: consentSheet(offer.profile, machine.name, { kind: "switch", thread, from },
+    machineRelaysQuestions(machine, offer.profile)) };
 }

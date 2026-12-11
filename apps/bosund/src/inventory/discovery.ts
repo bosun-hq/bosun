@@ -91,6 +91,7 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
       ...(descriptor(id)?.privacy && { privacy: descriptor(id)!.privacy }),
       ...(executable?.length && { profiles: [...executable] }),
       ...(descriptor(id)?.buildState && runtime.buildState && { buildState: runtime.buildState }),
+      ...(descriptor(id)?.capabilities.elicitation === "form" && runtime.relaysQuestions === true && { relaysQuestions: true as const }),
     };
   });
 }

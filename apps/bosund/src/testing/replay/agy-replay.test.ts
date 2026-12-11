@@ -2,7 +2,8 @@
 // Each scenario records everything observable: the launch (argv and environment), every ACP message in both directions,
 // the records, frames and inventory notifications the adapter emitted, the daemon log, the results Bosun's callers saw
 // and the bytes of the quarantine and catalog files. The recordings in `agy/` were made before the adapter was moved
-// onto the generic managed-ACP adapter, and must replay byte for byte.
+// onto the generic managed-ACP adapter, and must replay byte for byte. The `questions-*` recordings (§10.5, Questions) came
+// later; the relayed ones run a dialect that lists the fixture's version, which no release does.
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +11,12 @@ import { join } from "node:path";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
 import type { RecordBody, RuntimeAdapter, StartRunInput } from "../../adapters/types.ts";
 import { openAgyAdapter } from "../../adapters/agy/adapter.ts";
+import {
+  ABC, asked, END, fields, form, listedDialect, multi, questionCall, reply, send, single, update,
+} from "../../adapters/agy/questions.fixture.ts";
+import { openManagedAcpAdapter } from "../../adapters/managed-acp/adapter.ts";
+import type { ManagedAcpDialect } from "../../adapters/managed-acp/dialect.ts";
+import { ManagedAcpState } from "../../adapters/managed-acp/state.ts";
 import { AgyState } from "../../adapters/agy/state.ts";
 import { currentAgyRow, probeRuntimes } from "../../inventory/runtimes-probe.ts";
 import { advertisedProfiles, profileMachine } from "../../profiles.ts";
@@ -79,7 +86,8 @@ class Scenario {
   readonly cache: string;
   state: AgyState;
 
-  constructor(readonly name: string) {
+  /** `dialect`: another than the shipping one, with its own shared state. */
+  constructor(readonly name: string, private readonly dialect?: ManagedAcpDialect<never> | ReturnType<typeof listedDialect>) {
     this.root = join(ROOT, name);
     rmSync(this.root, { recursive: true, force: true });
     mkdirSync(this.root, { recursive: true });
@@ -88,7 +96,9 @@ class Scenario {
   }
 
   openState(): AgyState {
-    const state = new AgyState({ cacheDirectory: this.cache, now: () => 1_000, log: line => this.logs.push(`state: ${line}`) });
+    const options = { cacheDirectory: this.cache, now: () => 1_000, log: (line: string) => this.logs.push(`state: ${line}`) };
+    // An `AgyState` is the managed-ACP state of the shipping dialect and adds nothing to it.
+    const state = this.dialect ? new ManagedAcpState(this.dialect, options) as AgyState : new AgyState(options);
     state.onChange(() => this.stream.push({ inventoryChanged: true }));
     return state;
   }
@@ -108,7 +118,9 @@ class Scenario {
     const cli = install(join(directory, "bin"), { argv: true, ...options.fixture });
     this.installs.push({ name: `peer${index}`, observed: cli.observed });
     const records: RecordBody[] = [];
-    const adapter = await openAgyAdapter({
+    const open = (config: Parameters<typeof openAgyAdapter>[0]) =>
+      this.dialect ? openManagedAcpAdapter(this.dialect, config) : openAgyAdapter(config);
+    const adapter = await open({
       thread: "thread", cwd, runtimeGen: "generation", binary: cli.binary, env: environment(home), state: options.state ?? this.state, timing,
       ...(options.resume && { resume: options.resume }), ...(options.model && { model: options.model }),
       ...(options.rules && { approvalRules: options.rules }),
@@ -203,9 +215,10 @@ const answering = (s: Scenario, p: Peer, ...decisions: ("approve_once" | "declin
   }
 };
 
-const replay = (name: string, body: (s: Scenario) => Promise<void | Record<string, unknown>>) =>
+const replay = (name: string, body: (s: Scenario) => Promise<void | Record<string, unknown>>,
+  dialect?: ReturnType<typeof listedDialect>) =>
   test(`agy replay: ${name}`, async () => {
-    const s = new Scenario(name);
+    const s = new Scenario(name, dialect);
     const extra = await body(s);
     await s.finish(extra ?? {});
   }, 30_000);
@@ -612,6 +625,115 @@ replay("late-request-and-elicitation-and-unknown", async s => {
     { wait: "late", expect: { outcome: "cancelled" } }));
   await Bun.sleep(200);
 });
+
+// ── questions ───────────────────────────────────────────────────────────────
+
+const LISTED_VERSION = { discoveredVersion: "1.5.25" };
+const questionCards = (records: RecordBody[]) => {
+  const latest = new Map<string, RecordBody>();
+  for (const record of records) if (record.kind === "question") latest.set(record.item, record);
+  return [...latest.values()].filter(record => record.status === "waiting");
+};
+
+/** Waits for the next waiting card and signs `command` for it. */
+async function respond(s: Scenario, p: Peer, label: string, command: { selected?: string[]; other?: string; decline?: true }) {
+  await until(() => questionCards(p.records).length === 1, "question card");
+  const card = questionCards(p.records)[0]!;
+  s.note(label, await p.adapter.answer({
+    item: card.item, request: String(card.data.request), bind: String(card.data.bind), origin: "user", by: "device",
+    answer: command.decline ? {} : { q1: { selected: command.selected ?? [], other: command.other ?? null, note: null } },
+    ...(command.decline && { decline: true as const }),
+  }));
+}
+
+const ran = (toolCallId: string) => update(toolCallId, "tool_call_update", { status: "completed" });
+
+replay("questions-relayed", async s => {
+  const p = await s.open(LISTED_VERSION);
+  await turn(s, p, "choice", script(
+    questionCall("c1"), update("c1", "tool_call_update", { status: "pending" }), form("e1", "c1"),
+    reply("e1", { action: "accept", content: { q1: "2" } }), update("c1", "tool_call_update", { status: "in_progress" }), ran("c1"), END,
+  ), () => respond(s, p, "answer", { selected: ["B"] }));
+  await turn(s, p, "multi", script(
+    questionCall("c2", [asked("Which colours?", ["Red", "Green", "Blue"], true)]),
+    form("e2", "c2", fields(multi("Which colours?", ["Red", "Green", "Blue"]))),
+    reply("e2", { action: "accept", content: { q1: ["1", "3"], q1_other: "Teal" } }), ran("c2"), END,
+  ), () => respond(s, p, "answer", { selected: ["Blue", "Red"], other: "Teal" }), { run: "run2" });
+  await turn(s, p, "interview", script(
+    questionCall("c3"), form("e3", "c3"), reply("e3", { action: "accept" }), ran("c3"),
+    questionCall("c4"), form("e4", "c4"), reply("e4", { action: "decline" }), ran("c4"), END,
+  ), async () => {
+    await respond(s, p, "answer", { other: "None of them" });
+    await until(() => questionCards(p.records)[0]?.native?.item === "c4", "second card");
+    await respond(s, p, "decline", { decline: true });
+  }, { run: "run3" });
+  await turn(s, p, "subagent", script(
+    update("a1", "tool_call", { name: "invoke_subagent", kind: "other", status: "in_progress", rawInput: { Prompt: "p" } }),
+    update("a1", "tool_call_update", { status: "completed" }),
+    questionCall("c5", [asked("Red or blue?", ["Red", "Blue"])], { status: "pending" }),
+    form("e5", "c5", fields(single("Red or blue?", ["Red", "Blue"]))), reply("e5", { action: "accept" }), ran("c5"), END,
+  ), () => respond(s, p, "answer", { selected: ["Red"] }), { run: "run4" });
+}, listedDialect());
+
+replay("questions-closed", async s => {
+  const p = await s.open(LISTED_VERSION);
+  await turn(s, p, "interrupt", script(
+    questionCall("c1"), form("e1", "c1"), { waitCancel: true }, reply("e1", { action: "cancel" }),
+    update("c1", "tool_call_update", { status: "failed" }), { end: { stopReason: "cancelled" } },
+  ), async () => {
+    await until(() => questionCards(p.records).length === 1, "question card");
+    s.note("interrupt", await p.adapter.interrupt({ run: "run" }));
+  });
+  await turn(s, p, "peerCancel", script(
+    questionCall("c2"), form("e2", "c2"), { sleep: 200 }, send({ method: "$/cancel_request", params: { requestId: "e2" } }),
+    reply("e2", { code: -32800 }), ran("c2"), END,
+  ), undefined, { run: "run2" });
+  await turn(s, p, "promptResult", script(questionCall("c3"), form("e3", "c3"), { sleep: 200 }, END), undefined, { run: "run3" });
+}, listedDialect());
+
+replay("questions-refused", async s => {
+  const p = await s.open(LISTED_VERSION);
+  const five = fields(...[1, 2, 3, 4, 5].map(n => single(`Question ${n}`, ["a", "b"])));
+  const refused = (id: string) => reply(id, { action: "cancel" });
+  await turn(s, p, "refused", script(
+    questionCall("c1"), form("e1", "c1", ABC, { sessionId: "other" }), refused("e1"),
+    questionCall("c2"), form("e2", "c2", ABC, { mode: "url", url: "https://example.invalid/form" }), refused("e2"),
+    questionCall("c3", [asked("Please provide your API key", ["Environment variable", "Later"])]),
+    form("e3", "c3", fields(single("Please provide your API key", ["Environment variable", "Later"]))), refused("e3"),
+    questionCall("c4"), form("e4", "c4", { q1: { type: "number", title: "How many?" }, q1_other: { type: "string" } }), refused("e4"),
+    form("e5", "c4"), refused("e5"), form("e6", "missing"), refused("e6"),
+    questionCall("c5", [1, 2, 3, 4, 5].map(n => asked(`Question ${n}`, ["a", "b"]))), form("e7", "c5", five), refused("e7"),
+    ran("c1"), ran("c2"), ran("c3"), ran("c4"), ran("c5"), END,
+  ));
+  await turn(s, p, "tooMany", script(
+    ...["d1", "d2", "d3", "d4", "d5"].flatMap(id => [questionCall(id), form(`f-${id}`, id)]), refused("f-d5"), { sleep: 200 }, END,
+  ), undefined, { run: "run2" });
+}, listedDialect({ followUps: true }));
+
+// The shipping dialect: no version is listed, so nothing is advertised and no card exists.
+replay("questions-shipping", async s => {
+  const p = await s.open(LISTED_VERSION);
+  const warned = [{ optionId: "allow", name: "Allow", kind: "allow_once", _meta: { warning: "w" } }, ONE_TIME[1]!];
+  await turn(s, p, "pending", script(questionCall("c1"), update("c1", "tool_call_update", { status: "pending" }), END));
+  await turn(s, p, "askedAnyway", script(
+    questionCall("c2"), form("e1", "c2"), reply("e1", { code: -32601 }),
+    permission("p1", "c2"), reply("p1", { outcome: "cancelled" }),
+    questionCall("c3", [asked("Your password?", ["a"])]),
+    toolCall("t1", command()), permission("p2", "t1", warned), reply("p2", { outcome: "cancelled" }), END,
+  ), undefined, { run: "run2" });
+});
+
+replay("questions-follow-up", async s => {
+  const p = await s.open({ discoveredVersion: "1.5.24" });
+  await turn(s, p, "unrelayed", script(
+    questionCall("c1", [asked("Which one?", ["A", "B"]), asked("Which checks?", ["unit", "types"], true)]), END,
+  ));
+}, listedDialect({ followUps: true }));
+
+replay("questions-reopened", async s => {
+  const p = await s.open({ ...LISTED_VERSION, fixture: { version: "1.5.26" } });
+  await turn(s, p, "unrelayed", script(questionCall("c1"), form("e1", "c1"), reply("e1", { code: -32601 }), ran("c1"), END));
+}, listedDialect());
 
 // ── discovery ───────────────────────────────────────────────────────────────
 

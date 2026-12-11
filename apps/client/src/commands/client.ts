@@ -782,6 +782,11 @@ export class CommandClient {
     return this.sendReply(target, { op: "answer", thread, item, request, bind, answer, origin: "user" }, draftThread, text, onPrepared);
   }
 
+  /** `answer` with `decline: true` (§5.2): there is no text to keep as a draft. */
+  declineQuestion(target: string, thread: string, item: string, { request, bind }: RequestBinding): Promise<CommandResult> {
+    return this.sendTo(target, { op: "answer", thread, item, request, bind, answer: {}, origin: "user", decline: true });
+  }
+
   private async sendReply(target: string, body: OutgoingBody & { op: "answer" | "task_send"; thread: string },
     draftThread: string, text: string, onPrepared?: AnswerPrepared): Promise<CommandResult> {
     const journal = this.composerDrafts;

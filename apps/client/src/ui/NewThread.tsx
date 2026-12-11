@@ -12,7 +12,7 @@ import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWor
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
 import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
-import { consentSheet, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
+import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { Bullets, Modal } from "./settings/AccountPage";
 import { threadTarget, type Picker } from "../projects/picker";
@@ -166,7 +166,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (offer && (!offer.offered || profile !== offer.profile)) {
       if (!offer.offered || !machine()) return;
       consent.set({ text, attached, key: consentKey(), profile: offer.profile,
-        sheet: consentSheet(offer.profile, machine()!.name, !scratchNow && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
+        sheet: consentSheet(offer.profile, machine()!.name, !scratchNow && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" },
+          machineRelaysQuestions(machine()!, offer.profile)) });
       return;
     }
     const projectPart = scratchNow ? { projectId: null } : ws.projectFields();

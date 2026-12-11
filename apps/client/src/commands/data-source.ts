@@ -1031,6 +1031,12 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.answer(await this.writer(threadId), threadId, item.item, binding(item), answer);
   }
 
+  async declineQuestion(threadId: string, itemId: string): Promise<void> {
+    const item = await this.question(threadId, itemId);
+    if (item.data.declinable !== true) throw new ProtocolError("invalid_answer", "This question cannot be declined");
+    await this.client.declineQuestion(await this.writer(threadId), threadId, item.item, binding(item));
+  }
+
   async resolveSubtaskThread(threadId: string, itemId: string): Promise<string | undefined> {
     const task = await this.records.record(threadId, itemId);
     if (task?.kind !== "task") return;

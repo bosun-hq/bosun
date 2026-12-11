@@ -68,6 +68,8 @@ export interface RuntimeInventory {
   health: HealthCheck;
   /** Why an installed Antigravity CLI cannot run: an outdated or quarantined reported version. */
   buildState?: "outdated" | "quarantined" | "quarantine_unsaved";
+  /** The writer relays this CLI's questions (§10.5, Questions); absent when it does not. */
+  relaysQuestions?: true;
 }
 
 /** Latest known state of one account's limit window (#116 §6 "account snapshot"). */

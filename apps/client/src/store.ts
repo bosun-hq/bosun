@@ -1,5 +1,5 @@
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
-import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
+import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
 import { runtimeByLabel } from "./data/runtime-registry";
 import { comparePosition } from "./data/types";
@@ -2626,7 +2626,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const profileExplainerView = () => {
     const profile = threadProfile();
     if (!profile) return undefined;
-    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile() });
+    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile(),
+      relaysQuestions: profile.kind === "valid" && machineRelaysQuestions(profileMachine() ?? undefined, profile.profile) });
   };
   const openProfileExplainer = () => {
     const id = selectedId();
@@ -2657,7 +2658,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const id = summary()!.location.machineId;
     return { kind: "ready", confirmation: adoptionConfirmation({
       thread: summary()!.title, machine: machineLabel(id), runtime: runtimeLabel(open.runtime), recorded: open.recorded,
-      queued: queued().length,
+      queued: queued().length, relaysQuestions: machineRelaysQuestions(profileMachine() ?? undefined, offer.profile),
     }) };
   };
   /** Signs the adoption the person confirmed: re-checked against the thread's current verified state, a new command id each press. */
@@ -4280,6 +4281,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           await source.commandActions.answer(id, itemId, payload);
         } else await source.answerQuestion?.(id, itemId, answer);
       }, (i) => i.kind === "question" && i.state === "waiting", questionReadOnly),
+    /** Whether 不回答 can be sent: a decline is a signed command, so only a source with command actions has it. */
+    canDeclineQuestion: () => !!source.commandActions?.declineQuestion,
+    /** False when nothing was signed: the thread is not ready, or the card no longer offers a decline. */
+    declineQuestion: async (itemId: string) => {
+      let sent = false;
+      await withCard(itemId, async (id) => { sent = true; await source.commandActions?.declineQuestion?.(id, itemId); },
+        (i) => i.kind === "question" && i.state === "waiting" && !!i.declinable, questionReadOnly);
+      return sent;
+    },
     reviewPlan: async (itemId: string, decision: { start: true; mode: Mode } | { start: false; feedback: string },
       expectedBinding?: { request: string; bind: string }) => {
       let sent = false;
