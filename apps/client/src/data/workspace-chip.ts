@@ -7,21 +7,23 @@ import { untilText } from "./limitReset";
 import { SCRATCH_LABEL } from "../projects/scratch";
 import type { ThreadSummary } from "./types";
 import { indexedSharers, runningSharers, type SharingIndex } from "./workspace-sharing";
+import { STATE_LABEL } from "./workspace-state";
+import {
+  ARCHIVE_KEEPS_TEXT, ATTACHED_MANAGED_NOTE, ATTACHED_USER_NOTE, ATTACH_LABEL, heldText, MISSING_TEXT, UNREACHABLE_TEXT,
+} from "./attach-workspace";
 
 /** `owned`: the thread's own worktree. `task`: a subtask's worktree (a thread with a parent). `checkout`: the project's
  * registered checkout. `scratch`: a private scratch directory. */
-export type WorkspaceKind = "owned" | "task" | "checkout" | "scratch";
+export type WorkspaceKind = "owned" | "task" | "checkout" | "scratch" | "attached" | "manual";
 export type WorkspaceState = WorkspaceView["state"];
 export type WorkspaceChipAction = "pin" | "unpin" | "clean_now" | "discard";
 export type Tone = "neutral" | "success" | "warning" | "danger" | "info";
 
 export const KIND_LABEL: Record<WorkspaceKind, string> = {
-  owned: "新工作树", task: "子任务工作树", checkout: "主目录", scratch: SCRATCH_LABEL,
+  owned: "新工作树", task: "子任务工作树", checkout: "主目录", scratch: SCRATCH_LABEL, attached: ATTACH_LABEL, manual: "手动工作树",
 };
 
-export const STATE_LABEL: Record<WorkspaceState, string> = {
-  active: "活跃", kept: "保留", eligible: "可清理", cleaned: "已清理",
-};
+export { STATE_LABEL };
 
 export const STATE_TONE: Record<WorkspaceState, Tone> = {
   active: "success", kept: "warning", eligible: "info", cleaned: "neutral",
@@ -76,11 +78,22 @@ export type WorkspaceChip = {
   sharers: number;
   running: number;
   actions: WorkspaceChipAction[];
+  /** What attaching means for this directory: for an attached thread, or the owner of a held workspace. */
+  note?: string;
+  /** An attached thread's managed worktree belongs to this thread. */
+  ownerTitle?: string;
+  /** The committed threads attached to this thread's own workspace. */
+  attachedThreads?: readonly string[];
+  /** The attached worktree is proven gone: nothing more can be sent. */
+  missing?: true;
 };
 
-type ChipSummary = Pick<ThreadSummary, "location" | "workspace" | "parentThreadId">;
+type ChipSummary = Pick<ThreadSummary, "location" | "workspace" | "attachment" | "parentThreadId">;
+/** What an attached thread's chip reads from elsewhere: the owner this device knows, and whether the writer last refused. */
+export type AttachedContext = { owner?: Pick<ThreadSummary, "title" | "workspace"> | undefined; unreachable?: boolean };
 
 export function workspaceKind(summary: ChipSummary): WorkspaceKind | null {
+  if (summary.attachment) return summary.attachment.source === "managed" ? "attached" : "manual";
   if (summary.workspace) return summary.parentThreadId ? "task" : "owned";
   if (summary.location.scratch) return "scratch";
   if (summary.location.projectId) return "checkout";
@@ -96,9 +109,11 @@ export function workspaceActions(item: WorkspaceView | undefined, now = Date.now
 }
 
 /** The chip of a thread, or null for a thread that works in no known directory (imported history, an unknown project). */
-export function workspaceChip(summary: ChipSummary, sharers: readonly Pick<ThreadSummary, "badge">[] = [], now = Date.now()): WorkspaceChip | null {
+export function workspaceChip(summary: ChipSummary, sharers: readonly Pick<ThreadSummary, "badge">[] = [], now = Date.now(),
+  context: AttachedContext = {}): WorkspaceChip | null {
   const kind = workspaceKind(summary);
   if (!kind) return null;
+  if (summary.attachment) return attachedChip(summary.attachment, kind, sharers, context);
   const item = summary.workspace;
   const branch = kind === "scratch" ? "" : item?.branch ?? summary.location.branch;
   const kindLabel = KIND_LABEL[kind];
@@ -110,6 +125,12 @@ export function workspaceChip(summary: ChipSummary, sharers: readonly Pick<Threa
     sharers: shared.length, running: runningSharers(shared).length, actions: workspaceActions(item, now),
   };
   if (!item) return chip;
+  if (item.held) {
+    // §5.11: nothing removes a held workspace, so only pinning stays.
+    chip.actions = chip.actions.filter(action => action === "pin" || action === "unpin");
+    chip.note = `${heldText(item.attached)}。${ARCHIVE_KEEPS_TEXT}`;
+    if (item.attached) chip.attachedThreads = item.attached;
+  }
   chip.workspace = item.id;
   chip.state = item.state;
   chip.stateLabel = STATE_LABEL[item.state];
@@ -123,6 +144,29 @@ export function workspaceChip(summary: ChipSummary, sharers: readonly Pick<Threa
     chip.discard = { bind: item.discardBind, head: short(item.head), modified: item.statusSummary.modified,
       untracked: item.statusSummary.untracked, expiresAt: item.discardExpiresAt, expired: item.discardExpiresAt <= now };
   }
+  return chip;
+}
+
+/**
+ * A thread attached to a worktree it does not own. A managed one shows its owner's pin and size, with pin and unpin sent for
+ * the owner's workspace; it is never cleaned or discarded from here. A user-made one has no actions.
+ */
+function attachedChip(attachment: NonNullable<ChipSummary["attachment"]>, kind: WorkspaceKind,
+  sharers: readonly Pick<ThreadSummary, "badge">[], { owner, unreachable }: AttachedContext): WorkspaceChip {
+  const branch = attachment.branch?.replace("refs/heads/", "") ?? "游离";
+  const item = attachment.source === "managed" && owner?.workspace?.id === attachment.workspace ? owner.workspace : undefined;
+  const missing = attachment.state === "missing";
+  const chip: WorkspaceChip = {
+    kind, kindLabel: KIND_LABEL[kind], branch, text: `${branch} · ${KIND_LABEL[kind]}`,
+    pinned: item?.pinned ?? false, cleanAt: null, blockers: [], sharers: sharers.length, running: runningSharers(sharers).length,
+    actions: missing || !item || item.state === "cleaned" ? [] : [item.pinned ? "unpin" : "pin"],
+    note: attachment.source === "managed" ? ATTACHED_MANAGED_NOTE : ATTACHED_USER_NOTE,
+    ...(attachment.source === "managed" && owner && { ownerTitle: owner.title }),
+    ...(item && { workspace: item.id }),
+    ...(item?.bytes !== undefined && { bytes: item.bytes, size: formatBytes(item.bytes) }),
+  };
+  if (missing) Object.assign(chip, { missing: true, stateLabel: MISSING_TEXT, stateTone: "danger" });
+  else if (unreachable) Object.assign(chip, { stateLabel: UNREACHABLE_TEXT, stateTone: "warning" });
   return chip;
 }
 

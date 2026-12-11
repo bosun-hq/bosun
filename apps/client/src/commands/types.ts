@@ -1,16 +1,18 @@
 import type { MachineRemovalResult } from "../enrollment/device-removal";
 import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
-import type { MachineTaskPolicyPatch, PermissionCommand, ProfileId, PermissionMode, PermissionResult, Delivery, McpAuthResult, RuntimeBillingMode, RuntimeBillingRuntime, TerminalPolicyMode, WorkspaceCleanupAfter, WorkspaceAction, WorkspaceSelection } from "@bosun/protocol";
+import type { MachineTaskPolicyPatch, PermissionCommand, ProfileId, PermissionMode, PermissionResult, Delivery, McpAuthResult, RuntimeBillingMode, RuntimeBillingRuntime, TerminalPolicyMode, WorkspaceCleanupAfter, WorkspaceAction, WorkspaceAttachSelection, WorkspaceSelection } from "@bosun/protocol";
 import type { ScratchSource } from "../data/scratch";
 import type { DiffAttempt, LiveDiffReply, ReviewableChange } from "../data/live-diff-notes";
 import type { SecretDecision, SecretRequestBinding } from "../data/types";
+import type { ProjectWorkspaces } from "@bosun/protocol";
 
 export type RuntimeMode = PermissionMode | "auto";
 export type PlanApprovalMode = RuntimeMode | PermissionMode | "approval-required";
 
 export type ThreadProject =
-  | ({ projectId: string } & WorkspaceSelection)
-  | { projectId: null; workspace?: never; base?: never };
+  /** `"attach"` names an existing worktree: only on a machine that advertises `workspaceAttach`. */
+  | ({ projectId: string } & (WorkspaceSelection | WorkspaceAttachSelection))
+  | { projectId: null; workspace?: never; base?: never; worktree?: never };
 
 export type NewThread = {
   machineId: string;
@@ -88,6 +90,8 @@ export interface CommandActions {
   setMachineTaskPolicy?(machineId: string, patch: MachineTaskPolicyPatch, ifRevision: number): Promise<void>;
   workspaceCleanupSettings?(machineId: string, after: WorkspaceCleanupAfter): Promise<void>;
   workspaceAction?(machineId: string, action: WorkspaceAction): Promise<void>;
+  /** Lists a registered project's worktrees, branches and recent commits (§5.11 "Listing"). */
+  projectWorkspaces?(machineId: string, projectId: string): Promise<ProjectWorkspaces>;
   startProjectThread?(input: NewThread, text: string, onQueued?: () => void,
     onPrepared?: (prepared: ProjectThreadPrepared) => void, attachments?: MessageInput["attachments"],
     descriptor?: NewThreadDescriptor): Promise<ProjectThreadResult>;

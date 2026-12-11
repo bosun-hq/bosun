@@ -1,6 +1,7 @@
 // Internal daemon filesystem API. Paths are relative to a canonical root supplied by local
 // project authorization. No request or response from this module is a protocol message.
 import { close, read } from "node:fs";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import { ProjectFileError, type FileJob, type FileJobResult, type FilePreview, type OpenFile, type ProjectTree } from "./types.ts";
 
 export { ProjectFileError, type FilePreview, type ProjectTree, type TreeEntry } from "./types.ts";
@@ -30,14 +31,14 @@ async function run(job: FileJob): Promise<Exclude<FileJobResult, { error: unknow
   }
 }
 
-export async function listProjectTree(root: string, path = ""): Promise<ProjectTree> {
-  const result = await run({ operation: "tree", root, path });
+export async function listProjectTree(root: string, path = "", identity?: DirectoryIdentity): Promise<ProjectTree> {
+  const result = await run({ operation: "tree", root, path, ...(identity && { identity }) });
   if (!("tree" in result)) throw new ProjectFileError("unavailable");
   return result.tree;
 }
 
-async function openFile(root: string, path: string): Promise<OpenFile> {
-  const result = await run({ operation: "open", root, path });
+async function openFile(root: string, path: string, identity?: DirectoryIdentity): Promise<OpenFile> {
+  const result = await run({ operation: "open", root, path, ...(identity && { identity }) });
   if (!("file" in result)) throw new ProjectFileError("unavailable");
   return result.file;
 }
@@ -62,8 +63,8 @@ async function readUpTo(fd: number, buffer: Uint8Array): Promise<Uint8Array> {
   return buffer.subarray(0, used);
 }
 
-export async function readProjectFile(root: string, path: string): Promise<FilePreview> {
-  const { fd } = await openFile(root, path);
+export async function readProjectFile(root: string, path: string, identity?: DirectoryIdentity): Promise<FilePreview> {
+  const { fd } = await openFile(root, path, identity);
   try {
     const bytes = await readUpTo(fd, new Uint8Array(TEXT_LIMIT + 1));
     const truncated = bytes.length > TEXT_LIMIT;
@@ -84,8 +85,8 @@ export async function readProjectFile(root: string, path: string): Promise<FileP
 }
 
 /** Yields raw byte chunks. A failure or early close invalidates a partial result. */
-export async function* readProjectBlob(root: string, path: string): AsyncGenerator<Uint8Array> {
-  const { fd, size } = await openFile(root, path);
+export async function* readProjectBlob(root: string, path: string, identity?: DirectoryIdentity): AsyncGenerator<Uint8Array> {
+  const { fd, size } = await openFile(root, path, identity);
   try {
     if (size > BLOB_LIMIT) throw new ProjectFileError("too_large");
     let offset = 0;

@@ -110,6 +110,8 @@ export type PreparedThread = Omit<ThreadInfo, "nativeThread"> & {
   continuation?: PreparedContinuation;
   /** A thread fork's sealed prepared state (`PreparedFork`). */
   fork?: { sealed: string };
+  /** The thread attaches this worktree: the id as sent, and the creation intent a replay must repeat (§5.11). */
+  attach?: { worktree: string; request: string };
 };
 
 export interface Uplink {

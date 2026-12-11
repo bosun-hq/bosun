@@ -13,14 +13,14 @@ import {
 import { defaultNewId } from "../adapters/types.ts";
 import type { DaemonStore } from "../store.ts";
 import type { ThreadWriter } from "../writer.ts";
-import { ArtifactError, packArtifact } from "./pack.ts";
+import { ArtifactError, packArtifact, type AllowedRoot } from "./pack.ts";
 
 export interface ArtifactThreadContext {
   thread: string;
   readOnly: boolean;
   imported?: boolean;
   archived: boolean;
-  allowedRoots: readonly string[];
+  allowedRoots: readonly AllowedRoot[];
   activeRunId?: string | null;
   writer: ThreadWriter;
 }

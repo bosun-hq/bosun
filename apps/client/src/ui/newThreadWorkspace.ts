@@ -6,7 +6,9 @@
 //   the dirty-checkout rule. A remembered 临时对话 is shown as chosen while the picker still names the project, so the
 //   other segments return to it.
 // - What is remembered is written when a thread is created, never on a toggle.
-import { effect, signal, untracked } from "nsh";
+import { effect, lifecycle, signal, untracked } from "nsh";
+import { attachLine, attachRows, baseMenu } from "../data/attach-workspace";
+import { ago } from "../data/pr-panel";
 import {
   choiceOffered, defaultWorkspaceChoice, workspaceCaps, workspaceField, workspaceOptions, type NewThreadWorkspaceChoice,
 } from "../data/new-thread-workspace";
@@ -39,6 +41,55 @@ export function createWorkspaceChoice(store: Store, picker: () => Picker | undef
   };
   const override = () => { const chosen = project(); return chosen ? overrides()[projectKey(chosen)] : undefined; };
 
+  // §5.11 "Listing": asked when a project is chosen on a machine that attaches, and again on focus.
+  const picked = signal<Record<string, string>>({});
+  const bases = signal<Record<string, string | null>>({});
+  const listingEntry = () => {
+    const target = returnProject();
+    return target && caps().attach ? store.projectListings.get(target.machineId, target.id) : undefined;
+  };
+  const refresh = (force = false) => {
+    const target = untracked(returnProject);
+    if (target && untracked(caps).attach) untracked(() => void store.projectListings.request(target.machineId, target.id, force));
+  };
+  effect(() => { const target = project(); if (target && caps().attach) refresh(); });
+  effect(() => { if (lifecycle() === "active") refresh(true); });
+  const known = (id: string) => store.threads().some(thread => thread.id === id);
+  const lookup = {
+    title: (id: string) => store.threads().find(thread => thread.id === id)?.title,
+    running: (id: string) => store.threads().some(thread => thread.id === id && (thread.badge === "running" || thread.badge === "waiting_approval")),
+  };
+  const rows = () => { const listing = listingEntry()?.listing; return listing ? attachRows(listing, lookup, at => ago(at, Date.now())) : []; };
+  /** The chosen worktree, while the listing still names it attachable. */
+  const worktree = () => {
+    const target = returnProject();
+    const id = target ? picked()[projectKey(target)] : undefined;
+    return listingEntry()?.listing?.worktrees.find(row => row.worktree === id && !row.blocked);
+  };
+  /** The base menu of a new worktree; undefined until the listing answers, and then `base` is omitted. */
+  const base = () => {
+    const listing = listingEntry()?.listing;
+    const target = returnProject();
+    if (!listing || !target) return undefined;
+    const chosen = bases()[projectKey(target)];
+    return baseMenu(listing, chosen === undefined ? store.baseChoices.get(target.machineId, target.id) : chosen);
+  };
+
+  // 新建线程 in a given project: chosen once the picker lists it.
+  effect(() => {
+    const wanted = store.newThreadRequest();
+    const p = picker();
+    const target = wanted && p?.projects().find(row => row.machineId === wanted.machineId && row.id === wanted.projectId);
+    if (!wanted || !p || !target) return;
+    untracked(() => {
+      store.newThreadRequest.set(null);
+      p.choose({ kind: "project", project: target });
+      if (!wanted.attach) return;
+      overrides.update(all => ({ ...all, [projectKey(target)]: "attach" }));
+      refresh();
+    });
+  });
+
   /** The choice in force; null while nothing is chosen. */
   const current = (): NewThreadWorkspaceChoice | null => {
     if (none()) return "scratch";
@@ -50,6 +101,7 @@ export function createWorkspaceChoice(store: Store, picker: () => Picker | undef
 
   /** Moves to a segment. 临时对话 needs a machine that advertises it; 新工作树 one that has worktrees. */
   const set = (next: NewThreadWorkspaceChoice) => {
+    if (next === "attach") refresh();
     const p = picker();
     const target = returnProject();
     if (!p || !choiceOffered(next, caps())) return;
@@ -76,16 +128,41 @@ export function createWorkspaceChoice(store: Store, picker: () => Picker | undef
     dirtyDefault: () => !!project() && current() === "worktree" && !override() && fallback()?.reason === "dirty",
     sharers,
     running: () => runningSharers(sharers()),
-    /** The thread_create project fields; null for 临时对话, which is `projectId: null`. */
+    /** The thread_create project fields; null for 临时对话, which is `projectId: null`, and while 已有工作树 has none chosen. */
     projectFields: () => {
       const chosen = project();
       if (scratch() || !chosen) return null;
-      return { projectId: chosen.id, ...workspaceField(current()!, caps()) };
+      const selection = current()!;
+      const fields = workspaceField(selection, caps(), {
+        ...(worktree() && { worktree: worktree()!.worktree }), base: selection === "worktree" ? base()?.selected ?? null : null,
+      });
+      return fields && { projectId: chosen.id, ...fields };
     },
-    /** Remembers what was created, for the project it was created from. */
+    /** Remembers what was created, for the project it was created from. 已有工作树 names one worktree and is not remembered. */
     remember: (choice: NewThreadWorkspaceChoice) => {
       const target = returnProject();
-      if (target) store.workspaceChoices.remember(target.machineId, target.id, choice);
+      if (!target) return;
+      if (choice !== "attach") store.workspaceChoices.remember(target.machineId, target.id, choice);
+      const menu = base();
+      if (choice === "worktree" && menu) store.baseChoices.remember(target.machineId, target.id, menu.selected);
+    },
+    /** Whether the choice can be sent: 已有工作树 needs a worktree. */
+    complete: () => current() !== "attach" || !!worktree(),
+    listing: listingEntry,
+    recheck: () => refresh(true),
+    rows,
+    worktree,
+    pick: (id: string) => {
+      const target = returnProject();
+      if (target) picked.update(all => ({ ...all, [projectKey(target)]: id }));
+    },
+    /** `已有工作树 · <branch> · N 个线程在用`. */
+    line: () => { const row = worktree(); return row ? attachLine(row, known) : null; },
+    pickedRunning: () => !!rows().find(row => row.id === worktree()?.worktree)?.running,
+    base,
+    pickBase: (value: string | null) => {
+      const target = returnProject();
+      if (target) bases.update(all => ({ ...all, [projectKey(target)]: value }));
     },
   };
 }

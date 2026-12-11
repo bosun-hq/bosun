@@ -72,7 +72,7 @@ export function createNewThreadSession(env: MobileEnv) {
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   /** Where the thread goes can be sent: a project, or 临时对话 on a machine that advertises it. */
   const placed = () => !!chosen() || scratchPlaced();
-  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && hasPayload() && !uploadsBlocked();
+  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && hasPayload() && !uploadsBlocked() && workspace.complete();
 
   /** The DSH consent shown before a creation is signed with the profile, and what it was opened for: a change closes it. */
   const consent = signal<{ key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);

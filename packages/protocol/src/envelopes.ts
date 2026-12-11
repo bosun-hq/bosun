@@ -2,6 +2,7 @@ import { parsePrCheckoutReply, type PrCheckoutResult } from "./pr-checkout.ts";
 import type { GitHubPreview } from "./github-preview.ts";
 import { parseMcpAuthResult, type McpAuthResult } from "./mcp.ts";
 import { parseScratchDirectories, type ScratchDirectory } from "./scratch.ts";
+import { readProjectWorkspaces, type ProjectWorkspaces } from "./workspace.ts";
 import { readCodexResetCreditDetailsResult, type CodexResetCreditDetails } from "./runtime-quota.ts";
 // Envelope size budget (§2), ids derived from authenticated commands (§5.1) and command results (§5.5).
 // Contract: #113. Command and frame envelopes themselves are built and opened by @bosun/identity (`buildCommand`,
@@ -111,6 +112,7 @@ export interface CommandResultBody extends Partial<TaskPolicyResultFields> {
   githubPreview?: GitHubPreview;
   prCheckout?: PrCheckoutResult;
   retryAt?: number;
+  projectWorkspaces?: ProjectWorkspaces;
 }
 
 export function parseCommandResult(body: Record<string, unknown>): CommandResultBody {
@@ -151,6 +153,14 @@ export function parseCommandResult(body: Record<string, unknown>): CommandResult
       return fail("result scratchDirectories");
     }
     out.scratchDirectories = parseScratchDirectories(body.scratchDirectories);
+  }
+  if (body.projectWorkspaces !== undefined) {
+    const listing = readProjectWorkspaces(body.projectWorkspaces);
+    if (!listing || outcome !== "accepted" || out.disposition !== "applied" ||
+        Object.keys(body).some(key => !["op", "replyTo", "outcome", "disposition", "at", "projectWorkspaces", "ckpt"].includes(key))) {
+      return fail("result projectWorkspaces");
+    }
+    out.projectWorkspaces = listing;
   }
   if (Object.hasOwn(body, "machineStatus")) {
     if (outcome !== "accepted" || out.disposition !== "applied" || !Number.isSafeInteger(body.at) ||

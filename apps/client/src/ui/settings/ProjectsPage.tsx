@@ -24,6 +24,7 @@ const delayLabels: Record<WorkspaceCleanupAfter, string> = {
 const delayOptions = WORKSPACE_CLEANUP_DELAYS.map(value => ({ value, label: delayLabels[value] }));
 
 import { formatBytes } from "../../data/workspace-chip";
+import { AttachedWorkspaceList } from "./AttachedWorkspaceList";
 export { formatBytes };
 
 type MenuItem = { id: string; label: string; run: () => void; danger?: boolean };
@@ -226,7 +227,10 @@ export function ProjectsPage(props: { store: Store; addProject?: () => void; ope
       <Section title="工作区清理">
         <Each of={hosts()}>{(machine) => <>
           <WorkspaceRow store={props.store} machine={machine()} last={false} failed={failure.set} />
-          <WorkspaceList store={props.store} machine={machine()} openThread={props.openThread} />
+          <If when={machine().workspaceAttach && props.store.source.commandActions?.projectWorkspaces}
+            else={<WorkspaceList store={props.store} machine={machine()} openThread={props.openThread} />}>
+            <AttachedWorkspaceList store={props.store} machine={machine()} projects={() => projects() ?? []} openThread={props.openThread} />
+          </If>
         </>}</Each>
         <If when={failure()}><Text testID="settings-workspace-error" class="px-1 pt-2 text-sm text-danger">{failure()}</Text></If>
       </Section>

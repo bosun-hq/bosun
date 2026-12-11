@@ -34,6 +34,8 @@ import { importProjectChange, nativeImportGroup, projectedContinuation, projecte
 import { projectedFork } from "./thread-fork";
 import { nativeRelationships, relationshipHeader, taskRelationship } from "./threadRelationships";
 import type { AllowScope, ApprovalItem, ApprovalState, PlanItem, PlanReviewItem, QueuedMessage, Runtime, SubtaskBreaker, SubtaskItem, SubtaskQueue, SubtaskState, ThreadSummary, TimelineItem, WaitingKind, WorkLogActivity } from "./types";
+import { WORKSPACE_ATTACHMENT_ITEM } from "@bosun/protocol";
+import type { ThreadAttachment } from "./types";
 
 export const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -519,7 +521,7 @@ function projectedItem(body: RecordBody, context?: RecordWriterContext): Timelin
     // Progress is projected separately for the composer.
     case "run_progress": return;
     // Token counts feed the usage pages (BOS-701); they are not conversation.
-    case "usage": case "ref": case "thread": case "snapshot": case "task_request": return;
+    case "usage": case "ref": case "thread": case "snapshot": case "task_request": case "workspace_attachment": return;
     default: return generic(body);
   }
 }
@@ -581,6 +583,8 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const data = header?.data ?? {};
   const workspace = items.findLast(row => row.kind === "workspace" &&
     row.data.owner === writer && row.data.id === id)?.data as WorkspaceView | undefined;
+  const attachment = items.findLast(row => row.kind === "workspace_attachment" && row.item === WORKSPACE_ATTACHMENT_ITEM)
+    ?.data as ThreadAttachment | undefined;
   const project = object(data.project);
   const provenance = projectedImport(header, false, writer);
   // What a subagent said is not the thread's conversation: no count, no title, no preview.
@@ -646,7 +650,8 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const prompted = namedByPrompt({ title: text(data.title), firstPrompt, id });
   return {
     ...provenance, ...projectedContinuation(canonical, id, writer), ...projectedFork(canonical, id, writer),
-    ...(workspace && { workspace }), ...(usagePause && { usagePause }), ...(writerSettings && { writerSettings }),
+    ...(workspace && { workspace }), ...(attachment && { attachment }), ...(usagePause && { usagePause }),
+    ...(writerSettings && { writerSettings }),
     ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&
       { runtimeEpoch: data.runtimeEpoch }),
@@ -655,9 +660,11 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
       (nativeImportGroup(provenance.imported)?.kind === "candidate" ? "发现的项目" : scratchLabel(data)),
       ...(isScratchHeader(data) && { scratch: true as const }),
       ...(isProjectId(regrouped) ? { projectId: regrouped } : isProjectId(project.id) ? { projectId: project.id } : {}),
-      path: text(project.path), model: text(data.model), branch: workspace?.branch ?? text(project.branch),
+      path: text(project.path), model: text(data.model),
+      branch: workspace?.branch ?? attachment?.branch?.replace("refs/heads/", "") ?? text(project.branch),
       mode: modeName ?? "只读", ...(permissionMode && { permissionMode }) },
-    updatedAt: items.reduce((time, r) => r.kind === "workspace" ? time : Math.max(time, r.ts), provenance.imported?.data.importedFrom.updatedAt ?? 0),
+    updatedAt: items.reduce((time, r) => r.kind === "workspace" || r.kind === "workspace_attachment" ? time : Math.max(time, r.ts),
+      provenance.imported?.data.importedFrom.updatedAt ?? 0),
     badge: waiting.length ? "waiting_approval" : running ? "running" : null,
     messageCount: messages.length, waiting, subtasks,
     ...(lineage && { relationshipHeader: lineage }), childRelationships,

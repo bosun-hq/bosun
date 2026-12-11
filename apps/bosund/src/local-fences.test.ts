@@ -78,7 +78,8 @@ const queuedRetry: ParentAttempt = {
 // ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
 
 test("the production registry holds one name per feature", () => {
-  expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["runtime_submission_open", "retry_exact_base", "thread_fork_prepared", "thread_fork_seed"]);
+  expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["runtime_submission_open", "retry_exact_base", "thread_fork_prepared", "thread_fork_seed",
+    "worktree_attach"]);
 });
 
 test("an empty registry adds no SQL, no guard and no name to any commit", () => {

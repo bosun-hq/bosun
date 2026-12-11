@@ -56,6 +56,8 @@ export type Machine = {
   runtimes?: RuntimeSummary[] | null;
   usage?: UsageSummary;
   worktreeWorkspace?: true;
+  /** §11.5 `workspaceAttach: true` (with `worktreeWorkspace: true`): the machine lists its worktrees and attaches threads. */
+  workspaceAttach?: true;
   workspaceCleanup?: WorkspaceCleanup;
   clientTaskSend?: true;
   /** §8.8 `taskOrchestrationV1: true` in the signed inventory of this machine: as a thread's writer it serves the client forms of
@@ -96,6 +98,10 @@ export type Machine = {
   runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   /** The writer's daemon-instance ID from discovery. Omission means the terminal is unavailable. */
   terminalInstance?: string;
+};
+
+export type ThreadAttachment = {
+  workspace: string; source: "managed" | "linked"; owner?: string; branch: string | null; state: "attached" | "missing";
 };
 
 /** Where a thread runs: shown in the composer's location pill. */
@@ -154,6 +160,8 @@ export type ThreadSummary = {
   executionProfile?: Exclude<ThreadProfile, { kind: "none" }>;
   usagePause?: ThreadLimit;
   workspace?: WorkspaceView;
+  /** The worktree this thread is attached to and does not own, from its signed `workspace_attachment` item. */
+  attachment?: ThreadAttachment;
   /** Missing on headers created before the first runtime switch. */
   runtimeEpoch?: number;
   /** The runtime, model and effort in force along the thread's records (data/run-labels.ts), by where an item first appeared:

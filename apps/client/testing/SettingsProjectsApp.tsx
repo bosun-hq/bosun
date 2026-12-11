@@ -9,7 +9,7 @@ import { createStore } from "../src/store";
 import { SettingsPage, type SettingsSection } from "../src/ui/settings/SettingsPage";
 
 // Synthetic fixtures. `host.params`: `page`, `empty`, `noadd`, `noops` (no signed commands), `noreports`,
-// `noimport` (a source that cannot read T3 reports).
+// `noimport` (a source that cannot read T3 reports). `attach` (with `workspaces`): Fixture Mini lists its worktrees (`workspaceAttach`).
 const machines: Machine[] = [
   { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", worktreeWorkspace: true, workspaceCleanup: { after: "2h", bytes: 5 * 1024 * 1024 } },
   { id: "book", name: "Fixture MacBook Pro", online: false, lastSeen: "" },
@@ -46,9 +46,24 @@ mount(() => {
     createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,
     answer: unavailable, provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
     async workspaceCleanupSettings(machine, after) { record(`settings ${machine} ${after}`); },
+    async projectWorkspaces(_machine, project) {
+      const head = "a".repeat(40);
+      const row = { branch: "refs/heads/bosun/t-pay", head, dirty: false, locked: false, threads: [], threadCount: 0, lastUsedAt: null };
+      return {
+        checkout: { branch: "refs/heads/main", head, dirty: false, threads: [], threadCount: 0 },
+        worktrees: project !== "prj_mini" ? [] : [
+          { ...row, worktree: "t-pay", source: "managed", owner: "t-pay", state: "kept", pinned: false, attachedCount: 2 },
+          { ...row, worktree: `wtl_${"a".repeat(26)}`, source: "linked", branch: "refs/heads/by-hand", attachedCount: 0, blocked: "identity" },
+        ],
+        branches: [], commits: [],
+        retained: project !== "prj_mini" ? [] : [{ worktree: "t-gone", owner: "t-gone", branch: "refs/heads/bosun/t-gone", attachedCount: 1 }],
+        truncated: { worktrees: false, branches: false, commits: false, retained: false },
+      };
+    },
     async workspaceAction(machine, action) { record(`action ${machine} ${action.action}${"workspace" in action && action.workspace ? ` ${action.workspace}` : ""}`); },
   };
   const fake = new FakeDataSource();
+  const shown = host.params.attach ? machines.map(m => m.id === "mini" ? { ...m, workspaceAttach: true as const } : m) : machines;
   // `workspaces=1`: three synced threads on Fixture Mini own worktrees (one cleaned, one archived) and one works in the checkout,
   // for the 工作区列表 under the cleanup row.
   if (host.params.workspaces) {
@@ -88,9 +103,9 @@ mount(() => {
   };
   const source: DataSource = Object.assign(fake, {
     ...(nativeHistoryConsent && { nativeHistoryConsent }),
-    projectSource, machines: async () => withCapability(host.params.native ? machines.map(m => m.id === "mini"
+    projectSource, machines: async () => withCapability(host.params.native ? shown.map(m => m.id === "mini"
       ? { ...m, nativeImport: { at: 1, groups: [{ project: null, sessions: 3 }, { project: "prj_mini", sessions: 12 }, { project: "prj_gone", sessions: 1 }], overflow: 0, candidateMatched: 2, skipped: 4, errors: 1 } }
-      : m) : machines), connection: () => "connected" as const,
+      : m) : shown), connection: () => "connected" as const,
     ...(host.params.noops ? {} : { commandActions }),
   });
   if (host.params.remove) {

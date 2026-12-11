@@ -87,7 +87,7 @@ function listTree(root: number, parts: string[]): ProjectTree {
   return { entries: start.children, truncated };
 }
 
-function run({ root, path, operation }: FileJob): FileJobResult {
+function run({ root, path, operation, identity }: FileJob): FileJobResult {
   let rootFd: number | undefined;
   let fileFd: number | undefined;
   try {
@@ -97,7 +97,7 @@ function run({ root, path, operation }: FileJob): FileJobResult {
     if (path.split("/").some(deniedProjectComponent) || !isAbsolute(root) || resolve(root) !== root || root.includes("\0")) {
       throw new ProjectFileError("denied");
     }
-    rootFd = openProjectRoot(root);
+    rootFd = openProjectRoot(root, identity);
     const parts = canonicalParts(root, path);
     if (parts.some(deniedProjectComponent)) throw new ProjectFileError("denied");
     if (operation === "tree") return { tree: listTree(rootFd, parts) };

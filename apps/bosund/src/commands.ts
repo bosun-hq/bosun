@@ -7,7 +7,7 @@ import { isBlobId, isStorageId } from "@bosun/crypto";
 import {
   normalizePermissionMode, parseArtifactDeleteCommand, parseArtifactReplyCommand, parseLimitResume, parseSendNotAfter,
   parseWorkspaceSelection, ProtocolError, FORK_SEED_ATTEMPT, isProfileId, type ForkSeedChoice, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
-  type WorkspaceSelection,
+  type WorkspaceAttachSelection, type WorkspaceSelection,
 } from "@bosun/protocol";
 import type { ApprovalChoice, ApprovalScope, AttachmentMeta, BosunMode, QuestionAnswer } from "./adapters/types.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
@@ -18,7 +18,7 @@ export type CommandBody =
   | ArtifactDeleteCommand
   | { op: "session_restart"; thread: string }
   /** Client-signed creation on a registered project or in the writer's private scratch directory. */
-  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & WorkspaceSelection)
+  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & (WorkspaceSelection | WorkspaceAttachSelection))
   | { op: "thread_continue_import"; thread: string; nonce: string; project: string; sourceThread: string; method: "native" | "context" }
   | ThreadForkCommand
   | { op: "thread_fork_seed_settle"; thread: string; item: string; attempt: string; choice: ForkSeedChoice }
@@ -198,7 +198,7 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
       return {
         op: "thread_create", thread, nonce: nonce(body, "nonce"), project: scratch ? null : id(body, "project"), runtime: id(body, "runtime"),
         mode: optional(body, "mode", mode) ?? "approval_required", ...(profile !== undefined && { profile }), ...(model !== undefined && { model }),
-        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body),
+        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body, { attach: true }),
       };
     }
     case "thread_runtime_switch": {
@@ -231,7 +231,7 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
       }
       if (profile !== undefined && !isProfileId(profile)) throw new CommandError("invalid");
       let workspace: WorkspaceSelection;
-      try { workspace = parseWorkspaceSelection(body); }
+      try { workspace = parseWorkspaceSelection(body, { attach: false }); }
       catch (err) { throw new CommandError(err instanceof ProtocolError ? err.code : "invalid"); }
       return { op: "thread_fork", thread, nonce: nonce(body, "nonce"), sourceThread: id(body, "sourceThread"), item: id(body, "item"),
         expectedRuntimeEpoch, method, mode: mode(body, "mode"), ...(profile !== undefined && { profile }),

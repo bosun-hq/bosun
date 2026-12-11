@@ -13,6 +13,7 @@ import { canonicalBytes, sealBox } from "@bosun/crypto";
 import { isDeviceId, newThread, threadIdOf, type DeviceList, type openCommand } from "@bosun/identity";
 import { b64u, CAPTURE_REF, fromB64u, isPolicyRevision, isPrDiffTarget, isSpawnDigest, isTerminalPolicyMode, MAX_TERMINAL_POLICY_TTL_MS, MCP_CLIENT_OPS, ProtocolError, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, userMessageItemId, type CommandEnvelope, type LimitResume, type McpAuthResult, type PrDiffTarget, type TaskDecisionBinding, type TaskPolicyRule, type TerminalPolicyMode, type TimelineSelection } from "@bosun/protocol";
 import { parseArtifactDeleteCommand, parseArtifactReplyCommand, parseWorkspaceCommand, type WorkspaceAction, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { parseProjectWorkspacesCommand, type ProjectWorkspaces } from "@bosun/protocol";
 import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
 import { scratchListBody, scratchRemoveBody, scratchRemoveFailure, type ScratchDirectory, type ScratchRemoveOutcome } from "../data/scratch";
 import { projectRemoveBody, projectRemoveFailure, PROJECT_REMOVE, type RemoveProjectOutcome } from "../data/project-removal";
@@ -223,6 +224,14 @@ export class CommandClient {
 
   async workspaceAction(target: string, action: WorkspaceAction): Promise<void> {
     await this.sendTo(target, parseWorkspaceCommand({ ...action, op: "workspace_action" }));
+  }
+
+  /** §5.11 `project_workspaces`: what a new thread on the project can attach to, and what a worktree can start from. */
+  async projectWorkspaces(target: string, projectId: string): Promise<ProjectWorkspaces> {
+    const body = parseProjectWorkspacesCommand({ op: "project_workspaces", project: projectId });
+    const result = await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
+    if (!result.projectWorkspaces) throw new ProtocolError("invalid", "Missing workspace listing");
+    return result.projectWorkspaces;
   }
 
   /** §5.2.2 `scratch_list`: the writer's private scratch allocations. Short wait: the person is looking at the page. */

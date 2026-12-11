@@ -373,7 +373,8 @@ test("every person-blocking record kind has a live surface", async () => {
     approval_request: "decision", question: "decision", secret_request: "decision", plan_review: "decision",
     plan: "timeline", subagent: "timeline", task: "delegation", notice: "timeline", error: "timeline",
     compaction: "timeline", usage: "state", ref: "state", snapshot: "state", limit: "composer",
-    task_request: "inbox", task_output: "delegation", workspace: "state", run_progress: "state", artifact: "timeline",
+    task_request: "inbox", task_output: "delegation", workspace: "state", workspace_attachment: "state",
+    run_progress: "state", artifact: "timeline",
   } as const satisfies Record<ItemKind, string>;
   expect(Object.keys(surface).sort()).toEqual([...ITEM_KINDS].sort());
   expect(Object.entries(surface).filter(([, route]) => route === "decision").map(([kind]) => kind).sort())
@@ -413,6 +414,16 @@ test("every person-blocking record kind has a live surface", async () => {
   expect(items.get("itm_mcp")).toMatchObject({ kind: "approval", type: "tool", state: "pending", tool: { registration: "srv_1" } });
   expect(items.get("itm_task")).toMatchObject({ kind: "subtask", state: "waiting_approval", childThreadId: "thr_fixture" });
   expect((await projection.thread(f.id)).summary.waiting.toSorted()).toEqual(["approval", "plan", "question", "secret"]);
+});
+
+test("an attachment record is thread state, not a timeline row", async () => {
+  const f = fixture();
+  const projection = new RecordProjection(new Store());
+  const apply = (row: RecordBody) => projection.applyRecord(f.rec(row).envelope, f.context);
+  await apply(f.header);
+  await apply(body("itm_workspace_attachment", "workspace_attachment", "completed",
+    { workspace: "thr_owner", source: "managed", owner: "thr_owner", branch: null, state: "attached" }));
+  expect((await projection.timeline(f.id, 20)).map(row => row.item.id)).not.toContain("itm_workspace_attachment");
 });
 
 test("signed Codex additions project bare content and bind notes to the native path and source lines", async () => {

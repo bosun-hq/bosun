@@ -28,6 +28,8 @@ export interface Inventory {
   runtimeQuota?: RuntimeQuotaSnapshot;
   scratchThreads?: true;
   scratchDirectoryManagement?: true;
+  /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
+  workspaceAttach?: true;
   projectRemoval?: true;
   prCheckoutRefusalDetails?: true;
   sendNotAfter?: true;
@@ -173,6 +175,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.threadDeletion !== true) delete inventory.threadDeletion;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;
+  if (inventory.worktreeWorkspace !== true || inventory.workspaceAttach !== true) delete inventory.workspaceAttach;
   if (inventory.discovered !== undefined) {
     const discovered = readDiscoveredProjects(inventory.discovered);
     if (discovered) inventory.discovered = discovered;

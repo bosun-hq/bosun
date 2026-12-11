@@ -1439,7 +1439,7 @@ class CodexAdapter implements RuntimeAdapter {
           this.queueItemImages(run, key, "tool_call", status, data, native, ts, async () => {
             if (extracted.images.length > 0) return extracted.images;
             if (rawPath) {
-              const fileImg = await readConfinedProjectImage(this.options.cwd, rawPath);
+              const fileImg = await readConfinedProjectImage(this.options.cwd, rawPath, this.options.rootIdentity);
               if (fileImg) return [fileImg];
             }
             return [];
@@ -1469,7 +1469,7 @@ class CodexAdapter implements RuntimeAdapter {
               ? { b64_json: item.result } : item, rawPath ?? savedPath ?? "generated.png");
             if (extracted.images.length > 0) return extracted.images;
             if (rawPath) {
-              const fileImg = await readConfinedProjectImage(this.options.cwd, rawPath);
+              const fileImg = await readConfinedProjectImage(this.options.cwd, rawPath, this.options.rootIdentity);
               if (fileImg) return [fileImg];
             }
             return [];

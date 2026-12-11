@@ -32,6 +32,7 @@ import type { PortLaunch } from "../ports/system.ts";
 import type { RuntimeLogin } from "../secrets/delivery.ts";
 import type { SecretMcpConnection } from "../secrets/mcp.ts";
 import type { TaskMcp } from "../subtasks/mcp.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 
 /** What a runtime does with a steer (protocol §5.2, `run.data.steerSemantics`). */
 export type SteerSemantics = "same_turn" | "truncate_reply";
@@ -434,6 +435,8 @@ export interface AdapterConfig {
   approvalProjectRoot?(): string | undefined;
   /** Reverify the local project and the optional originating signed client. */
   projectReadRoot?(client?: string): ProjectReadRoot | undefined;
+  /** §5.11: the verified identity of `cwd` for a thread bound to a worktree; its readers check the directory they open. */
+  rootIdentity?: DirectoryIdentity;
   rememberApproval?(authorization: CommandEnvelope, binding: BindInput & { verifiedCommand?: true }, session: string): string | undefined;
   matchesRememberedApproval?(candidate: Pick<BindInput, "type" | "action"> & { verifiedCommand?: true }, session: string): boolean;
   model?: string;

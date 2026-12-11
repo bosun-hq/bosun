@@ -10,6 +10,7 @@ import {
   ACTION_LABEL, chipBadges, CLEAN_CONFIRM, cleanAtText, discardConfirmText, discardValidity, workspaceChip, type WorkspaceChip as Chip,
 } from "../data/workspace-chip";
 import { indexedSharers, SHARING_LIMITS, sharersLine } from "../data/workspace-sharing";
+import { SHOW_ATTACHED_LABEL } from "../data/attach-workspace";
 import type { Store } from "../store";
 import { Badge, Button, Icon, ink } from "./kit";
 import { DangerButton, Modal } from "./settings/AccountPage";
@@ -20,14 +21,24 @@ const discardOf = (open: WorkspaceConfirm) => open.action === "discard" ? open :
 /** The chip model of a summary, with its sharers from the store's index. */
 export function chipOf(store: Store, summary: ThreadSummary | null | undefined, now = Date.now()): Chip | null {
   if (!summary) return null;
-  return workspaceChip(summary, indexedSharers(summary, store.workspaceSharing()), now);
+  return workspaceChip(summary, indexedSharers(summary, store.workspaceSharing()), now, summary.attachment && {
+    owner: ownerOf(store, summary), unreachable: store.unreachableWorktree(summary.id),
+  });
+}
+
+/** The thread that owns an attached thread's managed worktree, if this device knows it. */
+function ownerOf(store: Store, summary: ThreadSummary): ThreadSummary | undefined {
+  const owner = summary.attachment?.owner;
+  return owner ? store.threads().find(thread => thread.id === owner && thread.location.machineId === summary.location.machineId) : undefined;
 }
 
 /** The actions of one thread's workspace: its writer and the item as the store has it now. */
 export function threadWorkspaceActions(store: Store, summary: () => ThreadSummary | null | undefined): WorkspaceActions {
   return createWorkspaceActions(store, () => {
     const thread = summary();
-    return thread ? { machineId: thread.location.machineId, item: thread.workspace } : null;
+    // An attached thread's pin and unpin go to the same writer, for the owner's workspace.
+    const target = thread?.attachment ? ownerOf(store, thread) : thread;
+    return thread && target ? { machineId: thread.location.machineId, item: target.workspace } : null;
   });
 }
 
@@ -98,6 +109,22 @@ export function WorkspaceDetails(props: { store: Store; summary: () => ThreadSum
             {[c().kindLabel, c().baseCommit && `基于 ${c().baseCommit}`, cleanAtText(c(), now()), c().size && `占用 ${c().size}`,
               c().pinned && "已固定"].filter(Boolean).join(" · ")}
           </Text>
+          <If when={c().ownerTitle}>{(title) => <Text testID="workspace-owner" class="text-xs leading-5 text-description">{`来自「${title()}」`}</Text>}</If>
+          <If when={c().note}>{(note) => <Text testID="workspace-note" class="text-xs leading-5 text-subtitle">{note()}</Text>}</If>
+          <If when={c().attachedThreads}>
+            {(ids) => (
+              <View class="gap-0.5">
+                <Text testID="workspace-attached" class="text-xs leading-5 text-description">{SHOW_ATTACHED_LABEL}</Text>
+                <Each of={ids()} key={(id) => id}>{(id) => (
+                  <View testID={`workspace-attached:${id()}`} role="link" accessibilityLabel={`打开 ${s.threads().find(t => t.id === id())?.title ?? "未同步的线程"}`}
+                    onPress={() => { props.onOpenThread?.(); void s.select(id()); }}
+                    class="min-h-6 justify-center rounded-md px-1 hover:bg-fill-weak active:bg-fill">
+                    <Text class="truncate text-xs text-title">{s.threads().find(t => t.id === id())?.title ?? "未同步的线程"}</Text>
+                  </View>
+                )}</Each>
+              </View>
+            )}
+          </If>
           <Each of={c().blockers}>{(blocker) => (
             <View testID={`workspace-blocker:${blocker().code}`} class="flex-row items-start gap-2">
               <View class="mt-[3px] shrink-0"><Icon name="alert" size={12} color={ink.warningFg} /></View>

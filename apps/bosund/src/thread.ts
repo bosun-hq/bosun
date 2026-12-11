@@ -56,6 +56,8 @@ import { serveTaskMcp, type TaskMcp } from "./subtasks/mcp.ts";
 import type { TaskDeliverySession } from "./subtasks/journal.ts";
 import { TASK_TOOL_TIMEOUT_SEC, type TaskCaller, type TaskTools, type TaskToolsHost, type TaskResultSchema } from "./subtasks/tools.ts";
 import type { CommandDisposition, CommandProgress, DaemonStore, ForkSeedRow, NativeSession, RuntimeHandoff, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
+import { RootChangedError } from "./files/descriptor.ts";
+import type { DirectoryIdentity } from "./terminal/cwd.ts";
 import type { ThreadWriter } from "./writer.ts";
 import { ThreadLimit, type LimitClock, type LimitRuntimeState, type TaskStopState } from "./thread-limit.ts";
 import type { ProofSystem } from "./process-proof.ts";
@@ -95,6 +97,8 @@ export interface ThreadDeps {
   openAdapter: AdapterFactory;
   reserveProject?: () => Disposable | undefined;
   checkProject?: () => Promise<void>;
+  /** §5.11: for a thread bound to a worktree, its directory verified now, and a check that it is still there. */
+  runtimeRoot?: () => { identity: DirectoryIdentity; unchanged: () => boolean } | undefined;
   billingPreferences?: RuntimeBillingPreferences;
   importContext?: () => string | undefined;
   /** Open a fork's sealed first-turn seed (§*Thread fork*). */
@@ -930,6 +934,8 @@ export class ThreadRuntime {
         },
         now: this.deps.now,
       };
+      const root = this.deps.runtimeRoot?.();
+      if (root) config.rootIdentity = root.identity;
       if (this.deps.projectReadRoot) config.projectReadRoot = this.deps.projectReadRoot;
       if (this.deps.approvalProjectRoot) config.approvalProjectRoot = this.deps.approvalProjectRoot;
       if (this.deps.uploadAttachment) config.uploadAttachment = this.deps.uploadAttachment;
@@ -1008,6 +1014,8 @@ export class ThreadRuntime {
           config.secretMcp = this.secretMcp.connection;
         }
         opened = await this.deps.openAdapter(this.info, config);
+        // Checked once, before the first input: a runtime started in a replaced directory is closed instead.
+        if (root && !root.unchanged()) throw new RootChangedError();
         account = billing?.mode === "api_key" ? null : await opened.activeAccount?.() ?? null;
         state = opened.nativeStateKey ?? null;
         const expected = config.expectedSession;
@@ -1074,7 +1082,7 @@ export class ThreadRuntime {
         this.closeArtifactMcp();
         this.closeTaskMcp();
         this.deps.log(`adapter open failed thread=${this.thread} runtime=${this.info.runtime} error=${error instanceof Error ? error.name : "Error"}`);
-        if (error instanceof NativeImportUnavailable) throw new CommandError("unavailable");
+        if (error instanceof NativeImportUnavailable || error instanceof RootChangedError) throw new CommandError("unavailable");
         if (error instanceof NativeSessionMissing && !saved) throw error;
         if (error instanceof RuntimeBillingUnavailable) throw error;
         throw new CommandError("runtime_unavailable");

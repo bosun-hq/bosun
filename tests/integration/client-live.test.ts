@@ -1223,7 +1223,8 @@ test.each(["registered project", "scratch"] as const)(
   const f = await fixture({ signedRelay: true, pageSize: 1 });
   const reader = f.client.keys;
   const list = f.client.list;
-  const target: NewThread = { machineId: f.peer.device, projectId: scratch ? null : f.project.id, runtime: "codex" };
+  const target: NewThread = scratch ? { machineId: f.peer.device, projectId: null, runtime: "codex" }
+    : { machineId: f.peer.device, projectId: f.project.id, runtime: "codex" };
   const text = "private first message after offline creation";
   const secure = new Map([
     ["device-signing-key", b64u(reader.sign.seed)], ["device-encryption-key", b64u(reader.box.secretKey)],
@@ -3886,7 +3887,7 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
           id: name, name, risk: "read", setting: "always_allow",
         })),
       }],
-      worktreeWorkspace: true, worktreeBaseExact: true, workspaceCleanup: { after: "2h", bytes: 0 }, policy: [
+      worktreeWorkspace: true, workspaceAttach: true, worktreeBaseExact: true, workspaceCleanup: { after: "2h", bytes: 0 }, policy: [
       { source: "default", decision: "ask" }, { source: f.machine.device, decision: "accept" },
     ], runtimes: [
       { id: "codex", version: "0.169.0-alpha.11.1", login: "logged_in", accountCount: 1, healthy: false, limits: [

@@ -2,6 +2,7 @@ import type { ModelChoice } from "../models";
 import { isPermissionMode, type PermissionMode } from "./permissions";
 import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
 import { runtimeByLabel } from "./runtime-registry";
+import { readRememberedBases, type RememberedBases } from "./attach-workspace";
 
 /** Device presentation and input behavior can differ with the current hardware. */
 export type DeviceChatSettings = {
@@ -95,6 +96,18 @@ const draftSyncKey = "chat.v1.draftSync";
 const deviceScope = { kind: "device" } as const;
 const modelChoicesKey = "chat.v1.models";
 const workspaceChoicesKey = "chat.v1.newThreadWorkspace";
+const baseChoicesKey = "chat.v1.newThreadBase";
+const continueUnavailableKey = "chat.v1.continueUnavailable";
+
+/** Source threads whose history could not be continued, with when and on which machine. */
+export type UnavailableContinuations = Record<string, { machine: string; at: number }>;
+
+export function readUnavailableContinuations(value: unknown): UnavailableContinuations {
+  return Object.fromEntries(Object.entries(record(value)).flatMap(([thread, entry]) => {
+    const { machine, at } = record(entry);
+    return typeof machine === "string" && typeof at === "number" ? [[thread, { machine, at }]] : [];
+  }).slice(-200));
+}
 
 export type SavedModelChoices = { machines: Record<string, ModelChoice>; threads: Record<string, ModelChoice> };
 
@@ -160,6 +173,19 @@ export function chatSettingsRepository(storage: ChatSettingsStorage, accountId: 
     },
     async writeWorkspaceChoices(choices: RememberedWorkspaces) {
       await storage.write(deviceScope, workspaceChoicesKey, choices);
+    },
+    /** Device setting `newThreadBase`: the base of the last new worktree per `machineId/projectId`. */
+    async readBaseChoices(): Promise<RememberedBases> {
+      return readRememberedBases(await storage.read(deviceScope, baseChoicesKey));
+    },
+    async writeBaseChoices(choices: RememberedBases) {
+      await storage.write(deviceScope, baseChoicesKey, choices);
+    },
+    async readContinueUnavailable(): Promise<UnavailableContinuations> {
+      return readUnavailableContinuations(await storage.read(deviceScope, continueUnavailableKey));
+    },
+    async writeContinueUnavailable(entries: UnavailableContinuations) {
+      await storage.write(deviceScope, continueUnavailableKey, entries);
     },
     async writeDevice(device: DeviceChatSettings) {
       await storage.write(deviceScope, deviceKey, device);

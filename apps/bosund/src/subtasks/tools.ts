@@ -27,7 +27,7 @@ const attachment = z.strictObject({
 });
 const spawnFields = {
   target: id, project: id, runtime: id, model: model.optional(), mode: z.enum([...PERMISSION_MODES, "auto"]).optional(), text,
-  isolation: z.enum(["shared", "worktree"]).describe("Shorthand for selecting isolation. Omit workspace and base when using isolation.").optional(),
+  isolation: z.enum(["shared", "worktree"]).describe("Shorthand for selecting isolation. Omit workspace and base when using isolation. shared is the target machine's registered checkout of the project, never your own worktree; worktree starts from your current HEAD without uncommitted changes.").optional(),
   returns: z.unknown().describe(
     "Optional JSON Schema Draft 2020-12 object or boolean for the child result. " +
     'For a result like {"label":"A"}, use {"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}. ' +
@@ -195,6 +195,8 @@ export interface TaskTarget {
   worktreeWorkspace?: true;
   /** The target accepts spawn version 3, an exact start (§§8.4.1, 11.5). */
   worktreeBaseExact?: true;
+  /** §11.5: the target lists and attaches existing worktrees. Subtasks never attach. */
+  workspaceAttach?: true;
   taskOrchestrationV1?: true;
   /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
   taskProfileChildren?: true;

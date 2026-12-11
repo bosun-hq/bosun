@@ -9,6 +9,7 @@ import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL } from "../data/new-threa
 import type { Project } from "../data/projects";
 import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-sharing";
 import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
+import { AttachPicker, BaseControl } from "./AttachWorkspace";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
 import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
@@ -134,7 +135,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
-    && placed() && !!selection() && hasPayload() && !uploadsBlocked();
+    && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
   const canSubmitOrQueue = () => ready() || (localStarting() && hasPayload() && !uploadsBlocked());
 
   const attach = async () => {
@@ -494,6 +495,8 @@ function WorkspaceSegments(props: { ws: WorkspaceChoiceModel }) {
       <If when={ws.current() === "shared" ? runningWarning(running()) : null}>
         {(warning) => <Text testID="new-thread-shared-warning" class="text-xs text-warning-fg" tooltip={SHARING_LIMITS}>{warning()}</Text>}
       </If>
+      <If when={ws.current() === "worktree" && ws.base()}><BaseControl ws={ws} /></If>
+      <If when={ws.current() === "attach"}><AttachPicker ws={ws} /></If>
     </View>
   );
 }

@@ -5,6 +5,7 @@ import {
   ACTION_LABEL, CLEAN_CONFIRM, cleanAtText, discardConfirmText, discardValidity, type WorkspaceChip,
 } from "../../data/workspace-chip";
 import { indexedSharers, SHARING_LIMITS, sharersLine } from "../../data/workspace-sharing";
+import { SHOW_ATTACHED_LABEL } from "../../data/attach-workspace";
 import type { Store } from "../../store";
 import { Icon } from "../kit";
 import { chipOf, threadWorkspaceActions } from "../WorkspaceChip";
@@ -101,6 +102,22 @@ export function ThreadFilesSheet(props: {
                         c().pinned && "已固定"].filter(Boolean).join(" · ")}
                     </Text>
                   </View>
+                  <If when={c().ownerTitle}>{(title) => <Text testID="workspace-sheet-owner" class="text-[13px] leading-[18px] text-description">{`来自「${title()}」`}</Text>}</If>
+                  <If when={c().note}>{(note) => <Text testID="workspace-sheet-note" class="text-[15px] leading-[22px] text-subtitle">{note()}</Text>}</If>
+                  <If when={c().attachedThreads}>
+                    {(ids) => (
+                      <View class="gap-1">
+                        <Text class="text-[13px] leading-[18px] text-description">{SHOW_ATTACHED_LABEL}</Text>
+                        <Each of={ids()} key={(id) => id}>{(id) => (
+                          <View ref={touch(`workspace-sheet-attached:${id()}`)} role="link" testID={`workspace-sheet-attached:${id()}`}
+                            accessibilityLabel={`打开 ${s.threads().find(t => t.id === id())?.title ?? "未同步的线程"}`} onPress={() => props.onOpenThread(id())}
+                            class="justify-center border-b border-hairline active:bg-fill-weak" style={{ minHeight: TOUCH }}>
+                            <Text class="truncate text-[15px] text-title">{s.threads().find(t => t.id === id())?.title ?? "未同步的线程"}</Text>
+                          </View>
+                        )}</Each>
+                      </View>
+                    )}
+                  </If>
                   <Each of={c().blockers}>{(blocker) => (
                     <Text testID={`workspace-sheet-blocker:${blocker().code}`} class="text-[15px] leading-[22px] text-subtitle">{`${blocker().title}：${blocker().step}`}</Text>
                   )}</Each>

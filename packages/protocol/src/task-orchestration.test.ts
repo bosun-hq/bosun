@@ -130,6 +130,17 @@ describe("§8 task orchestration wire fields", () => {
     expect(rejection(() => buildRecord({ ...input, body: { ...output, native: { thread: "t".repeat(100_000) } } }))).toBe("too_large");
   });
 
+  test("existing readers parse a top-level workspace before measurement, after it and once cleaned", () => {
+    const data = {
+      id: "thr_child", owner: "dev_target", branch: "bosun/thr_child", baseCommit: "a".repeat(40), pinned: false,
+      cleanAt: null,
+    };
+    for (const patch of [{ state: "active" }, { state: "kept", bytes: 4096 }, { state: "cleaned", bytes: 0 }]) {
+      const workspace: RecordBody = { item: "itm_workspace", kind: "workspace", status: "completed", ts: 1, data: { ...data, ...patch } };
+      expect(parseRecordBody(workspace)).toEqual(workspace);
+    }
+  });
+
   test("blocked workspace cleanup is visible without a discard binding", () => {
     const workspace: RecordBody = { item: "itm_workspace", kind: "workspace", status: "completed", ts: 1, data: {
       id: "thr_child", owner: "dev_target", branch: "bosun/thr_child", baseCommit: "a".repeat(40), pinned: false,

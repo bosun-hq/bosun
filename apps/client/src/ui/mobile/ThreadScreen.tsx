@@ -27,6 +27,7 @@ import { RelationshipsSheet, relationshipRows } from "./ThreadSheets";
 import { ThreadFilesSheet } from "./WorkspaceSheet";
 import { chipOf } from "../WorkspaceChip";
 import { ThreadTimeline, TimelineNotices } from "./ThreadTimeline";
+import { MissingWorktreeBar } from "../AttachWorkspace";
 
 export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   const { env, id } = props;
@@ -130,13 +131,20 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
       <MobileApprovalBatchBar store={s} />
       <MobileProfileLine store={s} />
       <ForkLines store={s} phone />
-      <If when={s.readOnly()} else={<MobileComposer env={env} thread={id} onSent={latest} />}>
+      <If when={s.readOnly()} else={<If when={s.summary()?.attachment?.state === "missing"}
+        else={<MobileComposer env={env} thread={id} onSent={latest} />}>
+        <View style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
+          <MissingWorktreeBar store={s} onNewThread={() => env.nav.push({ kind: "new" })} />
+        </View>
+      </If>}>
         <View testID="thread-readonly" class="pb-3" style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
           <If when={s.queued().length > 0}>
             <View class="px-4 pt-1"><QueuedRows store={s} readOnly /></View>
           </If>
           <If when={s.unresolvedDrafts().length > 0}><DraftRecovery store={s} /></If>
-          <If when={isImported(s.summary()) && s.settled()}><ImportedHistoryBar store={s} /></If>
+          <If when={isImported(s.summary()) && s.settled()}>
+            <ImportedHistoryBar store={s} onNewThread={() => env.nav.push({ kind: "new" })} />
+          </If>
           <If when={s.readOnlyChild()}>
             <Text class="px-5 py-2 text-[13px] text-description">只读子会话 · 在原聊天的子任务卡片回复</Text>
           </If>

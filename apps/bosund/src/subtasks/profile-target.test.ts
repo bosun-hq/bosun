@@ -464,3 +464,14 @@ test("taskProfilePolicy publishes each rule's profiles beside the closed setting
   setProfileEnforcement(false);
   expect(coordinator(child.device, "dormant").taskProfilePolicy()).toBeUndefined();
 });
+
+test("a task spawn cannot attach a thread to an existing worktree", () => {
+  const target = coordinator(child.device, "attach");
+  const send = (patch: Record<string, unknown>) => result(target.receiveCommand(parent, crypto.randomUUID(),
+    { op: "task_spawn", ...wireSpawn(dshSpawn("tsk_attach")), ...patch }));
+  for (const patch of [{ workspace: "attach", worktree: "thr_owner" }, { workspace: "attach" }, { worktree: "thr_owner" }]) {
+    expect(send(patch)).toMatchObject({ outcome: "rejected", reason: "invalid" });
+  }
+  expect(target.journal.target("tsk_attach.a1")).toBeFalsy();
+  expect(send({})).not.toMatchObject({ reason: "invalid" });
+});
