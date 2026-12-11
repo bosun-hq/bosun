@@ -105,7 +105,15 @@ Names are of two kinds. Most mark work in flight, such as a queued retry, a hand
 
 To see the names without starting a daemon, run `bosun local-state show` with a build that knows them, or `sqlite3 <data directory>/state.db 'SELECT name, release FROM required_feature'`. The data directory is `$BOSUN_HOME` when it is set. Otherwise it is `~/.bosun` for the production service, `~/.bosun-staging` for the staging service installed with `bosun service install --staging`, `~/.bosun-staging-app` for the staging app's service, and `~/Library/Application Support/Bosun Staging/Local Mode/state` for the staging app's local-only service. When the app finds another account's data in its default directory, it uses `identities/` under the same `Application Support` folder instead. Do not edit `state.db` to remove a name: the state behind it remains, and the older release would misread it.
 
-`bosun local-state repair` fixes only one inconsistency: names recorded while the version is below 9. Stop the service and run it with a build that knows every listed name. It removes a name only when that build can show the state behind it is gone, raises the store to version 9 while any name still holds, and never lowers a store or removes a name it does not know. It refuses everything else and changes nothing. That includes a store at version 9 that lists no names, a name the build does not know, and a `required_feature` table it cannot read. For those, run the `bosun` build that wrote the store, or restore the data directory from a backup. A store `bosund` cannot read without writing is in the same position.
+`bosun local-state repair` repairs names recorded below version 9. Stop the service and use a build that knows every listed name. Repair removes a name only when the build can show the state behind it is gone. If any name still applies, repair raises the version to 9. If all names can be cleared, repair keeps the numbered version. Both `show` and `repair` leave schema migrations and journal-mode conversion to daemon startup. A store at version 9 without names is refused even by the build that wrote it. Restore the data directory from a verified backup. For an unknown name or a malformed name table, use a build that can read and account for the names, or restore a verified backup.
+
+If `local-state show` cannot inspect the store, a hot rollback journal or a WAL missing its shared-memory index may still be recoverable.
+
+1. Stop the service and keep it stopped until the swap is complete.
+2. Run `BOSUN_HOME="<data directory>" bosun local-state recover --into "<new directory>"`. Recovery copies `state.db` and its journal or WAL, lets SQLite recover the copy and rebuild its WAL index as needed, then checks integrity and this build's admission rules. The source database and sidecars stay intact.
+3. Run `BOSUN_HOME="<new directory>" bosun local-state show` and confirm that this build opens the recovered store.
+4. Move the original `state.db` and any `state.db-journal`, `state.db-wal`, and `state.db-shm` together to a safe backup location. Move the recovered `state.db` and any recovered sidecars into the service data directory, keeping the other files in place, then restart the service.
+
 
 ## Stage the signed Linux server installer
 

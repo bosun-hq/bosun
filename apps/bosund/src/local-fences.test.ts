@@ -11,7 +11,7 @@ import {
 } from "./eventlog.ts";
 import {
   checkLocalState, installFenceGuards, LOCAL_FENCES, LocalStateRefusedError, ownedTransaction, presentFences,
-  repairLocalState, syncLocalFences,
+  repairLocalState, syncLocalFences, withLocalStateInspection,
 } from "./local-fences.ts";
 import { bundledStagingLocations, channelLocations, ensureLocalDaemon, inspectDataDirectory, type LocalBinarySpec } from "./local-takeover.ts";
 import { DaemonStore } from "./store.ts";
@@ -368,8 +368,8 @@ test("version 9 with no names and names below 9 are refused; repair only raises 
   raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`));
   let before = sha(path);
   expect(() => new SqliteEventLog(path)).toThrow("lists no local state names, so no build can tell what it holds. " +
-    "Run the bosun build that wrote it, or restore the data directory from a backup.");
-  expect(() => repairLocalState(path)).toThrow("Run the bosun build that wrote it");
+    "Restore the data directory from a verified backup.");
+  expect(() => repairLocalState(path)).toThrow("Restore the data directory from a verified backup.");
   expect(sha(path)).toBe(before);
 
   // Names below 9: a held known name raises the store to 9.
@@ -703,7 +703,7 @@ test("a store that cannot be inspected without changing it is refused, and nothi
   expect(() => new SqliteEventLog(file)).toThrow("state.db could not be checked without changing it (a -wal file without its -shm file)");
   expect([sha(file), sha(`${file}-wal`)]).toEqual(before);
   expect(readdirSync(copy).sort()).toEqual(["state.db", "state.db-wal"]);
-  expect(inspectDataDirectory(copy, "local").kind).toBe("unrecognized");
+  expect(inspectDataDirectory(copy, "local").kind).toBe("unreadable");
   expect(readdirSync(copy).sort()).toEqual(["state.db", "state.db-wal"]);
 });
 
@@ -797,3 +797,118 @@ test.skipIf(!PRE_FENCE_BINARY)("a real pre-mechanism binary opens this build's s
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain("state.db schema 9 is newer than this bosun (8)");
 }, 30_000);
+
+test("dropping and recreating a registered table inside an owned write rolls back", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  try {
+    expect(() => ownedTransaction(log.db, () => {
+      log.db.run("DROP TABLE test_alpha_rows");
+      fenceTable(log.db, "test_alpha_rows");
+    })).toThrow("guards lost");
+    expect(() => log.db.run("INSERT INTO test_alpha_rows VALUES ('unguarded')")).toThrow();
+  } finally { log.close(); }
+});
+
+test("repair rolls back if a missing held name violates a constraint", () => {
+  setTestBuild(BOTH);
+  open().close();
+  raw(db => db.run(`
+    DROP TABLE IF EXISTS required_feature;
+    CREATE TABLE required_feature (name TEXT NOT NULL PRIMARY KEY CHECK(name = 'test_alpha'),
+      release TEXT NOT NULL, since INTEGER NOT NULL);
+    INSERT INTO required_feature VALUES ('test_alpha', '9.9.0', 1);
+    INSERT INTO test_alpha_rows VALUES ('a');
+    INSERT INTO test_beta_rows VALUES ('b');
+  `));
+  const before = committed();
+  expect(() => repairLocalState(path)).toThrow();
+  expect(committed()).toEqual(before);
+});
+
+function localStateCli(...args: string[]) {
+  return Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), "local-state", ...args],
+    { env: { ...process.env, BOSUN_HOME: dir } });
+}
+
+test("show and repair leave a healthy version-5 DELETE store unchanged", () => {
+  raw(db => db.run("PRAGMA user_version = 5"));
+  const before = sha(path);
+  expect(localStateCli("show").exitCode).toBe(0);
+  expect(localStateCli("repair").exitCode).toBe(0);
+  expect(sha(path)).toBe(before);
+});
+
+test("unreadable data directory is distinguished from an unrecognized identity", () => {
+  writeFileSync(path, "not sqlite");
+  expect(inspectDataDirectory(dir, "local").kind).toBe("unreadable");
+});
+
+test("recovery admits a detached WAL copy with committed data and leaves sources intact", () => {
+  const source = join(dir, "source.db");
+  const writer = new Database(source);
+  try {
+    writer.run("PRAGMA journal_mode=WAL; CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('committed')");
+    writeFileSync(path, readFileSync(source));
+    writeFileSync(path + "-wal", readFileSync(source + "-wal"));
+    const before = [sha(path), sha(path + "-wal"), sha(path + "-shm")];
+    expect(localStateCli("show").exitCode).toBe(1);
+    const into = join(dir, "recovered");
+    const result = localStateCli("recover", "--into", into);
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(raw(db => db.query("SELECT value FROM sample").get(), join(into, "state.db"))).toEqual({ value: "committed" });
+    expect([sha(path), sha(path + "-wal"), sha(path + "-shm")]).toEqual(before);
+  } finally { writer.close(); }
+});
+
+test("an immutable snapshot is discarded when another connection commits during inspection", () => {
+  raw(db => db.run("PRAGMA user_version = 8"));
+  expect(() => withLocalStateInspection(path, db => {
+    expect(version(db)).toBe(8);
+    raw(writer => writer.run("PRAGMA user_version = 9"));
+    expect(version(db)).toBe(8);
+    return version(db);
+  })).toThrow("changed during inspection");
+});
+
+test("recovery rolls back a hot journal without changing the original files", () => {
+  raw(db => {
+    db.run("CREATE TABLE sample (value TEXT)");
+    db.run("INSERT INTO sample VALUES ('original')");
+    db.run("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<64) INSERT INTO sample SELECT hex(zeroblob(4000)) FROM n");
+  });
+  const crash = Bun.spawnSync([process.execPath, "-e", `
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv[1]);
+    db.run("PRAGMA cache_size=3");
+    db.run("PRAGMA cache_spill=3");
+    db.run("PRAGMA synchronous=FULL");
+    db.run("BEGIN");
+    db.run("UPDATE sample SET value='uncommitted' || value");
+    process.kill(process.pid, "SIGKILL");
+  `, path]);
+  expect(crash.signalCode).toBe("SIGKILL");
+  expect(localStateCli("show").exitCode).toBe(1);
+  const before = [sha(path), sha(path + "-journal")];
+  const into = join(dir, "recovered");
+  const result = localStateCli("recover", "--into", into);
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+  expect(raw(db => db.query("SELECT value FROM sample WHERE rowid = 1").get(), join(into, "state.db"))).toEqual({ value: "original" });
+  expect([sha(path), sha(path + "-journal")]).toEqual(before);
+});
+
+test("a leftover non-hot journal is readable and remains untouched", () => {
+  raw(db => db.run("PRAGMA user_version = 8"));
+  writeFileSync(path + "-journal", Buffer.alloc(1024));
+  const before = [sha(path), sha(path + "-journal")];
+  expect(localStateCli("show").exitCode).toBe(0);
+  expect(localStateCli("repair").exitCode).toBe(0);
+  expect([sha(path), sha(path + "-journal")]).toEqual(before);
+});
+
+test("a nullable rowid primary key is a malformed name table", () => {
+  raw(db => db.run("CREATE TABLE required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)"));
+  expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+});

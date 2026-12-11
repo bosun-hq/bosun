@@ -1,5 +1,6 @@
+import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { existsSync, lstatSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
@@ -95,7 +96,7 @@ function validateFenceTable(db: Database): void {
   const name = column("name");
   const release = column("release");
   const since = column("since");
-  const ok = name?.pk === 1 && name.type.toUpperCase() === "TEXT" && columns.filter(c => c.pk > 0).length === 1 &&
+  const ok = name?.pk === 1 && name.notnull === 1 && name.type.toUpperCase() === "TEXT" && columns.filter(c => c.pk > 0).length === 1 &&
     release?.type.toUpperCase() === "TEXT" && release.notnull === 1 &&
     since?.type.toUpperCase() === "INTEGER" && since.notnull === 1 &&
     columns.every(c => ["name", "release", "since"].includes(c.name) || c.notnull === 0 || c.dflt_value !== null);
@@ -247,6 +248,7 @@ export function ownedTransaction<T>(db: Database, fn: () => T): T {
     return db.transaction(() => {
       if (active) db.run("INSERT INTO temp.local_fence_owner VALUES (1)");
       const result = fn();
+      if (active) verifyFenceGuards(db);
       syncLocalFences(db);
       if (active) db.run("DELETE FROM temp.local_fence_owner");
       return result;
@@ -308,7 +310,7 @@ export function refusalMessage(refusal: LocalStateRefusal): string {
     case "inconsistent":
       switch (refusal.reason) {
         case "version_without_names":
-          return `state.db is at version ${refusal.found} but lists no local state names, so no build can tell what it holds. ${WRITER} ${unchanged}`;
+          return `state.db is at version ${refusal.found} but lists no local state names, so no build can tell what it holds. Restore the data directory from a verified backup. ${unchanged}`;
         case "names_below_version":
           return `state.db lists local state names at version ${refusal.found}, below 9, so it is inconsistent. ${REPAIR} ${unchanged}`;
         case "malformed":
@@ -316,7 +318,7 @@ export function refusalMessage(refusal: LocalStateRefusal): string {
       }
     case "unreadable":
       return `state.db could not be checked without changing it (${refusal.detail}), so this bosun did not open it. ` +
-        `Run the bosun build that last used this data directory, or restore it from a backup. ${unchanged}`;
+        `Stop the service and try 'bosun local-state recover --into <new directory>', or restore a verified backup. ${unchanged}`;
   }
 }
 
@@ -354,17 +356,39 @@ export function freshStore(path: string): boolean {
   return !st || (st.isFile() && st.size === 0 && !existsSync(`${path}-wal`) && !existsSync(`${path}-journal`));
 }
 
-/**
- * Open a store for inspection without changing any file. Without sidecars, SQLite's `immutable` mode reads the main file
- * and creates nothing. With a `-wal`, a read-only connection is safe only when the `-shm` exists too: without it SQLite
- * would create one. A `-journal` may be hot, which a read-only connection refuses to roll back. Throws when no safe way
- * exists; callers fail closed.
- */
-export function openForInspection(path: string): Database {
-  const wal = existsSync(`${path}-wal`);
-  if (wal && !existsSync(`${path}-shm`)) throw new Error("a -wal file without its -shm file");
-  if (wal || existsSync(`${path}-journal`)) return new Database(path, { readonly: true });
-  return new Database(`file:${path.split("/").map(encodeURIComponent).join("/")}?immutable=1`, { readonly: true });
+const SIDECARS = ["-wal", "-journal", "-shm"] as const;
+
+function fileStamp(path: string): string | undefined {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile()) throw new Error(`not a regular file: ${path}`);
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+/** Read the admission and identity queries through the same checked snapshot. */
+export function withLocalStateInspection<T>(path: string, read: (db: Database) => T): T {
+  const before = fileStamp(path);
+  if (!before) throw new Error("state.db disappeared");
+  const wal = existsSync(path + "-wal");
+  const shm = existsSync(path + "-shm");
+  const journal = existsSync(path + "-journal");
+  if (wal && !shm) throw new Error("a -wal file without its -shm file");
+  const immutable = !wal && !journal && !shm;
+  const db = new Database(immutable
+    ? `file:${path.split("/").map(encodeURIComponent).join("/")}?immutable=1`
+    : path, { readonly: true });
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run("BEGIN");
+    const result = read(db);
+    // Immutable readers take no locks. Discard the result if a writer changed the main file or left sidecars.
+    if (immutable && (SIDECARS.some(suffix => existsSync(path + suffix)) || fileStamp(path) !== before)) {
+      throw new Error("state.db changed during inspection; retry when the store is idle");
+    }
+    return result;
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -372,19 +396,12 @@ export function openForInspection(path: string): Database {
  * store. A store that cannot be read that way is refused as `unreadable`.
  */
 export function inspectLocalStateFile(path: string): LocalStateInspection | undefined {
-  if (freshStore(path)) return undefined;
-  const st = lstatSync(path);
-  if (!st.isFile()) return { found: 0, names: [], refusal: { kind: "unreadable", found: 0, detail: "not a regular file" } };
-  let db: Database | undefined;
   try {
-    db = openForInspection(path);
-    db.run("PRAGMA busy_timeout = 5000");
-    return inspectSnapshot(db);
+    if (freshStore(path)) return undefined;
+    return withLocalStateInspection(path, inspectSnapshot);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     return { found: 0, names: [], refusal: { kind: "unreadable", found: 0, detail } };
-  } finally {
-    db?.close();
   }
 }
 
@@ -423,6 +440,7 @@ export function repairLocalState(path: string): { repaired: boolean; version: nu
   if (before.refusal && !(before.refusal.kind === "inconsistent" && before.refusal.reason === "names_below_version")) {
     throw new LocalStateRefusedError(before.refusal);
   }
+  if (!before.refusal) return { repaired: false, version: before.found, names: before.names.map(row => row.name) };
   const db = new Database(path, { strict: true });
   try {
     db.run("PRAGMA busy_timeout = 5000");
@@ -432,20 +450,58 @@ export function repairLocalState(path: string): { repaired: boolean; version: nu
       if (refusal.kind !== "inconsistent" || refusal.reason !== "names_below_version") throw new LocalStateRefusedError(refusal);
       // Every present name is known here: an unknown one is refused first. Each is dropped only if its predicate is false.
       const held = heldFences(db);
-      for (const name of presentFences(db).map(row => row.name)) {
+      const existing = presentFences(db).map(row => row.name);
+      for (const name of existing) {
         if (!held.includes(name)) db.query("DELETE FROM required_feature WHERE name = ?").run(name);
       }
       const release = testBuild()?.release ?? VERSION;
       for (const name of held) {
-        db.query("INSERT OR IGNORE INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
+        if (existing.includes(name)) continue;
+        db.query("INSERT INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
       }
-      const current = userVersion(db);
-      setVersion(db, held.length ? LOCAL_STATE_VERSION : Math.max(current, legacyRequiredVersion(db)));
+      if (held.length) setVersion(db, LOCAL_STATE_VERSION);
       const after = checkLocalState(db);
       if (after) throw new LocalStateRefusedError(after);
-      return { repaired: true, version: userVersion(db), names: held };
+      const persisted = presentFences(db).map(row => row.name);
+      if (persisted.length !== held.length || persisted.some(name => !held.includes(name))) {
+        throw new Error("repair could not persist the required local state names");
+      }
+      return { repaired: true, version: userVersion(db), names: persisted };
     }).immediate();
   } finally {
     db.close();
+  }
+}
+
+/** Recover a stopped store in a private directory. SQLite rebuilds its transient WAL index. */
+export function recoverLocalState(path: string, into: string): LocalStateInspection {
+  const files = ["", ...SIDECARS];
+  const before = files.map(suffix => fileStamp(path + suffix));
+  if (!before[0] || freshStore(path)) throw new Error("no local state to recover");
+  mkdirSync(into, { mode: 0o700 });
+  const copy = join(into, "state.db");
+  try {
+    for (const [index, suffix] of files.entries()) {
+      if (before[index] && suffix !== "-shm") copyFileSync(path + suffix, copy + suffix, constants.COPYFILE_EXCL);
+    }
+    if (files.some((suffix, index) => before[index] !== fileStamp(path + suffix))) {
+      throw new Error("state.db changed during recovery; stop the service and retry");
+    }
+    const db = new Database(copy, { readwrite: true });
+    try {
+      const integrity = db.query<{ integrity_check: string }, []>("PRAGMA integrity_check").all();
+      if (integrity.length !== 1 || integrity[0]?.integrity_check !== "ok") {
+        throw new Error("recovered state.db failed SQLite integrity_check");
+      }
+      const result = inspectSnapshot(db);
+      if (result.refusal) throw new LocalStateRefusedError(result.refusal);
+      const checkpoint = db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      if (checkpoint?.busy !== 0) throw new Error("could not checkpoint the recovered state.db");
+      return result;
+    } finally { db.close(); }
+  } catch (error) {
+    for (const suffix of files) rmSync(copy + suffix, { force: true });
+    rmdirSync(into);
+    throw error;
   }
 }

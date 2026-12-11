@@ -5761,10 +5761,13 @@ release that set it. A writer that implements named fences reads the
 store without writing before it opens it for writing, refuses a store it
 cannot read that way, and changes no stored data when it refuses; only if
 another process changes a WAL-mode store during the open may SQLite create
-its `-wal` and `-shm` files beside it. A store at version 9 with no names,
-or with a malformed name table, is refused and cannot be repaired by a
-build that did not write it. A store with names below version 9 is refused
-as inconsistent until a build that knows every name raises it. A release
+its `-wal` and `-shm` files beside it. A store at version 9 with no names is refused even by the build that
+wrote it. Restore it from a verified backup. A store with a malformed
+name table is also refused. A store with names below version 9 is refused
+as inconsistent until a build that knows every name repairs it. Repair
+raises the version to 9 if any name still applies. If every name can
+be cleared, repair keeps the numbered version.
+A release
 whose newest version is 8 or below refuses version 9, but it may convert
 the store's journal mode before it refuses. Later features each define
 a fence name, never a new version number; a number above 9 is reserved for

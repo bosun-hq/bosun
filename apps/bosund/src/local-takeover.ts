@@ -2,7 +2,6 @@
 // Automatically replaces any older/manual/hung same-channel same-UID bosund without prompting,
 // preserves other accounts' data untouched, backs up older schemas, refuses newer schemas,
 // isolates prod vs staging channels, and rolls back automatically on startup failure.
-import { Database } from "bun:sqlite";
 import {
   chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
@@ -13,7 +12,7 @@ import { stagingRelayEndpoints } from "@bosun/identity";
 import { bosunPaths, type BosunPaths, type Env, prepareSlot, validateSlotState } from "./config.ts";
 import { existingFileLockHeld, slotLock } from "./enrollment.ts";
 import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION } from "./eventlog.ts";
-import { inspectSnapshot, openForInspection, type PresentFence, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
+import { inspectSnapshot, withLocalStateInspection, type PresentFence, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
 import { runArgv, type Runner } from "./exec.ts";
 import { ensurePrivateSocketDirectory, verifyPrivateSocketFile, verifySameSocketInode } from "./local-pair.ts";
 import { LOCAL_RELAY_SOCKET, localRelayRpc } from "./local-relay.ts";
@@ -209,7 +208,7 @@ export function setLocalDaemonDisabled(home: string, channel: LocalChannel, disa
 }
 
 export type DataDirectoryInspection = {
-  kind: "empty" | "same_identity" | "other_account" | "unrecognized" | "schema_too_new"; schemaVersion?: number; account?: string;
+  kind: "empty" | "same_identity" | "other_account" | "unrecognized" | "schema_too_new" | "unreadable"; schemaVersion?: number; account?: string;
 } & ReturnType<typeof refusalFields>;
 
 /**
@@ -230,33 +229,30 @@ export function inspectDataDirectory(
     const files = readdirSync(dir).filter(f => !f.startsWith(".") && f !== "logs" && f !== "bosund.pid");
     return files.length === 0 ? { kind: "empty" } : { kind: "same_identity", schemaVersion: 0 };
   }
-  if (!st.isFile()) return { kind: "unrecognized" };
-  let db: Database | undefined;
+  if (!st.isFile()) return { kind: "unreadable" };
   try {
-    // Never creates or changes a file; a store that cannot be read that way is unrecognized and left alone.
-    db = openForInspection(stateDb);
-    db.run("BEGIN");
-    const { found: uv, refusal } = inspectSnapshot(db);
-    if (refusal) return { kind: "schema_too_new", schemaVersion: refusal.found, ...refusalFields(refusal) };
-    const hasIdentity = !!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get();
-    const account = hasIdentity
-      ? (db.query<{ v: string }, []>("SELECT v FROM identity_state WHERE k = 'account'").get()?.v ?? null)
-      : null;
-    const isLocalMode = hasIdentity
-      ? (db.query<{ v: string }, []>("SELECT v FROM identity_state WHERE k = 'local_mode'").get()?.v === "1")
-      : false;
-    if (expectedIdentityScope === "local") {
-      if (!account || isLocalMode) return { kind: "same_identity", schemaVersion: uv, ...(account && { account }) };
+    return withLocalStateInspection(stateDb, db => {
+      const { found: uv, refusal } = inspectSnapshot(db);
+      if (refusal?.kind === "unreadable") return { kind: "unreadable" };
+      if (refusal) return { kind: "schema_too_new", schemaVersion: refusal.found, ...refusalFields(refusal) };
+      const hasIdentity = !!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get();
+      const account = hasIdentity
+        ? (db.query<{ v: string }, []>("SELECT v FROM identity_state WHERE k = 'account'").get()?.v ?? null)
+        : null;
+      const isLocalMode = hasIdentity
+        ? (db.query<{ v: string }, []>("SELECT v FROM identity_state WHERE k = 'local_mode'").get()?.v === "1")
+        : false;
+      if (expectedIdentityScope === "local") {
+        if (!account || isLocalMode) return { kind: "same_identity", schemaVersion: uv, ...(account && { account }) };
+        return { kind: "other_account", schemaVersion: uv, account };
+      }
+      if (!account || account === expectedIdentityScope) {
+        return { kind: "same_identity", schemaVersion: uv, ...(account && { account }) };
+      }
       return { kind: "other_account", schemaVersion: uv, account };
-    }
-    if (!account || account === expectedIdentityScope) {
-      return { kind: "same_identity", schemaVersion: uv, ...(account && { account }) };
-    }
-    return { kind: "other_account", schemaVersion: uv, account };
+    });
   } catch {
-    return { kind: "unrecognized" };
-  } finally {
-    try { db?.close(); } catch { /* ignore */ }
+    return { kind: "unreadable" };
   }
 }
 
@@ -586,6 +582,8 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
           (!host.stopManagedLaunchd || sha256File(loc.bin) === host.bundled.sha256) &&
           liveProbe.instanceId === manifest.instanceId) {
         const dataCheck = inspectDataDirectory(manifest.active.dataDir, host.identityScope);
+        if (dataCheck.kind === "unreadable") return { state: "failed", channel: host.channel,
+          reason: "state_unreadable", otherDataDirs: manifest.otherDataDirs ?? [] };
         if (dataCheck.kind === "same_identity" || dataCheck.kind === "empty") {
           return {
             state: "ready",
@@ -647,6 +645,7 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
         supportedSchemaVersion: supportedSchemaVersion(found, fields), ...fields };
     };
     if (defaultCheck.kind === "schema_too_new") return refused(loc.defaultDataDir, defaultCheck);
+    if (defaultCheck.kind === "unreadable") return { state: "failed", channel: host.channel, reason: "state_unreadable", otherDataDirs };
     if (defaultCheck.kind === "other_account" || defaultCheck.kind === "unrecognized") {
       noteOther(loc.defaultDataDir, defaultCheck.kind);
       targetDataDir = isolatedDataDir;
@@ -659,6 +658,7 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
       if (host.stopManagedLaunchd) validateSlotState(bosunPaths(targetDataDir));
       const selected = inspectDataDirectory(targetDataDir, host.identityScope);
       if (selected.kind === "schema_too_new") return refused(targetDataDir, selected);
+      if (selected.kind === "unreadable") return { state: "failed", channel: host.channel, reason: "state_unreadable", otherDataDirs };
       if (host.stopManagedLaunchd && selected.kind !== "empty" && selected.kind !== "same_identity") throw new Error("foreign_installation");
     }
 

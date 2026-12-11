@@ -775,7 +775,7 @@ test("rejects an existing binary of unknown ownership and a mismatched bundle co
 function fenceUnknown(stateDb: string) {
   const db = new Database(stateDb, { create: true });
   try {
-    db.run("CREATE TABLE IF NOT EXISTS required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)");
+    db.run("CREATE TABLE IF NOT EXISTS required_feature (name TEXT NOT NULL PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)");
     db.run("INSERT INTO required_feature VALUES ('test_gamma', '9.9.0', 1)");
     db.run("PRAGMA user_version = 9");
   } finally { db.close(); }

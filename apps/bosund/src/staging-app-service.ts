@@ -264,12 +264,11 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       const legacy = await legacyStagingLaunchd(legacyContext, verify);
       if (!legacy) return;
       if ((isThere(where.bin) && legacy.bin !== where.bin) || isThere(where.state.home)) fail("foreign_installation");
+      if (action === "install") refuseUnopenableStore(legacyPaths);
       checkAccount(legacyPaths);
       await verifyLegacyStagingOwner(legacyPaths, legacy.bin, legacy.pid, identity);
       if (legacy.disabled) fail("background_items_disabled");
       if (action === "status") return { state: "not_installed" };
-      // Adoption: the candidate must open the legacy store before the incumbent is stopped.
-      refuseUnopenableStore(legacyPaths);
 
       const candidate = { commit, build, sha256: request.sha256 };
       where.state = legacyPaths;
@@ -352,6 +351,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
     };
     try {
       if (wipePending(where.state)) fail("operation_in_progress");
+      if (request.action === "install" || request.action === "update") refuseUnopenableStore(where.state);
       checkAccount();
       return await operation(slot);
     } finally { slot.release(); }
@@ -406,13 +406,13 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       if (host.localUnit && await host.localUnit("status")) {
         // The same channel operator lock spans retirement and the cloud install. Check the
         // separate cloud slot before asking the native launcher to release its local-only job.
+        refuseUnopenableStore(where.state);
         checkAccount();
         if (wipePending(where.state)) fail("operation_in_progress");
         if (!saved && (isThere(where.bin) || isThere(where.state.home))) fail("foreign_installation");
         await refuseLiveLegacy();
         refuseDowngrade(saved);
         if (await sha256(host.bundled) !== request.sha256) fail("build_mismatch");
-        refuseUnopenableStore(where.state);
         if (!await host.localUnit("install")) fail("operation_in_progress");
       } else {
         const legacy = await legacyInstall("install");

@@ -12,7 +12,7 @@ import { daemonPid, runDaemon } from "./daemon.ts";
 import { WATCHDOG_CHECK_ARG, checkEventLoopWatchdog } from "./event-loop-watchdog.ts";
 import { resumeWipe, signOut, slotLock, wipePending } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
-import { inspectLocalStateFile, refusalMessage, repairLocalState } from "./local-fences.ts";
+import { inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
 import { readInviteFile, readInviteStdin } from "./join-invite.ts";
@@ -115,6 +115,7 @@ Usage:
                                         --publish queues sealed sync through the paired daemon.
   bosun daemon                          Run the daemon in the foreground (used by the service)
   bosun sign-out                        Sign out this daemon and erase its local enrollment
+  bosun local-state recover --into DIR  Recover a stopped SQLite store into a new directory
   bosun local-state show                Print the local state version and fence names, and whether this build opens them
   bosun local-state repair              Raise local state names recorded below version 9, with a build that knows
                                         them (daemon stopped); anything else stays refused
@@ -555,9 +556,12 @@ export function formatImportReport(r: ImportReport): string {
 
 /** Read-only inspection, or repair of an inconsistent version under the operator and daemon slots (protocol §8.8). */
 function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
-  rejectUnknown(args, []);
   const [, action, ...rest] = args.positionals;
-  if ((action !== "show" && action !== "repair") || rest.length) throw new UsageError("usage: bosun local-state show|repair");
+  rejectUnknown(args, action === "recover" ? ["into"] : []);
+  const into = flagString(args, "into");
+  if (rest.length || (action !== "show" && action !== "repair" && !(action === "recover" && into))) {
+    throw new UsageError("usage: bosun local-state show|repair|recover --into DIR");
+  }
   if (action === "show") {
     const inspection = inspectLocalStateFile(paths.stateDb);
     if (!inspection) {
@@ -573,10 +577,14 @@ function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
   if (!release) throw new Error("another Bosun operation is using this enrollment");
   try {
     const releaseDaemon = slotLock(paths, "daemon");
-    if (!releaseDaemon) throw new Error("stop the daemon before repairing its local state");
+    if (!releaseDaemon) throw new Error("stop the daemon before repairing or recovering its local state");
     try {
+      if (action === "recover" && into) {
+        const result = recoverLocalState(paths.stateDb, into);
+        io.out(`Recovered version ${result.found} into ${into}.\n`);
+        return 0;
+      }
       const result = repairLocalState(paths.stateDb);
-      new SqliteEventLog(paths.stateDb).close();
       io.out(result.repaired
         ? `Repaired: version ${result.version}${result.names.length ? `, names ${result.names.join(", ")}` : ""}.\n`
         : "Nothing to repair: this bosun opens the local state.\n");
@@ -687,7 +695,7 @@ async function cmdImport(args: ParsedArgs, io: CliIO): Promise<number> {
 export async function main(argv: readonly string[], io: CliIO = defaultIO): Promise<number> {
   let release: (() => void) | null = null;
   try {
-    const args = parseArgs(argv, { valued: ["invite", "invite-file", "relay", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
+    const args = parseArgs(argv, { valued: ["into", "invite", "invite-file", "relay", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
     const [command] = args.positionals;
     if (args.flags.has("version") || command === "version") {
       io.out(`bosun ${VERSION}\n`);
