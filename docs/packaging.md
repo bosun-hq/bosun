@@ -295,7 +295,7 @@ BOSUN_PARTB_ROLE=second BOSUN_PARTB_RELAY=<LAN address>:<port> BOSUN_PARTB_SEED=
   bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts
 ```
 
-The host waits 15 minutes for the other machine, which exits once the relay is gone. Each side forwards a loopback port to the relay, because a daemon accepts plain `ws://` on loopback only.
+The paused machine's records can reach the relay after the parent has shown the pause, and until then the preview answers `unavailable`: the gate asks again for up to a minute, and `previews` and `previewMs` in the `reassign` line say how often and how long. The host waits 15 minutes for the other machine, which exits once the relay is gone. Each side forwards a loopback port to the relay, because a daemon accepts plain `ws://` on loopback only.
 
 ### macOS Developer ID release
 

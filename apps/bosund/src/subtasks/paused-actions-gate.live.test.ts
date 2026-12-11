@@ -536,15 +536,23 @@ async function reassign(w: World, task: string, attempt: string, to: { target: s
   const pauseId = (card.data.limit as { pauseId: string }).pauseId;
   const destination = { target: to.target, project: PROJECT, runtime: to.runtime };
   const action = reassignAction(offer.action, destination, modelOf(to.runtime))!;
-  const shown = await ask<{ outcome: string; reason?: string; handoff?: HandoffPreview }>(w.fx.client,
-    { op: "task_handoff_preview", thread: w.thread, task, attempt, origin: "user" });
+  // The paused machine's acknowledgement can overtake its records on the way to the relay (they upload one at a time).
+  // Until the relay holds the pause the writer answers `unavailable`, and the client asks the user to try again.
+  const asked = Date.now();
+  let previews = 0;
+  let shown: { outcome: string; reason?: string; handoff?: HandoffPreview };
+  do {
+    if (previews++) await Bun.sleep(250);
+    shown = await ask(w.fx.client, { op: "task_handoff_preview", thread: w.thread, task, attempt, origin: "user" });
+  } while (shown.reason === "unavailable" && Date.now() - asked < 60_000);
+  const previewMs = Date.now() - asked;
   expect(shown).toMatchObject({ outcome: "accepted" });
   const excerpt = shown.handoff!;
   expect(await ask(w.fx.client, {
     op: "task_retry", thread: w.thread, task, attempt, action: retryActionDigest(action), mode: offer.mode, origin: "user",
     to: destination, carry: { pauseId, boundary: excerpt.boundary, excerpt: excerpt.excerpt },
   })).toMatchObject({ outcome: "accepted" });
-  return { excerpt, replacement: `${task}.a2` };
+  return { excerpt, replacement: `${task}.a2`, previews, previewMs };
 }
 
 /** Wait until the parent's row of the replacement is terminal, then read what the client can see. */
@@ -586,14 +594,14 @@ async function reassignCase(runtime: Runtime, direction: "to second" | "from sec
     const destinationSide = direction === "from second" ? w.parentSide : REMOTE ? null : w.secondSide;
     const earlier = destinationSide?.opened.length;
     const { task, attempt } = await spawn(w, source, sourceRuntime(runtime), SCRIPTED);
-    const { excerpt, replacement } = await reassign(w, task, attempt, { target: destination, runtime });
+    const { excerpt, replacement, previews, previewMs } = await reassign(w, task, attempt, { target: destination, runtime });
     const end = await settled(w, task, attempt, replacement);
     const start = destinationSide?.opened.slice(earlier)
       .flatMap(opened => opened.starts.map(start => ({ ...start, events: opened.events })))
       .find(start => start.input.requireNativeReceipt);
     const { notice, ...rest } = end;
     const report = {
-      case: "reassign", runtime, direction, remoteSecond: REMOTE, ...rest,
+      case: "reassign", runtime, direction, remoteSecond: REMOTE, previews, previewMs, ...rest,
       delivered: notice ? { matchesExcerpt: notice.delivered === excerpt.text, entries: notice.entries, dropped: notice.dropped } : null,
       ...(start && { destination: {
         delivery: start.result?.delivery ?? null, carriedExcerpt: !!start.input.recoveredContext?.includes(excerpt.text),
