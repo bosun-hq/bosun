@@ -1884,11 +1884,13 @@ export class ThreadRuntime {
       }
       case "answer": {
         this.checkBindingEpoch(cmd.request, cmd.bind, cmd.item);
+        if (cmd.decline) this.checkDeclinable(cmd.item, cmd.request, cmd.bind);
         const adapter = this.adapter;
         if (!adapter) throw new CommandError("stale_question");
         const run = adapter.activeRunId;
         const result = await this.nativeCommand(ctx, { outcome: "accepted", disposition: "applied", item: cmd.item }, () => adapter.answer({
           item: cmd.item, request: cmd.request, bind: cmd.bind, answer: cmd.answer, origin: "user", by: ctx.from,
+          ...(cmd.decline && { decline: cmd.decline }),
         }), adapter);
         if (result.outcome === "accepted" && run) this.deps.taskAnswered?.(run, adapter.runtimeGen, cmd.request, cmd.item);
         return result;
@@ -1902,6 +1904,14 @@ export class ThreadRuntime {
       : PENDING_KINDS.flatMap(kind => store.items(this.thread, kind)).find(body => body.data.request === request && body.data.bind === bind);
     if (current && current.data.request === request && (current.data.runtimeEpoch ?? 0) !== this.runtimeEpoch) {
       throw new CommandError(item ? "stale_question" : "bind_mismatch");
+    }
+  }
+
+  /** A decline is accepted only for the waiting card that offers it, whatever its adapter would make of an empty answer. */
+  private checkDeclinable(item: string, request: string, bind: string) {
+    const card = this.deps.store.item(this.thread, item);
+    if (card?.status === "waiting" && card.data.request === request && card.data.bind === bind && card.data.declinable !== true) {
+      throw new CommandError("invalid_answer", "this question cannot be declined");
     }
   }
 

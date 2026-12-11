@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { createAccount, createDevice } from "@bosun/identity";
-import { NativeSessionMissing, provenanceHeader, type AdapterConfig, type StartRunInput } from "./adapters/types.ts";
+import {
+  NativeSessionMissing, provenanceHeader, type AdapterConfig, type CommandResult, type StartRunInput, type VerifiedAnswer,
+} from "./adapters/types.ts";
 import { SqliteEventLog } from "./eventlog.ts";
 import type { IdentityProvider } from "./identity.ts";
 import { DaemonStore } from "./store.ts";
@@ -29,6 +31,8 @@ function makeRuntime({ now }: { now: () => number }) {
   let openSeq = 0;
   let failMissingResume: string | undefined;
   let emitToolImageOnNextRun = false;
+  const answered: VerifiedAnswer[] = [];
+  let answerResult: CommandResult = { ok: false, code: "stale_question" };
 
   const openAdapter: AdapterFactory = async (info, config: AdapterConfig) => {
     const runtime = info.runtime as "claude" | "codex" | "dsh";
@@ -87,7 +91,7 @@ function makeRuntime({ now }: { now: () => number }) {
       async steer() { return { ok: false, code: "stale_run" }; },
       async interrupt() { return { ok: false, code: "stale_run" }; },
       async resolveApproval() { return { ok: false, code: "unknown_request" }; },
-      async answer() { return { ok: false, code: "stale_question" }; },
+      async answer(input) { answered.push(input); return answerResult; },
     };
   };
 
@@ -108,7 +112,8 @@ function makeRuntime({ now }: { now: () => number }) {
   });
 
   return {
-    store, writer, runtime, logs, starts, thread, ctx,
+    store, writer, runtime, logs, starts, thread, ctx, answered,
+    setAnswerResult: (result: CommandResult) => { answerResult = result; },
     setMissingResume: (native?: string) => { failMissingResume = native; },
     setEmitToolImage: (enabled: boolean) => { emitToolImageOnNextRun = enabled; },
   };
@@ -360,5 +365,37 @@ test("ThreadRuntime attaches child task/attempt identity onto TaskCaller for pee
     }
   } finally {
     store.close();
+  }
+});
+
+test("a decline reaches the adapter only for a card that offers it, and a refused answer leaves the card waiting", async () => {
+  const t = makeRuntime({ now: () => 1000 });
+  try {
+    await t.runtime.apply({ op: "send", thread: t.thread, text: "ask", delivery: "new" }, t.ctx("cmd_1"));
+    const card = (item: string, extra: Record<string, unknown>) => t.writer.write({
+      kind: "question", item, ts: 1000, status: "waiting",
+      data: { request: `qst_${item}`, questions: [{ id: "q1", prompt: "Which?" }], answer: null, bind: "bnd", runtimeGen: "gen", ...extra },
+    });
+    card("itm_plain", {});
+    card("itm_declinable", { declinable: true });
+    const answer = (item: string, id: string, decline?: true) => t.runtime.apply({
+      op: "answer", thread: t.thread, item, request: `qst_${item}`, bind: "bnd", answer: {}, origin: "user",
+      ...(decline && { decline }),
+    }, t.ctx(id));
+    t.setAnswerResult({ ok: true });
+
+    await expect(answer("itm_plain", "cmd_2", true)).rejects.toMatchObject({ code: "invalid_answer" });
+    expect(t.answered).toEqual([]);
+    expect(await answer("itm_declinable", "cmd_3", true)).toMatchObject({ outcome: "accepted" });
+    expect(t.answered.at(-1)).toMatchObject({ item: "itm_declinable", decline: true, by: "dev_client" });
+    await answer("itm_plain", "cmd_4");
+    expect(t.answered.at(-1)).not.toHaveProperty("decline");
+
+    t.setAnswerResult({ ok: false, code: "invalid_answer", message: "no answer (q1)" });
+    await expect(answer("itm_declinable", "cmd_5")).rejects.toMatchObject({ code: "invalid_answer" });
+    expect(t.store.item(t.thread, "itm_declinable")?.status).toBe("waiting");
+  } finally {
+    await t.runtime.close();
+    t.store.close();
   }
 });

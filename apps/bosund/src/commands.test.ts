@@ -32,6 +32,13 @@ test("command bodies are validated at the entry point", () => {
   expect(parseCommandBody({ op: "queue_edit", thread: "t", queuedItem: "msg_1", retry: true })).toMatchObject({ action: "retry" });
 });
 
+test("an answer carries decline only as true, and an older body parses as before", () => {
+  const body = { op: "answer", thread: "t", item: "i", request: "r", bind: "b", answer: {}, origin: "user" };
+  expect(parseCommandBody(body)).toEqual({ ...body, op: "answer", origin: "user" });
+  expect(parseCommandBody({ ...body, decline: true })).toEqual({ ...body, op: "answer", origin: "user", decline: true });
+  for (const decline of [false, null, "true", 1, {}]) expect(code(() => parseCommandBody({ ...body, decline }))).toBe("invalid");
+});
+
 test("relay endpoint defaults to /ws and refuses other schemes", () => {
   expect(relayEndpoint("wss://relay.example")).toBe("wss://relay.example/ws");
   expect(relayEndpoint("ws://127.0.0.1:9/ws")).toBe("ws://127.0.0.1:9/ws");

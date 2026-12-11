@@ -229,6 +229,8 @@ export interface VerifiedAnswer {
   origin: "user";
   /** Verified client device id. */
   by: string;
+  /** The user declined the question; `answer` is then empty. Only for an item with `data.declinable`. */
+  decline?: true;
 }
 
 export type CommandErrorCode =
