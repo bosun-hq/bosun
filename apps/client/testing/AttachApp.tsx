@@ -88,7 +88,16 @@ mount(() => {
     if (fileUnavailable) throw new Error("fixture worktree unavailable");
     return [];
   };
-  const source: DataSource = Object.assign(fake, { commandActions, watchWorktreeAccess });
+  /** `refused=1`: the thread holds a message its writer refused because it could not reach the worktree. */
+  const refusedSend = params.refused ? { composerDraftStorage: {
+    async read() { return ""; },
+    async write() {},
+    async recoveryCopies(id: string) {
+      return id === "t-pay" ? [{ receipt: "res_refused", text: "send me", refusal: "unavailable" as const }] : [];
+    },
+    async dismiss() {},
+  } } : {};
+  const source: DataSource = Object.assign(fake, { commandActions, watchWorktreeAccess, ...refusedSend });
   const store = createStore(source);
   cleanup(() => store.dispose());
   void store.load().then(() => kind ? store.select("t-pay") : store.view.set("new"));

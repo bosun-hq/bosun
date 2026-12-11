@@ -434,12 +434,22 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const terminals = new Map<ThreadId, TerminalTabs>();
   /** §3.3: threads whose writer last refused a file read or a terminal because it could not reach their directory. */
   const refusedAccess = signal<ReadonlySet<ThreadId>>(new Set<ThreadId>());
-  const noteAccess = (thread: ThreadId, refused: boolean) => refusedAccess.update((all) => {
-    if (all.has(thread) === refused) return all;
-    const next = new Set(all);
-    if (refused) next.add(thread); else next.delete(thread);
-    return next;
-  });
+  /** Refused sends, by receipt, that a later served read or terminal has answered: they no longer mark the worktree. */
+  const answeredRefusals = signal<ReadonlySet<string>>(new Set<string>());
+  const accessRefusals = () => (activeDraft()?.recoveryIds() ?? [])
+    .filter((receipt) => ["unavailable", "not_readable"].includes(activeDraft()!.refusal(receipt) ?? ""));
+  const noteAccess = (thread: ThreadId, refused: boolean) => {
+    if (!refused && thread === selectedId()) {
+      const answered = accessRefusals();
+      if (answered.length) answeredRefusals.update((all) => new Set([...all, ...answered]));
+    }
+    refusedAccess.update((all) => {
+      if (all.has(thread) === refused) return all;
+      const next = new Set(all);
+      if (refused) next.add(thread); else next.delete(thread);
+      return next;
+    });
+  };
   const unwatchAccess = source.watchWorktreeAccess?.(noteAccess);
   const terminalLimiters = new Map<string, TerminalRateLimiter>();
   const referencePending = signal(false);
@@ -4288,8 +4298,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     /** §3.3: the open attached thread's writer last refused a send, a file read or a terminal because it cannot reach the
      * worktree; trying again may work. */
     unreachableWorktree: (thread: string) => thread === selectedId() && summary()?.attachment?.state === "attached" &&
-      (refusedAccess().has(thread) ||
-        (activeDraft()?.recoveryIds() ?? []).some(receipt => ["unavailable", "not_readable"].includes(activeDraft()!.refusal(receipt) ?? ""))),
+      (refusedAccess().has(thread) || accessRefusals().some((receipt) => !answeredRefusals().has(receipt))),
     canRetryUnresolvedDraft: (receipt: string) => !!source.retryComposerSend && !!activeDraft()?.canRetry(receipt) &&
       (!readOnly() || (!!activeDraft()?.nativeAnswer(receipt) && !questionReadOnly())),
     async retryUnresolvedDraft(receipt: string) {
@@ -4297,6 +4306,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const entry = activeDraft();
       if (!thread || !entry || !source.retryComposerSend ||
         (readOnly() && (!entry.nativeAnswer(receipt) || questionReadOnly()))) return;
+      // Sent again, it may be refused again.
+      answeredRefusals.update((all) => new Set([...all].filter((answered) => answered !== receipt)));
       try {
         await entry.retry(receipt, () => source.retryComposerSend!(thread, receipt));
         if (selectedId() === thread) heldNotice.set(null);

@@ -130,6 +130,13 @@ test("the phone base sheet submits the chosen remote ref", async () => {
   await app.waitFor('text:/"base":"refs/remotes/origin/main"/');
 });
 
+test("a served access check withdraws the warning a refused send left", async () => {
+  const app = await start({ thread: "manual", access: "1", refused: "1" });
+  await app.waitFor("id:workspace-chip >> text:暂时无法访问工作树");
+  await app.press("id:workspace-retry");
+  await app.waitUntil(() => !app.shows("text:暂时无法访问工作树"));
+});
+
 test("retrying a refused file read keeps the warning until the worktree is reachable", async () => {
   const app = await start({ thread: "manual", access: "1" });
   await app.waitFor("id:workspace-chip");
