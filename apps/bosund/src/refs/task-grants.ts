@@ -2,6 +2,7 @@ import type { DeviceList } from "@bosun/identity";
 import { canTransition, isTerminal, type CommandEnvelope, TASK_STATES, type TaskState } from "@bosun/protocol";
 import { CommandError } from "../commands.ts";
 import type { DaemonStore } from "../store.ts";
+import { TASK_OUTBOX_TABLE } from "../subtasks/reassign-fence.ts";
 
 const READ_STATES = new Set<TaskState>(["accepted", "running", "waiting_approval", "waiting_input", "stalled"]);
 const MAILBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -28,10 +29,7 @@ export class TaskRefGrants {
         task TEXT NOT NULL, attempt TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL,
         PRIMARY KEY (task, attempt, source, ref)
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS ref_task_outbox (
-        id TEXT PRIMARY KEY, task TEXT NOT NULL, attempt TEXT NOT NULL, envelope TEXT NOT NULL,
-        not_after INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 0
-      ) STRICT;
+      ${TASK_OUTBOX_TABLE}
     `);
     const columns = store.log.db.query<{ name: string }, []>("PRAGMA table_info(ref_task_attempts)").all();
     if (!columns.some(({ name }) => name === "reason")) {
@@ -122,7 +120,9 @@ export class TaskRefGrants {
 
   /** A given-up attempt's sealed commands are never sent (§8.1b). */
   abandon(task: string, attempt: string): void {
-    this.store.log.db.query("DELETE FROM ref_task_outbox WHERE task = ? AND attempt = ?").run(task, attempt);
+    this.store.atomic(() => {
+      this.store.log.db.query("DELETE FROM ref_task_outbox WHERE task = ? AND attempt = ?").run(task, attempt);
+    });
   }
 
   /** Verified device removal terminates the current attempt independently of a target ACK. */
@@ -168,8 +168,11 @@ export class TaskRefGrants {
     ).all(now);
   }
 
+  /** The relay took a sealed command, or its target answered it. An owned write: the table is fenced (§8.8). */
   markQueued(id: string): void {
-    this.store.log.db.query("UPDATE ref_task_outbox SET queued = 1 WHERE id = ?").run(id);
+    this.store.atomic(() => {
+      this.store.log.db.query("UPDATE ref_task_outbox SET queued = 1 WHERE id = ?").run(id);
+    });
   }
 
   prune(now: number): void {

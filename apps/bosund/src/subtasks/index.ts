@@ -322,6 +322,8 @@ export class Subtasks {
       cancel(row: ParentAttempt): void;
       /** The attempt was given up: nothing sealed for it is sent any more (§8.1b). */
       abandon?(row: ParentAttempt): void;
+      /** A reassigned spawn is settled with the relay: its sealed entry is not owed any more (§8.8). */
+      received?(row: ParentAttempt): void;
       revalidate?(row: ParentAttempt): boolean | "renew";
       retry?: UserRetryHost;
     },
@@ -909,6 +911,7 @@ export class Subtasks {
         row.state !== "cancelling" || !canTransition(row.state, "cancelled", { by: "parent", revoked: true })) return false;
       this.setParentState(row, "cancelled");
       row.proof = "revoked";
+      if (this.journal.reassignIntent(row.attempt)) this.outbound?.received?.(row);
       this.writeParent(row);
       if (row.current && row.orchestrationVersion === 1) this.emitOutcome(row);
       this.recheckDependencies();
@@ -970,6 +973,8 @@ export class Subtasks {
             carriedFirstTurn: row.carriedFirstTurn === true, ...(ack.reason && { reason: ack.reason }) }
         : {};
       if (!updatingPause && !replacingApproval && !nextRun && !canTransition(row.state, ack.state, opts)) return false;
+      // The target's answer proves it received a reassigned spawn, whatever the relay's own receipt did.
+      if (this.journal.reassignIntent(row.attempt)) this.outbound?.received?.(row);
       const wasCancelling = row.state === "cancelling";
       if (!updatingPause) this.setParentState(row, ack.state);
       row.outcome = typeof ack.result === "string" && ack.resultFormat !== "json"

@@ -10,6 +10,7 @@ import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
 import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
 import { RETRY_FENCE_TABLES } from "./retry-fence.ts";
+import { REASSIGN_TABLES } from "./reassign-fence.ts";
 
 export type StoredTaskPolicyRule = Omit<TaskPolicyRule, "maxMode"> & { maxMode: BosunMode };
 export type StoredTaskPolicy = { rule: StoredTaskPolicyRule; revision: number };
@@ -232,19 +233,6 @@ export type ChildAnswer = VerifiedAnswer & { childThread: string };
 
 /** The terminal states of the target, as `acks` filters them in SQL. */
 const TERMINAL_ACKS = "'not_started', 'declined', 'done', 'failed', 'cancelled'";
-
-/**
- * One row per reassign on the parent, and one per accepted carried attempt on its destination (§8.8). The local fence
- * `subtask_reassign` is derived from these rows, so they are written only in owned transactions.
- */
-export const REASSIGN_TABLES = `
-CREATE TABLE IF NOT EXISTS subtask_reassign (
-  attempt TEXT PRIMARY KEY, from_attempt TEXT NOT NULL, task TEXT NOT NULL, intent TEXT NOT NULL
-) STRICT;
-CREATE TABLE IF NOT EXISTS subtask_reassign_incoming (
-  attempt TEXT PRIMARY KEY, accepted INTEGER NOT NULL DEFAULT 0, submission TEXT
-) STRICT;
-`;
 
 /** What a signed reassign approved. Written once and never changed. */
 export interface ReassignIntent {

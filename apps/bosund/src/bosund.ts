@@ -803,6 +803,7 @@ export class Bosund {
         },
         cancel: row => this.taskGrants.beginCancel(row.task, row.attempt, row.parentThread, row.target),
         abandon: row => this.taskGrants.abandon(row.task, row.attempt),
+        received: row => this.taskGrants.markQueued(row.spawnCommand),
         revalidate: row => {
           const runtime = this.threads.get(row.parentThread);
           const adapter = runtime?.currentAdapter;

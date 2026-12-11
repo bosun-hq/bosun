@@ -6,6 +6,7 @@ import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
 import { submissionFence } from "./submissions.ts";
+import { SUBTASK_REASSIGN_FENCE } from "./subtasks/reassign-fence.ts";
 import { RETRY_EXACT_BASE } from "./subtasks/retry-fence.ts";
 import { THREAD_FORK_FENCES } from "./thread-fork-fences.ts";
 import { VERSION } from "./version.ts";
@@ -36,7 +37,7 @@ export interface LocalFence {
 
 /** One entry per feature, appended by that feature. Names are never removed (a retired fence keeps `holds`). */
 export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze(
-  [submissionFence(), RETRY_EXACT_BASE, ...THREAD_FORK_FENCES, WORKTREE_ATTACH_FENCE]);
+  [submissionFence(), RETRY_EXACT_BASE, ...THREAD_FORK_FENCES, WORKTREE_ATTACH_FENCE, SUBTASK_REASSIGN_FENCE]);
 
 export const REQUIRED_FEATURE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS required_feature (
