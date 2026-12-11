@@ -521,6 +521,7 @@ export class InventoryPublisher {
         ...(body.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
         ...(profilesEnforced() && body.taskProfileChildren === true && { taskProfileChildren: true as const }),
         ...(body.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
+        ...(body.worktreeBaseExact === true && { worktreeBaseExact: true as const }),
         ...(Object.keys(defaultModels).length && { defaultModels }),
       }];
     });

@@ -193,6 +193,8 @@ export interface TaskTarget {
   policy: "accept" | "ask" | "reject" | "unknown";
   taskRefCopies?: true;
   worktreeWorkspace?: true;
+  /** The target accepts spawn version 3, an exact start (§§8.4.1, 11.5). */
+  worktreeBaseExact?: true;
   taskOrchestrationV1?: true;
   /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
   taskProfileChildren?: true;
@@ -490,7 +492,7 @@ export class TaskTools {
    */
   private listedTarget(target: TaskTarget) {
     const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
-      ...listed } = target;
+      worktreeBaseExact: _exact, ...listed } = target;
     const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
       if (!this.tasks.journal.profiles) return [runtime];
       const profile = runtimeProfile(runtime.id);
