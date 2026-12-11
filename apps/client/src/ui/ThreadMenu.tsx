@@ -10,12 +10,14 @@
 // opened through `store.requestThreadDelete`.
 import { type Signal, signal, Text, token, View } from "nsh";
 import { Input, Popover } from "nsh/base";
+import { ticketEdit } from "../data/sidebar-tasks";
 import {
   archivedTarget, canRetryDelete, pinnedTarget, threadDeleteLines, threadDeleteMessages, threadMenuEntries, threadMenuProgress, TITLE_TOO_LONG,
   titleCounter, titleEdit, type ThreadDeleteOutcome, type ThreadMenuEntry,
 } from "../data/thread-actions";
 import type { Store } from "../store";
 import { Button } from "./kit";
+import { compositionTracker } from "./ime";
 import { Bullets, DangerButton, Glyph, Modal } from "./settings/AccountPage";
 
 export function Entry(props: { id: string; label: string; danger?: boolean; disabled?: boolean; onPress: () => void }) {
@@ -69,43 +71,71 @@ export function ThreadRenameDialog(props: { store: Store }) {
   return <If when={s.threadRenameRequest()}>{request => <RenameDialog store={s} request={request()} />}</If>;
 }
 
-/** A single-line field over the title. Enter saves and Escape cancels, except while an input method composes: the Enter
- * that commits a composition (and the Escape that cancels one) belongs to the input method. The title is trimmed and at
- * most 200 code points (§6). */
-function RenameDialog(props: { store: Store; request: { id: string; title: string } }) {
+/** A single-line field over the title (plus optional ticket key when supported). Enter saves and Escape cancels, except
+ * while an input method composes. The title is trimmed and at most 200 code points (§6); ticket at most 64 code points. */
+function RenameDialog(props: { store: Store; request: { id: string; title: string; ticket: string } }) {
   const s = props.store;
   const text = signal(props.request.title);
+  const ticket = signal(props.request.ticket);
   const error = signal<string | null>(null);
   const composing = signal(false);
+  const saving = signal(false);
+  const composition = compositionTracker();
   // The submit that ends a composition can arrive right after the composition reports it ended.
   let composedAt = 0;
-  const busy = () => s.threadBusy().has(props.request.id);
+  const busy = () => saving() || s.threadBusy().has(props.request.id);
+  const canTicket = () => s.canTicket(props.request.id);
   const edit = () => titleEdit(text());
+  const parsedTicket = () => canTicket() ? ticketEdit(ticket()) : { ok: true as const, ticket: null };
   const tooLong = () => { const current = edit(); return !current.ok && current.reason === "too_long"; };
-  const close = () => { if (!composing()) s.threadRenameRequest.set(null); };
-  const save = async () => {
-    if (composing() || Date.now() - composedAt < 50 || busy() || !edit().ok) return;
-    error.set(null);
-    const failure = await s.renameThread(props.request.id, text());
-    if (failure) error.set(failure);
-    else s.threadRenameRequest.set(null);
+  const ticketError = () => {
+    const t = parsedTicket();
+    return t.ok ? null : t.reason === "too_long" ? "Ticket 编号最多 64 个字" : "Ticket 编号不能包含控制字符";
   };
-  return <Modal id="thread-rename-dialog" title="重命名线程" close={close} height={220} dismissable={!busy()}>
+  const close = () => { if (!composing() && !busy()) s.threadRenameRequest.set(null); };
+  const save = async () => {
+    if (composing() || Date.now() - composedAt < 50 || busy() || !edit().ok || !parsedTicket().ok) return;
+    error.set(null);
+    saving.set(true);
+    try {
+      const failure = canTicket()
+        ? await s.updateTaskMeta(props.request.id, { title: text(), ticket: ticket() })
+        : await s.renameThread(props.request.id, text());
+      if (failure) error.set(failure);
+      else s.threadRenameRequest.set(null);
+    } finally {
+      saving.set(false);
+    }
+  };
+  return <Modal id="thread-rename-dialog" title="重命名线程" close={close} height={canTicket() ? 290 : 220} dismissable={!busy()}>
+    <If when={canTicket()}>
+      <View style={{ gap: 6 }}>
+        <Text class="text-xs font-medium leading-4 text-subtitle">Ticket 编号（可选）</Text>
+        <Input testID="thread-ticket-input" accessibilityLabel="Ticket 编号" placeholder="例如 BOS-412，留空清除" autoCorrect={false}
+          value={ticket()} onChange={({ value }) => { ticket.set(value); error.set(null); }}
+          onCompositionChange={({ composing: active }) => { if (!active && composing()) composedAt = Date.now(); composing.set(active); composition(active); }}
+          onBlur={() => { composing.set(false); composition(false); }}
+          onSubmit={() => void save()}
+          focusStyle={{ borderColor: token(ticketError() ? "danger" : "focus"), borderWidth: 2 }}
+          class={`h-9 rounded-lg border bg-surface px-3 font-mono text-sm text-title ${ticketError() ? "border-danger-border" : "border-input"}`} />
+      </View>
+    </If>
     <View style={{ gap: 6 }}>
       <Text class="text-xs font-medium leading-4 text-subtitle">标题</Text>
       <Input testID="thread-rename-input" accessibilityLabel="标题" autoFocus autoCorrect={false}
         value={text()} onChange={({ value }) => { text.set(value); error.set(null); }}
-        onCompositionChange={({ composing: active }) => { if (!active && composing()) composedAt = Date.now(); composing.set(active); }}
+        onCompositionChange={({ composing: active }) => { if (!active && composing()) composedAt = Date.now(); composing.set(active); composition(active); }}
+        onBlur={() => { composing.set(false); composition(false); }}
         onSubmit={() => void save()}
         focusStyle={{ borderColor: token(tooLong() ? "danger" : "focus"), borderWidth: 2 }}
         class={`h-10 rounded-lg border bg-surface px-3 text-sm text-title ${tooLong() ? "border-danger-border" : "border-input"}`} />
     </View>
-    <If when={error() ?? (tooLong() ? TITLE_TOO_LONG : titleCounter(text()))}>{message =>
-      <Text testID="thread-rename-note" class="text-xs leading-4" classList={{ "text-danger": !!error() || tooLong(), "text-description": !error() && !tooLong() }}>{message()}</Text>}</If>
+    <If when={error() ?? ticketError() ?? (tooLong() ? TITLE_TOO_LONG : titleCounter(text()))}>{message =>
+      <Text testID="thread-rename-note" class="text-xs leading-4" classList={{ "text-danger": !!error() || !!ticketError() || tooLong(), "text-description": !error() && !ticketError() && !tooLong() }}>{message()}</Text>}</If>
     <View class="mt-1.5 flex-row justify-end gap-2">
       <Button testID="thread-rename-cancel" label="取消" variant="tertiary" onPress={() => s.threadRenameRequest.set(null)} disabled={busy()} />
       <Button testID="thread-rename-save" label={busy() ? "正在保存…" : "保存"} variant="primary" onPress={() => void save()}
-        disabled={busy() || !edit().ok} />
+        disabled={busy() || !edit().ok || !parsedTicket().ok} />
     </View>
   </Modal>;
 }
@@ -118,10 +148,14 @@ export function ThreadMenu(props: {
 }) {
   const s = props.store;
   const menu = props.open ?? signal(false);
-  const pinned = () => !!s.threads().find((t) => t.id === props.id)?.pinned;
+  const thread = () => s.threads().find((t) => t.id === props.id);
+  const pinned = () => !!thread()?.pinned;
   const entries = () => threadMenuEntries({
     archived: props.archived, canArchive: s.canArchive(), canDelete: s.canDelete(props.id), connected: s.connection() === "connected",
     pinned: pinned(), canPin: s.canPin(props.id), canRename: s.canRename(props.id),
+    canWorkStatus: s.canWorkStatus(props.id),
+    workStatus: thread()?.workStatus,
+    taskStatus: thread() ? s.taskStatusOf(thread()!) : undefined,
   });
   const waiting = () => s.archiveWaitingFor(props.id) !== undefined;
   const busy = () => s.threadBusy().has(props.id);
@@ -131,6 +165,9 @@ export function ThreadMenu(props: {
     pressed.set(entry.id);
     if (entry.id === "delete") { menu.set(false); s.requestThreadDelete(props.id); return; }
     if (entry.id === "rename") { menu.set(false); s.requestThreadRename(props.id); return; }
+    if (entry.id === "status_todo") { if (await s.setWorkStatus(props.id, "todo")) menu.set(false); return; }
+    if (entry.id === "status_review") { if (await s.setWorkStatus(props.id, "review")) menu.set(false); return; }
+    if (entry.id === "status_clear") { if (await s.setWorkStatus(props.id, null)) menu.set(false); return; }
     // A pin shows at once; a refusal puts it back and stays in the menu.
     if (entry.id === "pin" || entry.id === "unpin") { if (await s.setPinned(props.id, pinnedTarget(entry.id))) menu.set(false); return; }
     // The edit is signed and queued; the row says 正在归档… until the relay returns it. A refusal stays in the menu.

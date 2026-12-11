@@ -237,3 +237,29 @@ test("a cached key omitted from a revoked writer's signed cutoff cannot open met
   keyring.add(f.key);
   expect(projectThreadMeta(retained, context, 1, AT).fields.title?.value).toBe("Original");
 });
+
+test("ticket and workStatus seal, validate, LWW-merge, and clear to null", () => {
+  const f = fixture();
+  const t1 = f.write(mac, { field: "ticket", value: "BOS-412", hlc: f.hlc(mac, AT) });
+  const s1 = f.write(mac, { field: "workStatus", value: "review", hlc: f.hlc(mac, AT + 1) });
+  expect(JSON.stringify(t1)).not.toContain("BOS-412");
+  expect(JSON.stringify(s1)).not.toContain("review");
+  const projected = f.project([t1, s1], 0, AT + 2);
+  expect(projected.fields.ticket?.value).toBe("BOS-412");
+  expect(projected.fields.workStatus?.value).toBe("review");
+
+  const t2 = f.write(phone, { field: "ticket", value: null, hlc: f.hlc(phone, AT + 5) });
+  const s2 = f.write(phone, { field: "workStatus", value: "done", hlc: f.hlc(phone, AT + 5) });
+  const updated = f.project([t1, s1, t2, s2], 0, AT + 5);
+  expect(updated.fields.ticket?.value).toBeNull();
+  expect(updated.fields.workStatus?.value).toBe("done");
+
+  // Invalid ticket / workStatus values are rejected by schema validation.
+  const bad = [
+    f.seal(mac, { field: "ticket", value: "   ", hlc: f.hlc(mac, AT + 10) }),
+    f.seal(mac, { field: "ticket", value: "A".repeat(65), hlc: f.hlc(mac, AT + 10) }),
+    f.seal(mac, { field: "ticket", value: "BOS\n412", hlc: f.hlc(mac, AT + 10) }),
+    f.seal(mac, { field: "workStatus", value: "bogus", hlc: f.hlc(mac, AT + 10) }),
+  ];
+  expect(f.project(bad, 0, AT + 10).fields).toEqual({});
+});

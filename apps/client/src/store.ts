@@ -1,4 +1,4 @@
-import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
+import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource, type WorkStatus } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
 import { comparePosition } from "./data/types";
@@ -42,6 +42,10 @@ import {
 import { detailsAskedKey, detailsMode, detailsShow, detailsToggle } from "./data/detailsLayout";
 import { codexChildThread } from "./data/threadRelationships";
 import { hasOwnTitle, namedByPrompt, promptTitle, threadDisplayTitle } from "./data/threadTitle";
+import {
+  DEFAULT_SIDEBAR_FILTER, shouldSendWorkStatus, threadTaskStatus, threadTicket, ticketEdit,
+  type SidebarFilter, type SidebarGroupMode, type SidebarStatusFilter, type TaskStatus,
+} from "./data/sidebar-tasks";
 import { matchesTimelineItem, windowLabel } from "./data/limits";
 import { isWaitingDecision, latchSubagents, parentTimelineItems } from "./data/subagent";
 import { subagentGrouper } from "./data/subagentGroup";
@@ -307,6 +311,8 @@ function mergeRecord(records: TimelineRecord[], entry: TimelineRecord) {
 
 /** Where this device keeps the time it began tracking unread results (data/read-position.ts). */
 const UNREAD_SINCE_KEY = "bosun.unread.since";
+const SIDEBAR_GROUP_BY_KEY = "bosun.sidebar.groupBy";
+type PendingMetaEdit = { pinned?: boolean; title?: string; ticket?: string | null; workStatus?: WorkStatus | null };
 
 export function createStore(source: DataSource, editors?: Editors, directory?: StoreDirectory,
   repository = source.chatSettings, attachmentExporter = directory?.attachmentExporter) {
@@ -318,9 +324,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const discoveryPending = signal(source.projectSource?.discoveryPending?.() ?? false);
   const threadIndex = directory?.threadIndex ?? signal<ThreadSummary[]>([]);
   const metadata = signal<ReadonlyMap<ThreadId, ThreadMetadata>>(new Map());
-  /** Pin and title edits this client signed that the relay has not returned yet: shown at once over the verified value,
-   * dropped when the relay returns it (or when the edit fails, which puts the verified value back). */
-  const pendingEdits = signal<ReadonlyMap<ThreadId, { pinned?: boolean; title?: string }>>(new Map());
+  /** Pin, title, ticket and workStatus edits this client signed that the relay has not returned yet: shown at once over
+   * the verified value, dropped when the relay returns it (or when the edit fails, which puts the verified value back). */
+  const pendingEdits = signal<ReadonlyMap<ThreadId, PendingMetaEdit>>(new Map());
   /** The registered project inventory, fed by the window: it names the projects a live thread
    * summary only knows by id. */
   const registeredProjects = signal<readonly Project[]>([]);
@@ -405,6 +411,19 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const continueErrors = signal<Readonly<Record<ThreadId, { method: ContinueMethod; reason: ContinueError; definitive?: boolean }>>>({});
   /** Collapsed project groups. */
   const collapsed = signal<ReadonlySet<string>>(new Set());
+  /** Groups whose older threads have been explicitly expanded past DEFAULT_GROUP_LIMIT. */
+  const expandedGroups = signal<ReadonlySet<string>>(new Set());
+  /** Sidebar persistent in-place filter & grouping state (independent from the ⌘K overlay). */
+  const sidebarFilter = signal<SidebarFilter>(DEFAULT_SIDEBAR_FILTER);
+  let groupByTouched = false;
+  void Storage.getItem(SIDEBAR_GROUP_BY_KEY).then((stored) => {
+    if (disposed || groupByTouched) return;
+    if (stored === "project" || stored === "machine" || stored === "status") {
+      sidebarFilter.update((current) => current.groupBy === stored ? current : { ...current, groupBy: stored });
+    }
+  }).catch(() => {});
+  /** Threads whose new_result was opened for inspection and stay in 待验收 until completed or continued. */
+  const retainedReview = signal<ReadonlySet<ThreadId>>(new Set());
   const view = signal<View>("thread");
   /** How the 任务 view shows its cards: 列表 (the default) or 编排图. Kept for the window while it is open, as the 用量 view keeps
    * its tab; another window starts with 列表. */
@@ -1382,11 +1401,23 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (message) next.set(id, message); else next.delete(id);
     return next;
   });
-  const holdThread = (id: ThreadId, held: boolean) => threadBusy.update((current) => {
-    const next = new Set(current);
-    if (held) next.add(id); else next.delete(id);
-    return next;
-  });
+  const threadBusyCounts = new Map<ThreadId, number>();
+  const holdThread = (id: ThreadId, held: boolean) => {
+    const nextCount = (threadBusyCounts.get(id) ?? 0) + (held ? 1 : -1);
+    if (nextCount > 0) {
+      threadBusyCounts.set(id, nextCount);
+      if (!threadBusy().has(id)) threadBusy.update((current) => new Set(current).add(id));
+    } else {
+      threadBusyCounts.delete(id);
+      if (threadBusy().has(id)) {
+        threadBusy.update((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  };
   /** Signed archive edits the relay has not returned yet (thread -> requested value). The edit is durable in the outbox
    * once `setThreadArchived` resolves, but the thread only changes when the relay echoes it, so the row says so. */
   const archivePending = signal<ReadonlyMap<ThreadId, boolean>>(new Map());
@@ -1437,10 +1468,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const thread = source.setThreadTitle && editable(id);
     return !!thread && !isImported(thread);
   };
-  const setEdit = (id: ThreadId, edit: { pinned?: boolean; title?: string }, keep: boolean) => pendingEdits.update((current) => {
+  const canTicket = (id: ThreadId) => {
+    const thread = source.setThreadTicket && editable(id);
+    return !!thread && !isImported(thread);
+  };
+  const canWorkStatus = (id: ThreadId) => {
+    const thread = source.setThreadWorkStatus && editable(id);
+    return !!thread && !isImported(thread);
+  };
+  const setEdit = (id: ThreadId, edit: PendingMetaEdit, keep: boolean) => pendingEdits.update((current) => {
     const next = new Map(current);
     const merged = { ...current.get(id) };
-    for (const key of Object.keys(edit) as ("pinned" | "title")[]) {
+    for (const key of Object.keys(edit) as (keyof PendingMetaEdit)[]) {
       if (keep) Object.assign(merged, { [key]: edit[key] });
       else if (merged[key] === edit[key]) delete merged[key];
     }
@@ -1448,15 +1487,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return next;
   });
   /** An edit is settled once the verified metadata shows the value it asked for. */
-  const settledEdits = () => {
+  const settledEdits = (targetId?: ThreadId) => {
     for (const [id, edit] of pendingEdits()) {
+      if (targetId !== undefined && id !== targetId) continue;
       const verified = metadata().get(id);
       if (edit.pinned !== undefined && verified?.pinned === edit.pinned) setEdit(id, { pinned: edit.pinned }, false);
       if (edit.title !== undefined && verified?.title === edit.title) setEdit(id, { title: edit.title }, false);
+      if (edit.ticket !== undefined && verified?.ticket === edit.ticket) setEdit(id, { ticket: edit.ticket }, false);
+      if (edit.workStatus !== undefined && verified?.workStatus === edit.workStatus) setEdit(id, { workStatus: edit.workStatus }, false);
     }
   };
   /** Shows the edit at once and signs it; a refusal takes it back and says why in the menu. Resolves true when queued. */
-  const signEdit = async (id: ThreadId, edit: { pinned: boolean } | { title: string }, send: () => Promise<void>): Promise<boolean> => {
+  const signEdit = async (id: ThreadId, edit: PendingMetaEdit, send: () => Promise<void>): Promise<boolean> => {
     batch(() => { holdThread(id, true); setFailure(id, null); setEdit(id, edit, true); });
     try {
       await send();
@@ -1479,13 +1521,74 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (!write || !canPin(id) || !shouldSendPin({ current, target: pinned, busy: threadBusy().has(id) })) return Promise.resolve(false);
     return signEdit(id, { pinned }, () => write.call(source, id, pinned));
   };
-  /** The rename dialog, one for the window like the delete confirmation (a row's menu can unmount under it). */
-  const threadRenameRequest = signal<{ id: ThreadId; title: string } | null>(null);
+  /** Set or clear a thread's ticket key (§6 `ticket`). */
+  const setTicket = async (id: ThreadId, raw: string | null): Promise<string | null> => {
+    const write = source.setThreadTicket;
+    const thread = threads().find((t) => t.id === id);
+    if (!write || !thread || !canTicket(id)) return threadActionFailure(null);
+    if (threadBusy().has(id)) return null;
+    const parsed = raw === null ? { ok: true as const, ticket: null } : ticketEdit(raw);
+    if (!parsed.ok) return parsed.reason === "too_long" ? "Ticket 编号最多 64 个字" : "Ticket 编号不能包含控制字符";
+    if ((thread.ticket ?? null) === parsed.ticket && !(parsed.ticket === null && thread.ticket === undefined && threadTicket(thread) !== null)) {
+      return null;
+    }
+    const queued = await signEdit(id, { ticket: parsed.ticket }, () => write.call(source, id, parsed.ticket));
+    return queued ? null : threadFailure().get(id) ?? threadActionFailure(null);
+  };
+  /** Set or clear a thread's workflow status (§6 `workStatus`). */
+  const setWorkStatus = async (id: ThreadId, status: WorkStatus | null): Promise<boolean> => {
+    const wasRetained = retainedReview().has(id);
+    if (status !== "review" && wasRetained) {
+      retainedReview.update((set) => {
+        const next = new Set(set);
+        next.delete(id);
+        return next;
+      });
+    }
+    const write = source.setThreadWorkStatus;
+    const current = threads().find((t) => t.id === id)?.workStatus;
+    if (!write || !canWorkStatus(id)) {
+      if (status === "review") retainedReview.update((set) => new Set(set).add(id));
+      return status === null && wasRetained;
+    }
+    if (!shouldSendWorkStatus({ current, target: status, busy: threadBusy().has(id) })) {
+      // Clearing local retainedReview when no persisted workStatus was written is still a complete action.
+      return status === null && wasRetained && !threadBusy().has(id);
+    }
+    return signEdit(id, { workStatus: status }, () => write.call(source, id, status));
+  };
+  /** Mark a task completed and archive it out of the active sidebar list in one step. */
+  const completeThread = async (id: ThreadId): Promise<boolean> => {
+    const hadRetained = retainedReview().has(id);
+    if (hadRetained) {
+      retainedReview.update((set) => {
+        const next = new Set(set);
+        next.delete(id);
+        return next;
+      });
+    }
+    // Archive first so a refused archive never leaves an unarchived thread stranded with workStatus="done".
+    const archived = await setArchived(id, true);
+    if (!archived) {
+      if (hadRetained) retainedReview.update((set) => new Set(set).add(id));
+      return false;
+    }
+    if (canWorkStatus(id) && connection() === "connected") {
+      await setWorkStatus(id, "done").catch(() => {});
+    }
+    return true;
+  };
+  /** The rename/edit-task dialog, one for the window like the delete confirmation (a row's menu can unmount under it). */
+  const threadRenameRequest = signal<{ id: ThreadId; title: string; ticket: string } | null>(null);
   const requestThreadRename = (id: ThreadId) => {
     const thread = threads().find((t) => t.id === id);
     if (!thread || !canRename(id)) return;
     // The field starts from the name the row shows (also one taken from the first prompt), never from a placeholder.
-    threadRenameRequest.set({ id, title: hasOwnTitle(thread.title, thread.id) ? thread.title : "" });
+    threadRenameRequest.set({
+      id,
+      title: hasOwnTitle(thread.title, thread.id) ? thread.title : "",
+      ticket: threadTicket(thread) ?? "",
+    });
   };
   /** Signs the new title. Resolves null when it was queued (or there was nothing to change), else the words to show. */
   const renameThread = async (id: ThreadId, input: string): Promise<string | null> => {
@@ -1498,6 +1601,79 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (!edit.ok) return edit.reason === "too_long" ? TITLE_TOO_LONG : null;
     const queued = await signEdit(id, { title: edit.title }, () => write.call(source, id, edit.title));
     return queued ? null : threadFailure().get(id) ?? threadActionFailure(null);
+  };
+  /** Signs title and optional ticket edits together from the task edit dialog. */
+  const updateTaskMeta = async (id: ThreadId, input: { title: string; ticket?: string }): Promise<string | null> => {
+    // Capture the ticket displayed *before* renaming so renaming a title to include a ticket while leaving the
+    // ticket field untouched never signs an unintended `ticket: null` suppression.
+    const before = threads().find((t) => t.id === id);
+    const displayedBefore = before ? threadTicket(before) ?? "" : "";
+    const titleError = await renameThread(id, input.title);
+    if (titleError) return titleError;
+    if (input.ticket !== undefined && canTicket(id)) {
+      const nextTrimmed = input.ticket.trim();
+      if (nextTrimmed !== displayedBefore) {
+        const ticketError = await setTicket(id, nextTrimmed || null);
+        if (ticketError) return ticketError;
+      }
+    }
+    return null;
+  };
+  /** Apply initial encrypted metadata right after thread creation, tolerating brief thread-head / key-grant propagation. */
+  const applyInitialTaskMeta = (threadId: ThreadId, input: { title?: string; ticket?: string; workStatus?: WorkStatus }) => {
+    const parsedTitle = input.title ? titleEdit(input.title) : null;
+    const parsedTicket = input.ticket ? ticketEdit(input.ticket) : null;
+    const cleanTitle = parsedTitle?.ok ? parsedTitle.title : undefined;
+    const cleanTicket = parsedTicket?.ok && parsedTicket.ticket ? parsedTicket.ticket : undefined;
+    const initialEdit: PendingMetaEdit = {
+      ...(cleanTitle && source.setThreadTitle ? { title: cleanTitle } : {}),
+      ...(cleanTicket && source.setThreadTicket ? { ticket: cleanTicket } : {}),
+      ...(input.workStatus && source.setThreadWorkStatus ? { workStatus: input.workStatus } : {}),
+    };
+    if (Object.keys(initialEdit).length === 0) return Promise.resolve();
+    setEdit(threadId, initialEdit, true);
+    const delays = [150, 300, 500, 800, 1200];
+    const writeWithRetry = async (fn: () => Promise<void>, rollback: PendingMetaEdit) => {
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
+        if (disposed) return;
+        try { await fn(); return; } catch (error) {
+          const retryable = error instanceof ProtocolError && (error.code === "unknown_thread" || error.code === "missing_key");
+          if (retryable && attempt < delays.length) {
+            await new Promise(resolve => setTimeout(resolve, delays[attempt]!));
+            continue;
+          }
+          setEdit(threadId, rollback, false);
+          return;
+        }
+      }
+    };
+    return (async () => {
+      if (cleanTitle && source.setThreadTitle) {
+        await writeWithRetry(() => source.setThreadTitle!(threadId, cleanTitle), { title: cleanTitle });
+      }
+      if (cleanTicket && source.setThreadTicket) {
+        await writeWithRetry(() => source.setThreadTicket!(threadId, cleanTicket), { ticket: cleanTicket });
+      }
+      if (input.workStatus && source.setThreadWorkStatus) {
+        await writeWithRetry(() => source.setThreadWorkStatus!(threadId, input.workStatus!), { workStatus: input.workStatus });
+      }
+    })();
+  };
+  /** Create a thread parked in 待做 without dispatching a prompt yet; saves any notes in its composer draft. */
+  const createTodoThread = async (input: {
+    thread: NewThread; title?: string; ticket?: string; notes?: string;
+  }): Promise<ThreadId> => {
+    const threadId = await commands().createThread(input.thread);
+    const cleanNotes = input.notes?.trim();
+    void applyInitialTaskMeta(threadId, {
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.ticket ? { ticket: input.ticket } : {}),
+      workStatus: "todo",
+    });
+    await open(threadId);
+    // Write through `draft.set` after `open` so live `composerDrafts` and fallback `paneDraft` both keep the notes.
+    if (cleanNotes && selectedId() === threadId) draft.set(cleanNotes);
+    return threadId;
   };
   /** Permanent deletion after the person confirmed. The source's answer is shown as it is; only a deleted (or already
    * gone) thread leaves this client's list, and the open thread is closed with it. */
@@ -1547,6 +1723,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       composerDrafts?.retire(id);
       setPending(id, null);
       setFailure(id, null);
+      pendingEdits.update((current) => {
+        if (!current.has(id)) return current;
+        const next = new Map(current);
+        next.delete(id);
+        return next;
+      });
+      retainedReview.update((set) => {
+        if (!set.has(id)) return set;
+        const next = new Set(set);
+        next.delete(id);
+        return next;
+      });
       firstMessages.update((entries) => {
         const next = new Map(entries);
         for (const [key, entry] of next) if ((entry.threadId ?? entry.localId) === id) next.delete(key);
@@ -1559,6 +1747,25 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const waiting = computed(() => attention(threads(), machineLabel));
   /** The threads whose row draws the waiting dot for an approval: a thread's own, or a subtask's at any depth below it. */
   const waitingRows = computed(() => waitingThreadIds(pendingApprovalsInTree(threads()), threads()));
+  /** Effective sidebar task status (waiting / running / review / todo / idle) for any thread. */
+  const taskStatusOf = (thread: ThreadSummary): TaskStatus =>
+    threadTaskStatus(thread, {
+      subtaskWaits: waitingRows().has(thread.id),
+      retainedReview: retainedReview().has(thread.id),
+    });
+  const setSidebarGroupBy = (groupBy: SidebarGroupMode) => {
+    groupByTouched = true;
+    sidebarFilter.update((current) => ({ ...current, groupBy }));
+    void Storage.setItem(SIDEBAR_GROUP_BY_KEY, groupBy).catch(() => {});
+  };
+  const setSidebarMachine = (machineId: MachineId | null) => sidebarFilter.update((current) => ({ ...current, machineId }));
+  const setSidebarStatus = (status: SidebarStatusFilter) => sidebarFilter.update((current) => ({ ...current, status }));
+  const setSidebarQuery = (query: string) => sidebarFilter.update((current) => ({ ...current, query }));
+  const toggleGroupExpanded = (key: string) => expandedGroups.update((set) => {
+    const next = new Set(set);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const projects = computed(() => projectGroups(visibleThreads()));
   /** What the main area shows: a thread view without a thread is the new-thread home. */
   const screen = computed<View>(() => view() === "thread" && !selectedId() ? "new" : view());
@@ -1818,7 +2025,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           return updated;
         });
         settledArchives();
-        settledEdits();
+        settledEdits(e.threadId);
         break;
       case "metadata-outcome-unknown": {
         // A refused or uncertain edit never echoes: say so instead of leaving the row pending.
@@ -1963,6 +2170,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       historyAt.set(history.length - 1);
     }
     const from = selectedId();
+    // Glancing at a thread with a fresh agent result clears its unread dot but keeps it in 待验收 until completed or continued.
+    const openingThread = threads().find((t) => t.id === id);
+    if (openingThread && !isImported(openingThread) && openingThread.badge === "new_result" && openingThread.workStatus !== "done") {
+      retainedReview.update((set) => set.has(id) ? set : new Set(set).add(id));
+      if (canWorkStatus(id) && connection() === "connected" && openingThread.workStatus !== "review") {
+        void setWorkStatus(id, "review").catch(() => {});
+      }
+    }
     composerDrafts?.open(id);
     batch(() => {
       // Keep the draft with the thread it was written for; bring back the target thread's.
@@ -2899,6 +3114,17 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (failed?.status === "failed") return retryFirstMessage(failed, text);
     const p = plan(text, queue);
     if (!p) return Promise.resolve();
+    // Only clear 待做 / 待验收 / 已完成 status once the send plan is accepted.
+    retainedReview.update((set) => {
+      if (!set.has(p.threadId)) return set;
+      const next = new Set(set);
+      next.delete(p.threadId);
+      return next;
+    });
+    const current = threads().find((t) => t.id === p.threadId);
+    if (current && current.workStatus != null && canWorkStatus(p.threadId) && connection() === "connected") {
+      void setWorkStatus(p.threadId, null).catch(() => {});
+    }
     return deliver(p, consume());
   };
   const submit = (text: string) => send(text, preferences.state().value.account.duringRun === "queue");
@@ -3813,10 +4039,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     setArchived,
     canPin,
     canRename,
+    canTicket,
+    canWorkStatus,
     setPinned,
+    setTicket,
+    setWorkStatus,
+    completeThread,
     threadRenameRequest,
     requestThreadRename,
     renameThread,
+    updateTaskMeta,
+    applyInitialTaskMeta,
+    createTodoThread,
     deleteThread,
     t3Reports,
     t3ReportState,
@@ -3848,6 +4082,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     openIncomingTask,
     waiting,
     waitingRows,
+    taskStatusOf,
+    sidebarFilter,
+    setSidebarGroupBy,
+    setSidebarMachine,
+    setSidebarStatus,
+    setSidebarQuery,
+    expandedGroups,
+    toggleGroupExpanded,
     projects,
     registeredProjects,
     registeredProjectsLoaded,

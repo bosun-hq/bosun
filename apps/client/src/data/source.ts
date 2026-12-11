@@ -1,7 +1,7 @@
 import type { PrCheckoutResult } from "@bosun/protocol";
 import type { ArtifactSourcePort } from "./artifacts";
 import type { GitHubPreviewSource } from "./github-previews";
-import type { MetaDraft, ReadPosition } from "@bosun/protocol";
+import type { MetaDraft, ReadPosition, WorkStatus } from "@bosun/protocol";
 import type { PermissionMode, ProfileId } from "@bosun/protocol";
 import type { TerminalTransport } from "./terminal";
 import type { PrDiff, PrDiffTarget, TimelineSource } from "@bosun/protocol";
@@ -207,6 +207,10 @@ export interface DataSource extends ServerDiscoverySource {
   setThreadPinned?: ((threadId: ThreadId, pinned: boolean) => Promise<void>) | undefined;
   /** Signs the `title` field (§6): at most 200 code points, already trimmed. Absent: no 重命名 entry. */
   setThreadTitle?: ((threadId: ThreadId, title: string) => Promise<void>) | undefined;
+  /** Signs the `ticket` field (§6): optional ticket identifier (max 64 code points), or null to clear. */
+  setThreadTicket?: ((threadId: ThreadId, ticket: string | null) => Promise<void>) | undefined;
+  /** Signs the `workStatus` field (§6): optional workflow status, or null to clear back to automatic state. */
+  setThreadWorkStatus?: ((threadId: ThreadId, status: WorkStatus | null) => Promise<void>) | undefined;
   /** Signs the `readUpTo` field (§6) after the person saw the thread's latest result. The relay merges it by max, so an
    * older position never moves the account's back. Absent: the read position is shown but never written. */
   setThreadReadUpTo?: ((threadId: ThreadId, position: ReadPosition) => Promise<void>) | undefined;

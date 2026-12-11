@@ -11,6 +11,8 @@ import { shortcutText, type ShortcutActionId } from "./shortcuts";
 export type PaletteThread = {
   id: string;
   title: string;
+  ticket?: string | null;
+  branch?: string;
   project: string;
   machine: string;
   archived: boolean;
@@ -62,7 +64,7 @@ export type PaletteSectionId = "recent" | "threads" | "commands";
 export type PaletteSection = { id: PaletteSectionId; title: string; rows: PaletteRow[] };
 
 export const RECENT_LIMIT = 5;
-export const THREAD_LIMIT = 8;
+export const THREAD_LIMIT = 15;
 
 export const sectionTitles: Record<PaletteSectionId, string> = { recent: "最近线程", threads: "线程", commands: "命令" };
 
@@ -77,24 +79,27 @@ function matchesAll(words: readonly string[], fields: readonly string[]): boolea
   return words.every((word) => lowered.some((field) => field.includes(word)));
 }
 
-/** Lower is better: the whole query starts the title (0), occurs in the title (1), else only other fields matched (2). */
+/** Lower is better: ticket exact/prefix match or title starts with query (0), occurs in ticket/title (1), else other fields (2). */
 function threadRank(thread: PaletteThread, query: string): number {
+  const ticket = (thread.ticket ?? "").toLowerCase();
   const title = thread.title.toLowerCase();
-  if (title.startsWith(query)) return 0;
-  if (title.includes(query)) return 1;
+  if ((ticket && (ticket === query || ticket.startsWith(query))) || title.startsWith(query)) return 0;
+  if ((ticket && ticket.includes(query)) || title.includes(query)) return 1;
   return 2;
 }
 
 const byRecent = (a: PaletteThread, b: PaletteThread) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-/** Threads whose title, project or machine matches, best match first, then most recently active. Archived threads only
- * when the 包含归档 toggle is on. With no query: the most recently active threads (archived ones never). */
+/** Threads whose ticket, title, branch, project or machine matches, best match first, then most recently active.
+ * Archived threads only when the 包含归档 toggle is on. With no query: the most recently active threads (archived ones never). */
 export function matchThreads(state: Pick<PaletteState, "query" | "includeArchived" | "threads">): PaletteThread[] {
   const words = queryWords(state.query);
   if (words.length === 0) return state.threads.filter((thread) => !thread.archived).sort(byRecent).slice(0, RECENT_LIMIT);
   const whole = words.join(" ");
   return state.threads
-    .filter((thread) => (state.includeArchived || !thread.archived) && matchesAll(words, [thread.title, thread.project, thread.machine]))
+    .filter((thread) => (state.includeArchived || !thread.archived) && matchesAll(words, [
+      thread.ticket ?? "", thread.title, thread.branch ?? "", thread.project, thread.machine,
+    ]))
     .map((thread) => ({ thread, rank: threadRank(thread, whole) }))
     .sort((a, b) => a.rank - b.rank || byRecent(a.thread, b.thread))
     .slice(0, THREAD_LIMIT)

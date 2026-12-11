@@ -1,5 +1,8 @@
 // The thread list's sections (Mobile-Home), as a pure function of the threads and the clock. Nothing here reads
 // message content: a row's text is built from counts and names the summary already holds.
+import {
+  matchesSidebarQuery, matchesStatusFilter, type SidebarStatusFilter, type TaskStatus, threadTaskStatus,
+} from "../../data/sidebar-tasks";
 import { isImported } from "../../data/t3";
 import { topLevelThreads } from "../../data/thread-tree";
 import type { Machine, ThreadSummary } from "../../data/types";
@@ -8,8 +11,8 @@ import { threadCounts } from "../Sidebar";
 
 const DAY = 24 * 60 * 60 * 1000;
 
-export type ThreadFilter = { machineId: string | null; project: string | null; query: string };
-export const noFilter: ThreadFilter = { machineId: null, project: null, query: "" };
+export type ThreadFilter = { machineId: string | null; project: string | null; query: string; status?: SidebarStatusFilter };
+export const noFilter: ThreadFilter = { machineId: null, project: null, query: "", status: "all" };
 
 export type ThreadSections = {
   /** Waiting for you, then new results and recent threads: the unlabelled top group of the board. */
@@ -21,25 +24,41 @@ export type ThreadSections = {
 /** The rows of the list: not archived, not a Codex worker's thread (the parent's card shows those), matching the filter. A subtask's thread is its parent's row (its dot, its pill, the 子任务
  * tab) and is listed on its own only when its parent is not in this list (archived, filtered out, not loaded) or does not
  * verifiably point at it (data/thread-tree). */
-export function filterThreads(threads: readonly ThreadSummary[], filter: ThreadFilter, machineName: (id: string) => string): ThreadSummary[] {
-  const q = filter.query.trim().toLowerCase();
-  return topLevelThreads(threads.filter((t) => !t.archived && !t.relationshipHeader?.codexChild
-    && (!filter.machineId || t.location.machineId === filter.machineId)
-    && (!filter.project || t.location.project === filter.project)
-    && (!q || [t.title, t.location.project, machineName(t.location.machineId)].some((text) => text.toLowerCase().includes(q)))));
+export function filterThreads(
+  threads: readonly ThreadSummary[],
+  filter: ThreadFilter,
+  machineName: (id: string) => string,
+  statusOf: (t: ThreadSummary) => TaskStatus = (t) => threadTaskStatus(t),
+): ThreadSummary[] {
+  const statusFilter = filter.status ?? "all";
+  return topLevelThreads(threads.filter((t) => {
+    if (t.archived || t.relationshipHeader?.codexChild) return false;
+    if (filter.machineId && t.location.machineId !== filter.machineId) return false;
+    if (filter.project && t.location.project !== filter.project) return false;
+    const status = statusOf(t);
+    if (!matchesStatusFilter(status, statusFilter)) return false;
+    return matchesSidebarQuery(t, filter.query, { machineLabel: machineName, status });
+  }));
 }
 
-export function threadSections(threads: readonly ThreadSummary[], now: number): ThreadSections {
+export function threadSections(
+  threads: readonly ThreadSummary[],
+  now: number,
+  statusOf: (t: ThreadSummary) => TaskStatus = (t) => threadTaskStatus(t),
+): ThreadSections {
   const byTime = [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
-  const waiting = (t: ThreadSummary) => t.badge === "waiting_approval" || t.waiting.length > 0 ||
-    t.subtasks.some((s) => s.state === "waiting_approval" || s.state === "waiting_input" || s.state === "pending_policy");
-  const running = byTime.filter((t) => !waiting(t) && t.badge === "running");
-  const rest = byTime.filter((t) => !waiting(t) && t.badge !== "running");
+  const waiting = (t: ThreadSummary) => statusOf(t) === "waiting";
+  const running = byTime.filter((t) => !waiting(t) && statusOf(t) === "running");
+  const rest = byTime.filter((t) => !waiting(t) && statusOf(t) !== "running");
+  const activeTask = (t: ThreadSummary) => {
+    const st = statusOf(t);
+    return st === "review" || st === "todo";
+  };
   const recent = [
     ...byTime.filter(waiting),
-    ...rest.filter((t) => t.badge === "new_result" || now - t.updatedAt < DAY),
+    ...rest.filter((t) => t.badge === "new_result" || activeTask(t) || now - t.updatedAt < DAY),
   ];
-  const ended = rest.filter((t) => t.badge !== "new_result" && now - t.updatedAt >= DAY);
+  const ended = rest.filter((t) => t.badge !== "new_result" && !activeTask(t) && now - t.updatedAt >= DAY);
   return { recent, running, ended };
 }
 

@@ -2138,6 +2138,18 @@ test("a second signed client resumes the device-labeled draft save and clear acr
     // A title over 200 code points is refused before anything is signed.
     await expect(writer.live.source.setThreadTitle!(thread, "字".repeat(201))).rejects.toMatchObject({ code: "too_large" });
     expect(head()).toEqual(signed);
+
+    // Ticket and workStatus are signed encrypted edits that sync across clients and clear to null.
+    await writer.live.source.setThreadTicket!(thread, "BOS-412");
+    await writer.live.source.setThreadWorkStatus!(thread, "review");
+    await until(() => reader.overlay()?.ticket === "BOS-412" && reader.overlay()?.workStatus === "review",
+      3000, "ticket and workStatus sync");
+    await writer.live.source.setThreadTicket!(thread, null);
+    await writer.live.source.setThreadWorkStatus!(thread, "done");
+    await until(() => reader.overlay()?.ticket === null && reader.overlay()?.workStatus === "done",
+      3000, "ticket clear and workStatus update");
+    await expect(writer.live.source.setThreadTicket!(thread, "   ")).rejects.toMatchObject({ code: "invalid" });
+    await expect(writer.live.source.setThreadTicket!(thread, "A".repeat(65))).rejects.toMatchObject({ code: "too_large" });
   } finally {
     for (const close of cleanup.reverse()) close();
     await f.cleanup();
