@@ -2,6 +2,9 @@ import { claudeLaunchEnv } from "../adapters/claude/launch.ts";
 import { type Env, userHome } from "../config.ts";
 import { spawnProject } from "../project-spawn.ts";
 import { MODEL_EFFORTS, type RuntimeModel } from "./types.ts";
+import { descriptor } from "../runtimes/registry.ts";
+import type { CLAUDE } from "../runtimes/claude.ts";
+import type { CODEX } from "../runtimes/codex.ts";
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | undefined =>
@@ -14,21 +17,25 @@ function text(value: unknown, max: number): string | undefined {
   return normalized.slice(0, max);
 }
 
-function model(raw: Json, runtime: "claude" | "codex"): RuntimeModel | undefined {
-  const id = runtime === "claude" ? raw.value : raw.model;
+/** A runtime whose catalog Bosun reads from its SDK initialization or its app-server model list. */
+export type CatalogRuntime = typeof CLAUDE.id | typeof CODEX.id;
+
+function model(raw: Json, source: "sdk_init" | "app_server_list"): RuntimeModel | undefined {
+  const sdk = source === "sdk_init";
+  const id = sdk ? raw.value : raw.model;
   const label = text(raw.displayName, 40);
   if (typeof id !== "string" || !id || /[\s\u0000-\u001f\u007f]/u.test(id) || !label) return undefined;
   const description = text(raw.description, 80);
-  const sources = runtime === "claude"
+  const sources = sdk
     ? raw.supportedEffortLevels
     : Array.isArray(raw.supportedReasoningEfforts)
       ? raw.supportedReasoningEfforts.map(value => object(value)?.reasoningEffort)
       : undefined;
   const efforts = MODEL_EFFORTS.filter(effort => Array.isArray(sources) && sources.includes(effort));
   const defaultEffort = efforts.find(effort => effort === (
-    runtime === "claude" ? raw.defaultEffort : raw.defaultReasoningEffort
+    sdk ? raw.defaultEffort : raw.defaultReasoningEffort
   ));
-  const fast = runtime === "claude"
+  const fast = sdk
     ? raw.supportsFastMode === true
     : Array.isArray(raw.serviceTiers)
       ? raw.serviceTiers.some(tier => {
@@ -39,22 +46,23 @@ function model(raw: Json, runtime: "claude" | "codex"): RuntimeModel | undefined
   return {
     id, label,
     ...(description && { description }),
-    ...((runtime === "claude" ? id === "default" : raw.isDefault === true) && { default: true }),
+    ...((sdk ? id === "default" : raw.isDefault === true) && { default: true }),
     ...(efforts.length > 0 && { efforts }),
     ...(defaultEffort && { defaultEffort }),
     ...(fast && { fast: true }),
   };
 }
 
-export function normalizeModelCatalog(raw: unknown, runtime: "claude" | "codex"): RuntimeModel[] | undefined {
+export function normalizeModelCatalog(raw: unknown, runtime: CatalogRuntime): RuntimeModel[] | undefined {
   if (!Array.isArray(raw)) return undefined;
+  const source = descriptor(runtime)!.catalog as "sdk_init" | "app_server_list";
   const models: RuntimeModel[] = [];
   const ids = new Set<string>();
   for (const value of raw) {
     const row = object(value);
     if (!row) return undefined;
-    if (runtime === "codex" && row.hidden === true) continue;
-    const normalized = model(row, runtime);
+    if (source === "app_server_list" && row.hidden === true) continue;
+    const normalized = model(row, source);
     if (!normalized || ids.has(normalized.id)) return undefined;
     ids.add(normalized.id);
     models.push(normalized);
@@ -62,7 +70,7 @@ export function normalizeModelCatalog(raw: unknown, runtime: "claude" | "codex")
   const first = models[0];
   if (!first) return undefined;
   const advertisedDefault = models.find(row => row.default);
-  if (runtime === "claude" && !advertisedDefault) return undefined;
+  if (source === "sdk_init" && !advertisedDefault) return undefined;
   // Discovery needs one picker default. Prefer the first native default, then the first visible model.
   const selected = advertisedDefault ?? first;
   const visible = models.slice(0, 32);

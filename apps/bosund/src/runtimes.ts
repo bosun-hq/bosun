@@ -1,22 +1,13 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { type Env, userHome } from "./config.ts";
 import { type Runner, runArgv } from "./exec.ts";
-import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "./runtime-launch-env.ts";
+import { descriptors, type LoginContext, type LoginInfo, type RuntimeDescriptor, type RuntimeId } from "./runtimes/registry.ts";
+import type { DSH_PRIVACY } from "./runtimes/dsh.ts";
 
-export type RuntimeId = "claude" | "codex" | "dsh" | "agy";
-export type LoginState = "logged_in" | "logged_out" | "unknown";
-
-/** Bosun's ACP launch policy, enforced by the final DSH patch and launch environment. */
-export const DSH_PRIVACY = { sessionLogUpload: false, telemetry: false } as const;
-
-export interface LoginInfo {
-  state: LoginState;
-  /** Short, non-secret method label (e.g. "claude.ai", "auth.json"). */
-  method: string | null;
-  /** Human-readable explanation. Never contains credential contents. */
-  detail: string;
-}
+export type { LoginInfo, LoginState, RuntimeId } from "./runtimes/registry.ts";
+export { DSH_APP_BINARY, DSH_PRIVACY } from "./runtimes/dsh.ts";
+export { CODEX_APP_BINARY } from "./runtimes/codex.ts";
 
 export interface RuntimeStatus {
   id: RuntimeId;
@@ -28,10 +19,6 @@ export interface RuntimeStatus {
   error: string | null;
   privacy?: typeof DSH_PRIVACY;
 }
-
-export const DSH_APP_BINARY = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
-/** Codex CLI bundled with the ChatGPT desktop app (macOS), used when no `codex` is on PATH. */
-export const CODEX_APP_BINARY = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
 
 export interface DiscoveryOptions {
   env?: Env;
@@ -48,25 +35,8 @@ export interface DiscoveryOptions {
   timeoutMs?: number;
 }
 
-interface LoginContext {
-  env: Env;
-  home: string;
-  binary: string;
-  run: Runner;
-  timeoutMs: number;
-}
 
-interface RuntimeSpec {
-  id: RuntimeId;
-  name: string;
-  command: string;
-  login(ctx: LoginContext): Promise<LoginInfo>;
-}
-
-/** Environment for every runtime we spawn. DSH must never phone home (AGENTS.md rule 2). */
-export function runtimeEnv(env: Env): Env {
-  return { ...env, DSH_TELEMETRY_DISABLED: "1" };
-}
+export { runtimeEnv } from "./runtime-launch-env.ts";
 
 /** Decode the `\xHH` escapes fish uses in `fish_variables`. */
 function decodeFishValue(raw: string): string {
@@ -114,12 +84,7 @@ export function defaultExtraDirs(env: Env = process.env): string[] {
 
 export function defaultExtraCandidates(env: Env = process.env): Record<RuntimeId, string[]> {
   const home = userHome(env);
-  return {
-    claude: [join(home, ".claude", "local", "claude")],
-    codex: [CODEX_APP_BINARY, join(home, CODEX_APP_BINARY)],
-    dsh: [DSH_APP_BINARY, join(home, DSH_APP_BINARY)],
-    agy: [],
-  };
+  return Object.fromEntries(descriptors().map(entry => [entry.id, entry.binary.candidates(home)])) as Record<RuntimeId, string[]>;
 }
 
 function isExecutableFile(path: string): boolean {
@@ -161,81 +126,12 @@ export function parseVersion(output: string): string | null {
   return m ? m[0] : firstLine.slice(0, 80);
 }
 
-const SAFE_LABEL = /^[A-Za-z0-9_.-]{1,40}$/;
-
-const claude: RuntimeSpec = {
-  id: "claude",
-  name: "Claude Code",
-  command: "claude",
-  async login(ctx) {
-    // Read-only: Bosun never runs `claude auth status` or any other login command (T3 Code / Orca, #126).
-    // Claude Code records its claude.ai sign-in as `oauthAccount` in its global config; only presence is read.
-    try {
-      const config = JSON.parse(readFileSync(join(ctx.home, ".claude.json"), "utf8")) as { oauthAccount?: unknown };
-      if (config.oauthAccount && typeof config.oauthAccount === "object") {
-        return { state: "logged_in", method: "claude.ai", detail: "Claude Code global config" };
-      }
-    } catch {
-      // No readable global config: fall through to the credentials file.
-    }
-    const configDir = join(ctx.home, ".claude");
-    if (existsSync(join(configDir, ".credentials.json"))) {
-      return { state: "logged_in", method: "credentials file", detail: "credentials file present" };
-    }
-    return {
-      state: "unknown",
-      method: null,
-      detail: "no credentials file; keychain not inspected",
-    };
-  },
-};
-
-const codex: RuntimeSpec = {
-  id: "codex",
-  name: "Codex",
-  command: "codex",
-  async login(ctx) {
-    const codexHome = ctx.env.CODEX_HOME || join(ctx.home, ".codex");
-    if (existsSync(join(codexHome, "auth.json"))) {
-      return { state: "logged_in", method: "auth.json", detail: "auth.json present" };
-    }
-    return { state: "logged_out", method: null, detail: "no auth.json (keyring storage not inspected)" };
-  },
-};
-
-const dsh: RuntimeSpec = {
-  id: "dsh",
-  name: "DeepSeek Harness",
-  command: "dsh",
-  async login(ctx) {
-    const dshHome = ctx.env.DSH_HOME || join(ctx.home, ".dsh");
-    const hasCredentials = existsSync(join(dshHome, ".credentials.yaml"));
-    const hasSettings = existsSync(join(dshHome, "settings.yaml"));
-    if (hasCredentials) return { state: "logged_in", method: "credentials file", detail: "credentials file present" };
-    if (hasSettings) return { state: "logged_out", method: null, detail: "configured, no credentials file" };
-    return { state: "logged_out", method: null, detail: "not configured" };
-  },
-};
-
-const agy: RuntimeSpec = {
-  id: "agy",
-  name: "Antigravity",
-  command: "agy",
-  async login() {
-    // Bosun never reads the Antigravity CLI's credential files. The inventory asks the CLI itself over ACP, and only
-    // when its reported version is one this writer supports and has not quarantined.
-    return { state: "unknown", method: null, detail: "checked over ACP by the runtime inventory" };
-  },
-};
-
-export const RUNTIMES: readonly RuntimeSpec[] = [claude, codex, dsh, agy];
-
-async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOptions, "nativeEnv">>): Promise<RuntimeStatus> {
+async function discoverOne(spec: RuntimeDescriptor, options: Required<Omit<DiscoveryOptions, "nativeEnv">>): Promise<RuntimeStatus> {
   const { env, run, extraDirs, extraCandidates, timeoutMs } = options;
-  const binary = findBinary(spec.command, env, extraDirs, extraCandidates[spec.id] ?? []);
+  const binary = findBinary(spec.binary.command, env, extraDirs, extraCandidates[spec.id as RuntimeId] ?? []);
   const base = {
-    id: spec.id, name: spec.name,
-    ...(spec.id === "dsh" && { privacy: DSH_PRIVACY }),
+    id: spec.id as RuntimeId, name: spec.name,
+    ...(spec.privacy && { privacy: spec.privacy }),
   };
   if (binary === null) {
     return {
@@ -249,11 +145,7 @@ async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOp
   }
   const ctx: LoginContext = { env, home: userHome(env), binary, run, timeoutMs };
   const [versionRes, login] = await Promise.all([
-    run([binary, "--version"], {
-      env: spec.id === "codex" ? env
-        : spec.id === "dsh" ? dshRuntimeLaunchEnv(env)
-        : runtimeEnv(scrubRuntimeLaunchEnv(env)), timeoutMs,
-    }),
+    run([binary, "--version"], { env: spec.versionEnv.discovery(env), timeoutMs }),
     spec.login(ctx).catch(
       (error: unknown): LoginInfo => ({ state: "unknown", method: null, detail: `login check failed: ${String(error)}` }),
     ),
@@ -276,6 +168,6 @@ export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<
     extraCandidates: options.extraCandidates ?? defaultExtraCandidates(env),
     timeoutMs: options.timeoutMs ?? 10_000,
   };
-  return Promise.all(RUNTIMES.map(spec => discoverOne(spec, spec.id !== "dsh" && options.nativeEnv
+  return Promise.all(descriptors().map(spec => discoverOne(spec, spec.loginShellEnv && options.nativeEnv
     ? { ...resolved, env: options.nativeEnv } : resolved)));
 }

@@ -1,5 +1,10 @@
 import type { Env } from "./config.ts";
 
+/** Environment for every runtime we spawn. DSH must never phone home (AGENTS.md rule 2). */
+export function runtimeEnv(env: Env): Env {
+  return { ...env, DSH_TELEMETRY_DISABLED: "1" };
+}
+
 const authOverrides = new Set([
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_CUSTOM_HEADERS_B64",
   "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL",

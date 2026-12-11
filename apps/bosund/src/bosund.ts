@@ -55,7 +55,7 @@ import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3OutboxStatus } from "./s3-outbox.ts";
 import { DaemonUserS3Storage } from "./s3-storage.ts";
 import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
-import { restrictiveRules } from "./adapters/agy/adapter.ts";
+import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode } from "./adapters/mode.ts";
 import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
@@ -125,7 +125,10 @@ import { folderProbeRoot } from "./projects/folder-probe.ts";
 import { type AdapterFactory, type ApplyResult, type CommandContext, ThreadRuntime } from "./thread.ts";
 import { approvalDiffStats } from "./adapters/approval-display.ts";
 import { isRegisteredTaskDirectory } from "./incoming-task-policy.ts";
-import { RUNTIMES } from "./runtimes.ts";
+import { can } from "./runtimes/registry.ts";
+import { AGY } from "./runtimes/agy.ts";
+import { CLAUDE } from "./runtimes/claude.ts";
+import { CODEX } from "./runtimes/codex.ts";
 import { cutUtf8, envelopeHash, RecordTooLargeError, ThreadWriter, Uplink } from "./writer.ts";
 import { ScratchWorkspace } from "./scratch/files.ts";
 import { ScratchPrivacy } from "./scratch/privacy.ts";
@@ -374,17 +377,17 @@ export class Bosund {
       },
       projectIdentity: project => this.permissionProjectRegistration(project),
       supports: rule => {
-        if (!this.opts.openAdapter.permissionModeCap?.("claude")) return false;
+        if (!this.opts.openAdapter.permissionModeCap?.(CLAUDE.id)) return false;
         const { pattern, tool } = rule;
         if (pattern.kind === "argv_prefix" && rule.effect === "allow") return false;
         if (pattern.kind === "path_glob" && classifyTool(tool) !== "file_change" &&
             !READ_TOOLS.has(tool)) return false;
         if (pattern.kind === "mcp_tool") return false;
         if (rule.scope !== "session" || !rule.thread) {
-          return ![...this.threads.values()].some(runtime => runtime.info.runtime !== "claude" && runtime.workspaceBusy &&
+          return ![...this.threads.values()].some(runtime => runtime.info.runtime !== CLAUDE.id && runtime.workspaceBusy &&
             (rule.scope === "machine" || runtime.info.project === rule.project));
         }
-        return opts.store.thread(rule.thread)?.runtime === "claude" &&
+        return opts.store.thread(rule.thread)?.runtime === CLAUDE.id &&
           !opts.store.item(rule.thread, "itm_thread")?.data.parent;
       },
       now: this.now,
@@ -692,8 +695,8 @@ export class Bosund {
         catch (error) { return error instanceof ProtocolError && error.code === "unknown_project"
           ? "unknown_project" as const : "unavailable" as const; }
       },
-      // The Antigravity CLI is not a subtask runtime in this version: a policy cannot name it.
-      supportedRuntime: (runtime: string) => runtime !== "agy" && RUNTIMES.some(({ id }) => id === runtime),
+      // A policy names only runtimes that can be subtask targets.
+      supportedRuntime: (runtime: string) => can(runtime, "subtaskTarget"),
       runtimeCap: (runtime: string) => opts.openAdapter.permissionModeCap?.(runtime),
       profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
@@ -759,7 +762,7 @@ export class Bosund {
       ...opts.taskOrchestration,
       validateSchema: checkResultSchema,
       deletionFenced: thread => opts.store.deletionFenced(thread),
-      acceptsStructured: runtime => !!directory && (runtime === "claude" || runtime === "codex" || runtime === "dsh"),
+      acceptsStructured: runtime => !!directory && can(runtime, "structuredResults"),
     });
     this.subtasks.journal.syncLocalPolicyCap(opts.taskApprovalCap ?? null);
     // Child state written before profiles were enforced is settled or restaged before any task pump runs.
@@ -2070,7 +2073,7 @@ export class Bosund {
   private nativeChildRetired(parent: string, child: string, genesis: RecordBody): boolean {
     const { store } = this.opts;
     const native = genesis.native?.thread;
-    if (genesis.native?.provider !== "codex" || !native) return false;
+    if (genesis.native?.provider !== CODEX.id || !native) return false;
     const candidates = store.items(parent, "subagent").filter(card =>
       card.data.childThread === child || card.data.nativeChild === native);
     if (candidates.length !== 1) return false;
@@ -2080,7 +2083,7 @@ export class Bosund {
     const card = this.deletionRecord(parent, store.envelopeAt(parent, position.epoch, position.seq));
     const states = card?.data.agentsStates as Record<string, { status?: string }> | undefined;
     return card?.item === item && card.kind === "subagent" && card.data.origin === "native" &&
-      card.native?.provider === "codex" && card.data.parent === card.native.thread &&
+      card.native?.provider === CODEX.id && card.data.parent === card.native.thread &&
       card.data.nativeChild === native && card.data.childThread === child && progressTerminal(card.status) &&
       states?.[native]?.status !== "notFound";
   }
@@ -2108,8 +2111,8 @@ export class Bosund {
     if (Object.hasOwn(genesis.data, "importedFrom") && !staged) throw new CommandError("unavailable");
     const scope = nativeHistoryScope(identity.account, this.deviceId);
     const addNative = (source: unknown, sessionId: unknown) => {
-      if ((source === "claude" || source === "codex") && typeof sessionId === "string" && sessionId)
-        sources.push(nativeHistoryStagedId(scope, { source, sessionId }));
+      if (can(source, "nativeHistory") && typeof sessionId === "string" && sessionId)
+        sources.push(nativeHistoryStagedId(scope, { source: source as typeof CLAUDE.id | typeof CODEX.id, sessionId }));
     };
     addNative(genesis.native?.provider, genesis.native?.thread);
     addNative(info.runtime, info.nativeThread);
@@ -4897,7 +4900,7 @@ export class Bosund {
     }
     if (body.profile !== profile || body.mode !== "approval_required") throw new CommandError("unsupported_setting");
     if (!IMPLEMENTED_PROFILES.includes(profile) || !this.profileMachine.enabled(profile)) throw new CommandError("runtime_unavailable");
-    if (body.runtime === "agy") {
+    if (can(body.runtime, "runtimeGate")) {
       // An outdated, unparsable or quarantined version, a missing CLI or a signed-out one cannot run.
       if (this.agyUnavailable()) throw new CommandError("runtime_unavailable");
       // The Antigravity CLI cannot enforce Bosun approval rules: any applicable deny or ask rule refuses it.
@@ -4912,7 +4915,7 @@ export class Bosund {
    */
   private agyUnavailable(): Failure | undefined {
     const state = this.opts.openAdapter.agy;
-    const row = this.opts.discovery?.inventory.inventory().find(entry => entry.id === "agy");
+    const row = this.opts.discovery?.inventory.inventory().find(entry => entry.id === AGY.id);
     if (!state || !row?.installed) return AGY_NOT_INSTALLED;
     const gate = state.versionGate(row.version);
     if (gate) return gate.failure;
@@ -4948,7 +4951,7 @@ export class Bosund {
     }
     const source = importedSource(store, identity, body.sourceThread);
     // An imported history continues only in a runtime that needs no execution profile.
-    if (profilesEnforced() && source.runtime !== "claude" && source.runtime !== "codex") throw new CommandError("runtime_unavailable");
+    if (profilesEnforced() && !can(source.runtime, "nativeHistory")) throw new CommandError("runtime_unavailable");
     const project = projects.resolve(body.project);
     if (!project) throw new CommandError("unknown_project");
     const location = this.locateImportWorkspace(source.cwd, project);
@@ -5069,7 +5072,7 @@ export class Bosund {
     const billing = this.billingPreferences.admit(source.runtime);
     try {
       if (billing?.mode === "api_key") throw new RuntimeBillingUnavailable();
-      const provider = await (source.runtime === "claude" ? openAdapter.claudeNativeFork?.() : openAdapter.codexNativeFork?.());
+      const provider = await (source.runtime === CLAUDE.id ? openAdapter.claudeNativeFork?.() : openAdapter.codexNativeFork?.());
       if (!provider) throw new CommandError("unavailable");
       const { thread, nonce, project } = body;
       return await prepareNativeContinuation(store, identity, source, { thread, nonce, project, workspace }, provider, this.now(), model);
@@ -5404,10 +5407,10 @@ export class Bosund {
     if (store.deletionFenced(info.thread)) return;
     const scope = { account: identity.account, writer: this.deviceId };
     const staged = nativeHistoryStagedId(nativeHistoryScope(scope.account, scope.writer),
-      { source: "codex", sessionId: binding.child });
+      { source: CODEX.id, sessionId: binding.child });
     if (isImportSuppressed(store.log.db, scope, staged)) return;
     const card = store.item(info.thread, binding.card);
-    if (card?.kind !== "subagent" || card.native?.provider !== "codex" || card.native.thread !== binding.parentSession ||
+    if (card?.kind !== "subagent" || card.native?.provider !== CODEX.id || card.native.thread !== binding.parentSession ||
         card.data.origin !== "native" || card.data.parent !== binding.parentSession || card.data.nativeChild !== binding.child) return;
 
     let thread: string;
@@ -5420,13 +5423,13 @@ export class Bosund {
     } else {
       const descriptor = newThread(identity.account, this.deviceId);
       thread = descriptor.thread;
-      const childInfo = { thread, runtime: "codex", project: info.project, cwd: info.cwd, mode: "read_only",
+      const childInfo = { thread, runtime: CODEX.id, project: info.project, cwd: info.cwd, mode: "read_only",
         model: typeof card.data.model === "string" ? card.data.model : null, createdAt: this.now() };
       const header = this.header(childInfo);
       parentWriter.atomic(() => {
         store.createThread(childInfo, childInfo.createdAt);
         identity.createThreadKey(thread, descriptor.nonce);
-        this.writer(thread).write({ ...header, native: { provider: "codex", thread: binding.child },
+        this.writer(thread).write({ ...header, native: { provider: CODEX.id, thread: binding.child },
           data: { ...header.data, parent: { thread: info.thread } } });
         parentWriter.write({ ...card, ts: this.now(), data: { ...card.data, childThread: thread } });
       }, true);
@@ -5520,8 +5523,8 @@ export class Bosund {
       },
       prepareImportedNative: async message => {
         const intent = continuation();
-        if (intent?.method !== "native" || (info.runtime !== "claude" && info.runtime !== "codex") ||
-            (intent.codex ? info.runtime !== "codex" : info.runtime !== "claude") || message.origin !== "user") {
+        if (intent?.method !== "native" || !can(info.runtime, "nativeHistory") ||
+            (intent.codex ? info.runtime !== CODEX.id : info.runtime !== CLAUDE.id) || message.origin !== "user") {
           throw new CommandError("unavailable");
         }
         const authorized = () => this.drained && !this.stopping && !identity.list.frozen && identity.canWriteThread(info.thread) &&
@@ -5532,10 +5535,10 @@ export class Bosund {
         try {
           // Imported native histories have a legacy subscription account and no API generation.
           if (billing?.mode === "api_key") throw new RuntimeBillingUnavailable();
-          const provider = await (info.runtime === "claude" ? openAdapter.claudeNativeFork?.() : openAdapter.codexNativeFork?.());
+          const provider = await (info.runtime === CLAUDE.id ? openAdapter.claudeNativeFork?.() : openAdapter.codexNativeFork?.());
           if (!provider) throw new CommandError("unavailable");
           await startNativeContinuation(store, identity, writer, intent, provider, message, this.now(), authorized);
-          if (info.runtime === "codex") return authorized;
+          if (info.runtime === CODEX.id) return authorized;
         } finally {
           billing?.release();
         }

@@ -10,7 +10,9 @@ import {
 import type { TaskTarget } from "../subtasks/tools.ts";
 import type { AdapterSink } from "../adapters/types.ts";
 import { type IdentityProvider, nextDiscoverySeq } from "../identity.ts";
-import { DSH_PRIVACY } from "../runtimes.ts";
+import { can, descriptor, runtimeIds } from "../runtimes/registry.ts";
+import { CLAUDE } from "../runtimes/claude.ts";
+import { CODEX } from "../runtimes/codex.ts";
 import { profilesEnforced } from "../profile-enforcement.ts";
 import { readRuntimeProfiles, type ProfileId, type TaskProfilePolicy } from "@bosun/protocol";
 import { within } from "../projects/workspace-git.ts";
@@ -85,9 +87,9 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
       id, version: runtimeVersion(runtime.version), login,
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
-      ...(id === "dsh" && { privacy: DSH_PRIVACY }),
+      ...(descriptor(id)?.privacy && { privacy: descriptor(id)!.privacy }),
       ...(executable?.length && { profiles: [...executable] }),
-      ...(id === "agy" && runtime.buildState && { buildState: runtime.buildState }),
+      ...(descriptor(id)?.buildState && runtime.buildState && { buildState: runtime.buildState }),
     };
   });
 }
@@ -119,7 +121,7 @@ export class InventoryPublisher {
   private quotaCadenceRetryAt = 0;
   private readonly quotaProbes = new Map<QuotaRuntime, Promise<QuotaProbeOutcome>>();
   private publishedQuota: { key: string; snapshot?: RuntimeQuotaSnapshot | undefined; at: number } | undefined;
-  private quotaAccounts?: Record<"claude" | "codex", string>;
+  private quotaAccounts?: Record<QuotaRuntime, string>;
 
   constructor(
     private readonly options: DiscoveryOptions & { allowLegacyAccountKey: boolean; runtimeProfiles?(runtime: RuntimeInventory): readonly ProfileId[]; taskProfileChildren?(): boolean; taskProfilePolicy?(): TaskProfilePolicy | undefined; projects?(): TaskTarget["projects"]; refreshProjectStates?(): Promise<boolean | void>; candidates?(): Promise<ProjectCandidate[]>; registeredPaths?(): readonly string[]; pickedPaths?(): readonly string[]; candidateGeneration?(path: string): string | undefined; workspaceCleanup?(): WorkspaceCleanup; terminalInstance?(): string | undefined; terminalPolicy?(): TerminalPolicySnapshot | undefined; runtimeBilling?(): RuntimeBillingSnapshot | undefined; mcpServers?(): ReturnType<McpManagement["inventory"]>; directLan?(): DirectLanInventory | undefined },
@@ -256,7 +258,7 @@ export class InventoryPublisher {
     if (!this.ready || !this.quotaSupported || list.frozen || !list.isActive(machine.device) || !key ||
         key.commit !== list.accountKeyCommit(key.key)) return undefined;
     const account = this.carriedQuota(key, this.now())?.codex?.account;
-    const localAccount = inventory.accountFor("codex");
+    const localAccount = inventory.accountFor(CODEX.id);
     return account ? { account, localAccount, key: key.key, generation: this.quotaGeneration } : undefined;
   }
 
@@ -369,7 +371,7 @@ export class InventoryPublisher {
     return this.refreshTask ??= (async () => {
       const { inventory } = this.options;
       await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota);
-      const accounts = { claude: inventory.accountFor("claude"), codex: inventory.accountFor("codex") };
+      const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
       const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
       for (const runtime of QUOTA_RUNTIMES) {
         if (this.quotaAccounts && this.quotaAccounts[runtime] !== accounts[runtime]) {
@@ -495,8 +497,8 @@ export class InventoryPublisher {
       const projects = readProjectSummaries(body.projects);
       const defaultModels: Record<string, string> = {};
       const runtimes = Array.isArray(body.runtimes) ? body.runtimes.flatMap(runtime => {
-        // The Antigravity CLI is not a subtask runtime in this version, so it is never a task target.
-        if (!runtime || typeof runtime.id !== "string" || !["claude", "codex", "dsh"].includes(runtime.id)) return [];
+        // Only a runtime that can be a subtask target is a task target.
+        if (!runtime || typeof runtime.id !== "string" || !can(runtime.id, "subtaskTarget")) return [];
         // Only a structured catalog with exactly one default names one; a legacy list of ids has none.
         const catalog = readRuntimeModels(runtime.models);
         const defaultModel = catalog?.find(model => model.default === true)?.id;
@@ -540,13 +542,19 @@ export class InventoryPublisher {
     const terminalInstance = this.options.terminalInstance?.();
     const terminalPolicy = this.options.terminalPolicy?.();
     const directLan = this.options.directLan?.();
-    const claudeCap = runtimes?.some(runtime => runtime.id === "claude") && this.options.permissionModeCap?.("claude");
-    const claudePermissions: PermissionCaps | undefined = claudeCap ? {
-      modes: PERMISSION_MODES.slice(0, PERMISSION_MODES.indexOf(claudeCap) + 1),
-      cap: claudeCap,
-      scopes: claudeCap === "read_only" ? ["once"] : ["once", "session", "project", "machine"],
-      rules: true,
-    } : undefined;
+    // Permission caps for each listed runtime that takes Bosun permission modes.
+    const permissionCaps: Record<string, PermissionCaps> = {};
+    for (const id of runtimeIds(entry => entry.capabilities.permissionModes)) {
+      const cap = runtimes?.some(runtime => runtime.id === id) && this.options.permissionModeCap?.(id);
+      if (cap) {
+        permissionCaps[id] = {
+          modes: PERMISSION_MODES.slice(0, PERMISSION_MODES.indexOf(cap) + 1),
+          cap,
+          scopes: cap === "read_only" ? ["once"] : ["once", "session", "project", "machine"],
+          rules: true,
+        };
+      }
+    }
     const scratchThreads = this.options.scratchThreads?.() === true;
     // Profile subtasks and the permission each rule grants for them are published only once profiles are enforced.
     const profileChildren = profilesEnforced() && this.options.taskProfileChildren?.() === true;
@@ -568,7 +576,7 @@ export class InventoryPublisher {
       ...(terminalPolicy && { terminalPolicy }),
       ...(directLan && { directLan }),
       ...(this.options.developmentPortPreviews && { developmentPortPreviews: this.options.developmentPortPreviews }),
-      ...(claudePermissions && { permissionCaps: { claude: claudePermissions } }),
+      ...(Object.keys(permissionCaps).length > 0 && { permissionCaps }),
       ...(mcpServers?.length && { mcpServers }), ...(policy.length && { policy }), ...(projects?.length && { projects }), ...(runtimes && {
       runtimes: runtimes.map(({ version, ...runtime }) => ({ ...runtime, ...(version !== null && { version }) })),
     }) };
@@ -694,9 +702,9 @@ export class InventoryPublisher {
       ? sealableRuntimeQuota(inventory.runtimeQuota(at), key.secret, at) : undefined;
     let latest: RuntimeQuotaSnapshot | undefined;
     if (sealed && cadence) {
-      const claude = sealed.claude && cadence.canPublish(at, { ...(manualQuota && { manual: true }), runtime: "claude", initial: !carried?.claude })
+      const claude = sealed.claude && cadence.canPublish(at, { ...(manualQuota && { manual: true }), runtime: CLAUDE.id, initial: !carried?.claude })
         ? sealed.claude : undefined;
-      const codex = sealed.codex && cadence.canPublish(at, { ...(manualQuota && { manual: true }), runtime: "codex", initial: !carried?.codex })
+      const codex = sealed.codex && cadence.canPublish(at, { ...(manualQuota && { manual: true }), runtime: CODEX.id, initial: !carried?.codex })
         ? sealed.codex : undefined;
       if (claude || codex) latest = { v: 1, ...(claude && { claude }), ...(codex && { codex }) };
     }

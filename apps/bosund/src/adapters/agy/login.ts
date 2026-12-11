@@ -1,23 +1,14 @@
-// Discovery's sign-in check for the Antigravity CLI (protocol §10.5). It never creates a session and never reads the
-// CLI's credential files: a short-lived `agy acp` answers `initialize`, the reported version passes the version gate
-// first, and only then does `session/list` tell signed in (a result) from signed out (`-32000`). The listed rows are
-// discarded unread and never logged.
+// Discovery's sign-in check for the Antigravity CLI (protocol §10.5): the managed-ACP session-list probe with the agy
+// dialect. It never creates a session and never reads the CLI's credential files; the listed rows are discarded unread.
 import type { Env } from "../../config.ts";
-import { object } from "../acp/peer.ts";
-import { openAgyPeer } from "./launch.ts";
-import { authenticationRequired } from "./outcome.ts";
-import type { AgyLogin, AgyState, AgyVersionGate } from "./state.ts";
+import { checkManagedAcpLogin, type ManagedAcpLoginResult } from "../managed-acp/login.ts";
+import { AGY_DIALECT } from "./dialect.ts";
+import type { AgyState } from "./state.ts";
 
-export interface AgyLoginResult {
-  login: AgyLogin;
-  /** The version `initialize` reported, when it answered. */
-  version: string | null;
-  /** Set when the reported version may not run; `session/list` was then never sent. */
-  gate?: AgyVersionGate;
-}
+export type AgyLoginResult = ManagedAcpLoginResult;
 
 /** One check; callers cache it (`AgyState.cachedLogin`). */
-export async function checkAgyLogin(options: {
+export function checkAgyLogin(options: {
   binary: string;
   env: Env;
   cwd: string;
@@ -25,45 +16,5 @@ export async function checkAgyLogin(options: {
   timeoutMs: number;
   close?: { termAfterMs: number; killAfterMs: number };
 }): Promise<AgyLoginResult> {
-  const abort = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      abort.abort(new Error("Antigravity sign-in check timed out"));
-      reject(new Error("timeout"));
-    }, options.timeoutMs);
-  });
-  void expired.catch(() => {});
-  let peer: Awaited<ReturnType<typeof openAgyPeer>> | undefined;
-  // The saved quarantine is read again before every process open.
-  options.state.beforeOpen();
-  try {
-    peer = await Promise.race([openAgyPeer({
-      binary: options.binary, env: options.env, cwd: options.cwd, signal: abort.signal,
-      ...(options.close && { close: options.close }),
-      onMessage: message => {
-        // The check answers no request: a permission or file request here is refused.
-        if (typeof message.id === "number" || typeof message.id === "string") peer?.reject(message.id, -32601, "Unsupported ACP request");
-      },
-      onExit: () => {},
-    }), expired]);
-    const initialized = object(await Promise.race([peer.request("initialize", {
-      protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "bosun", version: "0.1.0" },
-    }), expired]));
-    const reported = object(initialized.agentInfo).version;
-    const version = typeof reported === "string" ? reported : null;
-    const gate = initialized.protocolVersion === 1 ? options.state.versionGate(version) : options.state.versionGate(null);
-    if (gate) return { login: "unknown", version, gate };
-    try {
-      await Promise.race([peer.request("session/list", { cwd: options.cwd }), expired]);
-      return { login: "logged_in", version };
-    } catch (error) {
-      return { login: authenticationRequired(error) ? "logged_out" : "unknown", version };
-    }
-  } catch {
-    return { login: "unknown", version: null };
-  } finally {
-    clearTimeout(timer);
-    await peer?.close().catch(() => {});
-  }
+  return checkManagedAcpLogin(AGY_DIALECT, options);
 }

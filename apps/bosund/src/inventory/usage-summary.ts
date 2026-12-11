@@ -5,6 +5,8 @@ import {
 } from "@bosun/identity";
 import { envelopeBytes } from "@bosun/protocol";
 import type { RateLimitState, RuntimeInventory, UsageHourRow, UsageRow } from "./types.ts";
+import { CLAUDE } from "../runtimes/claude.ts";
+import { CODEX } from "../runtimes/codex.ts";
 
 const localAccount = /^acct_[a-z2-7]{26}$/;
 
@@ -25,8 +27,8 @@ export function summarizeWindows(
     const entries = scoped.filter(limit => limit.window === window);
     // A model bucket can share the account window's duration. Use only account-wide balances.
     const accountWide = entries.filter(entry => {
-      if (entry.runtime === "claude") return entry.native === "five_hour" || entry.native === "seven_day";
-      if (entry.runtime === "codex") return /^(codex:)?(primary|secondary)$/.test(entry.native);
+      if (entry.runtime === CLAUDE.id) return entry.native === "five_hour" || entry.native === "seven_day";
+      if (entry.runtime === CODEX.id) return /^(codex:)?(primary|secondary)$/.test(entry.native);
       return true;
     });
     const measured = accountWide.length === 1 ? accountWide[0] : undefined;
