@@ -1,5 +1,6 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { claudeConfigFile, type ClaudeLaunchPolicy, claudeLaunchEnv, claudeStateHome } from "./adapters/claude/launch.ts";
 import { type Env, userHome } from "./config.ts";
 import { type Runner, runArgv } from "./exec.ts";
 import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "./runtime-launch-env.ts";
@@ -46,6 +47,8 @@ export interface DiscoveryOptions {
   /** Per-runtime absolute candidates (e.g. the DSH app bundle). Tests pass `{}`. */
   extraCandidates?: Partial<Record<RuntimeId, readonly string[]>>;
   timeoutMs?: number;
+  /** The Claude launch policy, so the sign-in probe reads the home a launch would use. */
+  claudeLaunchPolicy?: ClaudeLaunchPolicy;
 }
 
 interface LoginContext {
@@ -54,6 +57,7 @@ interface LoginContext {
   binary: string;
   run: Runner;
   timeoutMs: number;
+  claudeLaunchPolicy?: ClaudeLaunchPolicy;
 }
 
 interface RuntimeSpec {
@@ -170,16 +174,17 @@ const claude: RuntimeSpec = {
   async login(ctx) {
     // Read-only: Bosun never runs `claude auth status` or any other login command (T3 Code / Orca, #126).
     // Claude Code records its claude.ai sign-in as `oauthAccount` in its global config; only presence is read.
+    // Exactly one home is read, the one the launch uses: another home's account says nothing about this launch.
+    const launch = claudeLaunchEnv(ctx.env, ctx.claudeLaunchPolicy);
     try {
-      const config = JSON.parse(readFileSync(join(ctx.home, ".claude.json"), "utf8")) as { oauthAccount?: unknown };
+      const config = JSON.parse(readFileSync(claudeConfigFile(launch), "utf8")) as { oauthAccount?: unknown };
       if (config.oauthAccount && typeof config.oauthAccount === "object") {
         return { state: "logged_in", method: "claude.ai", detail: "Claude Code global config" };
       }
     } catch {
       // No readable global config: fall through to the credentials file.
     }
-    const configDir = join(ctx.home, ".claude");
-    if (existsSync(join(configDir, ".credentials.json"))) {
+    if (existsSync(join(claudeStateHome(launch), ".credentials.json"))) {
       return { state: "logged_in", method: "credentials file", detail: "credentials file present" };
     }
     return {
@@ -230,8 +235,11 @@ const agy: RuntimeSpec = {
 
 export const RUNTIMES: readonly RuntimeSpec[] = [claude, codex, dsh, agy];
 
-async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOptions, "nativeEnv">>): Promise<RuntimeStatus> {
-  const { env, run, extraDirs, extraCandidates, timeoutMs } = options;
+type ResolvedOptions = Required<Omit<DiscoveryOptions, "nativeEnv" | "claudeLaunchPolicy">> &
+  Pick<DiscoveryOptions, "claudeLaunchPolicy">;
+
+async function discoverOne(spec: RuntimeSpec, options: ResolvedOptions): Promise<RuntimeStatus> {
+  const { env, run, extraDirs, extraCandidates, timeoutMs, claudeLaunchPolicy } = options;
   const binary = findBinary(spec.command, env, extraDirs, extraCandidates[spec.id] ?? []);
   const base = {
     id: spec.id, name: spec.name,
@@ -247,7 +255,8 @@ async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOp
       error: null,
     };
   }
-  const ctx: LoginContext = { env, home: userHome(env), binary, run, timeoutMs };
+  const ctx: LoginContext = { env, home: userHome(env), binary, run, timeoutMs,
+    ...(claudeLaunchPolicy && { claudeLaunchPolicy }) };
   const [versionRes, login] = await Promise.all([
     run([binary, "--version"], {
       env: spec.id === "codex" ? env
@@ -269,8 +278,9 @@ async function discoverOne(spec: RuntimeSpec, options: Required<Omit<DiscoveryOp
 /** Locate Claude Code, Codex, DSH and the Antigravity CLI, read their versions and login state. */
 export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<RuntimeStatus[]> {
   const env = options.env ?? process.env;
-  const resolved: Required<Omit<DiscoveryOptions, "nativeEnv">> = {
+  const resolved: ResolvedOptions = {
     env,
+    ...(options.claudeLaunchPolicy && { claudeLaunchPolicy: options.claudeLaunchPolicy }),
     run: options.run ?? runArgv,
     extraDirs: options.extraDirs ?? defaultExtraDirs(env),
     extraCandidates: options.extraCandidates ?? defaultExtraCandidates(env),

@@ -17,6 +17,8 @@ import { ScratchSection } from "./ScratchSection";
 import { EXPERIMENTAL_TAG, runtimeNames } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
 import { runtimeById, settingsRuntimes } from "../../data/runtime-registry";
+import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
+import { SignInButton } from "../SignInSheet";
 
 /** One runtime of one machine, as the board draws it. Shared by the machine page and the runtimes page. */
 export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean }) {
@@ -60,6 +62,7 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
         <Text class="text-sm text-subtitle">{runtime()?.login === "logged_in" ? "已登录" : "未登录"}</Text>
       </View>
     </If>
+    <SignInButton machine={props.machine} runtime={props.id} />
   </View>;
 }
 
@@ -182,6 +185,7 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
     <If when={props.machine.runtimes}>
       <Section title="运行时">
         <RuntimeRows machine={props.machine} install />
+        <View class="px-1 pt-3"><Text testID="settings-runtimes-statement" class="text-xs leading-4 text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text></View>
       </Section>
     </If>
     <If when={props.store}>{store => <>

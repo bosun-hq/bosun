@@ -31,6 +31,11 @@ export function claudeStateHome(env: Env): string {
   return resolve(env.CLAUDE_CONFIG_DIR || join(userHome(env), ".claude"));
 }
 
+/** The global config file (`.claude.json`) such a process reads: in the config directory the launch sets, else in the home. */
+export function claudeConfigFile(env: Env): string {
+  return env.CLAUDE_CONFIG_DIR ? join(claudeStateHome(env), ".claude.json") : join(userHome(env), ".claude.json");
+}
+
 /** A live TUI updates this hint on resume. The CLI status command can write settings at startup. */
 function registeredSession(directory: string, pid: string, uid: number, started: number): string | undefined {
   let fd: number | undefined;

@@ -7440,6 +7440,12 @@ exports[`settingsSections 1`] = `
         "class": "gap-8",
         "children": [
           {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
+          {
             "tag": "View",
             "class": "gap-2",
             "children": [
@@ -7487,6 +7493,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:claude",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -7566,6 +7585,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:codex",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -7657,7 +7689,15 @@ exports[`settingsSections 1`] = `
               {"tag":"View","style":{"flexGrow":0.5,"flexBasis":0}}
             ]
           },
-          {"tag":"Text","testID":"runtime-quota:claude","class":"text-[13px] leading-[18px] text-description","children":["剩余 50%，1 小时后重置"]}
+          {"tag":"Text","testID":"runtime-quota:claude","class":"text-[13px] leading-[18px] text-description","children":["剩余 50%，1 小时后重置"]},
+          {
+            "tag": "View",
+            "testID": "sign-in:claude",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Claude Code 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
+          }
         ]
       },
       {
@@ -7738,7 +7778,15 @@ exports[`settingsSections 1`] = `
               {"tag":"View","style":{"flexGrow":0.5,"flexBasis":0}}
             ]
           },
-          {"tag":"Text","testID":"runtime-quota:codex","class":"text-[13px] leading-[18px] text-description","children":["剩余 50%，1 小时后重置"]}
+          {"tag":"Text","testID":"runtime-quota:codex","class":"text-[13px] leading-[18px] text-description","children":["剩余 50%，1 小时后重置"]},
+          {
+            "tag": "View",
+            "testID": "sign-in:codex",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Codex 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
+          }
         ]
       },
       {
@@ -7798,6 +7846,12 @@ exports[`settingsSections 1`] = `
         "class": "gap-8",
         "children": [
           {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
+          {
             "tag": "View",
             "class": "gap-2",
             "children": [
@@ -7832,6 +7886,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:claude",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -7884,6 +7951,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:codex",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -7952,6 +8032,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["已登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:claude",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Claude Code 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       },
@@ -8012,6 +8100,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["已登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:codex",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Codex 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       },
@@ -8061,6 +8157,12 @@ exports[`settingsSections 1`] = `
         "class": "gap-8",
         "children": [
           {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
+          {
             "tag": "View",
             "class": "gap-2",
             "children": [
@@ -8095,6 +8197,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:claude",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -8140,6 +8255,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:codex",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   }
@@ -8181,6 +8309,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["已登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:claude",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Claude Code 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       },
@@ -8237,6 +8373,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["已登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:codex",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Codex 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       }
@@ -8250,6 +8394,12 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
+          {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
           {
             "tag": "View",
             "class": "gap-2",
@@ -8432,6 +8582,12 @@ exports[`settingsSections 1`] = `
         "class": "gap-8",
         "children": [
           {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
+          {
             "tag": "View",
             "class": "gap-2",
             "children": [
@@ -8466,6 +8622,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-helper"},{"tag":"Text","class":"text-sm text-subtitle","children":["未登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:claude",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -8519,6 +8688,19 @@ exports[`settingsSections 1`] = `
                         "tag": "View",
                         "class": "shrink-0 flex-row items-center gap-1.5",
                         "children": [{"tag":"Dot","color":"bg-helper"},{"tag":"Text","class":"text-sm text-subtitle","children":["未登录"]}]
+                      },
+                      {
+                        "tag": "View",
+                        "class": "shrink-0",
+                        "children": [
+                          {
+                            "tag": "View",
+                            "testID": "sign-in:dev_a:codex",
+                            "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                            "accessibilityLabel": "登录方式",
+                            "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+                          }
+                        ]
                       }
                     ]
                   },
@@ -8593,6 +8775,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["未登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:claude",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Claude Code 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       },
@@ -8654,6 +8844,14 @@ exports[`settingsSections 1`] = `
               },
               {"tag":"Text","class":"shrink-0 text-[15px] text-description","children":["未登录"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "sign-in:codex",
+            "class": "-my-1 self-start justify-center active:opacity-70",
+            "style": {"minHeight":44,"minWidth":44},
+            "accessibilityLabel": "Codex 登录方式",
+            "children": [{"tag":"Text","class":"text-[13px] font-semibold text-title","children":["登录方式"]}]
           }
         ]
       },
@@ -8704,6 +8902,12 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
+          {
+            "tag": "Text",
+            "testID": "settings-runtimes-statement",
+            "class": "px-1 text-sm leading-5 text-description",
+            "children": ["智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。"]
+          },
           {
             "tag": "View",
             "class": "gap-2",
@@ -8893,6 +9097,19 @@ exports[`runtimeRows 1`] = `
           "tag": "View",
           "class": "shrink-0 flex-row items-center gap-1.5",
           "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+        },
+        {
+          "tag": "View",
+          "class": "shrink-0",
+          "children": [
+            {
+              "tag": "View",
+              "testID": "sign-in:dev_a:claude",
+              "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+              "accessibilityLabel": "登录方式",
+              "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+            }
+          ]
         }
       ]
     }
@@ -8921,6 +9138,19 @@ exports[`runtimeRows 1`] = `
           "tag": "View",
           "class": "shrink-0 flex-row items-center gap-1.5",
           "children": [{"tag":"Dot","color":"bg-success"},{"tag":"Text","class":"text-sm text-subtitle","children":["已登录"]}]
+        },
+        {
+          "tag": "View",
+          "class": "shrink-0",
+          "children": [
+            {
+              "tag": "View",
+              "testID": "sign-in:dev_a:codex",
+              "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+              "accessibilityLabel": "登录方式",
+              "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["登录方式"]}]
+            }
+          ]
         }
       ]
     }

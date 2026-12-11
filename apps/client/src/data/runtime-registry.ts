@@ -79,6 +79,9 @@ export type RuntimeCli = {
   reasons: Readonly<Record<"notInstalled" | "signedOut" | "outdated" | "quarantined" | "unavailable", (machine: string) => string>>;
 };
 
+/** A command a person runs to sign a runtime in, shown as text to copy, with where it is typed or when it is the one to use. */
+export type SignInCommand = { readonly command: string; readonly note?: string };
+
 export type RuntimeNotice = { code: string } & ({ line: string } | { tone: "warning" | "danger"; title: string; body: string });
 
 type RuntimeSpec = {
@@ -121,6 +124,8 @@ type RuntimeSpec = {
   midTurnModeSwitch?: true;
   /** A secret can be delivered to its login. */
   secretLogin?: true;
+  /** The runtime's own sign-in commands, in the order shown. Without any, none is offered and nothing is guessed. */
+  signIn?: readonly SignInCommand[];
   /** Its built-in tools are recorded under its id as the server. */
   builtinTools?: true;
   /** The title of its own consent card for a subtask dispatch. */
@@ -150,6 +155,12 @@ const ENTRIES = {
     subtaskTarget: true,
     midTurnModeSwitch: true,
     secretLogin: true,
+    signIn: [
+      // Claude Code's `claude --help` (2.1.332).
+      { command: "claude" },
+      // Claude Code's own messages ask for this one: "Please run /login to sign in again." (2.1.332).
+      { command: "/login", note: "启动后在 Claude Code 里输入" },
+    ],
     builtinTools: true,
     spawnConsentLabel: "Claude Code 请求派发子任务",
   },
@@ -163,6 +174,13 @@ const ENTRIES = {
     usage: { title: "Codex 额度", series: true, liveQuota: true },
     subtaskTarget: true,
     secretLogin: true,
+    signIn: [
+      // `codex login --help`: "Manage login" (codex-cli 0.174.0).
+      { command: "codex login" },
+      // Listed by `codex login --help`; codex-cli 0.174.0 itself says "On a remote or headless machine? Use
+      // `codex login --device-auth` instead."
+      { command: "codex login --device-auth", note: "没有浏览器的机器上用这一条" },
+    ],
     spawnConsentLabel: "Codex 请求派发子任务",
     records: {
       addDiffIsContent: true,

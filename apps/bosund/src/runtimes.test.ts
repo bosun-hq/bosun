@@ -139,6 +139,32 @@ test("claude without `auth status` falls back to the credentials file", async ()
   expect(result[0]?.login).toMatchObject({ state: "logged_in", method: "credentials file" });
 });
 
+test("claude's sign-in is read from the one home the launch uses, with no fall-through", async () => {
+  fakeBinary(bin, "claude", "echo 2.0.0");
+  const account = JSON.stringify({ oauthAccount: { accountUuid: "u-1" } });
+  writeFileSync(join(home, ".claude.json"), account);
+  mkdirSync(join(home, ".claude"));
+  writeFileSync(join(home, ".claude", ".credentials.json"), "{}");
+  const configDir = join(root, "policy");
+  mkdirSync(configDir);
+  const login = async (claudeLaunchPolicy?: { configDir: string }, extra: Env = {}) =>
+    (await discoverRuntimes({ env: env(extra), ...hermetic, ...(claudeLaunchPolicy && { claudeLaunchPolicy }) }))[0]!.login;
+
+  // The policy's directory is unreadable and has no credentials file: ~ holds both, and neither is looked at.
+  writeFileSync(join(configDir, ".claude.json"), "{ not json");
+  expect(await login({ configDir })).toMatchObject({ state: "unknown", method: null });
+  // The credentials file counts only in that same directory.
+  writeFileSync(join(configDir, ".credentials.json"), "{}");
+  expect(await login({ configDir })).toMatchObject({ state: "logged_in", method: "credentials file" });
+  writeFileSync(join(configDir, ".claude.json"), account);
+  expect(await login({ configDir })).toMatchObject({ state: "logged_in", method: "claude.ai" });
+
+  // Without a policy the launch uses ~, and an inherited CLAUDE_CONFIG_DIR does not reach it.
+  rmSync(join(configDir, ".claude.json"));
+  rmSync(join(configDir, ".credentials.json"));
+  expect(await login(undefined, { CLAUDE_CONFIG_DIR: configDir })).toMatchObject({ state: "logged_in", method: "claude.ai" });
+});
+
 test("a failing or hanging --version is reported, not thrown", async () => {
   fakeBinary(bin, "codex", "exit 3");
   fakeBinary(bin, "dsh", "/bin/sleep 5");

@@ -1,7 +1,7 @@
 // A bottom sheet with one list of choices: the machine and project filters of Mobile-Home, and the pickers other screens
 // open. 44pt rows, the chosen one marked with a check; a press chooses and closes. `variant="card"` is the composer's own
 // look (Mobile-Composer): a grabber, a 22pt title, the choices in one rounded card, as its model and permission sheets.
-import { safeArea, Scroll, Text, token, View } from "nsh";
+import { safeArea, Scroll, Text, token, View, type JSX } from "nsh";
 import { Sheet } from "nsh/base";
 import { Icon } from "../kit";
 import { TOUCH } from "./kit";
@@ -19,6 +19,8 @@ export function ChoiceSheet(props: {
   onClose: () => void;
   testID?: string;
   variant?: "card";
+  /** Drawn under the choices, for a sheet that shows something besides (or instead of) them. */
+  children?: JSX.Element;
 }) {
   const card = () => props.variant === "card";
   const rows = () => <ChoiceRows choices={props.choices} selected={props.selected} card={card()}
@@ -42,6 +44,7 @@ export function ChoiceSheet(props: {
           <If when={card()} else={rows()}>
             <View class="mb-3 overflow-hidden rounded-2xl border border-hairline bg-surface">{rows()}</View>
           </If>
+          {props.children}
         </Scroll>
       </View>
     </Sheet>

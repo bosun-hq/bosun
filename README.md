@@ -8,6 +8,8 @@ Bosun is a native client for coding agents on your own machines. Run Claude Code
 
 **Start with the [installation guide](docs/packaging.md) or the [Linux server guide](docs/linux-client.md#headless-servers).** Install the client on the device you use and the daemon on each machine that runs an agent.
 
+**Your machines, your subscriptions, your keys.** Every agent in Bosun runs on a machine you own, through the coding tool you installed there, signed in with your own subscription or API key. Sign-ins and keys stay with that tool, or in a file you control, on that machine. Bosun does not proxy or resell model access, never routes your requests through its servers, and never stores your provider credentials. Programs running as your user on that machine, including the tools your agents run, can read what the coding tool keeps, just as when you use it yourself.
+
 ## Architecture
 
 | Component | Role |

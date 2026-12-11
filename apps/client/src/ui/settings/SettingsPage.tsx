@@ -31,6 +31,7 @@ import { PublishPage } from "./PublishPage";
 import { ImportPage } from "./ImportPage";
 import { ProjectsPage } from "./ProjectsPage";
 import { RuntimesPage } from "./RuntimesPage";
+import { SignInDialog } from "../SignInSheet";
 import { createAppearance, type Appearance } from "../../appearance";
 import { compositionTracker } from "../ime";
 import { bindShortcut, shortcutHint } from "../shortcuts";
@@ -275,6 +276,7 @@ export function SettingsPage(props: SettingsPageProps) {
       </Scroll>
       </View>
     </View>
+    <SignInDialog store={props.store} leave={props.close} />
     <If when={removal()}>{current =>
       <RemoveDialog target={current().target} last={current().last}
         enabled={() => props.store.connection() === "connected" && !!props.store.source.commandActions?.removeMachine}

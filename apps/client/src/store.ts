@@ -83,7 +83,7 @@ import { advertisesScratch, scratchGroupKey, scratchRefusal } from "./projects/s
 import { progressView, subtaskItem, type RunProgress } from "./data/progress";
 import { lastProgressAt } from "./data/quiet-run";
 import { withPullRequests } from "./data/pull-requests";
-import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, openNewTerminalTab, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
 import { rememberWorkspace, workspaceMemoryKey, type NewThreadWorkspaceChoice, type RememberedWorkspaces } from "./data/new-thread-workspace";
 import { sharingIndex, type SharingIndex } from "./data/workspace-sharing";
 import { importedAt, isImported, resolveImportedResume, type ContinueMethod, type ContinueResult } from "./data/t3";
@@ -4008,6 +4008,17 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           split.open({ kind: "terminal" });
         }
       });
+    },
+    /** The sign-in sheet's shortcut: that thread, with a new tab in its bottom terminal. Nothing is typed into it. */
+    openSignInTerminal: (id: ThreadId) => {
+      void open(id);
+      const tabs = terminal();
+      if (!tabs || !terminalEntry()) return;
+      openNewTerminalTab(tabs, () => batch(() => {
+        split.restoreMain();
+        split.close("terminal");
+        setTerminalOpen(true);
+      }));
     },
     closeTerminal: () => batch(() => {
       setTerminalOpen(false);

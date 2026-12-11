@@ -186,6 +186,34 @@ test("installed DSH shows its ACP privacy settings in text and JSON", async () =
   });
 });
 
+test("status reads a Codex sign-in as the inventory does: an API key is not a sign-in", async () => {
+  const codex = join(root, "bin", "codex");
+  writeFileSync(codex, '#!/bin/sh\n[ "$1" = "--version" ] && echo "codex-cli 0.174.0"\n');
+  chmodSync(codex, 0o755);
+  mkdirSync(join(root, "home", ".codex"));
+  writeFileSync(join(root, "home", ".codex", "auth.json"), "{}");
+  /** The login `status --json` reports; `account` is what `account/read` answers, absent where nothing answers. */
+  const login = async (account?: { type: string } | null) => {
+    stdout = "";
+    const fixture = io();
+    if (account !== undefined) fixture.readCodexAccount = async () => ({ account: { account }, rateLimits: null });
+    expect(await main(["status", "--json"], fixture)).toBe(0);
+    return JSON.parse(stdout).runtimes.find((runtime: { id: string }) => runtime.id === "codex").login;
+  };
+
+  expect(await login({ type: "apiKey" })).toMatchObject({ state: "unknown", method: null });
+  expect(await login({ type: "chatgpt" })).toMatchObject({ state: "logged_in", method: "auth.json" });
+  expect(await login(null)).toMatchObject({ state: "logged_out" });
+  // The real reader against a CLI with no app-server: what auth.json suggests stands.
+  expect(await login()).toMatchObject({ state: "logged_in", method: "auth.json" });
+
+  stdout = "";
+  const fixture = io();
+  fixture.readCodexAccount = async () => ({ account: { account: { type: "apiKey" } }, rateLimits: null });
+  expect(await main(["status"], fixture)).toBe(0);
+  expect(stdout).toMatch(/Codex\s+0\.174\.0\s+unknown\s/);
+});
+
 test("service install --dry-run prints the unit and touches nothing", async () => {
   expect(await main(["service", "install", "--dry-run", "--bin", "/usr/local/bin/bosun"], io("darwin"))).toBe(0);
   expect(stdout).toContain(join(root, "home", "Library", "LaunchAgents", "dev.bosun.bosund.plist"));
