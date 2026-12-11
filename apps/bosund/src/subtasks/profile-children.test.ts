@@ -179,7 +179,10 @@ test("a target that knows only version 1 acks a version-2 spawn not_started, and
   source.spawn(dependent, "cmd_next", { ...plan, dependencies: [spawn.task] });
   expect(source.parent("tsk_next")?.state).toBe("blocked");
   const sent = effects(source, "spawn").find(effect => effect.spawn.attempt === spawn.attempt)!.spawn;
+  // The old target's process keeps its switch: its store was opened, and is guarded, as a build without profiles.
+  setProfileEnforcement(false);
   expect(deliver(old, wireSpawn(sent))).toMatchObject({ kind: "final", result: { outcome: "accepted", disposition: "applied" } });
+  setProfileEnforcement(true);
   expect(acks(old)).toEqual([{ task: spawn.task, attempt: spawn.attempt, state: "not_started", reason: "invalid_schema" }]);
   relayAcks(old, source);
   expect(source.parent(spawn.task)).toMatchObject({ state: "not_started", proof: "target_ack", outcome: { reason: "invalid_schema" } });

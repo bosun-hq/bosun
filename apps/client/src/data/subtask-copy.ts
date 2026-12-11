@@ -30,6 +30,21 @@ export function subtaskReasonText(reason: unknown): string | undefined {
   return typeof reason === "string" && Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;
 }
 
+/** Why a subtask that runs in its own worktree did not start (§8.8), where the general words would not say. */
+const WORKTREE_REASONS: Readonly<Record<string, string>> = {
+  conflict: "子任务的工作树和起点不一致，所以没有启动。",
+  unavailable: "无法确认子任务工作树的状态（例如索引里有被标记为隐藏的文件，或检查没能完成），所以没有启动。",
+  invalid_base: "目标机器的仓库里找不到这个起点，所以没有启动。",
+  not_a_repo: "目标机器上这个项目不是 Git 仓库，无法创建工作树，所以没有启动。",
+  unsupported_target: "目标机器没有接受这次启动（可能是它的版本不支持）。",
+  invalid_schema: "目标机器没有接受这次启动要求（结果格式无效，或它的版本不支持）。",
+};
+
+/** The words for a worktree subtask that was not started, or undefined for a code the general words cover. */
+export function worktreeReasonText(reason: unknown): string | undefined {
+  return typeof reason === "string" && Object.hasOwn(WORKTREE_REASONS, reason) ? WORKTREE_REASONS[reason] : undefined;
+}
+
 /** What the queue says about a waiting subtask: its place and the limit that holds it. */
 export function queuedText(queue: SubtaskQueue | undefined): string {
   return queue ? `排在第 ${queue.position} 位，同时最多运行 ${queue.limit} 个子任务。` : "在排队，有空位后自动开始。";

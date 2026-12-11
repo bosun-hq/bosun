@@ -1,7 +1,7 @@
 // 重试 (`task_retry`, protocol §8.8 "User retry") as the client sees it: what a task card must carry for the control to exist, when
 // the control is shown, what the confirmation says, the signed body, and the words of every answer. Pure TypeScript.
 import { describe, expect, test } from "bun:test";
-import { commandDigest, retryActionDigest, TASK_RETRY_REASONS, type RecordBody, type RetryAction } from "@bosun/protocol";
+import { commandDigest, retryActionDigest, TASK_RETRY_REASONS, type RecordBody, type RetryAction, type WorkspaceView } from "@bosun/protocol";
 import {
   boundedText, canRetryAgain, retryConfirmation, retryContextOf, retryPressKey, RETRY_TEXT_PREVIEW_CHARS, subtaskRetryControl,
   subtaskRetryOf, TASK_RETRY_REJECTIONS, taskRetryBody, taskRetryFailure, taskRetryMessage, type RetryControlInput, type SubtaskRetry,
@@ -312,5 +312,99 @@ describe("answers", () => {
     expect(retryPressKey({ attempt: "tsk_3.a2", state: "failed" }, { digest: "a", used: 0 })).not.toBe(one);
     expect(retryPressKey({ attempt: A1, state: "running" }, { digest: "a", used: 0 })).not.toBe(one);
     expect(retryPressKey({ attempt: A1, state: "failed" }, { digest: "a", used: 1 })).not.toBe(one);
+  });
+});
+
+describe("a retry in a new worktree", () => {
+  // Vector W1 of the contract: a version-1 action for a worktree at a SHA-1 base.
+  const BASE = "89abcdef0123456789abcdef0123456789abcdef";
+  const names = { machine: "开发机", project: "支付核心", runtime: "Codex" };
+  const worktreeCard = (data: Record<string, unknown> = {}) =>
+    card(retry({}, { workspace: "worktree", base: BASE }), { isolation: "worktree", ...data });
+  const confirm = (extra: { earlier?: WorkspaceView; reason?: string } = {}) => {
+    const offer = subtaskRetryOf(worktreeCard(), PARENT) as SubtaskRetry;
+    return retryConfirmation({ retry: { ...offer, turnsSince: 0 }, ...names, ...extra });
+  };
+  const view = (state: WorkspaceView["state"], cleanupBlockers?: WorkspaceView["cleanupBlockers"]): WorkspaceView => ({
+    id: "thr_child", owner: "dev_vm", branch: "bosun/thr_child", baseCommit: BASE, pinned: false, state, cleanAt: null,
+    ...(cleanupBlockers && { cleanupBlockers }),
+  });
+
+  test("an offer validates on its card and signs vector W1's digest, base included", () => {
+    const published: RetryAction = {
+      v: 1, orchestrationVersion: 1, thread: "thr_parent01", task: "tsk_0005", from: "tsk_0005.a1", target: "dev_machineA",
+      project: "prj_web", runtime: "claude", model: "default", modelSource: "default", workspace: "worktree", base: BASE,
+      returns: null, text: commandDigest(TEXT), attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+    };
+    const offered = subtaskRetryOf(card({ used: 0, limit: 3, mode: "auto_edit", action: published }, { isolation: "worktree",
+      task: "tsk_0005", attempt: "tsk_0005.a1", target: { machine: "dev_machineA", runtime: "claude", project: "prj_web" } }),
+    "thr_parent01")!;
+    expect(offered.digest).toBe("Kbe8Hzvw_hav1cmhTDS28MkxI_uGT5EALT1Ji75pZ9c");
+    expect(taskRetryBody("thr_parent01", "tsk_0005", "tsk_0005.a1", offered.digest, offered.mode).action).toBe(offered.digest);
+  });
+
+  test("says where it starts, what keeps it from starting and what the checks cannot see, naming an object, not a commit", () => {
+    const confirmation = confirm();
+    const lines = confirmation.lines.join("\n");
+    expect(lines).toContain("工作区：新的工作树。启动前会检查它位于 ID 为 89abcdef0123 的对象所指的提交（这个对象是提交本身，或指向提交的附注标签），检查通过后才启动。");
+    for (const needle of ["这次尝试不会启动，但这次重试的次数仍会计入", "没有 ID 恰好是它的对象", "未提交或未跟踪的改动", "索引里有被标记为隐藏的文件",
+      "稀疏检出排除了部分文件", "这些检查是依次进行的", "切换到另一个干净的提交", "检查可能发现不了"]) {
+      expect(lines).toContain(needle);
+    }
+    expect(lines).not.toContain("基于提交");
+    expect(lines).not.toContain(BASE);
+    expect(confirmation.base).toBe(BASE);
+    // A shared retry says none of it.
+    const offer = subtaskRetryOf(card(retry()), PARENT) as SubtaskRetry;
+    const shared = retryConfirmation({ retry: { ...offer, turnsSince: 0 }, ...names, reason: "invalid_base" });
+    expect(shared.base).toBeUndefined();
+    expect([...shared.lines, ...shared.warnings].join("\n")).not.toMatch(/工作树|这个 ID/);
+  });
+
+  test.each([
+    ["kept with changes", view("kept", ["changes"]), "上一次尝试的工作树里还有改动，它们留在原处，不会带到新的工作树。"],
+    ["kept with a stash", view("kept", ["stash", "unverified"]), "上一次尝试的工作树里还有改动，它们留在原处，不会带到新的工作树。"],
+    ["kept with detached commits", view("kept", ["detached_commits"]), "上一次尝试的工作树里还有改动，它们留在原处，不会带到新的工作树。"],
+    ["kept unverified", view("kept", ["unverified"]), "上一次尝试的工作树保持原样，按它自己的清理计划处理。"],
+    ["kept", view("kept"), "上一次尝试的工作树保持原样，按它自己的清理计划处理。"],
+    ["active", view("active"), "上一次尝试的工作树保持原样，按它自己的清理计划处理。"],
+    ["eligible", view("eligible"), "上一次尝试的工作树保持原样，按它自己的清理计划处理。"],
+    ["cleaned", view("cleaned"), "上一次尝试的工作树已经清理。"],
+    ["unknown", undefined, "上一次尝试的工作树（如果有）保持原样，这次重试不会改动或删除它。"],
+  ])("says what happens to the earlier worktree: %s", (_name, earlier, line) => {
+    expect(confirm(earlier ? { earlier } : {}).lines).toContain(line);
+  });
+
+  test("warns when the last attempt could not use the ID or the project", () => {
+    const warning = "上一次尝试在那台机器上无法使用这个 ID 或项目。";
+    for (const reason of ["invalid_base", "not_a_repo"]) {
+      expect(confirm({ reason }).warnings).toContain(warning);
+      const offer = subtaskRetryOf(worktreeCard({ reason }), PARENT) as SubtaskRetry;
+      expect(retryConfirmation({ retry: { ...offer, turnsSince: 0, reason }, ...names }).warnings).toContain(warning);
+    }
+    expect(confirm({ reason: "conflict" }).warnings).not.toContain(warning);
+    expect(confirm().warnings).not.toContain(warning);
+    // The reason comes from the ended attempt's card.
+    expect(retryContextOf([], worktreeCard({ reason: "invalid_base" }), () => "").reason).toBe("invalid_base");
+    expect(retryContextOf([], worktreeCard(), () => "")).not.toHaveProperty("reason");
+  });
+
+  test("a worktree subtask that was not started says why in the worktree's words; other cards keep theirs", () => {
+    const body = (data: Record<string, unknown>) => taskItem(card(undefined, data)).body;
+    const ended = (reason: string, extra: Record<string, unknown> = { isolation: "worktree" }) =>
+      body({ state: "not_started", reason, ...extra });
+    expect(ended("conflict")).toBe("子任务的工作树和起点不一致，所以没有启动。");
+    expect(ended("unavailable")).toBe("无法确认子任务工作树的状态（例如索引里有被标记为隐藏的文件，或检查没能完成），所以没有启动。");
+    expect(ended("invalid_base")).toBe("目标机器的仓库里找不到这个起点，所以没有启动。");
+    expect(ended("not_a_repo")).toBe("目标机器上这个项目不是 Git 仓库，无法创建工作树，所以没有启动。");
+    expect(ended("unsupported_target")).toBe("目标机器没有接受这次启动（可能是它的版本不支持）。");
+    expect(ended("invalid_schema")).toBe("目标机器没有接受这次启动要求（结果格式无效，或它的版本不支持）。");
+    expect(ended("worktree_missing")).toBe("子任务的工作树已不存在");
+    expect(ended("runtime_unavailable")).toBe("目标机器上的运行时现在不可用");
+    expect(ended("invalid_schema", {})).toBe("结果格式要求无效，任务没有启动");
+    expect(ended("conflict", { isolation: "shared" })).toBe("");
+    expect(body({ state: "failed", reason: "invalid_schema", isolation: "worktree" })).toBe("结果格式要求无效，任务没有启动");
+    expect(ended("invalid_schema", { isolation: "worktree", profile: "dsh_native_default" }))
+      .toBe("目标机器的 Bosun 版本不支持 DSH 子任务");
   });
 });

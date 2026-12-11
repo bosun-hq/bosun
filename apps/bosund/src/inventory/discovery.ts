@@ -521,6 +521,7 @@ export class InventoryPublisher {
         ...(body.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
         ...(profilesEnforced() && body.taskProfileChildren === true && { taskProfileChildren: true as const }),
         ...(body.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
+        ...(body.worktreeBaseExact === true && { worktreeBaseExact: true as const }),
         ...(Object.keys(defaultModels).length && { defaultModels }),
       }];
     });
@@ -562,7 +563,8 @@ export class InventoryPublisher {
       ...(this.options.projectRemoval?.() && { projectRemoval: true as const }),
       ...(this.options.threadDeletion?.() === true && { threadDeletion: true as const }),
       ...(this.nativeImport && { nativeImport: this.nativeImport }),
-      ...(workspaceCleanup && { worktreeWorkspace: true, workspaceCleanup }),
+      // A writer that enforces profiles accepts spawn version 3 (§8.4.1). The flag is a writer's pre-check only.
+      ...(workspaceCleanup && { worktreeWorkspace: true, workspaceCleanup, ...(profilesEnforced() && { worktreeBaseExact: true }) }),
       ...(terminalInstance && (!this.options.terminalPolicy || terminalPolicy &&
         (terminalPolicy.localOverride ?? terminalPolicy.mode) === "account") && { terminalInstance }),
       ...(terminalPolicy && { terminalPolicy }),
@@ -681,7 +683,7 @@ export class InventoryPublisher {
     if (this.ready && this.supportsRuntimeQuota() && envelopeBytes({ ...body, runtimeQuotaV1: true }) <= budget) {
       body.runtimeQuotaV1 = true;
     }
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

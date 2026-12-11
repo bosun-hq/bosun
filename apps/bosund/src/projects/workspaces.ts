@@ -3,7 +3,7 @@ import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalize } from "@bosun/crypto";
 import {
-  ProtocolError, WORKSPACE_CLEANED, WORKSPACE_ITEM,
+  isWorkspaceCommit, ProtocolError, WORKSPACE_CLEANED, WORKSPACE_ITEM,
   type WorkspaceCleanup, type WorkspaceCleanupAfter, type WorkspaceCleanupBlocker, type WorkspaceCommand, type WorkspaceView,
 } from "@bosun/protocol";
 import type { ProjectRegistry } from "../projects.ts";
@@ -12,7 +12,7 @@ import type { ThreadWriter } from "../writer.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
 import { resolveWorkspaceBase, workspacePrTarget, type WorkspacePrTarget } from "./workspace-base.ts";
 import {
-  canonical, gitCommit, gitCommon, gitWorktrees, protectedWorkspaceBlockers, visibleWorkspaceIndex,
+  canonical, gitCommit, gitCommon, gitWorktrees, protectedWorkspaceBlockers, safeOutput, visibleWorkspaceIndex,
   within, workspaceBytes, workspaceGit, workspaceStatus, type GitWorktree, type WorkspaceStatus,
 } from "./workspace-git.ts";
 
@@ -54,6 +54,9 @@ type Workspace = {
   removal?: Removal;
   cleaned?: { at: number; bytes: number };
 };
+
+/** Runs after one observation of the initial-launch checks; tests place a change there. */
+export type InitialObservation = (after: "head" | "status" | "index") => unknown;
 
 type WorkspaceOptions = {
   home: string;
@@ -393,10 +396,16 @@ export class Workspaces {
     return { git, trees, tree: trees.find(tree => tree.path === row.path) };
   }
 
-  async provision(id: string): Promise<void> {
+  /**
+   * Create or recover the worktree of `id`. For a subtask's initial launch (`launch`), every branch ends with the
+   * initial-launch checks (§8.4.1): `exact` adds the cleanliness checks of an exact start.
+   */
+  async provision(id: string, launch?: { exact: boolean }): Promise<void> {
     return this.serial(id, async () => {
       const row = this.get(id);
-      if (!row || row.cleaned || row.removal) fail("not_found");
+      if (!row) fail("not_found");
+      // A removed or removing tree was not shown to differ, so a launch reports that it could not check it.
+      if (row.cleaned || row.removal) fail(launch ? "unavailable" : "not_found");
       using reservation = this.options.reserveProject?.(row.project);
       if (!this.options.activeOwner()) fail("denied");
       await mkdir(this.root, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
@@ -404,6 +413,7 @@ export class Workspaces {
       });
       const { git, tree, trees } = await this.verifyRepository(row);
       const ref = `refs/heads/${row.branch}`;
+      if (row.gitDir && launch) return this.observeInitial(id, launch.exact);
       if (row.gitDir && !this.blocked(id) && await this.verifyRegisteredPath(row, row.checkout) && tree?.branch === ref) return;
       if (row.gitDir) fail("conflict");
       const tip = await gitCommit(git, ref);
@@ -425,7 +435,8 @@ export class Workspaces {
           if (!tip && head) await git("update-ref", "-d", ref, head);
           fail("unavailable");
         }
-      } else if (tree.locked || tree.branch !== ref || tree.head !== row.baseCommit || !await present(row.path)) {
+      } else if (tree.locked || tree.branch !== ref || !launch && tree.head !== row.baseCommit || !await present(row.path)) {
+        // A launch checks the commit after the registration is saved, which places a changed tree under cleanup.
         fail("conflict");
       }
       const cwd = workspaceGit(row.path);
@@ -438,7 +449,50 @@ export class Workspaces {
       if (bytes !== undefined) row.bytes = bytes;
       this.options.store.durable(() => this.save(row));
       this.options.changed();
+      if (launch) await this.observeInitial(id, launch.exact);
     });
+  }
+
+  /**
+   * The final check of a launch, again immediately before the handoff (§8.4.1). `between` is a test seam that runs after
+   * an observation; after the last one it is not awaited.
+   */
+  async verifyInitial(id: string, options: { exact: boolean; between?: InitialObservation }): Promise<void> {
+    return this.serial(id, async () => {
+      const row = this.get(id);
+      if (!row) fail("not_found");
+      using reservation = this.options.reserveProject?.(row.project);
+      if (!this.options.activeOwner()) fail("denied");
+      await this.observeInitial(id, options.exact, options.between);
+    });
+  }
+
+  /**
+   * Successive read-only observations of the attempt's own worktree; the caller holds its lock. A verified difference is
+   * `conflict`; a check that cannot complete, or a hidden index entry, is `unavailable`. Nothing is changed either way.
+   */
+  private async observeInitial(id: string, exact: boolean, between?: InitialObservation): Promise<void> {
+    const row = this.get(id);
+    if (!row) fail("not_found");
+    if (this.blocked(id)) fail("unavailable");
+    if (!await present(this.root)) fail("conflict");
+    const { tree } = await this.verifyRepository(row);
+    if (!await this.verifyRegisteredPath(row, row.checkout) || tree?.branch !== `refs/heads/${row.branch}` || tree.locked) {
+      fail("conflict");
+    }
+    const git = workspaceGit(row.path);
+    const head = await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}");
+    if (head.exitCode !== 0 || !isWorkspaceCommit(head.stdout.trim())) fail("unavailable");
+    if (tree.head !== row.baseCommit || head.stdout.trim() !== row.baseCommit) fail("conflict");
+    await between?.("head");
+    if (!exact) return;
+    if (safeOutput(await git("status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"))) {
+      fail("conflict");
+    }
+    await between?.("status");
+    const visible = await visibleWorkspaceIndex(row.path);
+    between?.("index");
+    if (!visible) fail("unavailable");
   }
 
   publishInitial(id: string, writer: ThreadWriter): void {

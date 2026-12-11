@@ -93,6 +93,7 @@ export function SubtaskRetryDialog(props: { store: Store }) {
 function RetryDialog(props: { store: Store }) {
   const s = props.store;
   const expanded = signal(false);
+  const baseShown = signal(false);
   const close = () => s.taskRetryRequest.set(null);
   // The Return or click that ends an input method's composition is not a decision.
   const confirm = () => { if (!imeComposing()) void s.confirmSubtaskRetry(); };
@@ -113,6 +114,21 @@ function RetryDialog(props: { store: Store }) {
         {(c) => (
           <View class="gap-3.5">
             <Bullets lines={c().lines} />
+            <If when={c().base}>
+              {(base) => (
+                <View class="gap-1.5">
+                  <View class="flex-row">
+                    <Button testID="subtask-retry-base-expand" label={baseShown() ? "收起 ID" : "显示完整 ID"} variant="tertiary" compact
+                      onPress={() => baseShown.update((open) => !open)} />
+                  </View>
+                  <If when={baseShown()}>
+                    <View testID="subtask-retry-base" class="rounded-lg bg-fill-weak px-3 py-2" selectable>
+                      <Text class="text-[13px] leading-[19px] text-body">{base()}</Text>
+                    </View>
+                  </If>
+                </View>
+              )}
+            </If>
             <If when={c().statement}>
               {(statement) => (
                 <View testID="subtask-retry-profile" class="gap-1.5">

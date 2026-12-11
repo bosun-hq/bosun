@@ -1,4 +1,4 @@
-import { commandDigest, isChildProfile, normalizePermissionMode, parseAnyRetryAction, runtimeProfile, type CommandEnvelope,
+import { commandDigest, isChildProfile, isWorkspaceCommit, normalizePermissionMode, parseAnyRetryAction, runtimeProfile, type CommandEnvelope,
   type PermissionMode, type ProfileId, type ResultReason, type RetryAction, type RetryActionV2 } from "@bosun/protocol";
 import { effectiveMode } from "../adapters/mode.ts";
 import type { BosunMode } from "../adapters/types.ts";
@@ -7,6 +7,11 @@ import type { TaskTarget } from "./tools.ts";
 
 /** States a user may retry (§8.8). `declined` and `done` are not retryable. */
 export const RETRYABLE_STATES: ReadonlySet<string> = new Set(["failed", "cancelled", "not_started"]);
+
+/** A target that accepts a worktree retry: it runs worktrees and exact starts (§11.5). */
+export function exactStartTarget(machine: TaskTarget | undefined): boolean {
+  return machine?.worktreeWorkspace === true && machine.worktreeBaseExact === true;
+}
 
 /** Thrown for a failure after the apply transaction began to change state. It is never a routine refusal. */
 export class RetryInvariantError extends Error {
@@ -55,7 +60,8 @@ export type RowAction = (Omit<RetryAction, "model" | "modelSource"> | Omit<Retry
 
 /**
  * Form the row-only part of the action (§8.8). This version covers a version-1 attempt sent its text unchanged with
- * no attachments, references, dependencies or peers, in an absent or shared workspace. On a writer that enforces
+ * no attachments, references, dependencies or peers, in an absent or shared workspace, or, on a writer that enforces
+ * profiles, in a worktree at a full lowercase object ID, which is kept as it was sent. On a writer that enforces
  * profiles, an attempt whose runtime runs only under a profile gets the version-2 action naming that runtime's subtask
  * profile, including an attempt sent before profiles existed; a runtime without a subtask profile offers no retry.
  */
@@ -65,14 +71,18 @@ export function rowAction(row: ParentAttempt, profiles = false): RowAction | und
   if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
       plan.dependencies.length || plan.includeResults !== false || row.dependencyAttempts?.length ||
       input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
-      (input.workspace !== undefined && input.workspace !== "shared") || input.base !== undefined ||
       (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
+  const worktree = input.workspace === "worktree";
+  if (worktree
+    // The base is never normalized: an action binds the exact string the ended attempt was sent.
+    ? !profiles || !isWorkspaceCommit(input.base) || input.base !== input.base.toLowerCase()
+    : (input.workspace !== undefined && input.workspace !== "shared") || input.base !== undefined) return;
   const profile = profiles ? runtimeProfile(input.runtime) : undefined;
   if (profile !== undefined && !isChildProfile(profile)) return;
   const fields = {
     thread: row.parentThread, task: row.task, from: row.attempt, target: row.target,
     project: input.project, runtime: input.runtime, ...(input.model !== undefined && { model: input.model }),
-    workspace: "shared" as const, base: null, returns: input.returns === undefined ? null : commandDigest(input.returns),
+    workspace: worktree ? "worktree" as const : "shared" as const, base: worktree ? input.base! : null, returns: input.returns === undefined ? null : commandDigest(input.returns),
     text: commandDigest(row.sentText), attachments: [] as [], refs: [] as [], dependencies: [] as [], peers: [] as [], includeResults: false as const,
   };
   const action: RowAction = profile === undefined ? { v: 1, orchestrationVersion: 1, ...fields }
@@ -96,7 +106,7 @@ export function resolveAction(partial: RowAction, targets: readonly TaskTarget[]
 
 /** Target admission shared by apply and dequeue, in the §5.5 order. */
 export function admitTarget(
-  action: Pick<RetryAction, "target" | "project" | "runtime"> & { profile?: ProfileId },
+  action: Pick<RetryAction, "target" | "project" | "runtime"> & { profile?: ProfileId; workspace?: string },
   host: Pick<UserRetryHost, "targets" | "unknownPolicyAdmitted">,
 ): ResultReason | undefined {
   const machine = host.targets().find(target => target.device === action.target);
@@ -105,6 +115,7 @@ export function admitTarget(
   if (machine.policy === "unknown" && !host.unknownPolicyAdmitted) return "runtime_unavailable";
   if (machine.taskOrchestrationV1 !== true) return "unsupported_target";
   if (action.profile !== undefined && !profileChildTarget(machine, action.runtime, action.profile)) return "unsupported_target";
+  if (action.workspace === "worktree" && !exactStartTarget(machine)) return "unsupported_target";
   if (!machine.projects.some(project => project.id === action.project)) return "unknown_project";
   if (!machine.runtimes.some(runtime => runtime.id === action.runtime)) return "runtime_unavailable";
 }

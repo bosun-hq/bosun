@@ -114,6 +114,23 @@ test("a default model says it is the runtime's current default and may differ; a
   expect(app.texts().join("\n")).toContain("Synthetic step 30");
 });
 
+test("a worktree retry says where it starts and what would keep it from starting, with the whole ID on expand", async () => {
+  const app = await start({ worktree: "1" }, "id:task-retry:r_tree");
+  await app.press("id:task-retry:r_tree");
+  await app.waitFor(dialog);
+  const text = app.texts().join("\n");
+  for (const needle of ["启动前会检查它位于 ID 为 89abcdef0123 的对象所指的提交", "这次重试的次数仍会计入", "索引里有被标记为隐藏的文件",
+    "这些检查是依次进行的", "上一次尝试的工作树里还有改动", "上一次尝试在那台机器上无法使用这个 ID 或项目。"]) {
+    expect(text).toContain(needle);
+  }
+  expect(text).not.toContain("89abcdef0123456789abcdef0123456789abcdef");
+  expect(app.shows("id:subtask-retry-base")).toBe(false);
+  await app.press("id:subtask-retry-base-expand");
+  expect(app.shows("id:subtask-retry-base >> text:89abcdef0123456789abcdef0123456789abcdef")).toBe(true);
+  await app.press("id:subtask-retry-confirm");
+  await app.waitFor("text:/^retry t-pay tsk_tree tsk_tree.a1 [A-Za-z0-9_-]{43} auto_edit$/");
+});
+
 test("one confirm signs one retry of the exact attempt with the offer's digest and mode, and holds the control", async () => {
   const app = await start({ delay: "400" });
   await app.press("id:task-retry:r_retry");
@@ -205,4 +222,23 @@ test("on the phone the card offers 重试 and asks in a sheet before signing", a
   await app.waitFor("id:subtask-retry-sheet");
   await app.press("id:subtask-retry-confirm");
   await app.waitFor("text:/^retry t-pay tsk_retry tsk_retry.a1 /");
+});
+
+test("on the phone a worktree retry expands the full base ID before signing", async () => {
+  const phone = { platform: "ios", width: 390, height: 1400, safeArea: { top: 47, right: 0, bottom: 34, left: 0 } } as const;
+  const app = await open("./testing/SubtaskRetryApp.tsx", { ...phone, host: { params: { phone: "1", worktree: "1" } } });
+  await app.waitFor("id:thread-search");
+  await app.press("id:thread:t-pay");
+  await app.waitFor("id:task-retry:r_tree");
+  await app.press("id:task-retry:r_tree");
+  await app.waitFor("id:subtask-retry-sheet");
+  const text = app.texts().join("\n");
+  expect(text).toContain("启动前会检查它位于 ID 为 89abcdef0123 的对象所指的提交");
+  expect(text).toContain("上一次尝试的工作树里还有改动");
+  expect(text).not.toContain("89abcdef0123456789abcdef0123456789abcdef");
+  expect(app.shows("id:subtask-retry-base")).toBe(false);
+  await app.press("id:subtask-retry-base-expand");
+  expect(app.shows("id:subtask-retry-base >> text:89abcdef0123456789abcdef0123456789abcdef")).toBe(true);
+  await app.press("id:subtask-retry-confirm");
+  await app.waitFor("text:/^retry t-pay tsk_tree tsk_tree.a1 [A-Za-z0-9_-]{43} auto_edit$/");
 });
