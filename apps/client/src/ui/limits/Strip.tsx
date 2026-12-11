@@ -1,5 +1,6 @@
 // A: the usage strip on the composer's top edge (Desktop-Usage-Limit A1–A4). One per thread; it
 // joins the composer box (its top corners square while the strip shows).
+import { PausedStripActions } from "../PausedActions";
 import { type JSX, platform, signal, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { stripWords } from "../../data/strip-words";
@@ -88,6 +89,10 @@ export function LimitStrip(props: { store: Store }) {
               <SmallButton testID="strip-retry" label="现在重试" onPress={() => void l.retryNow(thread(), { run: run() })} />
             </If>
             <If when={run() && l.source.canReassign}>{switchRuntime("ghost")}</If>
+          </If>
+          {/* 换个运行时 and 不再续跑 for a thread's own pause (§10.3, §5.7), where the writer takes them. */}
+          <If when={x().kind === "limited" || x().kind === "postponed"}>
+            <PausedStripActions store={s} />
           </If>
           <If when={x().kind === "scheduled"}>
             <SmallButton testID="strip-retry" label="现在重试" onPress={() => void l.retryNow(thread(), { run: run() })} />

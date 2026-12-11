@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalBytes, ed25519Sign, sealBox, sha256 } from "@bosun/crypto";
 import { buildCommand, threadIdOf } from "@bosun/identity";
 import { b64u, parsePrCheckoutReply, type PrCheckoutRequest } from "@bosun/protocol";
 import { fixture, TestClient, until, type Fixture } from "../testing/e2e.ts";
+import { checkoutDirectoryPin, runPrCheckoutSwitch } from "./checkout.ts";
 import { runBoundedGh } from "./github.ts";
 
 const repo = "fixture/repo";
@@ -75,6 +77,7 @@ if (args[0] === "auth") {
 `);
   chmodSync(gh, 0o700);
   let afterFetch: (() => void | Promise<void>) | undefined;
+  let beforeFetch: ((env: Record<string, string>) => void) | undefined;
   let beforeSwitch: (() => void | Promise<void>) | undefined;
   let loseSwitch = false;
   let failSwitch = false;
@@ -103,6 +106,7 @@ if (args[0] === "auth") {
         expect(env.GIT_CONFIG_VALUE_0).toContain("Authorization: Basic ");
         const local = argv.slice();
         local[url] = upstream;
+        beforeFetch?.(env as Record<string, string>);
         const result = await runBoundedGh(local, { ...env, GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: "0" }, limit, timeout, cwd);
         await afterFetch?.();
         return result;
@@ -126,6 +130,7 @@ if (args[0] === "auth") {
     relink: (value: string) => { remote = value; },
     afterFetch: (fn?: () => void | Promise<void>) => { afterFetch = fn; },
     beforeSwitch: (fn?: () => void | Promise<void>) => { beforeSwitch = fn; },
+    beforeFetch: (fn?: (env: Record<string, string>) => void) => { beforeFetch = fn; },
     loseSwitch: () => { loseSwitch = true; }, failSwitch: () => { failSwitch = true; },
   };
 }
@@ -351,6 +356,67 @@ test("a registered isolated worktree switches without moving its project root an
   } finally { await f.cleanup(); }
 }, 20_000);
 
+test("a worktree replaced between inspection and switch abandons the checkout", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    const { store } = await f.bosund(s.options);
+    const thread = await f.createThread("fake", { workspace: "worktree", base: "main" });
+    const cwd = store.thread(thread)!.cwd;
+    s.afterFetch(() => {
+      renameSync(cwd, `${cwd}-moved`);
+      mkdirSync(cwd);
+      cpSync(join(`${cwd}-moved`, ".git"), join(cwd, ".git"));
+    });
+    expect((await reply(f.client, s.request(thread))).result).toMatchObject({ outcome: "rejected", reason: "stale" });
+    expect(s.switches).toBe(0);
+    expect(git(`${cwd}-moved`, "symbolic-ref", "--short", "HEAD")).toBe(`bosun/${thread}`);
+    rmSync(cwd, { recursive: true });
+    renameSync(`${cwd}-moved`, cwd);
+  } finally { await f.cleanup(); }
+}, 20_000);
+
+// The stated exception: objects fetched into the verified store cannot be recalled, and nothing else changes.
+test("a common directory replaced before the fetch receives only objects, and the checkout is abandoned", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    await f.bosund(s.options);
+    const thread = await f.createThread();
+    const common = join(s.root, ".git");
+    let objects = "";
+    s.beforeFetch(env => {
+      objects = env.GIT_OBJECT_DIRECTORY!;
+      renameSync(common, `${common}-verified`);
+      cpSync(`${common}-verified`, common, { recursive: true });
+    });
+    expect((await reply(f.client, s.request(thread))).result).toMatchObject({ outcome: "rejected", reason: "stale" });
+    expect(objects).toBe(join(common, "objects"));
+    expect(s.switches).toBe(0);
+    expect(git(s.root, "cat-file", "-t", s.head)).toBe("commit");
+    expect(git(s.root, "symbolic-ref", "--short", "HEAD")).toBe("main");
+    expect(readdirSync(join(f.dir, "pr-checkout"))).toEqual([]);
+    rmSync(common, { recursive: true });
+    renameSync(`${common}-verified`, common);
+    expect(Bun.spawnSync(["git", "cat-file", "-e", s.head], { cwd: s.root, env: baseEnv }).exitCode).not.toBe(0);
+  } finally { await f.cleanup(); }
+}, 20_000);
+
+test("the switch subprocess refuses a directory that is not the pinned one", async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "bosun-switch-pin-")));
+  try {
+    git(directory, "init", "-q", "-b", "main");
+    const sha = "a".repeat(40);
+    const thread = "thr_" + "a".repeat(26);
+    const pin = checkoutDirectoryPin(directory).split(":");
+    pin[1] = String(BigInt(pin[1]!) + 1n);
+    expect(await runPrCheckoutSwitch([directory, pin.join(":"), `bosun/pr-checkout/${thread}/7/${sha}`, sha, crypto.randomUUID()])).toBe(78);
+    expect(git(directory, "symbolic-ref", "--short", "HEAD")).toBe("main");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("checkout refuses other runs on the shared tree and an unretained detached commit", async () => {
   const f = await fixture({ signedRelay: true });
   try {
@@ -532,4 +598,47 @@ test("a non-recursive checkout can leave a clean initialized submodule at its or
     expect(git(sub, "rev-parse", "HEAD")).toBe(before);
     expect(git(sub, "status", "--porcelain")).toBe("");
   } finally { await f.cleanup(); }
+}, 20_000);
+
+test("checkout from either kind of attacher refuses before fetching or changing refs", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    const { store } = await f.bosund(s.options);
+    const owner = await f.createThread("fake", { workspace: "worktree" });
+    const linked = join(f.dir, "user-worktree");
+    git(s.root, "worktree", "add", "-b", "user-worktree", linked);
+    const listing = await f.client.call({ op: "project_workspaces", project: f.project.id });
+    const listed = listing.projectWorkspaces!.worktrees;
+    const linkedId = listed.find(row => row.branch === "refs/heads/user-worktree")!.worktree;
+    const managed = store.thread(owner)!.cwd;
+    const refs = git(s.root, "for-each-ref");
+    for (const [worktree, path] of [[owner, managed], [linkedId, linked]] as const) {
+      const thread = await f.createThread("fake", { workspace: "attach", worktree });
+      const head = git(path, "symbolic-ref", "HEAD");
+      expect((await reply(f.client, s.request(thread))).result).toMatchObject({ outcome: "rejected", reason: "conflict" });
+      expect(git(path, "symbolic-ref", "HEAD")).toBe(head);
+      expect(git(s.root, "for-each-ref")).toBe(refs);
+      expect([s.fetches, s.switches]).toEqual([0, 0]);
+    }
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("a running attacher makes its owner's checkout busy before fetch", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    const { store } = await f.bosund(s.options);
+    const owner = await f.createThread("fake", { workspace: "worktree" });
+    const attacher = await f.createThread("fake", { workspace: "attach", worktree: owner });
+    expect(await f.client.call({ op: "send", thread: attacher, text: "hold", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => store.items(attacher, "run").some(item => item.status === "running"), 3_000, "attacher running");
+    expect((await reply(f.client, s.request(owner))).result).toMatchObject({ outcome: "rejected", reason: "busy" });
+    expect([s.fetches, s.switches]).toEqual([0, 0]);
+  } finally {
+    await f.cleanup();
+  }
 }, 20_000);

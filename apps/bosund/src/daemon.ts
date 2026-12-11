@@ -332,7 +332,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   const reportInventoryError = (error: unknown) => logLine(`local inventory refresh failed code=${inventoryFailureCode(error)}`);
   const nativeEnv = await loginShell;
   // Shared by every Antigravity CLI process, the inventory and the writer gate, so a quarantine reaches all at once.
-  agyState = openAgyState({ cacheDirectory: join(paths.home, "runtime-cache"), log: logLine });
+  agyState = openAgyState({ cacheDirectory: join(paths.home, "runtime-cache"), log: logLine, questions: config.agyQuestions });
   const startLocalInventory = () => {
     if (timer || stopping) return;
     timer = setInterval(() => void refreshInventory(paths, nativeEnv).catch(reportInventoryError), INVENTORY_INTERVAL_MS);
@@ -388,6 +388,11 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         ...(inventory && { discovery: {
           name: config.machineName, inventory,
           sshHost: env.BOSUN_SSH_HOST || hostname(), homeDirectory: userHome(env),
+        } }),
+        ...(inventory && { runtimeUpdates: {
+          env: nativeEnv, daemonEnv: env,
+          localOff: config.runtimeUpdateChecks !== undefined && config.runtimeUpdateChecks !== true,
+          ...(agyState && { quarantine: (version: string) => agyState!.quarantine.state(version) }),
         } }),
         github: {
           env,

@@ -4,13 +4,13 @@ import {
   attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, NativeSessionMissing,
   type AdapterConfig, type CommandResult, type Failure,
   type InterruptInput, type RecordBody, type RunOutcome, type RuntimeAdapter,
-  type SessionFailure, type StartRunInput, type StartRunResult, type VerifiedApproval,
+  type SessionFailure, type StartRunInput, type StartRunResult, type VerifiedApproval, transportGate, withDelivery, type DeliveryEvidence,
 } from "../types.ts";
 import { AcpRpcError, object, type Peer } from "../acp/peer.ts";
 import {
   CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, SESSION_UPDATES, TOOL_CONTENT, logName, tier,
 } from "../acp/acp.ts";
-import { promptError, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
+import { promptError, rejectedBeforeExecution, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
 import { AcpPermissions, oneTimeChoices } from "../acp/permission.ts";
 import { DSH_OUTCOMES } from "./outcome.ts";
 import { openPeer } from "./launch.ts";
@@ -49,6 +49,7 @@ interface Run {
   compactions: Set<string>;
   /** Diagnostics already logged in this run, so each one appears once per run. */
   traced: Set<string>;
+  evidence?: DeliveryEvidence;
 }
 
 const PLAN_STATUS: Record<string, string> = { pending: "pending", in_progress: "running", completed: "completed" };
@@ -205,9 +206,13 @@ class DshAdapter implements RuntimeAdapter {
 
   private now() { return (this.config.now ?? Date.now)(); }
   private id(prefix: string) { return (this.config.newId ?? defaultNewId)(prefix); }
-  private emit(record: RecordBody) { this.config.sink.record(record); }
+  private emit(record: RecordBody, nativeEnd?: true) { this.config.sink.record(record, ...(nativeEnd ? [nativeEnd] as const : [])); }
 
-  async startRun(input: StartRunInput): Promise<StartRunResult> {
+  startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, evidence => this.dispatchRun(input, evidence));
+  }
+
+  private async dispatchRun(input: StartRunInput, evidence?: DeliveryEvidence): Promise<StartRunResult> {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.config.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.run || this.openingRun) return { ok: false, code: "busy" };
@@ -246,7 +251,11 @@ class DshAdapter implements RuntimeAdapter {
       ...(account && { account }), ...(input.resumes && { resumes: input.resumes }),
       ...((input.resumes || input.requireNativeReceipt) && { accepted: ack.resolve }),
       ...(!input.resumes && input.requireNativeReceipt && { pendingMessage: input }),
+      ...(evidence && { evidence }),
     };
+    // The final gate: only synchronous code lies between it and the request's write.
+    const gate = transportGate(input, this.peer.pid);
+    if (gate) return { ok: false, code: gate };
     this.run = run;
     if (!run.accepted) this.recordUser(run, input);
     const done = this.prompt(run, prompt);
@@ -268,6 +277,7 @@ class DshAdapter implements RuntimeAdapter {
     const accepted = run.accepted;
     if (!accepted) return;
     delete run.accepted;
+    if (run.evidence) run.evidence.receipt = true;
     if (run.pendingMessage) this.recordUser(run, run.pendingMessage);
     else this.emit(this.runRecord(run, "running"));
     accepted(true);
@@ -291,8 +301,12 @@ class DshAdapter implements RuntimeAdapter {
   private async prompt(run: Run, prompt: object[]): Promise<RunOutcome> {
     let status: RunOutcome["status"];
     let failure: RunOutcome["failure"];
+    // The response to this exact request, a result or an error, is the runtime's own end of the turn.
+    let native: true | undefined;
     try {
-      const result = object(await this.peer.request("session/prompt", { sessionId: this.session, prompt }));
+      const result = object(await this.peer.request("session/prompt", { sessionId: this.session, prompt },
+        () => { if (run.evidence) run.evidence.written = true; }));
+      native = run.evidence && true;
       if (typeof result.stopReason !== "string") throw new Error("Missing ACP stop reason");
       this.confirm(run);
       const end = stopOutcome(DSH_OUTCOMES, result.stopReason, run.interrupted);
@@ -300,6 +314,7 @@ class DshAdapter implements RuntimeAdapter {
       status = end.status;
       failure = end.failure;
     } catch (error) {
+      if (error instanceof AcpRpcError) native = run.evidence && true;
       status = this.stopReason ?? "failed";
       const mapped = promptError(DSH_OUTCOMES, error, { account: run.account, unconfirmed: !!run.accepted });
       if (mapped.kind === "cancelled") {
@@ -309,6 +324,7 @@ class DshAdapter implements RuntimeAdapter {
         failure = mapped.failure;
       } else if (mapped.kind === "rpc") {
         if (run.pendingMessage && run.accepted && mapped.error.sessionFailure) run.sessionFailure = mapped.error.sessionFailure;
+        if (run.accepted && run.evidence && rejectedBeforeExecution(mapped.error)) run.evidence.rejected = true;
         failure = mapped.failure;
         if (mapped.unknownCode) this.trace(run, `error_code ${mapped.unknownCode}`);
       } else {
@@ -323,7 +339,7 @@ class DshAdapter implements RuntimeAdapter {
     if (run.accepted) {
       run.accepted(false);
       this.run = null;
-      return { run: run.id, status, ...(failure && { failure }) };
+      return { run: run.id, status, ...(failure && { failure }), ...(native && { native }) };
     }
     this.cancelApprovals(this.closed ? "runtime_restarted" : run.interrupted ? "interrupted" : "run_ended");
     if (run.plan) this.emit(this.record(run, "plan", status, { steps: run.plan.steps }, run.plan.item));
@@ -332,9 +348,9 @@ class DshAdapter implements RuntimeAdapter {
         model: this.model, context: run.contextUsage,
       }));
     }
-    this.emit(this.runRecord(run, status, { ...(failure ? { failure } : {}), forced: this.stopReason === "interrupted" }));
+    this.emit(this.runRecord(run, status, { ...(failure ? { failure } : {}), forced: this.stopReason === "interrupted" }), native);
     this.run = null;
-    return { run: run.id, status, ...(failure ? { failure } : {}) };
+    return { run: run.id, status, ...(failure ? { failure } : {}), ...(native && { native }) };
   }
 
   async steer(): Promise<CommandResult> {

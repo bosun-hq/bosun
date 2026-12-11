@@ -3,6 +3,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { userHome, type Env } from "../config.ts";
+import { bundle } from "../runtime-updates/sources.ts";
 import { dshRuntimeLaunchEnv } from "../runtime-launch-env.ts";
 import { accountId } from "../inventory/accounts.ts";
 import type { LoginInfo, RuntimeDescriptor } from "./registry.ts";
@@ -16,6 +17,7 @@ export const DSH = {
   id: "dsh",
   name: "DeepSeek Harness",
   binary: { command: "dsh", candidates: home => [DSH_APP_BINARY, join(home, DSH_APP_BINARY)] },
+  update: { updates: [bundle(DSH_APP_BINARY)], version: {} },
   // DSH runs in the inherited environment, never the login shell's.
   loginShellEnv: false,
   versionEnv: { discovery: env => dshRuntimeLaunchEnv(env), probe: env => dshRuntimeLaunchEnv(env) },
@@ -36,6 +38,7 @@ export const DSH = {
     localRoute: true, switchEffort: false, liveSettings: false, taskTools: true, mcpTransport: "endpoint", taskToolTimeout: false,
     subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: false, permissionModes: false,
     nativeHistory: false, runtimeGate: false, legacyProfileException: true,
+    elicitation: "reject",
   },
   open: async ctx => (await import("./dsh-open.ts")).openDsh(ctx),
 } as const satisfies RuntimeDescriptor;

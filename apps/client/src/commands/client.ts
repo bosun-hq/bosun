@@ -6,18 +6,23 @@ import {
 } from "@bosun/protocol";
 import { PR_CHECKOUT, PR_CHECKOUT_TTL_MS, parsePrCheckoutRequest, type PrCheckoutResult } from "@bosun/protocol";
 import { isRuntimeBillingMode, MAX_RUNTIME_BILLING_TTL_MS, RUNTIME_BILLING_RUNTIMES, RUNTIME_BILLING_SET,
+  MAX_RUNTIME_UPDATE_CHECKS_TTL_MS, RUNTIME_UPDATE_CHECKS_SET,
   type RuntimeBillingMode, type RuntimeBillingRuntime } from "@bosun/protocol";
 import { PERMISSION_CLIENT_OPS, parsePermissionCommand, readPermissionResult, type PermissionCommand } from "@bosun/protocol";
 import { canonicalBytes, sealBox } from "@bosun/crypto";
 import { isDeviceId, newThread, threadIdOf, type DeviceList, type openCommand } from "@bosun/identity";
 import { b64u, CAPTURE_REF, fromB64u, isPolicyRevision, isPrDiffTarget, isSpawnDigest, isTerminalPolicyMode, MAX_TERMINAL_POLICY_TTL_MS, MCP_CLIENT_OPS, ProtocolError, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, userMessageItemId, type CommandEnvelope, type LimitResume, type McpAuthResult, type PrDiffTarget, type TaskDecisionBinding, type TaskPolicyRule, type TerminalPolicyMode, type TimelineSelection } from "@bosun/protocol";
 import { parseArtifactDeleteCommand, parseArtifactReplyCommand, parseWorkspaceCommand, type WorkspaceAction, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { parseProjectWorkspacesCommand, type ProjectWorkspaces } from "@bosun/protocol";
 import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
 import { scratchListBody, scratchRemoveBody, scratchRemoveFailure, type ScratchDirectory, type ScratchRemoveOutcome } from "../data/scratch";
 import { projectRemoveBody, projectRemoveFailure, PROJECT_REMOVE, type RemoveProjectOutcome } from "../data/project-removal";
 import { threadDeleteBody, threadDeleteFailure, THREAD_DELETE } from "../data/thread-deletion";
+import type { ForkOutcome, ForkRequest } from "../data/source";
 import { TASK_CANCEL, TASK_REOPEN, taskCancelBody, taskCommandFailure, taskReopenBody, type TaskCommandOutcome } from "../data/subtask-actions";
 import { TASK_RETRY, taskRetryBody, taskRetryFailure, type TaskRetryOutcome } from "../data/subtask-retry";
+import { pausedFailure, previewBody, type PausedOutcome } from "../data/paused-actions";
+import type { HandoffPreview } from "@bosun/protocol";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
 import type { AnswerPrepared, ComposerDraftJournal, DraftCommand, MessagePrepared, SteerReplay } from "../data/composer-draft-journal";
 import type { ApprovalDecision } from "../data/types";
@@ -197,6 +202,15 @@ export class CommandClient {
       Math.min(30_000, this.resultTimeoutMs));
   }
 
+  async setRuntimeUpdateChecks(target: string, enabled: boolean, ifRevision: number): Promise<void> {
+    if (!isDeviceId(target) || typeof enabled !== "boolean" || !isPolicyRevision(ifRevision)) {
+      throw new ProtocolError("invalid", "Invalid runtime update check change");
+    }
+    const expiresAt = Date.now() + MAX_RUNTIME_UPDATE_CHECKS_TTL_MS / 2;
+    await this.sendTo(target, { op: RUNTIME_UPDATE_CHECKS_SET, enabled, ifRevision, expiresAt },
+      Math.min(30_000, this.resultTimeoutMs));
+  }
+
   async renameMachine(target: string, name: string, ifRevision: number): Promise<void> {
     const body = parseMachineSettingsCommand({ op: "machine_rename", name, ifRevision, expiresAt: Date.now() + 30_000 });
     await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
@@ -212,6 +226,14 @@ export class CommandClient {
 
   async workspaceAction(target: string, action: WorkspaceAction): Promise<void> {
     await this.sendTo(target, parseWorkspaceCommand({ ...action, op: "workspace_action" }));
+  }
+
+  /** §5.11 `project_workspaces`: what a new thread on the project can attach to, and what a worktree can start from. */
+  async projectWorkspaces(target: string, projectId: string): Promise<ProjectWorkspaces> {
+    const body = parseProjectWorkspacesCommand({ op: "project_workspaces", project: projectId });
+    const result = await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
+    if (!result.projectWorkspaces) throw new ProtocolError("invalid", "Missing workspace listing");
+    return result.projectWorkspaces;
   }
 
   /** §5.2.2 `scratch_list`: the writer's private scratch allocations. Short wait: the person is looking at the page. */
@@ -286,6 +308,47 @@ export class CommandClient {
     return this.taskCommand(target, thread, () => taskCancelBody(thread, task, attempt));
   }
 
+  /** §8.8 `task_retry` with `to`: one new attempt on another machine or runtime, as the person confirmed it. */
+  async taskReassign(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    return this.pausedCommand(target, body);
+  }
+
+  /** §8.1b: give up on the attempt of a removed machine. The signed body names the attempt and that machine. */
+  async taskAbandon(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    return this.pausedCommand(target, body);
+  }
+
+  private async pausedCommand(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    let sealed = false;
+    try {
+      const result = await this.sendTo(target, body, Math.min(TASK_COMMAND_WAIT_MS, this.resultTimeoutMs), undefined, undefined,
+        undefined, () => { sealed = true; });
+      return result.outcome === "accepted" && result.disposition === "applied" && result.thread === body.thread
+        ? { kind: "applied" } : { kind: "unknown" };
+    } catch (error) {
+      return pausedFailure(error, sealed);
+    }
+  }
+
+  /** §8.8 `task_handoff_preview`: the writer's own excerpt of the paused child, to read before carrying it. */
+  async taskHandoffPreview(target: string, thread: string, task: string, attempt: string):
+    Promise<{ preview: HandoffPreview } | PausedOutcome> {
+    let sealed = false;
+    try {
+      const result = await this.sendTo(target, previewBody(thread, task, attempt), undefined, undefined, undefined, undefined,
+        () => { sealed = true; });
+      return result.handoff && result.handoff.fromAttempt === attempt ? { preview: result.handoff } : { kind: "unknown" };
+    } catch (error) {
+      return pausedFailure(error, sealed);
+    }
+  }
+
+  /** §5.7 `limit_resume { end: true }`: this pause is not continued; the queue then runs. */
+  endPause(target: string, thread: string, pauseId: string, run: string): Promise<CommandResult> {
+    return this.sendTo(target, { op: "limit_resume", thread, pauseId: wireId(pauseId, "pauseId"), run: wireId(run, "run"),
+      enabled: false, end: true, origin: "user" });
+  }
+
   /** §8.8 `task_reopen`: the same rules, for the exact tripped attempt and the breaker chain the card showed. */
   async taskReopen(target: string, thread: string, task: string, attempt: string, chain: string): Promise<TaskCommandOutcome> {
     return this.taskCommand(target, thread, () => taskReopenBody(thread, task, attempt, chain));
@@ -357,6 +420,41 @@ export class CommandClient {
     const resolved = this.resolveNewThreadDescriptor(input.machineId, descriptor);
     await this.sendTo(input.machineId, threadCreateBody(input, resolved), this.resultTimeoutMs, onQueued);
     return resolved.thread;
+  }
+
+  /**
+   * `thread_fork` (docs/protocol.md, Thread fork) to the source's writer. A lost answer returns the descriptor, so a
+   * second press repeats the same intent and the writer answers for the thread it may already have made.
+   */
+  async threadFork(target: string, source: string, intent: ForkRequest, descriptor?: NewThreadDescriptor):
+    Promise<ForkOutcome> {
+    const { thread, nonce } = this.resolveNewThreadDescriptor(target, descriptor);
+    const { item, expectedRuntimeEpoch, mode, profile, workspace } = intent;
+    const body = { op: "thread_fork" as const, thread, nonce, sourceThread: source, item: wireId(item, "item"), expectedRuntimeEpoch,
+      method: "context" as const, mode, ...(profile !== undefined && { profile }), ...(workspace !== undefined && { workspace }) };
+    let result: CommandResult;
+    try {
+      result = await this.sendTo(target, body, Math.min(60_000, this.resultTimeoutMs));
+    } catch (error) {
+      if (error instanceof CommandOutcomeError) result = error.result;
+      else if (error instanceof CommandNotSubmittedError) return { ok: false, reason: "not_sent" };
+      else return { ok: false, reason: "unconfirmed", descriptor: { thread, nonce } };
+    }
+    if (result.outcome === "accepted" && result.thread === thread) return { ok: true, threadId: thread };
+    return { ok: false, reason: result.outcome === "accepted" ? "unconfirmed" : result.reason,
+      ...(result.outcome !== "rejected" && { descriptor: { thread, nonce } }) };
+  }
+
+  /** `thread_fork_seed_settle`: the person's choice about one uncertain attempt, named exactly as published. */
+  async threadForkSeedSettle(target: string, thread: string, item: string, attempt: string, choice: "resend" | "without"):
+    Promise<{ ok: true } | { ok: false; reason: string }> {
+    try {
+      const result = await this.sendTo(target, { op: "thread_fork_seed_settle", thread, item: wireId(item, "item"), attempt, choice });
+      return result.outcome === "accepted" ? { ok: true } : { ok: false, reason: result.reason };
+    } catch (error) {
+      if (error instanceof CommandOutcomeError) return { ok: false, reason: error.result.reason };
+      throw error;
+    }
   }
 
   async continueImport(target: string, intent: ImportContinuationIntent): Promise<CommandResult> {
@@ -715,7 +813,7 @@ export class CommandClient {
 
   /** §10.3 `thread_runtime_switch`. A switch to a runtime that runs only under a profile carries the profile the person consented to. */
   threadRuntimeSwitch(target: string, thread: string, expectedRuntimeEpoch: number, runtime: string,
-    { model, effort, fast }: ThreadSettings = {}, profile?: ProfileId): Promise<CommandResult> {
+    { model, effort, fast }: ThreadSettings = {}, profile?: ProfileId, pauseId?: string): Promise<CommandResult> {
     if (!Number.isSafeInteger(expectedRuntimeEpoch) || expectedRuntimeEpoch < 0) {
       throw new ProtocolError("invalid", "Invalid runtime epoch");
     }
@@ -724,6 +822,7 @@ export class CommandClient {
     }
     return this.sendTo(target, { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: wireId(runtime, "runtime"),
       ...(profile !== undefined && { profile }),
+      ...(pauseId !== undefined && { pauseId: wireId(pauseId, "pauseId") }),
       ...(model !== undefined && { model }), ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }) });
   }
 
@@ -770,6 +869,11 @@ export class CommandClient {
     onPrepared?: AnswerPrepared, draftThread = thread): Promise<CommandResult> {
     const text = Object.values(answer).flatMap(({ selected, other, note }) => [...selected, other, note]).filter(Boolean).join("\n");
     return this.sendReply(target, { op: "answer", thread, item, request, bind, answer, origin: "user" }, draftThread, text, onPrepared);
+  }
+
+  /** `answer` with `decline: true` (§5.2): there is no text to keep as a draft. */
+  declineQuestion(target: string, thread: string, item: string, { request, bind }: RequestBinding): Promise<CommandResult> {
+    return this.sendTo(target, { op: "answer", thread, item, request, bind, answer: {}, origin: "user", decline: true });
   }
 
   private async sendReply(target: string, body: OutgoingBody & { op: "answer" | "task_send"; thread: string },
@@ -901,7 +1005,7 @@ export class CommandClient {
         }
         pending.finish(result);
       } catch (error) {
-        if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
+        if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === RUNTIME_UPDATE_CHECKS_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
             pending.op === PROJECT_REMOVE || pending.op === THREAD_DELETE || pending.op === TASK_CANCEL || pending.op === TASK_REOPEN ||
             pending.op === TASK_RETRY) {
           pending.fail(error);
@@ -1039,6 +1143,7 @@ export class CommandClient {
     this.requireThreadNotDeleted(body);
     if (body.op !== "read_ref" && body.op !== "project_add" && body.op !== PROJECT_REMOVE && body.op !== "scratch_list" && body.op !== "native_rule_revoke" &&
         body.op !== "machine_direct_set" && body.op !== TERMINAL_POLICY_SET && body.op !== RUNTIME_BILLING_SET &&
+        body.op !== RUNTIME_UPDATE_CHECKS_SET &&
         !MACHINE_SETTINGS_NETWORK_OPS.has(body.op) && !PERMISSION_CLIENT_OPS.has(body.op) && !TASK_POLICY_CLIENT_OPS.has(body.op) && !MCP_CLIENT_OPS.has(body.op)) {
       wireId(body.thread, "thread");
     }

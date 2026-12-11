@@ -7,6 +7,7 @@
 // otherwise: a waiting inbox request is accepted or declined once (the inbox's `task_decide`, never `remember`), and a child's
 // tool approval is approved once or declined with the subtask card's own review (the approval shown in full, the dwell and the
 // press guard: `createSubtaskApprovalReview`). A question or a plan is answered in its thread: one button to it.
+import { PausedSubtaskControls } from "./PausedActions";
 import { signal, Text, View } from "nsh";
 import { currentIncomingTask, incomingReviewKey, type IncomingTask, type TaskDecision } from "../data/incoming-tasks";
 import { taskActionProgress, type SubtaskControl } from "../data/subtask-actions";
@@ -100,6 +101,8 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
         {(parent) => <>
           <SubtaskRetryControl store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
           <SubtaskApprovalLink store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
+          <PausedSubtaskControls store={s} parent={() => parent().threadId} item={() => (card().parent?.subtask ?? parent().subtask).id}
+            state={() => (card().parent?.subtask ?? parent().subtask).state} />
         </>}
       </If>
       <If when={decision() === "offer" ? card().incoming : undefined}>

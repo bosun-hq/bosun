@@ -247,11 +247,15 @@ test("reassignment keeps the old cancellation alive and never updates the new at
   const replacement = p.reassign(spawn(2), "cmd_spawn_a2");
   expect(replacement.attempt).toBe("tsk_demo.a2");
   expect(p.journal.parent(id.attempt)?.state).toBe("cancelling");
-  expect(deliverSpawn(c, effects(p, "spawn")[1]!.spawn)).toMatchObject({ result: { outcome: "accepted" } });
+  // The replacement is not sent while the old attempt may still run.
+  expect(effects(p, "spawn")).toHaveLength(1);
   expect(deliverCancel(c, parent, id)).toMatchObject({ result: { outcome: "accepted" } });
   expect(c.runtimeState(old, { ...id, state: "done", result: "historical" })).toBe(true);
   drainAcks(c, p);
+  expect(p.parent(id.task)?.state).toBe("blocked");
+  p.advanceQueue();
   expect(p.parent(id.task)?.state).toBe("requested");
+  expect(deliverSpawn(c, effects(p, "spawn")[1]!.spawn)).toMatchObject({ result: { outcome: "accepted" } });
   expect(p.journal.parent(id.attempt)?.state).toBe("done");
   expect(effects(p, "result")).toHaveLength(0);
   expect(effects(c, "interrupt").map(({ id }) => id.attempt)).toEqual(["tsk_demo.a1"]);
@@ -283,6 +287,9 @@ test("pending policy, decline, missing runtimes, expiry and current mode caps ar
   expect(decide(c, "tsk_demo.a3", "accept")).toMatchObject({ result: { outcome: "accepted" } });
   expect(c.claimStart(token, () => ({ state: "accepted", cap: "read_only" }))?.mode).toBe("read_only");
   p.reassign(spawn(4), "cmd_spawn_a4");
+  deliverCancel(c, parent, { task: id.task, attempt: "tsk_demo.a3" });
+  drainAcks(c, p);
+  p.advanceQueue();
   clock.at += 8 * 86_400_000;
   deliverSpawn(c, effects(p, "spawn")[3]!.spawn);
   expect(c.claimStart(token, admit)).toBeNull();
@@ -332,7 +339,7 @@ test("approval replacement stays scoped to the live run and later attempts ignor
   const current = p.reassign(spawn(2), "cmd_spawn_a2");
   expect(c.runtimeApproval(run, undefined)).toBe(true);
   drainAcks(c, p);
-  expect(p.parent(id.task)).toMatchObject({ attempt: current.attempt, state: "requested" });
+  expect(p.parent(id.task)).toMatchObject({ attempt: current.attempt, state: "blocked" });
   deliverCancel(c, parent, id);
   expect(c.runtimeApproval(run, "apr_late")).toBe(false);
 });
@@ -637,7 +644,8 @@ test("a late target cancel for a1 leaves running a2 and its pending input alone"
   const first = c.claimStart(token, admit)!; // a1 has a claim and never confirmed a native run
   expect(c.beginStart(token, first)).toBe(true);
   const replacement = p.reassign(spawn(2), "cmd_spawn_a2");
-  deliverSpawn(c, effects(p, "spawn")[1]!.spawn);
+  // This writer holds the replacement back; a target that is sent both, as by an earlier release, keeps them apart.
+  deliverSpawn(c, p.journal.parent(replacement.attempt)!.pendingSpawn!);
   const second = c.claimStart(token, admit)!;
   expect(second.id.attempt).toBe(replacement.attempt);
   expect(c.beginStart(token, second)).toBe(true);
@@ -839,6 +847,7 @@ test("policy revision changes and expiry fence decisions, including remember", (
     expect(c.claimStart(token)).toBeNull();
     expect(c.journal.target(id.attempt)?.outcome).toMatchObject({ state: "not_started", reason: "policy_changed" });
 
+    drainAcks(c, p);
     p.reassign(spawn(2), "next_spawn");
     deliverSpawn(c, effects(p, "spawn")[1]!.spawn);
     expect(c.claimStart(token)).toBeNull();

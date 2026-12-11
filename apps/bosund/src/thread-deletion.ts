@@ -16,6 +16,8 @@ export type DeletionDependency = {
   settled: boolean;
   /** A proved unsent or unstarted reservation has no published child. */
   absent?: boolean;
+  /** The person gave up on this attempt (§8.1b): its child is not part of the cascade. */
+  detached?: boolean;
 };
 
 export type FrozenDeletion = {
@@ -30,6 +32,7 @@ type Admission = {
   graph(): readonly DeletionDependency[];
   inspect(thread: string): Candidate;
   reauthorize(): void;
+  recordRetirement?(threads: ReadonlySet<string>): void;
 };
 
 type FenceRow = Omit<FrozenDeletion, "head"> & ThreadDeletionHead & { marker: string | null; service_state: number; local_done: number };
@@ -81,7 +84,7 @@ export function deletionPlan(root: string, writer: string, edges: readonly Delet
     const outgoing = (children.get(thread) ?? []).toSorted((a, b) => a.child < b.child ? 1 : a.child > b.child ? -1 : 0);
     for (const edge of outgoing) {
       if (!edge.settled || !edge.writer) throw new CommandError("busy");
-      if (edge.absent) continue;
+      if (edge.absent || edge.detached) continue;
       foreign ||= edge.writer !== writer;
       stack.push({ thread: edge.child, leave: false });
     }
@@ -134,6 +137,7 @@ export class ThreadDeletionWriter {
 
       admission.reauthorize();
       checkThreadDeleteDeadline(command, this.now());
+      admission.recordRetirement?.(new Set(plan));
       db.query("INSERT INTO thread_delete_journal (account, writer, root, request_digest) VALUES (?, ?, ?, ?)")
         .run(account, machine.device, root, requestDigest);
       const insert = db.query(`

@@ -2,10 +2,12 @@
 // (AGENTS.md: end-to-end encryption, no telemetry) and what the client observes (relay connection, the
 // DSH privacy report). A row without a value is not drawn, and no row carries a description.
 import { Text, View } from "nsh";
+import { UPDATE_PRIVACY_TEXT } from "../../data/runtime-updates";
 import type { Store } from "../../store";
 import { Button, Dot } from "../kit";
 import { formatBytes } from "../media/model";
 import { Section, SettingRow } from "./parts";
+import { PRIVACY_RUNTIMES, type ClientRuntime } from "../../data/runtime-registry";
 
 const connectionText = {
   connected: "在线", connecting: "正在连接", reconnecting: "重新连接中", offline: "离线", needs_recovery: "需要恢复同步",
@@ -13,15 +15,6 @@ const connectionText = {
 
 export function PrivacyPage(props: { store: Store; relay?: string }) {
   const connection = () => props.store.connection();
-  const dsh = () => props.store.machines().flatMap(machine => {
-    const privacy = machine.runtimes?.find(runtime => runtime.id === "dsh")?.privacy;
-    return privacy && (privacy.sessionLogUpload !== undefined || privacy.telemetry !== undefined) ? [{ machine, privacy }] : [];
-  });
-  const state = (value: boolean | null | undefined) => value === false ? "已关闭" : value === true ? "已开启" : undefined;
-  const dshText = (privacy: { sessionLogUpload?: boolean | null; telemetry?: boolean | null }) => [
-    state(privacy.sessionLogUpload) && `会话日志上传${state(privacy.sessionLogUpload)}`,
-    state(privacy.telemetry) && `遥测${state(privacy.telemetry)}`,
-  ].filter(Boolean).join("，");
   return <View testID="settings-privacy-page" class="gap-7">
     <Section title="加密">
       <SettingRow label="端到端加密">
@@ -58,12 +51,30 @@ export function PrivacyPage(props: { store: Store; relay?: string }) {
         </View>
       </SettingRow>
     </Section>
-    <If when={dsh().length > 0}>
-      <Section title="DSH">
-        <Each of={dsh()}>{(item, index) => <SettingRow label={item().machine.name} last={index() === dsh().length - 1}>
-          <Text class="text-sm text-subtitle">{dshText(item().privacy)}</Text>
-        </SettingRow>}</Each>
-      </Section>
-    </If>
+    <Section title="CLI 版本检查">
+      <Text testID="settings-privacy-updates" class="px-1 py-3 text-xs leading-4 text-description">{UPDATE_PRIVACY_TEXT}</Text>
+    </Section>
+    <Each of={PRIVACY_RUNTIMES}>{runtime => <RuntimePrivacy store={props.store} runtime={runtime()} />}</Each>
   </View>;
+}
+
+const state = (value: boolean | null | undefined) => value === false ? "已关闭" : value === true ? "已开启" : undefined;
+const privacyLine = (privacy: { sessionLogUpload?: boolean | null; telemetry?: boolean | null }) => [
+  state(privacy.sessionLogUpload) && `会话日志上传${state(privacy.sessionLogUpload)}`,
+  state(privacy.telemetry) && `遥测${state(privacy.telemetry)}`,
+].filter(Boolean).join("，");
+
+/** What the machines report about one runtime's session logs and telemetry; nothing while none reports either. */
+function RuntimePrivacy(props: { store: Store; runtime: ClientRuntime }) {
+  const reports = () => props.store.machines().flatMap(machine => {
+    const privacy = machine.runtimes?.find(runtime => runtime.id === props.runtime.id)?.privacy;
+    return privacy && (privacy.sessionLogUpload !== undefined || privacy.telemetry !== undefined) ? [{ machine, privacy }] : [];
+  });
+  return <If when={reports().length > 0}>
+    <Section title={props.runtime.label}>
+      <Each of={reports()}>{(item, index) => <SettingRow label={item().machine.name} last={index() === reports().length - 1}>
+        <Text class="text-sm text-subtitle">{privacyLine(item().privacy)}</Text>
+      </SettingRow>}</Each>
+    </Section>
+  </If>;
 }

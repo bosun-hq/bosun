@@ -27,7 +27,7 @@ const attachment = z.strictObject({
 });
 const spawnFields = {
   target: id, project: id, runtime: id, model: model.optional(), mode: z.enum([...PERMISSION_MODES, "auto"]).optional(), text,
-  isolation: z.enum(["shared", "worktree"]).describe("Shorthand for selecting isolation. Omit workspace and base when using isolation.").optional(),
+  isolation: z.enum(["shared", "worktree"]).describe("Shorthand for selecting isolation. Omit workspace and base when using isolation. shared is the target machine's registered checkout of the project, never your own worktree; worktree starts from your current HEAD without uncommitted changes.").optional(),
   returns: z.unknown().describe(
     "Optional JSON Schema Draft 2020-12 object or boolean for the child result. " +
     'For a result like {"label":"A"}, use {"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}. ' +
@@ -195,9 +195,13 @@ export interface TaskTarget {
   worktreeWorkspace?: true;
   /** The target accepts spawn version 3, an exact start (§§8.4.1, 11.5). */
   worktreeBaseExact?: true;
+  /** §11.5: the target lists and attaches existing worktrees. Subtasks never attach. */
+  workspaceAttach?: true;
   taskOrchestrationV1?: true;
   /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
   taskProfileChildren?: true;
+  /** §11.5: the machine implements the actions on paused work and takes carried context. */
+  pauseActions?: true;
   /** The single default model each runtime publishes in a structured catalog, by runtime id. */
   defaultModels?: Record<string, string>;
 }
@@ -492,7 +496,7 @@ export class TaskTools {
    */
   private listedTarget(target: TaskTarget) {
     const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
-      worktreeBaseExact: _exact, ...listed } = target;
+      worktreeBaseExact: _exact, pauseActions: _pause, ...listed } = target;
     const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
       if (!this.tasks.journal.profiles) return [runtime];
       const profile = runtimeProfile(runtime.id);
@@ -1045,7 +1049,7 @@ export class TaskTools {
     if (caller.mode === "read_only") throw new TaskToolError("read_only");
     const previous = owned(this.tasks, caller, input.task);
     if (previous.breaker?.state === "open") throw new TaskToolError("breaker_open");
-    if (this.tasks.retirementPending(previous)) throw new TaskToolError("busy");
+    if (this.tasks.taskRetirementPending(previous.task)) throw new TaskToolError("busy");
     const delegate = previous.delegation;
     if (!delegate || previous.outcome?.reason === "too_large") invalid();
     const original = delegate.input;
@@ -1108,7 +1112,7 @@ export class TaskTools {
     if (input.delivery === "steer" && (!["running", "stalled"].includes(previous.state) || run !== input.expectedRun)) {
       return { task: previous.task, attempt: previous.attempt, outcome: "stale_run" };
     }
-    if (!SEND_STATES.has(previous.state)) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
+    if (!SEND_STATES.has(previous.state) || previous.abandoned) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
     let delivery: ReturnType<TaskToolsHost["send"]> | undefined;
     await this.authorize(caller, "send_to_task", {
       ...input, target: previous.target, attempt: previous.attempt, run: run ?? null,
@@ -1116,7 +1120,7 @@ export class TaskTools {
       mode: previous.effectiveMode ?? "approval_required", model: previous.delegation.input.model ?? null,
     }, () => {
       const row = stableAttempt(this.tasks, caller, previous);
-      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) ||
+      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) || row.abandoned ||
           (input.delivery === "steer" && !["running", "stalled"].includes(row.state))) throw new TaskToolError("declined");
       delivery = this.host.send(row, input, caller.signal);
     });

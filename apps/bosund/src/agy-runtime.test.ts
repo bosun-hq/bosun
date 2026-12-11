@@ -55,6 +55,15 @@ const published = (bosund: unknown) => {
   return publisher.body(Date.now());
 };
 
+for (const relays of [true, false]) {
+  test(`discovery publishes relaysQuestions ${relays ? "where" : "only where"} the probed row says so${relays ? "" : ": absent otherwise"}`, async () => {
+    const d = await daemon(openAgyState({ cacheDirectory: null }), relays ? { relaysQuestions: true } : {});
+    await until(() => published(d.bosund).runtimes !== undefined, 3000, "inventory");
+    const rows = published(d.bosund).runtimes!.filter(row => "relaysQuestions" in row);
+    expect(rows.map(row => [row.id, row.relaysQuestions])).toEqual(relays ? [["agy", true]] : []);
+  });
+}
+
 describe("with a CLI older than the supported minimum", () => {
   test("an installed CLI is listed as unusable, advertises no profile, and cannot be created or switched to", async () => {
     const state = openAgyState({ cacheDirectory: null });

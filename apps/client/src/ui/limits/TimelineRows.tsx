@@ -160,6 +160,10 @@ function Group(props: { item: () => LimitGroupItem; store: Store; onShowDetails?
           testID="group-reassign"
           small="ghost"
         />
+        <If when={g().members.some((id) => s.paused.offerOf(thread(), id))}>
+          <SmallButton testID="group-reassign-signed" label="全部改派到…" variant="ghost"
+            onPress={() => s.paused.openReassign(thread(), g().members)} />
+        </If>
       </View>
       <View class="px-2 py-1.5">
         <Each of={members()} key={(m) => m.id}>

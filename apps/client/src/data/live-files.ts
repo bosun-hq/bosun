@@ -121,6 +121,7 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 export class LiveFilePreviews implements FilePreviewSource {
   /** Replaced only by tests. */
   searchLimits: LiveSearchLimits = LIVE_SEARCH_LIMITS;
+  private readonly access = new Set<(thread: string, refused: boolean) => void>();
 
   constructor(
     private readonly identity: Pick<ClientIdentityPort, "recordContext">,
@@ -129,6 +130,16 @@ export class LiveFilePreviews implements FilePreviewSource {
     private readonly rasterizePdf?: PdfRasterizer,
     private readonly machineName?: (machine: string) => string | undefined,
   ) {}
+
+  /** Hears how each read of a thread's files ended: `refused` when the writer could not reach its directory. */
+  watchWorktreeAccess(listener: (thread: string, refused: boolean) => void): () => void {
+    this.access.add(listener);
+    return () => { this.access.delete(listener); };
+  }
+
+  private reached(thread: string, refused: boolean): void {
+    for (const listener of this.access) listener(thread, refused);
+  }
 
   async listFiles(thread: string, signal?: AbortSignal, path = ""): Promise<FileNode[]> {
     const { bytes, truncated } = await this.read({ op: "fs.listTree", thread, path }, signal);
@@ -324,7 +335,16 @@ export class LiveFilePreviews implements FilePreviewSource {
     if (signal?.aborted) throw cancelled();
     if (this.connection() !== "connected") throw new ProtocolError("offline", "Project files are unavailable offline");
     const { target, epoch } = this.binding(request.thread);
-    const result = await this.commands.readFile(target, { ...request, epoch }, signal, onProgress);
+    let result: Awaited<ReturnType<CommandClient["readFile"]>>;
+    try {
+      result = await this.commands.readFile(target, { ...request, epoch }, signal, onProgress);
+    } catch (error) {
+      if (error instanceof ProtocolError && (error.code === "unavailable" || error.code === "not_readable")) {
+        this.reached(request.thread, true);
+      }
+      throw error;
+    }
+    this.reached(request.thread, false);
     try {
       this.checkCurrent(request.thread, target, epoch, signal);
       return { ...result, target, epoch };

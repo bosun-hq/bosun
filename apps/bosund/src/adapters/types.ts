@@ -32,6 +32,7 @@ import type { PortLaunch } from "../ports/system.ts";
 import type { RuntimeLogin } from "../secrets/delivery.ts";
 import type { SecretMcpConnection } from "../secrets/mcp.ts";
 import type { TaskMcp } from "../subtasks/mcp.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 
 /** What a runtime does with a steer (protocol §5.2, `run.data.steerSemantics`). */
 export type SteerSemantics = "same_turn" | "truncate_reply";
@@ -75,7 +76,8 @@ export interface AdapterSink {
   /** A native child verified by the parent adapter and the provider's thread metadata. */
   nativeChild?(binding: NativeChildBinding): NativeChildSink | undefined;
   /** Persist one item version. Called synchronously and in order; bosund assigns seq and seals it. */
-  record(body: RecordBody): void;
+  /** `nativeEnd` marks a terminal `run` record that reports the runtime's own end of the turn (`RunOutcome.native`). */
+  record(body: RecordBody, nativeEnd?: true): void;
   /** A publication can be refused by the writer if its complete signed approval does not fit. */
   approvalWaiting?(item: string, bind: string): boolean;
   /** Forward one ephemeral frame to online subscribers. Never persisted. */
@@ -151,6 +153,7 @@ export interface StartRunInput {
   /** A local transcript excerpt for recovery after a definitively missing ordinary session. */
   recoveredContext?: string;
   requireNativeReceipt?: boolean;
+  submission?: TurnSubmission;
   delivery: Extract<Delivery, "new" | "queue">;
   message: UserInput;
   /**
@@ -159,6 +162,58 @@ export interface StartRunInput {
    * `batchInput`.
    */
   batch?: readonly UserInput[];
+}
+
+/**
+ * The stop proof of a cancelled subtask attempt (protocol §5.7). A start that carries it names the process that
+ * receives the turn before the turn's first byte is written, and answers with a `TurnDelivery`.
+ */
+export interface TurnSubmission {
+  /**
+   * Record the receiving process. Synchronous and durable. `false`: write nothing. Refused once the start call has
+   * returned, so a turn can never be written to a process the daemon did not record.
+   */
+  receiving(proc: { pid: number }): boolean;
+}
+
+/**
+ * What became of the turn of a start that has to prove delivery: one that carries `submission`, or that requires a native
+ * receipt for a first turn (`requireNativeReceipt` without `resumes`). `accepted`: a correlated receipt for this turn
+ * exists, whatever happens later; a first turn's receipt is its emitted `user_message` record. `refused`: proven never to
+ * have run (nothing was written, or the runtime rejected it before execution). `unknown`: everything else. A receipt
+ * takes precedence over any error.
+ */
+export type TurnDelivery = "accepted" | "refused" | "unknown";
+
+/** What a start observed about its turn: handed to the transport, receipted, or rejected by the runtime. */
+export interface DeliveryEvidence { written: boolean; receipt: boolean; rejected: boolean }
+
+export function turnDelivery(evidence: DeliveryEvidence): TurnDelivery {
+  return evidence.receipt ? "accepted" : !evidence.written || evidence.rejected ? "refused" : "unknown";
+}
+
+/** Whether a start has to answer with its `TurnDelivery`. */
+export function deliveryRequired(input: Pick<StartRunInput, "submission" | "requireNativeReceipt" | "resumes">): boolean {
+  return !!input.submission || !!input.requireNativeReceipt && !input.resumes;
+}
+
+/** Run one start, and answer a start that has to prove delivery with its delivery. */
+export async function withDelivery(input: StartRunInput,
+  start: (evidence?: DeliveryEvidence) => Promise<StartRunResult>): Promise<StartRunResult> {
+  if (!deliveryRequired(input)) return start();
+  const evidence: DeliveryEvidence = { written: false, receipt: false, rejected: false };
+  const result = await start(evidence);
+  return { ...result, delivery: turnDelivery(evidence) };
+}
+
+/**
+ * The final transport gate, run in the block that writes the turn: bind the receiving process, then recheck that the
+ * dispatch is still allowed. Undefined when the turn may be written.
+ */
+export function transportGate(input: Pick<StartRunInput, "submission" | "canDispatch">, pid: number | undefined):
+  "closed" | "unavailable" | undefined {
+  if (input.submission && !(pid !== undefined && input.submission.receiving({ pid }))) return "closed";
+  return dispatchRefusal(input.canDispatch);
 }
 
 export interface SteerInput {
@@ -229,6 +284,8 @@ export interface VerifiedAnswer {
   origin: "user";
   /** Verified client device id. */
   by: string;
+  /** The user declined the question; `answer` is then empty. Only for an item with `data.declinable`. */
+  decline?: true;
 }
 
 export type CommandErrorCode =
@@ -253,6 +310,11 @@ export interface RunOutcome {
   run: string;
   status: "completed" | "failed" | "interrupted" | "cancelled";
   failure?: Failure;
+  /**
+   * The runtime itself reported this exact turn terminal. Absent when the adapter ended the run on its own: a lost
+   * transport, a timeout, a forced stop.
+   */
+  native?: boolean;
 }
 
 /**
@@ -262,8 +324,14 @@ export interface RunOutcome {
 export type SessionFailure = "resume_failed" | "session_size" | "model_changed";
 
 export type StartRunResult =
-  | { ok: true; done: Promise<RunOutcome> }
-  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true };
+  | { ok: true; done: Promise<RunOutcome>; delivery?: TurnDelivery }
+  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true;
+      delivery?: TurnDelivery };
+
+/** Whether the turn is proven not delivered. The host decides on `delivery`, not on `ok`, when the adapter reports it. */
+export function startRefused(result: StartRunResult): boolean {
+  return result.delivery ? result.delivery === "refused" : !result.ok && result.failure?.class !== "transport_error";
+}
 
 export interface RuntimeRoute {
   provider: string;
@@ -292,6 +360,11 @@ export interface RuntimeAdapter {
   /** Codex thread id or Claude session id; persist it for `resume`. Null until the runtime assigned one. */
   readonly nativeThreadId: string | null;
   readonly isClosed?: boolean;
+  /**
+   * The work behind the active run can go on after this adapter is closed (a shared server, or a turn read from history),
+   * and closing it would lose the runtime's report of that turn's end. A stop waits for the end instead (§5.7).
+   */
+  readonly activeRunOutlivesClose?: boolean;
   readonly portLaunch?: PortLaunch | undefined;
   /** Fixed stdin login command for this adapter's credential store, when supported. */
   readonly secretLogin?: RuntimeLogin | undefined;
@@ -362,6 +435,8 @@ export interface AdapterConfig {
   approvalProjectRoot?(): string | undefined;
   /** Reverify the local project and the optional originating signed client. */
   projectReadRoot?(client?: string): ProjectReadRoot | undefined;
+  /** §5.11: the verified identity of `cwd` for a thread bound to a worktree; its readers check the directory they open. */
+  rootIdentity?: DirectoryIdentity;
   rememberApproval?(authorization: CommandEnvelope, binding: BindInput & { verifiedCommand?: true }, session: string): string | undefined;
   matchesRememberedApproval?(candidate: Pick<BindInput, "type" | "action"> & { verifiedCommand?: true }, session: string): boolean;
   model?: string;

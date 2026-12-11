@@ -251,6 +251,8 @@ test("cached cards resolve loaded dependencies and expose no decision or resume 
 test("an imported thread shows its pending card without actionable navigation", async () => {
   const app = await open("./probe/TaskCardsProbe.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("id:incoming-task-view:itm_pending");
+  // The imported history sits under the folded older threads of pay-gateway.
+  await app.press("id:group-more:pay-gateway@mac-mini");
   await app.press("id:thread:t-imp-retry");
   await app.waitFor("id:subtask:itm_pending >> text:等你允许");
   expect(app.shows("id:incoming-task-view:itm_pending")).toBe(false);

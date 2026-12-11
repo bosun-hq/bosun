@@ -1307,7 +1307,7 @@ test("adopts a continuation from native history only with its durable client mes
     expect(await adapter.adoptContinue(input)).toBeNull();
     expect(h.records).toEqual([]);
     const recovered = await adapter.adoptContinue({ ...input, message: { ...input.message, item: "continue-client-id" } });
-    expect(await recovered?.done).toEqual({ run: "recovering-run", status: "completed" });
+    expect(await recovered?.done).toEqual({ run: "recovering-run", status: "completed", native: true });
     expect(h.records.map(record => [record.kind, record.status, record.native?.turn])).toEqual([
       ["run", "running", "matching-turn"], ["run", "completed", "matching-turn"],
     ]);
@@ -1528,6 +1528,24 @@ test("interrupting a turn during Codex billing verification makes the steer stal
     expect(h.records.some(row => row.item === "stale-billing-steer")).toBe(false);
   } finally {
     release.resolve();
+    await adapter.close();
+  }
+});
+
+test.each([
+  ["rejected-start", "refused"],
+  ["unconfirmed-start", "unknown"],
+  ["lost-start-result", "accepted"],
+] as const)("reports the delivery of a receipt-required turn (%s)", async (scenario, delivery) => {
+  const h = harness(scenario);
+  const adapter = await openCodexAdapter(h);
+  try {
+    const result = await adapter.startRun({
+      run: "run-delivery", trigger: "user", delivery: "new", requireNativeReceipt: true, message: message(),
+    });
+    expect(result.delivery).toBe(delivery);
+    expect(new Set(h.records.filter(record => record.kind === "user_message").map(record => record.item)).size).toBe(delivery === "accepted" ? 1 : 0);
+  } finally {
     await adapter.close();
   }
 });

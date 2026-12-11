@@ -1,0 +1,476 @@
+{
+  "checkout, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered",
+      "registration": "<dir>/registered"
+    }
+  },
+  "checkout, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered",
+      "registration": "<dir>/registered"
+    }
+  },
+  "subdirectory, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/sub",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/sub",
+      "registration": "<dir>/registered"
+    }
+  },
+  "subdirectory, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/sub",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/sub",
+      "registration": "<dir>/registered"
+    }
+  },
+  "user-made worktree inside the checkout, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/user-tree",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/user-tree",
+      "registration": "<dir>/registered"
+    }
+  },
+  "user-made worktree inside the checkout, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/user-tree",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/user-tree",
+      "registration": "<dir>/registered"
+    }
+  },
+  "outside every registered location, context": {
+    "fresh": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "thread": null,
+    "prepared": false,
+    "workspace": null
+  },
+  "outside every registered location, native": {
+    "fresh": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "rejected",
+      "reason": "unavailable",
+      "thread": "<thread>"
+    },
+    "thread": null,
+    "prepared": false,
+    "workspace": null
+  },
+  "managed worktree, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/worktrees/<managed>",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/worktrees/<managed>",
+      "cwd": "<dir>/worktrees/<managed>",
+      "registration": "<dir>/registered"
+    }
+  },
+  "managed worktree, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/worktrees/<managed>",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/worktrees/<managed>",
+      "cwd": "<dir>/worktrees/<managed>",
+      "registration": "<dir>/registered"
+    }
+  },
+  "subdirectory of a managed worktree, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/worktrees/<managed>/sub",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/worktrees/<managed>",
+      "cwd": "<dir>/worktrees/<managed>/sub",
+      "registration": "<dir>/registered"
+    }
+  },
+  "subdirectory of a managed worktree, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/worktrees/<managed>/sub",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/worktrees/<managed>",
+      "cwd": "<dir>/worktrees/<managed>/sub",
+      "registration": "<dir>/registered"
+    }
+  },
+  "nested repository, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/nested-repository",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/nested-repository",
+      "registration": "<dir>/registered"
+    }
+  },
+  "nested repository, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/nested-repository",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/nested-repository",
+      "registration": "<dir>/registered"
+    }
+  },
+  "submodule, context": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/module",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/module",
+      "registration": "<dir>/registered"
+    }
+  },
+  "submodule, native": {
+    "fresh": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "replay": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "again": {
+      "outcome": "accepted",
+      "disposition": "applied",
+      "thread": "<thread>"
+    },
+    "thread": {
+      "runtime": "claude",
+      "project": "<project>",
+      "cwd": "<dir>/registered/module",
+      "model": null,
+      "mode": "approval_required",
+      "nativeThread": null
+    },
+    "prepared": false,
+    "workspace": {
+      "checkout": "<dir>/registered",
+      "cwd": "<dir>/registered/module",
+      "registration": "<dir>/registered"
+    }
+  }
+}

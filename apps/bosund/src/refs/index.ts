@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runArgv } from "../exec.ts";
 import { projectGit } from "../projects/git.ts";
 import { projectPath, readProjectFile, RefError, type RefErrorCode } from "./project-file.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 
 export { RefError } from "./project-file.ts";
 export const MAX_SNAPSHOT_BYTES = 64 * 1024;
@@ -244,7 +245,8 @@ type ReadAccess = {
   list: DeviceList;
   me: DeviceIdentity;
   /** Returns the source thread and verified record body. The project root comes from its trusted registration. */
-  lookup: (ref: string, sender: DeviceInfo) => Promise<{ thread: string; record: unknown; root?: string } | null>;
+  lookup: (ref: string, sender: DeviceInfo) =>
+    Promise<{ thread: string; record: unknown; root?: string; identity?: DirectoryIdentity } | null>;
   /** Checks thread read access or an explicit grant for this ref in that thread. */
   canRead: (thread: string, sender: DeviceInfo, ref: string) => Promise<boolean>;
 };
@@ -265,7 +267,7 @@ export async function resolveReference(body: unknown, sender: DeviceInfo, access
   let current: Uint8Array | undefined;
   if (data.type === "file_range" && entry.root) {
     try {
-      current = readProjectFile(entry.root, data.path, MAX_FILE_BYTES);
+      current = readProjectFile(entry.root, data.path, MAX_FILE_BYTES, entry.identity);
     } catch (error) {
       if (!(error instanceof RefError) || error.code === "invalid_ref") throw error;
     }
@@ -305,12 +307,14 @@ export async function readReference(request: unknown, access: ReadAccess): Promi
 }
 
 /** Target-side context is limited to the assigned task project. */
-export function mapFileReference(body: unknown, sourceThread: string, project?: { root: string; remote?: string }) {
+export function mapFileReference(
+  body: unknown, sourceThread: string, project?: { root: string; remote?: string; identity?: DirectoryIdentity },
+) {
   const { data } = parseReferenceRecord(body, sourceThread);
   const remote = project?.remote && canonicalRemote(project.remote);
   if (data.type === "file_range" && data.base && project && remote && remote === data.base.remote) {
     try {
-      const bytes = readProjectFile(project.root, data.path, MAX_FILE_BYTES);
+      const bytes = readProjectFile(project.root, data.path, MAX_FILE_BYTES, project.identity);
       return {
         snapshot: data.snapshot,
         path: join(project.root, ...projectPath(data.path)),

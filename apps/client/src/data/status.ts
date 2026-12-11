@@ -6,6 +6,7 @@ import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
+import { USAGE_RUNTIMES } from "./runtime-registry";
 
 /** One window of a status account. `used` is null when the runtime reported the window (its reset, its observation) but no
  * remaining share: the figures it does have are shown, and the percentage is left unknown, never guessed. */
@@ -148,7 +149,7 @@ export function quotaState(account: StatusAccount): "normal" | "warning" | "limi
 
 /** The most urgent account for the compact summary. The popover shows every account. */
 export function runtimeAccounts(accounts: StatusAccount[]): StatusAccount[] {
-  return (["Claude Code", "Codex", "DSH"] as const).flatMap((runtime) => {
+  return USAGE_RUNTIMES.flatMap((runtime) => {
     const matching = accounts.filter((account) => account.runtime === runtime);
     const weight = (a: StatusAccount) => {
       if (quotaState(a) === "unknown") return -1;
@@ -235,7 +236,7 @@ export const ageText = (since: number, now: number) => !(now - since >= 60_000) 
 
 /** The runtimes that have accounts, in the bar's order, each with its accounts and the newest update among them. */
 export function quotaBlocks(accounts: readonly StatusAccount[]): { runtime: Runtime; accounts: StatusAccount[]; updatedAt: number | null }[] {
-  return (["Claude Code", "Codex", "DSH"] as const).flatMap((runtime) => {
+  return USAGE_RUNTIMES.flatMap((runtime) => {
     const own = accounts.filter((account) => account.runtime === runtime);
     const times = own.flatMap((account) => account.updatedAt == null ? [] : [account.updatedAt]);
     return own.length ? [{ runtime, accounts: own, updatedAt: times.length ? Math.max(...times) : null }] : [];

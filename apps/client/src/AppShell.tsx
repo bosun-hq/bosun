@@ -1,4 +1,5 @@
 // The app's window content, over the store of the source the entry opened. It never builds a source of its own.
+import { PausedDialogs } from "./ui/PausedActions";
 import { announce, batch, cleanup, effect, lifecycle, platform, signal, Text, untracked, View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { pointerWatch } from "./ui/decisionGuard";
@@ -29,6 +30,7 @@ import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
 import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
 import { SubtaskRetryDialog } from "./ui/SubtaskRetry";
 import { ProfileExplainerDialog } from "./ui/ProfileChip";
+import { ForkDialog } from "./ui/ForkSheet";
 import { connectSplit, SplitPane } from "./ui/SplitPane";
 import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
@@ -351,9 +353,12 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
       <If when={retryStore() === right} else={<SubtaskRetryDialog store={store} />}>
         <SubtaskRetryDialog store={right} />
       </If>
+      <PausedDialogs store={store} />
+      <If when={open()}><PausedDialogs store={right} /></If>
       {/* The execution profile explainer and adoption confirmation of each composer's thread. */}
       <ProfileExplainerDialog store={store} />
-      <If when={open()}><ProfileExplainerDialog store={right} /></If>
+      <ForkDialog store={store} />
+      <If when={open()}><ProfileExplainerDialog store={right} /><ForkDialog store={right} /></If>
     </View>
   );
 }

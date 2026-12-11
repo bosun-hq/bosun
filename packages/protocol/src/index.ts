@@ -2,6 +2,7 @@ export * from "./types.ts";
 export * from "./artifact.ts";
 export * from "./workspace.ts";
 export * from "./task-orchestration.ts";
+export * from "./paused-actions.ts";
 export {
   ProtocolError, parseFailure, parseLimit, parseLimitRecord, parseLimitWindow, parseLimitResume, parseRecordBody, parseRecordEnvelope,
   RECORD_FIELDS, WIDTH,
@@ -92,6 +93,10 @@ export {
   type RuntimeBillingSnapshot,
 } from "./runtime-billing.ts";
 export {
+  MAX_RUNTIME_UPDATE_CHECKS_BYTES, MAX_RUNTIME_UPDATE_CHECKS_TTL_MS, parseRuntimeUpdateChecksSet,
+  readRuntimeUpdateChecks, RUNTIME_UPDATE_CHECKS_SET, type RuntimeUpdateChecksSnapshot,
+} from "./runtime-update-checks.ts";
+export {
   CLAUDE_QUOTA_FAMILIES, CLAUDE_QUOTA_PLANS, CODEX_QUOTA_PLANS, CODEX_RESET_CREDIT_DETAILS,
   CODEX_RESET_CREDIT_DETAILS_TTL_MS, CODEX_RESET_CREDIT_RESULT_FRESHNESS_MS, MAX_CLAUDE_QUOTA_WINDOWS,
   MAX_CODEX_RESET_CREDIT_COUNT, MAX_CODEX_RESET_CREDIT_ROWS, MAX_RUNTIME_QUOTA_BYTES,
@@ -132,3 +137,7 @@ export {
   parseBlobReference, parseUserS3Config, s3ObjectDir, s3ObjectKey, validateS3EndpointUrl,
   type BlobStorageResolution, type S3EndpointErrorCode, type S3Provider, type UserS3StorageConfig,
 } from "./storage-s3.ts";
+export {
+  FORK_CLIENT_OPS, FORK_NOTICE_CODES, FORK_SEED_ATTEMPT, FORK_SEED_CHOICES, forkSeedSettledItem, forkSeedUncertainItem,
+  matchesForkNotice, parseForkedFrom, readForkedFrom, THREAD_FORKED_ITEM, type ForkedFrom, type ForkSeedChoice,
+} from "./fork.ts";

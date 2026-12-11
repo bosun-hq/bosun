@@ -89,7 +89,7 @@ test("fails closed when another valid certificate is available", async () => {
 });
 
 test.each(["", "https://release.example.test/ws", "wss://release.example.test", "wss://release.example.test/ws?x",
-  "wss://localhost/ws", "wss://user@release.example.test/ws", "wss://relay-staging-preview.6ah33l.apps.douni.one/ws",
+  "wss://localhost/ws", "wss://user@release.example.test/ws", "wss://bosun-relay.douni.one/ws",
 ])("rejects an invalid production relay endpoint %s", (value) => {
   expect(() => productionRelayEndpoint(value)).toThrow("BOSUN_PRODUCTION_RELAY_URL");
 });
@@ -189,7 +189,7 @@ test("a signed staging app fixes the endpoint and selects isolated native and NS
     if (argv[0] === "nsh") {
       expect(env?.BOSUN_RELEASE_STORAGE).toBe("0");
       expect(env?.BOSUN_STAGING_STORAGE).toBe("1");
-      expect(await Bun.file(join(client, argv.at(-1)!)).text()).toContain(`mountClient("${endpoint}", "${live}", true)`);
+      expect(await Bun.file(join(client, argv.at(-1)!)).text()).toContain(`mountClient("${endpoint}", "${live}", true, false);`);
     }
     const output = await mockRun(argv, cwd, env);
     return argv[1] === "--display" ? `designated => ${stagingRequirement}\n` : output;
@@ -230,6 +230,20 @@ test("a signed staging app grants only its relay host even though the developmen
   }
 });
 
+test("a single-endpoint staging app is built without a helper and tells the client so", async () => {
+  mkdirSync(join(repo, "apps", "client"), { recursive: true });
+  const endpoint = "wss://relay-staging.example.test/ws";
+  const app = await packageMacos(repo, false, pin, async (argv, cwd, env) => {
+    if (argv[0] === "nsh") {
+      expect(await Bun.file(join(cwd!, argv.at(-1)!)).text()).toContain(`mountClient("${endpoint}", undefined, true, false);`);
+    }
+    const output = await mockRun(argv, cwd, env);
+    return argv[1] === "--display" ? `designated => ${requirement.replace(appId, `${appId}.staging`)}\n` : output;
+  }, endpoint);
+  expect(existsSync(join(app, "Contents", "Helpers"))).toBe(false);
+  expect(calls.some(argv => argv[1] === "scripts/build-bosund.ts")).toBe(false);
+});
+
 test("the staging packager rejects the production relay before signing", async () => {
   await expect(packageMacos(repo, false, pin, mockRun, "wss://release.example.test/ws")).rejects.toThrow("staging");
   expect(calls).toEqual([]);
@@ -249,6 +263,9 @@ test("staging embeds the matching signed helper before sealing the app", async (
       await Bun.write(argv[3]!, "signed fixture");
       await Bun.write(`${argv[3]}.build.json`, "{}");
       return "";
+    }
+    if (argv[0] === "nsh") {
+      expect(await Bun.file(join(repo, "apps", "client", argv.at(-1)!)).text()).toContain(`mountClient("${relay}", "${live}", true);`);
     }
     const output = await mockRun(argv, cwd, env);
     return argv[1] === "--display" ? `designated => ${requirement.replace(appId, `${appId}.staging`)}\n` : output;

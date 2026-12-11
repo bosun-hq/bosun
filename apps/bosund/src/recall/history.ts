@@ -33,7 +33,8 @@ function messageOf(body: RecordBody): Message | undefined {
   return { item: body.item, role: body.kind === "user_message" ? "user" : "assistant", text: body.data.text };
 }
 
-function screen(text: string, binds: Set<string>): string {
+/** The best-effort secret screen of remote recall, also applied to carried context (§8.8). */
+export function screen(text: string, binds: ReadonlySet<string>): string {
   let result = text
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, "[redacted]")
     .replace(/\bBearer[ \t]+[^\s,;]+/gi, "[redacted]")

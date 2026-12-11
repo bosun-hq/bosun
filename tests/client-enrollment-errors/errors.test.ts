@@ -204,7 +204,7 @@ describe("the account service as the sign-in sees it", () => {
 
   test("a denial for a host the build does name is still the version wording", async () => {
     // The default staging relay and loopback are in the development manifest (nsh.json `capabilities.network.hosts`).
-    for (const endpoint of ["wss://relay-staging-preview.6ah33l.apps.douni.one/ws", "ws://127.0.0.1:8787/ws", "ws://localhost:9/ws"]) {
+    for (const endpoint of ["wss://bosun-relay.douni.one/ws", "ws://127.0.0.1:8787/ws", "ws://localhost:9/ws"]) {
       const denied = provisioningRelay(endpoint, async () => { throw code("ERR_ACCESS_DENIED", "not granted"); });
       expect(await outcome(() => denied.sendCode("a@b.test", signal()))).toEqual({ code: "blocked" });
     }
@@ -287,7 +287,7 @@ describe("the account service as the sign-in sees it", () => {
     const blocked = relay(() => { throw code("ERR_ACCESS_DENIED"); });
     expect(await blocked.health(signal()).then(() => null, (error: unknown) => enrollmentProblem(error)))
       .toEqual({ code: "host_not_granted", host: "account.example.test" });
-    const granted = provisioningRelay("wss://relay-staging-preview.6ah33l.apps.douni.one/ws", async () => { throw code("ERR_ACCESS_DENIED"); });
+    const granted = provisioningRelay("wss://bosun-relay.douni.one/ws", async () => { throw code("ERR_ACCESS_DENIED"); });
     expect(await granted.health(signal()).then(() => null, (error: unknown) => enrollmentProblem(error))).toEqual({ code: "blocked" });
     expect(await relay(() => { throw new TypeError("fetch failed"); }).health(signal())).toBe("unknown");
     expect(await relay(() => new Response("ok", { status: 200 })).health(signal())).toBe("ready");

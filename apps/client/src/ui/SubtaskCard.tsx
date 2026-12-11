@@ -5,6 +5,7 @@
 // (`task_reopen`, §8.8) when the source has the ports and the parent's writer serves them, and 重试 (`task_retry`, §8.8, behind a
 // confirmation: ./SubtaskRetry) when the writer offers a retry of the ended attempt. Reassign and the login steps have no client
 // command, so no card draws them.
+import { PausedSubtaskControls } from "./PausedActions";
 import { cleanup, computed, effect, signal, Text, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { cardMarkdown } from "./markdown";
@@ -805,6 +806,7 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
 
       <SubtaskRetryControl store={store} parent={controlParent} subtask={props.item} />
       <SubtaskApprovalLink store={store} parent={controlParent} subtask={props.item} />
+      <PausedSubtaskControls store={store} parent={controlParent} item={() => props.item().id} state={() => props.item().state} />
 
       <If when={acts().length > 0 || props.item().tests}>
         <View ref={actsRow.ref} onLayout={actsRow.onLayout} class="flex-row items-center gap-2">

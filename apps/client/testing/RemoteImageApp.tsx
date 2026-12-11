@@ -5,10 +5,10 @@ import { mount, signal, Text, View } from "nsh";
 import { SafeMarkdown } from "../src/ui/SafeMarkdown";
 
 export const MD = [
-  "![架构图](https://relay-staging-preview.6ah33l.apps.douni.one/a.png)",
+  "![架构图](https://bosun-relay.douni.one/a.png)",
   "![监控截图](http://other.example.org/b.png)",
-  "![离线图](https://relay-staging-preview.6ah33l.apps.douni.one/off.png)",
-  "![明文图](http://relay-staging-preview.6ah33l.apps.douni.one/plain.png)",
+  "![离线图](https://bosun-relay.douni.one/off.png)",
+  "![明文图](http://bosun-relay.douni.one/plain.png)",
   "![登录图](https://good.example.com@evil.example.net/x.png)",
   "![仿冒图](https://аpple.example.com/x.png)",
   "内嵌：![点](data:image/png;base64,iVBORw0KGgo=)  相对：![本地](./c.png)  其他：![文件](ftp://files.example.net/d.png)",

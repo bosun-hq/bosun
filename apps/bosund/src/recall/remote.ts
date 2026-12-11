@@ -144,7 +144,9 @@ export class RemoteRecall {
     });
   }
 
-  async history(keyring: Keyring, apply: (body: RecordBody, offset: number) => void): Promise<ThreadDeletionHead | null> {
+  /** `each` sees every verified record of the chain at its position, with no body for a kind this build lacks. */
+  async history(keyring: Keyring, apply: (body: RecordBody, offset: number) => void,
+    each?: (record: { epoch: number; seq: number; hash: string; body?: RecordBody }) => void): Promise<ThreadDeletionHead | null> {
     const thread = keyring.scope;
     const cursor = new ThreadCursor(0);
     let records = 0;
@@ -162,6 +164,9 @@ export class RemoteRecall {
         if (action === "apply") cursor.applied(envelope.seq, opened.hash);
         else if (action !== "enter_epoch" || !cursor.enterEpoch(opened).entered) throw new Error("Recall history gap");
         if (opened.supported) apply(opened.body, records);
+        if (action === "apply" || action === "enter_epoch") {
+          each?.({ epoch: envelope.epoch, seq: envelope.seq, hash: b64u(opened.hash), ...(opened.supported && { body: opened.body }) });
+        }
       }
       if (msg.t === "page_end" && msg.more === false) {
         if (!records && msg.head === null) return done(null);

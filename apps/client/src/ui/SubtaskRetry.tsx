@@ -11,6 +11,7 @@ import type { Store } from "../store";
 import { imeComposing } from "./ime";
 import { Button } from "./kit";
 import { Bullets, Modal } from "./settings/AccountPage";
+import { SUBTASK_PROFILE_MEANING } from "../data/native-profiles";
 
 /** The 重试 pill with its `used/limit`, the one line that says why it waits, and what the last confirmed retry did. */
 export function SubtaskRetryControl(props: {
@@ -132,7 +133,7 @@ function RetryDialog(props: { store: Store }) {
             <If when={c().statement}>
               {(statement) => (
                 <View testID="subtask-retry-profile" class="gap-1.5">
-                  <Text class="text-xs font-medium leading-4 text-subtitle">DSH 执行配置意味着：</Text>
+                  <Text class="text-xs font-medium leading-4 text-subtitle">{SUBTASK_PROFILE_MEANING}</Text>
                   <Bullets lines={statement()} />
                 </View>
               )}

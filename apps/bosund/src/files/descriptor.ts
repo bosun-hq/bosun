@@ -2,6 +2,7 @@
 import { dlopen, ptr, read, toArrayBuffer, type Pointer } from "bun:ffi";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { constants as os } from "node:os";
+import { birthtime, type DirectoryIdentity } from "../terminal/cwd.ts";
 
 const darwin = process.platform === "darwin";
 const closeOnExec = darwin ? 0x01000000 : 0o2000000;
@@ -118,13 +119,35 @@ export function openBelow(root: number, parts: string[], directory: boolean, che
   }
 }
 
-export function openProjectRoot(canonical: string): number {
+/** The directory opened for a root is not the one that was verified (§5.11): nothing may be read through it. */
+export class RootChangedError extends Error {
+  constructor() {
+    super("the project directory changed");
+    this.name = "RootChangedError";
+  }
+}
+
+/** Whether an open directory is the one `expected` names. A birth time of "0" was never reported and is not compared. */
+export function holdsIdentity(fd: number, expected: DirectoryIdentity): boolean {
+  const stat = fstatSync(fd, { bigint: true });
+  return stat.isDirectory() && String(stat.dev) === expected.device && String(stat.ino) === expected.inode &&
+    (expected.birthtimeNs === "0" || String(birthtime(fd, stat)) === expected.birthtimeNs);
+}
+
+/** Open a canonical root without following links; with `expected`, refuse any other directory found there. */
+export function openProjectRoot(canonical: string, expected?: DirectoryIdentity): number {
   const slash = openSync("/", directoryFlags);
+  let root: number;
   try {
-    return openBelow(slash, canonical.split("/").filter(Boolean), true);
+    root = openBelow(slash, canonical.split("/").filter(Boolean), true);
   } finally {
     closeSync(slash);
   }
+  if (expected && !holdsIdentity(root, expected)) {
+    closeSync(root);
+    throw new RootChangedError();
+  }
+  return root;
 }
 
 /** The metadata check prevents opening known special files; recheck the held descriptor after open. */

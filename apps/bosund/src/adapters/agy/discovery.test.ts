@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { advertisedProfiles, profileMachine } from "../../profiles.ts";
 import { currentAgyRow, probeRuntimes } from "../../inventory/runtimes-probe.ts";
+import { ManagedAcpState } from "../managed-acp/state.ts";
+import { listedDialect } from "./questions.fixture.ts";
 import { AgyState, openAgyState } from "./state.ts";
 
 const cleanup: string[] = [];
@@ -135,4 +137,33 @@ test("a supported printed version whose ACP check ends before initialize reports
     // Nothing was cached: the next probe checks over ACP again.
     expect(state.cachedLogin(join(cli.directory, "agy"), "1.5.25")).toBeUndefined();
   }
+});
+
+/** The shared state of a writer whose release lists `versions` for questions; no release lists any. */
+const relaying = (versions: readonly string[] = ["1.5.25"], questions?: unknown) =>
+  new ManagedAcpState(listedDialect({ versions }), { cacheDirectory: null, ...(questions !== undefined && { questions }) }) as AgyState;
+
+test("a row says it relays questions only on a listed version, printed and reported, with the switch on and signed in", async () => {
+  const relays = async (state: AgyState, options: Parameters<typeof installed>[0] = {}) => {
+    const row = agyOf(await (await installed(options)).probe(state));
+    return "relaysQuestions" in row;
+  };
+  expect(await relays(relaying())).toBe(true);
+  expect(await relays(relaying(["1.5.25"], true))).toBe(true);
+  expect(await relays(relaying(["1.5.25"], false))).toBe(false);
+  expect(await relays(relaying(["1.5.25"], "yes"))).toBe(false);
+  expect(await relays(relaying([]))).toBe(false);
+  expect(await relays(tested())).toBe(false);
+  expect(await relays(relaying(["1.5.26"]), { reports: "1.5.26" })).toBe(false);
+  expect(await relays(relaying(), { reports: "1.5.26" })).toBe(false);
+  expect(await relays(relaying(), { loggedOut: true })).toBe(false);
+});
+
+test("a quarantine takes the relay off the row at once", async () => {
+  const state = relaying();
+  const row = agyOf(await (await installed()).probe(state));
+  expect(row.relaysQuestions).toBe(true);
+  expect(currentAgyRow(row, state, 1).relaysQuestions).toBe(true);
+  state.quarantine.quarantine("1.5.25", { name: "run_command", kind: "execute" });
+  expect(currentAgyRow(row, state, 1)).not.toHaveProperty("relaysQuestions");
 });

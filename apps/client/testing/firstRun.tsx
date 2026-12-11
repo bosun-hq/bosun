@@ -35,7 +35,7 @@ const found: DiscoveredProject[] = [
 type Mode = "normal" | "empty" | "failed" | "pending" | "partial" | "hold";
 
 /** `refuse`: the writer answers a project-less creation `unsupported_op` (a writer older than §5.2.1). */
-export function FirstRun(props: { machines: Machine[]; projects?: Project[]; refuse?: boolean;
+export function FirstRun(props: { machines: Machine[]; projects?: Project[]; refuse?: boolean; sharers?: boolean;
   profileChange?: "project" | "machine" | "runtime";
   /** Candidates of other machines, listed with the first machine's. */
   moreFound?: DiscoveredProject[];
@@ -80,7 +80,12 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
     },
   };
   const commandActions: CommandActions = {
-    createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,
+    /** A saved to-do creates its thread with this: recorded, and never answered. */
+    createThread(input) {
+      route.set(JSON.stringify({ ...input, todo: true }));
+      return new Promise<never>(() => {});
+    },
+    promoteQueued: unavailable, retryQueued: unavailable,
     answer: unavailable, provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
     async startProjectThread(input, text) {
       route.set(JSON.stringify({ ...input, text }));
@@ -105,7 +110,13 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
       return { ok: true, project };
     },
   };
-  const source: DataSource = Object.assign(new FakeDataSource(), {
+  const data = new FakeDataSource();
+  const threads = data.threads.bind(data);
+  const source: DataSource = Object.assign(data, {
+    ...(props.sharers && { threads: async () => (await threads()).slice(0, 2).map(thread => ({
+      ...thread, badge: "running" as const,
+      location: { ...thread.location, machineId: "mini", projectId: "prj_pay", path: "~/work/pay-gateway" },
+    })) }),
     ...(localProjectRegistration && { localProjectRegistration }),
     projectSource, commandActions, machines: async () => props.machines, connection: () => "connected" as const,
   });

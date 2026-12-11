@@ -74,7 +74,7 @@ class IOSReleaseTest(unittest.TestCase):
                 self.assertEqual(entry, client)
             with release.client_entry(client, staging=True) as entry:
                 self.assertEqual(entry.parent, client)
-                self.assertIn('mountClient("wss://relay-staging-preview.6ah33l.apps.douni.one/ws", undefined, true)',
+                self.assertIn('mountClient("wss://bosun-relay.douni.one/ws", undefined, true)',
                               entry.read_text())
             self.assertFalse(entry.exists())
 
@@ -89,7 +89,7 @@ class IOSReleaseTest(unittest.TestCase):
             runtime.write_text('{"clipboard":true,"network":{"hosts":["production.invalid","127.0.0.1","localhost"]},"process":{"env":["ENDPOINT"]}}')
             manifest.write_text(json.dumps({"id": release.BUNDLE_ID}))
             release.restrict_staging_capabilities(app, release.BUNDLE_ID)
-            expected = {"network": {"hosts": ["relay-staging-preview.6ah33l.apps.douni.one"]}, "process": {"env": []}}
+            expected = {"network": {"hosts": ["bosun-relay.douni.one"]}, "process": {"env": []}}
             self.assertEqual(json.loads(runtime.read_text()), {"clipboard": True} | expected)
             self.assertEqual(json.loads(manifest.read_text()), {"id": release.BUNDLE_ID, "capabilities": expected})
 

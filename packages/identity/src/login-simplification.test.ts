@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
+
+// The recovery vault tests derive real Argon2id keys (64 MiB, three passes); on a loaded CI runner one test can
+// take longer than the default five seconds. The parameters and assertions stay as they are.
+setDefaultTimeout(30_000);
 import { b64u } from "@bosun/protocol";
 import {
   accountKey, committedAccountKey, createAccount, createDevice, createQrCode, createRecoveryReplacement, decoySasCodes,

@@ -13,13 +13,13 @@
 // Binaries are resolved exactly like the adapters resolve them (runtimes.ts `findBinary`).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
+import { claudeConfigFile, claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
 import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
 import { type Env, userHome } from "../config.ts";
 import { type Runner, runArgv } from "../exec.ts";
 import { defaultExtraCandidates, defaultExtraDirs, findBinary, parseVersion } from "../runtimes.ts";
-import { descriptors, type RuntimeId } from "../runtimes/registry.ts";
+import { descriptors, type LoginState, type RuntimeId } from "../runtimes/registry.ts";
 import { CLAUDE } from "../runtimes/claude.ts";
 import { CODEX } from "../runtimes/codex.ts";
 import { AGY } from "../runtimes/agy.ts";
@@ -77,6 +77,8 @@ export interface ProbeOptions {
   now?: () => number;
   /** The daemon drives background usage reads independently of catalog refresh. */
   skipQuota?: boolean;
+  /** The Claude launch policy, so the sign-in probe reads the home a launch would use. */
+  claudeLaunchPolicy?: ClaudeLaunchPolicy;
   /** The machine's Antigravity CLI state. Without it, an in-memory state with no quarantine. */
   agy?: AgyState;
   /** Replaces the Antigravity sign-in check (tests). */
@@ -118,7 +120,9 @@ async function probeAgy(binary: string, env: Env, version: string | null, option
   const final = state.versionGate(reported);
   if (final) return gated(reported, final);
   const models = state.catalog.models(reported);
-  return { login, version: reported, health: healthy(at), ...(models && { models }) };
+  // An open advertises form elicitation for the printed version and relays only if the reported one is listed too.
+  const relays = login !== "logged_out" && state.relaysQuestions(version) && state.relaysQuestions(reported);
+  return { login, version: reported, health: healthy(at), ...(models && { models }), ...(relays && { relaysQuestions: true as const }) };
 }
 
 /** The Antigravity CLI row as the quarantine stands now, which may be later than its probe. */
@@ -126,7 +130,7 @@ export function currentAgyRow<T extends RuntimeInventory>(row: T, state: AgyStat
   if (row.id !== AGY.id || !row.installed || !state) return row;
   const gate = state.versionGate(row.version);
   if (!gate) return row;
-  const { models: _models, ...rest } = row;
+  const { models: _models, relaysQuestions: _relays, ...rest } = row;
   return { ...rest, health: gateHealth(at, gate.failure), ...(gate.state && { buildState: gate.state }) } as T;
 }
 
@@ -332,35 +336,27 @@ interface ClaudeOAuthAccount {
   emailAddress?: string;
 }
 
-/** Only `oauthAccount.accountUuid` and `emailAddress` are kept from the Claude global config. */
-function readClaudeOAuthAccount(env: Env, configDirectory: string | undefined): ClaudeOAuthAccount {
-  const candidates = [
-    configDirectory ? join(configDirectory, ".claude.json") : null,
-    env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : null,
-    join(userHome(env), ".claude.json"),
-  ].filter((p): p is string => p !== null);
-  for (const path of candidates) {
-    try {
-      const account = obj(obj(JSON.parse(readFileSync(path, "utf8")))?.oauthAccount);
-      if (account) {
-        const out: ClaudeOAuthAccount = {};
-        const uuid = str(account.accountUuid);
-        const email = str(account.emailAddress);
-        if (uuid) out.accountUuid = uuid;
-        if (email) out.emailAddress = email;
-        return out;
-      }
-    } catch {
-      // try the next location
-    }
+/** Only `oauthAccount.accountUuid` and `emailAddress` are kept from the Claude global config. Exactly one file is read,
+ * the one the launch uses: a missing or unreadable one never falls through to another home's account. */
+function readClaudeOAuthAccount(env: Env): ClaudeOAuthAccount {
+  try {
+    const account = obj(obj(JSON.parse(readFileSync(claudeConfigFile(env), "utf8")))?.oauthAccount);
+    if (!account) return {};
+    const out: ClaudeOAuthAccount = {};
+    const uuid = str(account.accountUuid);
+    const email = str(account.emailAddress);
+    if (uuid) out.accountUuid = uuid;
+    if (email) out.emailAddress = email;
+    return out;
+  } catch {
+    return {};
   }
-  return {};
 }
 
 export async function probeClaude(_binary: string, inherited: Env, _run: Runner, _timeoutMs: number, policy?: ClaudeLaunchPolicy) {
   // Read-only: the account Claude Code itself recorded. No CLI command is run (T3 Code / Orca, #126).
   const env = claudeLaunchEnv(inherited, policy);
-  const oauth = readClaudeOAuthAccount(env, undefined);
+  const oauth = readClaudeOAuthAccount(env);
   // Claude Code's own record of the claude.ai account it is signed in to (the same record
   // `claude auth status` reads). The plan is not recorded there, so it stays unknown.
   if (!oauth.accountUuid) return { login: "unknown" as const, accounts: [] as ProbedAccount[], problem: null };
@@ -409,7 +405,10 @@ async function probeCodex(
     ? response.models.every(row => obj(row)?.hidden === true) ? "empty" : "invalid_response"
     : undefined);
   const id = activeCodexAccount(result);
-  if (!id) return { login: "logged_in" as const, accounts: [], rateLimits: [], problem: null, models, catalogProblem: modelProblem };
+  // An API-key login is not a subscription sign-in: it reads as unknown, which blocks nothing (dispatch stops only on
+  // logged_out). Another login without a verified identity is still a sign-in.
+  if (!id) return { login: type === "apiKey" ? "unknown" as const : "logged_in" as const, accounts: [], rateLimits: [],
+    problem: null, models, catalogProblem: modelProblem };
   const probed: ProbedAccount = {
     id,
     runtime: CODEX.id,
@@ -441,7 +440,7 @@ export async function probeRuntimeQuota(
     return { quota: { codex: result.runtimeQuota }, rateLimits: result.rateLimits };
   }
   if (!expected.label) return;
-  const verify = () => probeClaude(binary, env, options.run ?? runArgv, timeoutMs);
+  const verify = () => probeClaude(binary, env, options.run ?? runArgv, timeoutMs, options.claudeLaunchPolicy);
   const matches = (account: ProbedAccount | undefined) => account?.id === expected.id && account.label === expected.label;
   if (!matches((await verify()).accounts[0])) return;
   const raw = await (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, expected.label);
@@ -472,7 +471,7 @@ export type ProbeRow = { [K in Exclude<keyof ProbedRuntime, "id" | "name" | "ins
 
 /** Claude Code: its recorded account, the SDK's model catalog and, unless skipped, its plan utilization. */
 export async function probeClaudeRow({ binary, env, run, timeoutMs, now, options, rateLimits, runtimeQuota }: ProbeContext) {
-  let { login, accounts } = await probeClaude(binary, env, run, timeoutMs);
+  let { login, accounts } = await probeClaude(binary, env, run, timeoutMs, options.claudeLaunchPolicy);
   const active = accounts[0];
   const usage = !options.skipQuota && active?.label
     ? (options.readClaudeUsage ?? readClaudeUsage)(binary, env, timeoutMs, active.label).catch(() => undefined)
@@ -480,7 +479,7 @@ export async function probeClaudeRow({ binary, env, run, timeoutMs, now, options
   const [catalog, snapshot] = await Promise.all([(options.readClaudeModels ?? readClaudeModels)(binary, env, timeoutMs).catch(() => undefined), usage]);
   const models = normalizeModelCatalog(catalog, CLAUDE.id);
   if (active && usage) {
-    const current = await probeClaude(binary, env, run, timeoutMs);
+    const current = await probeClaude(binary, env, run, timeoutMs, options.claudeLaunchPolicy);
     if (current.accounts[0]?.id === active.id && current.accounts[0]?.label === active.label) {
       const observedAt = now();
       const normalized = normalizeClaudeQuota(active.id, snapshot, observedAt);
@@ -503,6 +502,16 @@ export async function probeCodexRow({ binary, env, timeoutMs, now, options, rate
 /** The Antigravity CLI: its version gate, then the cached or fresh sign-in check over ACP. */
 export function probeAgyRow({ binary, env, printed, options, timeoutMs, at }: ProbeContext) {
   return probeAgy(binary, env, printed, options, timeoutMs, at);
+}
+
+/**
+ * The sign-in state the inventory publishes for a Codex install, asked of its app-server the same way, or undefined where it
+ * does not answer. `bosund status` shows it, so that an API-key login reads there as it does everywhere else.
+ */
+export async function probeCodexLogin(binary: string, env: Env, timeoutMs: number,
+  read: CodexAccountReader = readCodexAccountViaAppServer): Promise<LoginState | undefined> {
+  const codex = await probeCodex(binary, env, timeoutMs, read, Date.now, "inventory");
+  return codex.problem === "transport" ? undefined : codex.login;
 }
 
 /** Locate each runtime, read its version, login and account, and run a health check. */

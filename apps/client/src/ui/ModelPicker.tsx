@@ -8,6 +8,7 @@ import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker"
 import type { ProfileId } from "@bosun/protocol";
 import type { SwitchProfile } from "../data/native-profiles";
 import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
+import { colouredMark, plainMark } from "../data/runtime-registry";
 import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
 
@@ -41,10 +42,10 @@ export type ModelPickerProps = {
 };
 
 export function RuntimeMark(props: { runtime: string }) {
-  // Antigravity has no series colour or mark of its own: the neutral prompt glyph.
-  if (props.runtime === "Antigravity") return <Icon name="prompt" size={14} color={token("description")} />;
-  return <Icon name={props.runtime === "Codex" ? "hexagonDot" : "asterisk"} size={14}
-    color={props.runtime === "Codex" ? token("series-codex") : props.runtime === "DSH" ? token("series-dsh") : token("series-claude")} />;
+  // A runtime with no series colour of its own keeps its neutral mark.
+  const plain = plainMark(props.runtime);
+  if (plain) return <Icon name={plain.icon} size={14} color={token(plain.color)} />;
+  return <Icon name={colouredMark(props.runtime).icon} size={14} color={token(colouredMark(props.runtime).color)} />;
 }
 
 const ROW_HEIGHT = 38;

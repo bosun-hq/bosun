@@ -1,7 +1,7 @@
 // Discovery (BOS-203, protocol §11.5): each device publishes one encrypted, signed inventory record under the account
 // key; the relay keeps the latest per device without reading it. Plus the per-direction reachability shown in the UI.
 import { canonicalBytes, xchacha20poly1305Open, xchacha20poly1305Seal } from "@bosun/crypto";
-import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
+import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readRuntimeUpdateChecks, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type RuntimeUpdateChecksSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceList } from "./device-list.ts";
 import { readInventoryRuntimeBilling, readInventoryRuntimeQuota } from "./discovery-extensions.ts";
@@ -22,10 +22,14 @@ export interface Inventory {
   terminalInstance?: string;
   terminalPolicy?: TerminalPolicySnapshot;
   runtimeBilling?: RuntimeBillingSnapshot;
+  /** §5.16: this machine's update-check setting. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   runtimeQuotaV1?: true;
   runtimeQuota?: RuntimeQuotaSnapshot;
   scratchThreads?: true;
   scratchDirectoryManagement?: true;
+  /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
+  workspaceAttach?: true;
   projectRemoval?: true;
   prCheckoutRefusalDetails?: true;
   sendNotAfter?: true;
@@ -34,6 +38,13 @@ export interface Inventory {
   taskOrchestrationV1?: true;
   /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
   taskUserRetry?: true;
+  /**
+   * §11.5: this machine implements the actions on paused work: ending a pause or switching at it as a thread's writer,
+   * reassign and the handoff preview as a parent writer, and carried context as a target.
+   */
+  pauseActions?: true;
+  /** §11.5: this writer applies `thread_fork` and `thread_fork_seed_settle`. */
+  threadFork?: true;
   /** §§8.4, 8.6: this machine admits subtasks under the subtask profiles its runtime rows advertise. */
   taskProfileChildren?: true;
   /** §11.5: the subtask profiles this machine's task policy accepts, per source. */
@@ -156,6 +167,8 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (!isObj(inventory) || typeof inventory.name !== "string" || typeof inventory.at !== "number") throw new ProtocolError("invalid", "inventory needs name and at");
   if (author.role !== "machine" || inventory.taskOrchestrationV1 !== true) delete inventory.taskOrchestrationV1;
   if (author.role !== "machine" || inventory.taskUserRetry !== true) delete inventory.taskUserRetry;
+  if (author.role !== "machine" || inventory.pauseActions !== true) delete inventory.pauseActions;
+  if (author.role !== "machine" || inventory.threadFork !== true) delete inventory.threadFork;
   if (author.role !== "machine" || inventory.taskProfileChildren !== true) delete inventory.taskProfileChildren;
   if (inventory.taskProfilePolicy !== undefined) {
     const policy = author.role === "machine" ? readTaskProfilePolicy(inventory.taskProfilePolicy) : undefined;
@@ -168,6 +181,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.threadDeletion !== true) delete inventory.threadDeletion;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;
+  if (inventory.worktreeWorkspace !== true || inventory.workspaceAttach !== true) delete inventory.workspaceAttach;
   if (inventory.discovered !== undefined) {
     const discovered = readDiscoveredProjects(inventory.discovered);
     if (discovered) inventory.discovered = discovered;
@@ -188,6 +202,11 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     const verified = billing && readInventoryRuntimeBilling(new TextDecoder().decode(plain), billing);
     if (verified) inventory.runtimeBilling = verified;
     else delete inventory.runtimeBilling;
+  }
+  if (inventory.runtimeUpdateChecks !== undefined) {
+    const checks = author.role === "machine" ? readRuntimeUpdateChecks(inventory.runtimeUpdateChecks) : undefined;
+    if (checks) inventory.runtimeUpdateChecks = checks;
+    else delete inventory.runtimeUpdateChecks;
   }
   if (inventory.runtimeQuotaV1 !== undefined || inventory.runtimeQuota !== undefined) {
     const verified = author.role === "machine" && env.key === ctx.list.accountKeyForPublication(true)

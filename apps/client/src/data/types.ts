@@ -1,8 +1,9 @@
+import type { Runtime } from "./runtime-registry";
 import type { ArtifactKind, ArtifactMessageVia, MachineSettings, ProfileId, TaskProfilePolicy } from "@bosun/protocol";
 import type { ApprovalProfile, ThreadProfile } from "./native-profiles";
 import type { McpRisk, McpServerSummary } from "./mcp-inventory";
 import type { PermissionApprovalScope, PermissionMode } from "@bosun/protocol";
-import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
+import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
 import type { NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { ReadPosition, WorkStatus } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
@@ -23,11 +24,14 @@ import type { DiffAttempt, ReviewableChange } from "./live-diff-notes";
 import type { ChildRelationship, RelationshipHeader } from "./threadRelationships";
 
 import type { ContinueMethod, ImportedThreadHeader } from "./t3";
+import type { ForkedFrom } from "@bosun/protocol";
+import type { ForkNotice } from "./thread-fork";
+import type { SubtaskPausedFields } from "./paused-actions";
 
 export type MachineId = string;
 export type ThreadId = string;
 
-export type Runtime = "Claude Code" | "Codex" | "DSH" | "Antigravity";
+export type { Runtime };
 export type { WorkStatus };
 
 export type Machine = {
@@ -54,6 +58,8 @@ export type Machine = {
   runtimes?: RuntimeSummary[] | null;
   usage?: UsageSummary;
   worktreeWorkspace?: true;
+  /** §11.5 `workspaceAttach: true` (with `worktreeWorkspace: true`): the machine lists its worktrees and attaches threads. */
+  workspaceAttach?: true;
   workspaceCleanup?: WorkspaceCleanup;
   clientTaskSend?: true;
   /** §8.8 `taskOrchestrationV1: true` in the signed inventory of this machine: as a thread's writer it serves the client forms of
@@ -62,6 +68,11 @@ export type Machine = {
   /** §11.5 `taskUserRetry: true` in the signed inventory of this machine: as a thread's writer it applies `task_retry` and
    * publishes `retry` on ended task cards (§8.8). Literal `true` only. */
   taskUserRetry?: true;
+  /** §11.5 `pauseActions: true`: the machine ends or switches a paused thread, reassigns paused subtasks and takes carried
+   * context. Literal `true` only. */
+  pauseActions?: true;
+  /** §11.5 `threadFork: true` in the signed inventory: as a thread's writer it forks the thread. Literal `true` only. */
+  threadFork?: true;
   /** §§8.4, 8.6 `taskProfileChildren: true` in the signed inventory: the machine admits subtasks under the subtask profiles its
    * runtime rows list. Read only; nothing is offered from it yet. */
   taskProfileChildren?: true;
@@ -88,8 +99,14 @@ export type Machine = {
   terminalPolicy?: TerminalPolicySnapshot;
   /** §5.14 preferences from this machine's latest verified discovery. */
   runtimeBilling?: RuntimeBillingSnapshot;
+  /** §5.16: this machine's update-check setting from its verified discovery. Omission means no switch. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   /** The writer's daemon-instance ID from discovery. Omission means the terminal is unavailable. */
   terminalInstance?: string;
+};
+
+export type ThreadAttachment = {
+  workspace: string; source: "managed" | "linked"; owner?: string; branch: string | null; state: "attached" | "missing";
 };
 
 /** Where a thread runs: shown in the composer's location pill. */
@@ -137,6 +154,8 @@ export type SubtaskSummary = {
   /** The writer's validated offer to retry this ended attempt (§8.8), with what the parent's records add for the confirmation.
    * Absent when the card has none or it does not validate against the card. */
   retry?: SubtaskRetryView;
+  /** §8.8: what the verified card says about the actions on a paused or unretired attempt. */
+  paused?: SubtaskPausedFields;
   /** The subtask profile the attempt runs under (§8.4), when the card names one this client knows. */
   profile?: ProfileId;
   /** A profile attempt waiting for the person's approval in this thread before it is sent. */
@@ -148,6 +167,8 @@ export type ThreadSummary = {
   executionProfile?: Exclude<ThreadProfile, { kind: "none" }>;
   usagePause?: ThreadLimit;
   workspace?: WorkspaceView;
+  /** The worktree this thread is attached to and does not own, from its signed `workspace_attachment` item. */
+  attachment?: ThreadAttachment;
   /** Missing on headers created before the first runtime switch. */
   runtimeEpoch?: number;
   /** The runtime, model and effort in force along the thread's records (data/run-labels.ts), by where an item first appeared:
@@ -193,6 +214,8 @@ export type ThreadSummary = {
   /** Imported history (T3, Claude Code or Codex). Null preserves read-only status for a malformed import header. */
   imported?: ImportedThreadHeader | null;
   continuedFrom?: { threadId: ThreadId; method: ContinueMethod };
+  /** The verified genesis header's fork lineage. */
+  forkedFrom?: ForkedFrom;
 };
 
 export type ThreadMetadata = Partial<Pick<ThreadSummary, "title" | "archived" | "pinned" | "ticket" | "workStatus" | "readUpTo" | "syncedDraft">>;
@@ -548,7 +571,9 @@ export type QuestionItem = {
   machine: string;
   runtime: string;
   questions: Question[];
-  state: "waiting" | "answered" | "unanswered" | "skipped";
+  state: "waiting" | "answered" | "unanswered" | "skipped" | "declined";
+  /** A waiting card the person may also decline with a signed command (§5.2 `answer`). */
+  declinable?: boolean;
   answer?: QuestionAnswer;
   /** "你在 iPhone 上选的 · 15:22" */
   resolution?: string;
@@ -648,6 +673,8 @@ export type NoticeItem = {
   quiet?: true;
   /** The record's `data.code`, kept on warnings so a group can say what kind they are. */
   code?: string;
+  /** A fork notice's structured fields, shown as a card only where the thread's header proves them (data/thread-fork). */
+  fork?: ForkNotice;
   /** The one action a notice can carry, and only where the app can perform it (never a dead
    * button): `cancel_queue` drops the messages waiting in this thread's queue. */
   action?: { label: string; kind: "cancel_queue" };

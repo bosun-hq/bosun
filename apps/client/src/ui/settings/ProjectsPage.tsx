@@ -13,6 +13,8 @@ import { Button, Icon } from "../kit";
 import { canRetryRemoval, projectRows, removeEntries, removeProjectLines, removeProjectMessages, removeRegistration, type ProjectRow, type ProjectRegistration, type RemoveEntry, type RemoveProjectOutcome } from "../../data/project-removal";
 import { Bullets, DangerButton, Glyph, Modal } from "./AccountPage";
 import { Choice, Section, SettingRow } from "./parts";
+import { ACTION_LABEL, chipBadges, machineWorkspaces, WORKSPACE_LIST_LIMITS, type MachineWorkspaceRow } from "../../data/workspace-chip";
+import { threadWorkspaceActions, WorkspaceConfirmDialogs } from "../WorkspaceChip";
 
 export { projectRows, type ProjectRow } from "../../data/project-removal";
 
@@ -21,22 +23,78 @@ const delayLabels: Record<WorkspaceCleanupAfter, string> = {
 };
 const delayOptions = WORKSPACE_CLEANUP_DELAYS.map(value => ({ value, label: delayLabels[value] }));
 
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024))} KB`;
-  if (bytes < 1024 ** 3) return `${Math.round(bytes / 1024 ** 2)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
+import { formatBytes } from "../../data/workspace-chip";
+import { AttachedWorkspaceList } from "./AttachedWorkspaceList";
+export { formatBytes };
 
-function RowMenu(props: { id: string; label: string; item: { id: string; label: string; run: () => void } }) {
+type MenuItem = { id: string; label: string; run: () => void; danger?: boolean };
+
+function RowMenu(props: { id: string; label: string; item?: MenuItem; items?: MenuItem[] }) {
   const open = signal(false);
+  const items = () => props.items ?? (props.item ? [props.item] : []);
   return <Popover open={open()} onOpenChange={state => open.set(state.open)} placement="bottom" align="end"
     trigger={<View testID={`${props.id}-menu`} role="button" accessibilityLabel={props.label}
       class="h-8 w-8 shrink-0 items-center justify-center rounded-full hover:bg-fill-weak active:bg-fill"><Glyph name="more" size={18} tint="subtitle" /></View>}
     popupClass="w-[220px] gap-1 rounded-2xl border border-hairline bg-popover p-1 shadow-lg">
-    <View testID={`${props.id}-${props.item.id}`} role="button" accessibilityLabel={props.item.label}
-      onPress={() => { open.set(false); props.item.run(); }}
-      class="h-8 justify-center rounded-lg px-3 active:bg-fill-weak"><Text class="text-sm text-title">{props.item.label}</Text></View>
+    <Each of={items()} key={(item) => item.id}>{(item) =>
+      <View testID={`${props.id}-${item().id}`} role="button" accessibilityLabel={item().label}
+        onPress={() => { open.set(false); item().run(); }}
+        class="h-8 justify-center rounded-lg px-3 active:bg-fill-weak"><Text class={`text-sm ${item().danger ? "text-danger" : "text-title"}`}>{item().label}</Text></View>}</Each>
   </Popover>;
+}
+
+/** 工作区列表 under a machine's cleanup row: the workspaces this client knows there, collapsed until opened. */
+function WorkspaceList(props: { store: Store; machine: Machine; openThread?: (id: string) => void }) {
+  const expanded = signal(false);
+  const rows = () => machineWorkspaces(props.store.threads(), props.machine.id, props.store.workspaceSharing());
+  return <View testID={`workspace-list:${props.machine.id}`} class="border-b border-hairline px-1 pb-2">
+    <View testID={`workspace-list-toggle:${props.machine.id}`} role="button" accessibilityLabel={`${props.machine.name} 的工作区列表`}
+      accessibilityState={{ expanded: expanded() }} onPress={() => expanded.update(open => !open)}
+      class="min-h-9 flex-row items-center gap-1.5 rounded-lg hover:bg-fill-weak active:bg-fill">
+      <Icon name={expanded() ? "chevronDown" : "chevronRight"} size={12} color={token("description")} />
+      <Text class="text-xs text-subtitle">{`工作区列表 · ${rows().length}`}</Text>
+    </View>
+    <If when={expanded()}>
+      <View class="gap-0.5 pl-4">
+        <If when={rows().length > 0} else={<Text testID={`workspace-list-empty:${props.machine.id}`} class="py-1 text-xs text-description">没有已知的工作区</Text>}>
+          <Each of={rows()} key={(row) => row.thread}>{(row) => <WorkspaceListRow store={props.store} row={row()} openThread={props.openThread} />}</Each>
+        </If>
+        <Text testID={`workspace-list-footer:${props.machine.id}`} class="pt-1 text-xs leading-4 text-helper">{WORKSPACE_LIST_LIMITS}</Text>
+      </View>
+    </If>
+  </View>;
+}
+
+function WorkspaceListRow(props: { store: Store; row: MachineWorkspaceRow; openThread?: (id: string) => void }) {
+  const s = props.store;
+  const summary = () => s.threads().find(thread => thread.id === props.row.thread) ?? null;
+  const actions = threadWorkspaceActions(s, summary);
+  const chip = () => props.row.chip;
+  return <View testID={`workspace-row:${props.row.thread}`} class="min-h-10 gap-0.5 py-1">
+    <View class="flex-row items-center gap-2">
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Text class="truncate text-sm text-title">{chip().branch}</Text>
+        <View class="flex-row items-center gap-1.5">
+          <View testID={`workspace-row-open:${props.row.thread}`} role="link" accessibilityLabel={`打开 ${props.row.title}`}
+            onPress={() => props.openThread?.(props.row.thread)} class="min-w-0 shrink rounded hover:bg-fill-weak">
+            <Text class="truncate text-xs text-description underline">{props.row.title}</Text>
+          </View>
+          <Text class="shrink-0 text-xs text-helper">{[chip().kindLabel, ...chipBadges(chip()), props.row.archived ? "已归档" : ""].filter(Boolean).join(" · ")}</Text>
+        </View>
+      </View>
+      <If when={actions.available() && chip().actions.length > 0}>
+        <RowMenu id={`workspace-row:${props.row.thread}`} label={`${chip().branch} 的操作`}
+          items={chip().actions.map(action => ({
+            id: action, label: ACTION_LABEL[action], danger: action === "discard",
+            run: () => { if (actions.busy() === null && !actions.checking()) actions.press(action); },
+          }))} />
+      </If>
+    </View>
+    <If when={actions.checking()}><Text class="text-xs text-description">正在确认结果…</Text></If>
+    <If when={actions.message()}>{(m) => <Text testID={`workspace-row-message:${props.row.thread}`}
+      class={`text-xs ${m().tone === "danger" ? "text-danger" : "text-description"}`}>{m().text}</Text>}</If>
+    <WorkspaceConfirmDialogs actions={actions} />
+  </View>;
 }
 
 function WorkspaceRow(props: { store: Store; machine: Machine; last: boolean; failed: (message: string) => void }) {
@@ -119,7 +177,7 @@ function ProjectMenu(props: { row: ProjectRow; entries: RemoveEntry[]; pick: (en
   </Popover>;
 }
 
-export function ProjectsPage(props: { store: Store; addProject?: () => void }) {
+export function ProjectsPage(props: { store: Store; addProject?: () => void; openThread?: (id: string) => void }) {
   const projects = signal<Project[] | null>(null);
   const failure = signal("");
   const source = props.store.source.projectSource;
@@ -170,7 +228,13 @@ export function ProjectsPage(props: { store: Store; addProject?: () => void }) {
       confirm={() => void confirmRemoval()} close={() => { if (!removing()) removal.set(null); }} />}</If>
     <If when={hosts().length > 0}>
       <Section title="工作区清理">
-        <Each of={hosts()}>{(machine, index) => <WorkspaceRow store={props.store} machine={machine()} last={index() === hosts().length - 1} failed={failure.set} />}</Each>
+        <Each of={hosts()}>{(machine) => <>
+          <WorkspaceRow store={props.store} machine={machine()} last={false} failed={failure.set} />
+          <If when={machine().workspaceAttach && props.store.source.commandActions?.projectWorkspaces}
+            else={<WorkspaceList store={props.store} machine={machine()} openThread={props.openThread} />}>
+            <AttachedWorkspaceList store={props.store} machine={machine()} projects={() => projects() ?? []} openThread={props.openThread} />
+          </If>
+        </>}</Each>
         <If when={failure()}><Text testID="settings-workspace-error" class="px-1 pt-2 text-sm text-danger">{failure()}</Text></If>
       </Section>
     </If>

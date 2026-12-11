@@ -4,6 +4,7 @@ import { isDeviceId } from "@bosun/identity";
 import type { RecordBody } from "@bosun/protocol";
 import { clockText } from "./reset-time";
 import type { Runtime, SecretDelivery, SecretItem, SecretRequestBinding } from "./types";
+import { runtimeById } from "./runtime-registry";
 
 export type SecretRecordContext = { writer: string; runtime: Runtime; delegated?: boolean };
 
@@ -26,6 +27,12 @@ export function waitingSecretBinding(body: RecordBody): SecretRequestBinding | u
 export const sameSecretBinding = (a: SecretRequestBinding, b: SecretRequestBinding) =>
   a.request === b.request && a.bind === b.bind && a.runtimeGen === b.runtimeGen &&
   (a.runtimeEpoch ?? 0) === (b.runtimeEpoch ?? 0);
+
+/** The runtime a secret is for, where that runtime's login takes one. */
+function loginRuntime(id: unknown): { runtime: Runtime } | null {
+  const runtime = runtimeById(id);
+  return runtime?.secretLogin ? { runtime: runtime.label } : null;
+}
 
 /** A saved card never receives the sealed value, binding, or client id. */
 export function projectSecret(body: RecordBody, context?: SecretRecordContext, now = Date.now()): SecretItem | undefined {
@@ -70,7 +77,7 @@ export function projectSecret(body: RecordBody, context?: SecretRecordContext, n
     ...(typeof data.url === "string" && { url: data.url }),
     consumer: consumer.kind === "http" && typeof consumer.host === "string" && consumer.host
       ? { kind: "http", host: consumer.host } : null,
-    login: login.runtime === "codex" ? { runtime: "Codex" } : login.runtime === "claude" ? { runtime: "Claude Code" } : null,
+    login: loginRuntime(login.runtime),
     ttlHours: data.ttlSec / 3600, ttlSeconds: data.ttlSec, state,
     ...(state === "waiting" && (binding ? { binding } : { unavailable: true as const })),
     ...(expiresAt && { expiresAt }),

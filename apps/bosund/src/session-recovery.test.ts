@@ -80,11 +80,11 @@ class Native {
   };
 }
 
-async function setup({ emptyTargetCatalog = false } = {}) {
+async function setup({ emptyTargetCatalog = false, codexLogin = "logged_in" as RuntimeInventory["login"] } = {}) {
   const fixtureState = fx = await fixture();
   const native = new Native();
   const runtimes: RuntimeInventory[] = [{
-    id: "codex", name: "Codex", installed: true, path: null, version: null, login: "logged_in", accounts: [],
+    id: "codex", name: "Codex", installed: true, path: null, version: null, login: codexLogin, accounts: [],
     health: { ok: true, checkedAt: 0, failure: null },
     models: [{ id: "model-one", label: "One", default: true }, { id: "model-two", label: "Two" }],
   }, {
@@ -114,6 +114,23 @@ async function setup({ emptyTargetCatalog = false } = {}) {
   };
   return { ...first, thread, create, send, runtime, native, notices, reboot, client: fixtureState.client, fixtureState };
 }
+
+// Codex's API-key login reads `unknown`. Dispatch stops only on `logged_out`, so such a row still takes turns, both on
+// its own thread and as the target of a signed runtime switch.
+test.each(["unknown", "logged_out"] as const)("dispatch to a Codex row whose login is %s", async codexLogin => {
+  const t = await setup({ codexLogin });
+  const dispatched = { outcome: "accepted", disposition: "dispatched" };
+  expect(await t.send("On Codex")).toMatchObject(dispatched);
+  const switchTo = (runtime: string, expectedRuntimeEpoch: number) =>
+    t.client.call({ op: "thread_runtime_switch", thread: t.thread, runtime, expectedRuntimeEpoch });
+  expect(await switchTo("claude", 0)).toMatchObject({ outcome: "accepted" });
+  if (codexLogin === "logged_out") {
+    expect(await switchTo("codex", 1)).toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
+    return;
+  }
+  expect(await switchTo("codex", 1)).toMatchObject({ outcome: "accepted" });
+  expect(await t.send("Back on Codex")).toMatchObject(dispatched);
+});
 
 test("Codex → Claude → Codex resumes the original session with only the verified delta", async () => {
   const t = await setup();

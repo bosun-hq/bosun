@@ -4,6 +4,7 @@
 // input method's marked text; only the controls around it change places. Above the bar, only what is true right now: the usage strip,
 // queued messages, the attachments, and why a send is held. Sending and the queue are the store's (`submit`, `submitAlternate`,
 // `queued`), the model and the mode are the thread's own (`threadPicker.ts`, `modeSheetModel.ts`), the draft is the store's per-thread draft.
+import { CarryOnChip } from "../PausedActions";
 import { computed, effect, type InputRef, keyboardFrame, keymap, Picker, safeArea, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import { buildLocalCommands, canMentionThreadFiles, type LocalCommandId } from "../../data/composer-menu";
@@ -356,6 +357,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   return (
     <View testID="mobile-composer" class="px-3 pt-1" style={{ paddingBottom: bottom() }}>
       <LimitStrip store={s} />
+      <CarryOnChip store={s} />
       <If when={s.unresolvedDrafts().length > 0}><DraftRecovery store={s} /></If>
       <QueuedRows store={s} />
       <StorageUnavailableBanner store={s} />

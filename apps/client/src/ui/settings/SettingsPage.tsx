@@ -31,6 +31,7 @@ import { PublishPage } from "./PublishPage";
 import { ImportPage } from "./ImportPage";
 import { ProjectsPage } from "./ProjectsPage";
 import { RuntimesPage } from "./RuntimesPage";
+import { SignInDialog } from "../SignInSheet";
 import { createAppearance, type Appearance } from "../../appearance";
 import { compositionTracker } from "../ime";
 import { bindShortcut, shortcutHint } from "../shortcuts";
@@ -232,12 +233,13 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "chat"}><ChatPage store={props.store} windowTitle={props.windowTitle} /></If>
           <If when={page() === "machines" && machine()}>{() => <MachinePage machine={machine()!} store={props.store}
             localService={thisMacListed() && machine()!.id === props.localService?.device() ? props.localService : undefined}
-            onRemove={target => removal.set({ target, last: props.store.machines().length === 1 })} />}</If>
+            onRemove={target => removal.set({ target, last: props.store.machines().length === 1 })} leave={props.close} />}</If>
           <If when={page() === "machines" && thisMacSelected()}>{() => <ThisMacPage service={props.localService!} />}</If>
           <If when={page() === "machines" && !machine() && !thisMacSelected()}><Text class="text-sm text-description">还没有连接机器</Text></If>
           <If when={page() === "account" && !loginMethods()}>
             <If when={!props.account && props.onSignIn} else={
               <AccountPage account={props.account && withLiveState(props.account, props.store.machines(), props.store.connection())} addDevice={props.addDevice}
+                removalNote={(id) => props.store.paused.removalNote(id)}
                 openLoginMethods={props.account?.loginMethodsPort ? () => loginMethods.set(true) : undefined} />
             }>
               <View testID="settings-account-local-mode" class="gap-4 rounded-2xl border border-hairline bg-fill-weak p-6">
@@ -260,8 +262,9 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "import"}><ImportPage store={props.store} /></If>
           <If when={page() === "general"}><GeneralPage store={props.store} /></If>
           <If when={page() === "appearance"}><AppearancePage appearance={appearance} /></If>
-          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject} /></If>
-          <If when={page() === "runtimes"}><RuntimesPage store={props.store} /></If>
+          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject}
+            openThread={(id) => { props.close(); void props.store.select(id); }} /></If>
+          <If when={page() === "runtimes"}><RuntimesPage store={props.store} leave={props.close} /></If>
           <If when={page() === "permissions" && permissionsAvailable() && !props.pages?.permissions}>
             <PermissionsPage store={props.store} source={props.store.source.permissions!} machines={props.store.machines()} devices={props.account?.devices} projects={props.store.source.projectSource} />
           </If>
@@ -274,8 +277,9 @@ export function SettingsPage(props: SettingsPageProps) {
       </Scroll>
       </View>
     </View>
+    <SignInDialog store={props.store} leave={props.close} />
     <If when={removal()}>{current =>
-      <RemoveDialog target={current().target} last={current().last}
+      <RemoveDialog target={current().target} last={current().last} note={() => props.store.paused.removalNote(current().target.id)}
         enabled={() => props.store.connection() === "connected" && !!props.store.source.commandActions?.removeMachine}
         remove={() => props.store.source.commandActions!.removeMachine!(current().target.id)} close={() => removal.set(null)} />}</If>
   </View>;

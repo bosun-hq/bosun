@@ -40,7 +40,7 @@ function linuxStatx() {
 
 let statx: ReturnType<typeof linuxStatx> | undefined;
 
-function birthtime(fd: number, stat: BigIntStats, path?: string): bigint {
+export function birthtime(fd: number, stat: BigIntStats, path?: string): bigint {
   if (process.platform === "darwin") return stat.birthtimeNs;
   // Bun exposes ctime as birthtime on Linux. Ask the kernel for the creation
   // timestamp on this fd so normal edits do not invalidate it and inode reuse

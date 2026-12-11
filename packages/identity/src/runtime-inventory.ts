@@ -1,5 +1,6 @@
 // BOS-303's machine runtime summary inside the encrypted §11.5 discovery body.
 import { readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
+import { readRuntimeUpdate, type RuntimeUpdate } from "./runtime-update.ts";
 
 export const RUNTIME_IDS = ["claude", "codex", "dsh", "agy"] as const;
 export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
@@ -46,6 +47,10 @@ export interface RuntimeSummary {
    * the writer quarantined that version, or the writer could not save a quarantine it applied. Only kept for `agy`.
    */
   buildState?: AgyBuildState;
+  /** §5.16: what the writer last learned about a newer release of this CLI. Only a legal object is kept. */
+  update?: RuntimeUpdate;
+  /** The writer relays this runtime's questions as question cards (§10.5, Questions); absent when it does not. */
+  relaysQuestions?: true;
 }
 
 export const AGY_BUILD_STATES = ["outdated", "quarantined", "quarantine_unsaved"] as const;
@@ -94,7 +99,8 @@ export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
   return models.filter(model => model.default === true).length === 1 ? models : undefined;
 }
 
-export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
+/** `at` is the inventory's own timestamp; it bounds how far ahead an update check's time may be (§11.5). */
+export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[] | null {
   if (!Array.isArray(raw)) return null;
   const rows = raw.map(object);
   const runtimes = RUNTIME_IDS.flatMap<RuntimeSummary>(id => {
@@ -125,9 +131,13 @@ export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
     const profiles = readRuntimeProfiles(id, row.profiles);
     const buildState = id === "agy" && (AGY_BUILD_STATES as readonly unknown[]).includes(row.buildState)
       ? row.buildState as AgyBuildState : undefined;
-    return [{ id, version: runtimeVersion(row.version), login, accountCount: count, limits,
+    const version = runtimeVersion(row.version);
+    const update = readRuntimeUpdate(row.update, { id, version }, at);
+    return [{ id, version, login, accountCount: count, limits,
+      ...(update && { update }),
       ...(models && { models }), ...(profiles && { profiles }), ...(buildState && { buildState }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
+      ...(row.relaysQuestions === true && { relaysQuestions: true as const }),
       ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
         ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),
         ...(typeof telemetry === "boolean" && { telemetry }),

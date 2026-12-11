@@ -1,6 +1,6 @@
 import type { CheckoutBinding, CheckoutProgress } from "./prs/checkout.ts";
 import type { PreviewScope } from "./github-preview/service.ts";
-import type { HandoffWorkspace } from "./handoff-workspace.ts";
+import type { HandoffWorkspace, HandoffWorkspaceMatch } from "./handoff-workspace.ts";
 import type { PermissionMode, PermissionResult } from "@bosun/protocol";
 import type { SessionBillingBinding } from "./billing/dispatch.ts";
 import type { SessionFailure } from "./adapters/types.ts";
@@ -26,8 +26,10 @@ import type { PreparedContinuation } from "./native-history/continuation.ts";
 import type { ScratchPin } from "./scratch/files.ts";
 import { ProfileStore } from "./profiles.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
+import { threadForkEnabled } from "./thread-fork-switch.ts";
 import type { ProfileId } from "@bosun/protocol";
 import { ownedTransaction } from "./local-fences.ts";
+import { ITEMS_SCHEMA, LIMIT_RUNTIME_SCHEMA, Submissions } from "./submissions.ts";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
@@ -82,6 +84,8 @@ export interface RuntimeHandoff {
   imported?: true;
   /** Native injection may have reached this session. Never repeat it without definitive evidence. */
   attempted?: string;
+  /** What to commit when a fork seed's receipt, proven later, also settles this switch. */
+  seedReceipt?: { position: WriterPosition; workspace: HandoffWorkspaceMatch };
 }
 
 export interface SessionReplacement {
@@ -104,6 +108,10 @@ export type PreparedThread = Omit<ThreadInfo, "nativeThread"> & {
   profile?: ProfileId;
   creation?: { selection: SettingSelection; settings: RunSettings };
   continuation?: PreparedContinuation;
+  /** A thread fork's sealed prepared state (`PreparedFork`). */
+  fork?: { sealed: string };
+  /** The thread attaches this worktree: the id as sent, and the creation intent a replay must repeat (§5.11). */
+  attach?: { worktree: string; request: string };
 };
 
 export interface Uplink {
@@ -137,6 +145,8 @@ export type ReadScope =
   | PreviewScope
   | { kind: "pr_checkout"; thread: string; repo: string; binding: CheckoutBinding }
   | { kind: "file" | "pr"; thread: string; epoch: number; root: string }
+  /** A `task_handoff_preview` reply: the parent thread and the paused child thread, at the child's writer (§5.5.1). */
+  | { kind: "handoff"; thread: string; child: string; writer: string }
   | { kind: "ref"; thread: string; epoch: number; ref: string };
 export type PrivateReply = { scope: ReadScope; frames: readonly SealedFrame[]; expiresAt: number };
 type TaskReferenceHandoff = { taskReferences?: { attempt: string; entries: readonly TaskReference[] } };
@@ -181,6 +191,12 @@ CREATE TABLE IF NOT EXISTS thread_prepare (
   intent TEXT NOT NULL
 ) STRICT;
 
+-- The normalized signed intent of a fork, for the destination's life (replay). Older releases ignore it.
+CREATE TABLE IF NOT EXISTS thread_fork_intent (
+  thread TEXT PRIMARY KEY,
+  intent TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS scratch_removal (
   thread TEXT PRIMARY KEY,
   intent TEXT NOT NULL
@@ -216,22 +232,9 @@ CREATE TABLE IF NOT EXISTS thread_settings (
   settings TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS limit_runtime (
-  thread TEXT PRIMARY KEY,
-  state TEXT NOT NULL
-) STRICT;
+${LIMIT_RUNTIME_SCHEMA}
 
-CREATE TABLE IF NOT EXISTS items (
-  thread  TEXT NOT NULL,
-  item    TEXT NOT NULL,
-  kind    TEXT NOT NULL,
-  status  TEXT NOT NULL,
-  run     TEXT,
-  epoch   INTEGER NOT NULL,
-  seq     INTEGER NOT NULL,
-  body    TEXT NOT NULL,
-  PRIMARY KEY (thread, item)
-) STRICT;
+${ITEMS_SCHEMA}
 CREATE INDEX IF NOT EXISTS items_kind_status ON items (thread, kind, status);
 
 CREATE INDEX IF NOT EXISTS items_run ON items (thread, run, kind, status);
@@ -290,6 +293,20 @@ CREATE TABLE IF NOT EXISTS command_frames (
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export interface ForkSeedRow {
+  /** `{ note, excerpt?, digest? }`, sealed to this machine. */
+  sealed: string;
+  state: "pending" | "attempted" | "uncertain";
+  /** The submission that carried the seed; every field below is empty while `pending`. */
+  attempt: string | null;
+  item: string | null;
+  run: string | null;
+  /** The native session of that submission, once the runtime named it. */
+  session: string | null;
+  /** The submission also carried a runtime switch's handoff context. */
+  combined: boolean;
+}
+
 export class DaemonStore {
   /** Profile state; present only while this writer enforces native execution profiles. */
   readonly profiles: ProfileStore | undefined;
@@ -309,6 +326,9 @@ export class DaemonStore {
     if (this.log.db.query("SELECT 1 FROM thread_prepare LIMIT 1").get()) {
       this.durable(() => this.fencePreparations());
     }
+    // An older release that deleted a fork left its intent behind. It must never answer for that id again.
+    this.log.db.run(`DELETE FROM thread_fork_intent
+      WHERE thread NOT IN (SELECT thread FROM thread_state) AND thread NOT IN (SELECT thread FROM thread_prepare)`);
     this.profiles = profilesEnforced() ? new ProfileStore(this.log.db, Date.now) : undefined;
   }
 
@@ -323,6 +343,8 @@ export class DaemonStore {
   /** Sync the WAL before any relay operation that depends on this transaction. */
   durable<T>(fn: () => T): T {
     const db = this.log.db;
+    // Inside a transaction the outermost owner's commit decides durability; SQLite refuses to change it here.
+    if (db.inTransaction) return this.atomic(fn);
     const previous = db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()!.synchronous;
     const fullfsync = db.query<{ fullfsync: number }, []>("PRAGMA fullfsync").get()!.fullfsync;
     db.run("PRAGMA synchronous = FULL");
@@ -343,17 +365,21 @@ export class DaemonStore {
 
   deletionBusy(thread: string, historical = false): boolean {
     const db = this.log.db;
+    // Deletion settles a fork's unprovable seed, so neither that attempt's message nor its session marks hold it back.
+    const seed = this.forkSeed(thread);
+    const uncertainSeed = seed?.state === "uncertain";
     const projected = !historical && db.query(`
-      SELECT 1 FROM items WHERE thread = ? AND (
+      SELECT 1 FROM items WHERE thread = ? AND item IS NOT ? AND (
         (kind IN ('run', 'user_message', 'approval_request', 'question', 'plan_review', 'secret_request')
           AND status IN ('pending', 'running', 'waiting')) OR
         (kind = 'user_message' AND json_extract(body, '$.data.dispatch.state') IN ('dispatching', 'unknown'))
       ) LIMIT 1
-    `).get(thread);
+    `).get(thread, uncertainSeed ? seed.item : null);
     const scratch = this.scratchRemoval(thread);
-    return !!(projected || scratch && scratch.phase !== "removed" ||
-      this.preparedThread(thread) || this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
-      db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
+    // A submitted turn that is not proven finished: purging its thread would drop the proof it waits for (§5.7).
+    return !!(projected || this.submissions.open({ thread }).length || scratch && scratch.phase !== "removed" ||
+      this.preparedThread(thread) || !uncertainSeed && this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
+      !uncertainSeed && db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
       db.query("SELECT 1 FROM command_progress WHERE thread = ? AND json_extract(progress, '$.kind') IN ('handoff','pr_checkout','scratch_remove') LIMIT 1").get(thread));
   }
 
@@ -573,9 +599,52 @@ export class DaemonStore {
     }
   }
 
+  // ── thread fork ────────────────────────────────────────────────────────────
+
+  /** The fork's unsettled first-turn excerpt. Its table exists only while this build forks threads. */
+  forkSeed(thread: string): ForkSeedRow | null {
+    if (!threadForkEnabled()) return null;
+    const row = this.log.db.query<Omit<ForkSeedRow, "combined"> & { combined: number }, [string]>(
+      "SELECT sealed, state, attempt, item, run, session, combined FROM thread_fork_seed WHERE thread = ?").get(thread);
+    return row ? { ...row, combined: row.combined !== 0 } : null;
+  }
+
+  /** Write or remove the seed row. It is guarded state: only an owned transaction may call this. */
+  setForkSeed(thread: string, seed: ForkSeedRow | null): void {
+    if (!seed) {
+      this.log.db.query("DELETE FROM thread_fork_seed WHERE thread = ?").run(thread);
+      return;
+    }
+    this.log.db.query(`INSERT INTO thread_fork_seed (thread, sealed, state, attempt, item, run, session, combined)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread) DO UPDATE SET sealed = excluded.sealed, state = excluded.state,
+      attempt = excluded.attempt, item = excluded.item, run = excluded.run, session = excluded.session, combined = excluded.combined`)
+      .run(thread, seed.sealed, seed.state, seed.attempt, seed.item, seed.run, seed.session, seed.combined ? 1 : 0);
+  }
+
+  forkIntent(thread: string): string | undefined {
+    return this.log.db.query<{ intent: string }, [string]>("SELECT intent FROM thread_fork_intent WHERE thread = ?")
+      .get(thread)?.intent;
+  }
+
+  saveForkIntent(thread: string, intent: string): void {
+    this.log.db.query("INSERT INTO thread_fork_intent VALUES (?, ?)").run(thread, intent);
+  }
+
+  /** Mark or clear one unresolved prepared fork, the state of the `thread_fork_prepared` fence. */
+  setForkPrepare(thread: string, prepared: boolean): void {
+    this.log.db.query(prepared
+      ? "INSERT OR IGNORE INTO thread_fork_prepare (thread) VALUES (?)"
+      : "DELETE FROM thread_fork_prepare WHERE thread = ?").run(thread);
+  }
+
   setRuntimeRoute(thread: string, runtime: string, model: string | null, native: string | null): void {
     this.log.db.query("UPDATE thread_state SET runtime = ?, model = ?, native_thread = ? WHERE thread = ?")
       .run(runtime, model, native, thread);
+  }
+
+  /** Turns submitted for subtask attempts that are not proven finished. Writes need `atomic` or `durable`. */
+  get submissions(): Submissions {
+    return new Submissions(this.log.db);
   }
 
   limitRuntime(thread: string): LimitRuntimeState | null {

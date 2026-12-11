@@ -1,12 +1,14 @@
 // The composer (Desktop-Thread.dc.html, canvas v25): a bordered box with optional chips (reply
 // target, quoted snapshots), the input and a toolbar; a quiet meta row below it.
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
+import { CarryOnChip } from "./PausedActions";
 import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { switchProfile } from "../data/native-profiles";
+import { DEFAULT_RUNTIME } from "../data/runtime-registry";
 import type { ProfileId } from "@bosun/protocol";
 import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
@@ -24,6 +26,7 @@ import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
 import { AdoptionNotice, ProfileChip } from "./ProfileChip";
+import { chipOf, WorkspaceChip } from "./WorkspaceChip";
 import { compositionTracker } from "./ime";
 
 /** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
@@ -393,7 +396,7 @@ export function Composer(props: {
   // The thread's model, effort, next-turn settings and whether its runtime can be switched come from the rules the phone's composer shares
   // (`threadPicker`, one gate for both hosts); the switch itself is the store's `switchRuntime`.
   const picker = () => threadPicker({
-    machine: machine(), location: location() ?? { runtime: "Claude Code" }, settings: s.threadSettings(),
+    machine: machine(), location: location() ?? { runtime: DEFAULT_RUNTIME }, settings: s.threadSettings(),
     running: s.generating(), canChange: s.canChangeSettings(), canSwitchRuntime: s.canSwitchRuntime(), switchBusy: s.runtimeSwitchBusy(), switchPending: s.runtimeSwitchPending(),
     thread: s.summary()?.title ?? "这个线程",
     discoveryPending: s.discoveryPending(),
@@ -412,6 +415,7 @@ export function Composer(props: {
       {/* The usage strip (#116 A1–A4) sits on the box's top edge, one per thread. */}
       <View>
       <LimitStrip store={s} />
+      <CarryOnChip store={s} />
       <View ref={(v) => { cardRef = v; measured(props.secondary ? "split-composer-card" : "composer-card")(v); }}
         onLayout={({ bounds }) => cardWidth.set(bounds.size.width)}
         testID="composer-card" class="rounded-2xl border border-border bg-surface shadow-xs" classList={{ "rounded-t-none": !!s.limits.strip() }}>
@@ -561,15 +565,23 @@ export function Composer(props: {
         <If when={settings().device.showExecutionLocation ? location() : null}>
           {(l) => (
             <>
-              <View testID="composer-project" class="min-w-0 max-w-full shrink flex-row items-center gap-1.5" tooltip={l().path || undefined}>
-                <View class="shrink-0"><Icon name="folder" size={13} color={ink.description} /></View>
-                <Text class="min-w-0 shrink truncate text-xs text-description">{l().project}</Text>
-              </View>
-              <If when={l().branch}>
-                <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
-                  <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
-                  <Text class="min-w-0 shrink text-xs text-description">{l().branch}</Text>
+              <If when={chipOf(s, s.summary())?.kind !== "scratch"}>
+                <View testID="composer-project" class="min-w-0 max-w-full shrink flex-row items-center gap-1.5" tooltip={l().path || undefined}>
+                  <View class="shrink-0"><Icon name="folder" size={13} color={ink.description} /></View>
+                  <Text class="min-w-0 shrink truncate text-xs text-description">{l().project}</Text>
                 </View>
+              </If>
+              {/* Where the thread works: its worktree, the checkout or a scratch directory, with state and actions. A thread
+                  whose directory is not known keeps the plain branch label. */}
+              <If when={!!chipOf(s, s.summary())} else={
+                <If when={l().branch}>
+                  <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
+                    <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
+                    <Text class="min-w-0 shrink text-xs text-description">{l().branch}</Text>
+                  </View>
+                </If>
+              }>
+                <WorkspaceChip store={s} />
               </If>
             </>
           )}

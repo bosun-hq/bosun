@@ -1,6 +1,7 @@
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource, type WorkStatus } from "@bosun/protocol";
-import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
+import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
+import { runtimeByLabel } from "./data/runtime-registry";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
@@ -32,7 +33,9 @@ import type { ApprovalOptions, NewThread, PlanApprovalMode, ProjectThreadResult,
 import { CommandNotSubmittedError, CommandOutcomeError } from "./commands/client";
 import { composerSendNotice } from "./commands/send-errors";
 import type { ApprovalScope } from "./data/permissions";
-import { initialChatSettings, manageChatSettings, type ChatSettingsRepository, type SavedModelChoices } from "./data/chatSettings";
+import { initialChatSettings, manageChatSettings, type ChatSettingsRepository, type SavedModelChoices, type UnavailableContinuations } from "./data/chatSettings";
+import { rememberBase, type RememberedBases } from "./data/attach-workspace";
+import { createProjectListings, type ProjectListings } from "./ui/projectListings";
 import { createComposerDrafts } from "./data/composer-drafts";
 import type { AnswerPrepared, MessagePrepared } from "./data/composer-draft-journal";
 import { createSplit } from "./data/split";
@@ -50,6 +53,9 @@ import { matchesTimelineItem, windowLabel } from "./data/limits";
 import { isWaitingDecision, latchSubagents, parentTimelineItems } from "./data/subagent";
 import { subagentGrouper } from "./data/subagentGroup";
 import { warningGrouper } from "./data/warning-group";
+import { consentSheet } from "./data/native-profiles";
+import { defaultWorkspaceChoice, workspaceField, workspaceOptions } from "./data/new-thread-workspace";
+import { FORK_COPY, forkableMessages, forkedFromTitle, forkModes, forkRefusal, forkSettleRefusal, type ForkKind, type ForkPreview } from "./data/thread-fork";
 import { dedupeApprovals, workGrouper } from "./data/work-groups";
 import { turnFooters } from "./data/turn-footer";
 import { liveRuns as liveRunsOf, type LiveRuns, NO_LIVE_RUNS, sameLiveRuns } from "./data/tool-run";
@@ -77,6 +83,7 @@ import { serverDiscovery as classifyServers, type DevelopmentPortTarget, type Ve
 import type { Editors } from "./editors";
 import { type DataSource, StaleRunError } from "./data/source";
 import { createLimitStore } from "./limitStore";
+import { createPausedStore } from "./store-paused";
 import { createIncomingTaskStore } from "./incomingTaskStore";
 import { canMergePullRequest, samePullRequest } from "./data/types";
 import type { Project } from "./data/projects";
@@ -86,7 +93,9 @@ import { advertisesScratch, scratchGroupKey, scratchRefusal } from "./projects/s
 import { progressView, subtaskItem, type RunProgress } from "./data/progress";
 import { lastProgressAt } from "./data/quiet-run";
 import { withPullRequests } from "./data/pull-requests";
-import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, openNewTerminalTab, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { rememberWorkspace, workspaceMemoryKey, type NewThreadWorkspaceChoice, type RememberedWorkspaces } from "./data/new-thread-workspace";
+import { sharingIndex, type SharingIndex } from "./data/workspace-sharing";
 import { importedAt, isImported, resolveImportedResume, type ContinueMethod, type ContinueResult } from "./data/t3";
 import type {
   ApprovalDecision,
@@ -318,6 +327,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   repository = source.chatSettings, attachmentExporter = directory?.attachmentExporter) {
   const preferences = directory?.preferences ?? createPreferences(repository);
   const modelChoices = directory?.modelChoices ?? createModelChoices(repository);
+  const workspaceChoices = directory?.workspaceChoices ?? createWorkspaceChoices(repository);
+  const projectListings = directory?.projectListings ?? createProjectListings(() => source.commandActions);
+  const baseChoices = directory?.baseChoices ?? createBaseChoices(repository);
+  const unavailableContinuations = directory?.unavailableContinuations ?? createContinueUnavailable(repository);
+  const newThreadRequest = directory?.newThreadRequest ?? signal<{ machineId: string; projectId: string; attach: boolean } | null>(null);
   const connection = signal<ConnectionState>(source.connection());
   const metadataRecovery = signal<ReadonlySet<ThreadId>>(new Set());
   const machines = directory?.machines ?? signal<Machine[]>([]);
@@ -438,6 +452,25 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const diffReview = signal<DiffReviewSource | null>(null);
   const previewSources = signal<PreviewSource[]>([]);
   const terminals = new Map<ThreadId, TerminalTabs>();
+  /** §3.3: threads whose writer last refused a file read or a terminal because it could not reach their directory. */
+  const refusedAccess = signal<ReadonlySet<ThreadId>>(new Set<ThreadId>());
+  /** Refused sends, by receipt, that a later served read or terminal has answered: they no longer mark the worktree. */
+  const answeredRefusals = signal<ReadonlySet<string>>(new Set<string>());
+  const accessRefusals = () => (activeDraft()?.recoveryIds() ?? [])
+    .filter((receipt) => ["unavailable", "not_readable"].includes(activeDraft()!.refusal(receipt) ?? ""));
+  const noteAccess = (thread: ThreadId, refused: boolean) => {
+    if (!refused && thread === selectedId()) {
+      const answered = accessRefusals();
+      if (answered.length) answeredRefusals.update((all) => new Set([...all, ...answered]));
+    }
+    refusedAccess.update((all) => {
+      if (all.has(thread) === refused) return all;
+      const next = new Set(all);
+      if (refused) next.add(thread); else next.delete(thread);
+      return next;
+    });
+  };
+  const unwatchAccess = source.watchWorktreeAccess?.(noteAccess);
   const terminalLimiters = new Map<string, TerminalRateLimiter>();
   const referencePending = signal(false);
   const referencePreview = signal<ReferencePreview | null>(null);
@@ -1036,6 +1069,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   });
   const readOnlyChild = computed(() => readOnlyChildOf(source, summary()));
   const readOnly = computed(() => threadReadOnly(source, summary()));
+  /** Reassign, give-up and the two actions at a pause (§8.8, §8.1b, §5.7). */
+  const paused = createPausedStore({
+    source, threads, summary, selectedId, machines, connection, readOnly, imported: thread => isImported(thread),
+    projects: () => registeredProjects(),
+    pause: thread => limits.snapshot().threads[thread] ?? null,
+    queuedCount: () => queued().length,
+    working: () => working(),
+    send: async (_thread, text) => send(text, false),
+  });
   /** Approval and plan decisions in a delegated child use the child's own signed, once-only request. */
   const approvalReadOnly = computed(() => approvalReadOnlyOf(source, summary()));
   /** §8.3 also allows a signed answer to the child's exact question. The composer stays read-only. */
@@ -1169,6 +1211,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     terminalLimiters.set(machineId, limiter);
     const created = createTerminalTabs({
       threadId: thread.id, transport, machine: () => machine(machineId) ?? undefined, connection, limiter,
+      onWorktreeAccess: (refused) => noteAccess(thread.id, refused),
     });
     terminals.set(thread.id, created);
     return created;
@@ -1182,6 +1225,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return topLevelThreads(q ? rows.filter((t) => (includeArchived() || !t.archived) && t.title.toLowerCase().includes(q)) : rows.filter((t) => !t.archived));
   });
   /** Archived threads leave the project tree and wait in the sidebar's 已归档 section, newest first. */
+  const workspaceSharing = directory?.workspaceSharing ?? computed(() => sharingIndex(threads()));
   const archivedThreads = computed(() => threads().filter((t) => t.archived && !t.relationshipHeader?.codexChild)
     .sort((a, b) => sortTime(b) - sortTime(a)));
   const archivedOpen = signal(false);
@@ -2384,7 +2428,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const result = await source.continueImportedThread(id, method);
       if (!result.ok) {
         continueErrors.update((errors) => ({ ...errors, [id]: { method, reason: result.reason, definitive: true } }));
+        // §11.5: unavailable from the context handoff too is a lasting state for this history on this device.
+        const machine = thread.imported.data.machine;
+        if (method === "context" && result.reason === "session-unavailable" && machine) unavailableContinuations.set(id, machine);
       } else {
+        unavailableContinuations.clear(id);
         continueErrors.update(({ [id]: _, ...others }) => others);
         if (view() === "thread" && selectedId() === id) await open(result.threadId);
       }
@@ -2710,7 +2758,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Only Claude Code supports immediate mid-turn permission mode switching via SDK `query.setPermissionMode`. */
   const supportsMidTurnModeSwitch = () => {
     const location = summary()?.location;
-    return !!location && runtimeId(location.runtime) === "claude";
+    return !!location && !!runtimeByLabel(location.runtime)?.midTurnModeSwitch;
   };
   const sendMode = async (id: string, request: ModeRequest, machine: string, strict = false): Promise<PermissionMode | undefined> => {
     patchRequest(id, request, { state: "sending" });
@@ -2800,8 +2848,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     // A runtime that runs only under a profile is switched to only with the profile the person consented to on the switch
     // confirmation; the source checks it against the writer's inventory again before signing.
     const profileArgs: [ProfileId?] = profile === undefined ? [] : [profile];
-    await source.switchThreadRuntime(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime),
-      { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) }, ...profileArgs);
+    const pause = paused.openPause();
+    const settings = { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) };
+    // At a usage pause the switch names it, and ends it (§10.3).
+    if (pause?.thread === id) {
+      await source.pausedActions!.switchAtPause(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime), pause.pauseId,
+        settings, ...profileArgs);
+    } else {
+      await source.switchThreadRuntime(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime), settings, ...profileArgs);
+    }
     if (ledger.metadata(id, "summary")?.writerSettings?.record !== writerRecord) return;
     legacySettings.update(all => {
       if (!(id in all)) return all;
@@ -2815,6 +2870,143 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   // ── Execution profile of the open thread (§§3.3, 5.9) ────────────────────────────────────────────────────────────
   /** The explainer of the open thread's profile chip or marker, and the adoption confirmation it leads to: one per window, for
    * the thread it was opened on, with the header state it showed. Opening another thread closes it. */
+  // ── thread fork (docs/protocol.md, Thread fork) ───────────────────────────
+  /** The writer that would fork this thread: only an owned, writable thread that is not imported, a child or a scratch
+   * one, whose writer advertises `threadFork: true` and is reachable. */
+  const forkWriter = (thread: ThreadSummary | null | undefined): Machine | undefined => {
+    if (!thread || !source.threadFork || source.readOnly || thread.writerRevoked || isImported(thread) || thread.parentThreadId ||
+        thread.relationshipHeader?.codexChild || thread.location.scratch || connection() !== "connected") return;
+    const writer = machine(thread.location.machineId);
+    return writer?.threadFork === true && (writer.online || writer.presenceUnknown === true) ? writer : undefined;
+  };
+  const noForks: ReadonlyMap<string, ForkKind> = new Map();
+  const forkables = computed(() => forkWriter(summary()) && loadedId() === selectedId() && !readOnly()
+    ? forkableMessages(items(), activeRun()) : noForks);
+  /** Whether a message offers 从这里分叉, and also 从这里重新开始. */
+  const forkKind = (itemId: string): ForkKind | undefined => forkables().get(itemId);
+  type ForkSheetState = {
+    source: ThreadId; item: string; restart: boolean; preview: ForkPreview | null; mode: PermissionMode;
+    workspace: "shared" | "worktree"; archive: boolean; busy: boolean; error?: string; descriptor?: { thread: string; nonce: string };
+    /** The dirty-checkout rule chose the new worktree, and the person has not chosen since. */
+    dirtyDefault: boolean;
+  };
+  const forkSheet = signal<ForkSheetState | null>(null);
+  /** What a fork's draft could not carry, by the fork's id, until its first message is sent. */
+  const forkReattach = signal<ReadonlyMap<ThreadId, readonly string[]>>(new Map());
+  const forkThreadOf = (id: ThreadId) => threads().find((t) => t.id === id) ?? (summary()?.id === id ? summary() ?? undefined : undefined);
+  const forkProject = (thread: ThreadSummary) =>
+    registeredProjects().find((p) => p.machineId === thread.location.machineId && p.id === thread.location.projectId);
+  /** A fork runs in a project's checkout or a new worktree, never in a scratch directory. */
+  const forkCaps = (writer: Machine | undefined) => ({ worktree: writer?.worktreeWorkspace === true, scratch: false });
+  const updateFork = (patch: Partial<ForkSheetState>) => forkSheet.update((sheet) => sheet && { ...sheet, ...patch });
+  /** What the open fork sheet shows, from the source as it is now. */
+  const forkView = () => {
+    const sheet = forkSheet();
+    const thread = sheet && forkThreadOf(sheet.source);
+    if (!sheet || !thread) return null;
+    const writer = forkWriter(thread);
+    const runtime = runtimeId(thread.location.runtime);
+    const profile = runtimeProfile(runtime);
+    const modes = forkModes(capsOf(thread.location.machineId, thread.location.runtime),
+      profile ? "approval_required" : thread.location.permissionMode);
+    const caps = forkCaps(writer);
+    return {
+      ...sheet, title: thread.title, runtime: thread.location.runtime, modes,
+      /** Empty on a machine without worktrees: there is nothing to choose. */
+      workspaces: caps.worktree ? workspaceOptions(caps) : [],
+      dirtyDefault: sheet.dirtyDefault && sheet.workspace === "worktree",
+      consent: profile && writer ? consentSheet(profile, writer.name, { kind: "fork", thread: thread.title },
+        machineRelaysQuestions(writer, profile)) : undefined,
+      ready: !!writer && !!sheet.preview && modes.includes(sheet.mode) && !sheet.busy,
+    };
+  };
+  const openFork = async (itemId: string, restart: boolean) => {
+    const thread = summary();
+    const writer = forkWriter(thread);
+    if (!thread || !writer || !forkKind(itemId) || forkSheet()) return;
+    const profile = runtimeProfile(runtimeId(thread.location.runtime));
+    const modes = forkModes(capsOf(thread.location.machineId, thread.location.runtime),
+      profile ? "approval_required" : thread.location.permissionMode);
+    // The new-thread default: what was last created for this project here, else a worktree when the checkout is dirty.
+    const { projectId, machineId } = thread.location;
+    const chosen = defaultWorkspaceChoice(forkProject(thread), forkCaps(writer),
+      projectId ? workspaceChoices.get(machineId, projectId) : undefined);
+    const opened: ForkSheetState = { source: thread.id, item: itemId, restart, preview: null, mode: modes.at(-1) ?? "read_only",
+      workspace: chosen.choice === "worktree" ? "worktree" : "shared", dirtyDefault: chosen.reason === "dirty", archive: false, busy: false };
+    forkSheet.set(opened);
+    const preview = await source.threadFork!.preview(thread.id, itemId).catch(() => undefined);
+    const now = forkSheet();
+    if (!now || now.source !== opened.source || now.item !== itemId) return;
+    if (preview) updateFork({ preview });
+    else updateFork({ error: forkRefusal("invalid") });
+  };
+  const closeFork = () => { if (!forkSheet()?.busy) forkSheet.set(null); };
+  const confirmFork = async () => {
+    const view = forkView();
+    const thread = view && forkThreadOf(view.source);
+    if (!view || !thread || !view.ready || !view.preview) return;
+    const preview = view.preview;
+    const profile = runtimeProfile(runtimeId(thread.location.runtime));
+    updateFork({ busy: true });
+    forkSheet.update((sheet) => sheet && { ...sheet, error: "" });
+    const outcome = await source.threadFork!.fork(view.source, {
+      item: view.item, expectedRuntimeEpoch: thread.runtimeEpoch ?? 0, mode: view.mode, ...(profile && { profile }),
+      ...workspaceField(view.workspace, forkCaps(forkWriter(thread))),
+    }, view.descriptor).catch(() => ({ ok: false as const, reason: "failed", descriptor: view.descriptor }));
+    if (disposed) return;
+    if (!outcome.ok) {
+      updateFork({ busy: false, ...(outcome.descriptor && { descriptor: outcome.descriptor }),
+        error: outcome.reason === "unconfirmed" ? "还没有收到确认；再试一次会接着同一个请求。" : forkRefusal(outcome.reason) });
+      return;
+    }
+    const { projectId, machineId } = thread.location;
+    if (view.workspaces.length && projectId) workspaceChoices.remember(machineId, projectId, view.workspace);
+    forkSheet.set(null);
+    const created = outcome.threadId;
+    if (preview.reattach.length) forkReattach.update((all) => new Map(all).set(created, preview.reattach));
+    // The fork is shown as made before, and whatever happens to, the archive step.
+    await open(created);
+    if (selectedId() === created && preview.draft && !draft().trim()) {
+      draft.set(preview.draft);
+      if (preferences.state().value.account.syncDrafts) {
+        void source.publishDraft?.(created, { text: preview.draft, refs: [], attachments: [] }).catch(() => {});
+      }
+    }
+    if (view.restart && view.archive && !forkThreadOf(view.source)?.archived && !await setArchived(view.source, true)) {
+      setFailure(view.source, FORK_COPY.archiveFailed);
+    }
+  };
+  /** The source of the open thread, from its own verified header; ignored when the source here has another writer. */
+  const forkOrigin = computed(() => {
+    const thread = summary();
+    const origin = thread?.forkedFrom;
+    if (!thread || !origin) return;
+    const from = threads().find((t) => t.id === origin.sourceThread);
+    return from && from.location.machineId !== thread.location.machineId ? undefined : origin;
+  });
+  const forkHeader = () => {
+    const origin = forkOrigin();
+    if (!origin) return;
+    const from = threads().find((t) => t.id === origin.sourceThread);
+    return {
+      title: forkedFromTitle(from?.title ?? "另一线程"),
+      chip: origin.seed === "none" ? FORK_COPY.blankChip : FORK_COPY.excerptChip,
+      ...(from && { open: () => void open(origin.sourceThread, false, origin.anchor) }),
+    };
+  };
+  /** Attempts of the open thread that have a settlement notice: their uncertain card has no choice left. */
+  const forkSettled = computed(() => new Set(items().flatMap((item) =>
+    item.kind === "notice" && item.fork?.code === "fork_seed_settled" ? [item.fork.attempt] : [])));
+  const forkSettling = signal<{ attempt: string; busy: boolean; error?: string } | null>(null);
+  const canSettleFork = () => !!forkWriter(summary()) && !readOnly();
+  const settleFork = async (item: string, attempt: string, choice: "resend" | "without") => {
+    const thread = selectedId();
+    if (!thread || !canSettleFork() || forkSettling()?.busy) return;
+    forkSettling.set({ attempt, busy: true });
+    const outcome = await source.threadFork!.settle(thread, item, attempt, choice).catch(() => ({ ok: false as const, reason: "failed" }));
+    if (!disposed) forkSettling.set(outcome.ok ? null : { attempt, busy: false, error: forkSettleRefusal(outcome.reason) });
+  };
+
   const profileExplainer = signal<{ thread: ThreadId; writer: MachineId; step: "explain" | "adopt"; epoch: number; runtime: string; recorded: boolean } | null>(null);
   effect(() => {
     const open = profileExplainer();
@@ -2839,7 +3031,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const profileExplainerView = () => {
     const profile = threadProfile();
     if (!profile) return undefined;
-    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile() });
+    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile(),
+      relaysQuestions: profile.kind === "valid" && machineRelaysQuestions(profileMachine() ?? undefined, profile.profile) });
   };
   const openProfileExplainer = () => {
     const id = selectedId();
@@ -2870,7 +3063,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const id = summary()!.location.machineId;
     return { kind: "ready", confirmation: adoptionConfirmation({
       thread: summary()!.title, machine: machineLabel(id), runtime: runtimeLabel(open.runtime), recorded: open.recorded,
-      queued: queued().length,
+      queued: queued().length, relaysQuestions: machineRelaysQuestions(profileMachine() ?? undefined, offer.profile),
     }) };
   };
   /** Signs the adoption the person confirmed: re-checked against the thread's current verified state, a new command id each press. */
@@ -3955,6 +4148,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       disposed = true;
       if (!directory) composerDrafts?.dispose();
       unwatchServers?.();
+      unwatchAccess?.();
       limits.dispose();
       unsubscribeStorage?.();
       unsubscribePreviewCache();
@@ -3987,6 +4181,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     chatSettingsOpen,
     preferences,
     modelChoices,
+    workspaceChoices,
+    projectListings,
+    baseChoices,
+    /** Which unarchived threads work in each directory (data/workspace-sharing), once per thread list. */
+    workspaceSharing,
     replyCompletion,
     lastSendAt: () => sentAt,
     status,
@@ -4015,6 +4214,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     runSubtaskControl,
     limitCancel,
     limitCancelRefusal,
+    paused,
     subtaskRetry: subtaskRetryFor,
     subtaskRetryPress,
     taskRetryRequest,
@@ -4062,6 +4262,20 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     questionReadOnly,
     resumeBinding,
     continueImported,
+    /** The imported history this device could not continue by either method (§11.5). */
+    continueUnavailable: () => unavailableContinuations.get(selectedId() ?? ""),
+    unavailableContinuations,
+    /** 新建线程 for a given project (a missing worktree, history that cannot continue): the new-thread page picks it. */
+    startThreadIn(machineId: string, projectId: string, attach = false) {
+      newThreadRequest.set({ machineId, projectId, attach });
+      view.set("new");
+    },
+    newThreadRequest,
+    /** 重试: a fresh attempt, native where the header binds a session. The state clears when one is accepted. */
+    retryContinue: () => {
+      const binding = resumeBinding();
+      return continueImported(binding && !("reason" in binding) ? "native" : "context");
+    },
     continueBusy: () => continuing().has(selectedId() ?? ""),
     continueError: () => continueErrors()[selectedId() ?? ""],
     lowLimit,
@@ -4116,6 +4330,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     },
     screen,
     selectedId,
+    /** Threads viewed on this client, most recent first. */
+    recentThreads: (): ThreadId[] => history.slice().reverse(),
     loadedId,
     summary,
     runLabelOf,
@@ -4142,6 +4358,20 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     quietRunSince,
     queued,
     details,
+    forkKind,
+    forkSheet,
+    forkView,
+    openFork,
+    updateFork,
+    closeFork,
+    confirmFork,
+    forkReattach,
+    forkOrigin,
+    forkHeader,
+    forkSettled,
+    forkSettling,
+    canSettleFork,
+    settleFork,
     serverTarget,
     serverSnapshot,
     serverDiscovery,
@@ -4246,6 +4476,19 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         }
       });
     },
+    /** The sign-in and update sheets' shortcut: that thread, with a new tab in its bottom terminal. Nothing is typed into it. */
+    openSignInTerminal: (id: ThreadId) => {
+      // Counted before the thread opens: a terminal view that mounts on the way opens a thread's first terminal itself.
+      const before = terminals.get(resolveThread(id))?.getSnapshot().tabs.length ?? 0;
+      void open(id);
+      const tabs = terminal();
+      if (!tabs || !terminalEntry()) return;
+      openNewTerminalTab(tabs, () => batch(() => {
+        split.restoreMain();
+        split.close("terminal");
+        setTerminalOpen(true);
+      }), before);
+    },
     closeTerminal: () => batch(() => {
       setTerminalOpen(false);
       split.close("terminal");
@@ -4312,6 +4555,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       return reason ? composerSendNotice(new ProtocolError(reason, "Message refused"), false) ?? "机器拒绝了这条消息。" : null;
     },
     unresolvedDraftChips: (receipt: string) => activeDraft()?.chips(receipt) ?? [],
+    /** §3.3: the open attached thread's writer last refused a send, a file read or a terminal because it cannot reach the
+     * worktree; trying again may work. */
+    unreachableWorktree: (thread: string) => thread === selectedId() && summary()?.attachment?.state === "attached" &&
+      (refusedAccess().has(thread) || accessRefusals().some((receipt) => !answeredRefusals().has(receipt))),
     canRetryUnresolvedDraft: (receipt: string) => !!source.retryComposerSend && !!activeDraft()?.canRetry(receipt) &&
       (!readOnly() || (!!activeDraft()?.nativeAnswer(receipt) && !questionReadOnly())),
     async retryUnresolvedDraft(receipt: string) {
@@ -4319,6 +4566,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const entry = activeDraft();
       if (!thread || !entry || !source.retryComposerSend ||
         (readOnly() && (!entry.nativeAnswer(receipt) || questionReadOnly()))) return;
+      // Sent again, it may be refused again.
+      answeredRefusals.update((all) => new Set([...all].filter((answered) => answered !== receipt)));
       try {
         await entry.retry(receipt, () => source.retryComposerSend!(thread, receipt));
         if (selectedId() === thread) heldNotice.set(null);
@@ -4502,6 +4751,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           await source.commandActions.answer(id, itemId, payload);
         } else await source.answerQuestion?.(id, itemId, answer);
       }, (i) => i.kind === "question" && i.state === "waiting", questionReadOnly),
+    /** Whether 不回答 can be sent: a decline is a signed command, so only a source with command actions has it. */
+    canDeclineQuestion: () => !!source.commandActions?.declineQuestion,
+    /** False when nothing was signed: the thread is not ready, or the card no longer offers a decline. */
+    declineQuestion: async (itemId: string) => {
+      let sent = false;
+      await withCard(itemId, async (id) => { sent = true; await source.commandActions?.declineQuestion?.(id, itemId); },
+        (i) => i.kind === "question" && i.state === "waiting" && !!i.declinable, questionReadOnly);
+      return sent;
+    },
     reviewPlan: async (itemId: string, decision: { start: true; mode: Mode } | { start: false; feedback: string },
       expectedBinding?: { request: string; bind: string }) => {
       let sent = false;
@@ -4962,6 +5220,69 @@ function createModelChoices(repository?: ChatSettingsRepository) {
   };
 }
 
+/** The workspace of the last thread created per project (device setting `newThreadWorkspace`). Written when a thread is
+ * created, never on a toggle; read for the new-thread default. */
+function createWorkspaceChoices(repository?: ChatSettingsRepository) {
+  const saved = signal<RememberedWorkspaces>({});
+  const loaded = Promise.resolve().then(() => repository?.readWorkspaceChoices()).then(read => {
+    // A choice made before the read finished is newer than the stored one.
+    if (read) saved.update(now => Object.entries(now).reduce((all, [key, choice]) => rememberWorkspace(all, key, choice), read));
+  }, () => {});
+  let writes = loaded;
+  return {
+    get: (machineId: string, projectId: string): NewThreadWorkspaceChoice | undefined => saved()[workspaceMemoryKey(machineId, projectId)],
+    all: () => saved(),
+    loaded,
+    settled: () => writes,
+    remember(machineId: string, projectId: string, choice: NewThreadWorkspaceChoice) {
+      saved.update(now => rememberWorkspace(now, workspaceMemoryKey(machineId, projectId), choice));
+      if (repository) writes = writes.then(() => repository.writeWorkspaceChoices(saved())).catch(() => {});
+    },
+  };
+}
+
+/** The base of the last new worktree per project (device setting `newThreadBase`); the default forgets it. */
+function createBaseChoices(repository?: ChatSettingsRepository) {
+  const saved = signal<RememberedBases>({});
+  const loaded = Promise.resolve().then(() => repository?.readBaseChoices()).then(read => {
+    if (read) saved.update(now => ({ ...read, ...now }));
+  }, () => {});
+  let writes = loaded;
+  return {
+    get: (machineId: string, projectId: string): string | undefined => saved()[workspaceMemoryKey(machineId, projectId)],
+    loaded,
+    settled: () => writes,
+    remember(machineId: string, projectId: string, base: string | null) {
+      saved.update(now => rememberBase(now, workspaceMemoryKey(machineId, projectId), base));
+      if (repository) writes = writes.then(() => repository.writeBaseChoices(saved())).catch(() => {});
+    },
+  };
+}
+
+/** Imported histories that neither method could continue, kept on this device until one is accepted (§11.5). */
+function createContinueUnavailable(repository?: ChatSettingsRepository) {
+  const saved = signal<UnavailableContinuations>({});
+  const loaded = Promise.resolve().then(() => repository?.readContinueUnavailable()).then(read => {
+    if (read) saved.update(now => ({ ...read, ...now }));
+  }, () => {});
+  let writes = loaded;
+  const write = () => { if (repository) writes = writes.then(() => repository.writeContinueUnavailable(saved())).catch(() => {}); };
+  return {
+    get: (thread: string) => saved()[thread],
+    loaded,
+    settled: () => writes,
+    set(thread: string, machine: string) {
+      saved.update(now => ({ ...now, [thread]: { machine, at: Date.now() } }));
+      write();
+    },
+    clear(thread: string) {
+      if (!untracked(saved)[thread]) return;
+      saved.update(({ [thread]: _, ...others }) => others);
+      write();
+    },
+  };
+}
+
 type StoreDirectory = {
   attachmentExporter?: AttachmentExporter | undefined;
   machines: Signal<Machine[]>;
@@ -4972,6 +5293,12 @@ type StoreDirectory = {
   chatSettingsOpen: Signal<boolean>;
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
+  workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;
+  projectListings?: ProjectListings;
+  baseChoices?: ReturnType<typeof createBaseChoices>;
+  unavailableContinuations?: ReturnType<typeof createContinueUnavailable>;
+  newThreadRequest?: Signal<{ machineId: string; projectId: string; attach: boolean } | null>;
+  workspaceSharing?: () => SharingIndex;
   showUsageLimits?: () => void;
 };
 

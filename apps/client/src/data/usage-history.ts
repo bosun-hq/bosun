@@ -4,6 +4,7 @@ import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine } from "./types";
 import { hourKey, lastHours, rangeLength, type UsageFilter, type UsageRange } from "./usageModel";
+import { runtimeByLabel } from "./runtime-registry";
 
 export function usageAccounts(machines: readonly Machine[], filter: UsageFilter): string[] {
   const ids = machines.filter(machine => !filter.machineId || machine.id === filter.machineId)
@@ -35,7 +36,7 @@ function modelBucket(day: string, runtime: UsageRuntime, account: string | null)
 export function usageHistory(
   machines: readonly Machine[], filter: UsageFilter, now: number, range?: UsageRange,
 ): LiveUsageHistory | null {
-  if (filter.runtime === "DSH") return null;
+  if (runtimeByLabel(filter.runtime)?.usage.noHistory) return null;
   const scoped = machines.filter(machine => !filter.machineId || machine.id === filter.machineId);
   const reports = scoped.flatMap(machine => {
     const history = machine.usage?.history;

@@ -9,7 +9,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs"; // no Bun-native te
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  accountKey, addEntry, buildCommand, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceEntry, type DeviceIdentity, DeviceList,
+  type AccountKeys, accountKey, addEntry, buildCommand, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceEntry, type DeviceIdentity, DeviceList,
   deviceSigner, entryHash, genesisEntry, joinRequest, keyActiveEntry, Keyring, type KeyMaterial, openCommand, openGrant, openThreadFrame, openThreadRecord, parseCommandEnvelope,
   threadIdOf,
 } from "@bosun/identity";
@@ -284,7 +284,7 @@ export interface Fixture {
   /** Registered project `prj_test` → the fixture directory. */
   project: Project;
   /** Start a bosund on the fixture's state.db (call again after `stop` to restart it). */
-  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"]; nativeProfiles?: BosundOptions["nativeProfiles"]; taskOrchestration?: BosundOptions["taskOrchestration"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
+  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; runtimeUpdates?: BosundOptions["runtimeUpdates"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"]; nativeProfiles?: BosundOptions["nativeProfiles"]; taskOrchestration?: BosundOptions["taskOrchestration"]; processProof?: BosundOptions["processProof"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
   /** A thread id committing to the machine (§11.3) and the nonce it commits with. */
   newThread(): { thread: string; nonce: string };
   /** `thread_create` on `prj_test`, then wait for the key grant and subscribe. Returns the thread id. */
@@ -307,8 +307,16 @@ export function fixtureStore(home: string): DaemonStore {
 
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
-export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame }: {
+export interface FixtureIdentities { account: AccountKeys; client: DeviceIdentity; machine: DeviceIdentity; peer: DeviceIdentity }
+
+export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame, secondClient, loopback, identities, hostname, onListen }: {
+  secondClient?: boolean;
+  loopback?: boolean;
   deletionFixture?: true; observeFrame?: RelayOptions["observeFrame"];
+  /** Fixed identities, so that a daemon on another machine can derive the same account and device keys. */
+  identities?: FixtureIdentities;
+  /** The relay's listen address; `onListen` makes it reachable on this machine's loopback, where the daemons connect. */
+  hostname?: string; onListen?: (port: number) => Promise<() => Promise<void>>;
   signedRelay?: boolean; activatedAccountKey?: boolean; pageSize?: number; port?: number; blobs?: Parameters<typeof startRelay>[0]["blobs"];
   metaPrune?: boolean;
   metaLimits?: Parameters<typeof startRelay>[0]["metaLimits"];
@@ -318,8 +326,9 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
   const relayDb = join(dir, "relay.db");
   const auth = testAccountAuth();
   const relayOptions = { dbPath: relayDb, ...(relayPort !== undefined && { port: relayPort }), ...(pageSize !== undefined && { pageSize }),
-    ...(deletionFixture ? { hostname: "127.0.0.1" } : signedRelay ? { accountAuth: auth.options } : { devToken: TOKEN }),
-    ...(blobs && { blobs }), ...(observeFrame && { observeFrame }),
+    ...(deletionFixture || loopback ? { hostname: "127.0.0.1" } : {}),
+    ...(deletionFixture ? {} : signedRelay ? { accountAuth: auth.options } : { devToken: TOKEN }),
+    ...(blobs && { blobs }), ...(observeFrame && { observeFrame }), ...(hostname !== undefined && { hostname }),
     ...(metaPrune !== undefined && { metaPrune }), ...(metaLimits && { metaLimits }) };
   const openRelay = (options: RelayOptions) => {
     if (!deletionFixture) return startRelay(options);
@@ -327,13 +336,16 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
     try { return { ...serveRelay(options, store, undefined, "loopback-fixture"), store }; }
     catch (error) { store.close(); throw error; }
   };
-  let relay = openRelay(relayOptions);
+  let relay: ReturnType<typeof openRelay>;
+  try { relay = openRelay(relayOptions); }
+  catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   const port = relay.port!;
-  const { keys: account } = createAccount();
-  const machine = createDevice("machine");
-  const clientKeys = createDevice("client");
+  const unlisten = await onListen?.(port);
+  const account = identities?.account ?? createAccount().keys;
+  const machine = identities?.machine ?? createDevice("machine");
+  const clientKeys = identities?.client ?? createDevice("client");
   // A second machine on the device list: it may send commands, but never client ops (not_client).
-  const peer = createDevice("machine");
+  const peer = identities?.peer ?? createDevice(secondClient ? "client" : "machine");
   const list = new DeviceList(account.account);
   const client = new TestClient(clientKeys, () => port, machine, list, signedRelay);
   const genesis = genesisEntry(account, joinRequest(clientKeys, account.account), 1);
@@ -419,6 +431,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
       const identity = new MachineIdentity(device, account.account, store.log.db);
       const bosund = new Bosund({
         ...(opts.limitClock && { limitClock: opts.limitClock }),
+        ...(opts.processProof && { processProof: opts.processProof }),
         home, store, identity, openAdapter: opts.openAdapter ?? fakeFactory, projects: opts.projects ?? new StaticProjectRegistry([project]),
         ...(opts.maxRecordBytes !== undefined ? { maxRecordBytes: opts.maxRecordBytes } : {}),
         ...(opts.github && { github: opts.github }),
@@ -430,6 +443,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
         ...(opts.blobFetch && { blobFetch: opts.blobFetch }),
         ...(opts.snapshotProofs && { snapshotProofs: opts.snapshotProofs }),
         ...(opts.discovery && { discovery: opts.discovery }),
+        ...(opts.runtimeUpdates && { runtimeUpdates: opts.runtimeUpdates }),
         ...(opts.developmentPorts && { developmentPorts: true }),
         ...(opts.terminalAccess && {
           terminalAccess: opts.terminalAccess,
@@ -471,6 +485,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
         try { r.store.close(); } catch {}
       }
       try { await relay.stop(); } catch {}
+      await unlisten?.();
       rmSync(dir, { recursive: true, force: true });
     },
   };

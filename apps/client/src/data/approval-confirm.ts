@@ -2,6 +2,7 @@
 // and the confirmation that guards them. Bosun exact rules remember the bound action. For a native Codex patch session grant, the confirmation names the covered files.
 // Each grant is pinned to the current request, its bind and the scopes offered.
 // Pure text and checks: the app never logs a command, a path or an argument.
+import { SESSION_PATCH_TEXT } from "./runtime-registry";
 import { BUILTIN_SERVER } from "./tool-labels";
 import type { AllowScope, ApprovalItem } from "./types";
 
@@ -163,7 +164,7 @@ export function confirmText(item: ApprovalItem, scope: DurableScope): string | u
     return item.tool ? `将记住：信任 ${item.tool.server} 的所有只读工具 · 范围：${SCOPE_LABEL[scope]}` : undefined;
   }
   if (scope === "session" && item.codexSessionFiles?.length) {
-    return `本会话内，Codex 可直接对 ${item.codexSessionFiles.join("、")} 应用补丁`;
+    return SESSION_PATCH_TEXT(item.codexSessionFiles);
   }
   const action = exactAction(item);
   return action ? `将记住这一个精确操作：${action} · 范围：${SCOPE_LABEL[scope]}` : undefined;

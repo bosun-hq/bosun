@@ -1,3 +1,4 @@
+import type { ForkPreview } from "./thread-fork";
 import type { PrCheckoutResult } from "@bosun/protocol";
 import type { ArtifactSourcePort } from "./artifacts";
 import type { GitHubPreviewSource } from "./github-previews";
@@ -9,6 +10,7 @@ import type { ChatSettingsRepository } from "./chatSettings";
 import type { ThreadDeleteOutcome } from "./thread-actions";
 import type { TaskCommandOutcome } from "./subtask-actions";
 import type { TaskRetryOutcome } from "./subtask-retry";
+import type { PausedActionPort } from "./paused-port";
 import type { ApprovalOptions, CommandActions } from "../commands/types";
 import type { FileMatch, FileNode, FilePreview, FileSearchMode } from "./files";
 import type { PermissionSource } from "./permissions";
@@ -69,6 +71,27 @@ export interface ComposerDraftStorage {
  * Commands resolve once the source accepted them; their effects arrive as events too, so the
  * UI has one path for local and remote changes.
  */
+export interface ThreadForkPort {
+  /** The cut the writer would make for this message, from the verified records; undefined when it cannot be forked. */
+  preview(threadId: ThreadId, itemId: string): Promise<ForkPreview | undefined>;
+  /** Signs `thread_fork` to the source's writer. `descriptor` repeats an earlier attempt whose answer never arrived. */
+  fork(source: ThreadId, intent: ForkRequest, descriptor?: { thread: string; nonce: string }): Promise<ForkOutcome>;
+  /** Signs `thread_fork_seed_settle` for exactly the published attempt. */
+  settle(threadId: ThreadId, item: string, attempt: string, choice: "resend" | "without"): Promise<{ ok: true } | { ok: false; reason: string }>;
+}
+
+export type ForkRequest = {
+  item: string;
+  expectedRuntimeEpoch: number;
+  mode: PermissionMode;
+  profile?: ProfileId;
+  workspace?: "worktree";
+};
+
+export type ForkOutcome =
+  | { ok: true; threadId: ThreadId }
+  | { ok: false; reason: string; descriptor?: { thread: string; nonce: string } };
+
 export interface DataSource extends ServerDiscoverySource {
   /** Signed-in account identifier, when backed by an enrolled identity (scopes encrypted preview cache wipes). */
   readonly accountId?: string | undefined;
@@ -151,6 +174,9 @@ export interface DataSource extends ServerDiscoverySource {
   /** Reads verified work-log metadata, including an in-progress reasoning preview when available. */
   workLogActivity?(threadId: ThreadId, itemId: string): Promise<WorkLogActivity | undefined>;
   searchMessages(query: string, threadId: ThreadId | null, limit: number, includeArchived?: boolean): Promise<SearchHit[]>;
+  /** §3.3: hears how each project file read ended, `refused` when the writer could not reach the thread's directory
+   * (`unavailable` or `not_readable`). Returns the unsubscribe. */
+  watchWorktreeAccess?(listener: (threadId: ThreadId, refused: boolean) => void): () => void;
   listFiles(threadId: ThreadId, signal?: AbortSignal, path?: string): Promise<FileNode[]>;
   readFile(threadId: ThreadId, path: string, signal?: AbortSignal, onProgress?: (loadedBytes: number, totalBytes?: number) => void): Promise<FilePreview | undefined>;
   /** Reads raw verified bytes of a project file via §5.6 `fs.readBlob` (never direct local filesystem access). */
@@ -218,6 +244,8 @@ export interface DataSource extends ServerDiscoverySource {
    * thread menu draws 删除线程 only for a thread whose writer machine advertises `threadDeletion: true` and only while this
    * port exists; the route checks the capability again when it is invoked. `unknown_thread` is never a success. */
   deleteThread?: ((threadId: ThreadId) => Promise<ThreadDeleteOutcome>) | undefined;
+  /** Thread fork (docs/protocol.md, Thread fork), offered only while the thread's writer advertises `threadFork: true`. */
+  threadFork?: ThreadForkPort | undefined;
   /** Whether the account service advertised `threadDelete: true` in its authenticated `welcome` (§7.1). Absent for a source
    * with no account service (a fixture), which then needs only the writer's capability. */
   accountThreadDeletion?: (() => boolean) | undefined;
@@ -234,6 +262,8 @@ export interface DataSource extends ServerDiscoverySource {
      * whose offer changed is `changed` and nothing is signed. Absent: no card draws 重试. */
     retry?(parent: ThreadId, binding: { item: string; task: string; attempt: string; action: string; mode: PermissionMode }): Promise<TaskRetryOutcome>;
   } | undefined;
+  /** The signed actions on paused work. Absent: no card or strip draws them. */
+  pausedActions?: PausedActionPort | undefined;
   setThreadSettings?(threadId: ThreadId, settings: { model?: string; effort?: string; fast?: boolean }): Promise<void>;
   /** Stops the running turn; queued messages stay queued. */
   interrupt(threadId: ThreadId, force?: boolean): Promise<void>;

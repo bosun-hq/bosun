@@ -18,6 +18,7 @@ import { ApprovalBatchBar } from "./cards/ApprovalBatchBar";
 import { ApprovalReviewBar } from "./cards/ApprovalReviewModal";
 import { pickOption, questionLocked, submitQuestion } from "./cards/QuestionCard";
 import { Composer, DraftRecovery } from "./Composer";
+import { ForkLines } from "./ForkSheet";
 import { DetailsPanel } from "./DetailsPanel";
 import { IncomingTasks } from "./IncomingTasks";
 import { PromptNav } from "./PromptNav";
@@ -35,6 +36,8 @@ import { TimelineRow } from "./Timeline";
 import { bindShortcut } from "./shortcuts";
 import { detailsHoldsEscape } from "../data/shortcuts";
 import { useWaitingFocus } from "./waitingWalk";
+import { CONTINUE_UNAVAILABLE_TEXT, CONTINUE_UNAVAILABLE_TITLE } from "../data/attach-workspace";
+import { MissingWorktreeBar } from "./AttachWorkspace";
 
 export const inspectorOpen = (store: Store) =>
   !isImported(store.summary()) && !store.diffReview() && store.split.detailsOpen();
@@ -323,6 +326,7 @@ export function ThreadView(props: { store: Store; right?: Store; splitDocked?: b
         <View testID="composer-dock" ref={measured("composer-dock")} class="pb-4 pt-1" onLayout={(e) => s.detailsCard.composerDock.set(e.bounds.size.height)}>
           <RunProgress store={s} />
           <QuietRun store={s} />
+          <ForkLines store={s} />
           <If when={s.summary()?.continuedFrom}>
             {(source) => (
               <View class="w-full max-w-[808px] flex-row items-center gap-2 self-center px-6 pb-2">
@@ -337,7 +341,10 @@ export function ThreadView(props: { store: Store; right?: Store; splitDocked?: b
           </If>
           <ApprovalReviewBar store={s} right={props.right} compact={props.splitDocked && total().width < 450} />
           <ApprovalBatchBar store={s} right={props.right} compact={props.splitDocked && total().width < 450} />
-          <Composer store={s} compact={props.splitDocked && total().width < 450} onSent={latest} covered={props.composerCovered} />
+          <If when={s.summary()?.attachment?.state === "missing"}
+            else={<Composer store={s} compact={props.splitDocked && total().width < 450} onSent={latest} covered={props.composerCovered} />}>
+            <MissingWorktreeBar store={s} />
+          </If>
         </View>
       }>
         <If when={s.unresolvedDrafts().length > 0}><DraftRecovery store={s} /></If>
@@ -363,7 +370,7 @@ const continueMessages = {
  * it was originally active, and, only while continuing it is possible, how to continue. A source
  * without a continue command, a connection or origin machine that is down, or an unusable header
  * leaves just the mark. A failed attempt says why. */
-export function ImportedHistoryBar(props: { store: Store }) {
+export function ImportedHistoryBar(props: { store: Store; onNewThread?: () => void }) {
   const s = props.store;
   const source = () => importSource(s.summary());
   const at = () => importedAt(s.summary());
@@ -384,8 +391,30 @@ export function ImportedHistoryBar(props: { store: Store }) {
     return !!reason() || last?.reason === "session-unavailable" ||
       last?.method === "context" || (last?.method === "native" && last.reason === "failed" && last.definitive === true);
   };
+  const lasting = () => s.continueUnavailable();
+  /** 新建线程 (and 关联已有工作树) in the project this history belongs to, on its machine. */
+  const startNew = (attach: boolean) => {
+    const project = s.summary()?.location.projectId;
+    const id = origin();
+    if (project && id) s.startThreadIn(id, project, attach);
+    props.onNewThread?.();
+  };
   return (
     <View testID="imported-history" class="w-full max-w-[808px] self-center gap-2 px-6 pb-4">
+      <If when={lasting()}>
+        <View testID="continue-unavailable" class="gap-1 rounded-2xl border border-hairline bg-surface px-4 py-2">
+          <Text class="text-sm font-medium text-subtitle">{CONTINUE_UNAVAILABLE_TITLE}</Text>
+          <Text class="text-xs leading-5 text-description">{CONTINUE_UNAVAILABLE_TEXT}</Text>
+          <View class="flex-row flex-wrap gap-2 pt-1">
+            <Button testID="continue-new-thread" label="新建线程" compact variant="primary" onPress={() => startNew(false)} />
+            <If when={s.machine(origin() ?? "")?.workspaceAttach}>
+              <Button testID="continue-attach" label="关联已有工作树" compact variant="secondary" onPress={() => startNew(true)} />
+            </If>
+            <Button testID="continue-retry" label="重试" compact variant="tertiary" disabled={s.continueBusy() || !available()}
+              onPress={() => void s.retryContinue()} />
+          </View>
+        </View>
+      </If>
       <View class="min-h-[52px] flex-row flex-wrap items-center gap-2 rounded-2xl border border-hairline bg-surface px-4 py-2">
         <Badge testID="import-source" text={source() ? importLabels[source()!] : "导入的历史"} tone="muted" />
         <If when={at()}>
@@ -395,7 +424,7 @@ export function ImportedHistoryBar(props: { store: Store }) {
         <If when={s.continueBusy()}>
           <Text class="text-xs text-description">正在打开会话…</Text>
         </If>
-        <If when={available() && source() !== null}>
+        <If when={available() && source() !== null && !lasting()}>
           <If when={!reason()}>
             <Button testID="resume-import" variant="primary" compact label="继续这个会话" disabled={s.continueBusy()} onPress={() => void s.continueImported("native")} />
           </If>
@@ -404,7 +433,7 @@ export function ImportedHistoryBar(props: { store: Store }) {
           </If>
         </If>
       </View>
-      <If when={error()}>
+      <If when={lasting() ? null : error()}>
         {(last) => <Text testID="resume-error" class="px-1 text-[13px] text-description">{continueMessages[last().reason]}</Text>}
       </If>
     </View>

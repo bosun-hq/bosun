@@ -4,13 +4,17 @@ import { tierCost } from "@bosun/identity/usage-pricing";
 import type { UsageDay } from "./limits";
 import type { Runtime } from "./types";
 import { compactNumber } from "../ui/charts/fish/scale";
+import { RUNTIMES, USAGE_RUNTIMES } from "./runtime-registry";
 
 export type UsageFilter = { machineId: string | null; runtime: string | null; account?: string | null };
 export type Metric = "cost" | "tokens";
 
 /** Stack order of the charts: Claude, Codex, DSH (fixed, never by rank). The colours are the theme's
  * `series-*` tokens (see `seriesColor` in the kit), never values written here. */
-export const SERIES: { runtime: Runtime }[] = [{ runtime: "Claude Code" }, { runtime: "Codex" }, { runtime: "DSH" }];
+export const SERIES: { runtime: Runtime }[] = USAGE_RUNTIMES.map(runtime => ({ runtime }));
+
+/** A zero for every runtime: the shape a bucket or a share starts from. */
+const noUsage = () => Object.fromEntries(RUNTIMES.map(runtime => [runtime.label, 0])) as Record<Runtime, number>;
 
 const keep = (f: UsageFilter) => (d: UsageDay) =>
   (!f.machineId || d.machineId === f.machineId) && (!f.runtime || d.runtime === f.runtime) &&
@@ -95,7 +99,7 @@ export type DayRow = {
 /** One row per bucket of the range (buckets without usage included), oldest first. */
 export function perDay(usage: UsageDay[], f: UsageFilter, m: Metric, days = usageDates(usage)): DayRow[] {
   const rows = new Map<string, DayRow>(
-    days.map((day) => [day, { day, label: bucketLabel(day), title: bucketTitle(day), values: { "Claude Code": 0, Codex: 0, DSH: 0, Antigravity: 0 }, total: 0, priced: {}, unpriced: {} }]),
+    days.map((day) => [day, { day, label: bucketLabel(day), title: bucketTitle(day), values: noUsage(), total: 0, priced: {}, unpriced: {} }]),
   );
   for (const d of usage.filter(keep(f))) {
     const r = rows.get(d.day);
@@ -115,7 +119,7 @@ function shares(usage: UsageDay[], f: UsageFilter, m: Metric, by: (d: UsageDay) 
   let total = 0;
   for (const d of usage.filter(keep(f))) {
     const k = by(d);
-    const s = out.get(k) ?? { key: k, label: label(k), value: 0, share: 0, parts: { "Claude Code": 0, Codex: 0, DSH: 0, Antigravity: 0 } };
+    const s = out.get(k) ?? { key: k, label: label(k), value: 0, share: 0, parts: noUsage() };
     s.value += value(d, m);
     s.parts[d.runtime] += value(d, m);
     total += value(d, m);

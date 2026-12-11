@@ -4,16 +4,19 @@
 // for the first message, so the iPhone and the desktop start a thread the same way.
 import { effect, signal, untracked } from "nsh";
 import type { NewThread } from "../../commands/types";
-import { defaultWorkspaceForProject, type NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
+import type { NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
-import { modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
-import { consentSheet, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
+import { DEFAULT_RUNTIME } from "../../data/runtime-registry";
+import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
+import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { imeComposing } from "../ime";
 import { newThreadPicker } from "../../threadPicker";
 import { threadTarget } from "../../projects/picker";
+import { advertisesScratch, SCRATCH_LABEL } from "../../projects/scratch";
+import { createWorkspaceChoice } from "../newThreadWorkspace";
 import type { Store } from "../../store";
 import { createNewThreadState } from "../NewThread";
 import type { MobileEnv } from "./env";
@@ -24,30 +27,23 @@ export function createNewThreadSession(env: MobileEnv) {
   const picker = env.picker;
   const state = createNewThreadState();
   const requestedMode = signal<PermissionMode | null>(null);
-  const workspaceOverrides = signal<Record<string, NewThreadWorkspaceChoice>>({});
+  /** 新工作树 · 主目录 · 临时对话 over the picker's choice, as on the desktop (ui/newThreadWorkspace). */
+  const workspace = createWorkspaceChoice(s, () => picker);
 
+  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
   const chosen = (): Project | null => {
     const c = picker?.choice();
-    return c?.kind === "project" ? c.project : null;
+    return c?.kind === "project" && !workspace.scratch() ? c.project : null;
   };
-  const machine = () => chosen() ? s.machine(chosen()!.machineId) : null;
-  const supportsWorktree = () => machine()?.worktreeWorkspace === true;
-  const workspaceChoice = (): NewThreadWorkspaceChoice => {
-    const project = chosen();
-    if (!project || !supportsWorktree()) return "shared";
-    return workspaceOverrides()[projectKey(project)] ?? defaultWorkspaceForProject(project, supportsWorktree());
-  };
-  const toggleWorkspace = () => {
-    const project = chosen();
-    if (!project || !supportsWorktree()) return;
-    const key = projectKey(project);
-    const next: NewThreadWorkspaceChoice = workspaceChoice() === "worktree" ? "shared" : "worktree";
-    workspaceOverrides.update((cur) => ({ ...cur, [key]: next }));
-  };
-  const showWorktreeToggle = () => !!chosen() && supportsWorktree();
+  /** The picker's project, whatever the workspace: the page's headline and the 工作区 sheet's return target. */
+  const pickedProject = (): Project | null => workspace.returnProject();
+  const machine = () => workspace.machine();
+  /** 临时对话 on a machine that still advertises scratch threads. */
+  const scratchPlaced = () => workspace.scratch() && advertisesScratch(machine());
+  const runtimes = () => chosen()?.runtimes ?? (scratchPlaced() && machine() ? installedRuntimes(machine()!) : []);
   // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
-  const catalogs = () => withProfileOffers(runtimeCatalogs(machine(), chosen()?.runtimes ?? [], s.discoveryPending()), machine())
-    .map((c) => ({ ...c, disabled: c.disabled || !chosen()?.runtimes.includes(c.runtime) }));
+  const catalogs = () => withProfileOffers(runtimeCatalogs(machine(), runtimes(), s.discoveryPending()), machine())
+    .map((c) => ({ ...c, disabled: c.disabled || !runtimes().includes(c.runtime) }));
   const remembered = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   const remember = (machineId: string, next: ModelChoice, explicitEffort?: boolean) => {
     const preference = newThreadPreference(next, remembered(machineId), explicitEffort);
@@ -55,17 +51,17 @@ export function createNewThreadSession(env: MobileEnv) {
     s.modelChoices.rememberMachine(machineId, preference);
   };
   /** What the machine can run, reconciled with what was remembered; null while no runtime is usable. */
-  const selection = () => validChoice(catalogs(), remembered(chosen()?.machineId ?? ""));
-  const choice = (): ModelChoice => selection() ?? { runtime: chosen()?.runtimes[0] ?? "Claude Code" };
+  const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  const choice = (): ModelChoice => selection() ?? { runtime: runtimes()[0] ?? DEFAULT_RUNTIME };
   /** What the model sheet reads: the same picker state as an open thread's, with every runtime of the project listed. */
   const modelPicker = () => newThreadPicker({ catalogs: catalogs(), choice: choice(), machineName: machine()?.name ?? "目标机器",
     loading: modelCatalogLoading(machine(), s.discoveryPending()) });
   const select = (next: ModelChoice, explicitEffort?: boolean) => {
-    const id = chosen()?.machineId;
+    const id = machine()?.id;
     if (id) remember(id, next, explicitEffort);
   };
 
-  const caps = () => s.permissionCaps(chosen()?.machineId ?? "", choice().runtime);
+  const caps = () => s.permissionCaps(machine()?.id ?? "", choice().runtime);
   const modes = () => startModes(caps());
   /** The mode the thread starts in; null when the machine advertises none (the page then says 需审批 and sends no mode). */
   const mode = () => chosenMode(caps(), requestedMode());
@@ -74,17 +70,20 @@ export function createNewThreadSession(env: MobileEnv) {
   const waitingUploadSend = signal<{ text: string; onStarted?: (id: string) => void } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
-  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && !!chosen() && !!selection() && hasPayload() && !uploadsBlocked();
+  /** Where the thread goes can be sent: a project, or 临时对话 on a machine that advertises it. */
+  const placed = () => !!chosen() || scratchPlaced();
+  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && hasPayload() && !uploadsBlocked() && workspace.complete();
 
   /** The DSH consent shown before a creation is signed with the profile, and what it was opened for: a change closes it. */
   const consent = signal<{ key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
-  const consentKey = () => JSON.stringify([machine()?.id ?? "", chosen() ? projectKey(chosen()!) : null, choice().runtime]);
+  const consentKey = () => JSON.stringify([machine()?.id ?? "", chosen() ? projectKey(chosen()!) : null, workspace.current(), choice().runtime]);
   effect(() => { const open = consent(); if (open && open.key !== consentKey()) untracked(() => consent.set(null)); });
 
   const dispatchNow = (profile?: ProfileId): { id: string; done: Promise<void> } | null => {
     const project = chosen();
-    if (!ready() || s.newThreadUploadsOpen() || !project || !picker) return null;
-    const target = threadTarget(picker.choice()!);
+    const scratch = scratchPlaced();
+    if (!ready() || s.newThreadUploadsOpen() || (!project && !scratch) || !picker) return null;
+    const target = scratch ? { machine: machine()?.id ?? null, project: null } : threadTarget(picker.choice()!);
     const selected = choice();
     const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
     if (!target.machine || !runtimeId) return null;
@@ -92,14 +91,14 @@ export function createNewThreadSession(env: MobileEnv) {
     const offer = profileOffer(machine()!, runtimeId);
     if (offer && (!offer.offered || offer.profile !== profile)) {
       if (offer.offered) consent.set({ key: consentKey(), profile: offer.profile,
-        sheet: consentSheet(offer.profile, machine()!.name, { kind: "create", project: picker.displayName(project) }) });
+        sheet: consentSheet(offer.profile, machine()!.name, project ? { kind: "create", project: picker.displayName(project) } : { kind: "scratch" },
+          machineRelaysQuestions(machine()!, offer.profile)) });
       return null;
     }
     const text = state.draft().trim();
     const picked = mode();
-    const projectPart = target.project !== null
-      ? { projectId: target.project, ...(supportsWorktree() && workspaceChoice() === "worktree" && { workspace: "worktree" as const }) }
-      : { projectId: null };
+    const projectPart = scratch ? { projectId: null } : workspace.projectFields();
+    if (!projectPart) return null;
     const input: NewThread = {
       machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
       ...(selected.model && { model: selected.model }),
@@ -109,11 +108,14 @@ export function createNewThreadSession(env: MobileEnv) {
       ...(picked && { mode: picked }),
     };
     remember(target.machine, selected);
+    // What was created is remembered for its project; a toggle never is.
+    workspace.remember(workspace.current() ?? "shared");
     const attached = s.newThreadAttachments();
     const snapshot = attached.length > 0 ? [...attached] : undefined;
     const started = s.startProjectThread(input, text, {
-      machineId: target.machine, runtime: selected.runtime, project: picker.displayName(project), path: project.path ?? "",
-      branch: project.branch ?? "", model: selected.model ?? "默认模型", mode: modeLabel(),
+      machineId: target.machine, runtime: selected.runtime, project: project ? picker.displayName(project) : SCRATCH_LABEL,
+      ...(!project && { scratch: true as const }), path: project?.path ?? "",
+      branch: project?.branch ?? "", model: selected.model ?? "默认模型", mode: modeLabel(),
     }, snapshot);
     const done = started.then(() => {}, () => {});
     const id = s.selectedId();
@@ -170,7 +172,9 @@ export function createNewThreadSession(env: MobileEnv) {
     return dispatchNow(open.profile);
   };
 
-  return { state, chosen, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode, workspaceChoice, toggleWorkspace, showWorktreeToggle, ready, waitingUploadSend, settleWaitingUpload, submit,
+  return { state, chosen, pickedProject, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode,
+    workspace, workspaceChoice: (): NewThreadWorkspaceChoice | null => workspace.current(),
+    setWorkspace: (next: NewThreadWorkspaceChoice) => workspace.set(next), placed, ready, waitingUploadSend, settleWaitingUpload, submit,
     consent, confirmConsent };
 }
 export type NewThreadSession = ReturnType<typeof createNewThreadSession>;

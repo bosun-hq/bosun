@@ -13,8 +13,16 @@ const start = async (): Promise<App> => {
 
 const text = (app: App) => app.texts().join("\n");
 
+// The sidebar folds the older idle threads of a project behind an expander; the imported history of pay-gateway
+// sits there, so open it the way a person would before pressing one of those rows.
+const revealOlder = async (app: App): Promise<void> => {
+  await app.press("id:group-more:pay-gateway@mac-mini");
+  await app.waitFor("id:thread:t-imp-retry");
+};
+
 test("imported threads sit in their project group with a source mark and the original time", async () => {
   const app = await start();
+  await revealOlder(app);
   // Same group as the ordinary threads of pay-gateway on the Mac mini; pay-core on dev-vm for Codex.
   for (const id of ["t-pay", "t-sign", "t-long", "t-imp-retry", "t-imp-claude", "t-sync", "t-imp-codex"]) {
     expect(app.shows(`id:thread:${id}`)).toBe(true);
@@ -51,6 +59,7 @@ test("the sidebar and the home page have no import entry", async () => {
 
 test("a T3 thread is read only; it names its source and time and continues on request", async () => {
   const app = await start();
+  await revealOlder(app);
   await app.press("id:thread:t-imp-retry");
   await app.waitFor("id:imported-history");
   expect(app.shows("id:composer")).toBe(false);
@@ -72,6 +81,7 @@ test("a T3 thread is read only; it names its source and time and continues on re
 
 test("Claude Code and Codex sessions are read only and continue from their own session", async () => {
   const app = await start();
+  await revealOlder(app);
   await app.press("id:thread:t-imp-claude");
   await app.waitFor("id:imported-history");
   expect(app.shows("id:composer")).toBe(false);
@@ -90,6 +100,7 @@ test("Claude Code and Codex sessions are read only and continue from their own s
 
 test("a thread without one usable native session offers only the context handoff", async () => {
   const app = await start();
+  await revealOlder(app);
   for (const id of ["t-imp-refund", "t-imp-unbound"]) {
     await app.press(`id:thread:${id}`);
     await app.waitFor("id:handoff-import");
@@ -104,6 +115,7 @@ test("a thread without one usable native session offers only the context handoff
 test("no continue control while the origin machine is offline", async () => {
   const app = await open("./probe/T3OfflineProbe.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("id:timeline");
+  await revealOlder(app);
   for (const id of ["t-imp-retry", "t-imp-refund", "t-imp-unbound", "t-imp-claude"]) {
     await app.press(`id:thread:${id}`);
     await app.waitFor("id:imported-history");
@@ -117,6 +129,7 @@ test("no continue control while the origin machine is offline", async () => {
 test("no continue control when the source has no continue command", async () => {
   const app = await open("./probe/ImportNoContinueProbe.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("text:端到端加密");
+  await revealOlder(app);
   for (const id of ["t-imp-retry", "t-imp-unbound", "t-imp-codex"]) {
     await app.press(`id:thread:${id}`);
     await app.waitFor("id:imported-history");
@@ -132,6 +145,7 @@ test("no continue control when the source has no continue command", async () => 
 test("a failed native continuation says so and then offers an explicit context handoff", async () => {
   const app = await open("./probe/T3ResumeFailureProbe.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("text:端到端加密");
+  await revealOlder(app);
   await app.press("id:thread:t-imp-retry");
   await app.waitFor("id:resume-import");
   expect(app.shows("id:handoff-import")).toBe(false);
@@ -145,4 +159,28 @@ test("a failed native continuation says so and then offers an explicit context h
   await app.press("id:handoff-import");
   await app.waitFor("text:已从 T3 交接上下文");
   expect(app.shows("id:composer")).toBe(true);
+});
+
+test("both continuation refusals persist through reload until retry succeeds", async () => {
+  const app = await open("./probe/ContinueUnavailableProbe.tsx", { platform: "macos", width: 1440, height: 900 });
+  await app.waitFor("id:resume-import");
+  await app.press("id:resume-import");
+  await app.waitFor("id:handoff-import");
+  expect(app.shows("id:continue-unavailable")).toBe(false);
+  await app.press("id:handoff-import");
+  await app.waitFor("id:continue-unavailable");
+  for (const action of ["continue-new-thread", "continue-attach", "continue-retry"]) {
+    expect(app.enabled(`id:${action}`)).toBe(true);
+  }
+
+  await app.press("id:reload-fixture");
+  await app.waitFor("id:continue-unavailable");
+  await app.press("id:restore-session");
+  await app.press("id:continue-retry");
+  await app.waitFor("id:composer");
+  // The new thread took the selection, so the imported one is back under the folded older threads.
+  await revealOlder(app);
+  await app.press("id:thread:t-imp-retry");
+  await app.waitFor("id:resume-import");
+  expect(app.shows("id:continue-unavailable")).toBe(false);
 });

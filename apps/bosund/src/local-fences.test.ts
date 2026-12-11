@@ -10,7 +10,7 @@ import {
   syncSchemaVersion, USER_RETRY_SCHEMA_VERSION,
 } from "./eventlog.ts";
 import {
-  checkLocalState, installFenceGuards, LocalStateRefusedError, ownedTransaction, presentFences,
+  checkLocalState, installFenceGuards, LOCAL_FENCES, LocalStateRefusedError, ownedTransaction, presentFences,
   repairLocalState, syncLocalFences, withLocalStateInspection,
 } from "./local-fences.ts";
 import { bundledStagingLocations, channelLocations, ensureLocalDaemon, inspectDataDirectory, type LocalBinarySpec } from "./local-takeover.ts";
@@ -77,6 +77,11 @@ const queuedRetry: ParentAttempt = {
 
 // ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
 
+test("the production registry holds one name per feature", () => {
+  expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["runtime_submission_open", "retry_exact_base", "thread_fork_prepared", "thread_fork_seed",
+    "worktree_attach", "subtask_reassign"]);
+});
+
 test("an empty registry adds no SQL, no guard and no name to any commit", () => {
   setTestBuild({ fences: [] });
   const store = new DaemonStore(new SqliteEventLog(path));
@@ -85,6 +90,23 @@ test("an empty registry adds no SQL, no guard and no name to any commit", () => 
   journal.putParent(queuedRetry);
   store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
   expect(db.query("SELECT COUNT(*) AS n FROM temp.sqlite_schema").get()).toEqual({ n: 0 });
+  expect(names(db)).toEqual([]);
+  expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
+  expect(requiredSchemaVersion(db)).toBe(legacyRequiredVersion(db));
+  store.close();
+});
+
+test("the production registry adds its guards but no name and no version while nothing is held", () => {
+  const store = new DaemonStore(new SqliteEventLog(path));
+  const db = store.log.db;
+  const journal = new SubtaskJournal(db);
+  journal.putParent(queuedRetry);
+  store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
+  expect(db.query("SELECT DISTINCT tbl_name AS name FROM temp.sqlite_schema WHERE type = 'trigger' ORDER BY name").all())
+    .toEqual(["ref_task_outbox", "required_feature", "runtime_submission", "subtask_parent", "subtask_reassign",
+      "subtask_reassign_incoming", "subtask_target", "subtask_user_retry", "thread_fork_prepare", "thread_fork_seed",
+      "workspace_attachments"]
+      .map(name => ({ name })));
   expect(names(db)).toEqual([]);
   expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
   expect(requiredSchemaVersion(db)).toBe(legacyRequiredVersion(db));

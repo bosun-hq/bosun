@@ -29,6 +29,7 @@ import { ThreadMenu } from "./ThreadMenu";
 import { SubtaskMenu } from "./SubtaskMenu";
 import { useStoreTaskBoard } from "./TaskBoard";
 import { taskBoardNeedsYou } from "../data/task-board";
+import { withoutCodeSuffix } from "../data/runtime-registry";
 import { topLevelThreads } from "../data/thread-tree";
 
 function Section(props: { title: string; first?: boolean; tone?: "warning"; testID?: string }) {
@@ -701,7 +702,7 @@ function SidebarFooter(props: {
         <If when={tasksWaiting() > 0}><View testID="tasks-attention" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warning" /></If>
       </View>
       <View class="shrink-0">
-        <IconButton testID="nav-usage" size={28} icon="usage" label={s.lowLimit() ? `用量，${s.lowLimit()!.runtime.replace(" Code", "")} ${s.lowLimit()!.window}额度剩余 ${Math.round(s.lowLimit()!.remaining * 100)}%` : "用量"} onPress={() => s.view.set("usage")} />
+        <IconButton testID="nav-usage" size={28} icon="usage" label={s.lowLimit() ? `用量，${withoutCodeSuffix(s.lowLimit()!.runtime)} ${s.lowLimit()!.window}额度剩余 ${Math.round(s.lowLimit()!.remaining * 100)}%` : "用量"} onPress={() => s.view.set("usage")} />
         <If when={s.lowLimit()}><View testID="usage-low" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warning" /></If>
       </View>
       <View class="shrink-0">

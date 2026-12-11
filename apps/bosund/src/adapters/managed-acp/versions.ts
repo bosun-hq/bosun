@@ -1,6 +1,8 @@
 // The version rule of a managed ACP runtime (protocol §10.5): any reported version `x.y.z` at or above the runtime's
 // minimum runs. A lower version is outdated; an unparsable or missing one cannot run either.
 
+import { CANONICAL_VERSION } from "@bosun/identity";
+
 /** A writer release clears every saved quarantine of `version` whose revision is at most `revision`. */
 export interface QuarantineClear {
   version: string;
@@ -14,7 +16,7 @@ type Triple = readonly [number, number, number];
  * leading zero. Nothing else parses: no prefix, suffix, pre-release or build tag. A parsable version is its own
  * canonical string, which is how quarantine records are keyed.
  */
-export const VERSION_GRAMMAR = /^(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$/;
+export const VERSION_GRAMMAR = CANONICAL_VERSION;
 
 /** `x.y.z` as numbers; undefined for anything else. */
 export function parseVersion(version: unknown): Triple | undefined {

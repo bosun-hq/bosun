@@ -9,6 +9,7 @@ import { parseFailure, parseLimit, parseLimitRecord, type LimitState, type Recor
 import { clockText, resetText } from "./reset-time";
 import type { MachineId, Runtime, ThreadId, ThreadSummary, TimelineItem } from "./types";
 import { machineName } from "./machine-name";
+import { runtimeByLabel, withoutCodeSuffix } from "./runtime-registry";
 
 // ---------------------------------------------------------------------------------------------
 // Contract shapes (proposal in #116; field names as proposed)
@@ -337,7 +338,7 @@ export { clockText, resetText };
 
 export { untilText } from "./limitReset";
 
-export const runtimeShort = (r: Runtime | string) => r.replace(" Code", "");
+export const runtimeShort: (r: Runtime | string) => string = withoutCodeSuffix;
 
 /** "会话（5 小时）", "每周", "主窗口"; DSH and unknown windows: "用量". */
 export function windowLabel(w: Pick<AccountWindow, "window" | "lengthMin" | "model"> | LimitWindow): string {
@@ -461,7 +462,7 @@ export function pickerOptions(
       const m = machines.find((x) => x.id === machineId);
       const name = machineName(m, machineId);
       const left = remaining(a);
-      const title = [name, runtimeShort(a.runtime), a.runtime === "DSH" ? "DeepSeek" : sameRuntime(a) ? a.label : null]
+      const title = [name, runtimeShort(a.runtime), runtimeByLabel(a.runtime)?.usage.accountName ?? (sameRuntime(a) ? a.label : null)]
         .filter(Boolean)
         .join(" · ");
       out.push({

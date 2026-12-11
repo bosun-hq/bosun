@@ -58,6 +58,13 @@ export {
   type RecoveryVaultEnvelope, type RecoveryVaultKdf, type RecoveryVaultSummary,
 } from "./recovery-vault.ts";
 export { AGY_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type AgyBuildState, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeSummary } from "./runtime-inventory.ts";
+export {
+  AGY_UPDATE_MINIMUM_VERSION, CANONICAL_VERSION, canonicalRuntimeVersion, compareCanonical, MAX_RUNTIME_UPDATE_BYTES,
+  readRuntimeUpdate, RUNTIME_UPDATE_DOCS_RUNTIMES, RUNTIME_UPDATE_KINDS, RUNTIME_UPDATE_REASONS, RUNTIME_UPDATE_SKEW_MS,
+  RUNTIME_UPDATE_TTL_MS, runtimeUpdateView, type RuntimeUpdate, type RuntimeUpdateChannel, type RuntimeUpdateHint,
+  type RuntimeUpdateKind, type RuntimeUpdateReason, type RuntimeUpdateSourceName, type RuntimeUpdateStatus,
+} from "./runtime-update.ts";
+export { hasUniqueJsonMembers } from "./discovery-extensions.ts";
 export { PairSocket, WebSocketRendezvous } from "./pair-socket.ts";
 export { directRelayOffer, LiveRelayConnection, relayCloseDiagnostic, RELAY_TRANSPORT_VERSION } from "./live-relay.ts";
 export { isStagingAccountOrigin, stagingAccountEndpoint, stagingRelayEndpoints } from "./staging-relay.ts";

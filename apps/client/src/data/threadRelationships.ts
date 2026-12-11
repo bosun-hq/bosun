@@ -3,6 +3,8 @@ import type { Child } from "./children";
 import { subtaskTitle } from "./subtask-title";
 import { threadDisplayTitle } from "./threadTitle";
 import type { SubtaskState, ThreadSummary } from "./types";
+import { recordTraits, runtimeById } from "./runtime-registry";
+import { isImportSource } from "./t3";
 
 type Payload = Record<string, unknown>;
 type TaskIdentity = { task?: string | undefined; attempt?: string | undefined };
@@ -52,11 +54,7 @@ function id(value: unknown): string | undefined {
 }
 
 export function runtimeName(value: unknown): string {
-  if (value === "codex") return "Codex";
-  if (value === "claude") return "Claude Code";
-  if (value === "dsh") return "DSH";
-  if (value === "agy") return "Antigravity";
-  return id(value) ?? "";
+  return runtimeById(value)?.label ?? id(value) ?? "";
 }
 
 /** Headers come from authenticated records or their committed local projection. */
@@ -85,10 +83,10 @@ export function relationshipHeader(value: unknown): RelationshipHeader | undefin
   // T3, Claude Code and Codex imports all carry provenance.
   const source = object(data.importedFrom).source;
   const native = object(record.native);
-  const codexChild = source === undefined && parent && !parent.task && !parent.attempt && data.runtime === "codex" &&
-    data.mode === "read_only" && native.provider === "codex"
+  const codexChild = source === undefined && parent && !parent.task && !parent.attempt && recordTraits(data.runtime).namesNativeChildren &&
+    data.mode === "read_only" && native.provider === data.runtime
     ? id(native.thread) : undefined;
-  return { parent, imported: source === "t3" || source === "claude" || source === "codex", previous: [...previous.values()],
+  return { parent, imported: isImportSource(source), previous: [...previous.values()],
     ...(codexChild && { codexChild }) };
 }
 
@@ -134,11 +132,11 @@ export function nativeRelationships(bodies: readonly RecordBody[], machine: stri
       const status = nativeSubagentStatus(data, child ?? "");
       const state = receivers
         ? (status && Object.hasOwn(codexChildState, status) ? codexChildState[status] : previous?.state) ?? "状态未知"
-        : body.native?.provider === "codex" && status === "notFound" ? "状态未知" : nativeState[body.status];
+        : recordTraits(body.native?.provider).namesNativeChildren && status === "notFound" ? "状态未知" : nativeState[body.status];
       // Only the explicit Bosun link can join a provider child to a transcript.
       const childThread = data.childThread === undefined ? previous?.childThread
         : receivers && receivers.length > 1 ? undefined : id(data.childThread);
-      const codexChild = body.native?.provider === "codex" && data.origin === "native" &&
+      const codexChild = recordTraits(body.native?.provider).namesNativeChildren && body.native && data.origin === "native" &&
         data.parent === body.native.thread && child === nativeId ? nativeId : undefined;
       // The latest record that names the child is the card that shows it.
       rows.set(key, { kind: "native", id: key, title: threadDisplayTitle({ title: id(data.title) ?? previous?.title, fallback: "子智能体" }), state,

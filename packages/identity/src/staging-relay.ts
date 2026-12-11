@@ -3,12 +3,14 @@ import { defaultStagingRelayUrl } from "./staging-relay-default";
 
 const production = /(?:^|[.-])(?:prod|production)(?:[.-]|$)/i;
 const staging = /(?:^|[.-])(?:staging|preview)(?:[.-]|$)/;
+/** The one staging host without a staging or preview label: the default every staging build pins. */
+const pinnedStagingHost = new URL(defaultStagingRelayUrl).hostname;
 
 export function isStagingAccountOrigin(value: string | undefined): boolean {
   const url = value && URL.parse(value);
   if (!url || url.origin !== value || production.test(url.hostname)) return false;
   if (isRelayLoopback(url.hostname)) return url.protocol === "http:" || url.protocol === "https:";
-  return url.protocol === "https:" && staging.test(url.hostname);
+  return url.protocol === "https:" && (staging.test(url.hostname) || url.hostname === pinnedStagingHost);
 }
 
 export function stagingAccountEndpoint(value: string | undefined): URL {

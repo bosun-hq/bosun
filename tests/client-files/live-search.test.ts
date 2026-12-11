@@ -247,6 +247,23 @@ describe("live project search", () => {
   });
 });
 
+describe("worktree access of file reads", () => {
+  test("a read the writer cannot serve for its directory is reported, and a served one withdraws it", async () => {
+    const h = harness({ "a.txt": new ProtocolError("unavailable", "gone"), "b.txt": new ProtocolError("not_readable", "no access"),
+      "c.txt": new ProtocolError("denied", "denied"), "d.txt": "fine" });
+    const heard: [string, boolean][] = [];
+    const stop = h.previews.watchWorktreeAccess((thread, refused) => heard.push([thread, refused]));
+    for (const path of ["a.txt", "b.txt", "c.txt"]) await expect(h.previews.readFile(THREAD, path)).rejects.toThrow();
+    // A refusal about the file itself says nothing about the directory.
+    expect(heard).toEqual([[THREAD, true], [THREAD, true]]);
+    await h.previews.listFiles(THREAD);
+    expect(heard.at(-1)).toEqual([THREAD, false]);
+    stop();
+    await h.previews.listFiles(THREAD);
+    expect(heard).toHaveLength(3);
+  });
+});
+
 describe("live open-in-editor", () => {
   test("answers with the reason instead of failing, naming the machine that holds the file", async () => {
     const h = harness({});

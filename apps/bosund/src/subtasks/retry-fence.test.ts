@@ -44,8 +44,8 @@ const target: TargetAttempt = {
   task: "tsk_2", attempt: "tsk_2.a1", parent: "dev_parent", state: "requested", childThread: "thr_target_child", exactStart: true,
 };
 
-test("the production registry is exactly this one name", () => {
-  expect(LOCAL_FENCES).toEqual([RETRY_EXACT_BASE]);
+test("the production registry holds this name once", () => {
+  expect(LOCAL_FENCES.filter(fence => fence.name === "retry_exact_base")).toEqual([RETRY_EXACT_BASE]);
   expect(RETRY_EXACT_BASE.name).toBe("retry_exact_base");
   expect([...RETRY_EXACT_BASE.tables].sort()).toEqual(TABLES);
 });

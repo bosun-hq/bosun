@@ -80,6 +80,8 @@ test("live preview controls stay hidden when navigating to read-only T3 history"
   await app.waitFor("id:preview-source:terminal-output");
   await app.press("id:preview-source:terminal-output");
   await app.waitFor("id:quote-lines");
+  // The imported history sits under the folded older threads of pay-gateway.
+  await app.press("id:group-more:pay-gateway@mac-mini");
   await app.press("id:thread:t-imp-retry");
   await app.waitFor("id:imported-history");
   expect(app.shows("id:preview-source:readme")).toBe(false);

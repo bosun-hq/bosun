@@ -6,7 +6,7 @@ import { imageHost } from "./src/ui/RemoteImage";
 import { pathInProject } from "./src/ui/links";
 import { externalLinkUrl, networkGranted, parseWebUrl } from "./src/ui/web-url";
 
-const RELAY = "relay-staging-preview.6ah33l.apps.douni.one";
+const RELAY = "bosun-relay.douni.one";
 
 test("the shown host is the asked host, lowercase, punycode, with a non-default port", () => {
   expect(parseWebUrl("https://EXAMPLE.com:8443/a?b=1")).toMatchObject({ ok: true, host: "example.com:8443", secure: true, granted: false });

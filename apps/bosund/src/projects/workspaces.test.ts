@@ -271,3 +271,69 @@ test("a symbolic base is provisioned at the commit recorded when it was reserved
     expect(await Bun.file(join(cwd, "tracked.txt")).text()).toBe("reserved");
   });
 }, 15_000);
+
+test("a top-level worktree publishes bytes only once measured, and 0 once cleaned", async () => {
+  const home = mkdtempSync(join(tmpdir(), "bosun-workspace-bytes-"));
+  const store = new DaemonStore(new SqliteEventLog(join(home, "state.db")));
+  try {
+    const checkout = join(home, "checkout");
+    await makeRepo(checkout, null);
+    await Bun.write(join(checkout, ".gitignore"), "build/\n");
+    await git(checkout, "add", "--", ".gitignore");
+    await git(checkout, "commit", "-qm", "Ignore build output");
+    const machine = createDevice("machine");
+    const key = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
+    const identity = { machine, threadKey: () => key } as unknown as IdentityProvider;
+    const writer = new ThreadWriter(thread, store, identity, () => {});
+    const now = Date.now();
+    const workspaces = new Workspaces({
+      home, owner: machine.device, store, projects: new StaticProjectRegistry([{ id: project, path: checkout }]),
+      now: () => now, activeOwner: () => true,
+      runtime: () => ({ active: false, terminalAt: now, generation: "gen_1" }),
+      idleAdapter: async () => {}, hasTunnel: () => false, writer: id => id === thread ? writer : undefined,
+      mergedPr: async () => null, changed: () => {},
+      error: () => { throw new Error("unexpected workspace cleanup error"); },
+    });
+    const view = () => store.item(thread, WORKSPACE_ITEM)?.data;
+    try {
+      const cwd = await workspaces.reserve(thread, project, checkout, undefined, "top-level thread");
+      workspaces.publishInitial(thread, writer);
+      expect(view()).toMatchObject({ id: thread, state: "active" });
+      expect(view()).not.toHaveProperty("bytes");
+      expect(workspaces.inventory().bytes).toBe(0);
+
+      await workspaces.provision(thread);
+      workspaces.publishInitial(thread, writer);
+      const provisioned = view()?.bytes as number;
+      expect(provisioned).toBeGreaterThan(0);
+      expect(workspaces.inventory().bytes).toBe(provisioned);
+
+      await Bun.write(join(cwd, "build", "fixture.bin"), new Uint8Array(32 * 1024).fill(1));
+      // Unpinned and integrated, so the first sweep only inspects: the delay has not passed.
+      await workspaces.sweep();
+      expect(view()).toMatchObject({ state: "eligible" });
+      const inspected = view()?.bytes as number;
+      expect(inspected).toBeGreaterThanOrEqual(provisioned + 32 * 1024);
+      expect(workspaces.inventory().bytes).toBe(inspected);
+
+      await workspaces.command({ op: "workspace_action", action: "clean_now", workspace: thread }, () => {});
+      expect(view()).toMatchObject({ state: "cleaned", bytes: 0 });
+      expect(workspaces.inventory().bytes).toBe(0);
+    } finally {
+      await workspaces.stop();
+    }
+  } finally {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("a version-1 worktree reports no bytes before it is measured", async () => {
+  await baseFixture(async ({ checkout, workspaces }) => {
+    const reserved = await commitFile(checkout, "reserved");
+    await workspaces.reserve(thread, project, checkout, reserved, "unmeasured attempt", 1);
+    expect(workspaces.inventory().bytes).toBe(0);
+    await workspaces.provision(thread);
+    expect(workspaces.inventory().bytes).toBeGreaterThan(0);
+  });
+}, 15_000);

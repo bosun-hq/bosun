@@ -5,12 +5,14 @@
 import { isBlobId, isStorageId, MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import { terminalOutput, type RecordBody } from "@bosun/protocol";
 import { knownNotice, noticeLineText, plainNoticeText, presentNotice } from "./notice-codes";
+import { forkNoticeOf } from "./thread-fork";
 import { reviewableChanges, truncatedChangeField } from "./live-diff-notes";
 import { plainValue } from "./network-host";
 import { builtinTool, isImageGeneration, toolLabel } from "./tool-labels";
 import { formatDuration, toolKind } from "./tool-run";
 import { redact, stepApp, stepAppOf, stepArgs, stepFailure, stepResult, stepTitle } from "./tool-steps";
 import type { Attachment, FileChangeRow, NoticeItem, Question, QuestionAnswer, QuestionItem, ToolCall, WorkLogItem } from "./types";
+import { recordTraits } from "./runtime-registry";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -187,7 +189,8 @@ export function noticeRow(body: RecordBody): NoticeItem | undefined {
     const shown = presentNotice(data);
     if (shown.form === "hidden") return;
     const quiet = shown.form === "line";
-    return { kind: "notice", id, tone: shown.tone, icon: shown.icon, title: quiet ? noticeLineText(shown) : shown.title,
+    const fork = forkNoticeOf(data);
+    return { kind: "notice", id, tone: shown.tone, icon: shown.icon, ...(fork && { fork }), title: quiet ? noticeLineText(shown) : shown.title,
       body: quiet ? "" : shown.body, ...(quiet && { quiet: true as const }), ...(shown.tone === "warning" && code && { code }) };
   } catch {
     // One bad record must not break the thread's rows: it is the unknown-code card, its text as plain text.
@@ -275,12 +278,14 @@ export function questionRow(body: RecordBody): QuestionItem | undefined {
       ? { selected: [legacy], other: null } : { selected: [], other: legacy }]];
   }));
   // Codex's async question is attached to a completed message. There is no waiting RPC.
-  const state = activeStatus(body) ? "waiting" : body.status !== "completed" ? "skipped"
-    : Object.keys(answer).length ? "answered" : "unanswered";
+  const state = activeStatus(body) ? "waiting" : body.status === "declined" ? "declined"
+    : body.status !== "completed" ? "skipped" : Object.keys(answer).length ? "answered" : "unanswered";
   return {
     kind: "question", id, machine: "", runtime: "", questions, state,
     ...(state === "answered" && { answer }),
-    ...(state === "unanswered" && data.delivery === "follow_up" && { note: "可在输入框回复此提问。" }),
+    ...(state === "waiting" && data.declinable === true && { declinable: true }),
+    ...(state === "unanswered" && data.delivery === "follow_up" && { note: "这不是答题卡：在输入框发送的内容会作为一条新消息发给智能体。" }),
+    ...(state === "declined" && { note: "你选择了不回答" }),
     ...(state === "skipped" && { note: (Object.hasOwn(interruption, text(data.reason)) ? interruption[text(data.reason)] : undefined) ?? "已跳过。" }),
   };
 }
@@ -328,7 +333,7 @@ export function fileChangeRow(body: RecordBody): WorkLogItem {
     const counts = diff ? {
       added: diff.diff.lines.filter(line => line.type === "add").length,
       removed: diff.diff.lines.filter(line => line.type === "del").length,
-    } : lineCounts(change.diff, kind, truncated, body.native?.provider === "codex" && kind === "add");
+    } : lineCounts(change.diff, kind, truncated, !!recordTraits(body.native?.provider).addDiffIsContent && kind === "add");
     return [{
       item: id, index, path, name: baseName(path), kind, status, ...(truncated && { truncated: true }),
       ...(!change.target && !target && !truncatedChangeField(body, index, "path") && { previewPath: path }),

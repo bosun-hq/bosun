@@ -1,5 +1,5 @@
 import { isDeviceId, readDiscoveredProjects, readNativeImportReport, readProjectSummaries, readRuntimeSummaries, readUsageSummary, type DiscoveredProject as VerifiedCandidate, type ProjectSummary } from "@bosun/identity";
-import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readTaskProfilePolicy, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
+import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readRuntimeUpdateChecks, readTaskProfilePolicy, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
 import { isSshHost } from "../editorTargets";
 import type { ClientIdentityPort } from "../identity";
 import { isMachineName, machineName, unnamedLabel } from "./machine-name";
@@ -10,8 +10,8 @@ import { runtimeNames } from "./runtime-labels";
 import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
-type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
-  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
+type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" | "runtimeUpdateChecks" |
+  "machineSettings" | "worktreeWorkspace" | "workspaceAttach" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "pauseActions" | "threadFork" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
@@ -163,7 +163,8 @@ export class MachineDirectory implements ProjectSource {
     const workspaceCleanup = inventory.worktreeWorkspace === true && readWorkspaceCleanup(inventory.workspaceCleanup);
     const mcpServers = readMcpServerSummaries(inventory.mcpServers);
     const usage = readUsageSummary(inventory.usage, inventory.at);
-    const runtimes = readRuntimeSummaries(inventory.runtimes);
+    const runtimes = readRuntimeSummaries(inventory.runtimes, inventory.at);
+    const runtimeUpdateChecks = readRuntimeUpdateChecks(inventory.runtimeUpdateChecks);
     const permissionCaps = projectPermissionCaps(inventory.permissionCaps, runtimes);
     const nativeImport = readNativeImportReport(inventory.nativeImport);
     const machineSettings = readMachineSettings(inventory.machineSettings);
@@ -187,14 +188,18 @@ export class MachineDirectory implements ProjectSource {
       ...(inventory.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
       // §11.5: a parent writer that applies `task_retry` advertises the literal `true`.
       ...(inventory.taskUserRetry === true && { taskUserRetry: true as const }),
+      ...(inventory.pauseActions === true && { pauseActions: true as const }),
+      ...(inventory.threadFork === true && { threadFork: true as const }),
       ...(inventory.taskProfileChildren === true && { taskProfileChildren: true as const }),
       ...(taskProfilePolicy && { taskProfilePolicy }),
       ...(mcpServers && { mcpServers }),
       ...(usage && { usage }),
       ...(terminalPolicy && { terminalPolicy }),
       ...(runtimeBilling && { runtimeBilling }),
+      ...(runtimeUpdateChecks && { runtimeUpdateChecks }),
       ...(terminalMode !== "disabled" && isTerminalHandle(terminalInstance) && { terminalInstance }),
       ...(inventory.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
+      ...(inventory.worktreeWorkspace === true && inventory.workspaceAttach === true && { workspaceAttach: true as const }),
       ...(workspaceCleanup && { workspaceCleanup }),
       ...(nativeImport && { nativeImport }),
       ...(machineSettings && { machineSettings }),
@@ -333,15 +338,19 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.clientTaskSend && { clientTaskSend: true as const }),
         ...(summary?.taskOrchestrationV1 && { taskOrchestrationV1: true as const }),
         ...(summary?.taskUserRetry && { taskUserRetry: true as const }),
+        ...(summary?.pauseActions && { pauseActions: true as const }),
+        ...(summary?.threadFork && { threadFork: true as const }),
         ...(summary?.taskProfileChildren && { taskProfileChildren: true as const }),
         ...(summary?.taskProfilePolicy && { taskProfilePolicy: summary.taskProfilePolicy }),
         ...(summary?.mcpServers && { mcpServers: summary.mcpServers }),
         ...(summary?.usage && { usage: summary.usage }),
         ...(summary?.terminalPolicy && { terminalPolicy: { ...summary.terminalPolicy } }),
         ...(runtimeBilling && { runtimeBilling }),
+        ...(summary?.runtimeUpdateChecks && { runtimeUpdateChecks: { ...summary.runtimeUpdateChecks } }),
         ...(this.awaitingTerminalInventory.has(id) ? { terminalInventoryPending: true as const }
           : summary?.terminalInstance && { terminalInstance: summary.terminalInstance }),
         ...(summary?.worktreeWorkspace && { worktreeWorkspace: true as const }),
+        ...(summary?.workspaceAttach && { workspaceAttach: true as const }),
         ...(summary?.workspaceCleanup && { workspaceCleanup: summary.workspaceCleanup }),
         ...(summary?.permissionCaps && { permissionCaps: summary.permissionCaps }),
         ...(summary?.nativeImport && { nativeImport: summary.nativeImport }),

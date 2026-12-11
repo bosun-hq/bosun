@@ -16,16 +16,18 @@ import { realpathSync, statSync } from "node:fs";
 import { PERMISSION_CLIENT_OPS, parsePermissionCommand, readPermissionResult } from "@bosun/protocol";
 import { ApprovalPolicyStore } from "./approval-policy-store.ts";
 import { RemoteRecall } from "./recall/remote.ts";
+import { readThreadChain, threadLive } from "./recall/chain.ts";
+import type { CarryRead } from "./subtasks/carry.ts";
 import { RecallHistory } from "./recall/history.ts";
 import { parseRecallGrant, RECALL_GRANT, RECALL_REGISTRATION, recallTools } from "./recall/tools.ts";
 import { AccountSettingsSubscription, usageLimitDefaults } from "@bosun/identity/account-settings";
 import { buildRecoveryRotationSupport, Keyring, openGrant, verifyRecoveryRotationSupportRequest } from "@bosun/identity";
-import { resolveSettings } from "./thread-settings.ts";
+import { resolveSettings, type RunSettings } from "./thread-settings.ts";
 import { IMPLEMENTED_PROFILES, runtimeProfile, type ProfileId } from "@bosun/protocol";
 import { advertisedProfiles, headerProfile, profileMachine, profilesEnforced, type ProfileMachine } from "./profiles.ts";
 import { childRuntimeMatches, wireSpawn } from "./subtasks/profile-children.ts";
 import { profileChildTarget } from "./subtasks/user-retry.ts";
-import { MCP_CLIENT_OPS } from "@bosun/protocol";
+import { FORK_CLIENT_OPS, MCP_CLIENT_OPS } from "@bosun/protocol";
 import { McpManagement, type ManagedMcpRegistration } from "./mcp/management.ts";
 import { McpRules } from "./mcp/rules.ts";
 // bosund core: identity, state, relay session, command dispatch and thread runtimes (BOS-106).
@@ -50,14 +52,17 @@ import { McpRules } from "./mcp/rules.ts";
 // 5. Commit the disposition with any local mutation or write a durable intent before native handoff. Store the sealed reply before acking the
 //    mailbox item. Results go to the sender's mailbox; unsent ones are re-sent on every new session.
 import { limitResumePending, type LimitClock } from "./thread-limit.ts";
+import { evaluate, HOST_PROOF, type ProofSystem } from "./process-proof.ts";
 import { canonicalize, ed25519Verify, recordSigningHash, type BlobReference } from "@bosun/crypto";
 import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3OutboxStatus } from "./s3-outbox.ts";
 import { DaemonUserS3Storage } from "./s3-storage.ts";
 import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
 import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
-import { effectiveMode } from "./adapters/mode.ts";
-import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
+import { effectiveMode, modeRank } from "./adapters/mode.ts";
+import { withinContextBudget } from "./session-context.ts";
+import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
+import { endedUnsent, offeredText, type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
 import { DirectQueueBudget, newThread, isDeviceId, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
@@ -67,14 +72,23 @@ import {
   isClientTaskCancellation, parseTaskClientCommand, makeTaskOutputData, parseTaskAckOrchestration, TASK_OUTPUT_ENVELOPE_BYTES,
   SCRATCH_DIRECTORY_OPS, parseScratchCommand, MAX_TERMINAL_POLICY_TTL_MS, parseTerminalPolicySet, TERMINAL_POLICY_SET,
   MAX_RUNTIME_BILLING_TTL_MS, parseRuntimeBillingSet, RUNTIME_BILLING_SET,
+  MAX_RUNTIME_UPDATE_CHECKS_TTL_MS, parseRuntimeUpdateChecksSet, RUNTIME_UPDATE_CHECKS_SET,
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
-  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
+  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_ATTACHMENT_ITEM, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand, parseProjectWorkspacesCommand,
   type CommandResultBody,
 } from "@bosun/protocol";
-import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
+import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody, type ThreadForkCommand } from "./commands.ts";
+import {
+  type ForkIntent, forkIntent, type ForkSeedContent, forkRoute, forkSeedContent, openForkState, type PreparedFork, resolveForkCut, runtimeEpochOf,
+  sameForkIntent, sameForkRoute, sealForkState, threadForkedNotice,
+} from "./thread-fork.ts";
+import { threadForkEnabled } from "./thread-fork-switch.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
 import { ProjectFileError } from "./files/index.ts";
+import { attachWorktree } from "./projects/attach-targets.ts";
+import { attachmentItem, setAttachmentState } from "./projects/attachments.ts";
+import { listProjectWorkspaces, type ListingHost } from "./projects/listing.ts";
 import { fileSpoolBudget, FRAME_TTL_MS, isFileOperation, parseFileRequest, prepareFileResult } from "./files/results.ts";
 import { type GitHubOptions } from "./prs/index.ts";
 import { isPrReadOperation, parsePrRead, readPr } from "./prs/reads.ts";
@@ -101,8 +115,9 @@ import type { TerminalAccount } from "./terminal/account.ts";
 import type { LocalTerminalPolicy } from "./terminal/policy.ts";
 import { TerminalPreferenceStore } from "./terminal/preference.ts";
 import { RuntimeBillingPreferences } from "./billing/preferences.ts";
+import { RuntimeUpdates, type RuntimeUpdatesHost } from "./runtime-updates/service.ts";
 import { RuntimeBillingUnavailable } from "./billing/dispatch.ts";
-import { probeTerminalDirectory, sameTerminalDirectory, verifyDirectoryName, verifyTerminalDirectory } from "./terminal/cwd.ts";
+import { probeTerminalDirectory, sameTerminalDirectory, verifyDirectoryName, verifyTerminalDirectory, type DirectoryIdentity } from "./terminal/cwd.ts";
 import { ThreadTerminals } from "./terminal/service.ts";
 import { DevPorts } from "./ports/service.ts";
 import { DirectLan } from "./direct-lan.ts";
@@ -156,8 +171,12 @@ export interface BosundOptions {
   log: (line: string) => void;
   now?: () => number;
   limitClock?: LimitClock;
+  /** What the daemon reads about the boot and receiving processes (the stop proof, §5.7). */
+  processProof?: ProofSystem;
   quota?: AdapterSink["quota"];
   discovery?: DiscoveryOptions;
+  /** §5.16: what the runtime CLI update checks need of this machine. Without it the writer offers no setting. */
+  runtimeUpdates?: RuntimeUpdatesHost;
   mcpRegistrations?: () => readonly ManagedMcpRegistration[];
   nativeHistoryEnv?: Env;
   nativeHistoryEnabled?: boolean;
@@ -284,6 +303,7 @@ export class Bosund {
   private readonly terminals: ThreadTerminals | undefined;
   private readonly terminalPreferences: TerminalPreferenceStore | undefined;
   private readonly billingPreferences: RuntimeBillingPreferences;
+  private readonly runtimeUpdates: RuntimeUpdates | undefined;
   private readonly privateDirect: DirectLan | undefined;
   private readonly livePaths = new Map<string, LivePath>();
   private readonly mailboxRetry: MailboxRetry;
@@ -330,6 +350,9 @@ export class Bosund {
   private readonly workspaces: Workspaces;
   private readonly prCheckout: PrCheckout;
   private readonly inFlightCommands = new Map<string, { digest: string; done: Promise<void> }>();
+  /** Commands reading a child's history off the serial command chain (§8.8), and what cancels their reads. */
+  private readonly carryCommands = new Set<Promise<void>>();
+  private readonly carryAbort = new AbortController();
   private codexDetailInFlight = false;
   private readonly retiringChildRuns = new Map<string, string>();
   private readonly childResourceClosures = new Set<string>();
@@ -511,7 +534,9 @@ export class Bosund {
         if (!runtime) return undefined;
         const readOnly = imported || runtime.effectiveMode === "read_only";
         const archived = opts.isThreadArchived?.(thread) === true || opts.store.item(thread, "itm_thread")?.data.archived === true;
-        const allowedRoots = [info.cwd];
+        // A bound thread whose worktree cannot be verified may still publish content, but reads no path.
+        const root = this.workspaces.bound(thread) ? this.workspaces.verifiedRoot(thread, "artifact") : undefined;
+        const allowedRoots = !this.workspaces.bound(thread) ? [info.cwd] : root?.path === info.cwd ? [root] : [];
         return {
           thread,
           imported,
@@ -575,10 +600,16 @@ export class Bosund {
       },
       changed: () => { this.publishInventory(); this.wakeTasks(); },
       error: () => this.log("workspace refresh deferred"),
+      log: message => this.log(message),
+      // Settled outside the read that noticed it.
+      proven: thread => queueMicrotask(() => void this.settleAttachment(thread).catch(error =>
+        this.log(`missing worktree settlement failed thread=${thread} error=${errorName(error)}`))),
+      threadRoots: () => opts.store.threads().filter(info => !opts.store.isImportedThread(info.thread))
+        .map(info => ({ thread: info.thread, cwd: info.cwd, recovered: this.recovered.has(info.thread) })),
     });
     this.recallHistory = new RecallHistory({
       identity: opts.identity, store: opts.store, ...(opts.relay && { relay: opts.relay }),
-      isolated: thread => this.workspaces.owns(thread),
+      isolated: thread => this.workspaces.bound(thread),
       hidden: thread => thread === this.subtasks?.journal.incomingThread(),
     });
     this.mcp = new McpManagement(
@@ -619,6 +650,20 @@ export class Bosund {
     if (opts.discovery && relay) {
       const inventoryProjects = () => readProjectSummaries(opts.projects instanceof FileProjectRegistry
         ? opts.projects.list(true) : opts.projects.list?.());
+      // Constructed first: with checks not effective, its cache is cleared before anything is published.
+      if (opts.runtimeUpdates) {
+        const source = opts.discovery.inventory;
+        // The same canonical root the isolated workspaces are created under.
+        const worktrees = join(realpathSync(opts.home), "worktrees");
+        this.runtimeUpdates = new RuntimeUpdates({
+          host: opts.runtimeUpdates, db: opts.store.log.db, paths: bosunPaths(opts.home),
+          account: opts.identity.account, machine: this.deviceId, now: this.now,
+          runtimes: () => source.inventory(),
+          projectRoots: () => [...opts.projects.list?.().map(project => project.path) ?? [], worktrees],
+          changed: () => this.publishInventory(),
+          log: opts.log,
+        });
+      }
       this.inventory = new InventoryPublisher({
         ...opts.discovery, allowLegacyAccountKey: opts.relay?.token !== undefined,
         ...(developmentPorts && { developmentPortPreviews: true }),
@@ -639,10 +684,12 @@ export class Bosund {
         terminalInstance: () => this.terminals?.terminalInstance,
         terminalPolicy: () => this.terminalSettings(),
         runtimeBilling: () => this.billingPreferences.snapshot(),
+        runtimeUpdates: () => this.runtimeUpdates?.publication(),
         scratchThreads: () => this.scratch?.available() === true,
         scratchDirectoryManagement: () => this.scratchManagement?.available() === true,
         threadDeletion: () => this.canReconcileDeletion(),
         taskUserRetry: () => this.taskTools !== undefined,
+        threadFork: () => threadForkEnabled(),
         runtimeProfiles: runtime => advertisedProfiles(runtime, this.profileMachine),
         taskProfileChildren: () => true,
         taskProfilePolicy: () => this.subtasks.taskProfilePolicy(),
@@ -702,8 +749,12 @@ export class Bosund {
       profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
     this.taskGrants = new TaskRefGrants(opts.store);
-    this.reads = new ReadAccess(opts.store, opts.identity, opts.projects, this.taskGrants, this.now, (thread, checkout, signedPath) =>
-      signedPath === (this.workspaces.owns(thread) ? undefined : checkout) ? this.workspaces.accessRoot(thread, checkout) : undefined);
+    this.reads = new ReadAccess(opts.store, opts.identity, opts.projects, this.taskGrants, this.now, (thread, checkout, signedPath) => {
+      // A bound thread's signed header names no path, and its directory is given only once verified.
+      const bound = this.workspaces.bound(thread);
+      if (signedPath !== (bound ? undefined : checkout)) return;
+      return bound ? this.workspaces.verifiedRoot(thread, "read")?.path : checkout;
+    });
     const directory = opts.taskMcp ?? (this.inventory && opts.relay?.token === undefined ? {
       targets: () => this.inventory!.taskTargets(), cap: (target: string) => target === this.deviceId
         ? this.subtasks.taskPolicy(target).rule.maxMode : undefined,
@@ -743,13 +794,16 @@ export class Bosund {
           childThread: thread => !!opts.store.item(thread, "itm_thread")?.data.parent,
           allowChildSpawn: () => opts.taskOrchestration?.allowChildSpawn === true,
           runtimeGen: thread => this.threads.get(thread)?.currentAdapter?.runtimeGen ?? "",
-          sealSpawn: (spawn, id) => this.sealRetrySpawn(spawn, id, stageRefusal),
+          sealSpawn: (spawn, id, replaces) => this.sealRetrySpawn(spawn, id, stageRefusal, replaces),
           withdrawal: (row, claim) => this.retryWithdrawal(row, claim),
+          pauseActions: () => profilesEnforced(),
           dequeueReady: row => this.drained && this.identityReady && !opts.identity.list.frozen &&
             this.taskWriterReady(row.parentThread) && !opts.store.deletionFenced(row.parentThread) &&
             !opts.store.deletionFenced(row.childThread),
         },
         cancel: row => this.taskGrants.beginCancel(row.task, row.attempt, row.parentThread, row.target),
+        abandon: row => this.taskGrants.abandon(row.task, row.attempt),
+        received: row => this.taskGrants.markQueued(row.spawnCommand),
         revalidate: row => {
           const runtime = this.threads.get(row.parentThread);
           const adapter = runtime?.currentAdapter;
@@ -765,6 +819,7 @@ export class Bosund {
       ...opts.taskOrchestration,
       validateSchema: checkResultSchema,
       deletionFenced: thread => opts.store.deletionFenced(thread),
+      revokedSeq: device => opts.identity.list.get(device)?.revokedSeq,
       acceptsStructured: runtime => !!directory && can(runtime, "structuredResults"),
     });
     this.subtasks.journal.syncLocalPolicyCap(opts.taskApprovalCap ?? null);
@@ -786,6 +841,8 @@ export class Bosund {
           catch (error) {
             throw new TaskToolError(error instanceof CommandError && error.code === "busy" ? "busy" : "unavailable");
           }
+          const root = this.workspaces.bound(caller.thread) ? this.workspaces.verifiedRoot(caller.thread, "subtask") : undefined;
+          if (this.workspaces.bound(caller.thread) && root?.path !== info.cwd) throw new TaskToolError("unavailable");
           const git = async (...args: string[]) => {
             // The resolved commit is shown for approval and becomes the child's pinned base.
             const result = await runArgv(projectGit(info.cwd, ["--no-replace-objects", ...args]), { cwd: "/", timeoutMs: 2_000 });
@@ -797,6 +854,8 @@ export class Bosund {
           const head = await git("rev-parse", "--verify", "HEAD^{commit}");
           const commit = head.stdout.trim();
           if (head.exitCode !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new TaskToolError("invalid_base");
+          // Read by path: discarded if the directories it was read from are no longer the verified ones.
+          if (root && !this.workspaces.unchanged(root)) throw new TaskToolError("unavailable");
           return commit;
         },
         submitResult: (caller, result, requestId) => {
@@ -916,6 +975,11 @@ export class Bosund {
     const registration = this.opts.projects.resolve(project);
     if (!registration) return;
 
+    if (this.workspaces.attached(thread)) {
+      if (verifyHeader && signed?.path !== undefined) return;
+      const root = this.workspaces.verifiedRoot(thread, "terminal");
+      return root?.path === info.cwd ? { path: root.path, ...root.identity } : null;
+    }
     const isolated = this.workspaces.owns(thread);
     const checkout = isolated ? this.workspaces.terminalCheckout(thread, project) : info.cwd;
     if (registration.path !== checkout) return;
@@ -959,6 +1023,8 @@ export class Bosund {
     await resetAttachmentSpool(this.attachmentDir);
     if (this.stopping) return;
     this.prunePrivateState();
+    this.workspaces.continuations.reconcile();
+    this.workspaces.reconcileAttachments();
     const { store, identity, home } = this.opts;
     if (this.retirement && this.opts.projects instanceof FileProjectRegistry) {
       try {
@@ -1044,6 +1110,7 @@ export class Bosund {
     this.workspaceTimer.unref();
     this.ports?.start();
     this.terminals?.start();
+    this.runtimeUpdates?.start();
     this.relay?.start();
     this.resumeThreadDeletions();
     if (!this.relay) {
@@ -1096,6 +1163,8 @@ export class Bosund {
     this.s3Outbox.stop();
     this.taskReferenceReads.disconnect();
     this.ports?.stop();
+    this.runtimeUpdates?.stop();
+    this.carryAbort.abort();
     const terminalShutdown = this.terminals?.stop();
     const runtimeShutdown = revoked ? Promise.allSettled([...this.threads.values()].map(rt =>
       rt.close({ revokeOutput: true, terminateEnrollment: true }))) : undefined;
@@ -1114,6 +1183,7 @@ export class Bosund {
     clearInterval(this.workspaceTimer);
     this.clearPrivateSend();
     await this.chain.catch(() => {});
+    await Promise.all(this.carryCommands);
     await Promise.all(this.deletionWork.values());
     await this.t3Publication;
     await this.workspaces.stop();
@@ -1191,6 +1261,7 @@ export class Bosund {
       void refreshProjects();
     }
     void this.inventory?.refresh().then(() => {
+      void this.runtimeUpdates?.refresh();
       this.publishInventory();
       this.refreshRuntimeQuota();
     })
@@ -1247,7 +1318,8 @@ export class Bosund {
       for (const target of this.targets()) {
         seen.add(target.device);
         const defaults = JSON.stringify({ defaultModels: target.defaultModels ?? {},
-          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact });
+          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact,
+          pauseActions: target.pauseActions });
         if (this.retryDefaults.get(target.device) === defaults) continue;
         this.retryDefaults.set(target.device, defaults);
         this.subtasks.refreshRetryCards(target.device);
@@ -1873,6 +1945,7 @@ export class Bosund {
   }
 
   private async recoverWritableThreads(): Promise<void> {
+    this.settleDetachedSubmissions();
     await this.settleMissingChildWorktrees();
     const { identity, store } = this.opts;
     await Promise.all(Array.from(this.threads.values(), rt => this.recoverWritableThread(rt, { identity, store })));
@@ -1888,12 +1961,20 @@ export class Bosund {
       this.recovered.add(rt.thread);
       return;
     }
+    // A missing worktree is settled history: the thread recovers closed.
+    if (this.workspaces.attached(rt.thread) &&
+        (this.workspaces.missingAttachment(rt.thread) || await this.settleAttachment(rt.thread))) {
+      this.recoveryFailed.delete(rt.thread);
+      this.recovered.add(rt.thread);
+      return;
+    }
+    if (this.recovered.has(rt.thread) || this.recovering.has(rt.thread)) return;
     let complete = false;
     try {
       using reservation = this.reserveRuntimeProject(rt.info, true);
       this.recovering.add(rt.thread);
       const repairGenesis = !store.log.head(rt.thread);
-      if (repairGenesis || this.workspaces.owns(rt.thread)) {
+      if (repairGenesis || this.workspaces.bound(rt.thread)) {
         await this.verifyRuntimeFolder(rt.info);
         if (this.stopping || this.threads.get(rt.thread) !== rt || !identity.canWriteThread(rt.thread)) return;
         if (!this.runtimeProjectMatches(rt.info, repairGenesis)) throw new CommandError("unavailable");
@@ -1919,6 +2000,37 @@ export class Bosund {
     }
   }
 
+  /**
+   * Obligations whose thread no longer exists here (an earlier release deleted it): no limit owner remains, and only a
+   * reboot settles them (§5.7). A reboot restarts the daemon, so startup is enough.
+   */
+  private settleDetachedSubmissions(): void {
+    const { store } = this.opts;
+    const proof = this.opts.processProof ?? HOST_PROOF;
+    for (const row of store.submissions.all()) {
+      if (this.threads.has(row.thread)) continue;
+      const boot = row.boot === "" ? proof.bootId() : null;
+      if (boot) store.durable(() => store.submissions.stampBoot(row.run, boot));
+      if (boot || evaluate(row, false, proof) !== "rebooted") continue;
+      store.durable(() => {
+        store.submissions.settle(row.run, "rebooted", this.now());
+        // A carried attempt whose thread is gone still ends, as unconfirmed.
+        if (row.purpose === "first_turn" && row.attempt) {
+          store.submissions.markDelivery(row.run, "unknown");
+          this.unconfirmedAttempt(row.attempt, row.run);
+        }
+        store.submissions.close(row.run, this.now());
+      });
+    }
+  }
+
+  /** A carried first turn whose receiving process is proven gone ends `delivery_unconfirmed` or `cancelled` (§8.1). */
+  private unconfirmedAttempt(attempt: string, run: string): void {
+    const row = this.subtasks.journal.target(attempt);
+    if (row?.childThread && row.startClaim && this.subtasks.settleUnconfirmedFirstTurn(
+      { id: { task: row.task, attempt }, childThread: row.childThread, claim: row.startClaim }, run)) this.wakeTasks();
+  }
+
   private async settleMissingChildWorktrees(): Promise<void> {
     const { identity, store } = this.opts;
     let settled = false;
@@ -1934,10 +2046,9 @@ export class Bosund {
         if (!store.item(thread, "itm_worktree_missing") &&
             !await this.workspaces.missing(thread, rt.info.project, rt.info.cwd)) return;
         if (this.stopping || this.threads.get(thread) !== rt || !identity.canWriteThread(thread)) return;
-        rt.writer.atomic(() => {
-          rt.settleMissingWorktree();
+        await rt.settleMissingWorktree(() => {
           if (this.subtasks.loseWorkspace(child, thread)) settled = true;
-        }, true);
+        });
         this.recoveryFailed.delete(thread);
         this.recovered.add(thread);
       } catch (error) {
@@ -2105,7 +2216,8 @@ export class Bosund {
         !this.subtasks.journal.targets().some(attempt => attempt.childThread === thread)) {
       throw new CommandError("unknown_thread");
     }
-    if (this.deletionBusy(thread)) throw new CommandError("busy");
+    // Checked here, inside the admission's transaction, as the rows are: a cancelled attempt's stop is not complete.
+    if (this.deletionBusy(thread) || this.subtasks.journal.stopRequestedFor(thread)) throw new CommandError("busy");
     const genesis = this.deletionGenesis(thread);
     if (!info || !nonce || !genesis) throw new CommandError("unavailable");
     if (!identity.canWriteThread(thread)) throw new CommandError("busy");
@@ -2148,7 +2260,8 @@ export class Bosund {
     });
   }
 
-  private deletionGraph(): DeletionDependency[] {
+  /** `root`: the thread a deletion request names; absent when only a thread's dependants are asked for. */
+  private deletionGraph(root?: string): DeletionDependency[] {
     const { store } = this.opts;
     const journal = this.subtasks.journal;
     const parents = journal.parents();
@@ -2165,13 +2278,21 @@ export class Bosund {
         local && row.proof === "target_ack" && child?.startHandoff === false && isTerminal(child.state) && isTerminal(row.state);
       const absent = notStarted && !store.thread(row.childThread) && !store.lastEnvelope(row.childThread);
       if (absent) absentAttempts.add(row.attempt);
+      // Deleting a replaced attempt's own child here closes its follow-ups in the admission transaction, with its
+      // retirement proof (§5.2.4).
+      const closedAtAdmission = local && row.childThread === root && child?.state === "done" &&
+        parents.some(link => link.retiring === row.attempt && link.parentThread !== root);
       const closingFollowUps = row.state === "done" && row.orchestrationVersion === 1 && row.cancelReason !== undefined &&
-        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true;
+        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true && !closedAtAdmission;
       const settled = absent || (isTerminal(row.state) && row.proof !== "revoked" && row.outcome?.reason !== "target_revoked" &&
-        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps && !this.subtasks.retirementPending(row) &&
+        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps &&
+        (!row.retiring || !this.subtasks.taskRetirementPending(row.task)) &&
         (!local || child?.childThread === row.childThread));
-      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled, ...(absent && { absent }) });
-      if (settled) continue;
+      // A given-up attempt blocks no deletion of its parent, and its child is no part of the cascade (§5.2.4).
+      const detached = row.abandoned !== undefined && (!row.retiring || !this.subtasks.taskRetirementPending(row.task));
+      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled: settled || detached,
+        ...(absent && { absent }), ...(detached && { detached }) });
+      if (settled || detached) continue;
       const dependencies = new Set([
         ...(row.delegation?.dependencies ?? []).map(task => current.get(task)),
         ...(row.staged?.dependencies ?? row.dependencyAttempts ?? []).map(({ attempt }) => parentAttempts.get(attempt)),
@@ -2294,11 +2415,13 @@ export class Bosund {
     const workspace = runtime && {
       terminalAt: runtime.terminalAt, attemptEndedAt: runtime.attemptEndedAt, generation: runtime.generation,
     };
+    const deletedBinding = this.workspaces.binding(thread);
     purgeThreadLocal(store, identity, thread, workspace, () => {
       this.mcp.rules.pruneRetiredSessions(candidate => candidate === thread);
     }, () => {
       enqueueThreadS3Deletes(store.log.db, thread, storageId => this.userS3.prefixForStorageId(storageId), this.now());
     });
+    if (deletedBinding && "attachment" in deletedBinding) this.workspaces.republish(deletedBinding.attachment);
     this.ephemeralFrames.removeThread(thread);
     this.purgeGitHubPreviews();
     if (!checkpointThreadPurge(store)) return false;
@@ -2523,25 +2646,41 @@ export class Bosund {
         }
       }
     };
-    if (operation.op !== PR_CHECKOUT && operation.op !== CODEX_RESET_CREDIT_DETAILS) return apply(this.now());
+    // A history read can take seconds: it must not hold approvals and interrupts behind it.
+    const reading = operation.op === "task_handoff_preview" || operation.op === "task_retry" && Object.hasOwn(operation, "carry");
+    if (!reading && operation.op !== PR_CHECKOUT && operation.op !== CODEX_RESET_CREDIT_DETAILS) return apply(this.now());
 
     const key = JSON.stringify([sender.device, envelope.id]);
     const digest = commandDigest(operation.op === PR_CHECKOUT ? signedBody : operation);
     const running = this.inFlightCommands.get(key);
     if (running) {
       if (running.digest !== digest) { ack(); return; }
-      await running.done;
-      if (this.opts.store.ledger(sender.device, envelope.id)) ack();
+      // A second delivery waits for the first and then only acknowledges: no second read, build or refresh.
+      const settled = running.done.then(() => { if (this.opts.store.ledger(sender.device, envelope.id)) ack(); });
+      if (!reading || !detachQuota) await settled;
       return;
     }
     const done = Promise.withResolvers<void>();
     this.inFlightCommands.set(key, { digest, done: done.promise });
-    try {
-      await apply(operation.op === PR_CHECKOUT ? receivedAt : this.now());
-    } finally {
-      this.inFlightCommands.delete(key);
-      done.resolve();
-    }
+    const run = (async () => {
+      try {
+        await apply(operation.op === PR_CHECKOUT ? receivedAt : this.now());
+      } finally {
+        this.inFlightCommands.delete(key);
+        done.resolve();
+      }
+    })();
+    if (!reading || !detachQuota) return run;
+    const tracked: Promise<void> = run.catch(error => this.log(`command read error=${errorName(error)}`))
+      .finally(() => { this.carryCommands.delete(tracked); });
+    this.carryCommands.add(tracked);
+  }
+
+  private readCarry(source: CarryFetch): Promise<CarryRead> {
+    return readThreadChain(source, {
+      store: this.opts.store, identity: this.opts.identity, signal: this.carryAbort.signal,
+      ...(this.opts.relay && { relay: this.opts.relay }),
+    });
   }
 
   private deletionCommandScopes(operation: Record<string, unknown> & { op: string }): Set<string> {
@@ -2634,13 +2773,14 @@ export class Bosund {
           this.flushPrivateReplies();
         }
       // Older PR reads have no stored project/epoch scope. A successful legacy reply cannot authorize replay.
-      } else if (known.result && (deletion || scratchOperation || ![...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) &&
+      } else if (known.result && (deletion || scratchOperation || operation.op === "thread_fork" ||
+                   ![...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) &&
                  (!permissionOperation || !rejection) &&
                  (operation.op !== CODEX_RESET_CREDIT_DETAILS || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(scratchOperation || operation.op === CAPTURE_REF) || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(isPrReadOperation(operation.op) || isGitHubPreviewOp(operation.op)) || known.outcome !== "accepted:applied") &&
-                 (!known.resultQueued || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
-                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
+                 (!known.resultQueued || FORK_CLIENT_OPS.has(operation.op) || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
+                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
                    (operation.op === "thread_create" && typeof operation.thread === "string" && store.scratchRemoval(operation.thread)) ||
                     operation.op === PROJECT_REMOVE || operation.op === RECALL_GRANT || checkout || deletion || isGitHubPreviewOp(operation.op))) {
         this.sendMailbox(known.result);
@@ -2670,8 +2810,11 @@ export class Bosund {
           if (!this.canReconcileDeletion()) throw new CommandError("unsupported_op");
           thread = request.thread;
           this.deletions.admit(request, digest, {
-            graph: () => this.deletionGraph(),
+            graph: () => this.deletionGraph(request.thread),
             inspect: id => this.inspectDeletion(id),
+            recordRetirement: threads => {
+              if (!this.subtasks.recordDeletionRetirement(threads)) throw new CommandError("busy");
+            },
             reauthorize: () => {
               if (this.stopping || session !== this.session || !this.devicesSynced ||
                   !this.relay?.supportsThreadDelete) throw new CommandError("unavailable");
@@ -2683,7 +2826,9 @@ export class Bosund {
           this.resumeThreadDeletions();
           return;
         }
-      } else if (!scratchOperation && !rejection && [...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) {
+      } else if (!scratchOperation && !rejection && operation.op !== "thread_fork" &&
+                 [...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) {
+        // A fork answers for a fenced destination or source itself (`thread_exists`, `closed`, or its saved answer).
         throw new CommandError("busy");
       } else if (scratchOperation && rejection) {
         throw new CommandError(rejection);
@@ -2799,6 +2944,23 @@ export class Bosund {
           if (checkedState) this.publishInventory();
         }
         result = applied;
+      } else if (op === RUNTIME_UPDATE_CHECKS_SET) {
+        if (rejection) throw new CommandError(rejection);
+        const updates = this.runtimeUpdates;
+        if (!updates) throw new CommandError("unsupported_op");
+        const command = parseRuntimeUpdateChecksSet(signedBody);
+        const applied = { outcome: "accepted", disposition: "applied" } as const;
+        const changed = store.durable(() => {
+          const now = this.now();
+          if (command.expiresAt <= now) throw new CommandError("expired");
+          if (command.expiresAt - now > MAX_RUNTIME_UPDATE_CHECKS_TTL_MS) throw new CommandError("invalid");
+          const changed = updates.set(command.enabled, command.ifRevision);
+          persist({ kind: "final", result: applied });
+          return changed;
+        });
+        if (changed) updates.applied();
+        result = applied;
+        this.publishInventory();
       } else if (op === CODEX_RESET_CREDIT_DETAILS) {
         if (rejection) throw new CommandError(rejection);
         result = await this.readCodexResetCredits(opened, session);
@@ -2824,11 +2986,13 @@ export class Bosund {
              typeof operation.thread === "string" && this.ownsScratch(operation.thread)))) {
           throw new CommandError("scope_not_offered");
         }
-        if (!isGitHubPreviewOp(op) && op !== "task_retry" && typeof operation.thread === "string" && store.isNativeChildThread(operation.thread)) {
+        if (!isGitHubPreviewOp(op) && op !== "task_retry" && op !== "task_handoff_preview" && typeof operation.thread === "string" &&
+            store.isNativeChildThread(operation.thread)) {
           thread = operation.thread;
           throw new CommandError("read_only_thread");
         }
         if (op !== "thread_runtime_switch" && op !== "thread_continue_import" && op !== RECALL_GRANT && !isGitHubPreviewOp(op) && op !== "task_retry" &&
+            op !== "task_handoff_preview" &&
             typeof operation.thread === "string" && store.isImportedThread(operation.thread)) {
           thread = operation.thread;
           throw new CommandError(
@@ -2894,7 +3058,7 @@ export class Bosund {
               return disposition;
             });
           }
-        } else if (op === "task_retry") {
+        } else if (op === "task_retry" || op === "task_handoff_preview") {
           // A malformed body is refused before any thread lookup.
           let command: ReturnType<typeof parseTaskClientCommand>;
           try { command = parseTaskClientCommand(operation); } catch { throw new CommandError("invalid"); }
@@ -2905,23 +3069,64 @@ export class Bosund {
           }
           if (!this.opts.identity.canWriteThread(thread)) throw new CommandError("not_target");
           if (store.isImportedThread(thread) || store.isNativeChildThread(thread)) throw new CommandError("read_only_thread");
-          const rt = this.threads.get(thread);
+          let rt = this.threads.get(thread);
           if (!rt || !this.taskWriterReady(thread)) throw new CommandError("busy");
           if (!this.taskTools) throw new CommandError("unsupported_op");
-          // One durable transaction: the journal savepoint, the result withdrawal and the command ledger.
-          const applied = rt.writer.atomic(() => {
-            const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody);
-            if (receipt.kind === "drop") return null;
-            const { op: _kind, replyTo: _replyTo, at: _at, ...disposition } = receipt.result;
-            persist({ kind: "final", result: disposition });
-            return disposition;
-          }, true);
-          if (!applied) {
-            ack();
-            return;
+          // What was read for the command, off the transaction that applies it.
+          const read = async (source: CarryFetch): Promise<CarryRead | null> => {
+            const records = await this.readCarry(source);
+            if (this.stopping || session !== this.session) return null;
+            this.authorizeCommand(opened);
+            rt = this.threads.get(thread);
+            if (!rt || !this.taskWriterReady(thread)) throw new CommandError("busy");
+            return records;
+          };
+          if (command.op === "task_handoff_preview") {
+            if (!profilesEnforced()) throw new CommandError("unsupported_op");
+            if (sender.role !== "client" || !this.opts.identity.list.isActive(sender.device)) throw new CommandError("not_client");
+            const first = this.subtasks.handoffPreview(command);
+            if ("reason" in first) throw new CommandError(first.reason);
+            if (!("fetch" in first)) throw new CommandError("internal_error");
+            const records = await read(first.fetch);
+            if (!records) return;
+            const built = this.subtasks.handoffPreview(command, records);
+            if (!("handoff" in built)) throw new CommandError("reason" in built ? built.reason : "internal_error");
+            result = { outcome: "accepted", disposition: "applied", handoff: built.handoff };
+            // The excerpt goes only to the requester, and only while both threads are still readable (§5.5.1).
+            payload = {
+              scope: { kind: "handoff", thread, child: first.fetch.childThread, writer: first.fetch.writer },
+              frames: [], expiresAt: this.now() + SEVEN_DAYS,
+            };
+          } else {
+            let carried: CarryRead | undefined;
+            if (command.op === "task_retry" && command.carry) {
+              const source = this.subtasks.carryFetch(sender, command);
+              if (source) {
+                const records = await read(source);
+                if (!records) return;
+                carried = records;
+              }
+            }
+            // One durable transaction: the journal savepoint, the result withdrawal and the command ledger.
+            const applied = rt.writer.atomic(() => {
+              const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody, undefined, carried);
+              if (receipt.kind === "drop") return null;
+              const { op: _kind, replyTo: _replyTo, at: _at, ...disposition } = receipt.result;
+              persist({ kind: "final", result: disposition });
+              return disposition;
+            }, true);
+            if (!applied) {
+              ack();
+              return;
+            }
+            result = applied;
           }
-          result = applied;
         } else if (TASK_POLICY_CLIENT_OPS.has(op) || op === "task_spawn" || op === "task_cancel" || op === "task_reopen") {
+          // Give-up (§8.1b) refuses a malformed body before any thread lookup, and needs a ready writer and the task service.
+          const abandoning = op === "task_cancel" && isClientTaskCancellation(operation) && Object.hasOwn(operation, "abandon");
+          if (abandoning) {
+            try { parseTaskClientCommand(operation); } catch { throw new CommandError("invalid"); }
+          }
           if (op === "task_reopen" || isClientTaskCancellation(operation)) {
             if (typeof operation.thread !== "string") throw new CommandError("invalid");
             thread = operation.thread;
@@ -2930,6 +3135,10 @@ export class Bosund {
               throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
             }
             if (!this.opts.identity.canWriteThread(thread)) throw new CommandError("not_target");
+          }
+          if (abandoning) {
+            if (!this.taskWriterReady(thread)) throw new CommandError("busy");
+            if (!this.taskTools) throw new CommandError("unsupported_op");
           }
           const applied = store.atomic(() => {
             const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody);
@@ -2995,6 +3204,9 @@ export class Bosund {
             });
             if (cmd.op !== "permission_rule_list") this.approvalRulesChanged();
           }
+        } else if (op === "project_workspaces") {
+          const { project } = parseProjectWorkspacesCommand(operation);
+          result = { outcome: "accepted", disposition: "applied", projectWorkspaces: await this.listWorkspaces(project) };
         } else if (WORKSPACE_CLIENT_OPS.has(op)) {
           const body = parseWorkspaceCommand(operation);
           if (body.op === "workspace_action" && "workspace" in body && this.ownsScratch(body.workspace)) {
@@ -3008,8 +3220,9 @@ export class Bosund {
           if (!request) throw new CommandError("invalid");
           const project = this.retirement && this.reads.ownedProject(request.thread)?.id;
           using reservation = project ? this.retirement?.reserve(project, "file") : undefined;
-          const root = this.reads.registeredRoot(request.thread);
-          if (!root) throw new CommandError("not_found");
+          const directory = this.readRoot(request.thread);
+          if (!directory) throw new CommandError("not_found");
+          const root = directory.path;
           const scope: ReadScope = { kind: "file", thread: request.thread, epoch: request.epoch, root };
           const authorized = () => this.reads.allows(sender.device, scope);
           if (!authorized()) throw new CommandError("not_found");
@@ -3018,6 +3231,7 @@ export class Bosund {
           persist({ kind: "file_read" });
           const { frames, blob, file } = await prepareFileResult(
             request, root, envelope, (id, body) => this.opts.identity.buildCommand(sender.device, id, body), authorized,
+            directory.identity,
           );
           result = { outcome: "accepted", disposition: "applied", thread, blob, file };
           payload = { scope, frames, expiresAt: this.now() + FRAME_TTL_MS };
@@ -3051,10 +3265,10 @@ export class Bosund {
                 if (!entry) return null;
                 scope = { kind: "ref", thread: entry.thread, epoch: entry.epoch, ref };
                 const project = entry.record.data.type === "file_range" && this.reads.ownedProject(entry.thread)?.id;
-                const root = project && this.retirement?.available(project, "liveReference") !== false
-                  ? this.reads.registeredRoot(entry.thread) : undefined;
-                if (root && project) reservation = this.retirement?.reserve(project, "liveReference");
-                return { ...entry, ...(root && { root }) };
+                const directory = project && this.retirement?.available(project, "liveReference") !== false
+                  ? this.readRoot(entry.thread) : undefined;
+                if (directory && project) reservation = this.retirement?.reserve(project, "liveReference");
+                return { ...entry, ...(directory && { root: directory.path, identity: directory.identity }) };
               },
               canRead: async () => scope !== undefined && this.reads.allows(sender.device, scope),
             });
@@ -3180,11 +3394,13 @@ export class Bosund {
             if (this.ownsScratch(request.thread)) throw new CommandError("unknown_project");
             const project = this.retirement && this.reads.ownedProject(request.thread)?.id;
             using reservation = project ? this.retirement?.reserve(project, "preview") : undefined;
-            const root = this.reads.registeredRoot(request.thread);
+            const directory = this.readRoot(request.thread);
+            const root = directory?.path;
             const epoch = this.opts.identity.threadKeyEpoch(request.thread);
             if (!root || epoch === undefined) throw new CommandError("not_found");
             const scope: ReadScope = { kind: "pr", thread: request.thread, epoch, root };
-            const authorized = () => this.reads.allows(sender.device, scope);
+            const authorized = () => this.reads.allows(sender.device, scope) &&
+              Bun.deepEquals(this.readRoot(request.thread), directory);
             if (!authorized()) throw new CommandError("not_found");
             thread = request.thread;
             persist({ kind: "pr_read" });
@@ -3206,7 +3422,7 @@ export class Bosund {
             result = committed.result;
             this.publishInventory();
           } else {
-            if (!CLIENT_OPS.has(op)) throw new CommandError("unsupported_op");
+            if (!CLIENT_OPS.has(op) && !(threadForkEnabled() && FORK_CLIENT_OPS.has(op))) throw new CommandError("unsupported_op");
             const body = parseCommandBody(operation);
             if (body.op === "limit_resume" && body.now && !this.drained) {
               // Leave the signed request unacknowledged until the current mailbox reaches its barrier.
@@ -3223,6 +3439,10 @@ export class Bosund {
               if (!await this.continueImport(body, persist, session)) return;
               if (store.ledger(sender.device, envelope.id)) return;
               result = IMPORT_CONTINUED;
+            } else if (body.op === "thread_fork") {
+              if (!await this.forkThread(body, persist, session)) return;
+              if (store.ledger(sender.device, envelope.id)) return;
+              result = THREAD_CREATED;
             } else {
               result = await this.apply(body, { id: envelope.id, from: sender.device, to: this.deviceId, authorization: envelope, persist,
                 reauthorize: () => this.authorizeCommand(opened) });
@@ -3481,8 +3701,8 @@ export class Bosund {
   private localTaskReference(thread: string, ref: string) {
     const matches = this.reads.refRecords(ref).filter(record => record.thread === thread);
     if (matches.length !== 1) return null;
-    const root = this.reads.registeredRoot(thread);
-    return { ...matches[0]!, ...(root && { root }) };
+    const directory = this.readRoot(thread);
+    return { ...matches[0]!, ...(directory && { root: directory.path, identity: directory.identity }) };
   }
 
   private async receiveTaskReferenceResult(opened: OpenedCommand, session: number): Promise<boolean> {
@@ -3586,11 +3806,11 @@ export class Bosund {
       await proveLive();
       return { ...result, original };
     }
-    const root = this.reads.registeredRoot(caller.thread);
-    const base = root && data.base ? await gitBase(root) : undefined;
+    const directory = this.readRoot(caller.thread);
+    const base = directory && data.base ? await gitBase(directory.path) : undefined;
     await proveLive();
-    const project = root && base && this.reads.registeredRoot(caller.thread) === root
-      ? { root, remote: base.remote } : undefined;
+    const project = directory && base && Bun.deepEquals(this.readRoot(caller.thread), directory)
+      ? { root: directory.path, ...(directory.identity && { identity: directory.identity }), remote: base.remote } : undefined;
     const mapping = mapFileReference(record, row.parentThread, project);
     return { ...result, original: { ...original, path: data.path, ...(data.base && { base: data.base }) },
       mapping: { version: mapping.version, ...("path" in mapping && { path: mapping.path }) } };
@@ -3658,7 +3878,7 @@ export class Bosund {
   /** Everything `sendTaskCommand` checks before it writes, with the envelope signed and sealed. Writes nothing. */
   private checkTaskCommand(thread: string, target: string, body: Record<string, unknown> & {
     op: "task_spawn" | "task_send" | "task_cancel";
-  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean }, at = this.now()) {
+  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean; replaces?: string | undefined }, at = this.now()) {
     if (!this.reads.ownsThread(thread)) throw new CommandError("not_found");
     this.opts.identity.list.requireOpen();
     if (this.opts.identity.list.get(target)?.revokedSeq !== undefined) throw new CommandError("target_revoked");
@@ -3677,7 +3897,8 @@ export class Bosund {
     const wire = options?.localOnly && body.op !== "task_cancel"
       ? { ...body, refs: this.wireTaskReferences(thread, target, sources) } : body;
     const { envelope, text } = this.taskEnvelope(target, options?.id ?? "cmd_" + crypto.randomUUID(), wire);
-    this.taskGrants.admit(thread, envelope, body, at, { ...(options?.idempotent && { idempotent: true }) });
+    this.taskGrants.admit(thread, envelope, body, at,
+      { ...(options?.idempotent && { idempotent: true }), ...(options?.replaces && { replaces: options.replaces }) });
     return { envelope, text, sources };
   }
 
@@ -3685,8 +3906,8 @@ export class Bosund {
    * A user retry's spawn checked in full, read-only: staging, content, ownership, identity, writer readiness, the
    * sealed envelope under its real command id, and the outbox admission at this time. The result is persisted as is.
    */
-  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined):
-    SealedSpawn | { reason: ResultReason } {
+  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined,
+    replaces?: string): SealedSpawn | { reason: ResultReason } {
     const stage = stageRefusal(spawn);
     if (stage) return { reason: stage };
     const thread = spawn.parentThread;
@@ -3704,7 +3925,8 @@ export class Bosund {
     if (!this.taskWriterReady(thread)) return { reason: "busy" };
     const at = this.now();
     try {
-      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" }, { id, localOnly: true }, at);
+      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" },
+        { id, localOnly: true, replaces }, at);
       return { spawn: structuredClone(spawn), envelope, at };
     } catch (error) {
       const code = error instanceof CommandError || error instanceof ProtocolError ? error.code : undefined;
@@ -3842,20 +4064,21 @@ export class Bosund {
       if (!header || !Bun.deepEquals(header, { thread: spawn.parentThread, task: spawn.task, attempt: spawn.attempt, run: spawn.parentRun }) ||
           runtime!.info.mode !== start.mode || runtime!.info.cwd !== cwd) throw new CommandError("invalid");
       if (profilesEnforced() && !childRuntimeMatches(childHeader!, runtime!.info.runtime, spawn)) throw new CommandError("invalid");
-      const result = await runtime!.startTask(start.input, () => {
-        return this.identityReady && tasks.beginStart(token, start);
+      const result = await runtime!.startTask(start.input, (_run, _gen, first) => {
+        return this.identityReady && tasks.beginStart(token, start, first);
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
-      }, "new", workspaceRequest ? {
+      }, "new", undefined, workspaceRequest ? {
         ...(spawn.exactStart && { prepare: () => this.workspaces.verifyInitial(start.childThread, { exact: true }) }),
-      } : undefined);
+      } : undefined, spawn.handoff !== undefined);
       if (result && "deferred" in result) {
         // The runtime session changed during preparation: the claim is released below and taken again.
         deferred = true;
       } else if (result && "refused" in result && result.gated) {
         // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
+        result.settle?.();
       } else if (result && "refused" in result) {
         const inventory = this.opts.discovery?.inventory.inventory().find(entry => entry.id === spawn.runtime);
         const startFailure = inventory?.installed === false ? "runtime_missing"
@@ -3864,6 +4087,7 @@ export class Bosund {
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_unavailable",
           // An exact start has no failed-start successor: it would not carry the requirement the user approved.
           ...(spawn.orchestrationVersion === 1 && !spawn.exactStart && startFailure && { startFailure }) });
+        result.settle?.();
       }
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
@@ -3907,7 +4131,16 @@ export class Bosund {
     if (!row?.startClaim || !row.runtimeGen || row.childThread !== thread || row.run !== run) return;
     const id = { task: row.task, attempt: row.attempt };
     if (tasks.runtimeState({ id, childThread: thread, claim: row.startClaim, run, runtimeGen: row.runtimeGen },
-      { ...id, state: "paused", reason: "usage_limit", limit })) this.wakeTasks();
+      { ...id, state: "paused", reason: "usage_limit", limit: this.pausedLimit(thread, limit) })) this.wakeTasks();
+  }
+
+  /**
+   * The pause as its parent is told it. A child that asked for a secret is never carried (§8.8); no run is active at a
+   * pause, so none appears later.
+   */
+  private pausedLimit(thread: string, limit: LimitState): LimitState {
+    if (!profilesEnforced() || !this.opts.store.items(thread, "secret_request").length) return limit;
+    return { ...limit, noCarry: "secret_request" };
   }
 
   private observeChildRun(thread: string, run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void {
@@ -3990,7 +4223,13 @@ export class Bosund {
         void startFollowUp.then(result => {
           if (!handoff) finish();
           else if (result && "refused" in result) {
-            failUnconfirmedHandoff("runtime_unavailable", "Child follow-up could not start", false);
+            // A cancel recorded before the runtime's final gate wrote nothing: the attempt is cancelled, not failed.
+            if (!confirmed && tasks.journal.target(handoff.id.attempt)?.cancellingAt !== undefined) {
+              if (peerBatchIds.length) tasks.unmarkPeerDelivered(ref.id, peerBatchIds);
+              runtime.discardTaskFollowUps();
+              tasks.runtimeState(handoff, { ...handoff.id, state: "cancelled" });
+              this.wakeTasks();
+            } else failUnconfirmedHandoff("runtime_unavailable", "Child follow-up could not start", false);
           } else if (!confirmed) {
             failUnconfirmedHandoff("transport_error", "Child follow-up handoff failed", true);
           }
@@ -4014,7 +4253,8 @@ export class Bosund {
     } else if (outcome.failure?.class === "usage_limit") {
       const item = this.opts.store.item(thread, LIMIT_ITEM);
       if (item?.status === "waiting" && item.run === run) {
-        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit", limit: parseLimitRecord(item).data });
+        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit",
+          limit: this.pausedLimit(thread, parseLimitRecord(item).data) });
       }
     } else {
       runtime?.discardTaskFollowUps();
@@ -4161,10 +4401,20 @@ export class Bosund {
             break;
           }
           case "spawn": break; // Committed to the sealed outbox with the attempt.
+          case "notice": {
+            const { parentThread, parentRun, item, data } = effect;
+            if (!this.taskThreadKept(parentThread)) break;
+            const runtime = this.threads.get(parentThread);
+            if (!runtime || !this.taskWriterReady(parentThread)) continue;
+            if (!this.opts.store.item(parentThread, item)) {
+              runtime.writer.write({ kind: "notice", item, run: parentRun, status: "completed", ts: this.now(), data });
+            }
+            break;
+          }
           case "cancel": {
             const row = tasks.journal.parent(effect.id.attempt);
             tasks.journal.atomic(() => {
-              if (row && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
+              if (row && !row.abandoned && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
                 ...effect.id, op: "task_cancel", reason: effect.reason,
               }, { id: "cmd_task_cancel_" + id, defer: true });
               tasks.journal.finishEffect(id);
@@ -4271,9 +4521,10 @@ export class Bosund {
             continue;
           }
           case "cancel_limit": {
-            const runtime = this.threads.get(effect.childThread);
-            if (!runtime?.cancelTaskLimit(effect.run, effect.id.attempt, effect.pauseId)) continue;
-            break;
+            // The owner completes the stop and removes this effect; nothing here waits for it (§5.7).
+            const info = this.opts.store.thread(effect.childThread);
+            (this.threads.get(effect.childThread) ?? (info && this.runtime(info)))?.requestStop(effect.id.attempt);
+            continue;
           }
           case "peer_message": {
             const message = tasks.journal.peerMessage(effect.messageId);
@@ -4494,6 +4745,7 @@ export class Bosund {
       : isTerminal(row.state) ? "failed" : "waiting";
     const outcome = row.outcome?.state === row.state ? row.outcome : undefined;
     const run = row.state === "stalled" ? row.outcome?.run : outcome?.run;
+    const retirement = this.subtasks.retirementCard(row);
     let card: RecordBody = { item: row.task, kind: "task", run: row.parentRun, ts: row.since, status, data: {
       task: row.task, attempt: row.attempt, state: row.state, since: row.since,
       ...(row.state !== "queued" && { childThread: row.childThread }),
@@ -4507,7 +4759,8 @@ export class Bosund {
       ...(row.delegation?.dependencies.length && { dependsOn: row.delegation.dependencies }),
       ...(run && { run }), ...(outcome?.reason && { reason: outcome.reason }),
       ...(row.breaker?.state === "open" && { reason: "start_breaker_open" }),
-      ...(row.queueApproved && row.state === "blocked" && { reason: "queue_full" }),
+      ...(row.queueApproved && row.state === "blocked" && !this.subtasks.taskRetirementPending(row.task) && { reason: "queue_full" }),
+      ...retirement,
       ...(outcome?.pending && { pending: outcome.pending }), ...(outcome?.limit && { limit: outcome.limit }),
       ...(outcome?.resultFormat === "json" ? { resultFormat: "json",
         ...(outcome.result !== undefined && { result: outcome.result }),
@@ -4515,16 +4768,24 @@ export class Bosund {
       } : outcome?.result !== undefined && { result: { summary: outcome.result } }),
       ...(outcome?.failure && { failure: outcome.failure }),
     } };
-    if (row.sentText !== undefined) {
+    // A replacement that ended before it was sent has nothing sent. The text it was to send stays on its card, marked as
+    // never sent: a reader checks the offers against it, and says its context never arrived.
+    const unsent = row.sentText === undefined && endedUnsent(row);
+    const text = offeredText(row);
+    if (text !== undefined) {
       const withContext = { ...card, data: { ...card.data, contextSent: {
-        text: row.sentText,
+        text,
         refs: original.refs.map(ref => ref.ref),
         attachments: original.attachments.map(attachment => attachment.id),
         parentHistory: false,
+        ...(unsent && { unsent: true }),
       } } };
       // A reader checks the retry action against the exact text sent, so the action needs the context beside it.
+      // The reassign action binds that text too.
       const retry = this.subtasks.retryCard(row);
-      const withRetry = retry && { ...withContext, data: { ...withContext.data, retry } };
+      const reassign = this.subtasks.reassignCard(row);
+      const withRetry = (retry || reassign) &&
+        { ...withContext, data: { ...withContext.data, ...(retry && { retry }), ...(reassign && { reassign }) } };
       // Keep the state and prompt bindings intact when the child record is needed for the full context.
       if (withRetry && rt.writer.measure(withRetry, true) <= rt.writer.maxBytes) card = withRetry;
       else if (rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
@@ -4654,6 +4915,8 @@ export class Bosund {
     if (!project || info.project !== project || !registration ||
         !links || links.length !== 1 || links[0]?.path !== registration.path ||
         links[0].remote?.toLowerCase() !== "github.com/" + repo) throw new CommandError("not_found");
+    // Every checkout from an attached thread would switch the branch of a worktree it does not own (§5.6.3).
+    if (this.workspaces.attached(thread) && signed?.path === undefined) throw new CommandError("conflict");
     try {
       const pin = projects.terminalDirectory?.(project);
       if (projects.terminalDirectory && (!pin || pin.path !== registration.path || !verifyDirectoryName(pin))) {
@@ -4678,7 +4941,8 @@ export class Bosund {
       if (this.opts.store.isImportedThread(info.thread)) continue;
       // Runtime folder admission requires the recorded cwd to be canonical before dispatch.
       // Do not resolve unrelated stored checkout paths while holding this checkout's lock.
-      if (info.cwd === root && (!this.recovered.has(info.thread) || this.workspaceRuntime(info.thread).active)) {
+      if ((info.cwd === root || this.workspaces.rootIs(info.thread, root)) &&
+          (!this.recovered.has(info.thread) || this.workspaceRuntime(info.thread).active)) {
         throw new CommandError("busy");
       }
     }
@@ -4719,6 +4983,13 @@ export class Bosund {
         return Bun.deepEquals(this.checkoutBinding(scope.thread, scope.repo), scope.binding);
       } catch { return false; }
     }
+    if (scope.kind === "handoff") {
+      const { store, identity } = this.opts;
+      const local = scope.writer === this.deviceId;
+      return !identity.list.frozen && identity.list.isActive(sender) && identity.list.get(sender)?.role === "client" &&
+        identity.list.isActive(scope.writer) && !!store.thread(scope.thread) && identity.canWriteThread(scope.thread) &&
+        !store.deletionFenced(scope.child) && (!local || !!store.thread(scope.child));
+    }
     if (scope.kind !== "github_preview") return this.reads.allows(sender, scope);
     return this.now() < scope.expiresAt && this.now() < scope.until &&
       this.githubPreviewProjectMatches(sender, scope, scope.target);
@@ -4739,16 +5010,24 @@ export class Bosund {
     const store = this.opts.store;
     store.expireFrames(this.now());
     const entries = store.pendingPrivateReplies();
-    const preview = entries.find(({ sender, id, scope }) => scope.kind === "github_preview" && !skipped.has(id) && this.allowsPrivateReply(sender, scope));
+    // A reply that depends on state held elsewhere is checked there before every enqueue and replay.
+    const remote = (scope: ReadScope) => scope.kind === "github_preview" || scope.kind === "handoff" && scope.writer !== this.deviceId;
+    const preview = entries.find(({ sender, id, scope }) => remote(scope) && !skipped.has(id) && this.allowsPrivateReply(sender, scope));
     for (const { sender, id, scope } of entries) {
-      if (scope.kind !== "github_preview" && this.allowsPrivateReply(sender, scope) && this.queuePrivateReply(sender, id)) return;
+      if (!remote(scope) && this.allowsPrivateReply(sender, scope) && this.queuePrivateReply(sender, id)) return;
     }
-    if (this.checkingPreviewReply || preview?.scope.kind !== "github_preview") return;
+    if (this.checkingPreviewReply || !preview || preview.scope.kind !== "github_preview" && preview.scope.kind !== "handoff") return;
     this.checkingPreviewReply = true;
     const { sender, id, scope } = preview;
     const session = this.session;
     const allowed = () => session === this.session && !this.stopping && this.allowsPrivateReply(sender, scope);
-    void this.githubPreviews.canDeliver(scope, allowed).then(valid => {
+    // The account service confirms the child's history was not deleted, as remote recall does.
+    const checked = scope.kind === "handoff"
+      ? threadLive(scope.child, scope.writer, {
+        identity: this.opts.identity, signal: this.carryAbort.signal, ...(this.opts.relay && { relay: this.opts.relay }),
+      })
+      : this.githubPreviews.canDeliver(scope as Extract<ReadScope, { kind: "github_preview" }>, allowed);
+    void checked.then(valid => {
       this.checkingPreviewReply = false;
       if (valid && allowed() && this.queuePrivateReply(sender, id)) return;
       skipped.add(id);
@@ -4790,10 +5069,12 @@ export class Bosund {
       outcome: result.outcome === "accepted" ? `accepted:${result.disposition}` : `${result.outcome}:${result.reason}`,
       resultId: reply.id, result: sealed,
     }, this.now(), payload);
-    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS;
+    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS ||
+      // The sealed excerpt and its two-thread read scope are one disposition, durable before the acknowledgement (§5.5.1).
+      op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;
@@ -4829,19 +5110,20 @@ export class Bosund {
     return result;
   }
 
-  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     const switching = body.op === "thread_runtime_switch";
+    const settling = body.op === "thread_fork_seed_settle";
     const artifactOp = body.op === "artifact_reply" || body.op === "artifact_delete";
     if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError(switching ? "closed" : "not_found");
     if ((switching || artifactOp) && this.opts.store.isImportedThread(body.thread)) throw new CommandError("read_only_thread");
     const existing = this.threads.get(body.thread);
     const info = existing ? null : this.opts.store.thread(body.thread);
     if (!existing && !info) {
-      const author = (body.op === "limit_resume" || body.op === "session_restart" || switching || artifactOp) ? this.opts.store.lastEnvelope(body.thread)?.author : undefined;
+      const author = (body.op === "limit_resume" || body.op === "session_restart" || switching || artifactOp || settling) ? this.opts.store.lastEnvelope(body.thread)?.author : undefined;
       throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
     }
     if (!this.opts.identity.canWriteThread(body.thread)) {
-      throw new CommandError(body.op === "session_restart" || switching || artifactOp ? "not_target" : "busy");
+      throw new CommandError(body.op === "session_restart" || switching || artifactOp || settling ? "not_target" : "busy");
     }
     if (this.opts.store.scratchRemoval(body.thread) && (body.op === "send" || body.op === "queue_edit" || body.op === "artifact_reply")) {
       throw new CommandError("unavailable");
@@ -4879,9 +5161,16 @@ export class Bosund {
           ...selection, model: body.model ?? null, base: body.base ?? null, ...(body.profile !== undefined && { profile: body.profile }),
         })
       : null;
+    const attachRequest = body.workspace === "attach"
+      ? commandDigest({
+          source: "client", project: body.project, runtime: body.runtime, mode: body.mode,
+          ...selection, model: body.model ?? null, attach: body.worktree, ...(body.profile !== undefined && { profile: body.profile }),
+        })
+      : null;
     const existing = store.preparedThread(body.thread) ?? store.thread(body.thread);
     if (existing) {
-      if (("nonce" in existing && existing.continuation) || store.importContinuation(body.thread)) throw new CommandError("thread_exists");
+      if (("nonce" in existing && (existing.continuation || existing.fork)) || store.importContinuation(body.thread) ||
+          store.forkIntent(body.thread)) throw new CommandError("thread_exists");
       const creation = ("nonce" in existing ? existing.creation?.selection : store.threadSettings(body.thread)?.creation)
         ?? (existing.model === null ? {} : { model: existing.model });
       let creationRuntime = existing.scratch?.creationRuntime ?? store.item(body.thread, "itm_thread")?.data.runtime ?? existing.runtime;
@@ -4898,7 +5187,11 @@ export class Bosund {
       const same = sameProfile && existing.project === body.project && creationRuntime === body.runtime &&
         creation.model === selection.model && creation.effort === selection.effort && creation.fast === selection.fast &&
         ("nonce" in existing ? existing.mode : store.creationPermissionMode(existing)) === body.mode && (!("nonce" in existing) || existing.nonce === body.nonce);
-      if (!same || !this.workspaces.matches(body.thread, workspaceRequest)) throw new CommandError("thread_exists");
+      // A rejected attach keeps its intent in the preparation; its row is gone.
+      const intent = workspaceRequest ?? attachRequest;
+      const sameIntent = "nonce" in existing && existing.attach ? existing.attach.request === intent
+        : this.workspaces.matches(body.thread, intent);
+      if (!same || !sameIntent) throw new CommandError("thread_exists");
       if (body.project === null && store.scratchRemoval(body.thread)) throw new CommandError("unavailable");
       if (!("nonce" in existing)) {
         if (existing.project === null && !this.scratchValid(existing)) throw new CommandError("unavailable");
@@ -4933,15 +5226,29 @@ export class Bosund {
       await this.verifyProjectFolders(project.id, [project.path]);
       if (this.opts.projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
     }
-    const cwd = workspaceRequest
-      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path;
+    const attached = attachRequest !== null && body.workspace === "attach"
+      ? await attachWorktree(this.attachHost(), () => this.workspaces.activeOwner, {
+          thread: body.thread, project: project.id, checkout: project.path, worktree: body.worktree, request: attachRequest,
+        }) : undefined;
+    const cwd = attached?.path ?? (workspaceRequest
+      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path);
     const info: PreparedThread = {
       thread: body.thread, nonce: body.nonce, runtime: body.runtime, project: project.id,
       cwd, model: settings.model, mode: body.mode, createdAt: this.now(),
       ...(body.profile !== undefined && { profile: body.profile as ProfileId }),
       creation: { selection, settings },
+      ...(attached && body.workspace === "attach" && attachRequest !== null &&
+        { attach: { worktree: body.worktree, request: attachRequest } }),
     };
-    return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+    if (!attached) return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+    // The owner's item says the workspace is held while the thread is still being created.
+    this.workspaces.republish(attached);
+    try {
+      return await this.prepareGenesis(info, persist, session, false);
+    } finally {
+      // Without a thread or a preparation nothing can complete this attachment.
+      if (!store.thread(body.thread) && !store.preparedThread(body.thread)) this.workspaces.releaseAttachment(body.thread);
+    }
   }
 
   /**
@@ -4949,7 +5256,7 @@ export class Bosund {
    * own profile and `approval_required` (`unsupported_setting`); a profile this writer does not execute now is
    * `runtime_unavailable`.
    */
-  private admitCreateProfile(body: Extract<CommandBody, { op: "thread_create" }>): void {
+  private admitCreateProfile(body: { thread: string; runtime: string; project: string | null; mode: BosunMode; profile?: string }): void {
     const profile = runtimeProfile(body.runtime);
     if (!profile) {
       if (body.profile !== undefined) throw new CommandError("invalid");
@@ -5022,6 +5329,8 @@ export class Bosund {
         (!runtime.health.ok && runtime.health.failure?.class !== "unknown"))) throw new CommandError("runtime_unavailable");
     if (!this.workspaces.matches(body.thread, null)) throw new CommandError("thread_exists");
     const settings = resolveSettings(this.models(source.runtime), {});
+    // §5.2: refuse a directory inside an attached worktree, and keep one from being attached around this one.
+    using _pin = this.workspaces.continuations.hold(body.thread, workspace.cwd.path);
     const continuation = body.method === "native"
       ? await this.prepareNativeImport(body, source, workspace, settings.model)
       : prepareImportContext(store, identity, this.writer(source.thread), { ...body, workspace });
@@ -5033,6 +5342,130 @@ export class Bosund {
       creation: { selection: {}, settings }, continuation,
     };
     return await this.prepareGenesis(info, persist, session, false);
+  }
+
+  private openFork(thread: string, sealed: string): PreparedFork {
+    return openForkState<PreparedFork>(this.opts.identity.machine, thread, sealed);
+  }
+
+  /** `thread_fork` (§*Thread fork*): checks F2 to F14 in order. Authority is fixed at the synchronous prepare commit. */
+  private async forkThread(body: ThreadForkCommand, persist: CommandContext["persist"], session: number): Promise<boolean> {
+    const { store, identity, projects } = this.opts;
+    if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError("not_found");
+    if (identity.list.frozen) throw new CommandError("fork");
+    if (identity.threadIdFor(body.nonce) !== body.thread) throw new CommandError("bad_thread_id");
+    // The destination answers before any current state is read, so a completed or rejected intent replays unchanged.
+    if (store.deletionFenced(body.thread)) throw new CommandError("thread_exists");
+    const intent = forkIntent(body);
+    const prepared = store.preparedThread(body.thread);
+    if (prepared || store.thread(body.thread)) {
+      const saved = prepared ? prepared.fork && this.openFork(body.thread, prepared.fork.sealed).intent
+        : (sealed => sealed ? openForkState<ForkIntent>(identity.machine, body.thread, sealed) : undefined)(store.forkIntent(body.thread));
+      if (!saved || !sameForkIntent(saved, intent)) throw new CommandError("thread_exists");
+      if (!prepared) return true;
+      if (prepared.rejected) throw new CommandError(prepared.rejected);
+      persist({ kind: "thread_create" });
+      return await this.completePreparedThread(prepared, session);
+    }
+    if (body.method !== "context") throw new CommandError("unavailable");
+    const projectId = this.forkSource(body).source.project!;
+    using reservation = this.retirement?.reserve(projectId, "runtime");
+    const project = projects.resolve(projectId);
+    if (!project) throw new CommandError("unknown_project");
+    if (projects.folderAccess) {
+      await this.verifyProjectFolders(project.id, [project.path]);
+      if (projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
+    }
+    this.admitFork(body, this.forkSource(body).source);
+    const workspaceRequest = body.workspace === "worktree"
+      ? commandDigest({ source: "fork", project: project.id, intent }) : null;
+    if (!workspaceRequest && !this.workspaces.matches(body.thread, null)) throw new CommandError("thread_exists");
+    const cwd = workspaceRequest
+      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path;
+    const directory = this.forkSource(body).source.cwd;
+    const changesNotCopied = cwd === directory ? false : await this.forkSourceChanges(body.sourceThread, directory);
+
+    // The final snapshot. Nothing awaits from here to the prepare commit.
+    const { source, cut } = this.forkSource(body);
+    if (source.project !== project.id || projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
+    this.admitFork(body, source);
+    const route = forkRoute(store, source);
+    const workspace = workspaceRequest ? "worktree" : cwd === source.cwd ? "same" : "checkout";
+    const estimator = this.threads.get(source.thread)?.currentAdapter ?? undefined;
+    const { seed, empty } = forkSeedContent(store, source.thread, cut.kept, workspace,
+      text => withinContextBudget(estimator, text));
+    const fork: PreparedFork = {
+      intent, kept: cut.kept, seed, empty, workspace, changesNotCopied, route, sourceMode: source.mode,
+      lineage: { sourceThread: source.thread, anchor: body.item, through: cut.through, method: "context",
+        seed: cut.through === null ? "none" : "excerpt" },
+    };
+    const settings: RunSettings = { model: route.settingsModel, effort: route.effort as RunSettings["effort"], fast: route.fast };
+    const profile = profilesEnforced() ? body.profile as ProfileId | undefined : undefined;
+    const info: PreparedThread = {
+      thread: body.thread, nonce: body.nonce, runtime: source.runtime, project: project.id, cwd,
+      model: settings.model, mode: body.mode, createdAt: this.now(), ...(profile !== undefined && { profile }),
+      creation: { selection: {
+        ...(settings.model !== null && { model: settings.model }), ...(settings.effort !== null && { effort: settings.effort }),
+        ...(settings.fast && { fast: true }),
+      }, settings },
+      fork: { sealed: sealForkState(identity.machine, body.thread, fork) },
+    };
+    return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+  }
+
+  /** F5 to F9: the source and the cut, from current state. */
+  private forkSource(body: ThreadForkCommand): { source: ThreadInfo; cut: ReturnType<typeof resolveForkCut> } {
+    const { store, identity } = this.opts;
+    const source = store.thread(body.sourceThread);
+    if (!source) {
+      const author = store.lastEnvelope(body.sourceThread)?.author;
+      throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
+    }
+    if (!identity.canWriteThread(source.thread)) throw new CommandError("not_target");
+    if (store.isImportedThread(source.thread)) throw new CommandError("read_only_thread");
+    if (store.item(source.thread, "itm_thread")?.data.parent || source.scratch || source.project === null ||
+        source.thread === this.subtasks.journal.incomingThread()) throw new CommandError("unsupported_target");
+    if (store.deletionFenced(source.thread) || this.workspaces.blocked(source.thread)) throw new CommandError("closed");
+    if (!this.recovered.has(source.thread)) throw new CommandError("busy");
+    if (runtimeEpochOf(store, source.thread) !== body.expectedRuntimeEpoch) throw new CommandError("stale_runtime");
+    return { source, cut: resolveForkCut(store, source.thread, body.item) };
+  }
+
+  /** F11 and F12: the runtime is usable, the mode narrows and the profile is freshly consented. */
+  private admitFork(body: ThreadForkCommand, source: ThreadInfo): void {
+    const runtime = this.opts.discovery?.inventory.inventory().find(entry => entry.id === source.runtime);
+    if (this.opts.discovery && (!runtime?.installed || runtime.login === "logged_out" ||
+        (!runtime.health.ok && runtime.health.failure?.class !== "unknown"))) throw new CommandError("runtime_unavailable");
+    if (this.forkModeWider(body.mode, source)) throw new CommandError("unsupported_setting");
+    if (profilesEnforced()) this.admitCreateProfile({ thread: body.thread, runtime: source.runtime, project: source.project,
+      mode: body.mode, ...(body.profile !== undefined && { profile: body.profile }) });
+  }
+
+  private forkModeWider(mode: BosunMode, source: ThreadInfo): boolean {
+    const cap = this.opts.openAdapter.permissionModeCap?.(source.runtime);
+    return modeRank(mode) > modeRank(source.mode as BosunMode) ||
+      ((mode === "auto_edit" || mode === "full_access") && (!cap || effectiveMode(mode, cap) !== mode));
+  }
+
+  /** The genesis recheck of a prepared fork. Synchronous: it runs inside the genesis transaction. */
+  private revalidateFork(info: PreparedThread): ResultReason | undefined {
+    const { store, projects } = this.opts;
+    const fork = this.openFork(info.thread, info.fork!.sealed);
+    const source = store.thread(fork.intent.sourceThread);
+    if (!source || store.deletionFenced(source.thread)) return "closed";
+    if (runtimeEpochOf(store, source.thread) !== fork.intent.expectedRuntimeEpoch ||
+        !sameForkRoute(forkRoute(store, source), fork.route)) return "stale_runtime";
+    if (this.forkModeWider(info.mode as BosunMode, source)) return "unsupported_setting";
+    if (profilesEnforced() && info.profile !== undefined) {
+      try {
+        this.admitCreateProfile({ thread: info.thread, runtime: info.runtime, project: info.project, mode: info.mode as BosunMode,
+          profile: info.profile });
+      } catch (error) {
+        if (error instanceof CommandError) return resultReason(error.code);
+        throw error;
+      }
+    }
+    if (info.project === null || !projects.resolve(info.project)) return "project_removed";
   }
 
   private reserveImportSource(thread: string): Disposable | undefined {
@@ -5057,18 +5490,64 @@ export class Bosund {
       }
       const signed = this.reads.ownedProject(info.thread);
       const checkout = signed && this.opts.projects.resolve(signed.id)?.path;
-      return !!signed && !!checkout && signed.path === (this.workspaces.owns(info.thread) ? undefined : checkout) &&
+      return !!signed && !!checkout && signed.path === (this.workspaces.bound(info.thread) ? undefined : checkout) &&
         this.workspaces.recordedRoot(info.thread, checkout) === info.cwd;
     } catch {
       return false;
     }
   }
 
+  /** Whether a fork's source has changes the fork leaves behind. A thread bound to a worktree is read only in its
+   * verified directory, and the answer is discarded if the directory changed meanwhile (§5.11). */
+  private async forkSourceChanges(thread: string, directory: string): Promise<boolean | "unknown"> {
+    const bound = this.workspaces.bound(thread);
+    const root = bound ? this.workspaces.verifiedRoot(thread, "read") : undefined;
+    if (bound && root?.path !== directory) return "unknown";
+    const changed = await workspaceStatus(directory, workspaceGit(directory))
+      .then(status => status.modified + status.untracked > 0, () => "unknown" as const);
+    return root && !this.workspaces.unchanged(root) ? "unknown" : changed;
+  }
+
+  private attachHost(): ListingHost {
+    const { store, projects, home } = this.opts;
+    return {
+      home, store, projects, workspaces: this.workspaces,
+      deleted: thread => store.deletionFenced(thread) ||
+        !!store.log.db.query("SELECT 1 FROM thread_delete_workspace WHERE thread = ?").get(thread),
+      committed: thread => !!store.thread(thread),
+      threads: () => store.threads().filter(info => !store.deletionFenced(info.thread) && !store.isImportedThread(info.thread))
+        .map(info => ({ thread: info.thread, cwd: info.cwd })),
+    };
+  }
+
+  private async listWorkspaces(project: string) {
+    using reservation = this.retirement?.reserve(project, "runtime");
+    const registration = this.opts.projects.resolve(project);
+    if (!registration) throw new CommandError("unknown_project");
+    if (this.opts.projects.folderAccess) {
+      await this.verifyProjectFolders(project, [registration.path]).catch(error => {
+        throw error instanceof CommandError && error.code === "not_found" ? new CommandError("unavailable") : error;
+      });
+    }
+    return await listProjectWorkspaces(this.attachHost(), project, registration.path);
+  }
+
+  /** The directory a thread's file reads use. A bound thread's is verified now and carries its identity. */
+  private readRoot(thread: string): { path: string; identity?: DirectoryIdentity } | undefined {
+    // Verified before anything else looks: the registration check verifies again, and must not supply the identity.
+    const bound = this.workspaces.bound(thread);
+    const verified = bound ? this.workspaces.verifiedRoot(thread, "read") : undefined;
+    const path = this.reads.registeredRoot(thread);
+    if (!path) return;
+    if (!bound) return { path };
+    return verified?.path === path ? { path, identity: verified.identity } : undefined;
+  }
+
   private prWatcherRoot(thread: string): string | undefined {
     const binding = this.reads.ownedProject(thread);
     const checkout = binding && this.opts.projects.resolve(binding.id)?.path;
-    if (checkout && binding.path === (this.workspaces.owns(thread) ? undefined : checkout)) {
-      return this.workspaces.recordedRoot(thread, checkout);
+    if (checkout && binding.path === (this.workspaces.bound(thread) ? undefined : checkout)) {
+      return this.workspaces.bound(thread) ? this.workspaces.verifiedRoot(thread, "watch")?.path : checkout;
     }
   }
 
@@ -5079,7 +5558,8 @@ export class Bosund {
     }
     const checkout = this.opts.projects.resolve(info.project)?.path;
     if (!checkout) throw new CommandError("unknown_project");
-    await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
+    if (this.workspaces.attached(info.thread)) return this.verifyAttachedFolder(info, info.project, checkout);
+    const probes = await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
     const verified = await this.workspaces.verifyRuntimeRoot(info.thread, checkout).catch(error => {
       if (error instanceof ProtocolError && (error.code === "not_readable" || error.code === "busy")) {
         throw new CommandError(error.code);
@@ -5088,6 +5568,48 @@ export class Bosund {
     });
     if (!verified ||
         this.opts.projects.resolve(info.project)?.path !== checkout) throw new CommandError("unavailable");
+    const root = probes.find(probe => probe.status === "ready" && probe.directory.path === info.cwd);
+    if (root?.status === "ready") this.workspaces.recordRoot(info.thread, root.directory);
+  }
+
+  private async verifyAttachedFolder(info: ThreadInfo, project: string, checkout: string): Promise<void> {
+    await this.verifyProjectFolders(project, [checkout]);
+    const check = await this.workspaces.probeAttachment(info.thread);
+    if (check === "replaced" || check === "absent") await this.settleAttachment(info.thread);
+    if (check === "denied") throw new CommandError("not_readable");
+    if (check !== "verified") throw new CommandError("unavailable");
+    const root = this.workspaces.verifiedRoot(info.thread, "runtime");
+    if (root?.path !== info.cwd) throw new CommandError("unavailable");
+    this.workspaces.recordRoot(info.thread, root.identity);
+  }
+
+  /** §5.11 "Missing worktree": end unsent work, record the state and close the thread, once. */
+  private async settleAttachment(thread: string): Promise<boolean> {
+    const rt = this.threads.get(thread);
+    if (!rt || this.stopping || !this.opts.identity.canWriteThread(thread)) return false;
+    return await this.workspaces.settleMissing(thread, attachment => {
+      rt.writer.atomic(() => {
+        setAttachmentState(this.opts.store.log.db, thread, "missing");
+        rt.settleMissingWorktree();
+        const item = this.opts.store.item(thread, WORKSPACE_ATTACHMENT_ITEM);
+        if (item) {
+          rt.writer.write({ ...item, ts: this.now(), data: { ...item.data, state: "missing" } });
+        }
+      }, true);
+    });
+  }
+
+  /** §5.11: the branch of an attached worktree may move under the thread; its item follows it. */
+  private async observeAttachment(thread: string): Promise<void> {
+    const rt = this.threads.get(thread);
+    const root = this.workspaces.attached(thread) ? this.workspaces.verifiedRoot(thread, "runtime") : undefined;
+    if (!rt || !root || !this.opts.identity.canWriteThread(thread)) return;
+    const head = await runArgv(projectGit(root.path, ["symbolic-ref", "--quiet", "HEAD"]), { cwd: "/", timeoutMs: 2_000 });
+    const branch = head.exitCode === 0 ? head.stdout.trim() : head.exitCode === 1 ? null : undefined;
+    // Read by path: discarded if the directory changed meanwhile.
+    const item = this.opts.store.item(thread, WORKSPACE_ATTACHMENT_ITEM);
+    if (branch === undefined || !item || item.data.branch === branch || !this.workspaces.unchanged(root)) return;
+    rt.writer.write({ ...item, ts: this.now(), data: { ...item.data, branch } });
   }
 
   private probeProjectFolder(path: string) {
@@ -5095,7 +5617,7 @@ export class Bosund {
       probeTerminalDirectory(path, undefined, folderProbeRoot(path, undefined, this.opts.home));
   }
 
-  private async verifyProjectFolders(project: string | null, locations: readonly string[]): Promise<void> {
+  private async verifyProjectFolders(project: string | null, locations: readonly string[]) {
     const probes = await Promise.all(locations.map(path => this.probeProjectFolder(path)));
     if (probes.some(probe => probe.status === "busy")) {
       this.log(project ? `project folder check busy id=${project}` : "thread cwd check busy");
@@ -5107,6 +5629,7 @@ export class Bosund {
     }
     if (probes.some(probe => probe.status === "missing")) throw new CommandError("not_found");
     if (probes.some(probe => probe.status !== "ready")) throw new CommandError("unavailable");
+    return probes;
   }
 
   private reserveRuntimeProject(info: ThreadInfo, repairGenesis = false): Disposable | undefined {
@@ -5189,7 +5712,9 @@ export class Bosund {
           const writer = this.writer(info.thread);
           const bytes = writer.measure(this.header(info));
           if (bytes > writer.maxBytes) throw new RecordTooLargeError(bytes);
+          if (info.continuation) this.workspaces.continuations.confirm(info.thread);
           store.prepareThread(info);
+          if (info.fork) store.setForkPrepare(info.thread, true);
           persist({ kind: "thread_create" });
         });
         return this.completePreparedThread(info, session);
@@ -5197,6 +5722,9 @@ export class Bosund {
       // Shared-token development and local-only creation can commit without a relay pin.
       if (worktree) await this.workspaces.provision(info.thread);
       store.atomic(() => {
+        const stale = info.fork && this.revalidateFork(info);
+        if (stale) throw new CommandError(stale);
+        if (info.continuation) this.workspaces.continuations.confirm(info.thread);
         identity.createThreadKey(info.thread, info.nonce);
         this.writeGenesis(info);
         persist({ kind: "final", result: info.continuation ? IMPORT_CONTINUED : THREAD_CREATED });
@@ -5327,33 +5855,39 @@ export class Bosund {
       if (!store.preparedThread(info.thread)) return !!store.thread(info.thread);
       if (!eligible()) return false;
     }
-    const result: CommandDisposition = grant === "stored" ? (info.continuation ? IMPORT_CONTINUED : THREAD_CREATED)
-      : { outcome: "rejected", reason: grant };
     const finalized = intents();
     const replies: string[] = [];
+    let refused: ResultReason | undefined = grant === "stored" ? undefined : grant;
     store.durable(() => {
-      if (grant === "stored") {
-        identity.markGrantStored(info.thread, "k1", this.deviceId);
+      // A fork is not created under authority that changed since it was prepared.
+      if (!refused && info.fork) refused = this.revalidateFork(info);
+      const result: CommandDisposition = refused ? { outcome: "rejected", reason: refused }
+        : info.continuation ? IMPORT_CONTINUED : THREAD_CREATED;
+      if (grant === "stored") identity.markGrantStored(info.thread, "k1", this.deviceId);
+      if (!refused) {
         this.writeGenesis(info);
         store.clearThreadPrepare(info.thread);
       } else {
         // Keep the original key fenced even when this grant was refused.
-        store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, grant);
+        store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, refused);
+        this.workspaces.continuations.remove(info.thread);
+        if (info.attach) this.workspaces.releaseAttachment(info.thread);
       }
+      if (info.fork) store.setForkPrepare(info.thread, false);
       for (const { sender, id, digest } of finalized) {
         const client = identity.list.isActive(sender) ? identity.list.get(sender) : undefined;
         const reply = client && this.result(id, client, { ...result, thread: info.thread });
         const sealed = reply ? JSON.stringify(reply) : null;
         store.recordCommand({
           sender, id, digest, resultId: reply ? reply.id : null, result: sealed,
-          outcome: reply ? grant === "stored" ? "accepted:applied" : `rejected:${grant}` : "dropped",
+          outcome: reply ? refused ? `rejected:${refused}` : "accepted:applied" : "dropped",
         }, this.now());
         if (sealed) replies.push(sealed);
       }
     });
     this.prepareRetryDelay = PREPARE_RETRY_MS;
     // Offer reader grants before the accepted result lets the client send the first message.
-    if (grant === "stored") this.threadCreated(info);
+    if (!refused) this.threadCreated(info);
     for (const reply of replies) this.sendMailbox(reply);
     for (const { sender, id } of finalized) this.relay?.send({ v: 0, t: "ack", from: sender, id });
     return true;
@@ -5362,6 +5896,11 @@ export class Bosund {
   private writeGenesis(info: PreparedThread): void {
     const { store } = this.opts;
     store.createThread(info, info.createdAt);
+    if (info.continuation) this.workspaces.continuations.remove(info.thread);
+    const binding = info.attach ? this.workspaces.binding(info.thread) : undefined;
+    // The row admitted this thread; without it the thread would read as one in the registered checkout.
+    const attachment = binding && "attachment" in binding ? binding.attachment : undefined;
+    if (info.attach && !attachment) throw new CommandError("unavailable");
     if (store.profiles) {
       store.profiles.recordCreation(info.thread, { runtime: info.scratch?.creationRuntime ?? info.runtime, profile: info.profile ?? null });
       // A preparation recorded before profiles existed completes as the thread it was admitted as.
@@ -5376,13 +5915,27 @@ export class Bosund {
       } });
     }
     const writer = this.writer(info.thread);
+    const fork = info.fork && this.openFork(info.thread, info.fork.sealed);
+    if (fork) {
+      const { machine } = this.opts.identity;
+      store.saveForkIntent(info.thread, sealForkState(machine, info.thread, fork.intent));
+      store.setForkSeed(info.thread, { sealed: sealForkState(machine, info.thread, fork.seed), state: "pending",
+        attempt: null, item: null, run: null, session: null, combined: false });
+    }
     writer.write(this.header(info));
+    if (fork) writer.write(threadForkedNotice(fork, info.createdAt));
     this.workspaces.publishInitial(info.thread, writer);
+    if (attachment) {
+      setAttachmentState(store.log.db, info.thread, "attached");
+      writer.write(attachmentItem(attachment, (attachment.data.branch as string | null) ?? null, "attached", info.createdAt));
+    }
   }
 
   private threadCreated(info: PreparedThread): void {
     this.runtime(this.opts.store.thread(info.thread)!);
     this.recovered.add(info.thread);
+    const binding = info.attach ? this.workspaces.binding(info.thread) : undefined;
+    if (binding && "attachment" in binding) this.workspaces.republish(binding.attachment);
     this.flushGrants();
     this.prs.wake();
     this.log(`thread created thread=${info.thread} runtime=${info.runtime}`);
@@ -5405,16 +5958,17 @@ export class Bosund {
   }
 
   /** Thread header: the first record of epoch 0 (protocol §3.3 `thread`). */
-  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation" | "profile">) {
+  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation" | "profile" | "fork">) {
     return {
       item: "itm_thread", kind: "thread" as const, ts: info.createdAt, status: "completed" as const,
       data: {
         machine: this.deviceId, runtime: info.runtime,
         ...(info.creation?.settings ?? (info.model ? { model: info.model } : {})), mode: info.mode,
-        project: info.project === null ? null : { id: info.project, ...(!this.workspaces.owns(info.thread) && { path: info.cwd }) },
+        project: info.project === null ? null : { id: info.project, ...(!this.workspaces.bound(info.thread) && { path: info.cwd }) },
         ...(info.continuation && { runtimeEpoch: 0,
           continuedFrom: { sourceThread: info.continuation.sourceThread, method: info.continuation.method },
           ...(info.continuation.method === "context" && { continuationContext: info.continuation.context }) }),
+        ...(info.fork && { runtimeEpoch: 0, forkedFrom: this.openFork(info.thread, info.fork.sealed).lineage }),
         ...(info.profile && { profile: headerProfile(info.profile, 0) }),
       },
     };
@@ -5559,6 +6113,7 @@ export class Bosund {
     });
     const rt = new ThreadRuntime(info, writer, {
       store: this.opts.store,
+      openForkSeed: sealed => openForkState<ForkSeedContent>(identity.machine, info.thread, sealed),
       profiles: this.profileMachine,
       agyUnavailable: () => this.agyUnavailable(),
       importContext: () => {
@@ -5604,6 +6159,7 @@ export class Bosund {
       ...(project !== null && { recall: {
         allowed: (scope, binding, tool) => {
           if (this.stopping || this.workspaces.blocked(info.thread) || this.opts.identity.list.frozen ||
+              this.workspaces.bound(info.thread) && !this.workspaces.verifiedRoot(info.thread, "recall") ||
               !this.opts.identity.canWriteThread(info.thread) ||
               (this.opts.store.item(info.thread, "itm_thread")?.data.parent && scope !== "project")) return false;
           const ruleBinding = { ...binding, project, workspace: info.cwd };
@@ -5629,6 +6185,12 @@ export class Bosund {
       uploadAttachment: bytes => this.uploadAttachmentBlob(info.thread, bytes),
       ...(project !== null && { reserveProject: () => this.reserveRuntimeProject(info) }),
       checkProject: () => this.verifyRuntimeFolder(info),
+      runtimeRoot: () => {
+        if (!this.workspaces.bound(info.thread)) return;
+        const root = this.workspaces.verifiedRoot(info.thread, "runtime");
+        if (!root || root.path !== info.cwd) throw new CommandError("unavailable");
+        return { identity: root.identity, unchanged: () => this.workspaces.unchanged(root) };
+      },
       billingPreferences: this.billingPreferences,
       approvalProjectRoot,
       ...(project !== null && { rememberApproval: (authorization, binding, native) => {
@@ -5654,10 +6216,13 @@ export class Bosund {
             identity.threadKeyEpoch(info.thread) !== store.log.head(info.thread)?.epoch ||
             this.workspaces.blocked(info.thread) ||
             (client && (identity.list.get(client)?.role !== "client" || !identity.list.isActive(client)))) return;
-        const root = this.reads.registeredRoot(info.thread);
-        if (root !== info.cwd) return;
+        const directory = this.readRoot(info.thread);
+        const root = directory?.path;
+        if (!root || root !== info.cwd) return;
         try {
           const stat = statSync(root, { bigint: true });
+          if (directory.identity && (String(stat.dev) !== directory.identity.device ||
+              String(stat.ino) !== directory.identity.inode)) return;
           if (stat.isDirectory()) return { path: root, dev: String(stat.dev), ino: String(stat.ino) };
         } catch {
           return;
@@ -5684,7 +6249,20 @@ export class Bosund {
             const row = this.subtasks?.journal.target(attempt);
             return row?.childThread === info.thread && row.state === "paused" && row.outcome?.limit?.pauseId === pauseId;
           },
+          taskStop: {
+            dispatchOpen: attempt => this.subtasks.dispatchOpen(attempt),
+            requested: attempt => this.subtasks.journal.stopRequested(attempt),
+            complete: attempt => this.subtasks.journal.finishStop(attempt),
+            recovered: () => this.recovered.has(info.thread),
+            released: () => this.wakeTasks(),
+          },
           taskRecord: (body, gen) => this.observeChildRecord(info.thread, gen, body),
+          carried: {
+            pending: () => this.subtasks.pendingFirstTurn(info.thread),
+            accept: attempt => this.subtasks.journal.acceptIncoming(attempt),
+            refuse: (attempt, run) => { if (this.subtasks.refuseFirstTurn(attempt, run)) this.wakeTasks(); },
+            unconfirmed: (attempt, run) => this.unconfirmedAttempt(attempt, run),
+          },
           taskAnswered: (run, gen, request, item) => {
             const ref = this.childRun(info.thread, gen, run);
             if (ref && this.subtasks?.resolveQuestion(ref, request, item)) {
@@ -5693,8 +6271,11 @@ export class Bosund {
             }
           },
         } : {}),
-      ...(this.workspaces.owns(info.thread) && {
-        workspaceRun: () => this.workspaces.observe(info.thread),
+      ...(this.workspaces.bound(info.thread) && {
+        workspaceRun: () => {
+          this.workspaces.observeBound(info.thread);
+          void this.observeAttachment(info.thread).catch(error => this.log(`worktree observation failed error=${errorName(error)}`));
+        },
         workspaceBlocked: () => this.workspaces.blocked(info.thread),
       }),
       defaultAutoResume: child => {
@@ -5703,6 +6284,7 @@ export class Bosund {
         return snapshot !== undefined && usageLimitDefaults(snapshot, child);
       },
       ...(this.opts.limitClock && { limitClock: this.opts.limitClock }),
+      ...(this.opts.processProof && { processProof: this.opts.processProof }),
       ...(this.inventory && { claudeUsageAccount: (binding) => this.inventory?.claudeUsageAccount(binding) }),
       ...((this.inventory || this.opts.quota) && { quota: (snapshot) => {
         this.opts.quota?.(snapshot);
@@ -5722,13 +6304,14 @@ export class Bosund {
       canWrite: () => this.opts.identity.canWriteThread(info.thread),
       canDispatch: () => this.drained && !this.stopping && this.recovered.has(info.thread) &&
         !this.workspaces.blocked(info.thread) && !this.workspaces.checkoutLocked(info.cwd) && (!info.scratch || !this.opts.store.scratchRemoval(info.thread)) &&
+        (!this.workspaces.bound(info.thread) || !!this.workspaces.verifiedRoot(info.thread, "runtime")) &&
         (project === null || !this.retirement ||
           this.retirement.available(project, "runtime") && this.runtimeProjectMatches(info)) &&
         this.opts.identity.canWriteThread(info.thread),
       canDispatchTaskInput: attempt => {
         const row = this.subtasks.journal.target(attempt);
         return !!row && row.childThread === info.thread && row.state === "done" && row.cancellingAt === undefined &&
-          row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true &&
+          row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true && !this.subtasks.stopPending(attempt) &&
           !this.subtasks.journal.tombstoned(row.parent, attempt, this.now()) &&
           this.subtasks.journal.parent(attempt)?.current !== false;
       },

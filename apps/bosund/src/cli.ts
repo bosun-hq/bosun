@@ -12,7 +12,7 @@ import { daemonPid, runDaemon } from "./daemon.ts";
 import { WATCHDOG_CHECK_ARG, checkEventLoopWatchdog } from "./event-loop-watchdog.ts";
 import { resumeWipe, signOut, slotLock, wipePending } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
-import { inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
+import { fenceRemedy, inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
 import { loginMachine } from "./login.ts";
@@ -20,6 +20,8 @@ import { readInviteFile, readInviteStdin, readPairCodeStdin } from "./join-invit
 import { addProject, FileProjectRegistry, listProjects, projectsPath } from "./projects/index.ts";
 import { type Runner, runArgv } from "./exec.ts";
 import { type DiscoveryOptions, type RuntimeStatus, discoverRuntimes } from "./runtimes.ts";
+import type { CodexAccountReader } from "./inventory/runtimes-probe.ts";
+import { descriptor } from "./runtimes/registry.ts";
 import {
   type ServiceContext,
   type ServiceStatus,
@@ -63,6 +65,8 @@ export interface CliIO {
   readLine?(prompt: string, signal: AbortSignal): Promise<string>;
   waitForEnter?(signal: AbortSignal): Promise<boolean>;
   readInviteStdin?(): Promise<string>;
+  /** Replaces the Codex app-server account read of `status` (tests). */
+  readCodexAccount?: CodexAccountReader;
   /** Overrides for runtime discovery (tests keep it hermetic with `extraDirs: []`). */
   discovery?: Omit<DiscoveryOptions, "env" | "run">;
 }
@@ -233,6 +237,24 @@ function describeService(s: ServiceStatus | null): string {
   return `${s.platform}: ${parts.join(", ")}`;
 }
 
+/**
+ * Sign-in as the inventory reads it, for a runtime whose files cannot tell (descriptor `statusLogin`). Where the runtime
+ * does not answer, what the files suggest stands.
+ */
+async function withReportedSignIn(runtimes: RuntimeStatus[], io: CliIO): Promise<RuntimeStatus[]> {
+  return Promise.all(runtimes.map(async runtime => {
+    const spec = descriptor(runtime.id);
+    if (!spec?.statusLogin || !runtime.path || runtime.error) return runtime;
+    const reported = await spec.statusLogin({
+      binary: runtime.path, env: spec.loginShellEnv ? io.discovery?.nativeEnv ?? io.env : io.env,
+      timeoutMs: io.discovery?.timeoutMs ?? 10_000,
+      options: { ...(io.readCodexAccount && { readCodexAccount: io.readCodexAccount }) },
+    });
+    return !reported || reported.state === runtime.login.state ? runtime
+      : { ...runtime, login: { state: reported.state, method: null, detail: reported.detail } };
+  }));
+}
+
 async function cmdStatus(args: ParsedArgs, io: CliIO): Promise<number> {
   rejectUnknown(args, ["json"]);
   const paths = bosunPaths(bosunHome(io.env));
@@ -243,7 +265,7 @@ async function cmdStatus(args: ParsedArgs, io: CliIO): Promise<number> {
   log.close();
   const platform = servicePlatform(io.platform);
   const [runtimes, pid, service] = await Promise.all([
-    discoverRuntimes({ ...io.discovery, env: io.env, run: io.run }),
+    discoverRuntimes({ ...io.discovery, env: io.env, run: io.run }).then(found => withReportedSignIn(found, io)),
     daemonPid(paths),
     platform ? serviceStatus(serviceStatusContext(serviceContext(paths, io))) : Promise.resolve(null),
   ]);
@@ -600,7 +622,11 @@ function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
       return 0;
     }
     io.out(`${paths.stateDb}: version ${inspection.found}\n`);
-    for (const { name, release } of inspection.names) io.out(`  ${name} (set by bosun ${release})\n`);
+    for (const { name, release } of inspection.names) {
+      io.out(`  ${name} (set by bosun ${release})\n`);
+      const remedy = fenceRemedy(name);
+      if (remedy) io.out(`    ${remedy}\n`);
+    }
     io.out(inspection.refusal ? `${refusalMessage(inspection.refusal)}\n` : `This bosun (${VERSION}) opens it.\n`);
     return inspection.refusal ? 1 : 0;
   }

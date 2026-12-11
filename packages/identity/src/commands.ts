@@ -1,7 +1,7 @@
 // Commands (§5.1) sealed to the recipient's device key and verified against the device list, and the client-only
 // check for approvals and answers (§5.3, §8.3, AGENTS.md rule 3).
 import { canonicalBytes, openSealedBox, sealBox } from "@bosun/crypto";
-import { ARTIFACT_CLIENT_OPS, b64u, CAPTURE_REF, CODEX_RESET_CREDIT_DETAILS, MACHINE_SETTINGS_NETWORK_OPS, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, PROJECT_REMOVE, fromB64u, isClientTaskCancellation, ProtocolError, PR_CHECKOUT, RUNTIME_BILLING_SET, SCRATCH_DIRECTORY_OPS, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, WORKSPACE_CLIENT_OPS, type CommandEnvelope } from "@bosun/protocol";
+import { FORK_CLIENT_OPS, ARTIFACT_CLIENT_OPS, b64u, CAPTURE_REF, CODEX_RESET_CREDIT_DETAILS, MACHINE_SETTINGS_NETWORK_OPS, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, PROJECT_REMOVE, fromB64u, isClientTaskCancellation, ProtocolError, PR_CHECKOUT, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET, SCRATCH_DIRECTORY_OPS, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, WORKSPACE_CLIENT_OPS, type CommandEnvelope } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceInfo, DeviceList } from "./device-list.ts";
 import { isDeviceId } from "./ids.ts";
@@ -23,7 +23,7 @@ export function parseCommandEnvelope(value: unknown): CommandEnvelope {
  * verified device-list checkpoint (§11.2). While the list is frozen (fork seen), sensitive ops are refused.
  */
 export function buildCommand(input: { list: DeviceList; from: DeviceIdentity; to: string; id: string; body: { op: string; [k: string]: unknown } }): CommandEnvelope {
-  if (SENSITIVE_OPS.has(input.body.op) || createsScratch(input.body) || isClientTaskCancellation(input.body) ||
+  if (SENSITIVE_OPS.has(input.body.op) || createsScratch(input.body) || attachesWorkspace(input.body) || isClientTaskCancellation(input.body) ||
       isCodexResetCreditReply(input.body) || recordsProfile(input.body)) input.list.requireOpen();
   const recipient = input.list.requireActive(input.to);
   const header = { v: 0 as const, t: "cmd" as const, to: input.to, from: input.from.device, id: input.id, nonce: b64u(randomBytes(24)) };
@@ -32,7 +32,7 @@ export function buildCommand(input: { list: DeviceList; from: DeviceIdentity; to
 }
 
 /** Ops whose effect is a decision only the person may make: accepted from active clients only. */
-export const CLIENT_ONLY_OPS: ReadonlySet<string> = new Set([PR_CHECKOUT, CODEX_RESET_CREDIT_DETAILS, ...ARTIFACT_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...WORKSPACE_CLIENT_OPS, ...MCP_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...SCRATCH_DIRECTORY_OPS, ...MACHINE_SETTINGS_NETWORK_OPS, "machine_remove", THREAD_DELETE, CAPTURE_REF, "native_rule_revoke", "approve", "answer", "limit_resume", "secret_provide", "secret_decline", "secret_delete", "project_add", PROJECT_REMOVE, "machine_direct_set", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, "quota_refresh", "thread_settings", "thread_runtime_switch", "thread_continue_import", "task_reopen", "task_retry"]);
+export const CLIENT_ONLY_OPS: ReadonlySet<string> = new Set([PR_CHECKOUT, CODEX_RESET_CREDIT_DETAILS, ...ARTIFACT_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...WORKSPACE_CLIENT_OPS, ...MCP_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...SCRATCH_DIRECTORY_OPS, ...MACHINE_SETTINGS_NETWORK_OPS, "machine_remove", THREAD_DELETE, CAPTURE_REF, "native_rule_revoke", "approve", "answer", "limit_resume", "secret_provide", "secret_decline", "secret_delete", "project_add", PROJECT_REMOVE, "machine_direct_set", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET, "quota_refresh", "thread_settings", "thread_runtime_switch", "thread_continue_import", "task_reopen", "task_retry", "task_handoff_preview", ...FORK_CLIENT_OPS]);
 
 export function parseMachineDirectSet(body: { op: string; [k: string]: unknown }): boolean {
   if (body.op !== "machine_direct_set" || Object.keys(body).length !== 3 || !("ckpt" in body) || typeof body.enabled !== "boolean") {
@@ -45,6 +45,11 @@ export const SENSITIVE_OPS: ReadonlySet<string> = new Set([...CLIENT_ONLY_OPS, "
 
 function createsScratch(body: { op: string; [field: string]: unknown }): boolean {
   return body.op === "thread_create" && body.project === null;
+}
+
+/** A `thread_create` that attaches an existing worktree: only the person may ask, as a sensitive operation (§11.2). */
+function attachesWorkspace(body: { op: string; [field: string]: unknown }): boolean {
+  return body.op === "thread_create" && body.workspace === "attach";
 }
 
 /** A `thread_settings` that carries `profile` records an execution profile (§5.9), a sensitive operation (§11.2). */
@@ -92,16 +97,17 @@ export function openHistoricalClientCommand(raw: unknown, ctx: { list: DeviceLis
 export function authorizeCommand(opened: ReturnType<typeof authenticateCommand>, list: DeviceList): void {
   const { body, sender } = opened;
   const scratch = createsScratch(body);
+  const attach = attachesWorkspace(body);
   const profile = recordsProfile(body);
   const clientCancel = isClientTaskCancellation(body);
   const resetCreditReply = isCodexResetCreditReply(body);
   if (body.op === "task_cancel" && sender.role === "client" && !clientCancel) {
     throw new ProtocolError("invalid", "client task cancellation needs the client command form");
   }
-  if (scratch || clientCancel || CLIENT_ONLY_OPS.has(body.op)) list.approver(sender.device);
+  if (scratch || attach || clientCancel || CLIENT_ONLY_OPS.has(body.op)) list.approver(sender.device);
   if (resetCreditReply) list.requireActive(sender.device, "machine");
   // A fork or an unverifiable checkpoint pauses the op: `fork` (guard frozen) or `list_behind` (fetch, extend, retry).
-  if (scratch || clientCancel || resetCreditReply || profile || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
+  if (scratch || attach || clientCancel || resetCreditReply || profile || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
 }
 
 export function openCommand(raw: unknown, ctx: { list: DeviceList; me: DeviceIdentity }) {

@@ -123,12 +123,14 @@ class Native {
   };
 }
 
-async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false, extra: Record<string, unknown> = {}) {
+/** `discovery`: advertise the runtimes, as a runtime switch needs its target installed. */
+async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false, extra: Record<string, unknown> = {},
+  discovery?: NonNullable<Parameters<Fixture["bosund"]>[0]>["discovery"]) {
   const clock = new Clock();
   const native = new Native(reset ? clock.now() + 1_000 : null);
   native.runtime = nativeRuntime;
   const fx = f = await fixture({ signedRelay: scratch });
-  const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock });
+  const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock, ...(discovery && { discovery }) });
   const first = await start();
   const thread = await fx.createThread(nativeRuntime, { ...(scratch && { project: null }), ...extra });
   const send = (text: string) => fx.client.call({ op: "send", thread, text, delivery: "new" });
@@ -389,19 +391,20 @@ test("a missing session never gets replaced for a pause, but ordinary messages r
   expect(third.store.thread(ordinary)?.nativeThread).toBe("replacement");
 });
 
-test("a disable racing an asynchronous due probe prevents the handoff", async () => {
+test("a disable during an asynchronous due probe is busy and leaves the schedule as it was", async () => {
   const t = await setup();
   await t.resume();
   const delayed = Promise.withResolvers<QuotaProbe>();
   t.native.probeGate = delayed.promise;
   t.clock.jumpTo(t.state().data.resumeAt!);
   await until(() => t.native.probes === 1);
+  const before = t.state().data;
   expect(await t.resume({ now: true })).toMatchObject({ reason: "busy" });
-  expect(await t.resume({ enabled: false })).toMatchObject({ disposition: "applied" });
+  expect(await t.resume({ enabled: false })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
   delayed.resolve(t.native.probe);
   await t.first.bosund.threads.get(t.thread)!.settleLimit();
-  expect(t.state().data).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
-  expect(t.native.starts).toHaveLength(1);
+  expect(t.native.starts).toHaveLength(2);
 });
 
 test("a manual limited probe updates the reset and schedule without using a postponement", async () => {
@@ -614,7 +617,7 @@ test("a continue the profile gate refuses keeps the gate's failure on a run and 
   }
 });
 
-function childPause(status: "waiting" | "completed" = "waiting", handoff = false) {
+function childPause(status: "waiting" | "completed" = "waiting") {
   const dir = mkdtempSync(join(tmpdir(), "bosun-limit-cancel-"));
   const store = new DaemonStore(new SqliteEventLog(join(dir, "state.db")));
   const threadKey = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
@@ -628,27 +631,36 @@ function childPause(status: "waiting" | "completed" = "waiting", handoff = false
     autoResume: status === "waiting", resumeAt: status === "waiting" ? clock.now() + 60_000 : null, postponed: 0,
   } as const;
   writer.write({ item: LIMIT_ITEM, kind: "limit", run: "run_child", status, ts: clock.now(), data: { ...data } });
-  const saved: LimitRuntimeState = { session: "native-session", route };
-  if (handoff) saved.handoff = { pauseId: data.pauseId, input: { run: "run_continue" } as StartRunInput };
-  store.setLimitRuntime(thread, saved);
+  store.setLimitRuntime(thread, { session: "native-session", route });
   const notices = () => store.items(thread, "notice").length;
   const timers: number[] = [];
+  const stop = { requested: true, completed: 0 };
   const limit = new ThreadLimit({
     info: { thread, runtime: "codex", project: null, cwd: dir, model: null, mode: "read_only", nativeThread: null, createdAt: 1 },
     store, writer, clock: { ...clock, now: clock.now, random: clock.random, setTimer: (delay, tick) => { timers.push(delay); return clock.setTimer(delay, tick); } },
     canDispatch: () => true, attempt: () => data.attempt,
     open: async () => { throw new Error("unexpected open"); }, track: () => {}, log: () => {},
+    stop: {
+      dispatchOpen: () => false, requested: () => stop.requested, recovered: () => true, released: () => {},
+      complete: () => { stop.requested = false; stop.completed++; },
+      activeRun: () => null, interrupt: () => {}, halt: async () => {}, finalize: () => true,
+    },
   });
   const record = () => store.item(thread, LIMIT_ITEM);
+  const completes = async () => {
+    limit.requestStop(data.attempt);
+    await until(() => !stop.requested);
+    await limit.settled();
+  };
   const close = () => { limit.close(); store.close(); rmSync(dir, { recursive: true, force: true }); };
-  return { store, thread, limit, data, record, notices, timers, close };
+  return { store, thread, limit, data, record, notices, timers, stop, completes, close };
 }
 
-test("cancelling a waiting child pause writes it cancelled and drops the schedule and saved runtime", () => {
+test("cancelling a waiting child pause writes it cancelled and drops the schedule and saved runtime", async () => {
   const t = childPause();
   try {
     const before = t.notices();
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    await t.completes();
     const after = parseLimitRecord(t.record());
     expect(after.status).toBe("cancelled");
     expect(after.data).toMatchObject({ pauseId: t.data.pauseId, attempt: t.data.attempt, autoResume: false, resumeAt: null });
@@ -659,40 +671,44 @@ test("cancelling a waiting child pause writes it cancelled and drops the schedul
     expect(t.limit.waiting).toBe(false);
     // A repeated effect after a restart finds nothing waiting and changes nothing.
     const written = JSON.stringify(t.record());
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    t.stop.requested = true;
+    await t.completes();
     expect(JSON.stringify(t.record())).toBe(written);
+    expect(t.stop.completed).toBe(2);
   } finally { t.close(); }
 });
 
-test("cancelling a pause whose continue already completed leaves the record intact", () => {
+test("cancelling a pause whose continue already completed leaves the record intact", async () => {
   const t = childPause("completed");
   try {
     const before = JSON.stringify(t.record());
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    await t.completes();
     expect(JSON.stringify(t.record())).toBe(before);
     expect(parseLimitRecord(t.record()).status).toBe("completed");
   } finally { t.close(); }
 });
 
-test("cancelling a pause refuses a saved handoff or a mismatched run, attempt or pause and changes nothing", () => {
-  const t = childPause("waiting", true);
+test("the owner runs its operations one after another and stays busy until the queue drains", async () => {
+  const t = childPause();
   try {
-    const before = JSON.stringify(t.record());
-    const saved = JSON.stringify(t.store.limitRuntime(t.thread));
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(false);
-    expect(JSON.stringify(t.record())).toBe(before);
-    expect(JSON.stringify(t.store.limitRuntime(t.thread))).toBe(saved);
+    const order: string[] = [];
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const one = t.limit.settleMissingWorktree(async () => { order.push("one starts"); await first.promise; order.push("one ends"); });
+    const two = t.limit.settleMissingWorktree(async () => { order.push("two starts"); await second.promise; order.push("two ends"); });
+    t.limit.requestStop(t.data.attempt);
+    await Bun.sleep(5);
+    expect(order).toEqual(["one starts"]);
+    expect(t.stop.completed).toBe(0);
+    first.resolve();
+    await one;
+    expect(t.limit.resuming).toBe(true);
+    second.resolve();
+    await two;
+    await until(() => t.stop.completed === 1 && !t.limit.resuming);
+    await t.limit.settled();
+    expect(order).toEqual(["one starts", "one ends", "two starts", "two ends"]);
   } finally { t.close(); }
-  const u = childPause();
-  try {
-    const before = JSON.stringify(u.record());
-    for (const [run, attempt, pauseId] of [["run_other", u.data.attempt, u.data.pauseId], ["run_child", "tsk_1.a2", u.data.pauseId],
-      ["run_child", u.data.attempt, "pause_other"]] as const) {
-      expect(u.limit.cancelTask(run, attempt, pauseId)).toBe(false);
-    }
-    expect(JSON.stringify(u.record())).toBe(before);
-    expect(u.store.limitRuntime(u.thread)).not.toBeNull();
-  } finally { u.close(); }
 });
 
 test("a client cancel of a paused child on another machine ends the card cancelled and the pause record cancelled", async () => {
@@ -762,5 +778,253 @@ test("a client cancel of a paused child on another machine ends the card cancell
     expect(native.starts).toHaveLength(1);
   } finally {
     targetClient.disconnect();
+  }
+});
+
+test("不再续跑 ends the pause on a paused thread and drains its queue on the same runtime", async () => {
+  const t = await setup();
+  const queued = await t.send("queued A");
+  expect(await t.resume({ enabled: false, end: true, run: "run_other" })).toMatchObject({ reason: "not_limited" });
+  expect(await t.resume({ enabled: true, end: true })).toMatchObject({ reason: "invalid" });
+  const ended = await t.resume({ enabled: false, end: true });
+  expect(ended).toMatchObject({ outcome: "accepted", disposition: "applied" });
+  expect(t.state()).toMatchObject({ status: "cancelled", data: { autoResume: false, resumeAt: null } });
+  expect(t.first.store.limitRuntime(t.thread)).toBeNull();
+  expect(t.first.store.items(t.thread, "notice").some(item => item.data.code === "limit_ended" && item.data.reason === "user")).toBe(true);
+  await until(() => t.native.starts.some(input => input.message.item === queued.item), 3000, "queued message drained");
+  expect(t.native.starts.filter(input => input.resumes)).toHaveLength(0);
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "not_limited" });
+});
+
+test("while a continue is being prepared, a schedule edit and ending the pause are busy and write nothing", async () => {
+  const t = await setup();
+  await t.resume();
+  const delayed = Promise.withResolvers<QuotaProbe>();
+  t.native.probeGate = delayed.promise;
+  t.clock.jumpTo(t.state().data.resumeAt!);
+  await until(() => t.native.probes === 1);
+  const before = t.state().data;
+  expect(await t.resume()).toMatchObject({ reason: "busy" });
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  delayed.resolve(t.native.probe);
+  await t.first.bosund.threads.get(t.thread)!.settleLimit();
+  expect(t.state().status).toBe("completed");
+});
+
+test("换个运行时 at a pause switches, ends the pause and drains the queue on the new runtime", async () => {
+  const runtimes = (["codex", "claude"] as const).map(id => ({
+    id, installed: true, login: "logged_in" as const, health: { ok: true }, version: "1.0.0", accountCount: 1, models: [],
+  }));
+  const inventory = {
+    refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [], quotaSink: () => () => {},
+    accountFor: () => account,
+  };
+  const t = await setup("codex", true, false, {}, { name: "Fixture", inventory } as never);
+  const queued = await t.send("queued A");
+  const pauseId = t.state().data.pauseId;
+  const switchTo = (fields: Record<string, unknown>) => t.fx.client.call({
+    op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0, runtime: "claude", ...fields,
+  });
+  // Without the pause's id a held limit stays busy, and another pause's id ends nothing.
+  expect(await switchTo({})).toMatchObject({ outcome: "rejected", reason: "busy" });
+  expect(await switchTo({ pauseId: "pause_other" })).toMatchObject({ outcome: "rejected", reason: "not_limited" });
+  expect(t.state().status).toBe("waiting");
+  expect(await switchTo({ pauseId })).toMatchObject({ outcome: "accepted", disposition: "applied" });
+  expect(t.state()).toMatchObject({ status: "cancelled", data: { autoResume: false, resumeAt: null } });
+  expect(t.first.store.thread(t.thread)?.runtime).toBe("claude");
+  expect(t.first.store.limitRuntime(t.thread)).toBeNull();
+  expect(t.first.store.items(t.thread, "notice").some(item =>
+    item.data.code === "limit_ended" && item.data.reason === "runtime_switched" && item.data.runtime === "claude")).toBe(true);
+  await until(() => t.native.starts.some(input => input.message.item === queued.item), 3000, "queued message drained");
+});
+
+const inventoryOf = (ids: readonly ("codex" | "claude")[]) => {
+  const runtimes = ids.map(id => ({
+    id, installed: true, login: "logged_in" as const, health: { ok: true }, version: "1.0.0", accountCount: 1, models: [],
+  }));
+  return { name: "Fixture", inventory: {
+    refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [], quotaSink: () => () => {},
+    accountFor: () => account,
+  } } as never;
+};
+
+/** A paused thread that can switch to Claude, with its switch held at the workspace read. */
+async function switching() {
+  const t = await setup("codex", true, false, {}, inventoryOf(["codex", "claude"]));
+  // Auto-continue on, so that the pause has a schedule and an armed timer.
+  await t.resume();
+  const pauseId = t.state().data.pauseId;
+  const switchTo = (fields: Record<string, unknown> = {}) => t.fx.client.call({
+    op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0, runtime: "claude", pauseId, ...fields,
+  });
+  const runtime = t.first.bosund.threads.get(t.thread)! as unknown as {
+    describeWorkspace(target: unknown): Promise<unknown>; limit: ThreadLimit;
+  };
+  const describe = runtime.describeWorkspace.bind(runtime);
+  const hold = { entered: 0, gate: undefined as Promise<void> | undefined, fault: undefined as Error | undefined };
+  runtime.describeWorkspace = async target => {
+    hold.entered++;
+    await hold.gate;
+    if (hold.fault) throw hold.fault;
+    return describe(target);
+  };
+  // The daemon applies client commands one at a time, so what a held operation refuses is asked of the owner directly.
+  const edit = async (fields: Record<string, unknown>) => {
+    try {
+      await runtime.limit.apply({ ...t.req, ...fields } as never, { persist: () => {} } as never);
+      return "applied";
+    } catch (error) {
+      return (error as { code?: string }).code;
+    }
+  };
+  return { ...t, pauseId, switchTo, hold, edit };
+}
+
+test("while a switch is prepared, the timer, a continue, ending and every schedule edit are held off", async () => {
+  const t = await switching();
+  const gate = Promise.withResolvers<void>();
+  t.hold.gate = gate.promise;
+  const starts = t.native.starts.length;
+  const switched = t.switchTo();
+  await until(() => t.hold.entered === 1, 3000, "switch preparing");
+  const before = t.state().data;
+  for (const fields of [{ now: true }, { enabled: false, end: true }, { enabled: false }, { enabled: true }]) {
+    expect([fields, await t.edit(fields)]).toEqual([fields, "busy"]);
+  }
+  // The due time passes while the switch holds the pause.
+  t.clock.jumpTo(before.resumeAt! + 60_000);
+  await Bun.sleep(50);
+  expect(t.state().data).toEqual(before);
+  expect(t.native.starts).toHaveLength(starts);
+  gate.resolve();
+  expect(await switched).toMatchObject({ disposition: "applied" });
+  expect(t.state().status).toBe("cancelled");
+  // Nothing is armed for the ended pause.
+  t.clock.jumpTo(before.resumeAt! + 3_600_000);
+  await Bun.sleep(50);
+  expect(t.native.starts).toHaveLength(starts);
+});
+
+for (const refusal of ["a message that started being handed over", "a failed workspace read"] as const) {
+  test(`after ${refusal} during the read, the pause still waits and its timer runs again`, async () => {
+    const t = await switching();
+    const gate = Promise.withResolvers<void>();
+    t.hold.gate = gate.promise;
+    const switched = t.switchTo();
+    await until(() => t.hold.entered === 1, 3000, "switch preparing");
+    const { writer } = t.first.bosund.threads.get(t.thread)!;
+    const message = { item: "itm_running", kind: "user_message" as const, ts: t.clock.now(),
+      data: { text: "in flight", delivery: "new", origin: "user" } };
+    if (refusal === "a failed workspace read") t.hold.fault = new Error("read failed");
+    else writer.write({ ...message, status: "running" });
+    gate.resolve();
+    expect(await switched).toMatchObject(refusal === "a failed workspace read"
+      ? { outcome: "rejected", reason: "internal_error" } : { outcome: "indeterminate", reason: "delivery_unknown" });
+    expect(t.state().status).toBe("waiting");
+    expect(t.first.store.thread(t.thread)?.runtime).toBe("codex");
+    if (refusal !== "a failed workspace read") writer.write({ ...message, status: "completed" });
+    t.clock.jumpTo(t.state().data.resumeAt!);
+    await until(() => t.native.starts.some(input => input.resumes), 3000, "timer re-armed");
+  });
+}
+
+test("a message still being handed over makes a switch at the pause unknown", async () => {
+  const t = await switching();
+  const runtime = t.first.bosund.threads.get(t.thread)!;
+  runtime.writer.write({ item: "itm_running", kind: "user_message", status: "running", ts: t.clock.now(),
+    data: { text: "in flight", delivery: "new", origin: "user" } });
+  const before = t.state().data;
+  expect(await t.switchTo()).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  expect(t.state().data).toEqual(before);
+});
+
+test("an unknown delivery refuses ending and switching, and its reconciliation holds off schedule edits", async () => {
+  const t = await switching();
+  t.native.next = "lost";
+  expect(await t.resume({ now: true })).toMatchObject({ outcome: "indeterminate" });
+  const before = t.state().data;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "dispatch_unknown" });
+  expect(await t.switchTo()).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  expect(await t.resume({ enabled: true })).toMatchObject({ reason: "dispatch_unknown" });
+  expect(t.state().data).toEqual(before);
+
+  const history = Promise.withResolvers<void>();
+  let reading = 0;
+  const adapter = t.first.bosund.threads.get(t.thread)!.currentAdapter!;
+  const adopt = adapter.adoptContinue!.bind(adapter);
+  adapter.adoptContinue = async (input, turn) => {
+    reading++;
+    await history.promise;
+    return adopt(input, turn);
+  };
+  const manual = t.resume({ now: true });
+  await until(() => reading === 1, 3000, "reconciling");
+  const saved = t.first.store.limitRuntime(t.thread);
+  expect(await t.edit({ enabled: false })).toBe("busy");
+  expect(await t.edit({ enabled: true })).toBe("busy");
+  expect(t.state().data).toEqual(before);
+  expect(t.first.store.limitRuntime(t.thread)).toEqual(saved);
+  history.resolve();
+  await manual;
+});
+
+test("a schedule edit during a timer's continue is busy, and its replay says so again", async () => {
+  const t = await setup();
+  await t.resume();
+  const probe = Promise.withResolvers<QuotaProbe>();
+  t.native.probeGate = probe.promise;
+  t.clock.jumpTo(t.state().data.resumeAt!);
+  await until(() => t.native.probes === 1, 3000, "continue in progress");
+  const before = t.state().data;
+  const saved = t.first.store.limitRuntime(t.thread);
+  const disable = { ...t.req, enabled: false };
+  const busy = await t.fx.client.call(disable);
+  expect(busy).toMatchObject({ reason: "busy" });
+  // A reschedule and an enable are the same edit.
+  expect(await t.resume({ enabled: true })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  expect(t.first.store.limitRuntime(t.thread)).toEqual(saved);
+  probe.resolve(t.native.probe);
+  await t.first.bosund.threads.get(t.thread)!.settleLimit();
+  await t.fx.client.command(disable, { id: busy.id });
+  expect(t.first.store.ledger(t.fx.client.keys.device, busy.id)?.outcome).toBe("rejected:busy");
+});
+
+test("ending a pause needs no native session and opens no runtime", async () => {
+  const t = await setup();
+  const restarted = await t.restart();
+  t.native.missing = true;
+  const opens = t.native.opens.length;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ disposition: "applied" });
+  expect(restarted.store.item(t.thread, LIMIT_ITEM)).toMatchObject({ status: "cancelled" });
+  expect(t.native.opens).toHaveLength(opens);
+});
+
+test("ending a pause is busy while the thread runs something else", async () => {
+  const t = await switching();
+  const runtime = t.first.bosund.threads.get(t.thread)! as unknown as { locked: string | null };
+  runtime.locked = "itm_other";
+  const before = t.state().data;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "busy" });
+  expect(await t.switchTo()).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  runtime.locked = null;
+});
+
+test("with the switch off, ending and switching at a pause are unsupported and nothing changes", async () => {
+  setProfileEnforcement(false);
+  try {
+    const t = await setup("codex", true, false, {}, inventoryOf(["codex", "claude"]));
+    const before = t.state().data;
+    expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "unsupported_op" });
+    expect(await t.fx.client.call({ op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0,
+      runtime: "claude", pauseId: before.pauseId })).toMatchObject({ reason: "unsupported_op" });
+    expect(t.state().data).toEqual(before);
+    expect(t.state().status).toBe("waiting");
+  } finally {
+    await f?.cleanup();
+    f = undefined;
+    setProfileEnforcement(NATIVE_PROFILE_ENFORCEMENT);
   }
 });

@@ -6,8 +6,8 @@ import type { SettingSelection, SettingsPatch } from "./thread-settings.ts";
 import { isBlobId, isStorageId } from "@bosun/crypto";
 import {
   normalizePermissionMode, parseArtifactDeleteCommand, parseArtifactReplyCommand, parseLimitResume, parseSendNotAfter,
-  parseWorkspaceSelection, ProtocolError, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
-  type WorkspaceSelection,
+  parseWorkspaceSelection, ProtocolError, FORK_SEED_ATTEMPT, isProfileId, type ForkSeedChoice, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
+  type WorkspaceAttachSelection, type WorkspaceSelection,
 } from "@bosun/protocol";
 import type { ApprovalChoice, ApprovalScope, AttachmentMeta, BosunMode, QuestionAnswer } from "./adapters/types.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
@@ -18,9 +18,13 @@ export type CommandBody =
   | ArtifactDeleteCommand
   | { op: "session_restart"; thread: string }
   /** Client-signed creation on a registered project or in the writer's private scratch directory. */
-  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & WorkspaceSelection)
+  | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & (WorkspaceSelection | WorkspaceAttachSelection))
   | { op: "thread_continue_import"; thread: string; nonce: string; project: string; sourceThread: string; method: "native" | "context" }
-  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string } & Omit<SettingSelection, "effort"> & { effort?: string })
+  | ThreadForkCommand
+  | { op: "thread_fork_seed_settle"; thread: string; item: string; attempt: string; choice: ForkSeedChoice }
+  /** `pauseId`: switch at that usage pause, which the switch ends (§10.3). */
+  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string; pauseId?: string } &
+    Omit<SettingSelection, "effort"> & { effort?: string })
   | ({ op: "thread_settings"; thread: string; expectedRuntime?: string; expectedRuntimeEpoch?: number; profile?: string } & SettingsPatch)
   | {
     op: "send"; thread: string; text: string; delivery: "new" | "queue" | "steer"; expectedRun?: string;
@@ -38,7 +42,13 @@ export type CommandBody =
     /** The profile a subtask approval names (§8.4); kept only by a writer that enforces profiles. */
     profile?: string;
   }
-  | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user" };
+  | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user"; decline?: true };
+
+/** `thread_fork`: `method: "native"` parses and is refused at admission. */
+export type ThreadForkCommand = {
+  op: "thread_fork"; thread: string; nonce: string; sourceThread: string; item: string; expectedRuntimeEpoch: number;
+  method: "context" | "native"; mode: BosunMode; profile?: string;
+} & WorkspaceSelection;
 
 export class CommandError extends Error {
   constructor(readonly code: string, message = code) {
@@ -190,19 +200,20 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
       return {
         op: "thread_create", thread, nonce: nonce(body, "nonce"), project: scratch ? null : id(body, "project"), runtime: id(body, "runtime"),
         mode: optional(body, "mode", mode) ?? "approval_required", ...(profile !== undefined && { profile }), ...(model !== undefined && { model }),
-        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body),
+        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body, { attach: true }),
       };
     }
     case "thread_runtime_switch": {
       const { expectedRuntimeEpoch, model, effort, fast } = body;
       const profiles = profilesEnforced();
-      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt",
+      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt", "pauseId",
         ...(profiles ? ["profile"] : [])]) || !isNonNegativeInteger(expectedRuntimeEpoch)) {
         throw new CommandError("invalid");
       }
       const profile = profiles && body.profile !== undefined ? id(body, "profile") : undefined;
       return { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: id(body, "runtime"),
         ...(profile !== undefined && { profile }),
+        ...(body.pauseId !== undefined && { pauseId: id(body, "pauseId") }),
         ...(model !== undefined && { model: text(body, "model") }),
         ...(effort !== undefined && { effort: text(body, "effort") }),
         ...(fast !== undefined && { fast: readFast(body, "fast") }),
@@ -214,6 +225,26 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
           (method !== "native" && method !== "context")) throw new CommandError("invalid");
       return { op: "thread_continue_import", thread, nonce: nonce(body, "nonce"), project: id(body, "project"),
         sourceThread: id(body, "sourceThread"), method };
+    }
+    case "thread_fork": {
+      const { method, expectedRuntimeEpoch, profile } = body;
+      if (!hasOnly(body, ["op", "thread", "nonce", "sourceThread", "item", "expectedRuntimeEpoch", "method", "mode", "profile",
+        "workspace", "base", "ckpt"]) || (method !== "context" && method !== "native") || !isNonNegativeInteger(expectedRuntimeEpoch)) {
+        throw new CommandError("invalid");
+      }
+      if (profile !== undefined && !isProfileId(profile)) throw new CommandError("invalid");
+      let workspace: WorkspaceSelection;
+      try { workspace = parseWorkspaceSelection(body, { attach: false }); }
+      catch (err) { throw new CommandError(err instanceof ProtocolError ? err.code : "invalid"); }
+      return { op: "thread_fork", thread, nonce: nonce(body, "nonce"), sourceThread: id(body, "sourceThread"), item: id(body, "item"),
+        expectedRuntimeEpoch, method, mode: mode(body, "mode"), ...(profile !== undefined && { profile }),
+        ...workspace };
+    }
+    case "thread_fork_seed_settle": {
+      const { attempt, choice } = body;
+      if (!hasOnly(body, ["op", "thread", "item", "attempt", "choice", "ckpt"]) || typeof attempt !== "string" ||
+          !FORK_SEED_ATTEMPT.test(attempt) || (choice !== "resend" && choice !== "without")) throw new CommandError("invalid");
+      return { op: "thread_fork_seed_settle", thread, item: id(body, "item"), attempt, choice };
     }
     case "thread_settings": {
       const { model, effort, fast } = body;
@@ -266,7 +297,9 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
     }
     case "answer":
       if (body.origin !== "user") throw new CommandError("invalid", "answer origin must be user");
-      return { op: "answer", thread, item: text(body, "item"), request: id(body, "request"), bind: text(body, "bind"), answer: answers(body, "answer"), origin: "user" };
+      if (body.decline !== undefined && body.decline !== true) throw new CommandError("invalid", "decline must be true");
+      return { op: "answer", thread, item: text(body, "item"), request: id(body, "request"), bind: text(body, "bind"), answer: answers(body, "answer"), origin: "user",
+        ...(body.decline === true && { decline: true as const }) };
     default:
       throw new CommandError("unsupported_op", `op ${String(body.op).slice(0, 32)} is not handled yet`);
   }

@@ -1,6 +1,8 @@
 // Bun has no descriptor-relative open API. Use openat to keep every lookup anchored
 // to a directory we already opened, even if a checked path is replaced with a symlink.
+import { holdsIdentity } from "../files/descriptor.ts";
 import { deniedProjectComponent } from "../files/path-policy.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import { dlopen } from "bun:ffi";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
@@ -26,7 +28,7 @@ export function projectPath(path: string): string[] {
   return parts;
 }
 
-export function readProjectFile(root: string, path: string, limit: number): Uint8Array {
+export function readProjectFile(root: string, path: string, limit: number, identity?: DirectoryIdentity): Uint8Array {
   const parts = projectPath(path);
   if (parts.some(deniedProjectComponent)) throw new RefError("denied");
   if (!root.startsWith("/")) throw new RefError("invalid_ref");
@@ -38,12 +40,15 @@ export function readProjectFile(root: string, path: string, limit: number): Uint
     // The project registry supplies a canonical root. Walk it without following links too.
     openAt ??= dlopen(libc, { openat: { args: ["i32", "cstring", "i32"], returns: "i32" } }).symbols.openat;
     fd = openSync("/", directory);
-    for (const part of [...rootParts, ...parts.slice(0, -1)]) {
+    for (const [index, part] of [...rootParts, ...parts.slice(0, -1)].entries()) {
+      // The root just reached must be the one that was verified.
+      if (identity && index === rootParts.length && !holdsIdentity(fd, identity)) throw new RefError("unavailable");
       const next = openAt(fd, encoder.encode(part + "\0"), directory);
       if (next < 0) throw new RefError("unavailable");
       closeSync(fd);
       fd = next;
     }
+    if (identity && parts.length === 1 && !holdsIdentity(fd, identity)) throw new RefError("unavailable");
     const file = openAt(fd, encoder.encode(parts.at(-1)! + "\0"), safeOpen);
     if (file < 0) throw new RefError("unavailable");
     try {

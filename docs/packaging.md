@@ -15,8 +15,14 @@ Choose the approved Bosun **Developer ID Application** identity. Set its public 
 ```sh
 export BOSUN_MACOS_SIGNING_IDENTITY='<approved 40-hex certificate fingerprint>'
 bun install --frozen-lockfile
-bun run package:macos --staging wss://relay-staging-preview.6ah33l.apps.douni.one/ws
+bun run package:macos --staging wss://bosun-relay.douni.one/ws
 ```
+
+**This command builds an app with no local service.** The app contains the `bosund` helper only when both `--live-relay <origin>` and `BOSUN_STAGING_BUILD_NUMBER` are given. Without either one there is no `Contents/Helpers/bosund`, and the app does not start or contact a daemon on this Mac. The user sees:
+
+- The sign-in dialog on first launch.
+- After closing it, an empty composer with the line "此版本未内置本机服务。请登录账号，再在要运行 Agent 的机器上执行 bosun join。" The same reason appears under 设置 › 机器 › 这台 Mac.
+- After signing in, no local service for this Mac. To run threads, connect a machine: run `bosun join --relay wss://bosun-relay.douni.one/ws` on it and approve it in the app.
 
 ### Release storage and signing checks
 
@@ -102,6 +108,19 @@ When distribution is authorized, host both archives and `SHA256SUMS` at the chos
 **Rolling back and local state.** A `bosund` that knows local state names refuses to open state that it could misread. Before it opens `state.db` for writing it reads the store without writing, and when it refuses it leaves the store's data as it was. It also refuses a store it cannot read without writing, such as a `state.db-wal` copied without its `state.db-shm`. It lists each name that blocks it with the release that set it, for example `thread_branch (set by bosun 0.6.0)`. That release records where the name came from; it is not a guarantee. A build with the feature switched off, or a parallel build, may not know the name even though its version is later. Run a build that knows every listed name, with the same features enabled. A release that predates local state names only reports `state.db schema 9 is newer than this bosun`, and it may convert a store that is not in WAL mode before it refuses, so keep a backup of the data directory before trying an older release.
 
 Names are of two kinds. Most mark work in flight, such as a queued retry, a handoff or an account switch. Run the newer build and let that work settle; the name then clears on its own and the older release can open the store. A permanent name marks data that the older release would misread for as long as the data exists. It clears only when that data is deleted, and the release that introduced it is a rollback floor for this machine.
+
+`runtime_submission_open` marks a paused subtask's continue whose end the daemon has not yet proven. It clears on its own once the continue is proven finished or stopped. A continue whose delivery could not be confirmed, a continue on a Codex server that other threads still use, or work from before the upgrade can keep it set until the machine restarts. Rolling back to an earlier release while such a continue is unresolved lets that release acknowledge the cancel early; acknowledgements it sends cannot be withdrawn later.
+
+What releases each name:
+
+| Name | Blocks rollback while | Remedy |
+|---|---|---|
+| `runtime_submission_open` | a paused subtask's continue is not yet proven finished or stopped | Start a build that knows it and let the proof finish; restart the machine for the cases named above. |
+| `retry_exact_base` | a user retry that starts from an exact commit is queued unsent, or its attempt's start has not been handed to a runtime | Start a build that knows it and let the retry start or end, or cancel it. |
+| `thread_fork_prepared` | a fork is being created | Start a build that knows it, with network access, and let the fork finish or be rejected. |
+| `thread_fork_seed` | a forked thread has not yet received its first-turn excerpt, or its delivery is unknown | Start a build that knows it. Then either send a first message in that thread or delete it. If the thread shows "无法确认第一轮是否已收到摘录", choose 重新发送摘录 or 不带摘录继续 (or delete it). |
+| `worktree_attach` | any thread attached to an existing worktree exists. This name is permanent while one does | Delete every such thread, including those whose worktree is missing; archiving is not enough. |
+| `subtask_reassign` | a reassigned subtask attempt is waiting or unanswered, the attempt it replaced has not stopped, or an attempt carrying context is not yet accepted or ended | Start a build that knows it. Let reassigned attempts be sent and acknowledged, or cancel them and let the replaced attempts stop; give up on attempts of removed machines. |
 
 To see the names without starting a daemon, run `bosun local-state show` with a build that knows them, or `sqlite3 <data directory>/state.db 'SELECT name, release FROM required_feature'`. The data directory is `$BOSUN_HOME` when it is set. Otherwise it is `~/.bosun` for the production service, `~/.bosun-staging` for the staging service installed with `bosun service install --staging`, `~/.bosun-staging-app` for the staging app's service, and `~/Library/Application Support/Bosun Staging/Local Mode/state` for the staging app's local-only service. When the app finds another account's data in its default directory, it uses `identities/` under the same `Application Support` folder instead. Do not edit `state.db` to remove a name: the state behind it remains, and the older release would misread it.
 
@@ -251,6 +270,42 @@ BOSUN_PRE_FEATURE_SOURCE=<dir> BOSUN_PRE_FENCE_BINARY=<path to bosun> \
   apps/bosund/src/local-fences.test.ts
 ```
 
+### Release gate for the actions at a usage-limit pause
+
+A daemon that publishes `pauseActions` reassigns paused subtasks, carries their context and reports its delivery (protocol §§8.1, 8.8). Before tagging a release that first publishes it, or that changes a runtime adapter's start, receipt, interrupt or continue path, run the gate on machines with the runtimes installed and signed in:
+
+```sh
+BOSUN_PARTB_GATE=claude,codex \
+BOSUN_PARTB_MODEL_CODEX=<model> \
+BOSUN_PRE_FENCE_BINARY=<path to an older bosun> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts 2>&1 | tee partb-gate.log
+```
+
+Name the installed runtimes out of `claude`, `codex`, `dsh` and `agy`, and give each but Claude its model in `BOSUN_PARTB_MODEL_<RUNTIME>`. Each case prints one JSON line, and every test must pass. `BOSUN_PARTB_CASES` picks some of:
+
+- `delivery` (no relay): a first turn is `accepted` with its receipt before its record; a model the runtime does not have is `refused` only on the runtime's proof, and otherwise `accepted` with a receipt or `unknown`; a runtime killed as the turn is written is `unknown`.
+- `race`: a paused child's real continue against a cancel, once as it starts and once after its receipt. The cancel never settles before the native end. Antigravity is skipped: its pause is never continued.
+- `reassign`: a paused attempt moves to the other daemon with its context, in both directions. The excerpt reaches the runtime, the old attempt retires and the parent card ends `done`.
+- `downgrade`: an older daemon (`BOSUN_PRE_FENCE_BINARY`) takes the spawn and the parent says 上下文：待确认. It runs in a temporary `HOME`, so its runtime (`BOSUN_PARTB_DOWNGRADE_RUNTIME`, default `codex`) must sign in from its own home directory. It is skipped without the binary.
+
+Before a case that needs a working turn, the gate runs one plain turn per runtime (the first delivery case, or one of its own when a later case is run alone). A runtime that cannot complete it (not signed in, an account its model is closed to) stops those cases at once with `unusable` and the failure class, since it says nothing about Bosun; `error:assistant:<kind>` in the first delivery line names the error the Claude CLI reported.
+
+`delivery` takes up to two provider turns per runtime, `race` up to four, `reassign` two and `downgrade` one. `BOSUN_PARTB_FAKE=1` checks the harness against doubles without a provider (the older binary is not run).
+
+To run `reassign` across two machines, start the relay and the parent on one, then the second daemon on the other with the same seed (`openssl rand -hex 16`), a throwaway value from which the test identities derive:
+
+```sh
+# This machine: the relay listens on <LAN address>:<port> only while the test runs.
+BOSUN_PARTB_RELAY=<LAN address>:<port> BOSUN_PARTB_SEED=<seed> BOSUN_PARTB_REMOTE=1 BOSUN_PARTB_CASES=reassign \
+BOSUN_PARTB_REMOTE_RUNTIMES=<the other machine's runtimes, with their BOSUN_PARTB_MODEL_*> BOSUN_PARTB_GATE=<this machine's> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts
+# The other machine.
+BOSUN_PARTB_ROLE=second BOSUN_PARTB_RELAY=<LAN address>:<port> BOSUN_PARTB_SEED=<seed> BOSUN_PARTB_GATE=<its runtimes> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts
+```
+
+The paused machine's records can reach the relay after the parent has shown the pause, and until then the preview answers `unavailable`: the gate asks again for up to a minute, and `previews` and `previewMs` in the `reassign` line say how often and how long. The host waits 15 minutes for the other machine, which exits once the relay is gone. Each side forwards a loopback port to the relay, because a daemon accepts plain `ws://` on loopback only.
+
 ### macOS Developer ID release
 
 A public candidate requires a **Developer ID Application** identity for `dev.bosun.client`, Hardened Runtime, Apple's timestamp, notarization and a stapled ticket. Verify Keychain continuity with two builds signed by the same certificate in a disposable macOS account before upgrading a tester's install. Moving from a different certificate requires its own continuity check.
@@ -327,7 +382,7 @@ arm64 app and widget from the tagged production source before signing starts.
 The signed IPA is retained as a workflow artifact and uploaded to TestFlight
 through ASC CLI 6.6.1.
 
-**Bosun Staging** uses `relay-staging-preview.6ah33l.apps.douni.one` for the relay and
+**Bosun Staging** uses `bosun-relay.douni.one` for the relay and
 permits that host in the packaged NSH network capability. The app and extension retain the production bundle
 IDs, so installing one channel replaces the other. Staging uses the existing
 iOS development SQLCipher directory `dev.bosun.client.dev` and the

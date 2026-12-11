@@ -18,12 +18,16 @@ import { createLoadPhase } from "../loadState";
 import { MobileApprovalBatchBar } from "./cards/ApprovalBatchBar";
 import { MobileComposer, QueuedRows } from "./MobileComposer";
 import { MobileProfileLine } from "./ProfileSheet";
+import { ForkLines } from "../ForkSheet";
 import { coverWhile } from "./nav";
 import { ThreadHeader } from "./ThreadHeader";
 import { PullRequestSheet } from "./PullRequestSheet";
 import { headerEdgeOffset, presence, threadBanner } from "./threadHeaderModel";
-import { FilesSheet, RelationshipsSheet, relationshipRows } from "./ThreadSheets";
+import { RelationshipsSheet, relationshipRows } from "./ThreadSheets";
+import { ThreadFilesSheet } from "./WorkspaceSheet";
+import { chipOf } from "../WorkspaceChip";
 import { ThreadTimeline, TimelineNotices } from "./ThreadTimeline";
+import { MissingWorktreeBar } from "../AttachWorkspace";
 
 export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   const { env, id } = props;
@@ -34,7 +38,7 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   let list: ListRef | undefined;
   // How far the timeline is scrolled: the header's bottom edge shows once content passes under it.
   const scrolled = signal(0);
-  const sheet = signal<"relationships" | "files" | "pull-requests" | null>(null);
+  const sheet = signal<"relationships" | "files" | "pull-requests" | "workspace" | null>(null);
   // The page's own sheets cover the composer: its shortcuts must not send a draft nobody can see.
   coverWhile(nav, () => sheet() !== null);
 
@@ -47,7 +51,9 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   };
   const line = () => {
     const location = summary()?.location;
-    return location ? presence(machine(), location.machineId, projectLabel(location, s.registeredProjects()) || "无项目") : null;
+    const chip = chipOf(s, summary());
+    return location ? presence(machine(), location.machineId, projectLabel(location, s.registeredProjects()) || "无项目",
+      chip && { branch: chip.branch, sharers: chip.sharers }) : null;
   };
   const banner = () => threadBanner({ connection: s.connection(), machine: machine(), readOnly: s.readOnly() });
   const reconnectPhase = createLoadPhase(() => banner()?.kind === "connecting");
@@ -124,13 +130,21 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
       <ApprovalReviewBar store={s} mobile />
       <MobileApprovalBatchBar store={s} />
       <MobileProfileLine store={s} />
-      <If when={s.readOnly()} else={<MobileComposer env={env} thread={id} onSent={latest} />}>
+      <ForkLines store={s} phone />
+      <If when={s.readOnly()} else={<If when={s.summary()?.attachment?.state === "missing"}
+        else={<MobileComposer env={env} thread={id} onSent={latest} />}>
+        <View style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
+          <MissingWorktreeBar store={s} onNewThread={() => env.nav.push({ kind: "new" })} />
+        </View>
+      </If>}>
         <View testID="thread-readonly" class="pb-3" style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
           <If when={s.queued().length > 0}>
             <View class="px-4 pt-1"><QueuedRows store={s} readOnly /></View>
           </If>
           <If when={s.unresolvedDrafts().length > 0}><DraftRecovery store={s} /></If>
-          <If when={isImported(s.summary()) && s.settled()}><ImportedHistoryBar store={s} /></If>
+          <If when={isImported(s.summary()) && s.settled()}>
+            <ImportedHistoryBar store={s} onNewThread={() => env.nav.push({ kind: "new" })} />
+          </If>
           <If when={s.readOnlyChild()}>
             <Text class="px-5 py-2 text-[13px] text-description">只读子会话 · 在原聊天的子任务卡片回复</Text>
           </If>
@@ -141,13 +155,13 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
       </If>
       <RelationshipsSheet store={s} open={sheet() === "relationships"} onClose={closeSheet} />
       <PullRequestSheet store={s} pullRequests={pullRequests()} open={sheet() === "pull-requests"} onClose={closeSheet} />
-      <FilesSheet
-        store={s}
-        open={sheet() === "files"}
-        path={() => s.mobileFilesRequest()?.path}
-        line={() => s.mobileFilesRequest()?.line}
-        onClose={() => { sheet.set(null); s.clearMobileFilesRequest(); }}
-      />
+      <If when={sheet() === "files" || sheet() === "workspace"}>
+        <ThreadFilesSheet store={s} step={sheet() === "files" ? "files" : "workspace"}
+          onClose={() => { closeSheet(); s.clearMobileFilesRequest(); }}
+          onWorkspace={() => { s.clearMobileFilesRequest(); sheet.set("workspace"); }}
+          onBack={() => sheet.set("files")}
+          onOpenThread={(tid) => { closeSheet(); cards.openThread(tid); }} />
+      </If>
       <MediaLayer store={s} />
     </View>
   );

@@ -5,13 +5,9 @@
 // mode/workspace) and neither names the other, so the client cannot prove they are one decision. Each stays its own
 // signed card (hard rule 3); only the title says which of the two a card is.
 import type { NativeIds } from "@bosun/protocol";
+import { runtimeById } from "./runtime-registry";
 
 export const DAEMON_SPAWN_LABEL = "Bosun 子任务授权";
-const RUNTIME_SPAWN_LABEL: Record<string, string> = {
-  codex: "Codex 请求派发子任务",
-  claude: "Claude Code 请求派发子任务",
-};
-
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
@@ -23,5 +19,5 @@ export function delegationApprovalLabel(
   if (server !== "bosun" || (name !== "spawn_task" && name !== "spawn_tasks")) return undefined;
   if (dataNative === null) return DAEMON_SPAWN_LABEL;
   const provider = object(dataNative).provider ?? recordNative?.provider;
-  return typeof provider === "string" ? RUNTIME_SPAWN_LABEL[provider] : undefined;
+  return runtimeById(provider)?.spawnConsentLabel;
 }

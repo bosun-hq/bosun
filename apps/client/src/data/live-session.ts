@@ -40,6 +40,7 @@ import type { FcmPushRegistration } from "../notify/android-fcm";
 import type { PdfRasterizer } from "./pdf-preview";
 import { RecordProjection, type ProjectionStore, type S3AttachmentRef } from "./record-projection";
 import { object } from "./record-view";
+import { isNativeImportSource } from "./t3";
 import { ThreadMetadataSync } from "./thread-meta-sync";
 import type { DataEvent, PendingAttachment, ThreadSummary } from "./types";
 import { LiveUserS3Storage } from "./s3-storage";
@@ -715,7 +716,7 @@ export class LiveSession {
         canContinueImportedThread: (summary: ThreadSummary | null | undefined) => {
           const origin = summary?.imported?.data;
           return !!origin && !summary.writerRevoked && origin.machine === summary.location.machineId &&
-            (origin.importedFrom.source === "claude" || origin.importedFrom.source === "codex");
+            isNativeImportSource(origin.importedFrom.source);
         },
         continueImportedThread: (thread, method) => imports.continue(thread, method),
       }),
@@ -736,6 +737,7 @@ export class LiveSession {
       around: (...args) => projection.around(...args),
       searchMessages: (...args) => projection.searchMessages(...args),
       status: () => projection.status(),
+      watchWorktreeAccess: (listener) => files.watchWorktreeAccess(listener),
       listFiles: (...args) => files.listFiles(...args),
       readFile: (...args) => files.readFile(...args),
       readProjectBlob: (...args) => files.readProjectBlob(...args),
@@ -900,6 +902,7 @@ export class LiveSession {
       },
       activeRun: (thread) => projection.activeRun(thread),
       record: (thread, item) => projection.record(thread, item),
+      threadRecords: (thread) => projection.threadRecords(thread),
       timelineVersion: async (thread, item) => {
         const version = await projection.timelineVersion(thread, item);
         const { keyring, list } = identity.recordContext(thread);
