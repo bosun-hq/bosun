@@ -161,8 +161,10 @@ test("a witness that cannot be written fails the earlier release's handoff save 
   open().close();
   const db = new Database(path);
   genesis(db, "thr_child", "tsk_1.a1");
-  db.run("ALTER TABLE runtime_submission_witness RENAME TO witness_aside");
-  db.run("CREATE VIEW runtime_submission_witness AS SELECT * FROM witness_aside");
+  // A witness write that fails, the same way on every SQLite build: renaming the table would let some builds
+  // rewrite the trigger to follow it.
+  db.run(`CREATE TRIGGER witness_write_fails BEFORE INSERT ON runtime_submission_witness
+    BEGIN SELECT RAISE(ABORT, 'witness write failed'); END`);
   expect(() => db.transaction(() => upsert(db, "thr_child", saved("run_a", false)))()).toThrow();
   expect(db.query("SELECT COUNT(*) AS n FROM limit_runtime").get()).toEqual({ n: 0 });
   db.close();
