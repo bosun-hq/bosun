@@ -26,7 +26,34 @@ import { checkedBinds, matchRecording, scrub } from "./record.ts";
 const ROOT = mkdtempSync(join(realpathSync(tmpdir()), "bosun-agy-replay-"));
 const FIXTURE = join(import.meta.dir, "..", "..", "adapters", "agy", "fixture.ts");
 const RECORDINGS = join(import.meta.dir, "agy");
+/** The recordings were captured on macOS, where `realpathSync("/tmp")` resolves to `/private/tmp`. */
+const REAL_TMP = realpathSync("/tmp");
 const SESSION = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+
+function normalizeResolvedTmpChanges<T>(value: T): T {
+  if (REAL_TMP === "/private/tmp") return value;
+  const prefix = `${REAL_TMP}/`;
+  const walk = (entry: unknown): unknown => {
+    if (Array.isArray(entry)) return entry.map(walk);
+    if (entry === null || typeof entry !== "object") return entry;
+    const out: Record<string, unknown> = {};
+    for (const [key, field] of Object.entries(entry)) {
+      if (key === "changes" && Array.isArray(field)) {
+        out[key] = field.map(change => {
+          if (change && typeof change === "object" && typeof (change as Record<string, unknown>).path === "string") {
+            const path = (change as Record<string, unknown>).path as string;
+            if (path.startsWith(prefix)) return { ...change, path: `/private/tmp/${path.slice(prefix.length)}` };
+          }
+          return change;
+        });
+      } else {
+        out[key] = walk(field);
+      }
+    }
+    return out;
+  };
+  return walk(value) as T;
+}
 const timing = { openMs: 10_000, modeConfirmMs: 300, safeStopMs: 1_000, receiptMs: 2_000, termAfterMs: 500, killAfterMs: 500 };
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -160,9 +187,9 @@ class Scenario {
       files: { "agy-quarantine.json": read("agy-quarantine.json"), "agy-catalog.json": read("agy-catalog.json") },
       ...extra,
     });
-    matchRecording(join(RECORDINGS, `${this.name}.json`), scrub(recording, {
+    matchRecording(join(RECORDINGS, `${this.name}.json`), normalizeResolvedTmpChanges(scrub(recording, {
       [this.root]: "<root>", [process.execPath]: "<bun>",
-    }));
+    })));
   }
 }
 

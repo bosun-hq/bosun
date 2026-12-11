@@ -240,6 +240,16 @@ test("E2: a form after an interrupt is cancelled", async () => {
   expect(p.notices()).toContain("agy_question_unavailable");
 });
 
+test("a form read in the same chunk as the turn's result opens no card and is cancelled", async () => {
+  const p = await peer();
+  // The run ends before the reply can be awaited inside the script, so the reply is read from what the process received.
+  const result = await p.turn([CALL, { together: [{ end: { stopReason: "end_turn" } }, form("e1", "c1")] }, reply("e1", { action: "cancel" })]);
+  expect(result.status).toBe("completed");
+  await p.until(async () => (await p.sent()).some(line => line.id === "e1"), "the reply");
+  expect((await p.sent()).find(line => line.id === "e1")).toEqual({ id: "e1", action: "cancel" });
+  expect(p.cards()).toEqual([]);
+});
+
 test("E5a: a form must name a question call first reported in this run, not ended, with no earlier form", async () => {
   const p = await peer();
   // A previous run's question call.

@@ -135,6 +135,8 @@ interface Run {
   id: string;
   trigger: StartRunInput["trigger"];
   interrupted: boolean;
+  /** Set synchronously when the prompt response line is dispatched, before later lines in the same read. */
+  responded: boolean;
   /** Set until the runtime shows it received the prompt. */
   accepted?: (ok: boolean) => void;
   input: StartRunInput;
@@ -511,7 +513,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     if (dispatch) return { ok: false, code: dispatch };
     const ack = Promise.withResolvers<boolean>();
     const run: Run = {
-      id: input.run, trigger: input.trigger, interrupted: false, accepted: ack.resolve, input,
+      id: input.run, trigger: input.trigger, interrupted: false, responded: false, accepted: ack.resolve, input,
       tools: new Map(), rows: new Map(), refused: new Set(), questions: new Map(), traced: new Set(),
       ...(evidence && { evidence }),
     };
@@ -520,7 +522,10 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     // The end-of-window check reads the calls' statuses as they stood at the result line, in stream order: lines after it
     // in the same read are dispatched before the promise settles.
     const result = this.peer.request("session/prompt", { sessionId: this.session, prompt }, () => { written = true; },
-      response => { if (response.error === undefined) this.tripwire.windowResult(); });
+      response => {
+        run.responded = true;
+        if (response.error === undefined) this.tripwire.windowResult();
+      });
     if (evidence) evidence.written = written;
     if (!written) {
       // Nothing reached the runtime: the message stays queued.
@@ -818,14 +823,16 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
 
   /** `elicitation/create` of a runtime whose forms become question cards. */
   private question(run: Run | null, id: RpcId, params: Json) {
+    // As for a permission: a form read in the same chunk as the turn's result belongs to no run.
+    const active = run && !run.responded ? run : null;
     const own = params.sessionId === this.session;
     if (!this.relaying) {
-      if (run && !run.interrupted && own) this.questions!.notice(run, this.dialect.questions!.notices.unavailable, params.toolCallId as string);
+      if (active && !active.interrupted && own) this.questions!.notice(active, this.dialect.questions!.notices.unavailable, params.toolCallId as string);
       this.peer.reject(id, -32601, "Elicitation is unsupported");
       return;
     }
-    if (run && own) this.confirm(run);
-    this.questions!.form(run, id, params, { own, accepting: !!run && !run.interrupted && !run.halt && !this.grantRefusal() });
+    if (active && own) this.confirm(active);
+    this.questions!.form(active, id, params, { own, accepting: !!active && !active.interrupted && !active.halt && !this.grantRefusal() });
   }
 
   /**
@@ -835,12 +842,13 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
    * A second request for a call with an outstanding request or a live grant is answered cancelled without a card.
    */
   private permissionRequest(run: Run | null, id: RpcId, params: Json) {
+    const active = run && !run.responded ? run : null;
     const ours = params.sessionId === this.session;
     const tool = ours ? answerableTool(params) : undefined;
     const unavailable = (text: string) => {
-      if (!run || !ours) return;
-      this.confirm(run);
-      this.emit(this.record(run, "notice", "completed", {
+      if (!active || !ours) return;
+      this.confirm(active);
+      this.emit(this.record(active, "notice", "completed", {
         level: "warning", code: this.dialect.notices.permissionUnavailable.notice, text,
       }));
     };
@@ -858,7 +866,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       return;
     }
     const { toolCallId: _tool, ...fields } = object(params.toolCall);
-    const merged = { ...run?.tools.get(tool), ...fields };
+    const merged = { ...active?.tools.get(tool), ...fields };
     if (this.tripwire.request(tool, id, merged) === "duplicate") {
       // The earlier request or grant stands, and so does the row its updates finish.
       unavailable(`${this.name} asked again for an action that already has an open request or approval; it was answered cancelled`);
@@ -871,22 +879,22 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     const refusal = this.questions?.refusePermission(merged, params);
     if (refusal) {
       // The question tool, or metadata Bosun cannot show: never published, never granted, and tracked like any refusal.
-      if (run) {
-        this.confirm(run);
-        if (refusal === "P1") this.questions!.notice(run, this.dialect.questions!.notices.unavailable, tool);
-        else this.emit(this.record(run, "notice", "completed", {
+      if (active) {
+        this.confirm(active);
+        if (refusal === "P1") this.questions!.notice(active, this.dialect.questions!.notices.unavailable, tool);
+        else this.emit(this.record(active, "notice", "completed", {
           level: "warning", code: this.dialect.notices.permissionUnavailable.notice,
           text: `${this.name} sent metadata with a permission request that Bosun does not show; it was answered cancelled`,
         }));
       }
       const delivered = cancel();
-      if (delivered) run?.refused.add(tool);
+      if (delivered) active?.refused.add(tool);
       this.tripwire.answered(tool, id, "cancelled", merged, delivered);
       return;
     }
-    if (run && !run.interrupted && !run.halt) {
-      this.confirm(run);
-      this.permissions.request(run, id, params);
+    if (active && !active.interrupted && !active.halt) {
+      this.confirm(active);
+      this.permissions.request(active, id, params);
       return;
     }
     // A late request, or one after a stop: answered without granting anything.
