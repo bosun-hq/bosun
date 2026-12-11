@@ -55,7 +55,7 @@ import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3OutboxStatus } from "./s3-outbox.ts";
 import { DaemonUserS3Storage } from "./s3-storage.ts";
 import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
-import { restrictiveRules } from "./adapters/agy/adapter.ts";
+import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode } from "./adapters/mode.ts";
 import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";

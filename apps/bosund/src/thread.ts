@@ -64,7 +64,7 @@ import type { CodexForkRuntime, CodexImportedFork } from "./adapters/codex/refer
 import type { RuntimeBillingAdapterLookup, RuntimeBillingAdmission, RuntimeBillingPreferences } from "./billing/preferences.ts";
 import { billingFailure, RuntimeBillingUnavailable, type PriorBillingSession } from "./billing/dispatch.ts";
 import { ALL_PROFILES, gateFailure, headerProfile, profileGate, ProfileRefusal, profilesEnforced, type ProfileMachine, type RuntimeChecks } from "./profiles.ts";
-import { restrictiveRules } from "./adapters/agy/adapter.ts";
+import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import type { Failure } from "./adapters/types.ts";
 
 /** Opens the runtime adapter for a thread (`openClaudeAdapter` in production, a fake in tests). */
