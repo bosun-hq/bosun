@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  maxSchemaVersion, MAX_SCHEMA_VERSION, NATIVE_PROFILE_FENCE_SCHEMA, NATIVE_PROFILE_SCHEMA_VERSION, requiredSchemaVersion,
+  legacyCeiling, LOCAL_STATE_VERSION, maxSchemaVersion, MAX_SCHEMA_VERSION, NATIVE_PROFILE_FENCE_SCHEMA, NATIVE_PROFILE_SCHEMA_VERSION, requiredSchemaVersion,
   SqliteEventLog, syncSchemaVersion, USER_RETRY_SCHEMA_VERSION,
 } from "./eventlog.ts";
 import { inspectDataDirectory } from "./local-takeover.ts";
@@ -32,11 +32,14 @@ const queuedRetry: ParentAttempt = {
 test("this build opens version 8 because it enforces profiles; with the switch off it stays at 7", () => {
   expect(NATIVE_PROFILE_SCHEMA_VERSION).toBe(8);
   expect(NATIVE_PROFILE_ENFORCEMENT).toBe(true);
-  expect(MAX_SCHEMA_VERSION).toBe(NATIVE_PROFILE_SCHEMA_VERSION);
+  // Named local fences (version 9) are opened either way; the switch acts on the numbered ceiling.
+  expect(MAX_SCHEMA_VERSION).toBe(LOCAL_STATE_VERSION);
+  expect(legacyCeiling()).toBe(NATIVE_PROFILE_SCHEMA_VERSION);
   setProfileEnforcement(false);
-  expect(maxSchemaVersion()).toBe(USER_RETRY_SCHEMA_VERSION);
+  expect(maxSchemaVersion()).toBe(LOCAL_STATE_VERSION);
+  expect(legacyCeiling()).toBe(USER_RETRY_SCHEMA_VERSION);
   setProfileEnforcement(true);
-  expect(maxSchemaVersion()).toBe(NATIVE_PROFILE_SCHEMA_VERSION);
+  expect(legacyCeiling()).toBe(NATIVE_PROFILE_SCHEMA_VERSION);
 });
 
 test("no state requires version 8 before a profile fence row exists, and nothing writes one", () => {

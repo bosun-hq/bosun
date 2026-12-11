@@ -770,3 +770,37 @@ test("rejects an existing binary of unknown ownership and a mismatched bundle co
     expect(f.mutations).toEqual([]);
   } finally { f.close(); }
 });
+
+/** A store holding a local fence name this build does not know (protocol §8.8). */
+function fenceUnknown(stateDb: string) {
+  const db = new Database(stateDb, { create: true });
+  try {
+    db.run("CREATE TABLE IF NOT EXISTS required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)");
+    db.run("INSERT INTO required_feature VALUES ('test_gamma', '9.9.0', 1)");
+    db.run("PRAGMA user_version = 9");
+  } finally { db.close(); }
+}
+
+test("adoption refuses a legacy store this build cannot open before stopping the running job", async () => {
+  const f = fixture("signed");
+  try {
+    fenceUnknown(f.locations.state.stateDb);
+    const data = readFileSync(f.locations.state.stateDb);
+    await expect(f.request("install", { ...next, restart: true })).rejects.toMatchObject({ code: "schema_too_new",
+      detail: { foundSchemaVersion: 9, supportedSchemaVersion: 9, unknownFeatures: [{ name: "test_gamma", release: "9.9.0" }] } });
+    expect(f.mutations).toEqual([]);
+    expect(existsSync(f.locations.manifest)).toBeFalse();
+    expect(readFileSync(f.locations.state.stateDb)).toEqual(data);
+  } finally { f.close(); }
+});
+
+test("activation refuses a store the new build cannot open before stopping the installed daemon", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    fenceUnknown(f.locations.state.stateDb);
+    await expect(f.request("update", { ...next, restart: true })).rejects.toMatchObject({ code: "schema_too_new" });
+    expect(f.mutations).toEqual(["bootstrap"]);
+    expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+  } finally { f.close(); }
+});

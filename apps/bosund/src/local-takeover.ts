@@ -12,7 +12,8 @@ import { createHash } from "node:crypto";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { bosunPaths, type BosunPaths, type Env, prepareSlot, validateSlotState } from "./config.ts";
 import { existingFileLockHeld, slotLock } from "./enrollment.ts";
-import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION, maxSchemaVersion } from "./eventlog.ts";
+import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION } from "./eventlog.ts";
+import { inspectSnapshot, type PresentFence, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
 import { runArgv, type Runner } from "./exec.ts";
 import { ensurePrivateSocketDirectory, verifyPrivateSocketFile, verifySameSocketInode } from "./local-pair.ts";
 import { LOCAL_RELAY_SOCKET, localRelayRpc } from "./local-relay.ts";
@@ -68,7 +69,15 @@ export type LocalTakeoverResult =
     }
   | { state: "disabled"; channel: LocalChannel; otherDataDirs: OtherDataDirectory[] }
   | { state: "newer_version_running"; channel: LocalChannel; activeVersion: string; activeBuild: number; activeInstanceId: string }
-  | { state: "schema_too_new"; channel: LocalChannel; dataDir: string; foundSchemaVersion: number; supportedSchemaVersion: number }
+  | {
+      state: "schema_too_new"; channel: LocalChannel; dataDir: string; foundSchemaVersion: number; supportedSchemaVersion: number;
+      /** Local fence names this build does not know, each with the release that set it (provenance). */
+      unknownFeatures?: PresentFence[];
+      /** Numbered state hidden by version 9 that this build does not open. */
+      requiredSchemaVersion?: number;
+      /** The store's version and names disagree; it needs `bosun local-state repair`. */
+      inconsistent?: string;
+    }
   | { state: "rolled_back"; channel: LocalChannel; reason: string; restoredVersion?: string; otherDataDirs: OtherDataDirectory[] }
   | { state: "failed"; channel: LocalChannel; reason: string; otherDataDirs: OtherDataDirectory[] };
 
@@ -199,11 +208,18 @@ export function setLocalDaemonDisabled(home: string, channel: LocalChannel, disa
   atomicWriteJson(loc.manifestPath, next);
 }
 
-/** Inspect an existing data directory's ownership & schema version WITHOUT modifying any byte. */
+export type DataDirectoryInspection = {
+  kind: "empty" | "same_identity" | "other_account" | "unrecognized" | "schema_too_new"; schemaVersion?: number; account?: string;
+} & ReturnType<typeof refusalFields>;
+
+/**
+ * Inspect an existing data directory's ownership & local state WITHOUT modifying any byte. The version, the local fence
+ * names, the numbered rows and the identity are read in one snapshot.
+ */
 export function inspectDataDirectory(
   dir: string,
   expectedIdentityScope: string,
-): { kind: "empty" | "same_identity" | "other_account" | "unrecognized" | "schema_too_new"; schemaVersion?: number; account?: string } {
+): DataDirectoryInspection {
   const stateDb = join(dir, "state.db");
   const st = lstatSync(stateDb, { throwIfNoEntry: false });
   if (!st) {
@@ -218,10 +234,9 @@ export function inspectDataDirectory(
   let db: Database | undefined;
   try {
     db = new Database(stateDb, { readonly: true });
-    const uv = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-    if (uv > maxSchemaVersion()) {
-      return { kind: "schema_too_new", schemaVersion: uv };
-    }
+    db.run("BEGIN");
+    const { found: uv, refusal } = inspectSnapshot(db);
+    if (refusal) return { kind: "schema_too_new", schemaVersion: refusal.found, ...refusalFields(refusal) };
     const hasIdentity = !!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get();
     const account = hasIdentity
       ? (db.query<{ v: string }, []>("SELECT v FROM identity_state WHERE k = 'account'").get()?.v ?? null)
@@ -622,25 +637,28 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
     // Check default data dir.
     if (host.stopManagedLaunchd) validateSlotState(bosunPaths(loc.defaultDataDir));
     const defaultCheck = inspectDataDirectory(loc.defaultDataDir, host.identityScope);
-    if (defaultCheck.kind === "schema_too_new") {
-      return {
-        state: "schema_too_new",
-        channel: host.channel,
-        dataDir: loc.defaultDataDir,
-        foundSchemaVersion: defaultCheck.schemaVersion ?? maxSchemaVersion() + 1,
-        supportedSchemaVersion: maxSchemaVersion(),
-      };
-    }
+    const refused = (dataDir: string, check: DataDirectoryInspection): LocalTakeoverResult => {
+      const { unknownFeatures, requiredSchemaVersion, inconsistent } = check;
+      const fields = { ...(unknownFeatures && { unknownFeatures }), ...(requiredSchemaVersion !== undefined && { requiredSchemaVersion }),
+        ...(inconsistent && { inconsistent }) };
+      const found = check.schemaVersion ?? MAX_SCHEMA_VERSION + 1;
+      return { state: "schema_too_new", channel: host.channel, dataDir, foundSchemaVersion: found,
+        supportedSchemaVersion: supportedSchemaVersion(found, fields), ...fields };
+    };
+    if (defaultCheck.kind === "schema_too_new") return refused(loc.defaultDataDir, defaultCheck);
     if (defaultCheck.kind === "other_account" || defaultCheck.kind === "unrecognized") {
       noteOther(loc.defaultDataDir, defaultCheck.kind);
       targetDataDir = isolatedDataDir;
     } else if (defaultCheck.kind === "same_identity") {
       backupOlderSchemaIfNeeded(loc.defaultDataDir, defaultCheck.schemaVersion, now);
     }
-    if (host.stopManagedLaunchd) {
-      validateSlotState(bosunPaths(targetDataDir));
+    // The store the new daemon will open is checked before any incumbent is stopped or replaced; a refusal is reported
+    // as such, never as an identity mismatch.
+    if (host.stopManagedLaunchd || targetDataDir !== loc.defaultDataDir) {
+      if (host.stopManagedLaunchd) validateSlotState(bosunPaths(targetDataDir));
       const selected = inspectDataDirectory(targetDataDir, host.identityScope);
-      if (selected.kind !== "empty" && selected.kind !== "same_identity") throw new Error("foreign_installation");
+      if (selected.kind === "schema_too_new") return refused(targetDataDir, selected);
+      if (host.stopManagedLaunchd && selected.kind !== "empty" && selected.kind !== "same_identity") throw new Error("foreign_installation");
     }
 
     // Check if the chosen data dir has a lock held by a live non-bosund process or another user (P3.B.6).

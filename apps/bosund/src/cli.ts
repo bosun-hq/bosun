@@ -12,6 +12,7 @@ import { daemonPid, runDaemon } from "./daemon.ts";
 import { WATCHDOG_CHECK_ARG, checkEventLoopWatchdog } from "./event-loop-watchdog.ts";
 import { resumeWipe, signOut, slotLock, wipePending } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
+import { inspectLocalStateFile, refusalMessage, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
 import { readInviteFile, readInviteStdin } from "./join-invite.ts";
@@ -114,6 +115,8 @@ Usage:
                                         --publish queues sealed sync through the paired daemon.
   bosun daemon                          Run the daemon in the foreground (used by the service)
   bosun sign-out                        Sign out this daemon and erase its local enrollment
+  bosun local-state show                Print the local state version and fence names, and whether this build opens them
+  bosun local-state repair              Repair an inconsistent local state version with this build (daemon stopped)
   ${JOIN_USAGE}
                                        Pair this machine with an existing Bosun client
                                        --invite-stdin prompts without echo on a terminal
@@ -549,6 +552,39 @@ export function formatImportReport(r: ImportReport): string {
   ].join("\n");
 }
 
+/** Read-only inspection, or repair of an inconsistent version under the operator and daemon slots (protocol §8.8). */
+function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
+  rejectUnknown(args, []);
+  const [, action, ...rest] = args.positionals;
+  if ((action !== "show" && action !== "repair") || rest.length) throw new UsageError("usage: bosun local-state show|repair");
+  if (action === "show") {
+    const inspection = inspectLocalStateFile(paths.stateDb);
+    if (!inspection) {
+      io.out(`${paths.stateDb}: no local state\n`);
+      return 0;
+    }
+    io.out(`${paths.stateDb}: version ${inspection.found}\n`);
+    for (const { name, release } of inspection.names) io.out(`  ${name} (set by bosun ${release})\n`);
+    io.out(inspection.refusal ? `${refusalMessage(inspection.refusal)}\n` : `This bosun (${VERSION}) opens it.\n`);
+    return inspection.refusal ? 1 : 0;
+  }
+  const release = slotLock(paths, "operator");
+  if (!release) throw new Error("another Bosun operation is using this enrollment");
+  try {
+    const releaseDaemon = slotLock(paths, "daemon");
+    if (!releaseDaemon) throw new Error("stop the daemon before repairing its local state");
+    try {
+      if (!inspectLocalStateFile(paths.stateDb)) throw new Error("no local state to repair");
+      const result = repairLocalState(paths.stateDb);
+      new SqliteEventLog(paths.stateDb).close();
+      io.out(result.repaired
+        ? `Repaired: version ${result.version}${result.names.length ? `, names ${result.names.join(", ")}` : ""}.\n`
+        : "Nothing to repair: this bosun opens the local state.\n");
+      return 0;
+    } finally { releaseDaemon(); }
+  } finally { release(); }
+}
+
 async function lockOperator(paths: BosunPaths, waitMs = 0): Promise<() => void> {
   const deadline = performance.now() + waitMs;
   let release = slotLock(paths, "operator");
@@ -677,6 +713,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
         return 0;
       case "status":
         return await cmdStatus(args, io);
+      case "local-state":
+        return cmdLocalState(args, io, paths);
       case "logs":
         return await cmdLogs(args, io, () => {
           release?.();
@@ -720,7 +758,9 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
             return await manageStagingAppService(request, { home, bundled: process.execPath, run: io.run,
               ...(typeof teamId === "string" && { teamId, localUnit: (action: "status" | "install") =>
                 stagingLocalUnitForCloud(action, { home, executable: process.execPath, teamId, run: io.run }) }) });
-          } catch (error) { return { error: error instanceof StagingServiceError ? error.code : "unavailable" }; }
+          } catch (error) {
+            return error instanceof StagingServiceError ? { error: error.code, ...error.detail } : { error: "unavailable" };
+          }
         })();
         io.out(`${JSON.stringify(result)}\n`);
         return 0;

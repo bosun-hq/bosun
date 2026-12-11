@@ -1,0 +1,638 @@
+// Named local fences under local state version 9 (protocol §8.8). Two test fences stand in for features: `test_alpha`
+// holds while `test_alpha_rows` has a row, `test_beta` likewise. Builds are simulated through testing/local-fences.ts.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import {
+  legacyRequiredVersion, LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, requiredSchemaVersion, SqliteEventLog,
+  syncSchemaVersion, USER_RETRY_SCHEMA_VERSION,
+} from "./eventlog.ts";
+import {
+  checkLocalState, installFenceGuards, LOCAL_FENCES, LocalStateRefusedError, ownedTransaction, presentFences,
+  repairLocalState, syncLocalFences,
+} from "./local-fences.ts";
+import { bundledStagingLocations, channelLocations, ensureLocalDaemon, inspectDataDirectory, type LocalBinarySpec } from "./local-takeover.ts";
+import { DaemonStore } from "./store.ts";
+import { SubtaskJournal, type ParentAttempt } from "./subtasks/journal.ts";
+import { asBuild, downgradeReopen, fenceTable, preMechanismBuild, setTestBuild, tableFence, type TestBuild } from "./testing/local-fences.ts";
+
+const ALPHA = tableFence("test_alpha", "test_alpha_rows");
+const BETA = tableFence("test_beta", "test_beta_rows");
+const BOTH: TestBuild = { fences: [ALPHA, BETA], release: "9.9.0" };
+const ONLY_ALPHA: TestBuild = { fences: [ALPHA], release: "9.9.1" };
+const ONLY_BETA: TestBuild = { fences: [BETA], release: "9.9.1" };
+
+let dir: string;
+let path: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "bosun-local-fences-"));
+  path = join(dir, "state.db");
+});
+afterEach(() => {
+  setTestBuild(undefined);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const version = (db: Database) => db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+const names = (db: Database) => presentFences(db).map(row => row.name);
+const sha = (file: string) => existsSync(file) ? new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex") : null;
+const rows = (table: string) => `test_${table}_rows`;
+
+/** Open as the current build, with both fence tables created and guarded. */
+function open(file = path): SqliteEventLog {
+  const log = new SqliteEventLog(file);
+  fenceTable(log.db, "test_alpha_rows");
+  fenceTable(log.db, "test_beta_rows");
+  installFenceGuards(log.db);
+  return log;
+}
+
+function set(db: Database, fence: "alpha" | "beta", on: boolean, id = "r1"): void {
+  ownedTransaction(db, () => {
+    if (on) db.query(`INSERT OR IGNORE INTO ${rows(fence)} VALUES (?)`).run(id);
+    else db.query(`DELETE FROM ${rows(fence)}`).run();
+  });
+}
+
+/** What a second connection sees: the committed state. */
+function committed(file = path): { version: number; names: string[] } {
+  const db = new Database(file, { readonly: true });
+  try { return { version: version(db), names: names(db) }; } finally { db.close(); }
+}
+
+/** A raw connection without guards, for states a bug, a restore or another build could leave. */
+function raw<T>(fn: (db: Database) => T, file = path): T {
+  const db = new Database(file);
+  try { return fn(db); } finally { db.close(); }
+}
+
+const queuedRetry: ParentAttempt = {
+  task: "tsk_1", attempt: "tsk_1.a2", parentThread: "thr_parent", parentRun: "run_parent", target: "dev_target",
+  childThread: "thr_child", spawnCommand: "cmd_1", state: "queued", since: 1, requestedAt: 1, current: true,
+  orchestrationVersion: 1, userRetry: { from: "tsk_1.a1" },
+};
+
+// ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
+
+test("the production registry is empty and adds no SQL, no guard and no name to any commit", () => {
+  expect(LOCAL_FENCES).toEqual([]);
+  const store = new DaemonStore(new SqliteEventLog(path));
+  const db = store.log.db;
+  const journal = new SubtaskJournal(db);
+  journal.putParent(queuedRetry);
+  store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
+  expect(db.query("SELECT COUNT(*) AS n FROM temp.sqlite_schema").get()).toEqual({ n: 0 });
+  expect(names(db)).toEqual([]);
+  expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
+  expect(requiredSchemaVersion(db)).toBe(legacyRequiredVersion(db));
+  store.close();
+});
+
+test("a held fence takes precedence over versions 8 and 7, and its release lowers to the numbered level", () => {
+  setTestBuild(BOTH);
+  const store = new DaemonStore(open());
+  const db = store.log.db;
+  new SubtaskJournal(db).putParent(queuedRetry);
+  expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
+  set(db, "alpha", true);
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+  expect(requiredSchemaVersion(db)).toBe(LOCAL_STATE_VERSION);
+  store.atomic(() => {
+    db.query("INSERT INTO native_profile_fence (kind, key) VALUES ('parent', 'tsk_2.a1')").run();
+    syncSchemaVersion(db);
+  });
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+  set(db, "alpha", false);
+  expect(committed()).toEqual({ version: NATIVE_PROFILE_SCHEMA_VERSION, names: [] });
+  store.atomic(() => {
+    db.run("DELETE FROM native_profile_fence");
+    syncSchemaVersion(db);
+  });
+  expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);
+  set(db, "alpha", true);
+  set(db, "alpha", false);
+  expect(committed()).toEqual({ version: USER_RETRY_SCHEMA_VERSION, names: [] });
+  store.close();
+});
+
+test("a fence is a name, not a floor; floors up to 8 behave as before", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  expect(() => syncSchemaVersion(log.db, LOCAL_STATE_VERSION)).toThrow("a local fence is a name, not a floor");
+  expect(syncSchemaVersion(log.db, 4)).toBe(4);
+  expect(version(log.db)).toBe(4);
+  expect(syncSchemaVersion(log.db)).toBe(1);
+  log.close();
+});
+
+test("names and moves into or out of 9 change only inside a transaction; numbered changes still may not", () => {
+  setTestBuild(BOTH);
+  const log = new SqliteEventLog(path);
+  fenceTable(log.db, "test_alpha_rows"); // created after the guards: an unguarded write a bug could make
+  log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+  expect(() => syncLocalFences(log.db)).toThrow("outside a transaction");
+  expect(committed()).toEqual({ version: 1, names: [] });
+  // A numbered-only change outside a transaction is allowed, as clearThreadPrepare relies on.
+  log.db.run("DELETE FROM test_alpha_rows");
+  expect(syncSchemaVersion(log.db, 2)).toBe(2);
+  // Leaving 9 with no name to change is still a transition.
+  raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`));
+  expect(() => syncLocalFences(log.db)).toThrow("outside a transaction");
+  expect(committed().version).toBe(LOCAL_STATE_VERSION);
+  ownedTransaction(log.db, () => {});
+  expect(committed()).toEqual({ version: 1, names: [] });
+  log.close();
+});
+
+test("holds is safe before the fence tables exist", () => {
+  setTestBuild(BOTH);
+  const db = new Database(":memory:");
+  expect(requiredSchemaVersion(db)).toBe(1);
+  db.close();
+});
+
+test("the first setter's release is kept while the name holds; only new names are inserted", () => {
+  setTestBuild({ ...BOTH, release: "1.0.0" });
+  const log = open();
+  set(log.db, "alpha", true);
+  log.close();
+  setTestBuild({ ...BOTH, release: "2.0.0" });
+  const again = open();
+  set(again.db, "alpha", true, "r2");
+  set(again.db, "beta", true);
+  expect(presentFences(again.db)).toEqual([{ name: "test_alpha", release: "1.0.0" }, { name: "test_beta", release: "2.0.0" }]);
+  again.close();
+});
+
+test("sync refuses an unknown present name before it deletes anything", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  set(log.db, "alpha", true);
+  set(log.db, "beta", true);
+  setTestBuild(ONLY_ALPHA);
+  log.db.run("DELETE FROM temp.local_fence_owner"); // no owner: the raw transaction below needs the guard lifted
+  raw(db => db.transaction(() => {
+    db.run("DELETE FROM test_alpha_rows");
+    expect(() => syncLocalFences(db)).toThrow("unknown names test_beta");
+  }).immediate());
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha", "test_beta"] });
+  log.close();
+});
+
+// ── commit ownership ──────────────────────────────────────────────────────────────────────────────────────────────
+
+test("an owned commit carries the rows, the name and version 9 together, checked at the boundary", () => {
+  const seen: { names: string[]; version: number }[] = [];
+  setTestBuild({ ...BOTH, onBoundary: db => seen.push({ names: names(db), version: version(db) }) });
+  const store = new DaemonStore(open());
+  store.durable(() => store.log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')"));
+  expect(seen.at(-1)).toEqual({ names: ["test_alpha"], version: LOCAL_STATE_VERSION });
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+  // The subtask journal's transactions own their commits too.
+  const journal = new SubtaskJournal(store.log.db);
+  journal.atomic(() => store.log.db.run("DELETE FROM test_alpha_rows"));
+  expect(seen.at(-1)).toEqual({ names: [], version: 1 });
+  expect(committed()).toEqual({ version: 1, names: [] });
+  store.close();
+});
+
+test("a direct transaction, an autocommit write and an unowned nesting are refused at the statement", () => {
+  setTestBuild(BOTH);
+  const store = new DaemonStore(open());
+  const db = store.log.db;
+  const refused = "test_alpha_rows changed outside an owned transaction";
+  expect(() => db.run("INSERT INTO test_alpha_rows VALUES ('r1')")).toThrow(refused);
+  expect(() => db.transaction(() => db.run("INSERT INTO test_alpha_rows VALUES ('r1')")).immediate()).toThrow(refused);
+  expect(() => db.transaction(() => store.atomic(() => db.run("INSERT INTO test_alpha_rows VALUES ('r1')"))).immediate())
+    .toThrow(refused);
+  expect(() => db.run("INSERT INTO required_feature VALUES ('test_alpha', '0', 0)"))
+    .toThrow("required_feature changed outside an owned transaction");
+  store.atomic(() => db.run("INSERT INTO test_beta_rows VALUES ('b1')"));
+  expect(() => db.run("UPDATE test_beta_rows SET id = 'x'")).toThrow("test_beta_rows changed outside an owned transaction");
+  expect(db.query("SELECT COUNT(*) AS n FROM test_alpha_rows").get()).toEqual({ n: 0 });
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_beta"] });
+  store.close();
+});
+
+test("a failure after the protected write, or at the boundary, rolls back rows, names and version", () => {
+  let fail = false;
+  setTestBuild({ ...BOTH, onBoundary: () => { if (fail) throw new Error("boundary check"); } });
+  const store = new DaemonStore(open());
+  const db = store.log.db;
+  expect(() => store.durable(() => {
+    db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+    throw new Error("after the write");
+  })).toThrow("after the write");
+  fail = true;
+  expect(() => store.atomic(() => db.run("INSERT INTO test_alpha_rows VALUES ('r1')"))).toThrow("boundary check");
+  expect(committed()).toEqual({ version: 1, names: [] });
+  expect(db.query("SELECT COUNT(*) AS n FROM test_alpha_rows").get()).toEqual({ n: 0 });
+  fail = false;
+  // A savepoint: the inner owner rolls back alone, and the outer commit is still synced.
+  store.atomic(() => {
+    db.run("INSERT INTO test_beta_rows VALUES ('b1')");
+    expect(() => store.atomic(() => {
+      db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+      throw new Error("inner");
+    })).toThrow("inner");
+  });
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_beta"] });
+  store.close();
+});
+
+test("a process killed before commit leaves no row, no name and the old version; after commit, all three", async () => {
+  const script = join(dir, "crash.ts");
+  const here = import.meta.dir;
+  writeFileSync(script, `
+    import { SqliteEventLog } from ${JSON.stringify(join(here, "eventlog.ts"))};
+    import { ownedTransaction } from ${JSON.stringify(join(here, "local-fences.ts"))};
+    import { fenceTable, setTestBuild, tableFence } from ${JSON.stringify(join(here, "testing/local-fences.ts"))};
+    const [path, when] = process.argv.slice(2);
+    let armed = false;
+    setTestBuild({ fences: [tableFence("test_alpha", "test_alpha_rows")], onBoundary: () => {
+      if (armed && when === "before") process.kill(process.pid, "SIGKILL");
+    } });
+    const log = new SqliteEventLog(path);
+    fenceTable(log.db, "test_alpha_rows");
+    armed = true;
+    ownedTransaction(log.db, () => log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')"));
+    process.kill(process.pid, "SIGKILL");
+  `);
+  for (const when of ["before", "after"] as const) {
+    const file = join(dir, `${when}.db`);
+    const child = Bun.spawn([process.execPath, script, file, when], { stdout: "ignore", stderr: "pipe" });
+    expect(await child.exited).not.toBe(0);
+    expect(child.signalCode).toBe("SIGKILL");
+    const db = new Database(file, { readonly: true });
+    const count = (db.query("SELECT COUNT(*) AS n FROM test_alpha_rows").get() as { n: number }).n;
+    expect({ count, version: version(db), names: names(db) }).toEqual(when === "before"
+      ? { count: 0, version: 1, names: [] }
+      : { count: 1, version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+    db.close();
+  }
+});
+
+// ── admission ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A store at 9 holding alpha, closed, with a schema table removed so any DDL on open would show. */
+function fencedStore(journal: "wal" | "delete"): void {
+  asBuild(BOTH, () => {
+    const log = open();
+    set(log.db, "alpha", true);
+    log.db.run("DROP TABLE thread_delete_source");
+    log.close();
+  });
+  if (journal === "delete") raw(db => db.run("PRAGMA journal_mode = DELETE"));
+}
+
+for (const journal of ["delete", "wal"] as const) {
+  test(`an unknown name is refused before anything changes (${journal === "delete" ? "rollback journal" : "WAL"})`, () => {
+    fencedStore(journal);
+    const before = [sha(path), sha(`${path}-wal`)];
+    expect(existsSync(`${path}-wal`)).toBe(journal === "wal");
+    setTestBuild(ONLY_BETA);
+    expect(() => new SqliteEventLog(path)).toThrow(LocalStateRefusedError);
+    expect(() => new SqliteEventLog(path)).toThrow("  test_alpha (set by bosun 9.9.0)");
+    expect([sha(path), sha(`${path}-wal`)]).toEqual(before);
+    setTestBuild(undefined);
+    raw(db => {
+      expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: journal });
+      expect(db.query("SELECT 1 FROM sqlite_schema WHERE name = 'thread_delete_source'").get()).toBeNull();
+    });
+  });
+}
+
+test("an unknown name is refused without touching a live writer's database or WAL sidecar", () => {
+  setTestBuild(BOTH);
+  const live = open();
+  live.db.run("PRAGMA wal_autocheckpoint = 0");
+  set(live.db, "alpha", true);
+  expect(statSync(`${path}-wal`).size).toBeGreaterThan(0);
+  const before = [sha(path), sha(`${path}-wal`)];
+  setTestBuild(ONLY_BETA);
+  expect(() => new SqliteEventLog(path)).toThrow("test_alpha (set by bosun 9.9.0)");
+  expect([sha(path), sha(`${path}-wal`)]).toEqual(before);
+  setTestBuild(BOTH);
+  live.close();
+});
+
+test("the check is repeated under the write lock before any DDL", () => {
+  fencedStore("delete");
+  let calls = 0;
+  // Known while the read-only pre-check runs, unknown when migration revalidates: another writer's change in between.
+  setTestBuild({ fences: [{ ...ALPHA, enabled: () => calls++ === 0 }, BETA] });
+  expect(() => new SqliteEventLog(path)).toThrow("test_alpha (set by bosun 9.9.0)");
+  expect(calls).toBe(2);
+  raw(db => {
+    expect(names(db)).toEqual(["test_alpha"]);
+    expect(version(db)).toBe(LOCAL_STATE_VERSION);
+    expect(db.query("SELECT 1 FROM sqlite_schema WHERE name = 'thread_delete_source'").get()).toBeNull();
+  });
+});
+
+test("takeover reports the unknown names, both listed, with the release that set each", async () => {
+  const home = mkdtempSync(join(dir, "home-"));
+  const loc = channelLocations(home, "production");
+  mkdirSync(loc.defaultDataDir, { recursive: true, mode: 0o700 });
+  const file = join(loc.defaultDataDir, "state.db");
+  asBuild(BOTH, () => {
+    const log = open(file);
+    set(log.db, "alpha", true);
+    log.close();
+  });
+  asBuild({ ...BOTH, release: "9.9.5" }, () => {
+    const log = open(file);
+    set(log.db, "beta", true);
+    log.close();
+  });
+  const before = sha(file);
+  const unknownFeatures = [{ name: "test_alpha", release: "9.9.0" }, { name: "test_beta", release: "9.9.5" }];
+  expect(inspectDataDirectory(loc.defaultDataDir, "local")).toEqual({ kind: "schema_too_new", schemaVersion: 9, unknownFeatures });
+  const reply = await ensureLocalDaemon({ home, channel: "production", identityScope: "local", bundled, uid: 501 });
+  expect(reply).toEqual({ state: "schema_too_new", channel: "production", dataDir: loc.defaultDataDir, foundSchemaVersion: 9,
+    supportedSchemaVersion: 9, unknownFeatures });
+  expect(sha(file)).toBe(before);
+});
+
+test("version 9 with no names and names below 9 are refused, then repaired by a compatible build", () => {
+  setTestBuild(BOTH);
+  open().close();
+  raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`));
+  let before = sha(path);
+  expect(() => new SqliteEventLog(path)).toThrow("lists no local state names");
+  expect(sha(path)).toBe(before);
+  expect(repairLocalState(path)).toEqual({ repaired: true, version: 1, names: [] });
+  open().close();
+
+  const log = open();
+  set(log.db, "alpha", true);
+  log.close();
+  raw(db => db.run("PRAGMA user_version = 7"));
+  before = sha(path);
+  expect(() => new SqliteEventLog(path)).toThrow("lists local state names at version 7, below 9");
+  expect(sha(path)).toBe(before);
+  expect(repairLocalState(path)).toEqual({ repaired: true, version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
+
+  // An unknown name cannot be repaired by this build.
+  raw(db => db.run("PRAGMA user_version = 7"));
+  setTestBuild(ONLY_BETA);
+  before = sha(path);
+  expect(() => repairLocalState(path)).toThrow("test_alpha (set by bosun 9.9.0)");
+  expect(sha(path)).toBe(before);
+});
+
+test("a malformed name table is refused and is not repaired", () => {
+  setTestBuild(BOTH);
+  raw(db => {
+    db.run("CREATE TABLE required_feature (other TEXT)");
+    db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`);
+  });
+  expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+  expect(() => repairLocalState(path)).toThrow("cannot read");
+});
+
+test("a fence whose build switch is off is unknown, and the store is refused", () => {
+  let on = true;
+  const switched = tableFence("test_alpha", "test_alpha_rows", () => on);
+  setTestBuild({ fences: [switched, BETA] });
+  const log = open();
+  set(log.db, "alpha", true);
+  log.close();
+  on = false;
+  expect(() => new SqliteEventLog(path)).toThrow("test_alpha (set by bosun");
+  on = true;
+  new SqliteEventLog(path).close();
+});
+
+test("with profiles off, known names with hidden profile state report both the version and the numbered level", async () => {
+  const home = mkdtempSync(join(dir, "home-"));
+  const loc = channelLocations(home, "production");
+  mkdirSync(loc.defaultDataDir, { recursive: true, mode: 0o700 });
+  const file = join(loc.defaultDataDir, "state.db");
+  asBuild({ ...BOTH, profiles: true }, () => {
+    const store = new DaemonStore(open(file));
+    set(store.log.db, "alpha", true);
+    store.atomic(() => {
+      store.log.db.run("INSERT INTO native_profile_fence (kind, key) VALUES ('operator', 'dsh_native_default')");
+      syncSchemaVersion(store.log.db);
+    });
+    store.close();
+  });
+  setTestBuild({ ...BOTH, profiles: false });
+  expect(() => new SqliteEventLog(file)).toThrow(
+    "state.db is at version 9 and holds numbered state that needs version 8; this bosun opens numbered state up to 7.");
+  expect(inspectDataDirectory(loc.defaultDataDir, "local")).toEqual({ kind: "schema_too_new", schemaVersion: 9, requiredSchemaVersion: 8 });
+  expect(await ensureLocalDaemon({ home, channel: "production", identityScope: "local", bundled, uid: 501 })).toMatchObject({
+    state: "schema_too_new", foundSchemaVersion: 9, requiredSchemaVersion: 8, supportedSchemaVersion: 7,
+  });
+  setTestBuild({ ...BOTH, profiles: true });
+  raw(db => db.run("DELETE FROM native_profile_fence"), file);
+  setTestBuild({ ...BOTH, profiles: false });
+  new SqliteEventLog(file).close();
+});
+
+test("version 10 is newer; a fresh store and the 5 to 6 repair open as before", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  expect(committed()).toEqual({ version: 1, names: [] });
+  log.close();
+  raw(db => db.run("PRAGMA user_version = 10"));
+  expect(() => new SqliteEventLog(path)).toThrow("state.db schema 10 is newer than this bosun (9). Nothing was changed.");
+  raw(db => db.run("PRAGMA user_version = 5"));
+  open().close();
+  expect(committed().version).toBe(6);
+});
+
+// ── ordering, subsets and older builds ────────────────────────────────────────────────────────────────────────────
+
+for (const order of [["alpha", "beta"], ["beta", "alpha"]] as const) {
+  test(`two fences set, then released ${order.join(" before ")}`, () => {
+    setTestBuild(BOTH);
+    const log = open();
+    const steps: { version: number; names: string[] }[] = [];
+    set(log.db, "alpha", true);
+    steps.push(committed());
+    set(log.db, "beta", true);
+    steps.push(committed());
+    set(log.db, order[0], false);
+    steps.push(committed());
+    set(log.db, order[1], false);
+    steps.push(committed());
+    expect(steps).toEqual([
+      { version: 9, names: ["test_alpha"] },
+      { version: 9, names: ["test_alpha", "test_beta"] },
+      { version: 9, names: [`test_${order[1]}`] },
+      { version: 1, names: [] },
+    ]);
+    log.close();
+  });
+}
+
+test("a build that knows a subset opens only stores whose names it knows", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  set(log.db, "alpha", true);
+  set(log.db, "beta", true);
+  log.close();
+  setTestBuild(ONLY_ALPHA);
+  let message = "";
+  try { new SqliteEventLog(path); } catch (error) { message = (error as Error).message; }
+  expect(message).toContain("test_beta (set by bosun 9.9.0)");
+  expect(message).not.toContain("test_alpha");
+  setTestBuild(BOTH);
+  const both = open();
+  set(both.db, "beta", false);
+  both.close();
+  setTestBuild(ONLY_ALPHA);
+  const alpha = new SqliteEventLog(path);
+  fenceTable(alpha.db, "test_alpha_rows");
+  set(alpha.db, "alpha", false);
+  alpha.close();
+  expect(committed()).toEqual({ version: 1, names: [] });
+
+  setTestBuild(BOTH);
+  const again = open();
+  set(again.db, "alpha", true);
+  again.close();
+  setTestBuild(ONLY_BETA);
+  expect(() => new SqliteEventLog(path)).toThrow("test_alpha (set by bosun 9.9.0)");
+});
+
+test("open reconciles known predicates: a stale name is removed and a missing known name is restored", () => {
+  setTestBuild(BOTH);
+  open().close();
+  raw(db => {
+    db.run("INSERT INTO required_feature VALUES ('test_alpha', '0.0.1', 1)");
+    db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`);
+  });
+  open().close();
+  expect(committed()).toEqual({ version: 1, names: [] });
+  raw(db => {
+    db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+    db.run("INSERT INTO test_beta_rows VALUES ('b1')");
+    db.run("INSERT INTO required_feature VALUES ('test_beta', '0.0.1', 1)");
+    db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`);
+  });
+  open().close();
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha", "test_beta"] });
+});
+
+test("releases before named fences refuse version 9 with their own message and change nothing", () => {
+  fencedStore("delete");
+  const before = sha(path);
+  for (const [profiles, ceiling] of [[true, 8], [false, 7]] as const) {
+    setTestBuild(preMechanismBuild(profiles));
+    expect(() => new SqliteEventLog(path)).toThrow(`state.db schema 9 is newer than this bosun (${ceiling})`);
+    expect(sha(path)).toBe(before);
+  }
+});
+
+test("after the last release lowers the version, an older build reopens the store and runs its recovery", () => {
+  setTestBuild(BOTH);
+  const store = new DaemonStore(open());
+  new SubtaskJournal(store.log.db).putParent(queuedRetry);
+  set(store.log.db, "alpha", true);
+  store.close();
+  expect(() => downgradeReopen(path, preMechanismBuild(), () => {})).toThrow("state.db schema 9 is newer than this bosun (8)");
+  expect(() => downgradeReopen(path, ONLY_BETA, () => {})).toThrow("test_alpha");
+  setTestBuild(BOTH);
+  const again = open();
+  set(again.db, "alpha", false);
+  again.close();
+  expect(committed()).toEqual({ version: USER_RETRY_SCHEMA_VERSION, names: [] });
+  // The older build's startup pruning and its own handling of the remaining (numbered) state both run.
+  downgradeReopen(path, preMechanismBuild(), (_store, journal) => {
+    expect(journal.parent(queuedRetry.attempt)?.state).toBe("queued");
+    journal.putParent({ ...queuedRetry, state: "requested" });
+  });
+  expect(committed()).toEqual({ version: 1, names: [] });
+  downgradeReopen(path, preMechanismBuild(false), () => {});
+});
+
+// ── takeover ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const bundled: LocalBinarySpec = { path: "/nonexistent/bosund", version: "1.0.0", build: 1, commit: "c".repeat(40), sha256: "0".repeat(64) };
+
+test("a refused isolated target is reported before the incumbent is stopped", async () => {
+  const home = mkdtempSync(join(dir, "home-"));
+  const loc = channelLocations(home, "production");
+  mkdirSync(loc.defaultDataDir, { recursive: true, mode: 0o700 });
+  raw(db => {
+    db.run("CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    db.run(`INSERT INTO identity_state VALUES ('account', 'acc_${"o".repeat(26)}')`);
+  }, join(loc.defaultDataDir, "state.db"));
+  const isolated = join(loc.root, "identities", "local");
+  mkdirSync(isolated, { recursive: true, mode: 0o700 });
+  asBuild(BOTH, () => {
+    const log = open(join(isolated, "state.db"));
+    set(log.db, "alpha", true);
+    log.close();
+  });
+  writeFileSync(join(isolated, "bosund.pid"), JSON.stringify({ pid: 4242, nonce: "n", exe: "/x/bosund", startedAt: "s" }));
+  mkdirSync(loc.launchAgentsDir, { recursive: true });
+  writeFileSync(loc.plistPath, "<plist/>");
+  const actions: string[] = [];
+  const reply = await ensureLocalDaemon({
+    home, channel: "production", identityScope: "local", bundled, uid: 501,
+    signalProcess: (pid, signal) => { actions.push(`signal ${pid} ${signal}`); },
+    bootoutLaunchd: async label => { actions.push(`bootout ${label}`); },
+    spawnChild: async () => { actions.push("spawn"); return { pid: 1 }; },
+  });
+  expect(reply).toMatchObject({ state: "schema_too_new", dataDir: isolated, foundSchemaVersion: 9,
+    unknownFeatures: [{ name: "test_alpha", release: "9.9.0" }] });
+  expect(actions).toEqual([]);
+  expect(existsSync(loc.plistPath)).toBeTrue();
+  expect(existsSync(join(isolated, "bosund.pid"))).toBeTrue();
+});
+
+test("app-managed staging reports a refused selected directory as such and does not stop the managed unit", async () => {
+  const home = mkdtempSync(join(dir, "home-"));
+  chmodSync(home, 0o700);
+  const loc = bundledStagingLocations(home);
+  mkdirSync(loc.defaultDataDir, { recursive: true, mode: 0o700 });
+  const file = join(loc.defaultDataDir, "state.db");
+  raw(db => {
+    db.run("CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    db.run(`INSERT INTO identity_state VALUES ('account', 'acc_${"o".repeat(26)}')`);
+  }, file);
+  chmodSync(file, 0o600);
+  const isolated = join(loc.root, "identities", "local");
+  mkdirSync(isolated, { recursive: true, mode: 0o700 });
+  for (const folder of [loc.root, join(loc.root, ".."), join(loc.root, "identities")]) chmodSync(folder, 0o700);
+  asBuild(BOTH, () => {
+    const log = open(join(isolated, "state.db"));
+    set(log.db, "alpha", true);
+    log.close();
+  });
+  for (const name of readdirSync(isolated)) chmodSync(join(isolated, name), 0o600);
+  let stopped = false;
+  const reply = await ensureLocalDaemon({
+    home, channel: "staging", identityScope: "local", bundled, uid: 501,
+    stopManagedLaunchd: async () => { stopped = true; },
+  });
+  expect(reply).toMatchObject({ state: "schema_too_new", dataDir: isolated, unknownFeatures: [{ name: "test_alpha" }] });
+  expect(stopped).toBeFalse();
+});
+
+// ── registry hygiene ──────────────────────────────────────────────────────────────────────────────────────────────
+
+test("production code cannot reach the test registry", () => {
+  const root = import.meta.dir;
+  const offenders: string[] = [];
+  const walk = (folder: string) => {
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      const file = join(folder, entry.name);
+      const name = relative(root, file);
+      if (entry.isDirectory()) { if (name !== "testing") walk(file); continue; }
+      if (!name.endsWith(".ts") || name.endsWith(".test.ts") || name === "local-fences.ts") continue;
+      const text = readFileSync(file, "utf8");
+      if (text.includes("bosund.localFences.testBuild") || /testing\/local-fences/.test(text)) offenders.push(name);
+    }
+  };
+  walk(root);
+  expect(offenders).toEqual([]);
+  expect(checkLocalState(new Database(":memory:"))).toBeUndefined();
+});

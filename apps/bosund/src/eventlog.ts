@@ -1,5 +1,11 @@
 import { Database } from "bun:sqlite";
-import { NATIVE_PROFILE_ENFORCEMENT, profilesEnforced } from "./profile-enforcement.ts";
+import { existsSync } from "node:fs";
+import {
+  activeFences, installFenceGuards, LocalStateRefusedError, maxLocalStateVersion, ownedTransaction, precheckLocalState, checkLocalState,
+  REQUIRED_FEATURE_SCHEMA, syncSchemaVersion,
+} from "./local-fences.ts";
+import { profilesEnforced } from "./profile-enforcement.ts";
+import { EVENT_LOG_SCHEMA_VERSION, LOCAL_STATE_VERSION, THREAD_DELETE_SCHEMA_VERSION, userVersion } from "./state-version.ts";
 
 /**
  * Local, authoritative per-thread log (plan §7.4). Records are keyed by
@@ -134,23 +140,19 @@ BEGIN
 END;
 `;
 
-export const EVENT_LOG_SCHEMA_VERSION = 1;
-export const PREPARED_THREAD_SCHEMA_VERSION = 2;
-export const SCRATCH_THREAD_SCHEMA_VERSION = 3;
-export const SCRATCH_REMOVAL_SCHEMA_VERSION = 4;
-export const THREAD_DELETE_SCHEMA_VERSION = 6;
-/** A user retry is waiting in a parent queue; an older writer would dispatch it without its stored approval. */
-export const USER_RETRY_SCHEMA_VERSION = 7;
-/**
- * A native execution profile is disabled by the operator, or a profile subtask attempt is unsent or unlaunched; an
- * older writer would run it without the profile checks.
- */
-export const NATIVE_PROFILE_SCHEMA_VERSION = 8;
-export const MAX_SCHEMA_VERSION = NATIVE_PROFILE_ENFORCEMENT ? NATIVE_PROFILE_SCHEMA_VERSION : USER_RETRY_SCHEMA_VERSION;
+export {
+  EVENT_LOG_SCHEMA_VERSION, LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, PREPARED_THREAD_SCHEMA_VERSION,
+  SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, THREAD_DELETE_SCHEMA_VERSION, USER_RETRY_SCHEMA_VERSION,
+  legacyCeiling, legacyRequiredVersion,
+} from "./state-version.ts";
+export { requiredSchemaVersion, syncSchemaVersion } from "./local-fences.ts";
 
-/** The newest state this process opens. A writer that does not enforce profiles refuses profile state. */
+/** The newest local state version a build with named fences opens (§8.8); the profile switch acts on numbered state. */
+export const MAX_SCHEMA_VERSION = LOCAL_STATE_VERSION;
+
+/** The newest state this process opens: 9, with numbered state checked against `legacyCeiling()` at open. */
 export function maxSchemaVersion(): number {
-  return profilesEnforced() ? NATIVE_PROFILE_SCHEMA_VERSION : USER_RETRY_SCHEMA_VERSION;
+  return maxLocalStateVersion();
 }
 
 /** Rows that hold the writer at `NATIVE_PROFILE_SCHEMA_VERSION`, one per operator-disabled profile or profile attempt. */
@@ -161,34 +163,6 @@ CREATE TABLE IF NOT EXISTS native_profile_fence (
   PRIMARY KEY (kind, key)
 ) STRICT, WITHOUT ROWID;
 `;
-
-/**
- * The lowest `user_version` that the state now on disk requires, so an older binary refuses it. Every writer of
- * `user_version` uses this one calculation, and it is safe before any of the tables it reads exist.
- */
-export function requiredSchemaVersion(db: Database): number {
-  const table = db.query<{ found: number }, [string]>("SELECT 1 AS found FROM sqlite_schema WHERE type = 'table' AND name = ?");
-  const any = (name: string, sql = `SELECT 1 FROM ${name} LIMIT 1`) => !!table.get(name) && !!db.query(sql).get();
-  if (any("native_profile_fence")) return NATIVE_PROFILE_SCHEMA_VERSION;
-  if (any("subtask_user_retry_fence")) return USER_RETRY_SCHEMA_VERSION;
-  if (any("thread_delete_journal")) return THREAD_DELETE_SCHEMA_VERSION;
-  if (any("scratch_removal")) return SCRATCH_REMOVAL_SCHEMA_VERSION;
-  const scratch = !!table.get("thread_state") && !!table.get("scratch_removal") && !!db.query(`SELECT 1 FROM thread_state t WHERE scratch IS NOT NULL AND NOT EXISTS
-    (SELECT 1 FROM scratch_removal s WHERE s.thread = t.thread AND json_extract(s.intent, '$.phase') = 'removed') LIMIT 1`).get();
-  if (scratch || any("thread_prepare", "SELECT 1 FROM thread_prepare WHERE json_type(intent, '$.scratch') = 'object' LIMIT 1")) {
-    return SCRATCH_THREAD_SCHEMA_VERSION;
-  }
-  if (any("thread_prepare")) return PREPARED_THREAD_SCHEMA_VERSION;
-  return EVENT_LOG_SCHEMA_VERSION;
-}
-
-/** Raise or lower `user_version` to at least `floor` and whatever present state requires. */
-export function syncSchemaVersion(db: Database, floor = EVENT_LOG_SCHEMA_VERSION): number {
-  const version = Math.max(floor, requiredSchemaVersion(db));
-  const current = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-  if (current !== version) db.run(`PRAGMA user_version = ${version}`);
-  return version;
-}
 
 export type DeletionSourceScope = { account: string; writer: string };
 
@@ -209,6 +183,8 @@ export class SqliteEventLog implements EventLog {
   readonly db: Database;
 
   constructor(path: string) {
+    // An existing store is checked read-only first: a refusal must not change it, and the WAL pragma below would.
+    if (path !== ":memory:" && existsSync(path)) precheckLocalState(path);
     this.db = new Database(path, { create: true, strict: true });
     this.db.run("PRAGMA journal_mode = WAL");
     this.db.run("PRAGMA synchronous = NORMAL");
@@ -218,24 +194,31 @@ export class SqliteEventLog implements EventLog {
   }
 
   private migrate(): void {
-    const row = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get();
-    const current = row?.user_version ?? 0;
-    const max = maxSchemaVersion();
-    if (current > max) {
-      this.db.close();
-      throw new Error(`state.db schema ${current} is newer than this bosun (${max})`);
+    try {
+      // The owner's IMMEDIATE transaction is the writer exclusion: admission is checked again under it before any DDL,
+      // and the owner reconciles the known fences before commit.
+      ownedTransaction(this.db, () => {
+        const refusal = checkLocalState(this.db);
+        if (refusal) throw new LocalStateRefusedError(refusal);
+        const current = userVersion(this.db);
+        this.db.run(SCHEMA);
+        // Created by a build that registers fences; until then the schema is the previous release's, and an absent
+        // table holds no names.
+        if (activeFences().length) this.db.run(REQUIRED_FEATURE_SCHEMA);
+        if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
+        const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
+        if (!fence.some(({ name }) => name === "service_state")) {
+          this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");
+          this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1))");
+        }
+        if (current === 5) syncSchemaVersion(this.db, THREAD_DELETE_SCHEMA_VERSION);
+        if (current < EVENT_LOG_SCHEMA_VERSION) syncSchemaVersion(this.db);
+      });
+    } catch (error) {
+      if (error instanceof LocalStateRefusedError) this.db.close();
+      throw error;
     }
-    this.db.transaction(() => {
-      this.db.run(SCHEMA);
-      if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
-      const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
-      if (!fence.some(({ name }) => name === "service_state")) {
-        this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");
-        this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1))");
-      }
-      if (current === 5) syncSchemaVersion(this.db, THREAD_DELETE_SCHEMA_VERSION);
-      if (current < EVENT_LOG_SCHEMA_VERSION) syncSchemaVersion(this.db);
-    })();
+    installFenceGuards(this.db);
   }
 
   journalMode(): string {

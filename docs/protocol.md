@@ -5743,6 +5743,29 @@ as it was authorized (§11.5). The new attempt's automatic retries are ordinary
 attempts under the rules above. Its outcome is delivered under §8.4. No
 MCP tool can send a user retry.
 
+**Local state version and named fences.** A writer keeps a local state
+version in its state store so that an earlier release refuses state it
+would misread. The version stays a number. Versions 1 to 8 each mean
+particular state: version 7 is the queued user retry above, and version 8
+is profile state (§§10.4, 11.5). Version 9 means that the store also holds
+a set of local fence names, and that the names, not the number, say what
+the store holds. A writer at version 9 adds a name in the same commit as
+the first state that needs it, and removes the name in the commit after
+which no recovery by an earlier release could touch the remaining state.
+While any name is set, the version is 9; when none is set, the version
+returns to the highest of 1 to 8 that the remaining state requires, so
+earlier releases can open the store again. A writer opens its store only
+if it knows every name set and would open the remaining numbered state;
+otherwise it refuses to start, changes nothing, and reports each unknown
+name with the release that set it. A store at version 9 with no names, or
+with names below version 9, is refused as inconsistent. A release whose
+newest version is 8 or below refuses version 9. Later features each define
+a fence name, never a new version number; a number above 9 is reserved for
+a change to this mechanism. Fence names are local to one machine: they are
+absent from the peer protocol and are never sent to the relay or another
+machine, although a local takeover reply on the same machine may list
+them. Cross-machine compatibility is governed only by discovery (§11.5).
+
 **Encrypted task projection.** A version-1 parent writes the
 following optional additions to `task.data` and the corresponding
 `task_status` entry:
@@ -6725,7 +6748,8 @@ The parent machine picks the child thread with the **target as writer** (`thread
   ignores `orchestrationVersion` and could run DSH from a version-2 spawn
   without any profile check, so it is not a supported rollback target
   while a version-2 spawn can still reach it. The local state version
-  (§8.8) fences state on one machine only.
+  (§8.8) fences state on one machine only. A permanent local fence (§8.8)
+  is a further rollback floor for a machine that holds it.
 - **Already sealed version-1 entries.** A version-1 DSH spawn that an
   earlier writer sealed into its outbox, or sent, before the upgrade is
   delivered as it was authorized then. A target implementing profile

@@ -121,6 +121,10 @@ export function resumeWipe(paths: BosunPaths): void {
   }
 }
 
+/**
+ * Reads only the pinned account, without the local fence check (protocol §8.8): sign-out uses it to persist a wipe
+ * intent and delete the store, so it must work on any store, including one this build refuses to open.
+ */
 function binding(paths: BosunPaths): { account: string; device: string } | undefined {
   validateSlotState(paths);
   if (!lstatSync(paths.stateDb, { throwIfNoEntry: false })) return;

@@ -6,6 +6,7 @@ import { isAccountId, isDeviceId, stagingRelayEndpoints } from "@bosun/identity"
 import { bosunPaths, prepareSlot, validateSlotState, type BosunPaths } from "./config.ts";
 import { existingFileLockHeld, slotLock, wipePending } from "./enrollment.ts";
 import { runArgv, type Runner } from "./exec.ts";
+import { inspectLocalStateFile, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
 import { stagingBundleVerifier } from "./local-takeover.ts";
 import { parsePidRecord, processIdentity, type PidRecord } from "./pidfile.ts";
 import {
@@ -28,7 +29,7 @@ export type StagingServiceStatus =
   | { state: "ready"; device: string; paired: boolean };
 
 export class StagingServiceError extends Error {
-  constructor(readonly code: string) { super(code); }
+  constructor(readonly code: string, readonly detail?: Record<string, unknown>) { super(code); }
 }
 
 function fail(code: string): never { throw new StagingServiceError(code); }
@@ -91,6 +92,26 @@ export function markStagingAppReady(paths: BosunPaths, nonce: string, device: st
   if (buildCommit) writePrivate(join(paths.home, "app-ready.json"), { commit: buildCommit, nonce, device });
 }
 
+/**
+ * The full local state check on the store a new binary would open (protocol §8.8), read-only and in one snapshot. It
+ * runs before an incumbent is stopped or replaced. This process is the candidate build, so its registry is the one
+ * that would open the store. A store this check cannot read is left to the daemon's own check.
+ */
+function refuseUnopenableStore(paths: BosunPaths): void {
+  let inspection;
+  try { inspection = inspectLocalStateFile(paths.stateDb); } catch { return; }
+  const refusal = inspection?.refusal;
+  if (refusal) {
+    const fields = refusalFields(refusal);
+    throw new StagingServiceError("schema_too_new", { foundSchemaVersion: refusal.found,
+      supportedSchemaVersion: supportedSchemaVersion(refusal.found, fields), ...fields });
+  }
+}
+
+/**
+ * Reads only the pinned identity, for the account check and status. It does not check local fences: a refused store
+ * still reports its account. Adoption and activation also call `refuseUnopenableStore`.
+ */
 function pinned(paths: BosunPaths): { account?: string; relay?: string } {
   if (!lstatSync(paths.stateDb, { throwIfNoEntry: false })) return {};
   validateSlotState(paths);
@@ -241,6 +262,8 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       await verifyLegacyStagingOwner(legacyPaths, legacy.bin, legacy.pid, identity);
       if (legacy.disabled) fail("background_items_disabled");
       if (action === "status") return { state: "not_installed" };
+      // Adoption: the candidate must open the legacy store before the incumbent is stopped.
+      refuseUnopenableStore(legacyPaths);
 
       const candidate = { commit, build, sha256: request.sha256 };
       where.state = legacyPaths;
@@ -383,6 +406,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
         await refuseLiveLegacy();
         refuseDowngrade(saved);
         if (await sha256(host.bundled) !== request.sha256) fail("build_mismatch");
+        refuseUnopenableStore(where.state);
         if (!await host.localUnit("install")) fail("operation_in_progress");
       } else {
         const legacy = await legacyInstall("install");
@@ -573,6 +597,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
           const needsRelease = candidate.sha256 !== actual?.sha256;
           if (resumeActivation) {
             if (service.loaded) fail("foreign_installation");
+            refuseUnopenableStore(where.state);
             await unload(service, slot);
             if (needsRelease) await copyRelease(releasePath(candidate), where.bin, where.root, candidate.sha256);
             await unit.start(slot.release).catch(error => {
@@ -596,6 +621,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
             deferred = needsRelease || saved.pending ? { state: "restart_pending" } : await status(actual);
             return;
           }
+          refuseUnopenableStore(where.state);
           if (actual) await keep(actual, where.bin);
           save({ ...saved, pending: candidate, activation: { loaded: service.loaded, installed: service.installed, hadBinary: actual !== undefined } });
           await unload(service, slot);
