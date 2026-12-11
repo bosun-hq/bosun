@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
+import { WORKTREE_ATTACH_FENCE } from "./projects/attachment-fence.ts";
 import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
@@ -29,7 +30,7 @@ export interface LocalFence {
 }
 
 /** One entry per feature, appended by that feature. Names are never removed (a retired fence keeps `holds`). */
-export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([]);
+export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([WORKTREE_ATTACH_FENCE]);
 
 export const REQUIRED_FEATURE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS required_feature (

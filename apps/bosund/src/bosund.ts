@@ -571,6 +571,9 @@ export class Bosund {
       },
       changed: () => { this.publishInventory(); this.wakeTasks(); },
       error: () => this.log("workspace refresh deferred"),
+      log: message => this.log(message),
+      threadRoots: () => opts.store.threads().filter(info => !opts.store.isImportedThread(info.thread))
+        .map(info => ({ thread: info.thread, cwd: info.cwd, recovered: this.recovered.has(info.thread) })),
     });
     this.recallHistory = new RecallHistory({
       identity: opts.identity, store: opts.store, ...(opts.relay && { relay: opts.relay }),
@@ -5021,7 +5024,7 @@ export class Bosund {
     }
     const checkout = this.opts.projects.resolve(info.project)?.path;
     if (!checkout) throw new CommandError("unknown_project");
-    await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
+    const probes = await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
     const verified = await this.workspaces.verifyRuntimeRoot(info.thread, checkout).catch(error => {
       if (error instanceof ProtocolError && (error.code === "not_readable" || error.code === "busy")) {
         throw new CommandError(error.code);
@@ -5030,6 +5033,8 @@ export class Bosund {
     });
     if (!verified ||
         this.opts.projects.resolve(info.project)?.path !== checkout) throw new CommandError("unavailable");
+    const root = probes.find(probe => probe.status === "ready" && probe.directory.path === info.cwd);
+    if (root?.status === "ready") this.workspaces.recordRoot(info.thread, root.directory);
   }
 
   private probeProjectFolder(path: string) {
@@ -5037,7 +5042,7 @@ export class Bosund {
       probeTerminalDirectory(path, undefined, folderProbeRoot(path, undefined, this.opts.home));
   }
 
-  private async verifyProjectFolders(project: string | null, locations: readonly string[]): Promise<void> {
+  private async verifyProjectFolders(project: string | null, locations: readonly string[]) {
     const probes = await Promise.all(locations.map(path => this.probeProjectFolder(path)));
     if (probes.some(probe => probe.status === "busy")) {
       this.log(project ? `project folder check busy id=${project}` : "thread cwd check busy");
@@ -5049,6 +5054,7 @@ export class Bosund {
     }
     if (probes.some(probe => probe.status === "missing")) throw new CommandError("not_found");
     if (probes.some(probe => probe.status !== "ready")) throw new CommandError("unavailable");
+    return probes;
   }
 
   private reserveRuntimeProject(info: ThreadInfo, repairGenesis = false): Disposable | undefined {

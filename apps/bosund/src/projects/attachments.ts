@@ -1,0 +1,71 @@
+// Attachment rows: the threads bound to a worktree they do not own. Every change to a row goes through this module, so
+// that the row, the managed target's `roster` and discard binding, and `attach_seq` commit together.
+import type { Database } from "bun:sqlite";
+import { ownedTransaction } from "../local-fences.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
+
+export type AttachmentState = "prepared" | "attached" | "missing";
+export interface Attachment {
+  thread: string;
+  source: "managed" | "linked";
+  /** The managed workspace id, or the `wtl_` id as admitted. */
+  target: string;
+  project: string;
+  state: AttachmentState;
+  /** The bound location and identities of a user-made worktree, or the managed workspace; and the branch. */
+  data: Record<string, unknown>;
+  /** The identity of the attached directory. A managed one may have no birth time ("0"). */
+  root: DirectoryIdentity;
+}
+
+/** Whether the target has a row in any state. A managed target with one takes no part in cleanup. */
+export function isAttached(db: Database, target: string): boolean {
+  return !!db.query("SELECT 1 FROM workspace_attachments WHERE target = ? LIMIT 1").get(target);
+}
+
+export function attachmentsOf(db: Database, target: string): { thread: string; state: AttachmentState }[] {
+  return db.query<{ thread: string; state: AttachmentState }, [string]>(
+    "SELECT thread, state FROM workspace_attachments WHERE target = ?",
+  ).all(target);
+}
+
+/** Increments with every row change, so a continuation can tell that its pre-check is stale. */
+export function attachSeq(db: Database): number {
+  return db.query<{ value: number }, []>("SELECT value FROM workspace_attach_seq WHERE id = 1").get()?.value ?? 0;
+}
+
+type Target = { source: "managed" | "linked"; target: string };
+
+/** A managed target's `roster` only increases, and no discard binding issued before a change survives it. */
+function changed(db: Database, { source, target }: Target): void {
+  if (source === "managed") {
+    db.query(`UPDATE isolated_workspaces SET data =
+      json_set(data, '$.roster', COALESCE(json_extract(data, '$.roster'), 0) + 1, '$.discard', json('null')) WHERE id = ?`).run(target);
+  }
+  db.run("INSERT INTO workspace_attach_seq VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET value = value + 1");
+}
+
+export function insertAttachment(db: Database, row: Attachment): void {
+  ownedTransaction(db, () => {
+    db.query("INSERT INTO workspace_attachments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(row.thread, row.source, row.target,
+      row.project, row.state, JSON.stringify(row.data), row.root.device, row.root.inode, row.root.birthtimeNs);
+    changed(db, row);
+  });
+}
+
+/** `missing` is terminal: it never changes again. */
+export function setAttachmentState(db: Database, thread: string, state: "attached" | "missing"): void {
+  ownedTransaction(db, () => {
+    const row = db.query<Target, [string, string, string]>(
+      "UPDATE workspace_attachments SET state = ? WHERE thread = ? AND state <> ? AND state <> 'missing' RETURNING source, target",
+    ).get(state, thread, state);
+    if (row) changed(db, row);
+  });
+}
+
+export function deleteAttachment(db: Database, thread: string): void {
+  ownedTransaction(db, () => {
+    const row = db.query<Target, [string]>("DELETE FROM workspace_attachments WHERE thread = ? RETURNING source, target").get(thread);
+    if (row) changed(db, row);
+  });
+}

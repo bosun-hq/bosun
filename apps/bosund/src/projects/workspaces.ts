@@ -3,13 +3,16 @@ import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalize } from "@bosun/crypto";
 import {
-  ProtocolError, WORKSPACE_CLEANED, WORKSPACE_ITEM,
+  MAX_WORKSPACE_ATTACHMENTS, ProtocolError, WORKSPACE_CLEANED, WORKSPACE_ITEM,
   type WorkspaceCleanup, type WorkspaceCleanupAfter, type WorkspaceCleanupBlocker, type WorkspaceCommand, type WorkspaceView,
 } from "@bosun/protocol";
 import type { ProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
+import { attachmentsOf, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
+import { directoryIdentityAt } from "./linked-identity.ts";
 import { resolveWorkspaceBase, workspacePrTarget, type WorkspacePrTarget } from "./workspace-base.ts";
 import {
   canonical, gitCommit, gitCommon, gitWorktrees, protectedWorkspaceBlockers, visibleWorkspaceIndex,
@@ -53,6 +56,8 @@ type Workspace = {
   editorPids?: number[] | undefined;
   removal?: Removal;
   cleaned?: { at: number; bytes: number };
+  /** Counts every change to the rows attached to this workspace. Absent means 0; it never decreases. */
+  roster?: number;
 };
 
 type WorkspaceOptions = {
@@ -71,6 +76,9 @@ type WorkspaceOptions = {
   mergedPr: (target: WorkspacePrTarget, branch: string, head: string) => Promise<number | null>;
   changed: () => void;
   error: () => void;
+  log?: (message: string) => void;
+  /** The writer's threads that have a working directory of their own, for activity inside a worktree. */
+  threadRoots?: () => Iterable<{ thread: string; cwd: string; recovered: boolean }>;
 };
 
 function fail(code: string): never { throw new ProtocolError(code, code); }
@@ -115,12 +123,21 @@ export class Workspaces {
   private readonly pathChecks = new Map<string, Promise<boolean | FolderProbeDelay>>();
   private readonly missingChecks = new Map<string, Promise<boolean | FolderProbeDelay>>();
   private tick: Promise<void> | undefined;
+  private readonly rootIdentities = new Map<string, DirectoryIdentity>();
 
   constructor(private readonly options: WorkspaceOptions) {
     this.root = join(realpathSync(options.home), "worktrees");
+    // `workspace_attachments` is created by its local fence's schema, so that it is guarded before any write.
     options.store.log.db.run(`
       CREATE TABLE IF NOT EXISTS isolated_workspaces (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS workspace_cleanup (owner TEXT PRIMARY KEY, after TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS workspace_link_key (
+        id INTEGER PRIMARY KEY CHECK (id = 1), device TEXT NOT NULL, generation INTEGER NOT NULL, key BLOB NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS continuation_pins (
+        thread TEXT PRIMARY KEY, ancestors TEXT NOT NULL, complete INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS workspace_attach_seq (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL) STRICT;
     `);
   }
 
@@ -139,7 +156,16 @@ export class Workspaces {
     ).all().map(row => row.id);
   }
 
+  /** Attachment changes write the stored `roster` directly; a copy held across them must not undo one. */
+  private syncRoster(workspace: Workspace): void {
+    const stored = this.get(workspace.id)?.roster ?? 0;
+    if (stored <= (workspace.roster ?? 0)) return;
+    workspace.roster = stored;
+    workspace.discard = null;
+  }
+
   private save(workspace: Workspace): void {
+    this.syncRoster(workspace);
     this.options.store.log.db.run("INSERT OR REPLACE INTO isolated_workspaces VALUES (?, ?)", [workspace.id, JSON.stringify(workspace)]);
   }
 
@@ -325,11 +351,23 @@ export class Workspaces {
   }
 
   async openEditor<T extends { pid: number; exited: Promise<number> }>(path: string, launch: (isolated: boolean) => T): Promise<T> {
-    const row = this.ids().map(id => this.get(id)).find(row => row?.path === path);
-    if (!row) return launch(false);
+    const rows = this.ids().map(id => this.get(id));
+    const row = rows.find(row => row?.path === path);
+    if (!row) {
+      const proc = launch(false);
+      // An editor opened inside a worktree is activity in it.
+      const containing = rows.find(row => row && !row.cleaned && within(row.path, path));
+      if (containing) this.trackEditor(containing, proc);
+      return proc;
+    }
     using reservation = this.options.reserveProject?.(row.project);
     if (!await this.verifyRuntimeRoot(row.id, row.checkout) || this.blocked(row.id)) fail("busy");
     const proc = launch(true);
+    this.trackEditor(row, proc);
+    return proc;
+  }
+
+  private trackEditor(row: Workspace, proc: { pid: number; exited: Promise<number> }): void {
     row.editorPids = [...new Set([...(row.editorPids ?? []), proc.pid])];
     this.options.store.durable(() => this.save(row));
     void proc.exited.then(() => {
@@ -338,7 +376,6 @@ export class Workspaces {
         this.save({ ...current, editorPids: current.editorPids.filter(pid => pid !== proc.pid) });
       }
     }).catch(this.options.error);
-    return proc;
   }
 
   async reserve(
@@ -448,13 +485,20 @@ export class Workspaces {
 
   private publish(row: Workspace, state: WorkspaceView["state"], status?: WorkspaceStatus, writer = this.options.writer(row.id)): void {
     if (!writer || !this.options.activeOwner()) return;
+    // While any thread is attached or being attached, the workspace is kept and offers no cleanup (§5.11).
+    const attachments = state === "cleaned" ? [] : attachmentsOf(this.options.store.log.db, row.id);
+    const held = attachments.length > 0;
+    const attached = attachments.filter(a => a.state !== "prepared" && this.options.store.thread(a.thread))
+      .map(a => a.thread).sort().slice(0, MAX_WORKSPACE_ATTACHMENTS);
+    if (held) state = "kept";
     const data: WorkspaceView = {
       id: row.id, owner: row.owner, branch: row.branch, baseCommit: row.baseCommit, pinned: row.pinned,
-      state, cleanAt: row.cleanAt,
+      state, cleanAt: held ? null : row.cleanAt,
       // A top-level row is reserved with a placeholder `bytes`; only a provisioned one has measured it.
       ...(row.bytes !== undefined && (row.orchestrationVersion === 1 || row.gitDir !== undefined) && { bytes: row.bytes }),
-      ...(state === "kept" && row.cleanupBlockers && { cleanupBlockers: row.cleanupBlockers }),
-      ...(status && row.discard && {
+      ...(!held && state === "kept" && row.cleanupBlockers && { cleanupBlockers: row.cleanupBlockers }),
+      ...(held && { held: true as const, ...(attached.length && { attached }) }),
+      ...(!held && status && row.discard && {
         head: row.discard.head, statusSummary: { modified: status.modified, untracked: status.untracked },
         discardBind: row.discard.bind, discardExpiresAt: row.discard.expiresAt,
       }),
@@ -472,7 +516,29 @@ export class Workspaces {
     if (!this.options.activeOwner()) return true;
     const runtime = this.options.runtime(row.id);
     return runtime.active || row.orchestrationVersion === 1 && cleanupTerminalAt(row, runtime) === null ||
-      this.editorOpen(row) || this.options.hasTunnel(row.id);
+      this.editorOpen(row) || this.options.hasTunnel(row.id) || this.activeInside(row);
+  }
+
+  /** Record the identity of a thread's working directory when its folder is verified. */
+  recordRoot(thread: string, identity: DirectoryIdentity): void {
+    this.rootIdentities.set(thread, identity);
+  }
+
+  /**
+   * Whether another thread whose working directory is the worktree or lies inside it is active or not yet recovered.
+   * Paths and recorded identities decide it: the holder of this workspace's lock resolves no other thread's path.
+   */
+  private activeInside(row: Workspace): boolean {
+    let directory: DirectoryIdentity | undefined;
+    try { directory = directoryIdentityAt(row.path); } catch { /* Absent or unreadable: paths alone decide. */ }
+    for (const other of this.options.threadRoots?.() ?? []) {
+      if (other.thread === row.id) continue;
+      const root = this.rootIdentities.get(other.thread);
+      const inside = other.cwd === row.path || within(row.path, other.cwd) || !!directory && !!root &&
+        root.device === directory.device && root.inode === directory.inode && root.birthtimeNs === directory.birthtimeNs;
+      if (inside && (!other.recovered || this.options.runtime(other.thread).active || this.options.hasTunnel(other.thread))) return true;
+    }
+    return false;
   }
 
   private async integration(row: Workspace, git: ReturnType<typeof workspaceGit>, head: string): Promise<Integration | null> {
@@ -494,11 +560,15 @@ export class Workspaces {
   }
 
   private binding(row: Workspace, head: string, status: WorkspaceStatus, generation: string, expiresAt: number): Discard {
-    const bind = hash(["bosun/workspace-discard/v0", row.owner, row.id, head, status.digest, generation, expiresAt]);
+    // A workspace that ever had a thread attached binds the count of those changes, so no earlier binding matches again.
+    const scope = [row.owner, row.id, head, status.digest, generation, expiresAt];
+    const bind = hash(row.roster ? ["bosun/workspace-discard/v1", ...scope, String(row.roster)]
+      : ["bosun/workspace-discard/v0", ...scope]);
     return { head, status: status.digest, generation, expiresAt, bind };
   }
 
   private update(row: Workspace): void {
+    this.syncRoster(row);
     // Editor opens are synchronous and may interleave with Git reads.
     const editorPids = this.get(row.id)?.editorPids?.filter(runningProcess);
     this.options.store.durable(() => this.save({ ...row, editorPids }));
@@ -522,6 +592,32 @@ export class Workspaces {
     if (explicit) fail("workspace_ineligible");
   }
 
+  /**
+   * The synchronous half of attach admission (§5.11 "Attaching"): one owned transaction that re-reads a managed target
+   * and writes the row, or refuses and writes nothing. A removal records itself under the reverse check, so whichever
+   * commits first excludes the other.
+   */
+  recordAttachment(attachment: Attachment): void {
+    this.options.store.durable(() => {
+      if (attachment.source === "managed") {
+        const row = this.get(attachment.target);
+        if (!row?.gitDir) fail("not_found");
+        if (row.removal || row.cleaned || this.removing.has(row.id)) fail("busy");
+      }
+      insertAttachment(this.options.store.log.db, attachment);
+    });
+  }
+
+  /** An attached workspace takes no part in cleanup: it is published kept, and an explicit action is refused. */
+  private hold(row: Workspace, explicit: boolean): void {
+    row.cleanAt = null;
+    row.discard = null;
+    delete row.cleanupBlockers;
+    this.update(row);
+    this.publish(row, "kept");
+    if (explicit) fail("workspace_ineligible");
+  }
+
   private async inspect(row: Workspace, policy: "schedule" | "now" | "view" | "discard", binding?: string, commit?: () => void): Promise<void> {
     using reservation = this.options.reserveProject?.(row.project);
     if (!this.options.activeOwner()) fail("denied");
@@ -532,9 +628,17 @@ export class Workspaces {
     }
     if (row.removal) {
       if (policy === "discard" && row.removal.discard?.bind !== binding) fail("stale");
+      // A recorded removal and an attachment never coexist. If the store says otherwise, neither is acted on.
+      if (isAttached(this.options.store.log.db, row.id)) {
+        this.options.log?.(`removal_attachment_conflict workspace=${row.id}`);
+        if (commit) fail("workspace_ineligible");
+        return;
+      }
       await this.remove(row, commit);
       return;
     }
+    // Skips the inspection; the check that decides is in the transaction that records a removal.
+    if (isAttached(this.options.store.log.db, row.id)) return this.hold(row, !!commit);
     const protectedWorkspace = row.orchestrationVersion === 1;
     if (!row.gitDir || !protectedWorkspace && !this.options.writer(row.id)) {
       if (policy === "discard") fail("stale");
@@ -618,10 +722,19 @@ export class Workspaces {
         head, bytes: row.bytes ?? fail("unavailable"), scheduled: policy === "schedule",
         discard: policy === "discard" ? row.discard : null, integration: row.integration,
       };
-      // Persist the measurement and the approved removal before Git can remove any files.
+      // Persist the measurement and the approved removal before Git can remove any files. The attachment check is in
+      // the same transaction, and an attachment checks for this record in the transaction that writes its row.
+      let attached = false;
       this.options.store.durable(() => {
+        attached = isAttached(this.options.store.log.db, row.id);
+        if (attached) return;
+        if (policy === "discard" && (this.get(row.id)?.roster ?? 0) !== (row.roster ?? 0)) fail("bind_mismatch");
         this.save({ ...row, editorPids: this.get(row.id)?.editorPids });
       });
+      if (attached) {
+        delete row.removal;
+        return this.hold(row, !!commit);
+      }
       await this.remove(row, commit);
     } finally {
       this.removing.delete(row.id);
