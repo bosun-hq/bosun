@@ -293,3 +293,22 @@ test("pull request watcher: no directory is given while the worktree cannot be v
     await h.cleanup();
   }
 });
+
+test("the subtask base check accepts a swap restored inside its verification bracket", async () => {
+  const h = await owned();
+  try {
+    const host = (h.daemon.bosund["taskTools"] as unknown as { host: { resolveWorktreeBase(caller: { thread: string }): Promise<string> } }).host;
+    const base = await host.resolveWorktreeBase({ thread: h.thread });
+    let swaps = 0;
+    h.workspaces.afterVerify = (_thread, purpose) => {
+      if (purpose !== "subtask") return;
+      const restore = replace(h.cwd);
+      restore();
+      swaps++;
+    };
+    expect(await host.resolveWorktreeBase({ thread: h.thread })).toBe(base);
+    expect(swaps).toBe(1);
+  } finally {
+    await h.cleanup();
+  }
+});
