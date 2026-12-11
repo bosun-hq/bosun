@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 
-HOST = "relay-staging-preview.6ah33l.apps.douni.one"
+HOST = "bosun-relay.douni.one"
 
 
 @contextmanager
