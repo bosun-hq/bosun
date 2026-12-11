@@ -1,5 +1,9 @@
 import { passkey } from "@better-auth/passkey";
-import { DeviceList, entryHash, isAccountId, isDeviceId } from "@bosun/identity";
+import { ed25519Verify, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256 } from "@bosun/crypto";
+import {
+  DeviceList, entryHash, isAccountId, isDeviceId, isRecoveryVaultSlot, parseRecoveryVaultEnvelope,
+  verifyRecoveryVaultEnvelope, type RecoveryVaultSummary,
+} from "@bosun/identity";
 import { b64u, fromB64u, isRelayLoopback, MessageBudget, RateWindow } from "@bosun/protocol";
 import { betterAuth, APIError, type Where } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
@@ -50,6 +54,7 @@ type Claim = "rv_busy" | "rate_limit" | undefined;
 interface Services {
   announce(account: string, notice: JoinAnnouncement, claim: () => Awaitable<Claim>): Awaitable<Claim | "expired" | "no_sponsor">;
   sponsorOnline(account: string): Awaitable<boolean>;
+  sponsorReachable?(account: string): Awaitable<boolean>;
   listOf(account: string): Awaitable<DeviceList>;
   online(account: string, device: string): boolean;
   disable(account: string): Awaitable<void>;
@@ -262,6 +267,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       db.run("CREATE TABLE IF NOT EXISTS relay_join_announcements (rv TEXT PRIMARY KEY NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL)");
       db.run("CREATE INDEX IF NOT EXISTS relay_join_announcements_account ON relay_join_announcements (account, at)");
       db.run("CREATE INDEX IF NOT EXISTS relay_join_announcements_at ON relay_join_announcements (at)");
+      db.run(`CREATE TABLE IF NOT EXISTS account_key_vaults (
+        account TEXT NOT NULL, slot TEXT NOT NULL, generation INTEGER NOT NULL,
+        envelope TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (account, slot)
+      )`);
+      db.run("CREATE INDEX IF NOT EXISTS account_key_vaults_account ON account_key_vaults (account)");
       db.run('INSERT OR IGNORE INTO relay_admin SELECT 1, id FROM "user" ORDER BY rowid LIMIT 1');
       // The insert and first-admin assignment are atomic, including concurrent sign-ups through different providers.
       const guard = {
@@ -613,13 +623,316 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     const known = (await services.listOf(account.accountId)).entries.find(entry => entry.op === "add" && entry.device === notice.device);
     if (known?.op === "add" && known.role !== notice.role) return reject("invalid", 400);
-    if (scoped && !machineAuth.consume(scoped.token)) return reject("unauthorized", 401);
+    if (scoped) {
+      const reserved = machineAuth.reserve(scoped.token);
+      if (reserved === "invalid") return reject("unauthorized", 401);
+      if (reserved === "in_flight") return reject("rate_limit", 429);
+    }
     const claim = () => pg ? pg.claimAnnouncement(account.accountId, notice.rv, services.now())
       : claimAnnouncement!.immediate(account.accountId, notice.rv, services.now());
-    const code = await services.announce(account.accountId, notice, claim);
+    let code: Claim | "expired" | "no_sponsor";
+    try {
+      code = await services.announce(account.accountId, notice, claim);
+    } catch (error) {
+      if (scoped) machineAuth.release(scoped.token);
+      throw error;
+    }
+    if (scoped) {
+      if (code === "no_sponsor" || code === "rate_limit") machineAuth.release(scoped.token);
+      else machineAuth.consume(scoped.token);
+    }
     if (code) return reject(code, code === "expired" ? 410 : code === "rate_limit" ? 429 : 409);
     return new Response(null, { status: 204, headers: noStore });
   }
+
+  const vaultReads = new Map<string, number[]>();
+  const deviceAuthNonces = new Map<string, number>();
+  const VAULT_MAX_READS_HOUR = 10;
+  const VAULT_HOUR_MS = 3_600_000;
+  const DEVICE_AUTH_WINDOW_MS = 300_000;
+  const MAX_DEVICE_AUTH_NONCES = 8_192;
+  const MAX_VAULTS_PER_ACCOUNT = 16;
+
+  async function listVaultRows(accountId: string): Promise<Array<{ slot: string; generation: number; envelope: string; updatedAt: number }>> {
+    if (pg) return pg.listVaults(accountId);
+    return sqlite!.db.query<{ slot: string; generation: number; envelope: string; updated_at: number }, [string]>(
+      "SELECT slot, generation, envelope, updated_at FROM account_key_vaults WHERE account = ? ORDER BY slot",
+    ).all(accountId).map(row => ({ slot: row.slot, generation: row.generation, envelope: row.envelope, updatedAt: row.updated_at }));
+  }
+
+  async function vaultSummaries(accountId: string): Promise<RecoveryVaultSummary[]> {
+    const [rows, list] = await Promise.all([listVaultRows(accountId), services.listOf(accountId)]);
+    const summaries: RecoveryVaultSummary[] = [];
+    for (const row of rows) {
+      if (row.generation !== list.recoveryGeneration) continue;
+      try {
+        const parsed = parseRecoveryVaultEnvelope(JSON.parse(row.envelope));
+        if (parsed.generation !== list.recoveryGeneration) continue;
+        summaries.push({
+          slot: row.slot, generation: row.generation, rev: parsed.rev, updatedAt: row.updatedAt,
+          ...(parsed.kdf.alg === "webauthn-prf-hkdf" && { credentialId: parsed.kdf.credentialId }),
+        });
+      } catch { /* Ignore corrupted legacy rows. */ }
+    }
+    return summaries;
+  }
+
+  async function getVaultRow(accountId: string, slot: string) {
+    if (pg) return pg.getVault(accountId, slot);
+    const row = sqlite!.db.query<{ slot: string; generation: number; envelope: string; updated_at: number }, [string, string]>(
+      "SELECT slot, generation, envelope, updated_at FROM account_key_vaults WHERE account = ? AND slot = ?",
+    ).get(accountId, slot);
+    return row ? { slot: row.slot, generation: row.generation, envelope: row.envelope, updatedAt: row.updated_at } : null;
+  }
+
+  async function putVaultRow(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number) {
+    if (pg) return pg.putVault(accountId, slot, generation, envelope, updatedAt);
+    sqlite!.db.query(
+      "INSERT INTO account_key_vaults (account, slot, generation, envelope, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, slot) DO UPDATE SET generation = excluded.generation, envelope = excluded.envelope, updated_at = excluded.updated_at",
+    ).run(accountId, slot, generation, envelope, updatedAt);
+  }
+
+  async function deleteVaultRow(accountId: string, slot?: string) {
+    if (pg) return pg.deleteVault(accountId, slot);
+    if (slot) sqlite!.db.query("DELETE FROM account_key_vaults WHERE account = ? AND slot = ?").run(accountId, slot);
+    else sqlite!.db.query("DELETE FROM account_key_vaults WHERE account = ?").run(accountId);
+  }
+
+  async function pruneVaults(accountId: string, minGeneration: number) {
+    if (pg) return pg.pruneVaults(accountId, minGeneration);
+    sqlite!.db.query("DELETE FROM account_key_vaults WHERE account = ? AND generation < ?").run(accountId, minGeneration);
+  }
+
+  function takeVaultRead(accountId: string): boolean {
+    const at = services.now();
+    const cutoff = at - VAULT_HOUR_MS;
+    if (vaultReads.size > 2_048) {
+      for (const [k, list] of vaultReads) {
+        const live = list.filter(ts => ts > cutoff);
+        if (live.length === 0) vaultReads.delete(k);
+        else vaultReads.set(k, live);
+      }
+    }
+    const recent = (vaultReads.get(accountId) ?? []).filter(ts => ts > cutoff);
+    if (recent.length >= VAULT_MAX_READS_HOUR) {
+      vaultReads.set(accountId, recent);
+      return false;
+    }
+    recent.push(at);
+    vaultReads.set(accountId, recent);
+    return true;
+  }
+
+  async function verifyDeviceHttpAuth(req: Request, path: string, rawBody: Uint8Array): Promise<{ account: string; device: string } | null> {
+    const header = req.headers.get("Authorization");
+    if (!header?.startsWith("Bosun-Device ")) return null;
+    const parsed = parseDeviceHttpAuthHeader(header);
+    if (!parsed) return null;
+    const at = services.now();
+    if (Math.abs(at - parsed.ts) > DEVICE_AUTH_WINDOW_MS) return null;
+    const nonceKey = `${parsed.account}:${parsed.device}:${parsed.nonce}`;
+    const account = await relayAccount(store, parsed.account);
+    if (!account || account.disabled) return null;
+    const list = await services.listOf(parsed.account);
+    if (list.frozen || !list.isActive(parsed.device)) return null;
+    const member = list.get(parsed.device);
+    if (!member || member.role !== "client") return null;
+    const digest = httpDeviceAuthDigest({
+      origin: options.origin, method: req.method, path, account: parsed.account, device: parsed.device,
+      ts: parsed.ts, nonce: parsed.nonce, bodySha256: b64u(sha256(rawBody)),
+    });
+    if (!ed25519Verify(member.sign, digest, fromB64u(parsed.sig))) return null;
+    // Atomically check & reserve nonce after signature verification; expiry covers future-skewed timestamps.
+    const nowAt = services.now();
+    for (const [k, exp] of deviceAuthNonces) if (exp <= nowAt) deviceAuthNonces.delete(k);
+    if (deviceAuthNonces.has(nonceKey)) return null;
+    if (deviceAuthNonces.size >= MAX_DEVICE_AUTH_NONCES) {
+      const oldest = deviceAuthNonces.keys().next().value;
+      if (oldest !== undefined) deviceAuthNonces.delete(oldest);
+    }
+    deviceAuthNonces.set(nonceKey, Math.max(nowAt, parsed.ts) + DEVICE_AUTH_WINDOW_MS);
+    return { account: parsed.account, device: parsed.device };
+  }
+
+  async function handleVault(req: Request, path: string, clientIp: string): Promise<Response> {
+    const prefix = "/v0/accounts/vault";
+    let slot: string | undefined;
+    if (path !== prefix) {
+      try { slot = decodeURIComponent(path.slice(prefix.length + 1)); }
+      catch { return reject("invalid", 400); }
+    }
+    if (slot !== undefined && !isRecoveryVaultSlot(slot)) return reject("invalid", 400);
+
+    if (req.method === "GET") {
+      if (!slot) {
+        if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+        const header = req.headers.get("Authorization");
+        if (!header?.startsWith("Bosun-Device ")) return reject("unauthorized", 401);
+        const parsedHeader = parseDeviceHttpAuthHeader(header);
+        if (!parsedHeader) return reject("unauthorized", 401);
+        const accountId = parsedHeader.account;
+        if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+        return locked(accountId, async () => {
+          const verified = await verifyDeviceHttpAuth(req, path, new Uint8Array());
+          if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
+          return json({ vaults: await vaultSummaries(verified.account) });
+        });
+      }
+      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      const session = await loginSession(req.headers);
+      if (!session) return reject("unauthorized", 401);
+      const account = await webAccount(session.user.id);
+      if (!account) return reject("not_found", 404);
+      if (account.disabled) return reject("disabled", 403);
+      if (options.rateLimit !== false && !takeVaultRead(account.accountId)) return reject("rate_limit", 429);
+      const [row, list] = await Promise.all([getVaultRow(account.accountId, slot), services.listOf(account.accountId)]);
+      if (!row || row.generation !== list.recoveryGeneration) return reject("not_found", 404);
+      return json({ envelope: JSON.parse(row.envelope), updatedAt: row.updatedAt });
+    }
+
+    if (req.method === "PUT") {
+      if (!slot) return reject("invalid", 400);
+      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      const body = await smallJson(req, "application/json", 8192);
+      if (body === "too_large") return reject("invalid", 413);
+      if (body === "invalid") return reject("invalid", 400);
+      const rawBytes = new TextEncoder().encode(body.text);
+      const deviceHeader = req.headers.get("Authorization")?.startsWith("Bosun-Device ");
+      let accountId: string | undefined;
+      let authenticatedDevice: string | undefined;
+      if (deviceHeader) {
+        const parsedHeader = parseDeviceHttpAuthHeader(req.headers.get("Authorization")!);
+        if (!parsedHeader) return reject("unauthorized", 401);
+        accountId = parsedHeader.account;
+      } else {
+        if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+        const session = await loginSession(req.headers);
+        if (!session) return reject("unauthorized", 401);
+        if (isTester(session.user.email)) return reject(testerReauthError, 403);
+        const account = await webAccount(session.user.id);
+        if (!account) return reject("forbidden", 403);
+        if (account.disabled) return reject("disabled", 403);
+        accountId = account.accountId;
+      }
+      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+      let rawEnvelope: unknown;
+      try { rawEnvelope = JSON.parse(body.text); } catch { return reject("invalid", 400); }
+      return locked(accountId, async () => {
+        if (deviceHeader) {
+          const verified = await verifyDeviceHttpAuth(req, path, rawBytes);
+          if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
+          authenticatedDevice = verified.device;
+        }
+        const list = await services.listOf(accountId);
+        let envelope;
+        try { envelope = verifyRecoveryVaultEnvelope(list, rawEnvelope); }
+        catch { return reject("invalid", 400); }
+        if (envelope.account !== accountId || envelope.slot !== slot) return reject("invalid", 400);
+        if (authenticatedDevice && envelope.signer !== authenticatedDevice) return reject("forbidden", 403);
+        if (envelope.generation !== list.recoveryGeneration) return reject("stale_recovery_generation", 409);
+        const existing = await listVaultRows(accountId);
+        const prior = existing.find(r => r.slot === slot);
+        if (!prior && existing.length >= MAX_VAULTS_PER_ACCOUNT) return reject("vault_limit", 409);
+        if (prior && prior.generation === envelope.generation) {
+          try {
+            const priorEnv = parseRecoveryVaultEnvelope(JSON.parse(prior.envelope));
+            if (envelope.rev <= priorEnv.rev) return reject("stale_vault_rev", 409);
+          } catch { /* Replace unreadable legacy row. */ }
+        }
+        const updatedAt = services.now();
+        await putVaultRow(accountId, slot, envelope.generation, JSON.stringify(envelope), updatedAt);
+        return json({ slot, generation: envelope.generation, rev: envelope.rev, updatedAt });
+      });
+    }
+
+    if (req.method === "DELETE") {
+      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      const header = req.headers.get("Authorization");
+      if (!header?.startsWith("Bosun-Device ")) return reject("unauthorized", 401);
+      const parsedHeader = parseDeviceHttpAuthHeader(header);
+      if (!parsedHeader) return reject("unauthorized", 401);
+      const accountId = parsedHeader.account;
+      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+      return locked(accountId, async () => {
+        const verified = await verifyDeviceHttpAuth(req, path, new Uint8Array());
+        if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
+        await deleteVaultRow(accountId, slot);
+        return new Response(null, { status: 204, headers: noStore });
+      });
+    }
+
+    return reject("method_not_allowed", 405);
+  }
+
+  async function handleMachineEmailSignIn(req: Request, path: string, clientIp: string): Promise<Response> {
+    const reqOrigin = req.headers.get("Origin");
+    if (reqOrigin && reqOrigin !== options.origin) return reject("forbidden", 403);
+    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    const body = await smallJson(req);
+    if (body === "too_large") return reject("invalid", 413);
+    if (body === "invalid") return reject("invalid", 400);
+    let raw: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(body.text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return reject("invalid", 400);
+      raw = parsed as Record<string, unknown>;
+    } catch { return reject("invalid", 400); }
+    const email = typeof raw.email === "string" ? raw.email.trim().toLowerCase() : "";
+    if (!isDeviceId(raw.device) || !VALID_EMAIL.test(email) || email.length > 254) return reject("invalid", 400);
+    const headers = new Headers();
+    if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
+
+    // Machine sign-in only attaches to an existing, non-disabled Bosun account (never creates phantom users or first admin).
+    const owner = await findUser(email);
+    const existingAccount = owner ? await webAccount(owner.id) : null;
+
+    if (path.endsWith("/start")) {
+      if (Object.keys(raw).length !== 2) return reject("invalid", 400);
+      if (options.rateLimit !== false && !charge(loginMail, "machine:" + email)) return throttled(60);
+      if (!owner || !existingAccount || existingAccount.disabled) return json({ ok: true });
+      try {
+        await auth.api.sendVerificationOTP({ headers, body: { email, type: "sign-in" } });
+      } catch (error) {
+        if (error instanceof APIError && error.statusCode === 429) return reject("rate_limit", 429);
+        if (error instanceof APIError && error.statusCode === 503) return reject("unavailable", 503);
+        // Do not disclose whether an email has an account.
+      }
+      return json({ ok: true });
+    }
+
+    if (Object.keys(raw).length !== 3 || typeof raw.otp !== "string" || !/^\d{6}$/.test(raw.otp.trim())) {
+      return reject("invalid", 400);
+    }
+    if (options.rateLimit !== false && !charge(loginUsers, "machine:" + email)) return throttled(2);
+    if (!owner || !existingAccount || existingAccount.disabled) return reject("invalid_code", 401);
+    const signInResponse = await auth.api.signInEmailOTP({
+      headers,
+      body: { email, otp: raw.otp.trim() },
+      asResponse: true,
+    });
+    if (!signInResponse.ok) {
+      return reject(signInResponse.status === 429 ? "rate_limit" : "invalid_code", signInResponse.status === 429 ? 429 : 401);
+    }
+    const cookieHeader = signInResponse.headers.getSetCookie().map(c => c.split(";", 1)[0]).filter(Boolean).join("; ");
+    const sessionHeaders = new Headers({ Cookie: cookieHeader });
+    const session = await loginSession(sessionHeaders);
+    // Clean up temporary web session immediately; headless CLI only receives a scoped BosunMachine token.
+    if (cookieHeader) {
+      await auth.api.signOut({ headers: sessionHeaders }).catch(() => {});
+    }
+    if (!session || session.user.id !== owner.id) return reject("unauthorized", 401);
+    const account = await webAccount(session.user.id);
+    if (!account) return reject("no_account", 403);
+    if (account.disabled) return reject("disabled", 403);
+    const issued = machineAuth.issueDirect(account.accountId, session.user.id, raw.device, clientIp);
+    if ("error" in issued && issued.error) return reject(issued.error, issued.status);
+    return json(issued);
+  }
+
+  const machinePairLanding = () => new Response(
+    `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>添加 Bosun 机器</title><main><h1>在 Bosun 中打开此链接</h1><p>请使用手机上的 Bosun 应用扫描终端里的二维码完成机器添加，或在终端按回车改用账号登录。</p></main></html>`,
+    { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" } },
+  );
 
   let script: Promise<Bun.BuildArtifact> | undefined;
   async function serveClient() {
@@ -685,6 +998,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (req.headers.get("Origin") !== options.origin) return recoveryError("forbidden", 403);
       return services.recovery.abort(req, clientIp);
     }
+    if (req.method === "GET" && path === "/m/pair") return machinePairLanding();
+    if (path === "/v0/accounts/vault" || path.startsWith("/v0/accounts/vault/")) return handleVault(req, path, clientIp);
+    if (req.method === "POST" && (path === "/v0/machine-sign-in/email/start" || path === "/v0/machine-sign-in/email/verify")) {
+      return handleMachineEmailSignIn(req, path, clientIp);
+    }
     if (req.method === "POST" && (path === "/v0/machine-sign-in/start" || path === "/v0/machine-sign-in/poll")) {
       const body = await smallJson(req);
       try {
@@ -706,7 +1024,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if (req.method === "GET" && path === "/admin/sign-in") return signIn(new URL(req.url).searchParams.get("machine") === "1");
     if (req.method === "GET" && path === "/admin/client.js") return serveClient();
-    const session = await auth.api.getSession({ headers: req.headers });
+    const session = await loginSession(req.headers);
     if (!session) {
       if (req.method === "GET" && path === "/admin/machine-sign-in") return redirect("/admin/sign-in?machine=1");
       return path === "/admin" && req.method === "GET" ? redirect("/admin/sign-in") : reject("unauthorized", 401);
@@ -734,9 +1052,18 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if (path === "/v0/accounts") {
       if (req.method === "GET") {
-        return json(account ? { ...account, sponsorOnline: await services.sponsorOnline(account.accountId),
+        if (!account) return json(null);
+        const sponsorOnline = await services.sponsorOnline(account.accountId);
+        const sponsorReachable = services.sponsorReachable ? await services.sponsorReachable(account.accountId) : sponsorOnline;
+        const vaults = await vaultSummaries(account.accountId);
+        return json({
+          ...account,
+          sponsorOnline,
+          sponsorReachable,
+          pairV1: true,
+          vaults,
           ...(services.recovery?.available() && { recoveryRotationV1: true, recoveryRotationAbortV1: true }),
-        } : null);
+        });
       }
       if (req.method === "POST") {
         const origin = req.headers.get("Origin");
@@ -778,5 +1105,5 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return reject("not_found", 404);
   }
 
-  return { fetch, ready };
+  return { fetch, ready, pruneVaults };
 }

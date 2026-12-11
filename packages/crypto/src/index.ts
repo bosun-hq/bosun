@@ -1,6 +1,6 @@
 export { canonicalBytes, canonicalize } from "./canonical.ts";
 export {
-  chacha20poly1305Seal, ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, hmacSha256, sha256,
+  argon2idKey, chacha20poly1305Seal, ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, hmacSha256, sha256,
   x25519PublicKey, x25519SharedSecret, xchacha20poly1305Open, xchacha20poly1305Seal,
 } from "./primitives.ts";
 export { genesisHash, matchesPreviousHash, recordHash, recordSigningHash } from "./record-hash.ts";

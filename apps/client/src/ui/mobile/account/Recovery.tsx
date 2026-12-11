@@ -104,12 +104,14 @@ export function RecoveryPage(props: { form: Flow; groups: readonly string[] }) {
 /** 确认恢复码: two of the eight groups are asked back, so the person must have kept it. Wrong input is reported in place and kept. */
 export function ConfirmRecoveryPage(props: { form: Flow }) {
   // The groups live in the flow: "返回查看" and coming back keeps them, and the flow clears them with the code they belong to.
+  const groups = () => props.form.challengeGroups();
   const third = () => props.form.drafts().third;
   const sixth = () => props.form.drafts().sixth;
   const busy = props.form.task.busy;
   const submit = () => props.form.confirmGroups(third(), sixth());
   const edit = (field: "third" | "sixth", value: string) => {
-    props.form.setDraft(field, cleanGroup(value, field === "third" ? 3 : 6));
+    const groupNumber = field === "third" ? groups()[0] : groups()[1];
+    props.form.setDraft(field, cleanGroup(value, groupNumber));
     if (props.form.task.error()) props.form.task.error.set(null);
   };
   return (
@@ -123,11 +125,11 @@ export function ConfirmRecoveryPage(props: { form: Flow }) {
         </If>
         <View class="flex-row gap-3">
           <View class="flex-1">
-            <Field testID="recovery-group-3" label="第 3 组" value={third()} onChange={(value) => edit("third", value)} onSubmit={submit}
+            <Field testID={`recovery-group-${groups()[0]}`} label={`第 ${groups()[0]} 组`} value={third()} onChange={(value) => edit("third", value)} onSubmit={submit}
               autoFocus mono capitalize="characters" disabled={busy()} />
           </View>
           <View class="flex-1">
-            <Field testID="recovery-group-6" label="第 6 组" value={sixth()} onChange={(value) => edit("sixth", value)} onSubmit={submit}
+            <Field testID={`recovery-group-${groups()[1]}`} label={`第 ${groups()[1]} 组`} value={sixth()} onChange={(value) => edit("sixth", value)} onSubmit={submit}
               mono capitalize="characters" disabled={busy()} />
           </View>
         </View>

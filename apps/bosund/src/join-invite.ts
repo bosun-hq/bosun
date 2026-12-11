@@ -74,3 +74,49 @@ export async function readInviteStdin(): Promise<string> {
     bytes.fill(0);
   }
 }
+
+const MAX_PAIR_CODE_BYTES = 512;
+
+function trimLineEnding(input: string): string {
+  const cleaned = input.endsWith("\r\n") ? input.slice(0, -2) : input.endsWith("\n") ? input.slice(0, -1) : input;
+  const trimmed = cleaned.trim();
+  if (!trimmed || trimmed.length > MAX_PAIR_CODE_BYTES) throw new UsageError("Invalid pairing code");
+  return trimmed;
+}
+
+/** Reads a pairing short code, invitation locator, or #fragment pair URL from stdin without echo on TTYs. */
+export async function readPairCodeStdin(): Promise<string> {
+  if (process.stdin.isTTY) {
+    const cancelled = new AbortController();
+    const muted = new Writable({ write(_chunk, _encoding, done) { done(); } });
+    const terminal = createInterface({ input: process.stdin, output: muted, terminal: true, historySize: 0 });
+    terminal.once("SIGINT", () => cancelled.abort());
+    terminal.once("close", () => cancelled.abort());
+    try {
+      process.stderr.write("Pairing code or invitation: ");
+      return trimLineEnding(await terminal.question("", { signal: cancelled.signal }));
+    } catch (error) {
+      if (cancelled.signal.aborted) throw new UsageError("Pairing code input cancelled");
+      throw error;
+    } finally {
+      terminal.close();
+      process.stderr.write("\n");
+    }
+  }
+
+  const bytes = Buffer.alloc(MAX_PAIR_CODE_BYTES);
+  let size = 0;
+  try {
+    for await (const chunk of Bun.stdin.stream()) {
+      if (chunk.length > bytes.length - size) throw new UsageError("Invalid pairing code");
+      bytes.set(chunk, size);
+      size += chunk.length;
+    }
+    return trimLineEnding(bytes.toString("utf8", 0, size));
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    throw new UsageError("Could not read pairing code from standard input");
+  } finally {
+    bytes.fill(0);
+  }
+}

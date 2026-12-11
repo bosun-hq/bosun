@@ -15,7 +15,8 @@ import { SqliteEventLog } from "./eventlog.ts";
 import { fenceRemedy, inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
-import { readInviteFile, readInviteStdin } from "./join-invite.ts";
+import { loginMachine } from "./login.ts";
+import { readInviteFile, readInviteStdin, readPairCodeStdin } from "./join-invite.ts";
 import { addProject, FileProjectRegistry, listProjects, projectsPath } from "./projects/index.ts";
 import { type Runner, runArgv } from "./exec.ts";
 import { type DiscoveryOptions, type RuntimeStatus, discoverRuntimes } from "./runtimes.ts";
@@ -61,6 +62,8 @@ export interface CliIO {
   run: Runner;
   platform: NodeJS.Platform;
   confirm?(prompt: string, signal: AbortSignal): Promise<boolean>;
+  readLine?(prompt: string, signal: AbortSignal): Promise<string>;
+  waitForEnter?(signal: AbortSignal): Promise<boolean>;
   readInviteStdin?(): Promise<string>;
   /** Replaces the Codex app-server account read of `status` (tests). */
   readCodexAccount?: CodexAccountReader;
@@ -80,18 +83,42 @@ const defaultIO: CliIO = {
 function joinPrompts() {
   let redirected: ReadStream | undefined;
   let terminal: ReturnType<typeof createInterface> | undefined;
+  const openTerminal = () => {
+    if (!terminal) {
+      if (!process.stdin.isTTY) {
+        try { redirected = new ReadStream(openSync("/dev/tty", constants.O_RDONLY)); }
+        catch { return undefined; }
+      }
+      terminal = createInterface({ input: redirected ?? process.stdin, output: process.stdout, terminal: true });
+    }
+    return terminal;
+  };
   return {
     async confirm(prompt: string, signal: AbortSignal) {
-      if (!terminal) {
-        if (!process.stdin.isTTY) {
-          // Redirected invitation input cannot answer the human comparison prompts.
-          try { redirected = new ReadStream(openSync("/dev/tty", constants.O_RDONLY)); }
-          catch { return false; }
-        }
-        terminal = createInterface({ input: redirected ?? process.stdin, output: process.stdout, terminal: true });
-      }
-      const answer = (await terminal.question(prompt, { signal })).trim().toLowerCase();
+      const rl = openTerminal();
+      if (!rl) return false;
+      const answer = (await rl.question(prompt, { signal })).trim().toLowerCase();
+      if (prompt.includes("[Y/n]")) return answer === "" || answer === "y" || answer === "yes";
       return answer === "y" || answer === "yes";
+    },
+    async readLine(prompt: string, signal: AbortSignal) {
+      const rl = openTerminal();
+      if (!rl) return "";
+      return rl.question(prompt, { signal });
+    },
+    hasInteractiveTty() {
+      return openTerminal() !== undefined;
+    },
+    async waitForEnter(signal: AbortSignal) {
+      const rl = openTerminal();
+      if (!rl) return false;
+      try {
+        await rl.question("", { signal });
+        return true;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return false;
+      }
     },
     close() {
       terminal?.close();
@@ -100,6 +127,7 @@ function joinPrompts() {
   };
 }
 
+const LOGIN_USAGE = "bosun login [--headless | --code] [--name LABEL] [--relay URL] [--if-needed]";
 const JOIN_USAGE = "bosun join [--words | --sign-in | --invite-stdin | --invite-file PATH | --invite LOCATOR] [--relay URL] [--if-needed]";
 
 const HELP = `bosun ${VERSION} - Bosun machine daemon
@@ -123,8 +151,11 @@ Usage:
   bosun local-state show                Print the local state version and fence names, and whether this build opens them
   bosun local-state repair              Raise local state names recorded below version 9, with a build that knows
                                         them (daemon stopped); anything else stays refused
+  ${LOGIN_USAGE}
+                                        Connect this machine to your Bosun account (QR by default,
+                                        --headless for terminal email sign-in, --code reads pairing code from stdin)
   ${JOIN_USAGE}
-                                       Pair this machine with an existing Bosun client
+                                        [legacy] Pair this machine with an existing Bosun client
                                        --invite-stdin prompts without echo on a terminal
                                        --invite-file requires an owner-only 0600 regular file
                                        --invite LOCATOR is supported but exposes the locator in argv
@@ -724,7 +755,7 @@ async function cmdImport(args: ParsedArgs, io: CliIO): Promise<number> {
 export async function main(argv: readonly string[], io: CliIO = defaultIO): Promise<number> {
   let release: (() => void) | null = null;
   try {
-    const args = parseArgs(argv, { valued: ["into", "invite", "invite-file", "relay", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
+    const args = parseArgs(argv, { valued: ["into", "invite", "invite-file", "relay", "name", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
     const [command] = args.positionals;
     if (args.flags.has("version") || command === "version") {
       io.out(`bosun ${VERSION}\n`);
@@ -735,11 +766,11 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
       return command === undefined && !args.flags.has("help") ? 2 : 0;
     }
     const paths = bosunPaths(bosunHome(io.env));
-    if (["identity", "join", "status", "logs", "terminal"].includes(command) ||
+    if (["identity", "join", "login", "status", "logs", "terminal"].includes(command) ||
         (command === "project" && args.positionals[1] === "add")) {
       // A service can report Type=exec ready before startup releases this lock.
       // Wait only for the installer path, without retrying any pairing prompt.
-      release = await lockOperator(paths, command === "join" && args.flags.has("if-needed") ? 30_000 : 0);
+      release = await lockOperator(paths, (command === "join" || command === "login") && args.flags.has("if-needed") ? 30_000 : 0);
     }
     switch (command) {
       case "sign-out":
@@ -800,6 +831,42 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
           }
         })();
         io.out(`${JSON.stringify(result)}\n`);
+        return 0;
+      }
+      case "login": {
+        rejectUnknown(args, ["headless", "code", "name", "relay", "if-needed"]);
+        const headless = args.flags.has("headless");
+        const codeFromStdin = args.flags.has("code");
+        const name = flagString(args, "name");
+        const relayOverride = flagString(args, "relay");
+        if (args.positionals.length !== 1 || (headless && codeFromStdin)) {
+          throw new UsageError(`usage: ${LOGIN_USAGE}`);
+        }
+        const prompts = io === defaultIO ? joinPrompts() : undefined;
+        const interrupt = new AbortController();
+        const onSigint = () => interrupt.abort(new UsageError("Login cancelled"));
+        if (io === defaultIO) process.once("SIGINT", onSigint);
+        try {
+          await loginMachine({
+            ...io,
+            signal: interrupt.signal,
+            ...(prompts && {
+              confirm: prompts.confirm,
+              readLine: prompts.readLine,
+              ...(prompts.hasInteractiveTty() && { waitForEnter: prompts.waitForEnter }),
+            }),
+            readSecret: io.readInviteStdin ?? readPairCodeStdin,
+            paths: bosunPaths(bosunHome(io.env)),
+            headless,
+            codeFromStdin,
+            ifNeeded: args.flags.has("if-needed"),
+            ...(name !== undefined && { name }),
+            ...(relayOverride !== undefined && { relayOverride }),
+          });
+        } finally {
+          if (io === defaultIO) process.off("SIGINT", onSigint);
+          prompts?.close();
+        }
         return 0;
       }
       case "join": {

@@ -7,7 +7,7 @@ import { readSecretFile } from "./secret-file.ts";
 // Parents precede foreign keys. This list also prevents importing arbitrary SQLite data.
 const tables = [
   "user", "account", "session", "verification", "passkey", "relay_admin", "relay_invites", "relay_auth_policy",
-  "relay_accounts", "relay_join_announcements", "relay_presence", "pair_burns",
+  "relay_accounts", "relay_join_announcements", "account_key_vaults", "relay_presence", "pair_burns",
   "records", "heads", "mailbox", "meta", "meta_stream", "devlist", "recovery_rotation_aborts", "discovery", "grants",
   "key_commits", "account_settings", "account_settings_heads", "relay_blobs", "meta_checkpoints", "meta_checkpoint_pins",
   "meta_blob_reservations", "meta_blob_credits", "meta_blob_holds", "meta_usage",

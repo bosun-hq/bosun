@@ -7,7 +7,7 @@ import type { EnrollmentAdapter } from "./src/enrollment/adapter";
 import { provisioningRelay } from "./src/enrollment/provisioning-relay";
 import { changeRelay } from "./src/enrollment/relay-choice";
 import { Desktop } from "./Desktop";
-import { MobileAccountGate } from "./src/ui/mobile/MobileAccountGate";
+import { MobileAccountGate, type SignInMethods } from "./src/ui/mobile/MobileAccountGate";
 import { MobileVerified, type RelaySwitch } from "./src/ui/mobile/account/MobileVerified";
 import { relayHost } from "./src/ui/mobile/account/model";
 
@@ -16,6 +16,7 @@ export function MobileEnrollment(props: {
   /** The relay this adapter talks to (the `url()` of App.tsx's `Enrollment`): the sign-in page names it and offers 更改. */
   endpoint?: string;
   relay?: RelaySwitch;
+  methods?: SignInMethods;
 }) {
   const relay = () => {
     const current = props.endpoint;
@@ -32,7 +33,7 @@ export function MobileEnrollment(props: {
     };
   };
   return (
-    <MobileAccountGate adapter={props.adapter} relay={relay()}
+    <MobileAccountGate adapter={props.adapter} relay={relay()} {...(props.methods && { methods: props.methods })}
       renderCached={source => <Desktop source={source} />}
       render={(account, _offerLocalMachine, signOut) => <MobileVerified account={account} signOut={signOut} relay={props.relay} shell={Desktop} />} />
   );

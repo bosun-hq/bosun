@@ -1,6 +1,10 @@
+import { generateRecoveryPassphrase } from "@bosun/identity";
+import { ProtocolError } from "@bosun/protocol";
 import { cleanup, Image, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
-import { Dialog, Popover } from "nsh/base";
+import { Checkbox, Dialog, Popover } from "nsh/base";
 import type { ConnectionState } from "../../data/types";
+import type { RecoveryBackupPort, RecoveryBackupState, SignOutOptions } from "../../enrollment/account";
+import { enrollmentError } from "../../enrollment/adapter";
 import { relayChangeFailureText } from "../../enrollment/relay-choice";
 import type { RemovalOutcome } from "../../enrollment/removal-outcome";
 import { closeGuard, DiscardConfirm } from "../closeGuard";
@@ -8,7 +12,7 @@ import { recoveryTestDirty, relayDirty, renameDirty } from "../../enrollment/dir
 import { LocalAccountDetachError } from "../../enrollment/local-mode";
 import { guardedDialog } from "../closePolicy";
 import { Actions, SecretField } from "../enrollment/parts";
-import { Button, Dot, Icon } from "../kit";
+import { Button, Dot, Icon, ink } from "../kit";
 import { measured } from "../measure";
 import circleCheck from "./assets/circle-check.svg";
 import github from "./assets/github.svg";
@@ -163,6 +167,169 @@ function SecurityCodeDialog(props: { device: SettingsDevice; code: string[]; clo
   </Modal>;
 }
 
+function backupSummary(state: RecoveryBackupState): { title: string; detail: string; protected: boolean } {
+  if (state.localOnly) {
+    return {
+      title: "仅本地保管恢复密钥",
+      detail: "未在云端或钥匙串保存恢复副本。请妥善保管离线恢复码。",
+      protected: false,
+    };
+  }
+  if (state.readiness === "protected_auto") {
+    return {
+      title: "已自动保护（系统钥匙串同步）",
+      detail: "同一账号的新设备登录时会自动同步密钥，也可额外设置跨平台恢复口令。",
+      protected: true,
+    };
+  }
+  if (state.readiness === "protected_vault") {
+    return {
+      title: "已设置恢复口令备份",
+      detail: "更换平台或所有设备离线时，可用恢复口令找回端到端加密记录。",
+      protected: true,
+    };
+  }
+  if (state.readiness === "multi_device") {
+    return {
+      title: "多设备互助保护中",
+      detail: "已有其他可信设备可批准新设备加入；也可设置恢复口令作为离线兜底。",
+      protected: true,
+    };
+  }
+  return {
+    title: "单设备未备份",
+    detail: "如果丢失或重装这台设备，端到端加密的历史记录将无法找回。",
+    protected: false,
+  };
+}
+
+function passphraseBackupErrorText(error: unknown): string {
+  if (error instanceof ProtocolError) {
+    if (error.code === "passphrase_too_short") return "恢复口令至少需要 10 个字符。";
+    if (error.code === "passphrase_digits_only") return "恢复口令不能为纯数字，请包含字母或词组。";
+    if (error.code === "passphrase_weak") return "该口令过于简单，请换一个更难猜测的词组。";
+  }
+  if (enrollmentError(error) === "invalid_recovery") return "恢复码不匹配，请检查你保存的那份恢复码。";
+  return "保存恢复口令未完成，请检查网络后重试。";
+}
+
+function PassphraseVaultDialog(props: { backup: RecoveryBackupPort; close: () => void }) {
+  const needsCode = () => !props.backup.state().hasSyncedRecovery;
+  const recoveryCode = signal("");
+  const passphrase = signal("");
+  const confirm = signal("");
+  const reveal = signal(false);
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+  cleanup(() => { recoveryCode.set(""); passphrase.set(""); confirm.set(""); });
+  const generate = () => {
+    const generated = generateRecoveryPassphrase();
+    passphrase.set(generated);
+    confirm.set(generated);
+    reveal.set(true);
+    error.set(null);
+  };
+  const submit = async () => {
+    if (busy()) return;
+    const p = passphrase().trim();
+    if (p !== confirm().trim()) {
+      error.set("两次输入的恢复口令不一致。");
+      return;
+    }
+    if (needsCode() && !recoveryCode().trim()) {
+      error.set("请输入当前账号的恢复码。");
+      return;
+    }
+    busy.set(true);
+    error.set(null);
+    try {
+      await props.backup.setPassphraseVault(recoveryCode(), p);
+      props.close();
+    } catch (failure) {
+      error.set(passphraseBackupErrorText(failure));
+      busy.set(false);
+    }
+  };
+  return <Modal id="settings-passphrase-dialog" title={props.backup.state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"}
+    close={props.close} height={needsCode() ? 420 : 340} dismissable={!busy()}
+    dirty={() => recoveryCode().trim() !== "" || passphrase().trim() !== "" || confirm().trim() !== ""}
+    discardTitle="放弃恢复口令?">{(request) => <>
+    <Text class="text-xs leading-[18px] text-description">恢复口令会在本机加密你的恢复密钥后上传密文，服务器无法看到口令或记录内容。</Text>
+    <If when={needsCode()}>
+      <SecretField id="settings-passphrase-recovery-input" label="当前恢复码" autoFocus value={recoveryCode()}
+        set={next => { recoveryCode.set(next); if (error()) error.set(null); }} submit={() => void submit()} disabled={busy()} />
+      <Text class="text-xs leading-[18px] text-description">如果尚未保存恢复码，请先前往「管理登录方式」更换并记录一份恢复码。</Text>
+    </If>
+    <SecretField id="settings-passphrase-input" label="恢复口令（至少 10 个字符）" autoFocus={!needsCode()} value={passphrase()} masked={!reveal()}
+      set={next => { passphrase.set(next); if (error()) error.set(null); }} submit={() => void submit()} disabled={busy()} />
+    <SecretField id="settings-passphrase-confirm" label="确认恢复口令" value={confirm()} masked={!reveal()}
+      set={next => { confirm.set(next); if (error()) error.set(null); }} submit={() => void submit()} disabled={busy()} />
+    <View class="flex-row items-center gap-2">
+      <Button testID="settings-passphrase-generate" compact label="随机生成 4 词口令" disabled={busy()} onPress={generate} />
+      <Button testID="settings-passphrase-reveal" compact variant="tertiary" label={reveal() ? "隐藏口令" : "显示口令"} disabled={busy()} onPress={() => reveal.update(v => !v)} />
+    </View>
+    <If when={error()}>{message => <Text testID="settings-passphrase-error" class="text-sm text-danger">{message()}</Text>}</If>
+    <Actions>
+      <View class="flex-1" />
+      <Button testID="settings-passphrase-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
+      <Button testID="settings-passphrase-save" label={busy() ? "正在加密并保存…" : "保存"} variant="primary"
+        disabled={busy() || !passphrase().trim() || !confirm().trim()} onPress={() => void submit()} />
+    </Actions>
+  </>}</Modal>;
+}
+
+function ClearPassphraseDialog(props: { backup: RecoveryBackupPort; close: () => void }) {
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+  const confirm = async () => {
+    if (busy()) return;
+    busy.set(true);
+    error.set(null);
+    try {
+      await props.backup.clearPassphraseVault();
+      props.close();
+    } catch {
+      error.set("删除恢复口令失败，请重试。");
+      busy.set(false);
+    }
+  };
+  return <Modal id="settings-passphrase-clear-dialog" title="删除恢复口令？" close={props.close} height={260} dismissable={!busy()}>
+    <Bullets lines={["服务器上的加密恢复口令备份将被立即删除", "不会影响当前已登录设备，但所有设备离线时只能使用恢复码"]} />
+    <If when={error()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
+    <View class="mt-1.5 flex-row items-center justify-end gap-2">
+      <View class="shrink-0"><Button testID="settings-passphrase-clear-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
+      <DangerButton id="settings-passphrase-clear-confirm" label="删除恢复口令" text={busy() ? "正在删除…" : "删除恢复口令"} busy={busy()}
+        onPress={() => { if (!busy()) void confirm(); }} />
+    </View>
+  </Modal>;
+}
+
+function LocalOnlyDialog(props: { backup: RecoveryBackupPort; close: () => void }) {
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+  const confirm = async () => {
+    if (busy()) return;
+    busy.set(true);
+    error.set(null);
+    try {
+      await props.backup.setLocalOnlyMode(true);
+      props.close();
+    } catch {
+      error.set("切换仅本地保管失败，请重试。");
+      busy.set(false);
+    }
+  };
+  return <Modal id="settings-local-only-dialog" title="切换为仅本地保管恢复密钥？" close={props.close} height={300} dismissable={!busy()}>
+    <Bullets lines={["立即删除服务器上的所有恢复口令备份，并清除系统钥匙串同步副本", "此后新设备加入仅能由已登录设备批准，或手动输入离线恢复码", "请确认你已离线保存好恢复码，否则丢失全部设备后记录无法找回"]} />
+    <If when={error()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
+    <View class="mt-1.5 flex-row items-center justify-end gap-2">
+      <View class="shrink-0"><Button testID="settings-local-only-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
+      <DangerButton id="settings-local-only-confirm" label="确认仅本地保管" text={busy() ? "正在处理…" : "确认仅本地保管"} busy={busy()}
+        onPress={() => { if (!busy()) void confirm(); }} />
+    </View>
+  </Modal>;
+}
+
 function RecoveryTestDialog(props: { test: (code: string) => Promise<boolean>; close: () => void }) {
   const value = signal("");
   const state = signal<"idle" | "busy" | "ok" | "no">("idle");
@@ -194,25 +361,53 @@ function RecoveryTestDialog(props: { test: (code: string) => Promise<boolean>; c
   </>}</Modal>;
 }
 
-function SignOutDialog(props: { signOut: () => Promise<void>; close: () => void }) {
+function SignOutDialog(props: { signOut: (options?: SignOutOptions) => Promise<void>; hasOtherClient: boolean; close: () => void }) {
   const busy = signal(false);
   const failed = signal<string | null>(null);
-  const confirm = async () => {
+  const canForceOffline = signal(false);
+  const revokeDevice = signal(true);
+  const effectiveRevoke = () => props.hasOtherClient && revokeDevice();
+  const confirm = async (forceOffline = false) => {
     busy.set(true);
     failed.set(null);
-    try { await props.signOut(); }
-    catch (error) {
-      failed.set(error instanceof LocalAccountDetachError ? error.message : "退出未完成，请重试。");
+    try {
+      await props.signOut({
+        ...(effectiveRevoke() && { revokeDevice: true }),
+        ...(forceOffline && { forceOffline: true }),
+      });
+    } catch (error) {
+      if (!forceOffline && enrollmentError(error) === "push_unregister") {
+        canForceOffline.set(true);
+        failed.set("当前离线，无法通知服务器停止推送。你可以联网后重试，或点击「仍要退出」清除本机登录信息。");
+      } else {
+        canForceOffline.set(false);
+        failed.set(error instanceof LocalAccountDetachError ? error.message : "退出未完成，请重试。");
+      }
       busy.set(false);
     }
   };
-  return <Modal id="settings-signout-dialog" title="退出登录？" close={props.close} height={260} dismissable={!busy()}>
+  return <Modal id="settings-signout-dialog" title="退出登录？" close={props.close} height={props.hasOtherClient ? 300 : 260} dismissable={!busy()}>
     <Bullets lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "之后需要重新登录，并由可信设备批准或使用恢复码"]} />
+    <If when={props.hasOtherClient}>
+      <Checkbox testID="settings-signout-revoke" checked={effectiveRevoke()} disabled={busy()}
+        onChange={({ checked }) => revokeDevice.set(checked)} class="mt-2 flex-row items-center gap-2"
+        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
+        indicatorClass="h-[17px] w-[17px] items-center justify-center rounded-[3px] border border-input checked:border-primary checked:bg-primary"
+        indicator={<If when={effectiveRevoke()}><Icon name="check" size={13} color={ink.onPrimary} /></If>}>
+        <Text class="text-xs text-subtitle">同时从账号设备列表移除这台设备</Text>
+      </Checkbox>
+    </If>
     <If when={failed()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
     <View class="mt-1.5 flex-row items-center justify-end gap-2">
       <View class="shrink-0"><Button testID="settings-signout-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
-      <DangerButton id="settings-signout-confirm" label="退出登录" text={busy() ? "正在退出…" : "退出登录"} busy={busy()}
-        onPress={() => { if (!busy()) void confirm(); }} />
+      <If when={canForceOffline()}>
+        <DangerButton id="settings-signout-force" label="仍要退出" text={busy() ? "正在退出…" : "仍要退出"} busy={busy()}
+          onPress={() => { if (!busy()) void confirm(true); }} />
+      </If>
+      <If when={!canForceOffline()}>
+        <DangerButton id="settings-signout-confirm" label="退出登录" text={busy() ? "正在退出…" : "退出登录"} busy={busy()}
+          onPress={() => { if (!busy()) void confirm(false); }} />
+      </If>
     </View>
   </Modal>;
 }
@@ -305,7 +500,7 @@ const groups = [
 ];
 
 export function AccountPage(props: { account?: SettingsAccount; addDevice?: () => void; /** 管理登录方式: opens the in-app 登录方式 page. */ openLoginMethods?: () => void }) {
-  type Overlay = { kind: "rename" | "security" | "remove"; device: SettingsDevice } | { kind: "recovery" | "signout" | "relay" };
+  type Overlay = { kind: "rename" | "security" | "remove"; device: SettingsDevice } | { kind: "recovery" | "signout" | "relay" | "passphrase" | "clear-passphrase" | "local-only" };
   const overlay = signal<Overlay | null>(null);
   const close = () => overlay.set(null);
   const device = (kind: "rename" | "security" | "remove") => { const o = overlay(); return o && o.kind === kind && "device" in o ? o.device : null; };
@@ -345,6 +540,35 @@ export function AccountPage(props: { account?: SettingsAccount; addDevice?: () =
         <If when={props.account?.changeRelay}><TextButton id="settings-relay-change" label="更改" onPress={() => overlay.set({ kind: "relay" })} /></If>
       </View>
     </Section>}</If>
+    <If when={props.account?.recoveryBackup}>{backup => {
+      const state = () => backup().state();
+      const summary = () => backupSummary(state());
+      return <Section title="备份与恢复">
+        <View testID="settings-backup-card" class="gap-3 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
+          <View class="flex-row items-center gap-3.5">
+            <If when={summary().protected} else={<Glyph name="key" tint="description" />}>
+              <Glyph name="circleCheck" tint="success-fg" />
+            </If>
+            <View class="min-w-0 flex-1">
+              <Text testID="settings-backup-status" class="text-sm font-medium leading-[22px] text-title">{summary().title}</Text>
+              <Text class="text-xs leading-[18px] text-description">{summary().detail}</Text>
+            </View>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button testID="settings-passphrase-vault-open" compact variant={state().hasPassphraseVault ? "secondary" : "primary"}
+              label={state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"} onPress={() => overlay.set({ kind: "passphrase" })} />
+            <If when={state().hasPassphraseVault}>
+              <Button testID="settings-passphrase-vault-clear" compact variant="tertiary" label="删除恢复口令" onPress={() => overlay.set({ kind: "clear-passphrase" })} />
+            </If>
+            <If when={state().localOnly} else={
+              <Button testID="settings-local-only-toggle" compact variant="tertiary" label="仅本地保管恢复密钥" onPress={() => overlay.set({ kind: "local-only" })} />
+            }>
+              <Button testID="settings-local-only-disable" compact variant="tertiary" label="关闭仅本地保管" onPress={() => void backup().setLocalOnlyMode(false)} />
+            </If>
+          </View>
+        </View>
+      </Section>;
+    }}</If>
     <If when={props.account?.recoverySaved || props.account?.testRecovery}>
       <Section title="恢复码">
         <View class="min-h-[71px] flex-row items-center gap-3.5 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
@@ -386,8 +610,13 @@ export function AccountPage(props: { account?: SettingsAccount; addDevice?: () =
       rename={name => props.account!.rename!(item().id, name)} />}</If>
     <If when={device("security")}>{item => <SecurityCodeDialog device={item()} close={close} code={props.account?.securityCode?.(item().id) ?? []} />}</If>
     <If when={overlay()?.kind === "recovery" ? props.account?.testRecovery : undefined}>{test => <RecoveryTestDialog test={test()} close={close} />}</If>
+    <If when={overlay()?.kind === "passphrase" ? props.account?.recoveryBackup : undefined}>{backup => <PassphraseVaultDialog backup={backup()} close={close} />}</If>
+    <If when={overlay()?.kind === "clear-passphrase" ? props.account?.recoveryBackup : undefined}>{backup => <ClearPassphraseDialog backup={backup()} close={close} />}</If>
+    <If when={overlay()?.kind === "local-only" ? props.account?.recoveryBackup : undefined}>{backup => <LocalOnlyDialog backup={backup()} close={close} />}</If>
     <If when={overlay()?.kind === "relay" ? props.account?.changeRelay : undefined}>{change => <RelayDialog change={change()} close={close} />}</If>
-    <If when={overlay()?.kind === "signout" ? props.account?.signOut : undefined}>{signOut => <SignOutDialog signOut={signOut()} close={close} />}</If>
+    <If when={overlay()?.kind === "signout" ? props.account?.signOut : undefined}>{signOut =>
+      <SignOutDialog signOut={signOut()} hasOtherClient={(props.account?.devices ?? []).some(device => device.kind === "client" && !device.current && !device.removed)} close={close} />
+    }</If>
     <If when={props.account?.removeDevice ? device("remove") : null}>{target => <RemoveDialog device={target()} close={close}
       remove={() => { const chosen = target(); close(); void removeNow(chosen); }} />}</If>
   </View>;

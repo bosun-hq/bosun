@@ -39,15 +39,24 @@ export {
 } from "./meta.ts";
 export { verifyMetadataCheckpoint } from "./meta-checkpoint.ts";
 export {
-  createPairShortCode, createQrCode, createWordCode, formatPairQr, PAIR_TTL_MS, pairRelayUrl, parsePairQr,
-  parsePairShortCode, parsePairWords, type PairCode,
+  createPairShortCode, createQrCode, createWordCode, formatMachinePairUrl, formatPairQr, PAIR_TTL_MS, pairRelayUrl,
+  parseMachinePairUrl, parsePairQr, parsePairShortCode, parsePairWords, type PairCode,
 } from "./pair-code.ts";
 export {
-  enrollLocalMachine, runPairJoiner, runPairSponsor, type JoinerOptions, type PairInvitationClaim, type PairMode,
-  type PairRequest, type PairResult, type SponsorOptions,
+  decoySasCodes, enrollLocalMachine, runPairJoiner, runPairSponsor, type JoinerOptions, type PairInvitationClaim,
+  type PairMode, type PairPreview, type PairRequest, type PairResult, type SponsorOptions, type SponsorPreview,
 } from "./pairing.ts";
-export { MemoryRendezvous, PAIR_MAX_BYTES, PAIR_MAX_MESSAGES, PairMailbox, waitForPair, type PairLink, type Rendezvous, type RendezvousLink } from "./rendezvous.ts";
-export { prepareFirstDevice } from "./first-device.ts";
+export {
+  MemoryRendezvous, PAIR_MAX_BYTES, PAIR_MAX_MESSAGES, PairMailbox, waitForPair,
+  type PairLink, type Rendezvous, type RendezvousLink, type RendezvousOptions,
+} from "./rendezvous.ts";
+export { normalizeRecoveryGroup, prepareFirstDevice } from "./first-device.ts";
+export {
+  generateRecoveryPassphrase, isRecoveryVaultSlot, openPassphraseRecoveryVault, openPrfRecoveryVault,
+  parseRecoveryVaultEnvelope, RECOVERY_VAULT_VERSION, sealPassphraseRecoveryVault, sealPrfRecoveryVault,
+  validateRecoveryPassphrase, VAULT_ARGON2_DEFAULT, verifyRecoveryVaultEnvelope,
+  type RecoveryVaultEnvelope, type RecoveryVaultKdf, type RecoveryVaultSummary,
+} from "./recovery-vault.ts";
 export { AGY_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type AgyBuildState, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeSummary } from "./runtime-inventory.ts";
 export {
   AGY_UPDATE_MINIMUM_VERSION, CANONICAL_VERSION, canonicalRuntimeVersion, compareCanonical, MAX_RUNTIME_UPDATE_BYTES,

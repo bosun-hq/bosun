@@ -142,6 +142,7 @@ export class LiveSession {
   private s3DeleteDraining: Promise<{ remaining: number; failed: number }> | null = null;
   private settings: AccountSettingsSubscription | undefined;
   private grantAfter: number | null = null;
+  private usedEnrollmentGrantCursor = false;
   private discAfter: string | null = null;
   private discRefresh = false;
   private initialGrants = false;
@@ -1472,7 +1473,22 @@ export class LiveSession {
         this.discRefresh = false;
         this.directory.sync(identity.discoveryDirectory());
         this.directory.welcome(message.online);
-        this.requestGrants(0);
+        const startCursor = !this.usedEnrollmentGrantCursor ? (identity.grantCursor?.() ?? 0) : 0;
+        this.usedEnrollmentGrantCursor = true;
+        if (startCursor > 0) {
+          for (const thread of identity.hydratedThreads?.() ?? []) {
+            if (this.projection.isDeleted(thread)) continue;
+            this.metadata.invalidate(thread);
+            if (identity.writerRevocation(thread)) this.revokedGrantThreads.add(thread);
+            else {
+              this.relay.follow(thread);
+              this.relay.retryRevokedHistory(thread);
+            }
+            await this.refreshInbox(thread);
+            await this.flushMetadata(thread);
+          }
+        }
+        this.requestGrants(startCursor);
         break;
       }
       case "join_announce":

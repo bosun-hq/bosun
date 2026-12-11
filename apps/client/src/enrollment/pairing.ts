@@ -1,8 +1,8 @@
 import {
-  enrollLocalMachine, entryHash, isDeviceId, PAIR_TTL_MS, parsePairQr, parsePairShortCode, parsePairWords, runPairJoiner,
-  runPairSponsor, waitForPair, WebSocketRendezvous,
-  type Checkpoint, type CommittedKey, type DeviceIdentity, type DeviceList, type JoinRequest, type PairInvitationClaim, type PairLink,
-  type PairMode, type PairRequest, type RendezvousLink, type SponsorOptions,
+  enrollLocalMachine, entryHash, isDeviceId, openPassphraseRecoveryVault, PAIR_TTL_MS, parseMachinePairUrl,
+  parsePairQr, parsePairShortCode, parsePairWords, runPairJoiner, runPairSponsor, waitForPair, WebSocketRendezvous,
+  type Checkpoint, type CommittedKey, type DeviceIdentity, type DeviceList, type JoinRequest, type PairInvitationClaim,
+  type PairLink, type PairMode, type PairRequest, type RendezvousLink, type SponsorOptions, type SponsorPreview,
 } from "@bosun/identity";
 import { b64u, fromB64u, ProtocolError } from "@bosun/protocol";
 import type { ClientIdentity } from "../identity";
@@ -72,6 +72,14 @@ export function existingAccount(input: {
   const rendezvous = new WebSocketRendezvous(relay.socketUrl);
   const session = new AbortController();
   let busy = false;
+  let activeCleanup: Promise<unknown> | undefined;
+  let activeAbort: AbortController | undefined;
+
+  async function waitIfCancelling() {
+    if (busy && activeAbort?.signal.aborted && activeCleanup) {
+      await activeCleanup.catch(() => {});
+    }
+  }
 
   async function finish(device: DeviceIdentity, list: DeviceList, materials: CommittedKey[], signal: AbortSignal,
     how?: { recovered: true }) {
@@ -84,20 +92,27 @@ export function existingAccount(input: {
   return {
     kind: "existing",
     sponsorOnline: binding.sponsorOnline,
-    close() { session.abort(); binding.close(); },
-    async requestApproval(signal) {
+    sponsorReachable: binding.sponsorReachable,
+    pairV1: binding.pairV1,
+    hasPassphraseVault: binding.vaults.some(v => v.slot === "passphrase"),
+    close() { session.abort(); void binding.signOut(AbortSignal.timeout(3_000)); },
+    async requestApproval(signal, options) {
+      await waitIfCancelling();
       if (busy) throw failed();
       busy = true;
+      const useV1 = options?.singleStep === true && binding.pairV1 === true;
       const lifetime = new AbortController();
+      activeAbort = lifetime;
       const active = AbortSignal.any([signal, lifetime.signal, session.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
       const comparison = prompt<string>();
+      const sasReady = deferred<{ sas: string; autoCompleting: boolean }>();
       let verified: VerifiedEnrollment | undefined;
       let deadline = 0;
       const done = (async () => {
         const device = await input.device();
         try {
           const rv = crypto.getRandomValues(new Uint8Array(16));
-          const link = await rendezvous.open(b64u(rv), active);
+          const link = await rendezvous.open(b64u(rv), active, useV1 ? { proto: 1 } : undefined);
           const expiresAt = deadline = Math.min(link.expiresAt, Date.now() + PAIR_TTL_MS);
           try {
             await binding.announce({ v: 0, t: "join_announce", rv: b64u(rv), device: device.device, role: "client", expiresAt }, active);
@@ -105,7 +120,11 @@ export function existingAccount(input: {
               mode: { kind: "sas", rv, relay: relay.socketUrl, account, joiner: device.device, expiresAt },
               link, signal: active, device, claimInvitation: claim,
               ...(input.presentation ?? { name: "Mac", platform: "macos" }),
-              compareSas: comparison.ask,
+              ...(useV1 && { onSas: (digits: string) => { sasReady.resolve({ sas: digits, autoCompleting: true }); } }),
+              compareSas: (digits, abort) => {
+                sasReady.resolve({ sas: digits, autoCompleting: false });
+                return comparison.ask(digits, abort);
+              },
               async fetchList(expected, abort, endpoint, trusted) {
                 if (expected !== account || new URL(endpoint).origin !== new URL(relay.socketUrl).origin) throw failed();
                 const socket = await relay.connect(account, device, abort);
@@ -122,23 +141,48 @@ export function existingAccount(input: {
       })().catch(error => {
         if (deadline !== 0 && Date.now() >= deadline) throw new EnrollmentFailure("expired");
         throw mapped(error);
-      }).finally(() => { busy = false; });
+      }).finally(() => {
+        busy = false;
+        if (activeAbort === lifetime) activeAbort = undefined;
+      });
+      // Prevent unhandled promise rejections if the caller closes or never awaits waitForCompletion.
+      activeCleanup = done;
+      done.catch(() => {});
       let handedOff = false;
       const close = () => {
         lifetime.abort();
-        if (!handedOff) verified?.close();
+        if (!handedOff) {
+          verified?.close();
+          verified = undefined;
+        }
       };
       try {
-        const sas = await receivePrompt(comparison.ready, done, active);
+        const { sas, autoCompleting } = await receivePrompt(sasReady.promise, done, active);
+        const waitForCompletion = autoCompleting ? done.then((result) => {
+          if (lifetime.signal.aborted || session.signal.aborted) {
+            result.close();
+            throw new EnrollmentFailure("cancelled");
+          }
+          handedOff = true;
+          return result;
+        }) : undefined;
+        waitForCompletion?.catch(() => {});
         return {
           sas,
           expiresAt: deadline,
+          ...(autoCompleting && waitForCompletion ? { autoCompleting: true, waitForCompletion } : {}),
           close,
           async confirm(matches, abort) {
             const cancel = () => close();
             abort.throwIfAborted();
             abort.addEventListener("abort", cancel, { once: true });
             try {
+              if (autoCompleting) {
+                if (!matches) { close(); return; }
+                const result = await waitForPair(done, abort);
+                handedOff = true;
+                return result;
+              }
               comparison.decide(matches);
               const result = await waitForPair(done, abort);
               handedOff = true;
@@ -155,10 +199,35 @@ export function existingAccount(input: {
       }
     },
     async recover(code, signal) {
+      await waitIfCancelling();
       if (busy) throw failed();
       busy = true;
       const active = AbortSignal.any([signal, session.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
       try {
+        const device = await input.device();
+        try {
+          const result = await recoverJoinedDevice(relay, account, device, code, active);
+          return await finish(device, result.list, result.materials, active, { recovered: true });
+        } finally { eraseDevice(device); }
+      } finally { busy = false; }
+    },
+    async recoverWithPassphrase(passphrase, signal) {
+      await waitIfCancelling();
+      if (busy) throw failed();
+      busy = true;
+      const active = AbortSignal.any([signal, session.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
+      try {
+        const envelope = await binding.getVault("passphrase", active);
+        if (envelope.account !== account) throw new EnrollmentFailure("invalid_recovery");
+        let code: string;
+        try {
+          code = await openPassphraseRecoveryVault(envelope, passphrase);
+        } catch (error) {
+          if (error instanceof ProtocolError && error.code === "wrong_passphrase") {
+            throw new EnrollmentFailure("wrong_passphrase");
+          }
+          throw new EnrollmentFailure("invalid_recovery", { cause: error });
+        }
         const device = await input.device();
         try {
           const result = await recoverJoinedDevice(relay, account, device, code, active);
@@ -202,6 +271,7 @@ export function pairingSponsor(input: {
   relay: EnrollmentRelay;
   identity: ClientIdentity;
   claim: PairInvitationClaim;
+  accountHint?: string;
   local?: (signal: AbortSignal) => Promise<LocalLink>;
 }): SponsorAdapter & {
   announce(raw: Record<string, unknown>): void;
@@ -272,15 +342,19 @@ export function pairingSponsor(input: {
 
   function run(
     link: PairLink, mode: PairMode, signal: AbortSignal, compareSas: SponsorOptions["compareSas"],
-    confirm: SponsorOptions["confirm"], check?: LocalLink["check"],
+    confirm: SponsorOptions["confirm"], check?: LocalLink["check"], confirmPreview?: SponsorOptions["confirmPreview"],
   ) {
     return withSponsor(signal, check, ports => runPairSponsor({
       ...ports, ...(mode.kind === "local" ? { mode } : { mode, claimInvitation: claim }),
-      link, signal, confirm, ...(compareSas && { compareSas }),
+      link, signal, confirm, ...(compareSas && { compareSas }), ...(confirmPreview && { confirmPreview }),
+      ...(input.accountHint && { accountHint: input.accountHint }),
     }));
   }
 
-  function startSas(notice: JoinNotice, signal: AbortSignal, compare: SponsorOptions["compareSas"], confirm: SponsorOptions["confirm"]) {
+  function startSas(
+    notice: JoinNotice, signal: AbortSignal, compare: SponsorOptions["compareSas"],
+    confirm: SponsorOptions["confirm"], confirmPreview?: SponsorOptions["confirmPreview"],
+  ) {
     identity.requirePairing();
     const record = take(notice);
     const active = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, record.expiresAt - Date.now()))]);
@@ -289,12 +363,12 @@ export function pairingSponsor(input: {
       rv: fromB64u(record.rv), joiner: record.device, role: record.role, expiresAt: record.expiresAt,
     };
     return (async () => {
-      const link = await rendezvous.join(record.rv, active);
+      const link = await rendezvous.join(record.rv, active, confirmPreview ? { proto: 1 } : undefined);
       try {
         return await run(link, mode, active, compare, (request, abort) => {
           if (request.role !== record.role) throw new EnrollmentFailure("wrong_role");
           return confirm(request, abort);
-        });
+        }, undefined, confirmPreview);
       }
       finally { link.close(); }
     })().catch(error => {
@@ -351,16 +425,44 @@ export function pairingSponsor(input: {
       for (const notice of notices.values()) listener({ id: notice.rv, expiresAt: notice.expiresAt, role: notice.role });
       return () => { listeners.delete(listener); };
     },
-    async compare(notice, signal) {
+    async compare(notice, signal, options) {
       const lifetime = new AbortController();
       const close = () => lifetime.abort();
       const active = AbortSignal.any([signal, session.signal, lifetime.signal]);
-      const compare = prompt<string>(), request = prompt<PairRequest>();
-      const done = startSas(notice, active, compare.ask, request.ask);
+      const compare = prompt<string>(), request = prompt<PairRequest>(), previewPrompt = prompt<SponsorPreview>();
+      const readyChoice = deferred<{ kind: "preview"; value: SponsorPreview } | { kind: "sas"; sas: string }>();
+      const useV1 = options?.singleStep === true;
+      const done = startSas(
+        notice, active,
+        (digits, abort) => { readyChoice.resolve({ kind: "sas", sas: digits }); return compare.ask(digits, abort); },
+        request.ask,
+        useV1 ? (preview, abort) => { readyChoice.resolve({ kind: "preview", value: preview }); return previewPrompt.ask(preview, abort); } : undefined,
+      );
       try {
-        const sas = await receivePrompt(compare.ready, done, active);
+        const first = await receivePrompt(readyChoice.promise, done, active);
+        if (first.kind === "preview") {
+          const { value } = first;
+          return {
+            sas: value.sas,
+            expiresAt: notice.expiresAt,
+            preview: { device: value.device, role: value.role, name: value.name, platform: value.platform, choices: value.choices },
+            close,
+            async confirm(matches, abort) {
+              abort.throwIfAborted();
+              abort.addEventListener("abort", close, { once: true });
+              try {
+                previewPrompt.decide(matches);
+                try { await waitForPair(done, abort); }
+                catch (error) {
+                  if (matches || !(error instanceof EnrollmentFailure) || error.code !== "declined") throw error;
+                }
+                return;
+              } finally { abort.removeEventListener("abort", close); }
+            },
+          };
+        }
         return {
-          sas, expiresAt: notice.expiresAt, close,
+          sas: first.sas, expiresAt: notice.expiresAt, close,
           async confirm(matches, abort) {
             abort.throwIfAborted();
             abort.addEventListener("abort", close, { once: true });
@@ -489,6 +591,7 @@ export function pairingSponsor(input: {
         let code;
         try {
           if (pair.code.startsWith("bosun:")) code = parsePairQr(pair.code);
+          else if (/^https?:\/\//i.test(pair.code)) code = parseMachinePairUrl(pair.code);
           else if (/\s/.test(pair.code)) code = parsePairWords(pair.code, relay.socketUrl);
           else code = parsePairShortCode(pair.code, relay.socketUrl);
           if (new URL(code.relay).origin !== new URL(relay.socketUrl).origin) throw failed();

@@ -22,11 +22,20 @@ pub use macos::{macos_credentials_ready_for_reset, reset_macos_credentials};
 const INTERACTION_NOT_ALLOWED: i32 = -25308;
 const INTERACTION_REQUIRED: i32 = -25315;
 const USER_CANCELED: i32 = -128;
-#[cfg(target_os = "ios")]
 const MISSING_ENTITLEMENT: i32 = -34018;
+#[cfg(target_os = "macos")]
+const SEC_NOT_AVAILABLE: i32 = -25291;
 
 unsafe extern "C" {
     static kSecUseAuthenticationUIFail: CFStringRef;
+    #[cfg(target_os = "macos")]
+    static kSecUseDataProtectionKeychain: CFStringRef;
+    #[cfg(target_os = "macos")]
+    static kSecAttrAccessible: CFStringRef;
+    #[cfg(target_os = "macos")]
+    static kSecAttrAccessibleAfterFirstUnlock: CFStringRef;
+    #[cfg(target_os = "macos")]
+    static kSecMatchLimitOne: CFStringRef;
 }
 
 fn no_authentication_ui(options: &mut PasswordOptions) {
@@ -88,7 +97,7 @@ fn with_keychain<T>(
 
 fn options(key: Credential<'_>) -> Result<PasswordOptions, Error> {
     let mut options = PasswordOptions::new_generic_password(key.service(), key.account());
-    options.set_access_synchronized(Some(false));
+    options.set_access_synchronized(Some(key.is_synchronizable()));
     #[cfg(target_os = "ios")]
     options.set_access_group(access_group(key)?);
     Ok(options)
@@ -119,8 +128,11 @@ fn access_group(key: Credential<'_>) -> Result<&'static str, Error> {
 
 fn keychain_error(key: Credential<'_>, status: i32) -> Error {
     match status {
+        MISSING_ENTITLEMENT if key.is_synchronizable() => Error::Unavailable,
         #[cfg(target_os = "ios")]
         MISSING_ENTITLEMENT => Error::AccessGroupNotConfigured,
+        #[cfg(target_os = "macos")]
+        SEC_NOT_AVAILABLE if key.is_synchronizable() => Error::Unavailable,
         INTERACTION_NOT_ALLOWED | INTERACTION_REQUIRED => Error::Locked,
         USER_CANCELED => Error::UnlockCancelled,
         // A file-based macOS keychain can report this when the binary
@@ -130,7 +142,114 @@ fn keychain_error(key: Credential<'_>, status: i32) -> Error {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_sync {
+    use core_foundation::{
+        base::{CFType, CFTypeRef, TCFType},
+        boolean::CFBoolean,
+        data::{CFData, CFDataRef},
+        dictionary::CFDictionary,
+        string::{CFString, CFStringRef},
+    };
+    use security_framework_sys::{
+        base::{errSecDuplicateItem, errSecItemNotFound, errSecSuccess},
+        item::{
+            kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
+            kSecClassGenericPassword, kSecMatchLimit, kSecReturnData, kSecUseAuthenticationUI,
+            kSecValueData,
+        },
+        keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate},
+    };
+
+    use super::{
+        Credential, Error, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock,
+        kSecMatchLimitOne, kSecUseAuthenticationUIFail, kSecUseDataProtectionKeychain,
+        keychain_error,
+    };
+
+    fn cf(constant: CFStringRef) -> CFString {
+        unsafe { CFString::wrap_under_get_rule(constant) }
+    }
+
+    fn identity_pairs(key: Credential<'_>) -> [(CFString, CFType); 5] {
+        unsafe {
+            [
+                (cf(kSecClass), cf(kSecClassGenericPassword).into_CFType()),
+                (cf(kSecAttrService), CFString::from(key.service()).into_CFType()),
+                (cf(kSecAttrAccount), CFString::from(key.account()).into_CFType()),
+                (cf(kSecAttrSynchronizable), CFBoolean::true_value().into_CFType()),
+                (cf(kSecUseDataProtectionKeychain), CFBoolean::true_value().into_CFType()),
+            ]
+        }
+    }
+
+    pub(super) fn get(key: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
+        let mut pairs = identity_pairs(key).to_vec();
+        unsafe {
+            pairs.extend([
+                (cf(kSecReturnData), CFBoolean::true_value().into_CFType()),
+                (cf(kSecMatchLimit), cf(kSecMatchLimitOne).into_CFType()),
+                (cf(kSecUseAuthenticationUI), cf(kSecUseAuthenticationUIFail).into_CFType()),
+            ]);
+        }
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        let mut result: CFTypeRef = std::ptr::null();
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        if status == errSecItemNotFound {
+            return Ok(None);
+        }
+        if status != errSecSuccess {
+            return Err(keychain_error(key, status));
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
+        Ok(Some(data.bytes().to_vec()))
+    }
+
+    pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
+        let identity = identity_pairs(key);
+        let (data, accessibility) = unsafe {
+            (
+                (cf(kSecValueData), CFData::from_buffer(value).into_CFType()),
+                (cf(kSecAttrAccessible), cf(kSecAttrAccessibleAfterFirstUnlock).into_CFType()),
+            )
+        };
+        let mut create = identity.to_vec();
+        create.extend([data.clone(), accessibility.clone()]);
+        let add = CFDictionary::from_CFType_pairs(&create);
+        let status = unsafe { SecItemAdd(add.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        let status = if status == errSecDuplicateItem {
+            let matching = CFDictionary::from_CFType_pairs(&identity);
+            let update = CFDictionary::from_CFType_pairs(&[data, accessibility]);
+            unsafe { SecItemUpdate(matching.as_concrete_TypeRef(), update.as_concrete_TypeRef()) }
+        } else {
+            status
+        };
+        if status == errSecSuccess {
+            Ok(())
+        } else {
+            Err(keychain_error(key, status))
+        }
+    }
+
+    pub(super) fn delete(key: Credential<'_>) -> Result<(), Error> {
+        let query = CFDictionary::from_CFType_pairs(&identity_pairs(key));
+        let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+        if status == errSecSuccess || status == errSecItemNotFound {
+            Ok(())
+        } else {
+            Err(keychain_error(key, status))
+        }
+    }
+}
+
 pub(super) fn get(key: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
+    #[cfg(target_os = "macos")]
+    if key.is_synchronizable() {
+        return macos_sync::get(key);
+    }
     with_keychain(key, true, || {
         let mut opts = options(key)?;
         if cfg!(target_os = "macos") || matches!(key, Credential::Host(_)) {
@@ -148,6 +267,10 @@ pub(super) fn get(key: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
 }
 
 pub(super) fn delete(key: Credential<'_>) -> Result<(), Error> {
+    #[cfg(target_os = "macos")]
+    if key.is_synchronizable() {
+        return macos_sync::delete(key);
+    }
     with_keychain(key, false, || {
         match delete_generic_password_options(options(key)?) {
             Ok(()) => Ok(()),
@@ -159,6 +282,9 @@ pub(super) fn delete(key: Credential<'_>) -> Result<(), Error> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
+    if key.is_synchronizable() {
+        return macos_sync::set(key, value);
+    }
     with_keychain(key, false, || {
         security_framework::passwords::set_generic_password_options(value, options(key)?)
             .map_err(|error| keychain_error(key, error.code()))
@@ -190,6 +316,7 @@ pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
         | Credential::RecoveryRotationJournal(_)
         | Credential::PendingEnrollment(_)
         | Credential::WebsitePublish(_) => ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly,
+        Credential::RecoverySync(_) => ProtectionMode::AccessibleAfterFirstUnlock,
         Credential::Notification | Credential::Host(_) => {
             ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly
         }
@@ -215,7 +342,11 @@ pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
                 (cf(kSecAttrAccessGroup), CFString::from(group).into_CFType()),
                 (
                     cf(kSecAttrSynchronizable),
-                    CFBoolean::false_value().into_CFType(),
+                    if key.is_synchronizable() {
+                        CFBoolean::true_value().into_CFType()
+                    } else {
+                        CFBoolean::false_value().into_CFType()
+                    },
                 ),
             ],
             (cf(kSecValueData), CFData::from_buffer(value).into_CFType()),

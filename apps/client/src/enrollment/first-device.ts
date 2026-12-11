@@ -39,6 +39,8 @@ interface EnrollmentStage {
   commit: KeyEntry;
   committedAt?: Checkpoint;
   grants: GrantEnvelope[];
+  /** False when enrolled seamlessly via completeDirectly without a user-confirmed recovery code screen. */
+  recoveryConfirmed?: boolean;
 }
 
 type Ports<Result extends Pick<VerifiedEnrollment, "close">> = {
@@ -50,7 +52,9 @@ type Ports<Result extends Pick<VerifiedEnrollment, "close">> = {
   settleOldIdentity?(device: string, account: string, signal: AbortSignal): Promise<void>;
   connect(account: string, device: DeviceIdentity, signal: AbortSignal): Promise<ProvisioningSocket>;
   restore(device: DeviceIdentity, checkpoint: Checkpoint, signal: AbortSignal): Promise<Result | null>;
-  finish(device: DeviceIdentity, list: DeviceList, signal: AbortSignal): Promise<Result>;
+  finish(device: DeviceIdentity, list: DeviceList, signal: AbortSignal, recoveryConfirmed?: boolean): Promise<Result>;
+  /** Optional L1 sync hook invoked with the generated recovery code before memory is erased. */
+  onRecoveryCode?(account: string, recoveryCode: string): Promise<void> | void;
   now?: () => number;
 };
 
@@ -187,7 +191,7 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
       if (list.activeAccountKey !== "k1" || list.accountKeyPublicationSuspended) throw failed();
       if (stage.step === "key_committed") await advance("granted");
       signal.throwIfAborted();
-      return await clear(await ports.finish(device, list, signal));
+      return await clear(await ports.finish(device, list, signal, stage.recoveryConfirmed !== false));
     } finally {
       socket?.close();
       erase(device);
@@ -229,11 +233,13 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
       const first = prepareFirstDevice(now());
       first.keys.root.seed.fill(0);
       first.keys.rbox.secretKey.fill(0);
-      let groups: string[] | undefined = first.recoveryCode.split("-");
+      let rawCode = first.recoveryCode;
+      let groups: string[] | undefined = rawCode.split("-");
       first.recoveryCode = "";
       let closed = false;
       function close() {
         closed = true;
+        rawCode = "";
         groups = undefined;
         erase(first.device);
       }
@@ -257,6 +263,7 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
               if (replacing && !ports.settleOldIdentity) throw failed();
               abort.throwIfAborted();
               if (closed) throw failed();
+              if (rawCode) await ports.onRecoveryCode?.(first.genesis.account, rawCode);
               const genesis = JSON.stringify(first.genesis);
               const list = DeviceList.verify([first.genesis], { account: first.genesis.account });
               const { material, entry, grants } = accountKey({ list, author: first.device, at: now() });
@@ -273,6 +280,37 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
           });
         },
       };
+    },
+    /** Seamless first-device enrollment without mandatory recovery-code confirmation exam. */
+    completeDirectly(binding: FirstDeviceBinding, signal: AbortSignal): Promise<Result> {
+      return serialize(async () => {
+        signal.throwIfAborted();
+        if (binding.accountId !== null) throw failed();
+        if (await read()) throw failed();
+        // Seamless auto-completion must NEVER overwrite an existing local identity.
+        if (await ports.hasIdentity()) throw new EnrollmentFailure("different_account");
+        const first = prepareFirstDevice(now());
+        first.keys.root.seed.fill(0);
+        first.keys.rbox.secretKey.fill(0);
+        const rawCode = first.recoveryCode;
+        first.recoveryCode = "";
+        try {
+          signal.throwIfAborted();
+          await ports.onRecoveryCode?.(first.genesis.account, rawCode);
+          const genesis = JSON.stringify(first.genesis);
+          const list = DeviceList.verify([first.genesis], { account: first.genesis.account });
+          const { material, entry, grants } = accountKey({ list, author: first.device, at: now() });
+          material.secret.fill(0);
+          const stage: EnrollmentStage = {
+            v: 0, step: "confirmed", userId: binding.userId, relay: ports.relay, genesis,
+            device: exportDevice(first.device), commit: entry, grants, recoveryConfirmed: false,
+          };
+          await ports.journal.save(JSON.stringify(stage));
+          return await complete(stage, binding, signal);
+        } finally {
+          erase(first.device);
+        }
+      });
     },
   };
 }

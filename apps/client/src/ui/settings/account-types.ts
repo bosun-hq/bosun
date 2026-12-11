@@ -1,5 +1,6 @@
 // What the account page shows and can do, apart from the page (nsh-free, so the host composition and its tests can use it).
 import type { ConnectionState } from "../../data/types";
+import type { RecoveryBackupPort, SignOutOptions } from "../../enrollment/account";
 import type { LoginMethodsPort } from "../../enrollment/login-methods";
 import type { RemovalOutcome } from "../../enrollment/removal-outcome";
 import type { RemovalTracker } from "./removal-model";
@@ -28,12 +29,14 @@ export type SettingsAccount = {
   removeDevice?: (device: SettingsDevice) => Promise<RemovalOutcome>;
   /** Where each device's removal state is kept. The host owns it so leaving this page does not drop a "may already be removed" line. */
   removals?: RemovalTracker;
-  signOut?: () => Promise<void>;
+  signOut?: (options?: SignOutOptions) => Promise<void>;
   /**
    * The account service's sign-in methods (list, passkeys, GitHub, change email, recovery code). Absent: 管理登录方式 and its page are
    * not drawn (the profile header still names the methods in `loginMethods`).
    */
   loginMethodsPort?: LoginMethodsPort;
+  /** Live backup & recovery readiness, passphrase recovery vault, and local-only mode. */
+  recoveryBackup?: RecoveryBackupPort;
   /**
    * Moves this client to the relay at this address. Signs this device out first (the dialog says so), so it
    * resolves only after the identity is gone. Rejects with a `RelayChangeFailure` when nothing was changed.
