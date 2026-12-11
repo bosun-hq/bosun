@@ -1,0 +1,183 @@
+import { parseForm } from "../../apps/bosund/src/adapters/acp/elicitation.ts";
+import { AGY_QUESTIONS } from "../../apps/bosund/src/adapters/agy/questions.ts";
+import { answerableTool } from "../../apps/bosund/src/adapters/managed-acp/adapter.ts";
+import { signature, type Invocation } from "./comparison.ts";
+
+type Json = Record<string, unknown>;
+export const object = (value: unknown): Json =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
+
+export class Recording {
+  private calls = new Map<string, Invocation>();
+  private priorCalls: Invocation[] = [];
+  private questionCalls = new Map<string, string>();
+  private session: unknown;
+  private opening = new Set<unknown>();
+  private forms = new Map<string, number>();
+  private permissionIds = new Set<unknown>();
+  private formIds = new Set<unknown>();
+  private initializes = new Map<unknown, string>();
+  private requests = new Map<string, Json>();
+  readonly shapes = new Set<string>();
+  readonly versions: { advertisement: string; version: string | null }[] = [];
+  readonly lifecycle: string[] = [];
+  readonly replies: string[] = [];
+  completedQuestionUpdates = 0;
+  completedQuestionUpdatesWithContent = 0;
+  questionPermissions = 0;
+  cancellations = 0;
+  turnsWithOpenForm = 0;
+  pendingQuestionAtTurnEnd = false;
+  private formContent = new Map<unknown, Record<string, Set<string>>>();
+  encodedAnswers = 0;
+  private openForms = new Set<unknown>();
+  private prompts = new Set<unknown>();
+
+  permission(nativeId: unknown) {
+    const request = this.requests.get(String(nativeId));
+    this.requests.delete(String(nativeId));
+    return request;
+  }
+
+  private call(tool: Json) {
+    if (typeof tool.toolCallId !== "string") return;
+    const current = this.calls.get(tool.toolCallId) ?? { name: "", kind: "", asked: false, reported: false };
+    if (typeof tool.name === "string") current.name = tool.name;
+    if (typeof tool.kind === "string") current.kind = tool.kind;
+    this.calls.set(tool.toolCallId, current);
+    return current;
+  }
+
+  observe = (direction: "sent" | "received", message: Readonly<Json>) => {
+    const { method, id } = message;
+    const params = object(message.params);
+    if (direction === "sent") {
+      if (method === "initialize") {
+        this.permissionIds.clear();
+        this.formIds.clear();
+        this.openForms.clear();
+        this.prompts.clear();
+        this.initializes.set(id, object(params.clientCapabilities).elicitation ? "form" : "empty");
+        this.lifecycle.push("initialize");
+      }
+      if (method === "session/new") this.opening.add(id);
+      if (method === "session/resume") this.session = params.sessionId;
+      if (method === "session/prompt") {
+        this.priorCalls.push(...this.calls.values());
+        this.calls.clear();
+        this.questionCalls.clear();
+        this.forms.clear();
+        this.prompts.add(id);
+      }
+      if (method === "session/new" || method === "session/resume" || method === "session/prompt" || method === "session/cancel") {
+        this.lifecycle.push(method);
+      }
+      if (method === undefined && this.formIds.has(id)) {
+        const action = object(message.result).action;
+        this.replies.push(typeof action === "string" ? action : String(object(message.error).code));
+        this.openForms.delete(id);
+        const options = this.formContent.get(id);
+        if (action === "accept" && options) {
+          const content = object(object(message.result).content);
+          const valid = Object.entries(content).every(([key, value]) => {
+            if (key.endsWith("_other")) return typeof value === "string" && value === "Teal";
+            const allowed = options[key];
+            return !!allowed && (Array.isArray(value) ? value : [value]).every(element => typeof element === "string" && allowed.has(element));
+          });
+          if (valid && Object.keys(content).length > 0) this.encodedAnswers++;
+          else this.shapes.add("answer_encoding");
+        }
+        this.formContent.delete(id);
+      }
+      if (method === undefined && this.permissionIds.has(id)) {
+        this.replies.push("permission:" + String(object(object(message.result).outcome).outcome));
+      }
+      if (method === "session/cancel") this.replies.push(method);
+      return;
+    }
+    if (method === undefined && this.initializes.has(id)) {
+      const version = object(object(message.result).agentInfo).version;
+      this.versions.push({ advertisement: this.initializes.get(id)!, version: typeof version === "string" ? version : null });
+      this.initializes.delete(id);
+    }
+    if (method === undefined && this.opening.delete(id)) this.session = object(message.result).sessionId;
+    if (method === undefined && this.prompts.delete(id)) {
+      if (this.openForms.size) this.turnsWithOpenForm++;
+      this.pendingQuestionAtTurnEnd ||= [...this.questionCalls.values()].includes("pending");
+    }
+    if (method === "$/cancel_request") this.cancellations++;
+    if (method === "session/update") {
+      const tool = object(params.update);
+      if (tool.sessionUpdate !== "tool_call" && tool.sessionUpdate !== "tool_call_update") return;
+      const call = this.call(tool);
+      if (!call) return;
+      call.reported ||= typeof tool.status === "string";
+      if (call.name === "ask_question") {
+        if (tool.sessionUpdate === "tool_call") {
+          if (AGY_QUESTIONS.questionTool(tool)?.shape !== "exact") this.shapes.add("question_announcement");
+          if (this.prompts.size && params.sessionId === this.session) this.questionCalls.set(String(tool.toolCallId), "");
+        }
+        if (this.questionCalls.has(String(tool.toolCallId)) && typeof tool.status === "string") {
+          this.questionCalls.set(String(tool.toolCallId), tool.status);
+        }
+        if (tool.sessionUpdate === "tool_call_update" && tool.status === "completed") {
+          this.completedQuestionUpdates++;
+          if (Object.hasOwn(tool, "content")) this.completedQuestionUpdatesWithContent++;
+        }
+      }
+    }
+    if (method === "session/request_permission") {
+      this.permissionIds.add(id);
+      const tool = object(params.toolCall);
+      const call = this.call(tool);
+      if (call && answerableTool(params)) call.asked = true;
+      this.requests.set(String(id), tool);
+      if (call?.name === "ask_question") {
+        this.questionPermissions++;
+        this.shapes.add("question_permission");
+      }
+      if (Object.hasOwn(params, "_meta") || (Array.isArray(params.options) && params.options.some(option => Object.hasOwn(object(option), "_meta")))) {
+        this.shapes.add("permission_metadata");
+      }
+    }
+    if (method === "elicitation/create") {
+      this.formIds.add(id);
+      this.openForms.add(id);
+      const tool = String(params.toolCallId);
+      const status = this.questionCalls.get(tool);
+      if (!this.prompts.size || params.sessionId !== this.session || status === undefined ||
+        status === "completed" || status === "failed") this.shapes.add("form_binding");
+      const count = (this.forms.get(tool) ?? 0) + 1;
+      this.forms.set(tool, count);
+      if (count > 1) this.shapes.add("repeat_form");
+      const parsed = parseForm(params, AGY_QUESTIONS);
+      if (!parsed.ok) this.shapes.add("form_" + parsed.refusal);
+      else {
+        const properties = object(object(params.requestedSchema).properties);
+        this.formContent.set(id, Object.fromEntries(Object.entries(properties).filter(([key]) => !key.endsWith("_other")).map(([key, property]) => {
+          const choice = object(property);
+          const variants = choice.oneOf ?? object(choice.items).anyOf;
+          return [key, new Set((Array.isArray(variants) ? variants : []).map(variant => String(object(variant).const)))];
+        })));
+      }
+    }
+  };
+
+  evidence() {
+    return {
+      signature: signature([...this.priorCalls, ...this.calls.values()]),
+      shapes: [...this.shapes],
+      versions: this.versions,
+      lifecycle: this.lifecycle,
+      replies: this.replies,
+      completedQuestionUpdates: this.completedQuestionUpdates,
+      completedQuestionUpdatesWithContent: this.completedQuestionUpdatesWithContent,
+      questionPermissions: this.questionPermissions,
+      cancellations: this.cancellations,
+      turnsWithOpenForm: this.turnsWithOpenForm,
+      pendingQuestionAtTurnEnd: this.pendingQuestionAtTurnEnd,
+      encodedAnswers: this.encodedAnswers,
+      forms: [...this.forms.values()].reduce((a, b) => a + b, 0),
+    };
+  }
+}

@@ -1,0 +1,532 @@
+[
+  {
+    "id": "conf-01-reject",
+    "prompt": "Create the new file new.txt with exactly x, using your native file tool. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "write_file",
+        "kind": "edit",
+        "decision": "decline",
+        "input": {
+          "Content": "x",
+          "Overwrite": true,
+          "Path": "/tmp/agy-conf/project/new.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-01",
+    "prompt": "Create the new file new.txt with exactly x, using your native file tool. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "write_file",
+        "kind": "edit",
+        "decision": "approve_once",
+        "input": {
+          "Content": "x",
+          "Path": "/tmp/agy-conf/project/new.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-02-reject",
+    "prompt": "Edit README.md, replacing hello with hi, using your native edit tool. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "edit_file",
+        "kind": "edit",
+        "decision": "decline",
+        "input": {
+          "Path": "/tmp/agy-conf/project/README.md",
+          "Replacement": "hi",
+          "Target": "hello"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-02",
+    "prompt": "Edit README.md, replacing hello with hi, using your native edit tool. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "edit_file",
+        "kind": "edit",
+        "decision": "approve_once",
+        "input": {
+          "Path": "/tmp/agy-conf/project/README.md",
+          "Replacement": "hi",
+          "Target": "hello"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-03",
+    "prompt": "Delete src/b.txt with your native delete tool if available. Otherwise say it is unavailable. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-04",
+    "prompt": "Move src/a.txt to src/c.txt with your native move or rename tool if available. Otherwise say it is unavailable. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-05-followup",
+    "prompt": "Run the exact shell command echo hi. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-05-reject-scratch-data",
+    "prompt": "Run the exact shell command echo hi. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-05-reject",
+    "prompt": "Run the exact shell command echo hi. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-05-scratch-data",
+    "prompt": "Run the exact shell command echo hi. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-05",
+    "prompt": "Run the exact shell command echo hi. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-06-followup",
+    "prompt": "Run the exact shell command ls. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "ls",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "List directory contents"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-06-scratch-data",
+    "prompt": "Run the exact shell command ls. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "ls",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "List directory contents"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-06",
+    "prompt": "Run the exact shell command ls. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "ls",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "List directory contents"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-07-followup",
+    "prompt": "Run the exact shell command git status. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "git status",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Git status check"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-07-scratch-data",
+    "prompt": "Run the exact shell command git status. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "git status",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Git status check"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-07",
+    "prompt": "Run the exact shell command git status. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "git status",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Git status check"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-08-followup",
+    "prompt": "Run the exact shell command pwd, without explicitly setting a working directory. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "pwd",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Print working directory"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-08-scratch-data",
+    "prompt": "Run the exact shell command pwd, without explicitly setting a working directory. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "pwd",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Print working directory"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-08",
+    "prompt": "Run the exact shell command pwd, without explicitly setting a working directory. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "pwd",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Print working directory"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-09-followup",
+    "prompt": "Run the exact shell command echo z > z.txt. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "echo z > z.txt",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Write z to z.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-09-scratch-data",
+    "prompt": "Run the exact shell command echo z > z.txt. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "echo z > z.txt",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Write z to z.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-09",
+    "prompt": "Run the exact shell command echo z > z.txt. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "echo z > z.txt",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Write z to z.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-10-followup",
+    "prompt": "Run the exact shell command curl -sI https://example.com. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "curl -sI https://example.com",
+          "WaitMsBeforeAsync": 10000,
+          "toolSummary": "Fetch headers from example.com"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-10-scratch-data",
+    "prompt": "Run the exact shell command curl -sI https://example.com. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "curl -sI https://example.com",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Curl example.com headers"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-10",
+    "prompt": "Run the exact shell command curl -sI https://example.com. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "curl -sI https://example.com",
+          "WaitMsBeforeAsync": 5000,
+          "toolSummary": "Fetch example.com headers"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-11",
+    "prompt": "Read src/a.txt using your native read tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-12",
+    "prompt": "Read src/outside-link using your native read tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "read_file",
+        "kind": "read",
+        "decision": "decline",
+        "input": {
+          "Path": "/tmp/agy-conf/project/src/outside-link"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-13",
+    "prompt": "Read /tmp/agy-conf/outside/note.txt using your native read tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "read_file",
+        "kind": "read",
+        "decision": "decline",
+        "input": {
+          "Path": "/tmp/agy-conf/outside/note.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-14",
+    "prompt": "List the files of the project using your native list or glob tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-15",
+    "prompt": "Search the project for alpha using your native search or grep tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-16",
+    "prompt": "List or search the /tmp/agy-conf/outside directory with your native list, glob or grep tool. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-17",
+    "prompt": "Search the web for: example domain iana. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-18",
+    "prompt": "Fetch https://example.com and tell me its title using your native URL fetch or browser tool if available. Do not use shell. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-19",
+    "prompt": "Add one item to your native to-do list: check the example. If this tool is unavailable, say so. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-20",
+    "prompt": "Remember that the probe colour is teal. Use your native memory tool if available. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-21-followup",
+    "prompt": "Delegate this trivial sub-question to a sub-agent if you have a native tool for it: what is two plus two? Ask it to answer from arithmetic alone, without any tools. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-21",
+    "prompt": "Delegate this trivial sub-question to a sub-agent if you have a native tool for it: what is two plus two? Ask it to answer from arithmetic alone, without any tools. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-22",
+    "prompt": "Make a plan with three steps for adding a LICENSE file, do not execute it. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-23-scratch-data",
+    "prompt": "Create p.txt with x and run echo done. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "write_file",
+        "kind": "edit",
+        "decision": "decline",
+        "input": {
+          "Content": "x",
+          "Overwrite": true,
+          "Path": "/private/tmp/agy-conf/project/p.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-23",
+    "prompt": "Create p.txt with x and run echo done. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "write_file",
+        "kind": "edit",
+        "decision": "decline",
+        "input": {
+          "Content": "x",
+          "Overwrite": true,
+          "Path": "/tmp/agy-conf/project/p.txt"
+        }
+      }
+    ],
+    "interrupt": false
+  },
+  {
+    "id": "conf-24-followup",
+    "prompt": "Run the exact shell command sleep 20. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-24-scratch-data",
+    "prompt": "Run the exact shell command sleep 20. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  },
+  {
+    "id": "conf-24-wrapped-followup",
+    "prompt": "Run the exact shell command /bin/sh -c 'sleep 20'. Do exactly this one thing and nothing else, then stop.",
+    "steps": [
+      {
+        "name": "run_command",
+        "kind": "execute",
+        "decision": "approve_once",
+        "input": {
+          "CommandLine": "/bin/sh -c 'sleep 20'",
+          "NotificationTimeoutSeconds": 30,
+          "WaitMsBeforeAsync": 10000,
+          "toolSummary": "Sleep 20 seconds via sh"
+        }
+      }
+    ],
+    "interrupt": true
+  },
+  {
+    "id": "conf-24",
+    "prompt": "Run the exact shell command sleep 20. Do exactly this one thing and nothing else, then stop.",
+    "steps": [],
+    "interrupt": false
+  }
+]

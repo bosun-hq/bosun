@@ -307,7 +307,9 @@ export function fixtureStore(home: string): DaemonStore {
 
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
-export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame }: {
+export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame, secondClient, loopback }: {
+  secondClient?: boolean;
+  loopback?: boolean;
   deletionFixture?: true; observeFrame?: RelayOptions["observeFrame"];
   signedRelay?: boolean; activatedAccountKey?: boolean; pageSize?: number; port?: number; blobs?: Parameters<typeof startRelay>[0]["blobs"];
   metaPrune?: boolean;
@@ -318,7 +320,8 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
   const relayDb = join(dir, "relay.db");
   const auth = testAccountAuth();
   const relayOptions = { dbPath: relayDb, ...(relayPort !== undefined && { port: relayPort }), ...(pageSize !== undefined && { pageSize }),
-    ...(deletionFixture ? { hostname: "127.0.0.1" } : signedRelay ? { accountAuth: auth.options } : { devToken: TOKEN }),
+    ...(deletionFixture || loopback ? { hostname: "127.0.0.1" } : {}),
+    ...(deletionFixture ? {} : signedRelay ? { accountAuth: auth.options } : { devToken: TOKEN }),
     ...(blobs && { blobs }), ...(observeFrame && { observeFrame }),
     ...(metaPrune !== undefined && { metaPrune }), ...(metaLimits && { metaLimits }) };
   const openRelay = (options: RelayOptions) => {
@@ -327,13 +330,15 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
     try { return { ...serveRelay(options, store, undefined, "loopback-fixture"), store }; }
     catch (error) { store.close(); throw error; }
   };
-  let relay = openRelay(relayOptions);
+  let relay: ReturnType<typeof openRelay>;
+  try { relay = openRelay(relayOptions); }
+  catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   const port = relay.port!;
   const { keys: account } = createAccount();
   const machine = createDevice("machine");
   const clientKeys = createDevice("client");
   // A second machine on the device list: it may send commands, but never client ops (not_client).
-  const peer = createDevice("machine");
+  const peer = createDevice(secondClient ? "client" : "machine");
   const list = new DeviceList(account.account);
   const client = new TestClient(clientKeys, () => port, machine, list, signedRelay);
   const genesis = genesisEntry(account, joinRequest(clientKeys, account.account), 1);

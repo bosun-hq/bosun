@@ -39,6 +39,8 @@ export interface ManagedAcpAdapterConfig extends AdapterConfig {
   discoveredVersion?: string | null;
   /** Daemon log. Lines carry method, kind and type names and counts only. */
   log?: (message: string) => void;
+  /** Recording harness only. The observer must not persist raw ACP messages. */
+  observeWire?(direction: "sent" | "received", message: Readonly<Json>): void;
   /** Shorter waits for tests. */
   timing?: Partial<ManagedAcpTiming>;
 }
@@ -297,6 +299,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       binary: this.config.binary, env: this.config.env, cwd: this.config.cwd, signal,
       close: { termAfterMs: this.timing.termAfterMs, killAfterMs: this.timing.killAfterMs },
       ...(this.config.artifactEnv && { artifactEnv: this.config.artifactEnv }),
+      ...(this.config.observeWire && { observeWire: this.config.observeWire }),
       onMessage: message => { if (launch === this.launched) this.receive(message); },
       onExit: () => { if (launch === this.launched) this.closed = true; },
       ...(this.config.log && { log: this.config.log }),
