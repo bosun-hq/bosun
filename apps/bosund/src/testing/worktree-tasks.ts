@@ -23,6 +23,8 @@ export function scriptedAdapters() {
   const hooks = {
     /** Runs while a thread's runtime session is prepared, before its adapter is returned. */
     preparing: async (_thread: string, _cwd: string): Promise<void> => {},
+    /** Runs when a run is submitted, after the start handoff. */
+    starting: async (_thread: string): Promise<void> => {},
     refuse: undefined as ((thread: string) => "provider_error" | "transport_error" | "throw" | undefined) | undefined,
   };
   let seq = 0;
@@ -41,6 +43,7 @@ export function scriptedAdapters() {
       get activeRunId() { return active; },
       get isClosed() { return closed; },
       async startRun(input: StartRunInput) {
+        await hooks.starting(info.thread);
         const refusal = hooks.refuse?.(info.thread);
         if (refusal === "throw") throw new Error("synthetic submission failure");
         if (refusal) {
@@ -101,13 +104,15 @@ export const decodeReply = (reply: { content: { text: string }[] }) => JSON.pars
 
 export async function worktreeTasks(f: Fixture, adapters: ScriptedAdapters, opts: {
   mode?: string; format?: "sha1" | "sha256"; target?: Partial<TaskTarget>; maxActiveChildren?: number;
+  /** The daemon's clock, for tests that let a deadline pass. */
+  clock?: { skew: number };
 } = {}) {
   const repo = join(f.dir, "repo");
   const commit = await fixtureRepo(repo, opts.format);
   const projects = new StaticProjectRegistry([{ id: f.project.id, path: repo }]);
   const target: TaskTarget = {
     device: f.machine.device, name: "local", online: true, lastSeen: null, policy: "accept", taskOrchestrationV1: true,
-    worktreeWorkspace: true,
+    worktreeWorkspace: true, worktreeBaseExact: true,
     runtimes: [{ id: "claude", models: ["test/model", "other/model"], loggedIn: true, limited: false }],
     projects: [{ id: f.project.id, name: f.project.id }], defaultModels: { claude: "test/model" }, ...opts.target,
   };
@@ -115,6 +120,7 @@ export async function worktreeTasks(f: Fixture, adapters: ScriptedAdapters, opts
     openAdapter: adapters.openAdapter, projects,
     taskMcp: { cap: () => "full_access", admit: () => ({ state: "accepted", cap: "full_access" }), targets: () => [target] },
     ...(opts.maxActiveChildren !== undefined && { taskOrchestration: { maxActiveChildren: opts.maxActiveChildren } }),
+    ...(opts.clock && { now: () => Date.now() + opts.clock!.skew }),
   });
   const daemon = await start();
   const thread = await f.createThread("claude", { mode: opts.mode ?? "full_access" });
