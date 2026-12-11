@@ -11,6 +11,7 @@ import { builtinTool, isImageGeneration, toolLabel } from "./tool-labels";
 import { formatDuration, toolKind } from "./tool-run";
 import { redact, stepApp, stepAppOf, stepArgs, stepFailure, stepResult, stepTitle } from "./tool-steps";
 import type { Attachment, FileChangeRow, NoticeItem, Question, QuestionAnswer, QuestionItem, ToolCall, WorkLogItem } from "./types";
+import { recordTraits } from "./runtime-registry";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -328,7 +329,7 @@ export function fileChangeRow(body: RecordBody): WorkLogItem {
     const counts = diff ? {
       added: diff.diff.lines.filter(line => line.type === "add").length,
       removed: diff.diff.lines.filter(line => line.type === "del").length,
-    } : lineCounts(change.diff, kind, truncated, body.native?.provider === "codex" && kind === "add");
+    } : lineCounts(change.diff, kind, truncated, !!recordTraits(body.native?.provider).addDiffIsContent && kind === "add");
     return [{
       item: id, index, path, name: baseName(path), kind, status, ...(truncated && { truncated: true }),
       ...(!change.target && !target && !truncatedChangeField(body, index, "path") && { previewPath: path }),

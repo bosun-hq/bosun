@@ -1,6 +1,7 @@
 import type { ModelChoice } from "../models";
 import { isPermissionMode, type PermissionMode } from "./permissions";
 import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
+import { runtimeByLabel } from "./runtime-registry";
 
 /** Device presentation and input behavior can differ with the current hardware. */
 export type DeviceChatSettings = {
@@ -99,8 +100,9 @@ export type SavedModelChoices = { machines: Record<string, ModelChoice>; threads
 
 function readSavedChoice(value: unknown): ModelChoice | null {
   const v = record(value);
-  if (v.runtime !== "Claude Code" && v.runtime !== "Codex" && v.runtime !== "DSH" && v.runtime !== "Antigravity") return null;
-  return { runtime: v.runtime,
+  const known = runtimeByLabel(v.runtime);
+  if (!known) return null;
+  return { runtime: known.label,
     ...(typeof v.model === "string" && { model: v.model }), ...(typeof v.effort === "string" && { effort: v.effort }),
     ...(typeof v.fast === "boolean" && { fast: v.fast }) };
 }

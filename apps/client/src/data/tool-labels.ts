@@ -4,6 +4,7 @@
 // the approval for it read the same. Pure text; nothing is logged.
 
 import { clipText, plainValue } from "./network-host";
+import { BUILTIN_SERVER, recordTraits } from "./runtime-registry";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -12,7 +13,7 @@ const clip = clipText;
 const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
 /** The built-in tools' own provider id in `tool_call` / `approval_request` records. */
-export const BUILTIN_SERVER = "claude";
+export { BUILTIN_SERVER };
 
 const baseName = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
 
@@ -74,7 +75,7 @@ export function builtinTool(server: string, name: string, input: unknown): { ver
 
 /** Codex's image generation: drawn as an image block in the thread, never under its raw `codex.imageGeneration` name. */
 export function isImageGeneration(server: string, name: string): boolean {
-  return server === "codex" && name === "imageGeneration";
+  return name === recordTraits(server).imageTool;
 }
 
 /** One readable line: "读取 README.md", or "berth.deploy" for an MCP tool. */

@@ -4,6 +4,7 @@ import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
 import { statusBarQuotaFallback, type QuotaRefreshState } from "../data/loading-copy";
 import { resetText } from "../data/reset-time";
+import { runtimeByLabel, runtimeShort } from "../data/runtime-registry";
 import { DRAWER_BREAKPOINT } from "../data/split";
 import {
   ageText, lastSeenText, limitedResetText, limitedRowText, limitedText, offlineFor, offlineNote, percent, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
@@ -35,7 +36,6 @@ const relayChip: Partial<Record<ConnectionState, string>> = {
 const relayState: Record<ConnectionState, string> = {
   connected: "端到端加密", connecting: "正在连接", reconnecting: "重新连接中", needs_recovery: "需要恢复同步", offline: "离线",
 };
-const blockTitle: Record<Runtime, string> = { "Claude Code": "Claude 额度", Codex: "Codex 额度", DSH: "DSH 用量", Antigravity: "Antigravity 用量" };
 
 function StatusText(props: { children: string; tone?: "normal" | "warning" | "muted" | "danger"; testID?: string; class?: string }) {
   return (
@@ -63,7 +63,7 @@ function QuotaLine(props: { account: StatusAccount; width: number; now: number; 
   const state = () => quotaState(account());
   const meter = () => account().windows.find((w) => windowName(w) === "5 小时") ?? account().windows[0];
   const weekly = () => account().windows.find((w) => windowName(w) === "每周" && w !== meter());
-  const shortName = () => account().runtime === "Claude Code" ? "Claude" : account().runtime;
+  const shortName = () => runtimeShort(account().runtime);
   const metered = () => account().billing === "metered";
   // Desktop-Statusbar 2: a limited account has no meter. A gauge, "Claude 已达上限" and its reset take the
   // place of the tile, with the count of continues scheduled for it. The narrowest width keeps the meter.
@@ -256,7 +256,7 @@ function QuotaDetail(props: { store: Store; now: number; openTask: (id: string) 
           {(block) => (
             <View testID={`quota-block:${block().runtime}`} class="gap-2.5">
               <View class="flex-row items-center gap-2">
-                <Text class="min-w-0 flex-1 truncate text-sm font-medium text-title">{blockTitle[block().runtime]}</Text>
+                <Text class="min-w-0 flex-1 truncate text-sm font-medium text-title">{runtimeByLabel(block().runtime)?.usage.title}</Text>
                 <StatusText tone="muted" class="shrink-0">{quotaUpdatedText(block().updatedAt, props.now)}</StatusText>
               </View>
               <Each of={block().accounts} key={(a) => a.account}>
@@ -443,7 +443,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
           wide
           trigger={
             <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
-              <Each of={runtimeAccounts(status().accounts).filter((a) => a.runtime !== "DSH" || density() === "full" || density() === "short")} key={(a) => a.runtime}>
+              <Each of={runtimeAccounts(status().accounts).filter((a) => !runtimeByLabel(a.runtime)?.usage.hiddenWhenNarrow || density() === "full" || density() === "short")} key={(a) => a.runtime}>
                 {(a) => <QuotaLine account={a()} width={props.width} now={now()} refresh={s.quotaRefresh()} />}
               </Each>
             </View>

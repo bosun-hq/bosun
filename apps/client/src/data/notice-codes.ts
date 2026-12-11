@@ -8,6 +8,7 @@
 // the 工作记录 line's style, no card); something that stopped the work, failed or wants the person to do something is a CARD
 // (Desktop-Interactions, 状态与错误). A record the timeline has another row for, or that only carries machine state, is hidden.
 // A code this table does not know keeps the record's own text as a card, as plain text and cut to a bounded length.
+import { RUNTIMES } from "./runtime-registry";
 import type { NoticeItem } from "./types";
 
 export type NoticeForm = "line" | "card" | "hidden";
@@ -48,6 +49,10 @@ const handoffBody = new Map([
 
 const lookup = (map: ReadonlyMap<string, string>, key: unknown): string | undefined => typeof key === "string" ? map.get(key) : undefined;
 
+/** The codes only one runtime's writer emits, with the copy that runtime's entry gives them (data/runtime-registry.ts). */
+const runtimeNotices = RUNTIMES.flatMap(runtime => (runtime.notices ?? []).map((notice): [string, Entry] =>
+  [notice.code, "line" in notice ? line(notice.line) : card(notice.tone, notice.title, notice.body)]));
+
 /** Every code the daemon writes (the root test extracts them from the daemon's source) and the protocol documents. */
 const table = new Map<string, Entry>([
   // Stop, restart and recovery of the run.
@@ -85,17 +90,7 @@ const table = new Map<string, Entry>([
   ["native_secret_unsupported", card("warning", "已拒绝直接索要机密", "请让智能体改用 request_secret 工具。")],
   ["mcp_elicitation_unsupported", card("warning", "已取消一个 MCP 输入请求", "Bosun 无法显示它。")],
   ["unsupported_tool_input", card("warning", "已拒绝一次无法确认的调用", "Bosun 看不清它要做什么，没有批准。")],
-  ["dsh_permission_unavailable", card("warning", "DSH 没有给出可审阅的权限请求", "已取消这次请求。")],
-  // Antigravity (§10.5): a request Bosun could not show, a stop because Antigravity or a rule changed under the turn, and a version
-  // the Bosun on this machine stopped after Antigravity reported an action that did not match what was approved, or reported an
-  // action it had asked about as completed without an approval.
-  ["agy_permission_unavailable", card("warning", "Antigravity 的权限请求无法显示", "已取消这次请求，没有授予任何权限。")],
-  ["agy_mode_changed", card("warning", "Antigravity 自行切换了模式", "Bosun 没有要求这次切换，这一轮已停止。")],
-  ["agy_rules_changed", card("warning", "一条适用于此线程的权限规则在这一轮中生效", "这一轮已取消；已经执行的操作无法撤销。")],
-  ["agy_unmediated_action", card("danger", "Antigravity 报告了未经批准的操作", "它报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。")],
-  ["agy_quarantined", card("danger", "这个版本的 Antigravity CLI 已停用", "Antigravity 在另一个线程中报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。")],
-  ["agy_config_changed", line("Antigravity 自行改了模型或思考强度，下一条消息前会改回线程的设置")],
-  ["thread_writer_conflict", card("warning", "此线程在另一个 Codex 客户端中打开", "先在那里关闭，再重试。")],
+  ...runtimeNotices,
   ["plan_changed", card("warning", "计划已变化或无法读取", "请让智能体重新提交审阅。")],
   ["plan_unavailable", card("warning", "无法读取这个会话的计划", "请让智能体写出可读的计划再提交。")],
   ["record_too_large", card("warning", "计划太长，无法完整显示", "请让智能体提交更短的计划。")],

@@ -40,6 +40,7 @@ import type { FcmPushRegistration } from "../notify/android-fcm";
 import type { PdfRasterizer } from "./pdf-preview";
 import { RecordProjection, type ProjectionStore, type S3AttachmentRef } from "./record-projection";
 import { object } from "./record-view";
+import { isNativeImportSource } from "./t3";
 import { ThreadMetadataSync } from "./thread-meta-sync";
 import type { DataEvent, PendingAttachment, ThreadSummary } from "./types";
 import { LiveUserS3Storage } from "./s3-storage";
@@ -712,7 +713,7 @@ export class LiveSession {
         canContinueImportedThread: (summary: ThreadSummary | null | undefined) => {
           const origin = summary?.imported?.data;
           return !!origin && !summary.writerRevoked && origin.machine === summary.location.machineId &&
-            (origin.importedFrom.source === "claude" || origin.importedFrom.source === "codex");
+            isNativeImportSource(origin.importedFrom.source);
         },
         continueImportedThread: (thread, method) => imports.continue(thread, method),
       }),

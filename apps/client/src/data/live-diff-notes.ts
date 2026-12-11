@@ -3,6 +3,7 @@ import { parsePatch } from "diff";
 import { isRecordedFilePath } from "./diff-row-target";
 import { applyDiffTokens, diffSnapshot, lineKey, reviewLine, type ReviewedLine } from "./diffs";
 import type { DiffLine, TokenizedDiff } from "./types";
+import { recordTraits } from "./runtime-registry";
 
 /** The line the review panel shows over a snippet: its line numbers count the excerpt, not the file. */
 export const SNIPPET_HEADER = "片段内行号";
@@ -109,7 +110,7 @@ export function reviewableChange(record: RecordBody, index: number, withStyles =
   if (diffTruncated || typeof diff !== "string" || typeof path !== "string" || !path ||
       truncatedChangeField(record, index, "diff", "kind", "path", "movePath", "target")) return;
   const kind = typeof change.kind === "string" ? change.kind : object(change.kind).type;
-  const nativeAdd = record.native?.provider === "codex" && kind === "add";
+  const nativeAdd = !!recordTraits(record.native?.provider).addDiffIsContent && kind === "add";
   if (nativeAdd && (!isRecordedFilePath(path) || movePath != null || target != null || diff.includes("\0"))) return;
   const bare = bareAddition(kind, diff, nativeAdd);
   const snippet = !bare && /^@@$/m.test(diff);

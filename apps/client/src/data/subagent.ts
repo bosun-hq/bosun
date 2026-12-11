@@ -7,6 +7,7 @@ import type { RecordBody } from "@bosun/protocol";
 import { nativeSubagentStatus, runtimeName } from "./threadRelationships";
 import { threadDisplayTitle } from "./threadTitle";
 import type { SubagentItem, SubagentState, TimelineItem } from "./types";
+import { recordTraits } from "./runtime-registry";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -77,7 +78,7 @@ function resultText(value: unknown): string {
 
 export function subagentItem(body: RecordBody): SubagentItem {
   const { data, item: id } = body;
-  const state = body.native?.provider === "codex" && nativeSubagentStatus(data, text(data.nativeChild)) === "notFound"
+  const state = recordTraits(body.native?.provider).namesNativeChildren && nativeSubagentStatus(data, text(data.nativeChild)) === "notFound"
     ? "unknown" : subagentState(body.status);
   const usage = object(data.usage);
   const runtime = runtimeName(body.native?.provider);

@@ -24,6 +24,8 @@ import { Bullets, DangerButton, Modal } from "./AccountPage";
 import type { MachineEditor } from "./machine-editor";
 import { Choice, Section, SettingRow, Toggle } from "./parts";
 import { imeComposing } from "../ime";
+import { SUBTASK_PROFILE_MEANING } from "../../data/native-profiles";
+import { SUBTASK_PROFILE_RUNTIME } from "../../data/runtime-registry";
 
 /** The line next to one control: waiting for the machine, the machine's silence, or the refusal in plain words. */
 export function EditNote(props: { editor: MachineEditor; edit: EditKey }) {
@@ -230,7 +232,7 @@ function ProfilePolicySection(props: { machine: Machine; editor: MachineEditor; 
     void editor.run(`profiles:${rule.source}`, (id, revision) => sign(id, patch, revision), { machine: rule.machine });
   };
   return <If when={control(rules()[0]!)}>
-    <Section title="DSH 执行配置">
+    <Section title={SUBTASK_PROFILE_RUNTIME.profile.name}>
       <Each of={rules()} key={(rule) => rule.source}>{(rule, index) =>
         <SettingRow label={rule().source === "default" ? POLICY_PROFILE_LABEL : `${POLICY_PROFILE_LABEL} · ${rule().label}`}
           detail={control(rule())?.reason} note={<EditNote editor={editor} edit={`profiles:${rule().source}`} />}
@@ -259,7 +261,7 @@ function ProfilePolicySection(props: { machine: Machine; editor: MachineEditor; 
       return <Modal id="settings-intake-profile-dialog" title={view.title} close={() => confirming.set(null)} height={560} constrainHeight>
         <Bullets lines={view.lines} />
         <View class="gap-1.5">
-          <Text class="text-xs font-medium leading-4 text-subtitle">DSH 执行配置意味着：</Text>
+          <Text class="text-xs font-medium leading-4 text-subtitle">{SUBTASK_PROFILE_MEANING}</Text>
           <Bullets lines={view.statement} />
         </View>
         <View class="mt-1.5 flex-row justify-end gap-2">

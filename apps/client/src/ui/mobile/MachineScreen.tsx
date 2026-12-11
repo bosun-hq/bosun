@@ -2,6 +2,7 @@
 // can sign the command, the cleanup of its isolated workspaces. The board's 接单权限, 自动接受来自 and 移除这台机器 groups have no
 // client operation on main (no policy read or write, no removal command), so they are not drawn, not even disabled.
 import { Scroll, signal, Text, token, View } from "nsh";
+import { runtimeById } from "../../data/runtime-registry";
 import { cleanupOptions } from "../settings/machine-model";
 import { privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
 import { Dot, Icon, seriesColor } from "../kit";
@@ -22,7 +23,7 @@ function RuntimeRow(props: { facts: RuntimeFacts }) {
       <View class="flex-row items-center gap-2">
         <View class="min-w-0 flex-1 gap-0.5">
           <View class="min-w-0 flex-row items-center gap-1.5">
-            <If when={f().installed}><Dot color={f().id === "dsh" ? "bg-helper" : seriesColor(f().name)} size={8} /></If>
+            <If when={f().installed}><Dot color={runtimeById(f().id)?.settings.dot ?? seriesColor(f().name)} size={8} /></If>
             <Text class="shrink-0 text-[17px] leading-[22px]" classList={{ "text-body": f().installed, "text-description": !f().installed }}>{f().name}</Text>
             <If when={f().version}><Text ref={measured(`row:runtime:${f().id}:version`)} class="min-w-0 shrink truncate font-mono text-[13px] text-description">{f().version}</Text></If>
           </View>

@@ -20,6 +20,7 @@ import { subtaskStateText } from "./subtask-copy";
 import { isImported } from "./t3";
 import type { TaskResultDelivery } from "./task-result-delivery";
 import type { Machine, MachineId, SubtaskState, SubtaskSummary, ThreadId, ThreadSummary } from "./types";
+import { runtimeNames } from "./runtime-registry";
 
 export type TaskGroup = "pending" | "active" | "ended";
 
@@ -278,8 +279,6 @@ export function taskBoard(input: {
 const offerLabel = (entry: IncomingTaskEntry, offer: OfferState): string =>
   offer === "expired" && entry.state === "expired" && entry.withdrawn ? "已撤回" : OFFER_LABEL[offer];
 
-const RUNTIME_NAME: Readonly<Record<IncomingTask["runtime"], string>> = { claude: "Claude Code", codex: "Codex", dsh: "DSH" };
-
 /** A card that is the inbox request's own words: one without its parent here, or one ahead of the parent's record. */
 function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines: ReadonlyMap<MachineId, Machine>): TaskCard {
   const offer = offerOf(entry, now);
@@ -288,7 +287,7 @@ function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines:
     key, group: OFFER_GROUP[offer], state: null, offer, label: offerLabel(entry, offer), dot: OFFER_DOT[offer],
     needsYou: offer === "waiting",
     title: request.textPreview, task: request.task, attempt: request.attempt,
-    machineId: request.target, runtime: RUNTIME_NAME[request.runtime],
+    machineId: request.target, runtime: runtimeNames[request.runtime],
     targetOffline: presenceOffline(machines, request.target),
     incoming: request,
     ...(entry.state === "resolved" && { updatedAt: entry.at }),

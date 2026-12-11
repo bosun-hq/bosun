@@ -8,6 +8,7 @@ import type { NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
+import { DEFAULT_RUNTIME } from "../../data/runtime-registry";
 import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
 import { consentSheet, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
@@ -51,7 +52,7 @@ export function createNewThreadSession(env: MobileEnv) {
   };
   /** What the machine can run, reconciled with what was remembered; null while no runtime is usable. */
   const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
-  const choice = (): ModelChoice => selection() ?? { runtime: runtimes()[0] ?? "Claude Code" };
+  const choice = (): ModelChoice => selection() ?? { runtime: runtimes()[0] ?? DEFAULT_RUNTIME };
   /** What the model sheet reads: the same picker state as an open thread's, with every runtime of the project listed. */
   const modelPicker = () => newThreadPicker({ catalogs: catalogs(), choice: choice(), machineName: machine()?.name ?? "目标机器",
     loading: modelCatalogLoading(machine(), s.discoveryPending()) });

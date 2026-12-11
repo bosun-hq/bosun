@@ -1,6 +1,7 @@
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
+import { runtimeByLabel } from "./data/runtime-registry";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
@@ -2496,7 +2497,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Only Claude Code supports immediate mid-turn permission mode switching via SDK `query.setPermissionMode`. */
   const supportsMidTurnModeSwitch = () => {
     const location = summary()?.location;
-    return !!location && runtimeId(location.runtime) === "claude";
+    return !!location && !!runtimeByLabel(location.runtime)?.midTurnModeSwitch;
   };
   const sendMode = async (id: string, request: ModeRequest, machine: string, strict = false): Promise<PermissionMode | undefined> => {
     patchRequest(id, request, { state: "sending" });

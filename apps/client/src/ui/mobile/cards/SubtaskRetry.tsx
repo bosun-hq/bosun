@@ -10,6 +10,7 @@ import { imeComposing } from "../../ime";
 import { PillButton } from "../kit";
 import { Consequences, SheetFrame } from "../settings/parts";
 import { Caption, CardButton } from "./kit";
+import { SUBTASK_PROFILE_MEANING } from "../../../data/native-profiles";
 
 export function MobileSubtaskRetry(props: { store: Store; parent: () => ThreadId | null; subtask: () => SubtaskCardRef }) {
   const s = props.store;
@@ -91,7 +92,7 @@ export function MobileSubtaskRetrySheet(props: { store: Store }) {
             <If when={c().statement}>
               {(statement) => (
                 <View testID="subtask-retry-profile" class="gap-1.5">
-                  <Caption>DSH 执行配置意味着：</Caption>
+                  <Caption>{SUBTASK_PROFILE_MEANING}</Caption>
                   <Consequences lines={statement()} />
                 </View>
               )}

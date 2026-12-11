@@ -7,6 +7,7 @@ import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from 
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { switchProfile } from "../data/native-profiles";
+import { DEFAULT_RUNTIME } from "../data/runtime-registry";
 import type { ProfileId } from "@bosun/protocol";
 import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
@@ -394,7 +395,7 @@ export function Composer(props: {
   // The thread's model, effort, next-turn settings and whether its runtime can be switched come from the rules the phone's composer shares
   // (`threadPicker`, one gate for both hosts); the switch itself is the store's `switchRuntime`.
   const picker = () => threadPicker({
-    machine: machine(), location: location() ?? { runtime: "Claude Code" }, settings: s.threadSettings(),
+    machine: machine(), location: location() ?? { runtime: DEFAULT_RUNTIME }, settings: s.threadSettings(),
     running: s.generating(), canChange: s.canChangeSettings(), canSwitchRuntime: s.canSwitchRuntime(), switchBusy: s.runtimeSwitchBusy(), switchPending: s.runtimeSwitchPending(),
     thread: s.summary()?.title ?? "这个线程",
     discoveryPending: s.discoveryPending(),

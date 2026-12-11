@@ -1,13 +1,8 @@
 import { runtimeLimitIsCurrent, type RuntimeLimitSummary, type RuntimeSummary } from "@bosun/identity";
-import type { Runtime } from "./types";
-
-export const runtimeNames: Record<RuntimeSummary["id"], Runtime> = {
-  claude: "Claude Code", codex: "Codex", dsh: "DSH", agy: "Antigravity",
-};
+import { EXPERIMENTAL_RUNTIMES, EXPERIMENTAL_TAG, runtimeById, runtimeNames } from "./runtime-registry";
 
 /** Runtimes offered as experimental: every place that names a runtime for a choice marks them. */
-export const EXPERIMENTAL_RUNTIMES: ReadonlySet<string> = new Set<Runtime>(["Antigravity"]);
-export const EXPERIMENTAL_TAG = "实验性";
+export { EXPERIMENTAL_RUNTIMES, EXPERIMENTAL_TAG, runtimeNames };
 /** A runtime label with its experimental tag where it has one ("Antigravity · 实验性"). */
 export const runtimeTitle = (label: string): string => EXPERIMENTAL_RUNTIMES.has(label) ? `${label} · ${EXPERIMENTAL_TAG}` : label;
 
@@ -30,7 +25,7 @@ export function runtimeHealth(runtime: RuntimeSummary): string {
 }
 
 export function runtimePrivacy(runtime: RuntimeSummary): string[] {
-  if (runtime.id !== "dsh") return [];
+  if (!runtimeById(runtime.id)?.settings.privacy) return [];
   const state = (enabled: boolean | undefined) => enabled === undefined ? "未知" : enabled ? "已启用" : "已关闭";
   return [
     `会话日志上传 · ${state(runtime.privacy?.sessionLogUpload)}`,
