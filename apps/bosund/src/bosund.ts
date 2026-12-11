@@ -2013,9 +2013,21 @@ export class Bosund {
       if (boot || evaluate(row, false, proof) !== "rebooted") continue;
       store.durable(() => {
         store.submissions.settle(row.run, "rebooted", this.now());
+        // A carried attempt whose thread is gone still ends, as unconfirmed.
+        if (row.purpose === "first_turn" && row.attempt) {
+          store.submissions.markDelivery(row.run, "unknown");
+          this.unconfirmedAttempt(row.attempt, row.run);
+        }
         store.submissions.close(row.run, this.now());
       });
     }
+  }
+
+  /** A carried first turn whose receiving process is proven gone ends `delivery_unconfirmed` or `cancelled` (§8.1). */
+  private unconfirmedAttempt(attempt: string, run: string): void {
+    const row = this.subtasks.journal.target(attempt);
+    if (row?.childThread && row.startClaim && this.subtasks.settleUnconfirmedFirstTurn(
+      { id: { task: row.task, attempt }, childThread: row.childThread, claim: row.startClaim }, run)) this.wakeTasks();
   }
 
   private async settleMissingChildWorktrees(): Promise<void> {
@@ -4020,20 +4032,21 @@ export class Bosund {
       if (!header || !Bun.deepEquals(header, { thread: spawn.parentThread, task: spawn.task, attempt: spawn.attempt, run: spawn.parentRun }) ||
           runtime!.info.mode !== start.mode || runtime!.info.cwd !== cwd) throw new CommandError("invalid");
       if (profilesEnforced() && !childRuntimeMatches(childHeader!, runtime!.info.runtime, spawn)) throw new CommandError("invalid");
-      const result = await runtime!.startTask(start.input, () => {
-        return this.identityReady && tasks.beginStart(token, start);
+      const result = await runtime!.startTask(start.input, (_run, _gen, first) => {
+        return this.identityReady && tasks.beginStart(token, start, first);
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
       }, "new", undefined, workspaceRequest ? {
         ...(spawn.exactStart && { prepare: () => this.workspaces.verifyInitial(start.childThread, { exact: true }) }),
-      } : undefined);
+      } : undefined, spawn.handoff !== undefined);
       if (result && "deferred" in result) {
         // The runtime session changed during preparation: the claim is released below and taken again.
         deferred = true;
       } else if (result && "refused" in result && result.gated) {
         // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
+        result.settle?.();
       } else if (result && "refused" in result) {
         const inventory = this.opts.discovery?.inventory.inventory().find(entry => entry.id === spawn.runtime);
         const startFailure = inventory?.installed === false ? "runtime_missing"
@@ -4042,6 +4055,7 @@ export class Bosund {
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_unavailable",
           // An exact start has no failed-start successor: it would not carry the requirement the user approved.
           ...(spawn.orchestrationVersion === 1 && !spawn.exactStart && startFailure && { startFailure }) });
+        result.settle?.();
       }
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
@@ -4084,8 +4098,11 @@ export class Bosund {
     const row = limit.attempt ? tasks.journal.target(limit.attempt) : null;
     if (!row?.startClaim || !row.runtimeGen || row.childThread !== thread || row.run !== run) return;
     const id = { task: row.task, attempt: row.attempt };
+    // A child that asked for a secret is never carried (§8.8); no run is active at a pause, so none appears later.
+    const secret = this.opts.store.items(thread, "secret_request").length > 0;
     if (tasks.runtimeState({ id, childThread: thread, claim: row.startClaim, run, runtimeGen: row.runtimeGen },
-      { ...id, state: "paused", reason: "usage_limit", limit })) this.wakeTasks();
+      { ...id, state: "paused", reason: "usage_limit",
+        limit: { ...limit, ...(secret && profilesEnforced() && { noCarry: "secret_request" as const }) } })) this.wakeTasks();
   }
 
   private observeChildRun(thread: string, run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void {
@@ -6194,6 +6211,12 @@ export class Bosund {
             released: () => this.wakeTasks(),
           },
           taskRecord: (body, gen) => this.observeChildRecord(info.thread, gen, body),
+          carried: {
+            pending: () => this.subtasks.pendingFirstTurn(info.thread),
+            accept: attempt => this.subtasks.journal.acceptIncoming(attempt),
+            refuse: (attempt, run) => { if (this.subtasks.refuseFirstTurn(attempt, run)) this.wakeTasks(); },
+            unconfirmed: (attempt, run) => this.unconfirmedAttempt(attempt, run),
+          },
           taskAnswered: (run, gen, request, item) => {
             const ref = this.childRun(info.thread, gen, run);
             if (ref && this.subtasks?.resolveQuestion(ref, request, item)) {

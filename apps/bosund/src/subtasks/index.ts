@@ -9,8 +9,8 @@ import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest
   type RetryAction, type RetryActionV2, type TaskRetry, type TaskRetryCommand,
   isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId,
   type TaskAbandoned, type TaskGiveUp, type TaskRetirement, type TaskReassign, type HandoffPreview, parseAnyRetryAction,
-  reassignAction } from "@bosun/protocol";
-import { askedForSecret, belongsToAttempt, boundarySnapshot, buildExcerpt, headSnapshot, type CarryRead,
+  reassignAction, parseTaskHandoff } from "@bosun/protocol";
+import { askedForSecret, belongsToAttempt, boundarySnapshot, buildExcerpt, headSnapshot, selectCarried, type CarryRead,
   type CarrySource } from "./carry.ts";
 import { RefError } from "../refs/index.ts";
 import { parseTaskReferences } from "../refs/task-references.ts";
@@ -25,6 +25,7 @@ import { admitTarget, exactStartTarget, modeAtMost, modelPublished, resolveActio
 import {
   type ActiveState,
   type AttemptId,
+  type CarriedSelection,
   type ChildAnswer,
   type ChildLaunch,
   type ChildRun,
@@ -212,6 +213,14 @@ export type Admit =
   | { state: "accepted"; cap: BosunMode }
   | { state: "pending_policy" }
   | { state: "not_started"; reason: string };
+
+/** What the host knows at the claim of a first turn: its run, the machine's boot and the runtime's budget. */
+export interface FirstTurn {
+  run: string;
+  boot: string | null;
+  /** Whether this block, with that many entries dropped, is within the runtime's budget and its record fits. */
+  fits(delivered: string, dropped: number, entries: number): boolean;
+}
 
 export interface StartChild extends ChildLaunch {
   spawn: Spawn;
@@ -2346,9 +2355,19 @@ export class Subtasks {
       this.recordTarget(next, { ...idOf(next), state: "not_started", reason: "expired" });
       return accepted();
     }
+    const carried = Object.hasOwn(spawn, "handoff");
+    // Carried context belongs to the actions on paused work, which exist only under profile enforcement.
+    if (carried && !this.profiles) {
+      this.recordTarget(next, { ...idOf(next), state: "not_started", reason: "unsupported_target" });
+      return accepted();
+    }
     try {
       if ("reason" in read) throw new ProtocolError(read.reason, "unsupported orchestration version or profile");
       parseTaskSpawnOrchestration(spawn);
+      if (carried) {
+        if (spawn.exactStart) throw new ProtocolError("invalid_schema", "an exact start carries no context");
+        parseTaskHandoff(spawn.handoff, spawn.task, spawn.attempt);
+      }
       if (spawn.returns !== undefined) this.orchestration.validateSchema?.(spawn.returns);
     } catch (error) {
       const reason = error instanceof ProtocolError && error.code === "too_large" ? "too_large" : "invalid_schema";
@@ -2366,6 +2385,7 @@ export class Subtasks {
       return accepted();
     }
     this.journal.saveReferences(spawn.attempt, references);
+    if (carried) this.journal.putIncoming(spawn.attempt);
     if (this.admissionDecision(spawn, policy.rule) === "ask") {
       this.offerPolicy(next, policy, now);
       return accepted();
@@ -2537,8 +2557,11 @@ export class Subtasks {
       row.startClaim === launch.claim ? row : null;
   }
 
-  /** Persist the handoff fence immediately before initiating native start. A ticket is single use. */
-  beginStart(token: number, start: StartChild): boolean {
+  /**
+   * Persist the handoff fence immediately before initiating native start. A ticket is single use. A carried first turn
+   * also stores, in the same transaction, exactly what it submits and the row that proves what became of it.
+   */
+  beginStart(token: number, start: StartChild, first?: FirstTurn): boolean {
     if (this.orchestration.deletionFenced?.(start.childThread) ||
         this.orchestration.deletionFenced?.(start.spawn.parentThread)) return false;
     const starts = this.session?.starts;
@@ -2563,7 +2586,39 @@ export class Subtasks {
         return false;
       }
       row.startHandoff = true;
+      if (row.spawn.handoff) {
+        if (!first?.boot) {
+          this.recordTarget(row, { ...idOf(row), state: "not_started", reason: "runtime_unavailable" });
+          return false;
+        }
+        const { fromAttempt, excerpt, text } = row.spawn.handoff;
+        row.firstTurnRun = first.run;
+        this.journal.putIncoming(row.attempt);
+        this.journal.claimIncoming(row.attempt, { claim: start.claim, run: first.run, fromAttempt, excerpt,
+          ...selectCarried(text, first.fits) });
+        this.journal.runtimeSubmissions.insert({ run: first.run, thread: start.childThread, attempt: row.attempt,
+          purpose: "first_turn", runtime: row.spawn.runtime, boot: first.boot, createdAt: this.now() });
+      }
       this.journal.putTarget(row);
+      return true;
+    });
+  }
+
+  /** The carried first turn of `thread` whose acceptance is not yet recorded. */
+  pendingFirstTurn(thread: string): (CarriedSelection & { attempt: string }) | null {
+    const row = this.journal.targets().find(row => row.childThread === thread && row.firstTurnRun !== undefined);
+    const incoming = row && this.journal.incoming(row.attempt);
+    return incoming && !incoming.accepted && incoming.selection ? { ...incoming.selection, attempt: row.attempt } : null;
+  }
+
+  /** The runtime was proven never to have run the carried first turn. */
+  refuseFirstTurn(attempt: string, run: string): boolean {
+    return this.journal.atomic(() => {
+      const row = this.journal.target(attempt);
+      if (!row || row.firstTurnRun !== run || row.state !== "accepted" || row.run) return false;
+      this.recordTarget(row, row.cancellingAt !== undefined ? { ...idOf(row), state: "cancelled" }
+        : { ...idOf(row), state: "not_started", reason: "runtime_unavailable" });
+      this.journal.runtimeSubmissions.close(run, this.now());
       return true;
     });
   }
@@ -2735,6 +2790,9 @@ export class Subtasks {
         return this.terminalResources(row, { followupsClosed: true });
       }
       if (isTerminal(row.state)) return false;
+      // While a carried first turn may still be taken, only its own settlement ends the attempt.
+      if (row.firstTurnRun !== undefined && row.state === "accepted" &&
+          this.journal.runtimeSubmissions.get(row.firstTurnRun)?.closedAt === null) return false;
       let ack: TaskAck;
       if (canTransition(row.state, "failed")) {
         ack = {
@@ -2826,6 +2884,11 @@ export class Subtasks {
   }
 
   private recordTarget(row: TargetAttempt, ack: TaskAck): void {
+    // A first turn proven never run has nothing left to wait for.
+    if (row.firstTurnRun !== undefined && TERMINAL.has(ack.state) &&
+        this.journal.runtimeSubmissions.get(row.firstTurnRun)?.settled === "refused") {
+      this.journal.runtimeSubmissions.close(row.firstTurnRun, this.now());
+    }
     const withRun = isActive(ack.state) && row.run ? { ...ack, run: row.run } : ack;
     const outcome = typeof withRun.result === "string" && withRun.resultFormat !== "json"
       ? { ...withRun, result: limitResult(withRun.result) } : withRun;
