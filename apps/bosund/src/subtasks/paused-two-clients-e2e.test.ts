@@ -389,3 +389,57 @@ for (const fenced of ["parent", "child"] as const) {
     }
   });
 }
+
+// The task pump repeats an unconfirmed entry until the relay answers, so the count within one session is not fixed.
+test("a reconnect resends nothing for a waiting reservation, and later only the same sealed bytes under its id", async () => {
+  const { body, call } = await paused();
+  await t.stopTarget();
+  const bosund = t.parent.bosund as unknown as {
+    sendMailbox(text: string): boolean;
+    taskGrants: { markQueued(id: string): void };
+  };
+  const send = bosund.sendMailbox.bind(bosund);
+  const sent: string[] = [];
+  bosund.sendMailbox = text => {
+    sent.push(text);
+    return send(text);
+  };
+  // The relay's `queued` for the replacement is lost, and nothing else marks it.
+  const markQueued = bosund.taskGrants.markQueued.bind(bosund.taskGrants);
+  const spawnCommand = () => next()?.spawnCommand;
+  bosund.taskGrants.markQueued = id => { if (id !== spawnCommand()) markQueued(id); };
+  const outbox = () => t.parent.store.log.db.query<{ id: string; envelope: string; queued: number }, [string]>(
+    "SELECT id, envelope, queued FROM ref_task_outbox WHERE attempt = ?").all(replacement());
+  const toDestination = () => sent.filter(text => {
+    const envelope = JSON.parse(text) as { to?: string; from?: string };
+    return envelope.to === t.fx.machine.device && envelope.from === t.fx.machine.device;
+  });
+  const synced = () => t.fx.logs.filter(line => line.startsWith("device list synced")).length;
+  const reconnect = async () => {
+    const before = synced();
+    sent.length = 0;
+    await t.fx.restartRelay();
+    await until(() => synced() > before, 15_000, "reconnected");
+    await Bun.sleep(500);
+  };
+
+  expect(await call(body())).toMatchObject({ outcome: "accepted" });
+  expect(outbox()).toEqual([]);
+  await reconnect();
+  expect(outbox()).toEqual([]);
+  expect(toDestination()).toEqual([]);
+
+  await t.startTargetAgain();
+  await until(() => next()?.state === "done", 20_000, "replacement done");
+  const [entry, ...others] = outbox();
+  expect(others).toEqual([]);
+  expect(entry).toMatchObject({ id: next()!.spawnCommand, queued: 0 });
+  for (let session = 0; session < 2; session++) {
+    await reconnect();
+    const resent = () => toDestination().filter(text => (JSON.parse(text) as { id: string }).id === entry!.id);
+    await until(() => resent().length > 0, 15_000, `resend in session ${session}`);
+    expect(new Set(resent())).toEqual(new Set([entry!.envelope]));
+    expect(outbox()).toEqual([entry!]);
+  }
+  expect(t.parentStarts.filter(input => input.message.text === "hit limit")).toHaveLength(1);
+});
