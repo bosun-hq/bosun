@@ -84,8 +84,8 @@ test("a requested mode is the current one until the thread reports it, and widen
 });
 
 test("the presence line is machine and project; an unknown machine is 另一台机器, never its id, and counts as offline", () => {
-  expect(presence({ name: "Mac mini", online: true }, "mac-mini", "pay-gateway")).toEqual({ text: "Mac mini · pay-gateway", machine: "Mac mini", project: "pay-gateway", online: true });
-  expect(presence(null, "ghost", "")).toEqual({ text: "另一台机器", machine: "另一台机器", project: "", online: false });
+  expect(presence({ name: "Mac mini", online: true }, "mac-mini", "pay-gateway")).toEqual({ text: "Mac mini · pay-gateway", machine: "Mac mini", project: "pay-gateway", workspace: "", online: true });
+  expect(presence(null, "ghost", "")).toEqual({ text: "另一台机器", machine: "另一台机器", project: "", workspace: "", online: false });
 });
 
 test("the banner says what is not as the dot suggests, and nothing while all is well", () => {
