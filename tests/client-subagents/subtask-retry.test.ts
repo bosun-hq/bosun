@@ -330,17 +330,17 @@ describe("a retry in a new worktree", () => {
     ...(cleanupBlockers && { cleanupBlockers }),
   });
 
-  test("an offer signs the digest of exactly the published action, base included", () => {
-    const published = {
+  test("an offer validates on its card and signs vector W1's digest, base included", () => {
+    const published: RetryAction = {
       v: 1, orchestrationVersion: 1, thread: "thr_parent01", task: "tsk_0005", from: "tsk_0005.a1", target: "dev_machineA",
       project: "prj_web", runtime: "claude", model: "default", modelSource: "default", workspace: "worktree", base: BASE,
-      returns: null, text: "DPl8qRmpjuqvmQqergYerDdQolwrBhOH6hfqg5PZ29E", attachments: [], refs: [], dependencies: [], peers: [],
-      includeResults: false,
+      returns: null, text: commandDigest(TEXT), attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
     };
-    expect(commandDigest(published)).toBe("Kbe8Hzvw_hav1cmhTDS28MkxI_uGT5EALT1Ji75pZ9c");
-    const offered = subtaskRetryOf(worktreeCard(), PARENT)!;
-    expect(offered.digest).toBe(commandDigest(action({ workspace: "worktree", base: BASE })));
-    expect(offered.digest).not.toBe(commandDigest(action()));
+    const offered = subtaskRetryOf(card({ used: 0, limit: 3, mode: "auto_edit", action: published }, { isolation: "worktree",
+      task: "tsk_0005", attempt: "tsk_0005.a1", target: { machine: "dev_machineA", runtime: "claude", project: "prj_web" } }),
+    "thr_parent01")!;
+    expect(offered.digest).toBe("Kbe8Hzvw_hav1cmhTDS28MkxI_uGT5EALT1Ji75pZ9c");
+    expect(taskRetryBody("thr_parent01", "tsk_0005", "tsk_0005.a1", offered.digest, offered.mode).action).toBe(offered.digest);
   });
 
   test("says where it starts, what keeps it from starting and what the checks cannot see, naming an object, not a commit", () => {

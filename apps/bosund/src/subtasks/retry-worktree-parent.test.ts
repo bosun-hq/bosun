@@ -12,6 +12,7 @@ import { commandDigest, resultCommandId, retryActionDigest, type CommandEnvelope
 import { SqliteEventLog } from "../eventlog.ts";
 import { ownedTransaction, presentFences } from "../local-fences.ts";
 import { setProfileEnforcement, NATIVE_PROFILE_ENFORCEMENT } from "../profiles.ts";
+import { watchFenceBoundary } from "../testing/fence-boundary.ts";
 import { setTestBuild, tableFence } from "../testing/local-fences.ts";
 import { profileSpawnDigest as profileDigest, type ParentAttempt, type SealedSpawn, type Spawn, SubtaskJournal, Subtasks,
   type TaskAck, type UserRetryHost } from "./index.ts";
@@ -27,6 +28,8 @@ const delegation = { runtimeGen: "parent_generation", deliveryRun: "run_parent",
   includeResults: false, callerMode: "full_access" } as const;
 const providerError = { class: "provider_error", retryable: false, message: "synthetic failure" } as const;
 const held = ["retry_exact_base"];
+
+watchFenceBoundary();
 
 let dir: string;
 let open: Database[] = [];
@@ -507,6 +510,27 @@ describe("a failed start of an exact attempt", () => {
     expect(latest(f)).toMatchObject({ state: "cancelling", activeState: "running" });
     expect(f.ack(next, "not_started", failed)).toBe(true);
     expect(latest(f).state).toBe("not_started");
+  });
+
+  test("changes nothing on a stalled row, by the ordinary transitions", () => {
+    const f = fixture();
+    const next = retried(f);
+    f.ack(next, "accepted");
+    f.ack(next, "running", { run: "run_next" });
+    f.clock.at += 5 * 60_000;
+    f.p.tick();
+    expect(latest(f).state).toBe("stalled");
+    const before = latest(f);
+    expect(f.ack(next, "not_started", failed)).toBe(false);
+    expect(latest(f)).toEqual(before);
+  });
+
+  test("a profiled shared retry, sent as version 2, keeps its failed-start successor", () => {
+    const f = fixture();
+    const next = retried(f, { runtime: "dsh", profile: PROFILE, mode: "approval_required", workspace: "shared",
+      base: undefined });
+    expect(f.ack(next, "not_started", failed)).toBe(true);
+    expect(latest(f)).toMatchObject({ attempt: "tsk_1.a3", breaker: { failedStarts: 1 }, profile: PROFILE });
   });
 
   test("an ordinary attempt keeps its successors after one and two failures and opens on the third", () => {

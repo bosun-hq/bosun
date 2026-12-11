@@ -8,9 +8,12 @@ import { LOCAL_STATE_VERSION, SqliteEventLog } from "../eventlog.ts";
 import { LOCAL_FENCES, presentFences } from "../local-fences.ts";
 import { setProfileEnforcement } from "../profile-enforcement.ts";
 import { DaemonStore } from "../store.ts";
+import { watchFenceBoundary } from "../testing/fence-boundary.ts";
 import { setTestBuild } from "../testing/local-fences.ts";
 import { type ParentAttempt, type Spawn, SubtaskJournal, type TargetAttempt, type UserRetrySnapshot } from "./journal.ts";
 import { RETRY_EXACT_BASE, RETRY_FENCE_PARENT, RETRY_FENCE_TARGET } from "./retry-fence.ts";
+
+watchFenceBoundary();
 
 let dir: string;
 let path: string;

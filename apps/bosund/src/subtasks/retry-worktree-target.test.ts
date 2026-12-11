@@ -9,6 +9,7 @@ import { b64u, commandDigest } from "@bosun/protocol";
 import { SqliteEventLog } from "../eventlog.ts";
 import { presentFences } from "../local-fences.ts";
 import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "../profiles.ts";
+import { watchFenceBoundary } from "../testing/fence-boundary.ts";
 import { SubtaskJournal, Subtasks, type Effect, type TaskAck } from "./index.ts";
 
 const PROFILE = "dsh_native_default" as const;
@@ -17,6 +18,16 @@ const child = { role: "machine", device: "dev_child" } as const;
 const client = { role: "client", device: "dev_client" } as const;
 const DAY = 24 * 60 * 60 * 1_000;
 const BASE = "0123456789abcdef0123456789abcdef01234567";
+
+watchFenceBoundary();
+
+const PRE_FEATURE_SOURCE = process.env.BOSUN_PRE_FEATURE_SOURCE;
+async function olderRelease(): Promise<typeof current> {
+  const load = (file: string) => import(join(PRE_FEATURE_SOURCE!, "apps/bosund/src", file));
+  return { SqliteEventLog: (await load("eventlog.ts")).SqliteEventLog,
+    SubtaskJournal: (await load("subtasks/journal.ts")).SubtaskJournal,
+    Subtasks: (await load("subtasks/index.ts")).Subtasks };
+}
 
 const clock = { at: 1 };
 const policyContext = {
@@ -42,10 +53,12 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function coordinator(name = "target") {
-  const { db } = new SqliteEventLog(join(dir, name + ".db"));
+const current = { SqliteEventLog, SubtaskJournal, Subtasks };
+
+function coordinator(name = "target", release = current) {
+  const { db } = new release.SqliteEventLog(join(dir, name + ".db"));
   open.push(db);
-  const tasks = new Subtasks(child.device, new SubtaskJournal(db), () => clock.at, policyContext);
+  const tasks = new release.Subtasks(child.device, new release.SubtaskJournal(db), () => clock.at, policyContext);
   // The default rule asks about every spawn; these tests accept unless they set another rule.
   policy(tasks, { maxMode: "auto" });
   return Object.assign(tasks, { fences: () => presentFences(db).map(row => row.name) });
@@ -179,16 +192,22 @@ describe("a profiled exact spawn", () => {
   }
 });
 
-// A build with the profile switch off reads a version-3 body as `4168ac8` does: the legacy mode list at outer
-// validation, then `invalid_schema` from the orchestration parser.
-describe("a target that does not accept version 3", () => {
-  const old = () => { setProfileEnforcement(false); return coordinator("old"); };
+// The older target is this checkout with the profile switch off, which reads a version-3 body as `4168ac8` does: the
+// legacy mode list at outer validation, then `invalid_schema` from the orchestration parser. With
+// BOSUN_PRE_FEATURE_SOURCE=/path/to/that/checkout (dependencies installed) the same rows also run on that release's code.
+const olderTargets: [string, () => Promise<Subtasks>][] = [
+  ["simulated", async () => { setProfileEnforcement(false); return coordinator("old"); }],
+  ...(PRE_FEATURE_SOURCE ? [["the older release's own code",
+    async () => coordinator("old", await olderRelease())] as [string, () => Promise<Subtasks>]] : []),
+];
+
+for (const [build, old] of olderTargets) describe(`a target that does not accept version 3 (${build})`, () => {
   const modes = ["approval_required", "auto_edit"] as const;
   const rejectedInvalid = { outcome: "rejected", reason: "invalid" };
 
-  test("a first admission is acknowledged invalid_schema, or rejected invalid in a mode it does not parse", () => {
+  test("a first admission is acknowledged invalid_schema, or rejected invalid in a mode it does not parse", async () => {
     for (const mode of modes) {
-      const target = old();
+      const target = await old();
       const task = `tsk_first_${mode}`;
       const answer = result(deliver(target, wire(task, { mode })));
       if (mode === "approval_required") {
@@ -201,10 +220,10 @@ describe("a target that does not accept version 3", () => {
     }
   });
 
-  test("an expired spawn is acknowledged expired, or rejected invalid", () => {
+  test("an expired spawn is acknowledged expired, or rejected invalid", async () => {
     clock.at = 2 * DAY;
     for (const mode of modes) {
-      const target = old();
+      const target = await old();
       const task = `tsk_expired_${mode}`;
       const answer = result(deliver(target, wire(task, { mode })));
       if (mode === "approval_required") {
@@ -213,9 +232,9 @@ describe("a target that does not accept version 3", () => {
     }
   });
 
-  test("a cancelled attempt gets a cancelled acknowledgement and rejected cancelled, or rejected invalid", () => {
+  test("a cancelled attempt gets a cancelled acknowledgement and rejected cancelled, or rejected invalid", async () => {
     for (const mode of modes) {
-      const target = old();
+      const target = await old();
       const task = `tsk_gone_${mode}`;
       const attempt = `${task}.a2`;
       target.receiveCommand(parent, `cmd_cancel_${mode}`, { op: "task_cancel", task, attempt, reason: "cancelled" });
@@ -232,8 +251,8 @@ describe("a target that does not accept version 3", () => {
     }
   });
 
-  test("a stored attempt answers its saved outcome, or rejected invalid with the row left as it is", () => {
-    const target = old();
+  test("a stored attempt answers its saved outcome, or rejected invalid with the row left as it is", async () => {
+    const target = await old();
     const body = wire("tsk_stored");
     deliver(target, body);
     const row = structuredClone(target.journal.target("tsk_stored.a2"));
@@ -244,6 +263,19 @@ describe("a target that does not accept version 3", () => {
     expect(target.journal.target("tsk_stored.a2")).toEqual(row);
     expect(acks(target)).toHaveLength(before);
   });
+});
+
+
+// Only a release that enforces profiles and has no version 3 shows this, and a simulation cannot be both.
+test.skipIf(!PRE_FEATURE_SOURCE)("a profile-enforcing release without version 3 acknowledges a profiled exact spawn invalid_schema", async () => {
+  const target = coordinator("old", await olderRelease());
+  policy(target, { maxMode: "auto", profiles: [PROFILE] });
+  deliver(target, wire("tsk_dsh", { runtime: "dsh", profile: PROFILE }));
+  expect(acks(target)).toEqual([{ task: "tsk_dsh", attempt: "tsk_dsh.a2", state: "not_started", reason: "invalid_schema" }]);
+  expect(target.journal.target("tsk_dsh.a2")!.profile).toBeUndefined();
+  const token = target.connect();
+  target.mailboxEnd(token);
+  expect(target.claimStart(token)).toBeNull();
 });
 
 describe("the target fence", () => {

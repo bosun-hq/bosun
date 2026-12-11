@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseTaskRetry, ProtocolError, WORKSPACE_ITEM } from "@bosun/protocol";
+import { parseTaskRetry, ProtocolError, resultCommandId, WORKSPACE_ITEM } from "@bosun/protocol";
 import type { Bosund } from "../bosund.ts";
 import { CommandError } from "../commands.ts";
 import { presentFences } from "../local-fences.ts";
@@ -12,12 +12,15 @@ import type { InitialObservation, Workspaces } from "../projects/workspaces.ts";
 import { StaticProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
 import { fixture, TestClient, until, type Fixture } from "../testing/e2e.ts";
+import { watchFenceBoundary } from "../testing/fence-boundary.ts";
 import {
   childTurn, decodeReply, fixtureGit, fixtureRepo, providerFailure, retryBody, scriptedAdapters, spawnWorktreeChild, taskCard, worktreeTasks,
   type ScriptedAdapters, type Turn,
 } from "../testing/worktree-tasks.ts";
 import { ThreadRuntime } from "../thread.ts";
 import type { TaskTarget } from "./tools.ts";
+
+watchFenceBoundary();
 
 test("an ordinary spawn with an uppercase full base starts at that commit and offers no retry", async () => {
   const f = await fixture({ signedRelay: true });
@@ -149,6 +152,7 @@ describe("the final check, after the runtime session is prepared", () => {
     }, "conflict"],
     ["a registration rewritten", async cwd => { writeFileSync(join(cwd, ".git"), `gitdir: ${join(cwd, "elsewhere")}\n`); }, "conflict"],
     ["a hidden index entry", async cwd => { await fixtureGit(cwd, "update-index", "--skip-worktree", "--", "tracked.txt"); }, "unavailable"],
+    ["a deleted tree", async cwd => { rmSync(cwd, { recursive: true, force: true }); }, "conflict"],
   ];
   for (const [name, change, reason] of cases) {
     test(`${name} ends the attempt not_started with ${reason}, before any handoff`, async () => {
@@ -160,10 +164,10 @@ describe("the final check, after the runtime session is prepared", () => {
         expect(prepared).not.toBe("");
         const target = nextChild(daemon, old.task);
         expect(target).toMatchObject({ state: "not_started", startHandoff: false, outcome: { reason } });
-        expect(card.data.reason ?? target.outcome!.reason).toBe(reason);
+        expect(card.data).toMatchObject({ reason, isolation: "worktree" });
         expect(adapters.turns.get(target.childThread!)).toBeUndefined();
-        // The tree is left in place, and the retry stays spent.
-        expect(existsSync(prepared)).toBe(true);
+        // The tree is left as it is, and the retry stays spent.
+        expect(existsSync(prepared)).toBe(name !== "a deleted tree");
         expect(daemon.bosund.subtasks.journal.userRetriesUsed(old.task)).toBe(1);
         await until(() => presentFences(daemon.store.log.db).length === 0, 3_000, "fence released");
       });
@@ -206,6 +210,12 @@ describe("the handoff of an exact attempt", () => {
   }, 40_000);
 
   const deferrals: [string, (daemon: Daemon, thread: string) => () => void][] = [
+    ["a run already active", (daemon, thread) => {
+      const adapter = internal(daemon.bosund).threads.get(thread)!.currentAdapter!;
+      const active = Object.getOwnPropertyDescriptor(adapter, "activeRunId")!;
+      Object.defineProperty(adapter, "activeRunId", { configurable: true, get: () => "run_other" });
+      return () => { Object.defineProperty(adapter, "activeRunId", active); };
+    }],
     ["a session replacement", (daemon, thread) => {
       daemon.store.atomic(() => daemon.store.setSessionReplacement(thread, { native: "native" } as never));
       return () => daemon.store.atomic(() => daemon.store.setSessionReplacement(thread, null));
@@ -325,7 +335,141 @@ describe("the handoff of an exact attempt", () => {
   }, 40_000);
 });
 
+describe("the parent of a retry", () => {
+  test("a failure while applying spends nothing and holds no name, and the same command replays that answer", async () => {
+    await scenario(async (f, adapters, daemon) => {
+      const old = await failedChild(f, adapters, daemon);
+      const db = daemon.store.log.db;
+      db.run(`CREATE TRIGGER fail_retry BEFORE INSERT ON subtask_user_retry BEGIN SELECT RAISE(ABORT, 'synthetic'); END`);
+      const body = retryBody(old.failed);
+      const refused = await f.client.call(body);
+      expect(refused).toMatchObject({ outcome: "rejected", reason: "internal_error" });
+      expect(daemon.bosund.subtasks.journal.userRetriesUsed(old.task)).toBe(0);
+      expect(presentFences(db)).toEqual([]);
+      db.run("DROP TRIGGER fail_retry");
+      await f.client.command(body, { id: refused.id });
+      await Bun.sleep(200);
+      expect(daemon.bosund.subtasks.parent(old.task)).toMatchObject({ attempt: old.attempt, state: "failed" });
+      // A new command is a new decision. Sending it twice starts one attempt.
+      const accepted = await f.client.call(body);
+      expect(accepted).toMatchObject({ outcome: "accepted" });
+      await f.client.command(body, { id: accepted.id });
+      await childTurn(adapters, await taskCard(f, daemon.thread, old.task,
+        card => card.data.attempt === `${old.task}.a2` && card.data.state === "running", "retried child"));
+      await Bun.sleep(200);
+      expect(daemon.bosund.subtasks.journal.userRetriesUsed(old.task)).toBe(1);
+      expect(daemon.bosund.subtasks.journal.targets()).toHaveLength(2);
+    });
+  }, 40_000);
+
+  test("a queued retry keeps its approval across a daemon restart and is sealed as version 3 when a slot frees", async () => {
+    await scenario(async (f, adapters, daemon) => {
+      const old = await failedChild(f, adapters, daemon);
+      const busy = await spawnWorktreeChild(f, daemon.parentTurn, { isolation: "worktree" }, 2);
+      await childTurn(adapters, await taskCard(f, daemon.thread, busy.task, card => card.data.state === "running", "busy child"));
+      expect(await f.client.call(retryBody(old.failed))).toMatchObject({ outcome: "accepted" });
+      expect(daemon.bosund.subtasks.parent(old.task)).toMatchObject({ attempt: `${old.task}.a2`, state: "queued" });
+      const approved = structuredClone(daemon.bosund.subtasks.journal.userRetry(`${old.task}.a2`)!);
+      expect(presentFences(daemon.store.log.db).map(entry => entry.name)).toEqual(["retry_exact_base"]);
+
+      await daemon.bosund.stop();
+      daemon.store.close();
+      const restarted = await daemon.start();
+      expect(presentFences(restarted.store.log.db).map(entry => entry.name)).toEqual(["retry_exact_base"]);
+      expect(restarted.bosund.subtasks.journal.userRetry(`${old.task}.a2`)).toEqual(approved);
+      expect(await f.client.call({ op: "task_cancel", thread: daemon.thread, task: busy.task, attempt: busy.attempt,
+        origin: "user" })).toMatchObject({ outcome: "accepted" });
+      // The interrupted child cannot confirm its stop here, so the slot is freed by what its target records.
+      await until(() => restarted.bosund.subtasks.journal.target(busy.attempt)!.cancellingAt !== undefined, 5_000, "cancel");
+      restarted.bosund.subtasks.loseWorkspace({ task: busy.task, attempt: busy.attempt },
+        restarted.bosund.subtasks.journal.target(busy.attempt)!.childThread!);
+      internal(restarted.bosund).wakeTasks();
+      await until(() => restarted.bosund.subtasks.journal.target(`${old.task}.a2`)?.startHandoff === true, 15_000, "dispatched");
+      expect(restarted.bosund.subtasks.journal.target(`${old.task}.a2`)).toMatchObject({ exactStart: true });
+      expect(restarted.bosund.subtasks.parent(old.task)!.state).not.toBe("queued");
+      expect(restarted.bosund.subtasks.journal.userRetriesUsed(old.task)).toBe(1);
+      expect(presentFences(restarted.store.log.db)).toEqual([]);
+    }, { maxActiveChildren: 1 });
+  }, 60_000);
+
+  test("the card is withdrawn and offered again as the target's flags change", async () => {
+    await scenario(async (f, adapters, daemon) => {
+      const old = await failedChild(f, adapters, daemon);
+      const offered = () => f.client.latest(daemon.thread, record => record.item === old.task)!.data.retry !== undefined;
+      const publish = () => (daemon.bosund as unknown as { publishInventory(): void }).publishInventory();
+      delete daemon.target.worktreeBaseExact;
+      publish();
+      await until(() => !offered(), 5_000, "offer withdrawn");
+      daemon.target.worktreeBaseExact = true;
+      publish();
+      await until(offered, 5_000, "offer back");
+    });
+  }, 40_000);
+
+  test("a target that rejects the sealed version-3 spawn ends the attempt unsupported_target", async () => {
+    const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+    const adapters = scriptedAdapters();
+    const target = new TestClient(f.peer, () => f.relay.port!, f.machine, f.client.list, true);
+    try {
+      const repo = join(f.dir, "repo");
+      await fixtureRepo(repo);
+      const peer: TaskTarget = {
+        device: f.peer.device, name: "Target", online: true, lastSeen: null, policy: "accept", taskOrchestrationV1: true,
+        worktreeWorkspace: true, worktreeBaseExact: true,
+        runtimes: [{ id: "claude", models: ["test/model"], loggedIn: true, limited: false }],
+        projects: [{ id: "prj_child", name: "Child" }], defaultModels: { claude: "test/model" },
+      };
+      const daemon = await f.bosund({ openAdapter: adapters.openAdapter, projects: new StaticProjectRegistry([
+        { id: f.project.id, path: repo }]), taskMcp: { cap: () => "full_access", targets: () => [peer] } });
+      await target.connect();
+      const thread = await f.createThread("claude", { mode: "full_access" });
+      expect(await f.client.call({ op: "send", thread, text: "Delegate", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+      await until(() => (adapters.turns.get(thread)?.length ?? 0) === 1, 3_000, "parent turn");
+      const { task, attempt } = decodeReply(await adapters.turns.get(thread)![0]!.taskMcp!.call("spawn_task", {
+        target: f.peer.device, project: "prj_child", runtime: "claude", text: "Remote synthetic task", isolation: "worktree" },
+      1, new AbortController().signal)) as { task: string; attempt: string };
+      for (const ack of [{ state: "accepted" }, { state: "running", run: "run_child" },
+        { state: "failed", failure: providerFailure }]) {
+        expect(await target.call({ op: "task_ack", task, attempt, ...ack })).toMatchObject({ outcome: "accepted" });
+      }
+      const failed = await taskCard(f, thread, task, card => card.data.state === "failed" && !!card.data.retry, "retry card");
+      expect(await f.client.call(retryBody(failed))).toMatchObject({ outcome: "accepted" });
+      const sealed = daemon.bosund.subtasks.parent(task)!;
+      const replyTo = sealed.spawnCommand;
+      await target.command({ op: "command_result", replyTo, outcome: "rejected", reason: "invalid", at: Date.now() },
+        { id: resultCommandId({ from: f.machine.device, to: f.peer.device, id: replyTo }) });
+      const card = await taskCard(f, thread, task,
+        card => card.data.attempt === `${task}.a2` && card.data.state === "not_started", "rejected attempt");
+      expect(card.data).toMatchObject({ reason: "unsupported_target", isolation: "worktree" });
+      expect(daemon.bosund.subtasks.journal.userRetriesUsed(task)).toBe(1);
+      expect(daemon.store.log.db.query("SELECT state FROM ref_task_attempts WHERE task = ?").get(task))
+        .toEqual({ state: "not_started" });
+    } finally {
+      target.disconnect();
+      await f.cleanup();
+    }
+  }, 60_000);
+});
+
 describe("a start that the runtime refuses", () => {
+  for (const [name, entry] of [["not installed", { installed: false }], ["signed out", { installed: true, login: "logged_out" }]] as const) {
+    test(`with the runtime ${name} names no failed start for an exact attempt`, async () => {
+      await scenario(async (f, adapters, daemon) => {
+        const old = await failedChild(f, adapters, daemon);
+        const options = (daemon.bosund as unknown as { opts: { discovery?: unknown } }).opts;
+        options.discovery = { inventory: { inventory: () => [{ id: "claude", ...entry }] } };
+        adapters.hooks.refuse = () => "provider_error";
+        try {
+          await retryTo(f, daemon, old, "not_started");
+        } finally {
+          delete options.discovery;
+        }
+        expect(nextChild(daemon, old.task).outcome).toEqual({ task: old.task, attempt: `${old.task}.a2`, state: "not_started",
+          reason: "runtime_unavailable" });
+      });
+    }, 40_000);
+  }
+
   test("is not_started runtime_unavailable with no startFailure, and the retry stays spent", async () => {
     await scenario(async (f, adapters, daemon) => {
       const old = await failedChild(f, adapters, daemon);
@@ -423,6 +567,32 @@ describe("recovery of a target daemon", () => {
       });
     }, 60_000);
   }
+
+  test("a crash between the handoff and the runtime start is never launched again", async () => {
+    await scenario(async (f, adapters, daemon) => {
+      const { old, child } = await crashAt(f, adapters, daemon, "handed off");
+      const after = await restart(daemon);
+      await Bun.sleep(2_500);
+      expect(nextChild(after, old.task)).toMatchObject({ state: "accepted", startHandoff: true });
+      expect(adapters.turns.get(child)).toBeUndefined();
+    });
+  }, 60_000);
+
+  test("a running attempt resumes after a restart without a new check of its tree", async () => {
+    await scenario(async (f, adapters, daemon) => {
+      const old = await failedChild(f, adapters, daemon);
+      const next = await retryTo(f, daemon, old, "running");
+      const child = next.data.childThread as string;
+      await childTurn(adapters, next);
+      // The runtime may move HEAD once it runs.
+      await fixtureGit(row(daemon.store, child)!.path, "commit", "--allow-empty", "-qm", "Runtime work");
+      const after = await restart(daemon);
+      await Bun.sleep(1_500);
+      const target = nextChild(after, old.task);
+      expect(target.outcome?.reason).not.toBe("conflict");
+      expect(target.state).not.toBe("not_started");
+    });
+  }, 60_000);
 
   test("a tree changed after its registration was recorded ends the next launch in conflict", async () => {
     await scenario(async (f, adapters, daemon) => {

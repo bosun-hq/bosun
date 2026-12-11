@@ -153,6 +153,30 @@ for (const format of ["sha1", "sha256"] as const) {
       }, 30_000);
     }
 
+    test("a crash before the tree was added is conflict over a leftover directory or a moved branch", async () => {
+      for (const leave of [
+        async (f: { path: string }) => { mkdirSync(f.path, { recursive: true }); writeFileSync(join(f.path, "left"), "over"); },
+        async (f: { checkout: string }) => { await git(f.checkout, "branch", `bosun/${thread}`, await otherCommit(f.checkout)); },
+      ]) {
+        await fixture(format, async f => {
+          mkdirSync(dirname(f.path), { mode: 0o700, recursive: true });
+          f.save({ provisionStarted: true });
+          await leave(f);
+          expect(await code(f.workspaces.provision(thread, exact))).toBe("conflict");
+          expect(f.row().gitDir).toBeUndefined();
+        });
+      }
+    }, 30_000);
+
+    test("a tree removed before its registration was recorded is created again from the base", async () => {
+      await fixture(format, async f => {
+        await addedWithoutRegistration(f);
+        await git(f.checkout, "worktree", "remove", "--force", "--", f.path);
+        await f.workspaces.provision(thread, exact);
+        expect(await git(f.path, "rev-parse", "HEAD")).toBe(f.commit);
+      });
+    }, 30_000);
+
     test("recovery refuses a locked tree or one on another branch without recording it", async () => {
       for (const change of [
         async (f: { checkout: string; path: string }) => { await git(f.checkout, "worktree", "lock", "--", f.path); },

@@ -5,6 +5,7 @@
 // does. With BOSUN_PRE_FEATURE_SOURCE=/path/to/that/checkout (dependencies installed) it is also that release's own daemon.
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { subtaskKey } from "@bosun/identity";
 import { resultCommandId } from "@bosun/protocol";
@@ -102,6 +103,15 @@ for (const [name, older] of olderTargets) {
           running = await older(f, { openAdapter: adapters.openAdapter, repo });
           await Bun.sleep(300);
           const daemon = running;
+          // The older release's own version-1 cleanup takes the tree as it finds it.
+          const workspaces = (daemon.bosund as unknown as { workspaces: { refresh(policy: "schedule"): Promise<void> } }).workspaces;
+          await workspaces.refresh("schedule");
+          const tree = JSON.parse(daemon.store.log.db.query<{ data: string }, [string]>(
+            "SELECT data FROM isolated_workspaces WHERE id = ?").get(row(daemon).childThread)!.data) as
+            { path: string; cleaned?: unknown; cleanupBlockers?: string[] };
+          expect(existsSync(tree.path)).toBe(true);
+          expect(tree.cleaned).toBeUndefined();
+          if (point === "a settlement") expect(tree.cleanupBlockers).toEqual(["changes"]);
           const saved = row(daemon);
           const launches = opened;
           const replies = () => parent.replies.get(id)!.length;
