@@ -14,7 +14,8 @@ import {
   normalizeArtifactTitle,
   type ArtifactKind,
 } from "@bosun/protocol";
-import { entries, entryKind, FileLookupError, openBelow, openProjectRoot, regularFileSize } from "../files/descriptor.ts";
+import { entries, entryKind, FileLookupError, openBelow, openProjectRoot, regularFileSize, RootChangedError } from "../files/descriptor.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import { deniedProjectComponent, validProjectComponent } from "../files/path-policy.ts";
 
 export type ArtifactErrorCode =
@@ -105,15 +106,23 @@ function isWithinRoot(root: string, target: string): boolean {
   return rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\");
 }
 
-function resolveContainedTarget(inputPath: string, allowedRoots: readonly string[]): { root: string; parts: string[]; absPath: string } {
+/** A directory artifacts may be packed from: with an identity, the directory opened there must still have it. */
+export type AllowedRoot = string | { path: string; identity?: DirectoryIdentity };
+
+function resolveContainedTarget(inputPath: string, allowedRoots: readonly AllowedRoot[]):
+  { root: string; identity?: DirectoryIdentity; parts: string[]; absPath: string } {
   if (typeof inputPath !== "string" || inputPath.length === 0 || inputPath.includes("\0") || inputPath.length > 4096) {
     throw new ArtifactError("invalid", "Artifact path is invalid.");
   }
   const canonicalRoots: string[] = [];
-  for (const root of allowedRoots) {
+  const identities = new Map<string, DirectoryIdentity>();
+  for (const allowed of allowedRoots) {
+    const root = typeof allowed === "string" ? allowed : allowed.path;
     if (!root) continue;
     try {
-      canonicalRoots.push(realpathSync(root));
+      const canonical = realpathSync(root);
+      canonicalRoots.push(canonical);
+      if (typeof allowed !== "string" && allowed.identity) identities.set(canonical, allowed.identity);
     } catch {
       // Root unavailable; skip.
     }
@@ -144,13 +153,23 @@ function resolveContainedTarget(inputPath: string, allowedRoots: readonly string
     }
   }
 
-  return { root: matchedRoot, parts, absPath: candidate };
+  const identity = identities.get(matchedRoot);
+  return { root: matchedRoot, ...(identity && { identity }), parts, absPath: candidate };
+}
+
+function openArtifactRoot(target: { root: string; identity?: DirectoryIdentity }): number {
+  try {
+    return openProjectRoot(target.root, target.identity);
+  } catch (error) {
+    if (error instanceof RootChangedError) throw new ArtifactError("unavailable", "Thread workspace directory is unavailable.");
+    throw error;
+  }
 }
 
 /** Resolves a caller-supplied path inside one of the thread's allowed canonical roots without following symlinks. */
-export function resolveArtifactPath(inputPath: string, allowedRoots: readonly string[]): string {
+export function resolveArtifactPath(inputPath: string, allowedRoots: readonly AllowedRoot[]): string {
   const target = resolveContainedTarget(inputPath, allowedRoots);
-  const rootFd = openProjectRoot(target.root);
+  const rootFd = openArtifactRoot(target);
   try {
     const parentParts = target.parts.slice(0, -1);
     const leaf = target.parts.at(-1);
@@ -757,7 +776,7 @@ export interface PackInput {
   content?: string;
   kind?: ArtifactKind;
   title?: string;
-  allowedRoots: readonly string[];
+  allowedRoots: readonly AllowedRoot[];
 }
 
 /** Validates and packs either an inline content string or a workspace-contained file/directory via FD-confined O_NOFOLLOW reads. */
@@ -794,7 +813,7 @@ export function packArtifact(input: PackInput): PackedArtifact {
   }
 
   const target = resolveContainedTarget(input.path!, input.allowedRoots);
-  const rootFd = openProjectRoot(target.root);
+  const rootFd = openArtifactRoot(target);
   try {
     const parentParts = target.parts.slice(0, -1);
     const leaf = target.parts.at(-1);

@@ -29,6 +29,16 @@ export function attachmentsOf(db: Database, target: string): { thread: string; s
   ).all(target);
 }
 
+/** The row that binds `thread` to a worktree it does not own. */
+export function attachmentOf(db: Database, thread: string): Attachment | undefined {
+  const row = db.query<Omit<Attachment, "data" | "root"> & { data: string; root_dev: string; root_ino: string; root_birth: string }, [string]>(
+    "SELECT * FROM workspace_attachments WHERE thread = ?",
+  ).get(thread);
+  if (!row) return;
+  const { data, root_dev: device, root_ino: inode, root_birth: birthtimeNs, ...attachment } = row;
+  return { ...attachment, data: JSON.parse(data) as Record<string, unknown>, root: { device, inode, birthtimeNs } };
+}
+
 /** Increments with every row change, so a continuation can tell that its pre-check is stale. */
 export function attachSeq(db: Database): number {
   return db.query<{ value: number }, []>("SELECT value FROM workspace_attach_seq WHERE id = 1").get()?.value ?? 0;

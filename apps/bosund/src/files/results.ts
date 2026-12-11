@@ -3,6 +3,7 @@ import { base32 } from "@bosun/identity";
 import { b64u, MAX_ENVELOPE_BYTES, type CommandEnvelope, type CommandRef } from "@bosun/protocol";
 import { BLOB_CHUNK_SIZE, BLOB_LIMIT, listProjectTree, ProjectFileError, readProjectBlob, readProjectFile, TEXT_LIMIT } from "./index.ts";
 import { validProjectPath } from "./path-policy.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 
 export type FileOperation = "fs.listTree" | "fs.readFile" | "fs.readBlob";
 export type FileRequest = { op: FileOperation; thread: string; epoch: number; path: string };
@@ -49,22 +50,23 @@ export async function prepareFileResult(
   command: CommandRef,
   seal: (id: string, body: { op: string; [key: string]: unknown }) => CommandEnvelope,
   stillAuthorized: () => boolean,
+  identity?: DirectoryIdentity,
 ) {
   let format: Format = "blob";
   let truncated = false;
   let chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
   if (request.op === "fs.listTree") {
-    const tree = await listProjectTree(root, request.path);
+    const tree = await listProjectTree(root, request.path, identity);
     format = "tree";
     truncated = tree.truncated;
     chunks = fragments(canonicalBytes(tree.entries));
   } else if (request.op === "fs.readFile") {
-    const preview = await readProjectFile(root, request.path);
+    const preview = await readProjectFile(root, request.path, identity);
     truncated = preview.truncated;
     format = preview.kind === "text" ? "utf8" : "binary";
     chunks = preview.kind === "text" ? fragments(encoder.encode(preview.text)) : [];
   } else {
-    chunks = readProjectBlob(root, request.path);
+    chunks = readProjectBlob(root, request.path, identity);
   }
 
   const frames: SealedFrame[] = [];

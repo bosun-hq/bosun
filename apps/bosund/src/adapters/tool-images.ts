@@ -7,6 +7,7 @@ import { closeSync, readSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, sep } from "node:path";
 import { classifyApprovalPath } from "../approval-path-policy.ts";
 import { openBelow, openProjectRoot, regularFileSize } from "../files/descriptor.ts";
+import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import { deniedProjectComponent } from "../files/path-policy.ts";
 import type { AttachmentMeta, ImageMime } from "./types.ts";
 
@@ -366,7 +367,9 @@ function readBoundedFd(fd: number, maxBytes: number): Uint8Array | undefined {
  * and denylist, descending with O_NOFOLLOW held descriptors to prevent symlink TOCTOU,
  * bounding reads to MAX_TOOL_IMAGE_BYTES, and never exposing absolute paths).
  */
-export async function readConfinedProjectImage(cwd: string, rawPath: string): Promise<ExtractedImage | undefined> {
+export async function readConfinedProjectImage(
+  cwd: string, rawPath: string, identity?: DirectoryIdentity,
+): Promise<ExtractedImage | undefined> {
   if (!cwd || !rawPath || typeof rawPath !== "string") return undefined;
   let rootReal: string;
   try {
@@ -388,7 +391,7 @@ export async function readConfinedProjectImage(cwd: string, rawPath: string): Pr
   let rootFd: number | undefined;
   let fileFd: number | undefined;
   try {
-    rootFd = openProjectRoot(rootReal);
+    rootFd = openProjectRoot(rootReal, identity);
     fileFd = openBelow(rootFd, parts, false);
     const bytes = readBoundedFd(fileFd, MAX_TOOL_IMAGE_BYTES);
     if (!bytes) return undefined;

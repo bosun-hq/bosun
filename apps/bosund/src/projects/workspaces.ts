@@ -10,7 +10,7 @@ import type { ProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
-import { attachmentsOf, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
+import { attachmentOf, attachmentsOf, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
 import { ContinuationPins } from "./continuation-pins.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
 import { chainContains, directoryIdentityAt, type AncestorChain } from "./linked-identity.ts";
@@ -82,6 +82,31 @@ type WorkspaceOptions = {
   threadRoots?: () => Iterable<{ thread: string; cwd: string; recovered: boolean }>;
 };
 
+/** The places that take a bound thread's directory (§5.11); each is audited in root-consumers.test.ts. */
+export type RootPurpose =
+  "artifact" | "read" | "recall" | "watch" | "runtime" | "subtask" | "editor";
+type Directory = { path: string; identity: DirectoryIdentity };
+/** A bound directory just verified, with the identities a consumer checks what it opens against. */
+export type VerifiedRoot = Directory & { gitDir: Directory; common: Directory };
+export type Binding =
+  | { kind: "owned"; row: Workspace }
+  | { kind: "managed"; row: Workspace | undefined; attachment: Attachment }
+  | { kind: "linked"; attachment: Attachment };
+
+function directoryAt(path: string): Directory | undefined {
+  try {
+    const identity = directoryIdentityAt(path);
+    return identity && { path, identity };
+  } catch {
+    return;
+  }
+}
+
+function sameDirectory({ path, identity }: Directory): boolean {
+  const now = directoryAt(path)?.identity;
+  return !!now && now.device === identity.device && now.inode === identity.inode && now.birthtimeNs === identity.birthtimeNs;
+}
+
 function fail(code: string): never { throw new ProtocolError(code, code); }
 function hash(value: unknown): string {
   return new Bun.CryptoHasher("sha256").update(canonicalize(value)).digest("base64url");
@@ -126,6 +151,8 @@ export class Workspaces {
   private tick: Promise<void> | undefined;
   private readonly rootIdentities = new Map<string, DirectoryIdentity>();
   readonly continuations: ContinuationPins;
+  /** A test seam between a root's verification and its use. */
+  afterVerify?: (thread: string, purpose: RootPurpose) => void;
 
   constructor(private readonly options: WorkspaceOptions) {
     this.root = join(realpathSync(options.home), "worktrees");
@@ -365,8 +392,12 @@ export class Workspaces {
     }
     using reservation = this.options.reserveProject?.(row.project);
     if (!await this.verifyRuntimeRoot(row.id, row.checkout) || this.blocked(row.id)) fail("busy");
+    const verified = this.verifiedRoot(row.id, "editor");
+    if (!verified) fail("unavailable");
     const proc = launch(true);
     this.trackEditor(row, proc);
+    // The editor may already have opened a replacement: an accepted limit, since Bosun writes nothing through it.
+    if (!this.unchanged(verified)) fail("unavailable");
     return proc;
   }
 
@@ -522,6 +553,43 @@ export class Workspaces {
       this.editorOpen(row) || this.options.hasTunnel(row.id) || this.activeInside(row);
   }
 
+  /** What a thread is bound to, if it works in a worktree. */
+  binding(thread: string): Binding | undefined {
+    const row = this.get(thread);
+    if (row) return { kind: "owned", row };
+    const attachment = attachmentOf(this.options.store.log.db, thread);
+    if (!attachment) return;
+    return attachment.source === "linked" ? { kind: "linked", attachment }
+      : { kind: "managed", row: this.get(attachment.target), attachment };
+  }
+
+  bound(thread: string): boolean { return !!this.binding(thread); }
+
+  /**
+   * The only way to a bound thread's directory: verified now, with the identities it has. Undefined when the thread is
+   * not bound or its directory cannot be verified, so a consumer never falls back to the recorded path.
+   */
+  verifiedRoot(thread: string, purpose: RootPurpose): VerifiedRoot | undefined {
+    const binding = this.binding(thread);
+    if (binding?.kind !== "owned" || this.blocked(thread)) return;
+    const { row } = binding;
+    const checkout = this.options.projects.resolve(row.project)?.path;
+    const root = directoryAt(row.path);
+    const gitDir = row.gitDir ? directoryAt(row.gitDir) : undefined;
+    const common = directoryAt(row.common);
+    if (!checkout || !root || !gitDir || !common) return;
+    const verified = { ...root, gitDir, common };
+    // Verified between two reads of the same identities, so what is returned is what was checked.
+    if (!this.hasRegisteredPath(row, checkout) || !this.unchanged(verified)) return;
+    this.afterVerify?.(thread, purpose);
+    return verified;
+  }
+
+  /** Whether the directories of a verified root are still the ones found there. */
+  unchanged({ path, identity, gitDir, common }: VerifiedRoot): boolean {
+    return [{ path, identity }, gitDir, common].every(sameDirectory);
+  }
+
   /** Pending continuations, as attach admission and the listing see them. */
   livePins(): AncestorChain[] {
     return this.continuations.live();
@@ -567,7 +635,7 @@ export class Workspaces {
     return at === null ? null : { head, at, method: "pr" };
   }
 
-  private binding(row: Workspace, head: string, status: WorkspaceStatus, generation: string, expiresAt: number): Discard {
+  private discardBinding(row: Workspace, head: string, status: WorkspaceStatus, generation: string, expiresAt: number): Discard {
     // A workspace that ever had a thread attached binds the count of those changes, so no earlier binding matches again.
     const scope = [row.owner, row.id, head, status.digest, generation, expiresAt];
     const bind = hash(row.roster ? ["bosun/workspace-discard/v1", ...scope, String(row.roster)]
@@ -664,6 +732,7 @@ export class Workspaces {
       fail("conflict");
     }
     const { git, tree } = repository;
+    const observed = directoryAt(row.path);
     const bytes = await this.measure(row);
     if (bytes !== undefined) row.bytes = bytes;
     const runtime = this.options.runtime(row.id);
@@ -696,7 +765,10 @@ export class Workspaces {
       if (!protectedWorkspace) throw error;
       return null;
     });
-    if (!status) return this.keep(row, ["unverified"], !!commit);
+    if (!status || !observed || !sameDirectory(observed)) {
+      if (protectedWorkspace) return this.keep(row, ["unverified"], !!commit);
+      fail("stale");
+    }
     const after = this.after;
     const inspectable = await visibleWorkspaceIndex(row.path);
     const eligible = inspectable && !!row.integration && !status.modified && !status.untracked;
@@ -710,10 +782,10 @@ export class Workspaces {
     const current = row.discard;
     const generation = runtime.generation;
     if (policy === "discard" && (!inspectable || !current || now >= current.expiresAt ||
-      this.binding(row, head, status, generation, current.expiresAt).bind !== binding || current.bind !== binding)) fail("bind_mismatch");
+      this.discardBinding(row, head, status, generation, current.expiresAt).bind !== binding || current.bind !== binding)) fail("bind_mismatch");
     row.discard = !inspectable ? null
-      : current && current.expiresAt > now && this.binding(row, head, status, generation, current.expiresAt).bind === current.bind
-        ? current : this.binding(row, head, status, generation, now + DISCARD_TTL);
+      : current && current.expiresAt > now && this.discardBinding(row, head, status, generation, current.expiresAt).bind === current.bind
+        ? current : this.discardBinding(row, head, status, generation, now + DISCARD_TTL);
     this.update(row);
     this.publish(row, eligible && !row.pinned ? "eligible" : "kept", status);
     const shouldRemove = policy === "discard" || eligible && (policy === "now" ||
@@ -792,7 +864,7 @@ export class Workspaces {
             return this.keep(row, ["changes"], !!commit);
           }
           const safe = discard
-            ? this.options.now() < discard.expiresAt && this.binding(row, removal.head, status, runtime.generation, discard.expiresAt).bind === discard.bind
+            ? this.options.now() < discard.expiresAt && this.discardBinding(row, removal.head, status, runtime.generation, discard.expiresAt).bind === discard.bind
             : !status.modified && !status.untracked && !!integrated;
           if (!safe) return this.abandon(row);
           if (!await visibleWorkspaceIndex(row.path)) {

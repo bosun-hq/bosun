@@ -101,7 +101,7 @@ import type { LocalTerminalPolicy } from "./terminal/policy.ts";
 import { TerminalPreferenceStore } from "./terminal/preference.ts";
 import { RuntimeBillingPreferences } from "./billing/preferences.ts";
 import { RuntimeBillingUnavailable } from "./billing/dispatch.ts";
-import { probeTerminalDirectory, sameTerminalDirectory, verifyDirectoryName, verifyTerminalDirectory } from "./terminal/cwd.ts";
+import { probeTerminalDirectory, sameTerminalDirectory, verifyDirectoryName, verifyTerminalDirectory, type DirectoryIdentity } from "./terminal/cwd.ts";
 import { ThreadTerminals } from "./terminal/service.ts";
 import { DevPorts } from "./ports/service.ts";
 import { DirectLan } from "./direct-lan.ts";
@@ -507,7 +507,9 @@ export class Bosund {
         if (!runtime) return undefined;
         const readOnly = imported || runtime.effectiveMode === "read_only";
         const archived = opts.isThreadArchived?.(thread) === true || opts.store.item(thread, "itm_thread")?.data.archived === true;
-        const allowedRoots = [info.cwd];
+        // A bound thread whose worktree cannot be verified may still publish content, but reads no path.
+        const root = this.workspaces.bound(thread) ? this.workspaces.verifiedRoot(thread, "artifact") : undefined;
+        const allowedRoots = !this.workspaces.bound(thread) ? [info.cwd] : root?.path === info.cwd ? [root] : [];
         return {
           thread,
           imported,
@@ -783,6 +785,8 @@ export class Bosund {
           catch (error) {
             throw new TaskToolError(error instanceof CommandError && error.code === "busy" ? "busy" : "unavailable");
           }
+          const root = this.workspaces.bound(caller.thread) ? this.workspaces.verifiedRoot(caller.thread, "subtask") : undefined;
+          if (this.workspaces.bound(caller.thread) && root?.path !== info.cwd) throw new TaskToolError("unavailable");
           const git = async (...args: string[]) => {
             // The resolved commit is shown for approval and becomes the child's pinned base.
             const result = await runArgv(projectGit(info.cwd, ["--no-replace-objects", ...args]), { cwd: "/", timeoutMs: 2_000 });
@@ -794,6 +798,8 @@ export class Bosund {
           const head = await git("rev-parse", "--verify", "HEAD^{commit}");
           const commit = head.stdout.trim();
           if (head.exitCode !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new TaskToolError("invalid_base");
+          // Read by path: discarded if the directories it was read from are no longer the verified ones.
+          if (root && !this.workspaces.unchanged(root)) throw new TaskToolError("unavailable");
           return commit;
         },
         submitResult: (caller, result, requestId) => {
@@ -2966,8 +2972,9 @@ export class Bosund {
           if (!request) throw new CommandError("invalid");
           const project = this.retirement && this.reads.ownedProject(request.thread)?.id;
           using reservation = project ? this.retirement?.reserve(project, "file") : undefined;
-          const root = this.reads.registeredRoot(request.thread);
-          if (!root) throw new CommandError("not_found");
+          const directory = this.readRoot(request.thread);
+          if (!directory) throw new CommandError("not_found");
+          const root = directory.path;
           const scope: ReadScope = { kind: "file", thread: request.thread, epoch: request.epoch, root };
           const authorized = () => this.reads.allows(sender.device, scope);
           if (!authorized()) throw new CommandError("not_found");
@@ -2976,6 +2983,7 @@ export class Bosund {
           persist({ kind: "file_read" });
           const { frames, blob, file } = await prepareFileResult(
             request, root, envelope, (id, body) => this.opts.identity.buildCommand(sender.device, id, body), authorized,
+            directory.identity,
           );
           result = { outcome: "accepted", disposition: "applied", thread, blob, file };
           payload = { scope, frames, expiresAt: this.now() + FRAME_TTL_MS };
@@ -3009,10 +3017,10 @@ export class Bosund {
                 if (!entry) return null;
                 scope = { kind: "ref", thread: entry.thread, epoch: entry.epoch, ref };
                 const project = entry.record.data.type === "file_range" && this.reads.ownedProject(entry.thread)?.id;
-                const root = project && this.retirement?.available(project, "liveReference") !== false
-                  ? this.reads.registeredRoot(entry.thread) : undefined;
-                if (root && project) reservation = this.retirement?.reserve(project, "liveReference");
-                return { ...entry, ...(root && { root }) };
+                const directory = project && this.retirement?.available(project, "liveReference") !== false
+                  ? this.readRoot(entry.thread) : undefined;
+                if (directory && project) reservation = this.retirement?.reserve(project, "liveReference");
+                return { ...entry, ...(directory && { root: directory.path, identity: directory.identity }) };
               },
               canRead: async () => scope !== undefined && this.reads.allows(sender.device, scope),
             });
@@ -3138,11 +3146,13 @@ export class Bosund {
             if (this.ownsScratch(request.thread)) throw new CommandError("unknown_project");
             const project = this.retirement && this.reads.ownedProject(request.thread)?.id;
             using reservation = project ? this.retirement?.reserve(project, "preview") : undefined;
-            const root = this.reads.registeredRoot(request.thread);
+            const directory = this.readRoot(request.thread);
+            const root = directory?.path;
             const epoch = this.opts.identity.threadKeyEpoch(request.thread);
             if (!root || epoch === undefined) throw new CommandError("not_found");
             const scope: ReadScope = { kind: "pr", thread: request.thread, epoch, root };
-            const authorized = () => this.reads.allows(sender.device, scope);
+            const authorized = () => this.reads.allows(sender.device, scope) &&
+              Bun.deepEquals(this.readRoot(request.thread), directory);
             if (!authorized()) throw new CommandError("not_found");
             thread = request.thread;
             persist({ kind: "pr_read" });
@@ -3439,8 +3449,8 @@ export class Bosund {
   private localTaskReference(thread: string, ref: string) {
     const matches = this.reads.refRecords(ref).filter(record => record.thread === thread);
     if (matches.length !== 1) return null;
-    const root = this.reads.registeredRoot(thread);
-    return { ...matches[0]!, ...(root && { root }) };
+    const directory = this.readRoot(thread);
+    return { ...matches[0]!, ...(directory && { root: directory.path, identity: directory.identity }) };
   }
 
   private async receiveTaskReferenceResult(opened: OpenedCommand, session: number): Promise<boolean> {
@@ -3544,11 +3554,11 @@ export class Bosund {
       await proveLive();
       return { ...result, original };
     }
-    const root = this.reads.registeredRoot(caller.thread);
-    const base = root && data.base ? await gitBase(root) : undefined;
+    const directory = this.readRoot(caller.thread);
+    const base = directory && data.base ? await gitBase(directory.path) : undefined;
     await proveLive();
-    const project = root && base && this.reads.registeredRoot(caller.thread) === root
-      ? { root, remote: base.remote } : undefined;
+    const project = directory && base && Bun.deepEquals(this.readRoot(caller.thread), directory)
+      ? { root: directory.path, ...(directory.identity && { identity: directory.identity }), remote: base.remote } : undefined;
     const mapping = mapFileReference(record, row.parentThread, project);
     return { ...result, original: { ...original, path: data.path, ...(data.base && { base: data.base }) },
       mapping: { version: mapping.version, ...("path" in mapping && { path: mapping.path }) } };
@@ -5012,11 +5022,20 @@ export class Bosund {
     }
   }
 
+  /** The directory a thread's file reads use. A bound thread's is verified now and carries its identity. */
+  private readRoot(thread: string): { path: string; identity?: DirectoryIdentity } | undefined {
+    const path = this.reads.registeredRoot(thread);
+    if (!path) return;
+    if (!this.workspaces.bound(thread)) return { path };
+    const verified = this.workspaces.verifiedRoot(thread, "read");
+    return verified?.path === path ? { path, identity: verified.identity } : undefined;
+  }
+
   private prWatcherRoot(thread: string): string | undefined {
     const binding = this.reads.ownedProject(thread);
     const checkout = binding && this.opts.projects.resolve(binding.id)?.path;
     if (checkout && binding.path === (this.workspaces.owns(thread) ? undefined : checkout)) {
-      return this.workspaces.recordedRoot(thread, checkout);
+      return this.workspaces.bound(thread) ? this.workspaces.verifiedRoot(thread, "watch")?.path : checkout;
     }
   }
 
@@ -5559,6 +5578,7 @@ export class Bosund {
       ...(project !== null && { recall: {
         allowed: (scope, binding, tool) => {
           if (this.stopping || this.workspaces.blocked(info.thread) || this.opts.identity.list.frozen ||
+              this.workspaces.bound(info.thread) && !this.workspaces.verifiedRoot(info.thread, "recall") ||
               !this.opts.identity.canWriteThread(info.thread) ||
               (this.opts.store.item(info.thread, "itm_thread")?.data.parent && scope !== "project")) return false;
           const ruleBinding = { ...binding, project, workspace: info.cwd };
@@ -5584,6 +5604,12 @@ export class Bosund {
       uploadAttachment: bytes => this.uploadAttachmentBlob(info.thread, bytes),
       ...(project !== null && { reserveProject: () => this.reserveRuntimeProject(info) }),
       checkProject: () => this.verifyRuntimeFolder(info),
+      runtimeRoot: () => {
+        if (!this.workspaces.bound(info.thread)) return;
+        const root = this.workspaces.verifiedRoot(info.thread, "runtime");
+        if (!root || root.path !== info.cwd) throw new CommandError("unavailable");
+        return { identity: root.identity, unchanged: () => this.workspaces.unchanged(root) };
+      },
       billingPreferences: this.billingPreferences,
       approvalProjectRoot,
       ...(project !== null && { rememberApproval: (authorization, binding, native) => {
@@ -5609,10 +5635,13 @@ export class Bosund {
             identity.threadKeyEpoch(info.thread) !== store.log.head(info.thread)?.epoch ||
             this.workspaces.blocked(info.thread) ||
             (client && (identity.list.get(client)?.role !== "client" || !identity.list.isActive(client)))) return;
-        const root = this.reads.registeredRoot(info.thread);
-        if (root !== info.cwd) return;
+        const directory = this.readRoot(info.thread);
+        const root = directory?.path;
+        if (!root || root !== info.cwd) return;
         try {
           const stat = statSync(root, { bigint: true });
+          if (directory.identity && (String(stat.dev) !== directory.identity.device ||
+              String(stat.ino) !== directory.identity.inode)) return;
           if (stat.isDirectory()) return { path: root, dev: String(stat.dev), ino: String(stat.ino) };
         } catch {
           return;
