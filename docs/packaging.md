@@ -263,6 +263,40 @@ BOSUN_PRE_FEATURE_SOURCE=<dir> BOSUN_PRE_FENCE_BINARY=<path to bosun> \
   apps/bosund/src/local-fences.test.ts
 ```
 
+### Release gate for the actions at a usage-limit pause
+
+A daemon that publishes `pauseActions` reassigns paused subtasks, carries their context and reports its delivery (protocol §§8.1, 8.8). Before tagging a release that first publishes it, or that changes a runtime adapter's start, receipt, interrupt or continue path, run the gate on machines with the runtimes installed and signed in:
+
+```sh
+BOSUN_PARTB_GATE=claude,codex \
+BOSUN_PARTB_MODEL_CODEX=<model> \
+BOSUN_PRE_FENCE_BINARY=<path to an older bosun> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts 2>&1 | tee partb-gate.log
+```
+
+Name the installed runtimes out of `claude`, `codex`, `dsh` and `agy`, and give each but Claude its model in `BOSUN_PARTB_MODEL_<RUNTIME>`. Each case prints one JSON line, and every test must pass. `BOSUN_PARTB_CASES` picks some of:
+
+- `delivery` (no relay): a first turn is `accepted` with its receipt before its record; a model the runtime does not have is `refused` only on the runtime's proof, and otherwise `accepted` with a receipt or `unknown`; a runtime killed as the turn is written is `unknown`.
+- `race`: a paused child's real continue against a cancel, once as it starts and once after its receipt. The cancel never settles before the native end. Antigravity is skipped: its pause is never continued.
+- `reassign`: a paused attempt moves to the other daemon with its context, in both directions. The excerpt reaches the runtime, the old attempt retires and the parent card ends `done`.
+- `downgrade`: an older daemon (`BOSUN_PRE_FENCE_BINARY`) takes the spawn and the parent says 上下文：待确认. It runs in a temporary `HOME`, so its runtime (`BOSUN_PARTB_DOWNGRADE_RUNTIME`, default `codex`) must sign in from its own home directory. It is skipped without the binary.
+
+`delivery` takes up to two provider turns per runtime, `race` up to four, `reassign` two and `downgrade` one. `BOSUN_PARTB_FAKE=1` checks the harness against doubles without a provider (the older binary is not run).
+
+To run `reassign` across two machines, start the relay and the parent on one, then the second daemon on the other with the same seed (`openssl rand -hex 16`), a throwaway value from which the test identities derive:
+
+```sh
+# This machine: the relay listens on <LAN address>:<port> only while the test runs.
+BOSUN_PARTB_RELAY=<LAN address>:<port> BOSUN_PARTB_SEED=<seed> BOSUN_PARTB_REMOTE=1 BOSUN_PARTB_CASES=reassign \
+BOSUN_PARTB_REMOTE_RUNTIMES=<the other machine's runtimes, with their BOSUN_PARTB_MODEL_*> BOSUN_PARTB_GATE=<this machine's> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts
+# The other machine.
+BOSUN_PARTB_ROLE=second BOSUN_PARTB_RELAY=<LAN address>:<port> BOSUN_PARTB_SEED=<seed> BOSUN_PARTB_GATE=<its runtimes> \
+  bun test apps/bosund/src/subtasks/paused-actions-gate.live.test.ts
+```
+
+The host waits 15 minutes for the other machine, which exits once the relay is gone. Each side forwards a loopback port to the relay, because a daemon accepts plain `ws://` on loopback only.
+
 ### macOS Developer ID release
 
 A public candidate requires a **Developer ID Application** identity for `dev.bosun.client`, Hardened Runtime, Apple's timestamp, notarization and a stapled ticket. Verify Keychain continuity with two builds signed by the same certificate in a disposable macOS account before upgrading a tester's install. Moving from a different certificate requires its own continuity check.
