@@ -11,6 +11,7 @@ import { canonicalBytes, sha256 } from "@bosun/crypto";
 import { parseTaskPolicyResult, type TaskPolicyResultFields } from "./task-policy.ts";
 import { readPermissionResult, type PermissionResult } from "./permissions.ts";
 import { b64u } from "./b64.ts";
+import { parseHandoffPreview, type HandoffPreview } from "./paused-actions.ts";
 import { ProtocolError } from "./validate.ts";
 
 /**
@@ -79,6 +80,8 @@ export const RESULT_REASONS = [
   "artifact_deleted", "thread_archived",
   // §8.8 user retry (`task_retry`).
   "retry_limit", "queue_full", "breaker_open", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
+  // §8.1b give-up and §8.8 carried context.
+  "target_not_revoked", "carry_secret",
 ] as const;
 export type ResultReason = (typeof RESULT_REASONS)[number];
 
@@ -108,6 +111,8 @@ export interface CommandResultBody extends Partial<TaskPolicyResultFields> {
   mcpAuth?: McpAuthResult;
   scratchDirectories?: ScratchDirectory[];
   machineStatus?: { inventorySeq: number };
+  /** `task_handoff_preview` (§8.8): a private, requester-only result. */
+  handoff?: HandoffPreview;
   codexResetCredits?: CodexResetCreditDetails;
   githubPreview?: GitHubPreview;
   prCheckout?: PrCheckoutResult;
@@ -161,6 +166,10 @@ export function parseCommandResult(body: Record<string, unknown>): CommandResult
       return fail("result projectWorkspaces");
     }
     out.projectWorkspaces = listing;
+  }
+  if (Object.hasOwn(body, "handoff")) {
+    if (outcome !== "accepted" || out.disposition !== "applied") fail("result handoff");
+    out.handoff = parseHandoffPreview(body.handoff);
   }
   if (Object.hasOwn(body, "machineStatus")) {
     if (outcome !== "accepted" || out.disposition !== "applied" || !Number.isSafeInteger(body.at) ||

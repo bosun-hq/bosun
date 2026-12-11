@@ -4,6 +4,7 @@ import { ProtocolError } from "./errors.ts";
 import { TASK_STATES, type RecordBody, type TaskState } from "./types.ts";
 import { PERMISSION_MODES, type PermissionMode } from "./permissions.ts";
 import { isChildProfile, PROFILE_RUNTIMES, type ProfileId } from "./profiles.ts";
+import { parseReassignDestination, parseTaskCarry, type ReassignDestination, type TaskCarry } from "./paused-actions.ts";
 
 export const TASK_SCHEMA_MAX_CHARACTERS = 32_000;
 export const TASK_SCHEMA_MAX_DEPTH = 32;
@@ -154,10 +155,16 @@ export function parseTaskAckOrchestration(
 }
 
 type TaskClientCommandBase = { thread: string; task: string; attempt: string; origin: "user" };
-/** §8.8 user retry: `action` is `commandDigest` of the card's `retry.action`, `mode` the signed ceiling. */
-export type TaskRetryCommand = TaskClientCommandBase & { op: "task_retry"; action: string; mode: PermissionMode };
+/**
+ * §8.8 user retry: `action` is `commandDigest` of the card's `retry.action` (with `to`, of the reassign action), `mode`
+ * the signed ceiling. `to` reassigns; `carry` takes the paused attempt's context with it.
+ */
+export type TaskRetryCommand = TaskClientCommandBase &
+  { op: "task_retry"; action: string; mode: PermissionMode; to?: ReassignDestination; carry?: TaskCarry };
 export type TaskClientCommand = TaskClientCommandBase &
-  ({ op: "task_cancel" } | { op: "task_reopen"; chain: string } | { op: "task_retry"; action: string; mode: PermissionMode });
+  ({ op: "task_cancel"; abandon?: { target: string } } | { op: "task_reopen"; chain: string } |
+    { op: "task_retry"; action: string; mode: PermissionMode; to?: ReassignDestination; carry?: TaskCarry } |
+    { op: "task_handoff_preview" });
 
 /** User retries one task may spend (§8.8). */
 export const TASK_USER_RETRY_LIMIT = 3;
@@ -279,13 +286,22 @@ export function isClientTaskCancellation(body: Record<string, unknown>): boolean
 
 /** Parse the closed operation after removing the common identity checkpoint. */
 export function parseTaskClientCommand(body: Record<string, unknown>): TaskClientCommand {
-  const { op, thread, task, attempt, origin, chain, action, mode } = body;
+  const { op, thread, task, attempt, origin, chain, action, mode, abandon, to, carry } = body;
   if (!isId(thread) || !isId(task) || !isId(attempt) || !isTaskPair(task, attempt) || origin !== "user") return fail("invalid");
   const fields = ["op", "thread", "task", "attempt", "origin"];
   if (op === "task_cancel" && closed(body, fields)) return { op, thread, task, attempt, origin };
+  if (op === "task_cancel" && closed(body, [...fields, "abandon"]) && closed(abandon, ["target"]) && isId(abandon.target)) {
+    return { op, thread, task, attempt, origin, abandon: { target: abandon.target } };
+  }
+  if (op === "task_handoff_preview" && closed(body, fields)) return { op, thread, task, attempt, origin };
   if (op === "task_reopen" && closed(body, [...fields, "chain"]) && isId(chain)) return { op, thread, task, attempt, chain, origin };
-  if (op === "task_retry" && closed(body, [...fields, "action", "mode"]) && isDigest(action) && isPermissionMode(mode)) {
-    return { op, thread, task, attempt, action, mode, origin };
+  const optional = ["to", "carry"].filter(key => Object.hasOwn(body, key));
+  if (op === "task_retry" && closed(body, [...fields, "action", "mode", ...optional]) && isDigest(action) && isPermissionMode(mode)) {
+    // `carry` takes context to a destination, so it never stands without one.
+    if (Object.hasOwn(body, "carry") && !Object.hasOwn(body, "to")) return fail("invalid");
+    return { op, thread, task, attempt, action, mode, origin,
+      ...(Object.hasOwn(body, "to") && { to: parseReassignDestination(to) }),
+      ...(Object.hasOwn(body, "carry") && { carry: parseTaskCarry(carry) }) };
   }
   return fail("invalid");
 }

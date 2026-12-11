@@ -116,9 +116,13 @@ export interface LimitState {
   attempt?: string;
   /** The continue run's handoff is uncertain (§5.7); a proven native turn is adopted, otherwise only a user retry may dispatch. */
   dispatch?: { state: "unknown"; run: string };
+  /** Only on a paused attempt's acknowledgement: its child asked for a secret, so nothing of it is carried (§8.8). */
+  noCarry?: "secret_request";
 }
 
 /** Signed `limit_resume` command body (§5.2). Closed: exactly these fields, and exactly one of run / attempt. */
 export type LimitResume = {
   op: "limit_resume"; thread: string; pauseId: string; enabled: boolean; now?: boolean; origin: "user";
+  /** End the pause without a continue (§5.7): `enabled` false, no `now`. */
+  end?: true;
 } & ({ run: string; attempt?: never } | { attempt: string; run?: never });

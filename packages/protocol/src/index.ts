@@ -2,6 +2,7 @@ export * from "./types.ts";
 export * from "./artifact.ts";
 export * from "./workspace.ts";
 export * from "./task-orchestration.ts";
+export * from "./paused-actions.ts";
 export {
   ProtocolError, parseFailure, parseLimit, parseLimitRecord, parseLimitWindow, parseLimitResume, parseRecordBody, parseRecordEnvelope,
   RECORD_FIELDS, WIDTH,

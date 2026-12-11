@@ -168,6 +168,10 @@ export function parseLimit(value: unknown): LimitState {
     if (d.state !== "unknown") throw new ProtocolError("invalid", "dispatch state must be unknown");
     limit.dispatch = { state: "unknown", run: id(d, "run") };
   }
+  if (value.noCarry !== undefined) {
+    if (value.noCarry !== "secret_request") throw new ProtocolError("invalid", "noCarry must be secret_request");
+    limit.noCarry = "secret_request";
+  }
   if (limit.postponed > LIMIT_MAX_POSTPONEMENTS) throw new ProtocolError("invalid", `postponed exceeds ${LIMIT_MAX_POSTPONEMENTS}`);
   if ((limit.resumeAt !== null) !== limit.autoResume) throw new ProtocolError("invalid", "resumeAt must be set exactly when autoResume is true");
   if (limit.autoResume && limit.resetAt === null) throw new ProtocolError("invalid", "autoResume needs a resetAt");
@@ -188,7 +192,7 @@ export function parseLimitRecord(value: unknown): RecordBody<LimitState> {
   return { ...body, data: parseLimit(body.data) };
 }
 
-const LIMIT_RESUME_FIELDS: ReadonlySet<string> = new Set(["op", "thread", "pauseId", "run", "attempt", "enabled", "now", "origin"]);
+const LIMIT_RESUME_FIELDS: ReadonlySet<string> = new Set(["op", "thread", "pauseId", "run", "attempt", "enabled", "now", "end", "origin"]);
 
 /** Closed `limit_resume` operation body (§5.2), after verifying and removing `ckpt` under §5.1. */
 export function parseLimitResume(value: unknown): LimitResume {
@@ -203,6 +207,10 @@ export function parseLimitResume(value: unknown): LimitResume {
   const enabled = bool(value, "enabled");
   const now = value.now === undefined ? undefined : bool(value, "now");
   if (now && !enabled) throw new ProtocolError("invalid", "now requires enabled");
+  if (value.end !== undefined && (value.end !== true || enabled || value.now !== undefined || hasAttempt)) {
+    throw new ProtocolError("invalid", "end ends a thread's own pause, without a continue");
+  }
   const target = hasRun ? { run: id(value, "run") } : { attempt: id(value, "attempt") };
-  return { op: "limit_resume", thread, pauseId, ...target, enabled, ...(now !== undefined && { now }), origin: "user" };
+  return { op: "limit_resume", thread, pauseId, ...target, enabled, ...(now !== undefined && { now }),
+    ...(value.end === true && { end: true as const }), origin: "user" };
 }
