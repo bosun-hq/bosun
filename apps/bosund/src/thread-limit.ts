@@ -65,6 +65,8 @@ interface Options {
   proof?: ProofSystem;
   /** The thread is taking or running something else: a pause is not ended under it (§5.7). */
   busy?: () => boolean;
+  /** The pause ended without a continue: the queue behind it can run. */
+  ended?: () => void;
   /**
    * Decide a carried first turn whose start is no longer in flight, from what this machine can prove. Runs inside the
    * owner's transaction.
@@ -331,6 +333,7 @@ export class ThreadLimit {
       ctx.persist({ kind: "final", result: APPLIED });
     });
     this.arm();
+    this.opts.ended?.();
     return APPLIED;
   }
 

@@ -285,6 +285,7 @@ export class ThreadRuntime {
         finalize: (attempt: string) => this.finalizeStop(attempt),
       } }),
       busy: () => this.locked !== null || !!this.opening || !!this.starting || this.activeRun !== null,
+      ended: () => queueMicrotask(() => this.wake()),
       firstTurn: (row, evidence) => this.reconcileFirstTurn(row, evidence),
       ...(deps.defaultAutoResume && { defaultAutoResume: deps.defaultAutoResume }),
       ...(deps.canResumeTask && { canResumeTask: deps.canResumeTask }),

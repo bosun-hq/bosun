@@ -123,12 +123,14 @@ class Native {
   };
 }
 
-async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false, extra: Record<string, unknown> = {}) {
+/** `discovery`: advertise the runtimes, as a runtime switch needs its target installed. */
+async function setup(nativeRuntime: RuntimeAdapter["runtime"] = "codex", reset = true, scratch = false, extra: Record<string, unknown> = {},
+  discovery?: NonNullable<Parameters<Fixture["bosund"]>[0]>["discovery"]) {
   const clock = new Clock();
   const native = new Native(reset ? clock.now() + 1_000 : null);
   native.runtime = nativeRuntime;
   const fx = f = await fixture({ signedRelay: scratch });
-  const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock });
+  const start = () => fx.bosund({ openAdapter: native.open, limitClock: clock, ...(discovery && { discovery }) });
   const first = await start();
   const thread = await fx.createThread(nativeRuntime, { ...(scratch && { project: null }), ...extra });
   const send = (text: string) => fx.client.call({ op: "send", thread, text, delivery: "new" });
@@ -389,19 +391,20 @@ test("a missing session never gets replaced for a pause, but ordinary messages r
   expect(third.store.thread(ordinary)?.nativeThread).toBe("replacement");
 });
 
-test("a disable racing an asynchronous due probe prevents the handoff", async () => {
+test("a disable during an asynchronous due probe is busy and leaves the schedule as it was", async () => {
   const t = await setup();
   await t.resume();
   const delayed = Promise.withResolvers<QuotaProbe>();
   t.native.probeGate = delayed.promise;
   t.clock.jumpTo(t.state().data.resumeAt!);
   await until(() => t.native.probes === 1);
+  const before = t.state().data;
   expect(await t.resume({ now: true })).toMatchObject({ reason: "busy" });
-  expect(await t.resume({ enabled: false })).toMatchObject({ disposition: "applied" });
+  expect(await t.resume({ enabled: false })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
   delayed.resolve(t.native.probe);
   await t.first.bosund.threads.get(t.thread)!.settleLimit();
-  expect(t.state().data).toMatchObject({ autoResume: false, resumeAt: null, postponed: 0 });
-  expect(t.native.starts).toHaveLength(1);
+  expect(t.native.starts).toHaveLength(2);
 });
 
 test("a manual limited probe updates the reset and schedule without using a postponement", async () => {
@@ -776,4 +779,62 @@ test("a client cancel of a paused child on another machine ends the card cancell
   } finally {
     targetClient.disconnect();
   }
+});
+
+test("不再续跑 ends the pause on a paused thread and drains its queue on the same runtime", async () => {
+  const t = await setup();
+  const queued = await t.send("queued A");
+  expect(await t.resume({ enabled: false, end: true, run: "run_other" })).toMatchObject({ reason: "not_limited" });
+  expect(await t.resume({ enabled: true, end: true })).toMatchObject({ reason: "invalid" });
+  const ended = await t.resume({ enabled: false, end: true });
+  expect(ended).toMatchObject({ outcome: "accepted", disposition: "applied" });
+  expect(t.state()).toMatchObject({ status: "cancelled", data: { autoResume: false, resumeAt: null } });
+  expect(t.first.store.limitRuntime(t.thread)).toBeNull();
+  expect(t.first.store.items(t.thread, "notice").some(item => item.data.code === "limit_ended" && item.data.reason === "user")).toBe(true);
+  await until(() => t.native.starts.some(input => input.message.item === queued.item), 3000, "queued message drained");
+  expect(t.native.starts.filter(input => input.resumes)).toHaveLength(0);
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "not_limited" });
+});
+
+test("while a continue is being prepared, a schedule edit and ending the pause are busy and write nothing", async () => {
+  const t = await setup();
+  await t.resume();
+  const delayed = Promise.withResolvers<QuotaProbe>();
+  t.native.probeGate = delayed.promise;
+  t.clock.jumpTo(t.state().data.resumeAt!);
+  await until(() => t.native.probes === 1);
+  const before = t.state().data;
+  expect(await t.resume()).toMatchObject({ reason: "busy" });
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  delayed.resolve(t.native.probe);
+  await t.first.bosund.threads.get(t.thread)!.settleLimit();
+  expect(t.state().status).toBe("completed");
+});
+
+test("换个运行时 at a pause switches, ends the pause and drains the queue on the new runtime", async () => {
+  const runtimes = (["codex", "claude"] as const).map(id => ({
+    id, installed: true, login: "logged_in" as const, health: { ok: true }, version: "1.0.0", accountCount: 1, models: [],
+  }));
+  const inventory = {
+    refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [], quotaSink: () => () => {},
+    accountFor: () => account,
+  };
+  const t = await setup("codex", true, false, {}, { name: "Fixture", inventory } as never);
+  const queued = await t.send("queued A");
+  const pauseId = t.state().data.pauseId;
+  const switchTo = (fields: Record<string, unknown>) => t.fx.client.call({
+    op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0, runtime: "claude", ...fields,
+  });
+  // Without the pause's id a held limit stays busy, and another pause's id ends nothing.
+  expect(await switchTo({})).toMatchObject({ outcome: "rejected", reason: "busy" });
+  expect(await switchTo({ pauseId: "pause_other" })).toMatchObject({ outcome: "rejected", reason: "not_limited" });
+  expect(t.state().status).toBe("waiting");
+  expect(await switchTo({ pauseId })).toMatchObject({ outcome: "accepted", disposition: "applied" });
+  expect(t.state()).toMatchObject({ status: "cancelled", data: { autoResume: false, resumeAt: null } });
+  expect(t.first.store.thread(t.thread)?.runtime).toBe("claude");
+  expect(t.first.store.limitRuntime(t.thread)).toBeNull();
+  expect(t.first.store.items(t.thread, "notice").some(item =>
+    item.data.code === "limit_ended" && item.data.reason === "runtime_switched" && item.data.runtime === "claude")).toBe(true);
+  await until(() => t.native.starts.some(input => input.message.item === queued.item), 3000, "queued message drained");
 });
