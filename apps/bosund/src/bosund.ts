@@ -2146,7 +2146,8 @@ export class Bosund {
         !this.subtasks.journal.targets().some(attempt => attempt.childThread === thread)) {
       throw new CommandError("unknown_thread");
     }
-    if (this.deletionBusy(thread)) throw new CommandError("busy");
+    // Checked here, inside the admission's transaction, as the rows are: a cancelled attempt's stop is not complete.
+    if (this.deletionBusy(thread) || this.subtasks.journal.stopRequestedFor(thread)) throw new CommandError("busy");
     const genesis = this.deletionGenesis(thread);
     if (!info || !nonce || !genesis) throw new CommandError("unavailable");
     if (!identity.canWriteThread(thread)) throw new CommandError("busy");

@@ -9,6 +9,7 @@ import {
   type StartRunResult,
 } from "../adapters/types.ts";
 import type { Bosund } from "../bosund.ts";
+import type { MachineIdentity } from "../identity.ts";
 import { pidNamespace, processKey, type ProofSystem } from "../process-proof.ts";
 import type { DaemonStore } from "../store.ts";
 import type { LimitClock } from "../thread-limit.ts";
@@ -155,7 +156,7 @@ export interface PausedChild {
   fx: Fixture;
   clock: Clock;
   child: ChildRuntime;
-  target: { bosund: Bosund; store: DaemonStore };
+  target: { bosund: Bosund; store: DaemonStore; identity: MachineIdentity };
   parent: { bosund: Bosund; store: DaemonStore };
   thread: string;
   childThread: string;

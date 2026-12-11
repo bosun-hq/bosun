@@ -339,7 +339,8 @@ export class DaemonStore {
       ) LIMIT 1
     `).get(thread);
     const scratch = this.scratchRemoval(thread);
-    return !!(projected || scratch && scratch.phase !== "removed" ||
+    // A submitted turn that is not proven finished: purging its thread would drop the proof it waits for (§5.7).
+    return !!(projected || this.submissions.open({ thread }).length || scratch && scratch.phase !== "removed" ||
       this.preparedThread(thread) || this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
       db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
       db.query("SELECT 1 FROM command_progress WHERE thread = ? AND json_extract(progress, '$.kind') IN ('handoff','pr_checkout','scratch_remove') LIMIT 1").get(thread));

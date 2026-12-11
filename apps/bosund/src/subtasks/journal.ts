@@ -784,6 +784,12 @@ export class SubtaskJournal {
       WHERE json_extract(body, '$.kind') = 'cancel_limit' AND json_extract(body, '$.id.attempt') = ? LIMIT 1`).get(attempt);
   }
 
+  /** The same for any attempt whose child is `thread`. */
+  stopRequestedFor(thread: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM subtask_effect
+      WHERE json_extract(body, '$.kind') = 'cancel_limit' AND json_extract(body, '$.childThread') = ? LIMIT 1`).get(thread);
+  }
+
   finishStop(attempt: string): void {
     this.db.query(`DELETE FROM subtask_effect
       WHERE json_extract(body, '$.kind') = 'cancel_limit' AND json_extract(body, '$.id.attempt') = ?`).run(attempt);
