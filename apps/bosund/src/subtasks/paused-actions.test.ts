@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { addEntry, buildCommand, createAccount, createDevice, DeviceList, deviceSigner, genesisEntry, joinRequest,
   openCommand, subtaskKey } from "@bosun/identity";
 import type { DeviceList as Revocations } from "@bosun/identity";
+import { commandDigest } from "@bosun/protocol";
 import { LOCAL_STATE_VERSION, SqliteEventLog } from "../eventlog.ts";
 import { presentFences } from "../local-fences.ts";
 import { DaemonStore } from "../store.ts";
@@ -296,3 +297,24 @@ test.skipIf(!PRE_FENCE_BINARY)("a real earlier release refuses a held reassign a
   expect(version(file)).toBeLessThan(LOCAL_STATE_VERSION);
   expect((await status()).code).toBe(0);
 }, 60_000);
+
+test("a destination refuses a malformed or oversize handoff and records the block of a good one", () => {
+  const f = fixture();
+  const text = "[[bosun-handoff v1 entry=0 kind=header bytes=1]]\nh\n";
+  const handoff = { fromAttempt: "tsk_h.a1", excerpt: commandDigest(text), text };
+  const receive = (attempt: number, carried: unknown) => {
+    const parent = createDevice("machine");
+    const task = `tsk_h${attempt}`;
+    const spawn = { ...f.spawn(task, 2, f.machine.device), notAfter: 5_000_000,
+      handoff: carried && { ...carried as object, fromAttempt: `${task}.a1` } };
+    f.p.receiveCommand({ role: "machine", device: parent.device }, `cmd_h${attempt}`, { op: "task_spawn", ...spawn });
+    return { row: f.journal.target(`${task}.a2`), incoming: f.journal.incoming(`${task}.a2`) };
+  };
+  expect(receive(1, { ...handoff, excerpt: commandDigest("other") }).row?.outcome).toMatchObject({ state: "not_started", reason: "invalid_schema" });
+  expect(receive(2, { ...handoff, extra: true }).row?.outcome).toMatchObject({ reason: "invalid_schema" });
+  const big = "x".repeat(65_537);
+  expect(receive(3, { ...handoff, text: big, excerpt: commandDigest(big) }).row?.outcome).toMatchObject({ reason: "too_large" });
+  const good = receive(4, handoff);
+  expect(good.row?.state).not.toBe("not_started");
+  expect(good.incoming).toEqual({ accepted: false, selection: null });
+});
