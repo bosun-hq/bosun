@@ -19,7 +19,7 @@ import {
   attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader,
   NativeImportUnavailable, NativeSessionMissing, type AdapterConfig, type BosunMode, type CommandResult,
   type Failure, type InterruptInput, type RunOutcome, type RuntimeAdapter, type StartRunInput,
-  type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer, type VerifiedApproval,
+  type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer, type VerifiedApproval, transportGate, withDelivery, type DeliveryEvidence, type TurnSubmission,
 } from "../types.ts";
 import {
   approvalBinding, approvalMethods, approvalResult, isSpawnTool, mcpElicitation, taskConsentCall, taskElicitationInput,
@@ -105,6 +105,8 @@ interface Run {
   childTurns?: Map<string, Set<string>>;
   pendingUploads?: Promise<void>[];
   pendingImages?: Map<string, JsonObject>;
+  /** A continue, or a start with a stop proof: its native end is reported. */
+  reportsEnd?: true;
 }
 
 interface ReasoningDraft {
@@ -166,6 +168,10 @@ interface Dispatch {
   delivery: "new" | "queue" | "steer";
   start?: Pick<Run, "id" | "trigger" | "resolveDone" | "resumes" | "account">;
   settings?: StartRunInput["settings"];
+  /** The stop proof of this start (`StartRunInput.submission`) and what it observed about the turn. */
+  proof?: TurnSubmission;
+  evidence?: DeliveryEvidence;
+  adopted?: true;
   turn?: string;
   nativeItem?: string;
   accepted?: boolean;
@@ -404,6 +410,9 @@ class CodexAdapter implements RuntimeAdapter {
 
   rolloverReason() { return this.nearLimit ? "session_size" as const : undefined; }
 
+  /** The app server can be shared with other threads, and its turn is only reported while this session holds it. */
+  readonly activeRunOutlivesClose = true;
+
   get nativeThreadId(): string {
     if (!this.thread) throw new CodexAdapterError("runtime_not_ready");
     return this.thread;
@@ -528,6 +537,8 @@ class CodexAdapter implements RuntimeAdapter {
       id: input.run, trigger: input.trigger, resumes: input.resumes, resolveDone, account: this.account,
     });
     if (!submission) return null;
+    // An adopted continue is always one whose end may be waited for.
+    submission.adopted = true;
     this.begin(nativeTurn, turn, submission);
     const run = this.current as Run | undefined;
     if (!run) return null;
@@ -536,7 +547,12 @@ class CodexAdapter implements RuntimeAdapter {
     return { ok: true as const, done };
   }
 
-  async startRun({ run, trigger, delivery, message, batch, resumes, account, canDispatch, recoveredContext, settings }: StartRunInput): Promise<StartRunResult> {
+  startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, evidence => this.submit(input, evidence));
+  }
+
+  private async submit({ run, trigger, delivery, message, batch, resumes, account, canDispatch, recoveredContext, settings, submission: proof }: StartRunInput,
+    evidence?: DeliveryEvidence): Promise<StartRunResult> {
     if (this.closed || this.closing) return { ok: false, code: "closed" };
     if (this.options.approvalRules?.().length) return { ok: false, code: "runtime_error", failure: unsupportedRules };
     if (this.current || this.submitting) return { ok: false, code: "busy" };
@@ -545,6 +561,8 @@ class CodexAdapter implements RuntimeAdapter {
     const submission = this.prepareDispatch(message, delivery, start, undefined, recoveredContext, batch);
     if (!submission) return { ok: false, code: "runtime_error", message: "Invalid or duplicate Codex input" };
     submission.settings = settings;
+    if (proof) submission.proof = proof;
+    if (evidence) submission.evidence = evidence;
     let dispatchAttempted = false;
     this.submitting = (async () => {
       const managedApi = this.options.authorizeBilling && this.options.billingMode === "api_key";
@@ -585,6 +603,11 @@ class CodexAdapter implements RuntimeAdapter {
     } catch (error) {
       // turn/started is also proof of dispatch, even if the RPC answer never arrived.
       if (submission.accepted) return { ok: true, done };
+      // The final gate refused in the block that would have written the turn.
+      if (error instanceof CodexAdapterError && error.code === "dispatch_closed") return { ok: false, code: "closed" };
+      // The app server answered this start with an error and reported no turn: it never ran.
+      if (evidence && (error instanceof NativeSessionMissing || error instanceof CodexAdapterError &&
+          (error.code === "runtime_request_failed" || error.code === codexThreadWriterConflict))) evidence.rejected = true;
       if (!dispatchAttempted && error instanceof CodexAdapterError && error.code === "scratch_unavailable") {
         return { ok: false, code: "unavailable" };
       }
@@ -605,6 +628,7 @@ class CodexAdapter implements RuntimeAdapter {
       if (error instanceof NativeSessionMissing) return { ok: false, code: "runtime_error", sessionFailure: error.reason };
       return this.commandFailure(error);
     } finally {
+      if (evidence) evidence.receipt = !!submission.accepted;
       this.submitting = undefined;
       if (!submission.accepted && this.last) await this.releaseIdleWriter().catch(() => {});
     }
@@ -685,6 +709,13 @@ class CodexAdapter implements RuntimeAdapter {
     const showProjectRead = this.projectRead && message.origin === "user" && !submission.start?.resumes;
     const showTaskResult = this.options.childThread && this.taskMcpHttp && this.options.taskMcp?.resultSchema !== undefined;
     this.dispatches.set(message.item, submission);
+    // The final gate of a new turn, run in the block that writes `turn/start`.
+    const gate = !expectedTurn && (submission.proof || canDispatch) ? () => {
+      const refusal = transportGate({ ...(submission.proof && { submission: submission.proof }), ...(canDispatch && { canDispatch }) },
+        this.server.rpc.pid);
+      if (refusal) throw new CodexAdapterError(refusal === "unavailable" ? "scratch_unavailable" : "dispatch_closed");
+      if (submission.evidence) submission.evidence.written = true;
+    } : undefined;
     try {
       await this.call(expectedTurn ? "turn/steer" : "turn/start", {
         threadId: this.nativeThreadId, input, clientUserMessageId: message.item,
@@ -731,7 +762,7 @@ class CodexAdapter implements RuntimeAdapter {
         }
         this.emitDispatch(submission);
         if (this.last?.turn === turn) this.dispatches.delete(message.item);
-      });
+      }, gate);
     } catch (error) {
       this.dispatches.delete(message.item);
       throw error;
@@ -942,7 +973,7 @@ class CodexAdapter implements RuntimeAdapter {
     }
   }
 
-  private async call(method: string, params: JsonObject, onResult?: (value: JsonObject) => void) {
+  private async call(method: string, params: JsonObject, onResult?: (value: JsonObject) => void, gate?: () => void) {
     try {
       const result = await this.rpc.request(method, params, onResult && (result => {
         try {
@@ -951,7 +982,7 @@ class CodexAdapter implements RuntimeAdapter {
           if (error instanceof CodexAdapterError && error.code === "stale_run") throw error;
           throw this.server.fail(this.session);
         }
-      }), false);
+      }), false, gate);
       if (this.session.fault) throw this.session.fault;
       return result;
     } catch (error) {
@@ -1000,8 +1031,10 @@ class CodexAdapter implements RuntimeAdapter {
   }
 
   private record(kind: ItemKind, item: string, status: ItemStatus, data: JsonObject, native: NativeIds, ts = this.now(),
-    run = native.turn === this.current?.turn ? this.current?.id : native.turn === this.last?.turn ? this.last?.id : undefined) {
-    this.options.sink.record(parseRecordBody(structuredClone({ kind, item, status, ts, data, native, ...(run && { run }) })));
+    run = native.turn === this.current?.turn ? this.current?.id : native.turn === this.last?.turn ? this.last?.id : undefined,
+    nativeEnd?: true) {
+    this.options.sink.record(parseRecordBody(structuredClone({ kind, item, status, ts, data, native, ...(run && { run }) })),
+      ...(nativeEnd ? [nativeEnd] as const : []));
   }
 
   private notice(code: string, text: string, native: NativeIds, data: JsonObject = {}) {
@@ -1022,6 +1055,7 @@ class CodexAdapter implements RuntimeAdapter {
       startedAt: started === undefined ? this.now() : started * 1_000,
       usageBaseline: this.totalUsage,
       ...(this.model && { usageModel: this.model }),
+      ...((dispatch.proof || dispatch.adopted) && { reportsEnd: true as const }),
       ...(dispatch.message.origin === "user" && !dispatch.start.resumes && { projectReadClient: dispatch.message.from }),
     };
     this.current = run;
@@ -1033,15 +1067,17 @@ class CodexAdapter implements RuntimeAdapter {
     this.runRecord(run, "running");
   }
 
-  private runRecord(run: Run, status: ItemStatus, failure?: ReturnType<typeof classify>, endedAt?: number) {
+  private runRecord(run: Run, status: ItemStatus, failure?: ReturnType<typeof classify>, endedAt?: number, nativeEnd?: true) {
     const { native: _native, ...detail } = failure ?? {};
     this.record("run", run.id, status, {
       trigger: run.trigger, ...(run.resumes && { resumes: run.resumes }), startedAt: run.startedAt, steerSemantics: this.steerSemantics,
       ...(endedAt !== undefined && { endedAt }), ...(failure && { failure: detail }),
-    }, this.native(run.turn), undefined, run.id);
+    }, this.native(run.turn), undefined, run.id, nativeEnd);
   }
 
-  private finish(run: Run, status: RunOutcome["status"], failure?: ReturnType<typeof classify>, endedAt = this.now()) {
+  /** `native`: the app server reported this turn terminal. */
+  private finish(run: Run, status: RunOutcome["status"], failure?: ReturnType<typeof classify>, endedAt = this.now(),
+    native?: true) {
     if (run.terminal) return;
     this.server.clearChildren(this.session, true);
     if (status === "interrupted" || status === "cancelled") {
@@ -1067,11 +1103,11 @@ class CodexAdapter implements RuntimeAdapter {
     if (run.noticeCompaction && !run.itemCompaction) this.compaction(this.native(run.turn));
     if (run.plan) this.record("plan", "plan:" + run.turn, status, run.plan, this.native(run.turn));
     if (run.usage) this.record("usage", "usage:" + run.turn, "completed", run.usage, this.native(run.turn));
-    this.runRecord(run, status, failure, endedAt);
+    this.runRecord(run, status, failure, endedAt, native);
     run.terminal = true;
     this.current = undefined;
     this.last = run;
-    run.resolveDone({ run: run.id, status, ...(failure && { failure }) });
+    run.resolveDone({ run: run.id, status, ...(failure && { failure }), ...(native && { native }) });
   }
 
   private sessionFailed() {
@@ -1292,7 +1328,7 @@ class CodexAdapter implements RuntimeAdapter {
     if (run.terminal) return;
     if (failure && failure.class !== "usage_limit" && (!run.failed || digest(failure) !== digest(run.failed))) this.recordError(run, failure);
     const ended = number(turn.completedAt);
-    this.finish(run, terminal, failure, ended === undefined ? this.now() : ended * 1000);
+    this.finish(run, terminal, failure, ended === undefined ? this.now() : ended * 1000, run.reportsEnd);
   }
 
   private async qualifyLimit(failure: ReturnType<typeof classify>, raw: unknown, account: string | null | undefined) {

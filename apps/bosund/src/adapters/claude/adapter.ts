@@ -64,7 +64,7 @@ import {
   cancelPreviousPending,
   defaultNewId,
   dispatchRefusal,
-  attachmentPaths, taskReferenceHint, provenanceHeader,
+  attachmentPaths, taskReferenceHint, provenanceHeader, withDelivery, type DeliveryEvidence, type TurnSubmission,
 } from "../types.ts";
 import { InputQueue } from "./input.ts";
 import { taskResultReceipt, type TaskMcp } from "../../subtasks/mcp.ts";
@@ -160,6 +160,8 @@ function managedSdkServer(name: string, endpoint: string) {
 export interface QueryHandle extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
   setPermissionMode?(mode: PermissionMode): Promise<unknown>;
+  /** Resolves once the CLI answered `initialize`; until then the SDK may hold the prompts it pulled. */
+  initializationResult?(): Promise<unknown>;
   close(): void;
 }
 export type QueryFn = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => QueryHandle;
@@ -333,6 +335,26 @@ interface RunState {
   pendingUploads: Promise<void>[];
   done: Promise<RunOutcome>;
   resolveDone: (outcome: RunOutcome) => void;
+  /** The stop proof of this start (`StartRunInput.submission`), and whether the SDK's process was bound to it. */
+  submission?: TurnSubmission;
+  bound?: boolean;
+  gate?: PromptGate;
+  /** A native `result` ended this run's turns. */
+  resulted?: boolean;
+}
+
+/**
+ * The final transport gate of a start with `submission` or `canDispatch`: it opens or closes in the step that hands the
+ * first prompt to the SDK. Until then the run's first records are held back.
+ */
+interface PromptGate {
+  /** `ended`: the run was over before the SDK took the prompt, so it was never written. */
+  state: "waiting" | "sent" | "refused" | "ended";
+  refusal?: "closed" | "unavailable";
+  check(): "closed" | "unavailable" | undefined;
+  records: Array<() => void>;
+  decided: Promise<void>;
+  decide(): void;
 }
 
 export class ClaudeAdapter implements RuntimeAdapter {
@@ -406,6 +428,11 @@ export class ClaudeAdapter implements RuntimeAdapter {
     return this.current && !this.current.finished ? this.current.id : this.adopted?.run ?? null;
   }
 
+  /** An adopted turn belongs to another process; closing this adapter only stops reading its history. */
+  get activeRunOutlivesClose(): boolean {
+    return this.adopted !== undefined;
+  }
+
   /**
    * Claude Code writes a turn's result only once background agents and workflows have finished, so the run
    * stays open after the model's reply ended. A background shell does not hold the result.
@@ -466,13 +493,13 @@ export class ClaudeAdapter implements RuntimeAdapter {
       item: input.run, run: input.run, kind: "run", status, ts: this.now(),
       data: { trigger: input.trigger, resumes: input.resumes, ...(status === "completed" && { endedAt: this.now() }) },
       native: this.native({ turn: input.message.item }),
-    });
+    }, ...(status === "completed" ? [true] as const : []));
     emit("running");
     this.adopted = { run: input.run, timer: undefined, stop: () => resolve({ run: input.run, status: "cancelled" }) };
     const finish = () => {
       emit("completed");
       this.adopted = undefined;
-      resolve({ run: input.run, status: "completed" });
+      resolve({ run: input.run, status: "completed", native: true });
     };
     const poll = () => {
       if (!this.adopted) return;
@@ -489,7 +516,11 @@ export class ClaudeAdapter implements RuntimeAdapter {
 
   // ── commands ────────────────────────────────────────────────────────────────
 
-  async startRun(input: StartRunInput): Promise<StartRunResult> {
+  startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, evidence => this.dispatchRun(input, evidence));
+  }
+
+  private async dispatchRun(input: StartRunInput, evidence?: DeliveryEvidence): Promise<StartRunResult> {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.activeRunId !== null || this.billingStarting) return { ok: false, code: "busy" };
     if (this.sessionStarted && this.config.executable) {
@@ -573,7 +604,15 @@ export class ClaudeAdapter implements RuntimeAdapter {
       nativePlanChecks: new Set(),
       done,
       resolveDone,
+      ...(input.submission && { submission: input.submission }),
     };
+    if (input.submission || input.canDispatch) {
+      const decided = Promise.withResolvers<void>();
+      r.gate = {
+        state: "waiting", records: [], decided: decided.promise, decide: decided.resolve,
+        check: () => r.finished || this.closed || (input.submission && !r.bound) ? "closed" : dispatchRefusal(input.canDispatch),
+      };
+    }
     if (this.config.authorizeBilling) {
       const { attestBilling, authorizeBilling } = this.config;
       if (!attestBilling) return { ok: false, code: "runtime_unavailable", failure: billingFailure };
@@ -582,7 +621,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       try {
         // Start the SDK with an empty stream. The first prompt stays in Bosun
         // until the process that will receive it has reported its route.
-        r.query = this.queryFn({ prompt: r.input, options: this.options(r) });
+        r.query = this.queryFn({ prompt: this.prompts(r), options: this.options(r) });
         const evidence = await attestBilling({
           query: r.query, cwd: this.cwd, session: this.session, model: this.model ?? undefined, operation: "start",
         });
@@ -601,18 +640,39 @@ export class ClaudeAdapter implements RuntimeAdapter {
       }
     }
     this.current = r;
-    this.deliver(r, input.message, images.blocks, input.delivery, undefined, input.batch);
-    if (!continuation && !strict) this.writeRun(r, "running", {});
+    const submit = () => {
+      this.deliver(r, input.message, images.blocks, input.delivery, undefined, input.batch);
+      if (!continuation && !strict) this.whenSent(r, () => this.writeRun(r, "running", {}));
+    };
+    if (!r.gate) submit();
     try {
-      r.query ??= this.queryFn({ prompt: r.input, options: this.options(r) });
+      r.query ??= this.queryFn({ prompt: this.prompts(r), options: this.options(r) });
     } catch (error) {
+      if (r.gate) submit();
       this.finish(r, "failed", failureFromThrow(error));
       return continuation || strict ? { ok: false, code: "runtime_error", failure: failureFromThrow(error) } : { ok: true, done };
     }
+    if (r.gate) {
+      // The prompt enters the input only once the process that will receive it is bound.
+      if (input.submission && !r.bound) {
+        this.refusePrompt(r, "closed");
+        return { ok: false, code: "closed" };
+      }
+      submit();
+    }
     void this.pump(r);
-    if (!continuation && !strict) return { ok: true, done };
+    if (!continuation && !strict) {
+      if (!r.gate) return { ok: true, done };
+      await r.gate.decided;
+      if (evidence) evidence.written = r.gate.state === "sent";
+      return r.gate.state === "refused" ? { ok: false, code: r.gate.refusal! } : { ok: true, done };
+    }
     const timer = setTimeout(() => ack.resolve(false), 30_000);
     try {
+      if (r.gate) {
+        await Promise.race([r.gate.decided, ack.promise]);
+        if (r.gate.state === "refused") return { ok: false, code: r.gate.refusal! };
+      }
       if (await ack.promise) return { ok: true, done };
       if (!r.finished) this.forceStop(r, "cancelled");
       if (r.sessionFailure) return { ok: false, code: "runtime_error", sessionFailure: r.sessionFailure };
@@ -623,13 +683,66 @@ export class ClaudeAdapter implements RuntimeAdapter {
           ? failure : { class: "transport_error", retryable: false, message: "Claude delivery could not be confirmed" } };
     } finally {
       clearTimeout(timer);
+      if (evidence) {
+        evidence.written = r.gate?.state === "sent";
+        evidence.receipt = !!(continuation?.confirmed || strict?.confirmed);
+      }
     }
+  }
+
+  private prompts(r: RunState): AsyncIterable<SDKUserMessage> {
+    return r.gate ? this.gatedInput(r, r.gate) : r.input;
+  }
+
+  /**
+   * The SDK writes a prompt it pulled to the CLI's stdin at once, except while it holds prompts until `initialize` is
+   * answered, which it does when blocking hooks or managed settings were sent with it (SDK 0.3.332 `streamInput`). So
+   * the first prompt is released only after that answer, and the gate is checked in the step that hands it over: nothing
+   * but the write follows.
+   */
+  private async *gatedInput(r: RunState, gate: PromptGate): AsyncGenerator<SDKUserMessage> {
+    for await (const message of r.input) {
+      if (gate.state === "waiting") {
+        try {
+          await r.query?.initializationResult?.();
+          // The SDK releases its hold in the microtasks that follow the answer.
+          await new Promise(resolve => setImmediate(resolve));
+        } catch {
+          return; // The CLI never answered; the end of its process settles the run.
+        }
+        if ((gate.state as PromptGate["state"]) !== "waiting") return;
+        const refusal = gate.check();
+        if (refusal) {
+          this.refusePrompt(r, refusal);
+          return;
+        }
+        gate.state = "sent";
+        for (const write of gate.records.splice(0)) write();
+        gate.decide();
+      }
+      if (gate.state !== "sent") return;
+      yield message;
+    }
+  }
+
+  /** The gate refused: the prompt is never written, the run leaves no record, and its process is stopped. */
+  private refusePrompt(r: RunState, refusal: "closed" | "unavailable"): void {
+    r.gate!.state = "refused";
+    r.gate!.refusal = refusal;
+    this.forceStop(r, "cancelled");
+  }
+
+  /** Write now, or once the gate has let the prompt through. */
+  private whenSent(r: RunState, write: () => void): void {
+    if (r.gate?.state === "waiting") r.gate.records.push(write);
+    else write();
   }
 
   async steer(input: SteerInput): Promise<CommandResult> {
     const stale = () => {
       const r = this.current;
-      return !r || r.finished || r.ending || r.id !== input.expectedRun || r.input.isClosed ? null : r;
+      // Nothing can be steered into a turn whose first prompt has not been taken yet.
+      return !r || r.finished || r.ending || r.id !== input.expectedRun || r.input.isClosed || r.gate?.state === "waiting" ? null : r;
     };
     if (!stale()) return { ok: false, code: "stale_run" };
     const images = await this.readImages(input.message);
@@ -669,7 +782,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       });
       r.forceTimer = setTimeout(() => this.forceStop(r, "interrupted"), this.forceStopMs);
     }
-    if (input.force) {
+    // Before the prompt was taken there is no turn to interrupt, and it must not be written afterwards.
+    if (input.force || r.gate?.state === "waiting") {
       this.forceStop(r, "interrupted");
       return { ok: true };
     }
@@ -908,6 +1022,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       cwd: this.cwd,
       spawnClaudeCodeProcess: ({ command, args, cwd, env, signal }) => {
         const child = spawnNodeProject(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "ignore"] });
+        // Before any byte of the turn: the pid is the launcher's, and its in-place exec keeps the process identity.
+        if (r.submission && child.pid !== undefined) r.bound = r.submission.receiving({ pid: child.pid });
         if (c.developmentPorts) {
           const launch = child.pid === undefined ? undefined : capturePortLaunch(child.pid, crypto.randomUUID());
           r.portLaunch = () => child.exitCode === null && child.signalCode === null ? launch : undefined;
@@ -1007,7 +1123,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       },
     }));
     if (!priority && r.strict) r.strict.bodies = bodies;
-    else for (const body of bodies) this.put(r, body.item, "user_message", "completed", body.data);
+    else this.whenSent(r, () => { for (const body of bodies) this.put(r, body.item, "user_message", "completed", body.data); });
   }
 
   private confirmStrict(r: RunState) {
@@ -1141,10 +1257,21 @@ export class ClaudeAdapter implements RuntimeAdapter {
 
   private finish(r: RunState, status: RunOutcome["status"], failure?: Failure): void {
     if (r.finished) return;
+    if (r.gate?.state === "waiting") {
+      // Over before the SDK took the prompt: nothing was written, and the run is recorded as it would be otherwise.
+      r.gate.state = "ended";
+      for (const write of r.gate.records.splice(0)) write();
+    }
+    r.gate?.decide();
     r.finished = true;
     r.ending = true;
     clearTimeout(r.forceTimer);
     r.input.close();
+    if (r.gate?.state === "refused") {
+      (r.continuation ?? r.strict)?.acknowledge(false);
+      r.resolveDone({ run: r.id, status });
+      return;
+    }
     if ((r.continuation && !r.continuation.confirmed) || (r.strict && !r.strict.confirmed)) {
       (r.continuation ?? r.strict)?.acknowledge(false);
       r.resolveDone({ run: r.id, status, ...(failure && { failure }) });
@@ -1188,12 +1315,14 @@ export class ClaudeAdapter implements RuntimeAdapter {
         native: { provider: PROVIDER, subtype: r.lastResult?.subtype ?? null },
       });
     }
+    // A result ended the turns and no background work was left behind: the runtime's own end of this run.
+    const native = r.submission && r.resulted && !r.backgroundWork.size ? true : undefined;
     this.writeRun(r, status, {
       endedAt: this.now(),
       ...(failure ? { failure } : {}),
       ...(r.forced ? { forced: true } : {}),
-    });
-    r.resolveDone({ run: r.id, status, ...(failure ? { failure } : {}) });
+    }, native);
+    r.resolveDone({ run: r.id, status, ...(failure ? { failure } : {}), ...(native && { native }) });
   }
 
   // ── SDK message mapping ─────────────────────────────────────────────────────
@@ -1224,7 +1353,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       this.sessionStarted = true;
       if (first) this.sink.nativeThread?.(this.session);
       // First sight of the session id (new thread or a forked resume): re-write the run with it.
-      if ((!r.continuation || r.continuation.confirmed) && (!r.strict || r.strict.confirmed) &&
+      if ((!r.continuation || r.continuation.confirmed) && (!r.strict || r.strict.confirmed) && r.gate?.state !== "waiting" &&
           r.latest.get(r.id)?.native?.thread !== this.session) this.writeRun(r, "running", {});
     }
     const receipt = r.firstMessageReceipt;
@@ -1783,6 +1912,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       this.sink.nativeMessageAccepted?.(r.id, item);
     }
     if (r.unanswered.length === 0 || r.interruptRequested || m.is_error) {
+      r.resulted = true;
       this.config.taskMcp?.turnEnded?.(r.id);
       r.ending = true;
       r.input.close();
@@ -2080,14 +2210,14 @@ export class ClaudeAdapter implements RuntimeAdapter {
     return { provider: PROVIDER, thread: this.session, ...extra };
   }
 
-  private writeRun(r: RunState, status: ItemStatus, extra: Record<string, unknown>): void {
+  private writeRun(r: RunState, status: ItemStatus, extra: Record<string, unknown>, nativeEnd?: true): void {
     this.put(r, r.id, "run", status, {
       trigger: r.trigger,
       ...(r.continuation && { resumes: r.continuation.resumes }),
       startedAt: r.startedAt,
       steerSemantics: this.steerSemantics,
       ...extra,
-    }, this.native(r.continuation ? { turn: r.continuation.item } : {}));
+    }, this.native(r.continuation ? { turn: r.continuation.item } : {}), nativeEnd);
   }
 
   private put(
@@ -2097,6 +2227,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
     status: ItemStatus,
     data: Record<string, unknown>,
     native: NativeIds = this.native(),
+    nativeEnd?: true,
   ): void {
     const owner = typeof data.subagent === "string" && kind !== "subagent" ? data.subagent : undefined;
     if (owner && !r.latest.has(item) && !NEVER_DROPPED.has(kind)) {
@@ -2115,7 +2246,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
     }
     const body = foldReasoningDuration({ item, kind, run: r.id, ts: this.now(), status, native, data }, r.latest.get(item));
     r.latest.set(item, body);
-    this.sink.record(body);
+    this.sink.record(body, ...(nativeEnd ? [nativeEnd] as const : []));
   }
 
   /** The subagent card a native `agentID` (the subagent's task id) belongs to, when already known. */

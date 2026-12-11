@@ -119,6 +119,11 @@ export class AppServer {
     return !this.closed && this.child.exitCode === null ? this.child.pid : undefined;
   }
 
+  /** The app server: the process that receives every request, after the launcher's in-place exec. */
+  get pid(): number {
+    return this.child.pid;
+  }
+
   get handshake(): JsonObject | undefined {
     return this.hello;
   }
@@ -133,8 +138,9 @@ export class AppServer {
     this.send({ method: "initialized" });
   }
 
+  /** `gate` runs in the synchronous block that writes the request; a throw writes nothing. */
   async request(method: string, params: JsonObject, onResult?: (value: JsonObject) => void,
-    disconnectOnTimeout = true): Promise<JsonObject> {
+    disconnectOnTimeout = true, gate?: () => void): Promise<JsonObject> {
     const id = this.nextId++;
     const result = new Promise<JsonObject>((resolve, reject) => this.pending.set(id, { resolve, reject, onResult }));
     void result.catch(() => {});
@@ -153,6 +159,7 @@ export class AppServer {
         }),
         result,
       ]);
+      gate?.();
       this.send({ id, method, params });
       return await result;
     } finally {

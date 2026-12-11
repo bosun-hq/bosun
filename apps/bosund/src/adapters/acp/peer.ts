@@ -206,6 +206,8 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
   };
 
   return {
+    /** The process that receives every request: the runtime, after the launcher's in-place exec. */
+    get pid() { return child.pid; },
     get portLaunch() { return child.exitCode === null && child.signalCode === null ? portLaunch : undefined; },
     /**
      * `written` runs once the request line has been handed to the runtime's stdin. `dispatched` runs with the response

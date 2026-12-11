@@ -17,8 +17,7 @@ import { computeBind, computeQuestionBind, sameBind } from "./bind.ts";
 import {
   type AdapterConfig, type CommandResult, type InterruptInput, type RunOutcome, type RuntimeAdapter,
   type StartRunInput, type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer,
-  type VerifiedApproval, cancelPreviousPending, defaultNewId,
-} from "./types.ts";
+  type VerifiedApproval, cancelPreviousPending, defaultNewId, transportGate } from "./types.ts";
 
 interface Run {
   id: string;
@@ -79,6 +78,9 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
   async startRun(input: StartRunInput): Promise<StartRunResult> {
     if (this.closed) return { ok: false, code: "closed" };
     if (this.activeRunId) return { ok: false, code: "busy" };
+    // The "runtime" is this process.
+    const gate = transportGate(input, process.pid);
+    if (gate) return { ok: false, code: gate, ...(input.submission && { delivery: "refused" as const }) };
     this.starts.push(input.message.item);
     let resolve!: (o: RunOutcome) => void;
     const done = new Promise<RunOutcome>((r) => (resolve = r));
@@ -87,7 +89,7 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
       const at = this.now();
       const lost: Run = { id: input.run, trigger: input.trigger, startedAt: at, hold: false, ending: true, finished: false, resolve };
       this.finish(lost, "failed");
-      return { ok: true, done };
+      return { ok: true, done, ...(input.submission && { delivery: "unknown" as const }) };
     }
     const run: Run = { id: input.run, trigger: input.trigger, startedAt: this.now(), hold: text.startsWith("hold"), ending: false, finished: false, resolve };
     this.run = run;
@@ -101,7 +103,7 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
     }
     this.put(run, run.id, "run", "running", { trigger: run.trigger, startedAt: run.startedAt, steerSemantics: this.steerSemantics });
     setTimeout(() => this.act(run, text), 1);
-    return { ok: true, done };
+    return { ok: true, done, ...(input.submission && { delivery: "accepted" as const }) };
   }
 
   private act(run: Run, text: string): void {

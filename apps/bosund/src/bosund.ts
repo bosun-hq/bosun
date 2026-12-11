@@ -50,6 +50,7 @@ import { McpRules } from "./mcp/rules.ts";
 // 5. Commit the disposition with any local mutation or write a durable intent before native handoff. Store the sealed reply before acking the
 //    mailbox item. Results go to the sender's mailbox; unsent ones are re-sent on every new session.
 import { limitResumePending, type LimitClock } from "./thread-limit.ts";
+import { evaluate, HOST_PROOF, type ProofSystem } from "./process-proof.ts";
 import { canonicalize, ed25519Verify, recordSigningHash, type BlobReference } from "@bosun/crypto";
 import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
 import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3OutboxStatus } from "./s3-outbox.ts";
@@ -157,6 +158,8 @@ export interface BosundOptions {
   log: (line: string) => void;
   now?: () => number;
   limitClock?: LimitClock;
+  /** What the daemon reads about the boot and receiving processes (the stop proof, §5.7). */
+  processProof?: ProofSystem;
   quota?: AdapterSink["quota"];
   discovery?: DiscoveryOptions;
   /** §5.16: what the runtime CLI update checks need of this machine. Without it the writer offers no setting. */
@@ -1892,6 +1895,7 @@ export class Bosund {
   }
 
   private async recoverWritableThreads(): Promise<void> {
+    this.settleDetachedSubmissions();
     await this.settleMissingChildWorktrees();
     const { identity, store } = this.opts;
     await Promise.all(Array.from(this.threads.values(), rt => this.recoverWritableThread(rt, { identity, store })));
@@ -1938,6 +1942,25 @@ export class Bosund {
     }
   }
 
+  /**
+   * Obligations whose thread no longer exists here (an earlier release deleted it): no limit owner remains, and only a
+   * reboot settles them (§5.7). A reboot restarts the daemon, so startup is enough.
+   */
+  private settleDetachedSubmissions(): void {
+    const { store } = this.opts;
+    const proof = this.opts.processProof ?? HOST_PROOF;
+    for (const row of store.submissions.all()) {
+      if (this.threads.has(row.thread)) continue;
+      const boot = row.boot === "" ? proof.bootId() : null;
+      if (boot) store.durable(() => store.submissions.stampBoot(row.run, boot));
+      if (boot || evaluate(row, false, proof) !== "rebooted") continue;
+      store.durable(() => {
+        store.submissions.settle(row.run, "rebooted", this.now());
+        store.submissions.close(row.run, this.now());
+      });
+    }
+  }
+
   private async settleMissingChildWorktrees(): Promise<void> {
     const { identity, store } = this.opts;
     let settled = false;
@@ -1953,10 +1976,9 @@ export class Bosund {
         if (!store.item(thread, "itm_worktree_missing") &&
             !await this.workspaces.missing(thread, rt.info.project, rt.info.cwd)) return;
         if (this.stopping || this.threads.get(thread) !== rt || !identity.canWriteThread(thread)) return;
-        rt.writer.atomic(() => {
-          rt.settleMissingWorktree();
+        await rt.settleMissingWorktree(() => {
           if (this.subtasks.loseWorkspace(child, thread)) settled = true;
-        }, true);
+        });
         this.recoveryFailed.delete(thread);
         this.recovered.add(thread);
       } catch (error) {
@@ -2124,7 +2146,8 @@ export class Bosund {
         !this.subtasks.journal.targets().some(attempt => attempt.childThread === thread)) {
       throw new CommandError("unknown_thread");
     }
-    if (this.deletionBusy(thread)) throw new CommandError("busy");
+    // Checked here, inside the admission's transaction, as the rows are: a cancelled attempt's stop is not complete.
+    if (this.deletionBusy(thread) || this.subtasks.journal.stopRequestedFor(thread)) throw new CommandError("busy");
     const genesis = this.deletionGenesis(thread);
     if (!info || !nonce || !genesis) throw new CommandError("unavailable");
     if (!identity.canWriteThread(thread)) throw new CommandError("busy");
@@ -3973,7 +3996,13 @@ export class Bosund {
         void startFollowUp.then(result => {
           if (!handoff) finish();
           else if (result && "refused" in result) {
-            failUnconfirmedHandoff("runtime_unavailable", "Child follow-up could not start", false);
+            // A cancel recorded before the runtime's final gate wrote nothing: the attempt is cancelled, not failed.
+            if (!confirmed && tasks.journal.target(handoff.id.attempt)?.cancellingAt !== undefined) {
+              if (peerBatchIds.length) tasks.unmarkPeerDelivered(ref.id, peerBatchIds);
+              runtime.discardTaskFollowUps();
+              tasks.runtimeState(handoff, { ...handoff.id, state: "cancelled" });
+              this.wakeTasks();
+            } else failUnconfirmedHandoff("runtime_unavailable", "Child follow-up could not start", false);
           } else if (!confirmed) {
             failUnconfirmedHandoff("transport_error", "Child follow-up handoff failed", true);
           }
@@ -4254,9 +4283,10 @@ export class Bosund {
             continue;
           }
           case "cancel_limit": {
-            const runtime = this.threads.get(effect.childThread);
-            if (!runtime?.cancelTaskLimit(effect.run, effect.id.attempt, effect.pauseId)) continue;
-            break;
+            // The owner completes the stop and removes this effect; nothing here waits for it (§5.7).
+            const info = this.opts.store.thread(effect.childThread);
+            (this.threads.get(effect.childThread) ?? (info && this.runtime(info)))?.requestStop(effect.id.attempt);
+            continue;
           }
           case "peer_message": {
             const message = tasks.journal.peerMessage(effect.messageId);
@@ -5667,6 +5697,13 @@ export class Bosund {
             const row = this.subtasks?.journal.target(attempt);
             return row?.childThread === info.thread && row.state === "paused" && row.outcome?.limit?.pauseId === pauseId;
           },
+          taskStop: {
+            dispatchOpen: attempt => this.subtasks.dispatchOpen(attempt),
+            requested: attempt => this.subtasks.journal.stopRequested(attempt),
+            complete: attempt => this.subtasks.journal.finishStop(attempt),
+            recovered: () => this.recovered.has(info.thread),
+            released: () => this.wakeTasks(),
+          },
           taskRecord: (body, gen) => this.observeChildRecord(info.thread, gen, body),
           taskAnswered: (run, gen, request, item) => {
             const ref = this.childRun(info.thread, gen, run);
@@ -5686,6 +5723,7 @@ export class Bosund {
         return snapshot !== undefined && usageLimitDefaults(snapshot, child);
       },
       ...(this.opts.limitClock && { limitClock: this.opts.limitClock }),
+      ...(this.opts.processProof && { processProof: this.opts.processProof }),
       ...(this.inventory && { claudeUsageAccount: (binding) => this.inventory?.claudeUsageAccount(binding) }),
       ...((this.inventory || this.opts.quota) && { quota: (snapshot) => {
         this.opts.quota?.(snapshot);
@@ -5711,7 +5749,7 @@ export class Bosund {
       canDispatchTaskInput: attempt => {
         const row = this.subtasks.journal.target(attempt);
         return !!row && row.childThread === info.thread && row.state === "done" && row.cancellingAt === undefined &&
-          row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true &&
+          row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true && !this.subtasks.stopPending(attempt) &&
           !this.subtasks.journal.tombstoned(row.parent, attempt, this.now()) &&
           this.subtasks.journal.parent(attempt)?.current !== false;
       },

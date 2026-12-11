@@ -1307,7 +1307,7 @@ test("adopts a continuation from native history only with its durable client mes
     expect(await adapter.adoptContinue(input)).toBeNull();
     expect(h.records).toEqual([]);
     const recovered = await adapter.adoptContinue({ ...input, message: { ...input.message, item: "continue-client-id" } });
-    expect(await recovered?.done).toEqual({ run: "recovering-run", status: "completed" });
+    expect(await recovered?.done).toEqual({ run: "recovering-run", status: "completed", native: true });
     expect(h.records.map(record => [record.kind, record.status, record.native?.turn])).toEqual([
       ["run", "running", "matching-turn"], ["run", "completed", "matching-turn"],
     ]);

@@ -28,6 +28,7 @@ import { ProfileStore } from "./profiles.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
 import type { ProfileId } from "@bosun/protocol";
 import { ownedTransaction } from "./local-fences.ts";
+import { ITEMS_SCHEMA, LIMIT_RUNTIME_SCHEMA, Submissions } from "./submissions.ts";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
@@ -216,22 +217,9 @@ CREATE TABLE IF NOT EXISTS thread_settings (
   settings TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS limit_runtime (
-  thread TEXT PRIMARY KEY,
-  state TEXT NOT NULL
-) STRICT;
+${LIMIT_RUNTIME_SCHEMA}
 
-CREATE TABLE IF NOT EXISTS items (
-  thread  TEXT NOT NULL,
-  item    TEXT NOT NULL,
-  kind    TEXT NOT NULL,
-  status  TEXT NOT NULL,
-  run     TEXT,
-  epoch   INTEGER NOT NULL,
-  seq     INTEGER NOT NULL,
-  body    TEXT NOT NULL,
-  PRIMARY KEY (thread, item)
-) STRICT;
+${ITEMS_SCHEMA}
 CREATE INDEX IF NOT EXISTS items_kind_status ON items (thread, kind, status);
 
 CREATE INDEX IF NOT EXISTS items_run ON items (thread, run, kind, status);
@@ -351,7 +339,8 @@ export class DaemonStore {
       ) LIMIT 1
     `).get(thread);
     const scratch = this.scratchRemoval(thread);
-    return !!(projected || scratch && scratch.phase !== "removed" ||
+    // A submitted turn that is not proven finished: purging its thread would drop the proof it waits for (§5.7).
+    return !!(projected || this.submissions.open({ thread }).length || scratch && scratch.phase !== "removed" ||
       this.preparedThread(thread) || this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
       db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
       db.query("SELECT 1 FROM command_progress WHERE thread = ? AND json_extract(progress, '$.kind') IN ('handoff','pr_checkout','scratch_remove') LIMIT 1").get(thread));
@@ -576,6 +565,11 @@ export class DaemonStore {
   setRuntimeRoute(thread: string, runtime: string, model: string | null, native: string | null): void {
     this.log.db.query("UPDATE thread_state SET runtime = ?, model = ?, native_thread = ? WHERE thread = ?")
       .run(runtime, model, native, thread);
+  }
+
+  /** Turns submitted for subtask attempts that are not proven finished. Writes need `atomic` or `durable`. */
+  get submissions(): Submissions {
+    return new Submissions(this.log.db);
   }
 
   limitRuntime(thread: string): LimitRuntimeState | null {
