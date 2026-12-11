@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
 import {
-  activeFences, installFenceGuards, LocalStateRefusedError, maxLocalStateVersion, ownedTransaction, precheckLocalState, checkLocalState,
+  activeFences, createFenceTables, freshStore, installFenceGuards, LocalStateRefusedError, maxLocalStateVersion, ownedTransaction, precheckLocalState, checkLocalState,
   REQUIRED_FEATURE_SCHEMA, syncSchemaVersion,
 } from "./local-fences.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
@@ -183,14 +182,20 @@ export class SqliteEventLog implements EventLog {
   readonly db: Database;
 
   constructor(path: string) {
-    // An existing store is checked read-only first: a refusal must not change it, and the WAL pragma below would.
-    if (path !== ":memory:" && existsSync(path)) precheckLocalState(path);
+    // An existing store is checked without changing any file first, and a store that cannot be checked that way is
+    // refused. Nothing persistent happens before admission: the WAL conversion waits until migration has admitted the
+    // store under the write lock.
+    const fresh = freshStore(path);
+    if (!fresh) precheckLocalState(path);
     this.db = new Database(path, { create: true, strict: true });
-    this.db.run("PRAGMA journal_mode = WAL");
+    if (fresh) this.db.run("PRAGMA journal_mode = WAL");
     this.db.run("PRAGMA synchronous = NORMAL");
     this.db.run("PRAGMA foreign_keys = ON");
     this.db.run("PRAGMA busy_timeout = 5000");
     this.migrate();
+    if (this.journalMode() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
+    // Every registered table exists now (migration ran each fence's schema), so each is guarded before any write.
+    installFenceGuards(this.db);
   }
 
   private migrate(): void {
@@ -204,7 +209,10 @@ export class SqliteEventLog implements EventLog {
         this.db.run(SCHEMA);
         // Created by a build that registers fences; until then the schema is the previous release's, and an absent
         // table holds no names.
-        if (activeFences().length) this.db.run(REQUIRED_FEATURE_SCHEMA);
+        if (activeFences().length) {
+          this.db.run(REQUIRED_FEATURE_SCHEMA);
+          createFenceTables(this.db);
+        }
         if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
         const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
         if (!fence.some(({ name }) => name === "service_state")) {
@@ -218,7 +226,6 @@ export class SqliteEventLog implements EventLog {
       if (error instanceof LocalStateRefusedError) this.db.close();
       throw error;
     }
-    installFenceGuards(this.db);
   }
 
   journalMode(): string {

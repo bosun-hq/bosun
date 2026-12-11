@@ -26,10 +26,11 @@ export function asBuild<T>(build: TestBuild, fn: () => T): T {
   try { return fn(); } finally { setTestBuild(previous); }
 }
 
-/** A fence that holds while `table` (one TEXT key column) has a row. */
+/** A fence that holds while `table` (one TEXT key column, created by the fence's schema) has a row. */
 export function tableFence(name: string, table: string, enabled?: () => boolean): LocalFence {
   return {
     name, tables: [table],
+    schema: (db: Database) => fenceTable(db, table),
     holds: (db: Database) => !!db.query(`SELECT 1 FROM ${table} LIMIT 1`).get(),
     ...(enabled && { enabled }),
   };
@@ -45,9 +46,13 @@ export function preMechanismBuild(profiles = true): TestBuild {
 }
 
 /**
- * The release-point rule (R10): open the store as `build` and run the affected recovery or cleanup operation on it.
+ * The release-point rule (R10), simulated: open the store as `build` and run the affected recovery or cleanup operation.
  * The store is opened the way the daemon opens it (event log, store, subtask journal), so startup pruning and the
- * open-time check both run. Throws when the build refuses the store.
+ * open-time check both run, and the call throws when the build refuses the store.
+ *
+ * This simulates only an older build's ADMISSION rules (its registry, its ceiling, whether it knows names). The startup,
+ * recovery and cleanup code that runs is this checkout's, not the older release's. A release check must also run the
+ * real older binary against the store (see the `BOSUN_PRE_FENCE_BINARY` test in local-fences.test.ts).
  */
 export function downgradeReopen<T>(path: string, build: TestBuild, operation: (store: DaemonStore, journal: SubtaskJournal) => T): T {
   return asBuild(build, () => {

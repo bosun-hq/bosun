@@ -116,7 +116,8 @@ Usage:
   bosun daemon                          Run the daemon in the foreground (used by the service)
   bosun sign-out                        Sign out this daemon and erase its local enrollment
   bosun local-state show                Print the local state version and fence names, and whether this build opens them
-  bosun local-state repair              Repair an inconsistent local state version with this build (daemon stopped)
+  bosun local-state repair              Raise local state names recorded below version 9, with a build that knows
+                                        them (daemon stopped); anything else stays refused
   ${JOIN_USAGE}
                                        Pair this machine with an existing Bosun client
                                        --invite-stdin prompts without echo on a terminal
@@ -574,7 +575,6 @@ function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
     const releaseDaemon = slotLock(paths, "daemon");
     if (!releaseDaemon) throw new Error("stop the daemon before repairing its local state");
     try {
-      if (!inspectLocalStateFile(paths.stateDb)) throw new Error("no local state to repair");
       const result = repairLocalState(paths.stateDb);
       new SqliteEventLog(paths.stateDb).close();
       io.out(result.repaired

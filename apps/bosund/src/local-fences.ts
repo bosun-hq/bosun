@@ -15,6 +15,12 @@ export interface LocalFence {
   readonly name: string;
   /** Every table whose rows `holds` reads. Writes to them are refused outside an owned transaction. */
   readonly tables: readonly string[];
+  /**
+   * Creates (or migrates) every table in `tables`, idempotently. Migration runs it after admission, and the guards on
+   * those tables are installed before the event log's constructor returns, so no code can write a registered table
+   * before it is guarded. Feature code must not create, rename or drop a registered table itself.
+   */
+  readonly schema: (db: Database) => void;
   /** An indexed existence query: true while state an older binary would misread exists. Safe when tables are absent. */
   readonly holds: (db: Database) => boolean;
   /** Build switch. When false this build does not know the name, and a store that holds it is refused. */
@@ -78,9 +84,28 @@ function tableExists(db: Database, name: string, schema = "main"): boolean {
 
 export interface PresentFence { name: string; release: string }
 
-/** The names on disk. Throws when the table exists but cannot be read as names. */
+/**
+ * The table's shape must be the one every version-9 build writes: `name` the primary key, `release` and `since` required.
+ * A later column is allowed only if it is nullable or has a default, so that this build's inserts still succeed.
+ */
+function validateFenceTable(db: Database): void {
+  const columns = db.query<{ name: string; type: string; notnull: number; dflt_value: unknown; pk: number }, []>(
+    "PRAGMA table_info(required_feature)").all();
+  const column = (name: string) => columns.find(c => c.name === name);
+  const name = column("name");
+  const release = column("release");
+  const since = column("since");
+  const ok = name?.pk === 1 && name.type.toUpperCase() === "TEXT" && columns.filter(c => c.pk > 0).length === 1 &&
+    release?.type.toUpperCase() === "TEXT" && release.notnull === 1 &&
+    since?.type.toUpperCase() === "INTEGER" && since.notnull === 1 &&
+    columns.every(c => ["name", "release", "since"].includes(c.name) || c.notnull === 0 || c.dflt_value !== null);
+  if (!ok) throw new Error("required_feature has an unexpected shape");
+}
+
+/** The names on disk. Throws when the table exists but cannot be read as names, or has an unexpected shape. */
 export function presentFences(db: Database): PresentFence[] {
   if (!tableExists(db, "required_feature")) return [];
+  validateFenceTable(db);
   return db.query<PresentFence, []>("SELECT name, release FROM required_feature ORDER BY name").all()
     .map(({ name, release }) => ({ name: String(name), release: String(release) }));
 }
@@ -150,30 +175,56 @@ export function syncLocalFences(db: Database): void {
 // ── commit ownership ──────────────────────────────────────────────────────────────────────────────────────────────
 
 const ownedDepth = new WeakMap<Database, number>();
-const guarded = new WeakMap<Database, Set<string>>();
+const guarded = new WeakSet<Database>();
+
+/** Known fences: the ones whose tables this build creates and guards. */
+function knownActive(): LocalFence[] {
+  if (!namedFences()) return [];
+  return activeFences().filter(fence => fence.enabled?.() !== false);
+}
+
+/** Create every known fence's tables. Runs inside migration's transaction, after admission. */
+export function createFenceTables(db: Database): void {
+  for (const fence of knownActive()) fence.schema(db);
+}
+
+function guardTables(): string[] {
+  return [...new Set(["required_feature", ...knownActive().flatMap(fence => fence.tables)])];
+}
+
+const guardName = (table: string, op: string) => `local_fence_guard_${table}_${op.toLowerCase()}`;
 
 /**
- * Create, for this connection, the guards that refuse a write to a fence's tables (and to `required_feature`) outside
- * an owned transaction: direct transactions and autocommit statements fail at the statement. TEMP objects never change
- * `state.db`. Idempotent; tables created later are guarded on the next call.
+ * Create, for this connection, the guards that refuse a write to a known fence's tables (and to `required_feature`)
+ * outside an owned transaction: direct transactions and autocommit statements fail at the statement. TEMP objects never
+ * change `state.db`. Runs when the event log's constructor finishes, after migration created every registered table, so
+ * each table is guarded before anything can write it. A registered table that does not exist then is a bug in its
+ * fence's `schema`, and the open fails.
  */
 export function installFenceGuards(db: Database): void {
   if (!fencesActive() || db.inTransaction) return;
-  let done = guarded.get(db);
-  if (!done) {
-    db.run("CREATE TEMP TABLE IF NOT EXISTS local_fence_owner (owner INTEGER NOT NULL)");
-    guarded.set(db, done = new Set());
-  }
-  const tables = new Set(["required_feature", ...activeFences().flatMap(fence => fence.tables)]);
-  for (const table of tables) {
-    if (done.has(table) || !tableExists(db, table)) continue;
+  db.run("CREATE TEMP TABLE IF NOT EXISTS local_fence_owner (owner INTEGER NOT NULL)");
+  for (const table of guardTables()) {
+    if (!tableExists(db, table)) throw new Error(`local fence: registered table ${table} was not created by its fence's schema`);
     for (const op of ["INSERT", "UPDATE", "DELETE"]) {
-      db.run(`CREATE TEMP TRIGGER IF NOT EXISTS local_fence_guard_${table}_${op.toLowerCase()} BEFORE ${op} ON main.${table}
+      db.run(`CREATE TEMP TRIGGER IF NOT EXISTS ${guardName(table, op)} BEFORE ${op} ON main.${table}
         WHEN NOT EXISTS (SELECT 1 FROM temp.local_fence_owner)
         BEGIN SELECT RAISE(ABORT, 'local fence: ${table} changed outside an owned transaction'); END`);
     }
-    done.add(table);
   }
+  guarded.add(db);
+}
+
+/**
+ * Before each owned commit: every guard must still exist. Dropping or recreating a registered table removes its TEMP
+ * triggers, and writes in between would be unguarded, so a lost guard fails the transaction rather than being reinstalled.
+ */
+function verifyFenceGuards(db: Database): void {
+  const expected = guardTables().flatMap(table => ["insert", "update", "delete"].map(op => guardName(table, op)));
+  const present = new Set(db.query<{ name: string }, []>("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'").all()
+    .map(row => row.name));
+  const lost = expected.filter(name => !present.has(name));
+  if (lost.length) throw new Error(`local fence: guards lost (${lost.join(", ")}); a registered table was recreated`);
 }
 
 /**
@@ -188,8 +239,9 @@ export function ownedTransaction<T>(db: Database, fn: () => T): T {
     try { return db.transaction(fn).immediate(); } finally { ownedDepth.set(db, depth); }
   }
   if (db.inTransaction) return db.transaction(fn).immediate();
-  const active = fencesActive();
-  if (active) installFenceGuards(db);
+  // Guards exist on every event log connection once its constructor returns; migration's own transaction runs before.
+  const active = fencesActive() && guarded.has(db);
+  if (active) verifyFenceGuards(db);
   ownedDepth.set(db, 1);
   try {
     return db.transaction(() => {
@@ -210,7 +262,9 @@ export type LocalStateRefusal =
   | { kind: "newer_version"; found: number; supported: number }
   | { kind: "unknown_features"; found: number; features: PresentFence[] }
   | { kind: "legacy_state"; found: number; required: number; supported: number }
-  | { kind: "inconsistent"; found: number; reason: "version_without_names" | "names_below_version" | "malformed" };
+  | { kind: "inconsistent"; found: number; reason: "version_without_names" | "names_below_version" | "malformed" }
+  /** The store could not be read without changing it, so this build did not open it. */
+  | { kind: "unreadable"; found: number; detail: string };
 
 /** Whether this build opens the store. The caller provides one read snapshot. Never writes. */
 export function checkLocalState(db: Database): LocalStateRefusal | undefined {
@@ -233,7 +287,8 @@ export function checkLocalState(db: Database): LocalStateRefusal | undefined {
   return undefined;
 }
 
-const REPAIR = "Run 'bosun local-state repair' with the newest bosun release that has used this data directory.";
+const REPAIR = "Run 'bosun local-state repair' with a bosun build that knows every listed name.";
+const WRITER = "Run the bosun build that wrote it, or restore the data directory from a backup.";
 
 export function refusalMessage(refusal: LocalStateRefusal): string {
   const unchanged = "Nothing was changed.";
@@ -253,12 +308,15 @@ export function refusalMessage(refusal: LocalStateRefusal): string {
     case "inconsistent":
       switch (refusal.reason) {
         case "version_without_names":
-          return `state.db is at version ${refusal.found} but lists no local state names, so this bosun cannot tell what it holds. ${REPAIR} ${unchanged}`;
+          return `state.db is at version ${refusal.found} but lists no local state names, so no build can tell what it holds. ${WRITER} ${unchanged}`;
         case "names_below_version":
           return `state.db lists local state names at version ${refusal.found}, below 9, so it is inconsistent. ${REPAIR} ${unchanged}`;
         case "malformed":
-          return `state.db has a required_feature table this bosun cannot read. Run the bosun release that wrote it, or restore the data directory from a backup. ${unchanged}`;
+          return `state.db has a required_feature table this bosun cannot read. ${WRITER} ${unchanged}`;
       }
+    case "unreadable":
+      return `state.db could not be checked without changing it (${refusal.detail}), so this bosun did not open it. ` +
+        `Run the bosun build that last used this data directory, or restore it from a backup. ${unchanged}`;
   }
 }
 
@@ -276,6 +334,7 @@ export function refusalFields(refusal: LocalStateRefusal): {
   if (refusal.kind === "unknown_features") return { unknownFeatures: refusal.features };
   if (refusal.kind === "legacy_state") return { requiredSchemaVersion: refusal.required };
   if (refusal.kind === "inconsistent") return { inconsistent: refusal.reason };
+  if (refusal.kind === "unreadable") return { inconsistent: "unreadable" };
   return {};
 }
 
@@ -288,16 +347,44 @@ export function supportedSchemaVersion(found: number, fields: ReturnType<typeof 
 
 export interface LocalStateInspection { found: number; names: PresentFence[]; refusal?: LocalStateRefusal }
 
-/** Read the version, the names and the numbered rows in one snapshot, read-only. Undefined for an absent store. */
-export function inspectLocalStateFile(path: string): LocalStateInspection | undefined {
+/** A store that does not exist yet, or an empty file: initialization has nothing to protect. */
+export function freshStore(path: string): boolean {
+  if (path === ":memory:") return true;
   const st = lstatSync(path, { throwIfNoEntry: false });
-  if (!st?.isFile() || (st.size === 0 && !existsSync(`${path}-wal`))) return undefined;
-  const db = new Database(path, { readonly: true });
+  return !st || (st.isFile() && st.size === 0 && !existsSync(`${path}-wal`) && !existsSync(`${path}-journal`));
+}
+
+/**
+ * Open a store for inspection without changing any file. Without sidecars, SQLite's `immutable` mode reads the main file
+ * and creates nothing. With a `-wal`, a read-only connection is safe only when the `-shm` exists too: without it SQLite
+ * would create one. A `-journal` may be hot, which a read-only connection refuses to roll back. Throws when no safe way
+ * exists; callers fail closed.
+ */
+export function openForInspection(path: string): Database {
+  const wal = existsSync(`${path}-wal`);
+  if (wal && !existsSync(`${path}-shm`)) throw new Error("a -wal file without its -shm file");
+  if (wal || existsSync(`${path}-journal`)) return new Database(path, { readonly: true });
+  return new Database(`file:${path.split("/").map(encodeURIComponent).join("/")}?immutable=1`, { readonly: true });
+}
+
+/**
+ * Read the version, the names and the numbered rows in one snapshot, without changing any file. Undefined for a fresh
+ * store. A store that cannot be read that way is refused as `unreadable`.
+ */
+export function inspectLocalStateFile(path: string): LocalStateInspection | undefined {
+  if (freshStore(path)) return undefined;
+  const st = lstatSync(path);
+  if (!st.isFile()) return { found: 0, names: [], refusal: { kind: "unreadable", found: 0, detail: "not a regular file" } };
+  let db: Database | undefined;
   try {
+    db = openForInspection(path);
     db.run("PRAGMA busy_timeout = 5000");
     return inspectSnapshot(db);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { found: 0, names: [], refusal: { kind: "unreadable", found: 0, detail } };
   } finally {
-    db.close();
+    db?.close();
   }
 }
 
@@ -316,38 +403,44 @@ export function inspectSnapshot(db: Database): LocalStateInspection {
 }
 
 /**
- * Check an existing store read-only before any persistent pragma. A refusal throws and changes nothing. A store that a
- * read-only connection cannot read is left to the check that `migrate()` repeats under the write lock.
+ * Check an existing store before the event log opens it for writing. A refusal throws, and so does a store that cannot be
+ * inspected without changing it: the open fails closed.
  */
 export function precheckLocalState(path: string): void {
-  let inspection: LocalStateInspection | undefined;
-  try { inspection = inspectLocalStateFile(path); } catch { return; }
-  if (inspection?.refusal) throw new LocalStateRefusedError(inspection.refusal);
+  const refusal = inspectLocalStateFile(path)?.refusal;
+  if (refusal) throw new LocalStateRefusedError(refusal);
 }
 
 /**
- * Repair an inconsistent store with this build: derive the names from this build's own fences, write exactly those
- * names and the version they need. Only the two repairable states are accepted; an unknown name, a malformed table or a
- * numbered refusal is refused unchanged. The caller holds the operator and daemon slots.
+ * Repair a store that lists names below version 9, with a build that knows every name: drop each name whose state this
+ * build can show is gone, and raise the store to 9 if any name still holds. It never lowers a store out of version 9 and
+ * never drops a name it cannot account for: a version-9 store without names, an unknown name, a malformed table and every
+ * other refusal stay refused unchanged. The caller holds the operator and daemon slots.
  */
 export function repairLocalState(path: string): { repaired: boolean; version: number; names: string[] } {
+  const before = inspectLocalStateFile(path);
+  if (!before) throw new Error("no local state to repair");
+  if (before.refusal && !(before.refusal.kind === "inconsistent" && before.refusal.reason === "names_below_version")) {
+    throw new LocalStateRefusedError(before.refusal);
+  }
   const db = new Database(path, { strict: true });
   try {
     db.run("PRAGMA busy_timeout = 5000");
     return db.transaction(() => {
       const refusal = checkLocalState(db);
       if (!refusal) return { repaired: false, version: userVersion(db), names: presentFences(db).map(row => row.name) };
-      if (refusal.kind !== "inconsistent" || refusal.reason === "malformed") throw new LocalStateRefusedError(refusal);
-      db.run(REQUIRED_FEATURE_SCHEMA);
+      if (refusal.kind !== "inconsistent" || refusal.reason !== "names_below_version") throw new LocalStateRefusedError(refusal);
+      // Every present name is known here: an unknown one is refused first. Each is dropped only if its predicate is false.
       const held = heldFences(db);
-      const present = presentFences(db).map(row => row.name);
-      for (const name of present) if (!held.includes(name)) db.query("DELETE FROM required_feature WHERE name = ?").run(name);
-      for (const name of held) {
-        if (!present.includes(name)) {
-          db.query("INSERT INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, testBuild()?.release ?? VERSION, Date.now());
-        }
+      for (const name of presentFences(db).map(row => row.name)) {
+        if (!held.includes(name)) db.query("DELETE FROM required_feature WHERE name = ?").run(name);
       }
-      setVersion(db, held.length ? LOCAL_STATE_VERSION : legacyRequiredVersion(db));
+      const release = testBuild()?.release ?? VERSION;
+      for (const name of held) {
+        db.query("INSERT OR IGNORE INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
+      }
+      const current = userVersion(db);
+      setVersion(db, held.length ? LOCAL_STATE_VERSION : Math.max(current, legacyRequiredVersion(db)));
       const after = checkLocalState(db);
       if (after) throw new LocalStateRefusedError(after);
       return { repaired: true, version: userVersion(db), names: held };

@@ -804,3 +804,34 @@ test("activation refuses a store the new build cannot open before stopping the i
     expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
   } finally { f.close(); }
 });
+
+test("activation fails closed when the target store cannot be inspected without changing it", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    fenceUnknown(f.locations.state.stateDb);
+    writeFileSync(`${f.locations.state.stateDb}-wal`, ""); // a detached -wal without its -shm
+    await expect(f.request("update", { ...next, restart: true })).rejects.toMatchObject({ code: "state_unreadable" });
+    expect(f.mutations).toEqual(["bootstrap"]);
+    expect(existsSync(`${f.locations.state.stateDb}-shm`)).toBeFalse();
+    expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+  } finally { f.close(); }
+});
+
+test("a resumed activation returns the store refusal before any rollback", async () => {
+  const f = fixture();
+  try {
+    await f.request("install");
+    await f.request("install", next);
+    f.interrupt("bootout");
+    const manifest = readFileSync(f.locations.manifest, "utf8");
+    const mutations = [...f.mutations];
+    fenceUnknown(f.locations.state.stateDb);
+    for (const options of [next, { ...next, commit: "d".repeat(40), build: 16 }]) {
+      await expect(f.request("update", { ...options, restart: true })).rejects.toMatchObject({ code: "schema_too_new" });
+      expect(f.mutations).toEqual(mutations);
+      expect(readFileSync(f.locations.manifest, "utf8")).toBe(manifest);
+      expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+    }
+  } finally { f.close(); }
+});

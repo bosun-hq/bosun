@@ -13,7 +13,7 @@ import { stagingRelayEndpoints } from "@bosun/identity";
 import { bosunPaths, type BosunPaths, type Env, prepareSlot, validateSlotState } from "./config.ts";
 import { existingFileLockHeld, slotLock } from "./enrollment.ts";
 import { EVENT_LOG_SCHEMA_VERSION, MAX_SCHEMA_VERSION } from "./eventlog.ts";
-import { inspectSnapshot, type PresentFence, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
+import { inspectSnapshot, openForInspection, type PresentFence, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
 import { runArgv, type Runner } from "./exec.ts";
 import { ensurePrivateSocketDirectory, verifyPrivateSocketFile, verifySameSocketInode } from "./local-pair.ts";
 import { LOCAL_RELAY_SOCKET, localRelayRpc } from "./local-relay.ts";
@@ -233,7 +233,8 @@ export function inspectDataDirectory(
   if (!st.isFile()) return { kind: "unrecognized" };
   let db: Database | undefined;
   try {
-    db = new Database(stateDb, { readonly: true });
+    // Never creates or changes a file; a store that cannot be read that way is unrecognized and left alone.
+    db = openForInspection(stateDb);
     db.run("BEGIN");
     const { found: uv, refusal } = inspectSnapshot(db);
     if (refusal) return { kind: "schema_too_new", schemaVersion: refusal.found, ...refusalFields(refusal) };

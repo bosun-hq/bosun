@@ -16,6 +16,7 @@ import {
 import { bundledStagingLocations, channelLocations, ensureLocalDaemon, inspectDataDirectory, type LocalBinarySpec } from "./local-takeover.ts";
 import { DaemonStore } from "./store.ts";
 import { SubtaskJournal, type ParentAttempt } from "./subtasks/journal.ts";
+import { S3DeleteOutbox, ensureS3OutboxSchema } from "./s3-outbox.ts";
 import { asBuild, downgradeReopen, fenceTable, preMechanismBuild, setTestBuild, tableFence, type TestBuild } from "./testing/local-fences.ts";
 
 const ALPHA = tableFence("test_alpha", "test_alpha_rows");
@@ -130,12 +131,12 @@ test("a fence is a name, not a floor; floors up to 8 behave as before", () => {
 test("names and moves into or out of 9 change only inside a transaction; numbered changes still may not", () => {
   setTestBuild(BOTH);
   const log = new SqliteEventLog(path);
-  fenceTable(log.db, "test_alpha_rows"); // created after the guards: an unguarded write a bug could make
-  log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+  // A row a bug or another connection left without its name (the guards are per connection).
+  raw(db => db.run("INSERT INTO test_alpha_rows VALUES ('r1')"));
   expect(() => syncLocalFences(log.db)).toThrow("outside a transaction");
   expect(committed()).toEqual({ version: 1, names: [] });
   // A numbered-only change outside a transaction is allowed, as clearThreadPrepare relies on.
-  log.db.run("DELETE FROM test_alpha_rows");
+  raw(db => db.run("DELETE FROM test_alpha_rows"));
   expect(syncSchemaVersion(log.db, 2)).toBe(2);
   // Leaving 9 with no name to change is still a transition.
   raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`));
@@ -318,13 +319,18 @@ test("an unknown name is refused without touching a live writer's database or WA
   live.close();
 });
 
-test("the check is repeated under the write lock before any DDL", () => {
+test("the check is repeated under the write lock before any DDL, and a refusal there changes no file", () => {
   fencedStore("delete");
+  const before = sha(path);
+  const files = readdirSync(dir).sort();
   let calls = 0;
   // Known while the read-only pre-check runs, unknown when migration revalidates: another writer's change in between.
   setTestBuild({ fences: [{ ...ALPHA, enabled: () => calls++ === 0 }, BETA] });
   expect(() => new SqliteEventLog(path)).toThrow("test_alpha (set by bosun 9.9.0)");
   expect(calls).toBe(2);
+  // The journal-mode conversion waits for admission: the rollback-journal store keeps its bytes and gains no sidecar.
+  expect(sha(path)).toBe(before);
+  expect(readdirSync(dir).sort()).toEqual(files);
   raw(db => {
     expect(names(db)).toEqual(["test_alpha"]);
     expect(version(db)).toBe(LOCAL_STATE_VERSION);
@@ -356,32 +362,61 @@ test("takeover reports the unknown names, both listed, with the release that set
   expect(sha(file)).toBe(before);
 });
 
-test("version 9 with no names and names below 9 are refused, then repaired by a compatible build", () => {
+test("version 9 with no names and names below 9 are refused; repair only raises or drops names it can account for", () => {
   setTestBuild(BOTH);
   open().close();
   raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`));
   let before = sha(path);
-  expect(() => new SqliteEventLog(path)).toThrow("lists no local state names");
+  expect(() => new SqliteEventLog(path)).toThrow("lists no local state names, so no build can tell what it holds. " +
+    "Run the bosun build that wrote it, or restore the data directory from a backup.");
+  expect(() => repairLocalState(path)).toThrow("Run the bosun build that wrote it");
   expect(sha(path)).toBe(before);
-  expect(repairLocalState(path)).toEqual({ repaired: true, version: 1, names: [] });
-  open().close();
 
-  const log = open();
-  set(log.db, "alpha", true);
-  log.close();
-  raw(db => db.run("PRAGMA user_version = 7"));
+  // Names below 9: a held known name raises the store to 9.
+  raw(db => {
+    db.run("PRAGMA user_version = 7");
+    db.run("INSERT INTO test_alpha_rows VALUES ('r1')");
+    db.run("INSERT INTO required_feature VALUES ('test_alpha', '9.9.0', 1)");
+  });
   before = sha(path);
   expect(() => new SqliteEventLog(path)).toThrow("lists local state names at version 7, below 9");
   expect(sha(path)).toBe(before);
   expect(repairLocalState(path)).toEqual({ repaired: true, version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
   expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_alpha"] });
 
-  // An unknown name cannot be repaired by this build.
-  raw(db => db.run("PRAGMA user_version = 7"));
+  // Names below 9 whose state is gone: dropped, and the version is not lowered.
+  raw(db => {
+    db.run("DELETE FROM test_alpha_rows");
+    db.run("PRAGMA user_version = 4");
+  });
+  expect(repairLocalState(path)).toEqual({ repaired: true, version: 4, names: [] });
+  expect(committed()).toEqual({ version: 4, names: [] });
+
+  // An unknown name below 9 cannot be repaired by this build.
+  raw(db => {
+    db.run("INSERT INTO required_feature VALUES ('test_alpha', '9.9.0', 1)");
+    db.run("PRAGMA user_version = 7");
+  });
   setTestBuild(ONLY_BETA);
   before = sha(path);
   expect(() => repairLocalState(path)).toThrow("test_alpha (set by bosun 9.9.0)");
   expect(sha(path)).toBe(before);
+});
+
+test("repair never lowers a version-9 store with protected rows but no names, with any build", () => {
+  setTestBuild(BOTH);
+  const log = open();
+  set(log.db, "alpha", true);
+  log.close();
+  raw(db => db.run("DELETE FROM required_feature"));
+  const before = sha(path);
+  for (const build of [undefined, ONLY_ALPHA, BOTH]) {
+    setTestBuild(build);
+    expect(() => repairLocalState(path)).toThrow("lists no local state names");
+    expect(sha(path)).toBe(before);
+    expect(() => new SqliteEventLog(path)).toThrow("lists no local state names");
+  }
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: [] });
 });
 
 test("a malformed name table is refused and is not repaired", () => {
@@ -636,3 +671,129 @@ test("production code cannot reach the test registry", () => {
   expect(offenders).toEqual([]);
   expect(checkLocalState(new Database(":memory:"))).toBeUndefined();
 });
+
+// ── changes after code review ─────────────────────────────────────────────────────────────────────────────────────
+
+test("a WAL copy without sidecars is checked without creating them, and refused unchanged", () => {
+  fencedStore("wal");
+  const copy = join(dir, "copy");
+  mkdirSync(copy);
+  raw(db => db.run("PRAGMA wal_checkpoint(TRUNCATE)")); // everything is in the main file
+  writeFileSync(join(copy, "state.db"), readFileSync(path)); // copied without -wal and -shm
+  const file = join(copy, "state.db");
+  const before = sha(file);
+  setTestBuild(ONLY_BETA);
+  expect(() => new SqliteEventLog(file)).toThrow("test_alpha (set by bosun 9.9.0)");
+  expect(sha(file)).toBe(before);
+  expect(readdirSync(copy)).toEqual(["state.db"]);
+  // The build that knows the name opens it; sidecars appear only after admission.
+  setTestBuild(BOTH);
+  open(file).close();
+});
+
+test("a store that cannot be inspected without changing it is refused, and nothing is created", () => {
+  fencedStore("wal");
+  const copy = join(dir, "copy");
+  mkdirSync(copy);
+  const file = join(copy, "state.db");
+  writeFileSync(file, readFileSync(path));
+  writeFileSync(`${file}-wal`, readFileSync(`${path}-wal`)); // a -wal without its -shm
+  const before = [sha(file), sha(`${file}-wal`)];
+  setTestBuild(BOTH);
+  expect(() => new SqliteEventLog(file)).toThrow("state.db could not be checked without changing it (a -wal file without its -shm file)");
+  expect([sha(file), sha(`${file}-wal`)]).toEqual(before);
+  expect(readdirSync(copy).sort()).toEqual(["state.db", "state.db-wal"]);
+  expect(inspectDataDirectory(copy, "local").kind).toBe("unrecognized");
+  expect(readdirSync(copy).sort()).toEqual(["state.db", "state.db-wal"]);
+});
+
+test("a malformed name table is refused before migration, even empty and below 9", () => {
+  setTestBuild(BOTH);
+  open().close();
+  raw(db => {
+    db.run("DROP TABLE required_feature");
+    db.run("CREATE TABLE required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL) STRICT");
+    db.run("PRAGMA user_version = 8");
+  });
+  const before = sha(path);
+  for (const build of [BOTH, undefined]) {
+    setTestBuild(build);
+    expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+    expect(sha(path)).toBe(before);
+  }
+  // A later optional column is accepted; a required one without a default is not.
+  raw(db => {
+    db.run("DROP TABLE required_feature");
+    db.run("CREATE TABLE required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL, note TEXT) STRICT");
+  });
+  setTestBuild(BOTH);
+  open().close();
+  raw(db => db.run("ALTER TABLE required_feature ADD COLUMN level INTEGER NOT NULL DEFAULT 0"));
+  open().close();
+  raw(db => {
+    db.run("DROP TABLE required_feature");
+    db.run("CREATE TABLE required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL, level INTEGER NOT NULL) STRICT");
+  });
+  expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+});
+
+/** A fence on an existing feature table whose constructor creates it and then writes in autocommit. */
+const OUTBOX: TestBuild = { fences: [{
+  name: "test_outbox", tables: ["s3_delete_outbox"], schema: ensureS3OutboxSchema,
+  holds: db => !!db.query("SELECT 1 FROM s3_delete_outbox LIMIT 1").get(),
+}] };
+const entry = { storageId: "st_1", blob: "blob_1", thread: "thr_1" };
+
+test("a registered table is guarded before its feature's constructor can write it", () => {
+  setTestBuild(OUTBOX);
+  const store = new DaemonStore(new SqliteEventLog(path));
+  const outbox = new S3DeleteOutbox(store.log.db, () => undefined);
+  const refused = "s3_delete_outbox changed outside an owned transaction";
+  expect(() => outbox.enqueue([entry])).toThrow(refused);
+  expect(() => store.log.db.transaction(() => outbox.enqueue([entry])).immediate()).toThrow(refused);
+  expect(committed()).toEqual({ version: 1, names: [] });
+  expect(store.log.db.query("SELECT COUNT(*) AS n FROM s3_delete_outbox").get()).toEqual({ n: 0 });
+  store.atomic(() => outbox.enqueue([entry]));
+  expect(committed()).toEqual({ version: LOCAL_STATE_VERSION, names: ["test_outbox"] });
+  store.close();
+  // Every new connection is guarded the same way before it returns.
+  const again = new SqliteEventLog(path);
+  expect(() => again.db.run("DELETE FROM s3_delete_outbox")).toThrow(refused);
+  again.close();
+});
+
+test("a registered table recreated after the guards fails the next owned commit instead of going unguarded", () => {
+  setTestBuild(BOTH);
+  const store = new DaemonStore(new SqliteEventLog(path));
+  store.log.db.run("DROP TABLE test_alpha_rows");
+  fenceTable(store.log.db, "test_alpha_rows");
+  expect(() => store.atomic(() => store.log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')")))
+    .toThrow("guards lost (local_fence_guard_test_alpha_rows_insert");
+  expect(committed()).toEqual({ version: 1, names: [] });
+  store.close();
+});
+
+test("a registered fence whose schema does not create its table fails the open", () => {
+  setTestBuild({ fences: [{ name: "test_broken", tables: ["test_broken_rows"], schema: () => {}, holds: () => false }] });
+  expect(() => new SqliteEventLog(path)).toThrow("registered table test_broken_rows was not created by its fence's schema");
+});
+
+// A real release from before named fences, for release checks: BOSUN_PRE_FENCE_BINARY=/path/to/bosun bun test …
+const PRE_FENCE_BINARY = process.env.BOSUN_PRE_FENCE_BINARY;
+test.skipIf(!PRE_FENCE_BINARY)("a real pre-mechanism binary opens this build's store and refuses version 9", async () => {
+  const home = mkdtempSync(join(dir, "older-"));
+  chmodSync(home, 0o700);
+  const file = join(home, "state.db");
+  setTestBuild(undefined); // the production registry: what this release writes
+  new DaemonStore(new SqliteEventLog(file)).close();
+  const status = async () => {
+    const child = Bun.spawn([PRE_FENCE_BINARY!, "status", "--json"], { env: { ...process.env, BOSUN_HOME: home, NODE_ENV: "" },
+      stdout: "pipe", stderr: "pipe" });
+    return { code: await child.exited, err: await new Response(child.stderr).text() };
+  };
+  expect((await status()).code).toBe(0);
+  raw(db => db.run(`PRAGMA user_version = ${LOCAL_STATE_VERSION}`), file);
+  const refused = await status();
+  expect(refused.code).not.toBe(0);
+  expect(refused.err).toContain("state.db schema 9 is newer than this bosun (8)");
+}, 30_000);

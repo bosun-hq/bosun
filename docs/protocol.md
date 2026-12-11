@@ -5756,10 +5756,17 @@ While any name is set, the version is 9; when none is set, the version
 returns to the highest of 1 to 8 that the remaining state requires, so
 earlier releases can open the store again. A writer opens its store only
 if it knows every name set and would open the remaining numbered state;
-otherwise it refuses to start, changes nothing, and reports each unknown
-name with the release that set it. A store at version 9 with no names, or
-with names below version 9, is refused as inconsistent. A release whose
-newest version is 8 or below refuses version 9. Later features each define
+otherwise it refuses to start and reports each unknown name with the
+release that set it. A writer that implements named fences reads the
+store without writing before it opens it for writing, refuses a store it
+cannot read that way, and changes no stored data when it refuses; only if
+another process changes a WAL-mode store during the open may SQLite create
+its `-wal` and `-shm` files beside it. A store at version 9 with no names,
+or with a malformed name table, is refused and cannot be repaired by a
+build that did not write it. A store with names below version 9 is refused
+as inconsistent until a build that knows every name raises it. A release
+whose newest version is 8 or below refuses version 9, but it may convert
+the store's journal mode before it refuses. Later features each define
 a fence name, never a new version number; a number above 9 is reserved for
 a change to this mechanism. Fence names are local to one machine: they are
 absent from the peer protocol and are never sent to the relay or another

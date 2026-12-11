@@ -27,7 +27,7 @@ import type { ScratchPin } from "./scratch/files.ts";
 import { ProfileStore } from "./profiles.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
 import type { ProfileId } from "@bosun/protocol";
-import { installFenceGuards, ownedTransaction } from "./local-fences.ts";
+import { ownedTransaction } from "./local-fences.ts";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
@@ -310,7 +310,6 @@ export class DaemonStore {
       this.durable(() => this.fencePreparations());
     }
     this.profiles = profilesEnforced() ? new ProfileStore(this.log.db, Date.now) : undefined;
-    installFenceGuards(this.log.db);
   }
 
   /**

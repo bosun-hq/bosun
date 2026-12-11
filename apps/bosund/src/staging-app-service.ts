@@ -92,15 +92,21 @@ export function markStagingAppReady(paths: BosunPaths, nonce: string, device: st
   if (buildCommit) writePrivate(join(paths.home, "app-ready.json"), { commit: buildCommit, nonce, device });
 }
 
+/** Failures of the target-store check: never a reason to roll back or touch the service. */
+const STORE_REFUSALS = new Set(["schema_too_new", "state_unreadable"]);
+
 /**
- * The full local state check on the store a new binary would open (protocol §8.8), read-only and in one snapshot. It
- * runs before an incumbent is stopped or replaced. This process is the candidate build, so its registry is the one
- * that would open the store. A store this check cannot read is left to the daemon's own check.
+ * The full local state check on the store a new binary would open (protocol §8.8), in one snapshot and without changing
+ * any file. It runs before an incumbent is stopped, replaced or rolled back. This process is the candidate build, so its
+ * registry is the one that would open the store. It fails closed: a store it cannot inspect safely is refused too.
  */
 function refuseUnopenableStore(paths: BosunPaths): void {
   let inspection;
-  try { inspection = inspectLocalStateFile(paths.stateDb); } catch { return; }
+  try { inspection = inspectLocalStateFile(paths.stateDb); } catch (error) {
+    throw new StagingServiceError("state_unreadable", { detail: error instanceof Error ? error.message : String(error) });
+  }
   const refusal = inspection?.refusal;
+  if (refusal?.kind === "unreadable") throw new StagingServiceError("state_unreadable", { detail: refusal.detail });
   if (refusal) {
     const fields = refusalFields(refusal);
     throw new StagingServiceError("schema_too_new", { foundSchemaVersion: refusal.found,
@@ -416,6 +422,8 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       }
     }
     return await withStagingAppUnit(ctx, async unit => {
+      // A store the candidate would refuse is reported before any removal, rollback, unload or replacement below.
+      if (request.action !== "uninstall") refuseUnopenableStore(where.state);
       let currentUnit = await inspect();
       let saved: Manifest = readBinding(currentUnit) ?? binding;
       const save = (value: Manifest) => { writePrivate(where.manifest, value); saved = value; };
@@ -635,7 +643,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
         await awaitReady(candidate);
         return await completeActivation(candidate);
       } catch (error) {
-        if (error instanceof StagingServiceError && error.code === "operation_in_progress") throw error;
+        if (error instanceof StagingServiceError && (error.code === "operation_in_progress" || STORE_REFUSALS.has(error.code))) throw error;
         if (saved.activation) {
           try {
             const broken = await rollback();
