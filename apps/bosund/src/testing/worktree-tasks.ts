@@ -43,7 +43,9 @@ export function scriptedAdapters() {
       async startRun(input: StartRunInput) {
         const refusal = hooks.refuse?.(info.thread);
         if (refusal === "throw") throw new Error("synthetic submission failure");
-        if (refusal) return { ok: false, failure: { class: refusal, retryable: false, message: "synthetic refusal" } };
+        if (refusal) {
+          return { ok: false, code: "runtime_unavailable", failure: { class: refusal, retryable: false, message: "synthetic refusal" } };
+        }
         active = input.run;
         config.sink.record({ kind: "user_message", item: input.message.item, run: input.run, ts: Date.now(), status: "completed",
           data: { text: input.message.text, origin: input.message.origin, from: input.message.from, delivery: input.delivery } });

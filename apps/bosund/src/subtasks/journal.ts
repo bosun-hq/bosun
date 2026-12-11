@@ -8,6 +8,7 @@ import { profilesEnforced } from "../profile-enforcement.ts";
 import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
 import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
+import { RETRY_FENCE_TABLES } from "./retry-fence.ts";
 
 export type StoredTaskPolicyRule = Omit<TaskPolicyRule, "maxMode"> & { maxMode: BosunMode };
 export type StoredTaskPolicy = { rule: StoredTaskPolicyRule; revision: number };
@@ -48,6 +49,11 @@ export interface Spawn extends AttemptId, TaskOrchestrationSpawn {
    * only its wire form says version 2.
    */
   profile?: ProfileId;
+  /**
+   * The child starts only after the exact-start check succeeds (§8.4.1). A journal spawn with it keeps orchestration
+   * version 1; only its wire form says version 3. It belongs to one signed user retry.
+   */
+  exactStart?: true;
 }
 
 export interface TaskAck extends AttemptId, TaskOrchestrationAck {
@@ -152,6 +158,8 @@ export interface TargetAttempt extends AttemptId {
   state: TaskState;
   /** The subtask profile the spawn named; kept after the spawn is dropped at settlement. */
   profile?: ProfileId;
+  /** The spawn required an exact start (version 3); kept after the spawn is dropped at settlement. */
+  exactStart?: true;
   spawn?: Spawn;
   spawnDigest?: string;
   isolated?: { base?: string };
@@ -210,11 +218,7 @@ export type Effect =
 
 export type ChildAnswer = VerifiedAnswer & { childThread: string };
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS subtask_parent (
-  attempt TEXT PRIMARY KEY, task TEXT NOT NULL, current INTEGER NOT NULL, body TEXT NOT NULL
-) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS subtask_parent_current ON subtask_parent (task) WHERE current = 1;
+const SCHEMA = `${RETRY_FENCE_TABLES}
 CREATE TABLE IF NOT EXISTS subtask_heartbeat_key (
   attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL,
   list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0
@@ -224,9 +228,6 @@ CREATE TABLE IF NOT EXISTS subtask_heartbeat_clock (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS subtask_queue_clock (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1), sequence INTEGER NOT NULL
-) STRICT;
-CREATE TABLE IF NOT EXISTS subtask_target (
-  attempt TEXT PRIMARY KEY, body TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS subtask_reference (
   attempt TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (attempt, ref)
@@ -277,11 +278,6 @@ CREATE INDEX IF NOT EXISTS subtask_peer_messages_inbox
   ON subtask_peer_messages (to_task, to_attempt, created_at, id);
 CREATE INDEX IF NOT EXISTS subtask_peer_messages_pending
   ON subtask_peer_messages (to_task, to_attempt) WHERE delivered_at IS NULL;
-CREATE TABLE IF NOT EXISTS subtask_user_retry (
-  attempt TEXT PRIMARY KEY, task TEXT NOT NULL, from_attempt TEXT NOT NULL UNIQUE, command TEXT NOT NULL,
-  ceiling TEXT NOT NULL, action TEXT NOT NULL, model_source TEXT NOT NULL CHECK (model_source IN ('sent', 'default')),
-  spawn TEXT NOT NULL, digest TEXT NOT NULL, sender TEXT NOT NULL, signed_id TEXT NOT NULL, at INTEGER NOT NULL
-) STRICT;
 CREATE TABLE IF NOT EXISTS subtask_user_retry_fence (attempt TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS subtask_task_counter (
   task TEXT PRIMARY KEY, user_retries INTEGER NOT NULL CHECK (user_retries BETWEEN 0 AND 3)
@@ -512,6 +508,10 @@ export class SubtaskJournal {
   }
 
   putParent(row: ParentAttempt): void {
+    this.atomic(() => this.writeParentRow(row));
+  }
+
+  private writeParentRow(row: ParentAttempt): void {
     this.db.query(`
       INSERT INTO subtask_parent VALUES (?, ?, ?, ?)
       ON CONFLICT(attempt) DO UPDATE SET current = excluded.current, body = excluded.body
@@ -544,6 +544,10 @@ export class SubtaskJournal {
   }
 
   putTarget(row: TargetAttempt): void {
+    this.atomic(() => this.writeTargetRow(row));
+  }
+
+  private writeTargetRow(row: TargetAttempt): void {
     this.db.query(`
       INSERT INTO subtask_target VALUES (?, ?)
       ON CONFLICT(attempt) DO UPDATE SET body = excluded.body
@@ -715,9 +719,11 @@ export class SubtaskJournal {
 
   /** Write once: a second snapshot for the same attempt or ended attempt fails the enclosing transaction. */
   putUserRetry(snapshot: UserRetrySnapshot): void {
-    this.db.query("INSERT INTO subtask_user_retry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-      snapshot.attempt, snapshot.task, snapshot.from, snapshot.command, snapshot.ceiling, snapshot.action,
-      snapshot.modelSource, JSON.stringify(snapshot.spawn), snapshot.digest, snapshot.sender, snapshot.signedId, snapshot.at);
+    this.atomic(() => {
+      this.db.query("INSERT INTO subtask_user_retry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        snapshot.attempt, snapshot.task, snapshot.from, snapshot.command, snapshot.ceiling, snapshot.action,
+        snapshot.modelSource, JSON.stringify(snapshot.spawn), snapshot.digest, snapshot.sender, snapshot.signedId, snapshot.at);
+    });
   }
 
   userRetriesUsed(task: string): number {

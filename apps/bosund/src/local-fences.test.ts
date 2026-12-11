@@ -10,7 +10,7 @@ import {
   syncSchemaVersion, USER_RETRY_SCHEMA_VERSION,
 } from "./eventlog.ts";
 import {
-  checkLocalState, installFenceGuards, LOCAL_FENCES, LocalStateRefusedError, ownedTransaction, presentFences,
+  checkLocalState, installFenceGuards, LocalStateRefusedError, ownedTransaction, presentFences,
   repairLocalState, syncLocalFences, withLocalStateInspection,
 } from "./local-fences.ts";
 import { bundledStagingLocations, channelLocations, ensureLocalDaemon, inspectDataDirectory, type LocalBinarySpec } from "./local-takeover.ts";
@@ -77,8 +77,8 @@ const queuedRetry: ParentAttempt = {
 
 // ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
 
-test("the production registry is empty and adds no SQL, no guard and no name to any commit", () => {
-  expect(LOCAL_FENCES).toEqual([]);
+test("an empty registry adds no SQL, no guard and no name to any commit", () => {
+  setTestBuild({ fences: [] });
   const store = new DaemonStore(new SqliteEventLog(path));
   const db = store.log.db;
   const journal = new SubtaskJournal(db);
