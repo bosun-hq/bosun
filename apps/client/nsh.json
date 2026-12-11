@@ -1,8 +1,8 @@
 {
   "name": "Bosun",
   "id": "dev.bosun.client.dev",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.1.1",
+  "build": 2,
   "nsh": ">=0.6.1, <0.7",
   "appearance": "system",
   "theme": "theme.json",
