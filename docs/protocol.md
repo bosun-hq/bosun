@@ -6547,10 +6547,12 @@ filesystem, command or network confinement for it.
   tool call. A question tool call is never shown with its raw input:
   when it is not shown as a card, it is shown, after its turn ends, as a
   question to reply to with a new message (`delivery: "follow_up"`) when
-  it was displayable and not relayable, or otherwise as a tool call
-  without its input. Bosun cannot tell which native agent asked. Answers
+  it was displayable and not relayable and the writer release records that
+  a conformance run showed an ordinary message running a normal turn after
+  an unanswered question, or otherwise as a tool call without its input. Bosun cannot tell which native agent asked. Answers
   are stored in the question record and in the CLI's own storage, like
-  a message.
+  a message. While it relays them the writer advertises
+  `runtimes[].relaysQuestions` (§11.5).
 - **Turns.** One prompt at a time; `steer` returns `stale_run`. A
   transport failure before the prompt line is written leaves the message
   queued. The message is delivered once the CLI shows it received the
@@ -6747,6 +6749,15 @@ The parent machine picks the child thread with the **target as writer** (`thread
   parsed cannot run and carries no `buildState`. Such a row also reports `healthy: false`
   and carries no `profiles`. A reader drops any other value and the field
   on any other runtime. Older readers ignore it.
+- **`runtimes[].relaysQuestions`.** `true` on the `agy` row while the
+  writer relays that CLI's questions (§10.5, Questions): `agyQuestions`
+  is not turned off, and the version discovery read and the version
+  `initialize` reported are both on its list of question versions,
+  supported and not quarantined, for a CLI that is not signed out.
+  Otherwise the field is absent. A reader keeps only literal `true`, and
+  a client says in that runtime's consent statement that questions arrive
+  as question cards only for a row that carries it. Older readers ignore
+  it.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is

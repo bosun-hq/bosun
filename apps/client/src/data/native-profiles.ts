@@ -67,7 +67,7 @@ export const DSH_SUMMARY = "DSH 自行决定哪些操作要先问你；Bosun 只
 /**
  * What the Antigravity profile means, read before every signature that names it: the consent sheet of a new thread or a switch,
  * and the adoption confirmation. `machine` is the name of the machine that would run Antigravity. `relaysQuestions` is that
- * machine saying it relays the CLI's questions (§10.5): no writer publishes that yet, so nothing passes it.
+ * machine saying it relays the CLI's questions (`machineRelaysQuestions`).
  */
 export function agyStatement(machine: string, relaysQuestions = false): string[] {
   return [
@@ -79,6 +79,11 @@ export function agyStatement(machine: string, relaysQuestions = false): string[]
     ...(relaysQuestions ? ["Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。"] : []),
     "Antigravity 是实验性的。",
   ];
+}
+
+/** Whether a machine's verified inventory says it relays the questions of a profile's runtime (§11.5). */
+export function machineRelaysQuestions(machine: Pick<Machine, "runtimes"> | undefined, profile: ProfileId): boolean {
+  return !!machine?.runtimes?.some(row => row.id === PROFILE_RUNTIMES[profile] && row.relaysQuestions === true);
 }
 
 /** The statement of a profile, for the sentences every profile shares (consent, explainer, adoption). */
@@ -688,5 +693,6 @@ export function switchProfile(machine: Pick<Machine, "name" | "runtimes" | "task
   if (!machine) return { blocked: `还不知道这台机器是否支持 ${runtime} 执行配置。` };
   const offer = profileOffer(machine, wire)!;
   if (!offer.offered) return { blocked: offer.reason };
-  return { profile: offer.profile, sheet: consentSheet(offer.profile, machine.name, { kind: "switch", thread, from }) };
+  return { profile: offer.profile, sheet: consentSheet(offer.profile, machine.name, { kind: "switch", thread, from },
+    machineRelaysQuestions(machine, offer.profile)) };
 }

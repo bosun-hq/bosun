@@ -1,5 +1,5 @@
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
-import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
+import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
@@ -2621,7 +2621,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const profileExplainerView = () => {
     const profile = threadProfile();
     if (!profile) return undefined;
-    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile() });
+    return threadProfileExplainer(profile, { machine: machineLabel(summary()!.location.machineId), offer: adoptionOffer(), writable: canAdoptProfile(),
+      relaysQuestions: profile.kind === "valid" && machineRelaysQuestions(profileMachine() ?? undefined, profile.profile) });
   };
   const openProfileExplainer = () => {
     const id = selectedId();
@@ -2652,7 +2653,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const id = summary()!.location.machineId;
     return { kind: "ready", confirmation: adoptionConfirmation({
       thread: summary()!.title, machine: machineLabel(id), runtime: runtimeLabel(open.runtime), recorded: open.recorded,
-      queued: queued().length,
+      queued: queued().length, relaysQuestions: machineRelaysQuestions(profileMachine() ?? undefined, offer.profile),
     }) };
   };
   /** Signs the adoption the person confirmed: re-checked against the thread's current verified state, a new command id each press. */

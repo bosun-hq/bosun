@@ -2,7 +2,8 @@
 // tool call written without its input, the two notices and the consent line. Pure TypeScript, no nsh.
 import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
-import { adoptionConfirmation, AGY_PROFILE, agyStatement, consentSheet } from "../../apps/client/src/data/native-profiles";
+import { readRuntimeSummaries } from "@bosun/identity";
+import { AGY_PROFILE, adoptionConfirmation, agyStatement, consentSheet, machineRelaysQuestions } from "../../apps/client/src/data/native-profiles";
 import { presentNotice } from "../../apps/client/src/data/notice-codes";
 import { timelineItem } from "../../apps/client/src/data/record-view";
 import type { QuestionItem } from "../../apps/client/src/data/types";
@@ -64,4 +65,14 @@ test("the consent statement says how questions arrive only for a machine that re
     expect(lines.slice(-2)).toEqual([line, "Antigravity 是实验性的。"]);
     expect(lines.filter(other => other !== line)).toEqual(agyStatement("mac-mini"));
   }
+});
+
+test("a machine relays only when its verified inventory row says so, and only for that runtime", () => {
+  const machine = (row: object) => ({ runtimes: readRuntimeSummaries([{ version: "1.5.25", login: "logged_in", ...row }]) });
+  expect(machineRelaysQuestions(machine({ id: "agy", relaysQuestions: true }), AGY_PROFILE)).toBe(true);
+  expect(machineRelaysQuestions(machine({ id: "agy" }), AGY_PROFILE)).toBe(false);
+  expect(machineRelaysQuestions(machine({ id: "agy", relaysQuestions: "true" }), AGY_PROFILE)).toBe(false);
+  expect(machineRelaysQuestions(machine({ id: "dsh", relaysQuestions: true }), AGY_PROFILE)).toBe(false);
+  expect(machineRelaysQuestions({ runtimes: null }, AGY_PROFILE)).toBe(false);
+  expect(machineRelaysQuestions(undefined, AGY_PROFILE)).toBe(false);
 });

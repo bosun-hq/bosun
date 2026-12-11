@@ -118,7 +118,9 @@ async function probeAgy(binary: string, env: Env, version: string | null, option
   const final = state.versionGate(reported);
   if (final) return gated(reported, final);
   const models = state.catalog.models(reported);
-  return { login, version: reported, health: healthy(at), ...(models && { models }) };
+  // An open advertises form elicitation for the printed version and relays only if the reported one is listed too.
+  const relays = login !== "logged_out" && state.relaysQuestions(version) && state.relaysQuestions(reported);
+  return { login, version: reported, health: healthy(at), ...(models && { models }), ...(relays && { relaysQuestions: true as const }) };
 }
 
 /** The Antigravity CLI row as the quarantine stands now, which may be later than its probe. */
@@ -126,7 +128,7 @@ export function currentAgyRow<T extends RuntimeInventory>(row: T, state: AgyStat
   if (row.id !== AGY.id || !row.installed || !state) return row;
   const gate = state.versionGate(row.version);
   if (!gate) return row;
-  const { models: _models, ...rest } = row;
+  const { models: _models, relaysQuestions: _relays, ...rest } = row;
   return { ...rest, health: gateHealth(at, gate.failure), ...(gate.state && { buildState: gate.state }) } as T;
 }
 

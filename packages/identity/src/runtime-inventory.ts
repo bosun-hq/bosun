@@ -46,6 +46,8 @@ export interface RuntimeSummary {
    * the writer quarantined that version, or the writer could not save a quarantine it applied. Only kept for `agy`.
    */
   buildState?: AgyBuildState;
+  /** The writer relays this runtime's questions as question cards (§10.5, Questions); absent when it does not. */
+  relaysQuestions?: true;
 }
 
 export const AGY_BUILD_STATES = ["outdated", "quarantined", "quarantine_unsaved"] as const;
@@ -128,6 +130,7 @@ export function readRuntimeSummaries(raw: unknown): RuntimeSummary[] | null {
     return [{ id, version: runtimeVersion(row.version), login, accountCount: count, limits,
       ...(models && { models }), ...(profiles && { profiles }), ...(buildState && { buildState }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
+      ...(row.relaysQuestions === true && { relaysQuestions: true as const }),
       ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
         ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),
         ...(typeof telemetry === "boolean" && { telemetry }),
