@@ -224,7 +224,8 @@ function validSpawn(body: Record<string, unknown>, profiles = false): body is Re
     (body.workspace === undefined || body.workspace === "shared" || body.workspace === "worktree") &&
     (body.base === undefined || (body.workspace === "worktree" && typeof body.base === "string" &&
       body.base.length > 0 && body.base.length <= 1024 && !body.base.includes("\0"))) &&
-    validId(body.runtime) && validId(body.project) && (body.orchestrationVersion === 1 || profiles && body.orchestrationVersion === 2
+    validId(body.runtime) && validId(body.project) && (body.orchestrationVersion === 1 ||
+      profiles && (body.orchestrationVersion === 2 || body.orchestrationVersion === 3)
       ? typeof body.mode === "string" && normalizePermissionMode(body.mode) === body.mode
       : MODES.some(mode => body.mode === mode)) &&
     typeof body.notAfter === "number" && Number.isSafeInteger(body.notAfter) && body.notAfter >= 0 &&
@@ -1834,12 +1835,18 @@ export class Subtasks {
   }
 
   private receiveSpawn(sender: VerifiedSender, wire: Spawn): Disposition {
-    // Replays compare the signed body exactly as it arrived; the journal keeps the version-1 form of a profile spawn.
+    // Replays compare the signed body exactly as it arrived; the journal keeps the version-1 form of a profile spawn
+    // and of an exact one. `exactStart` is the journal's own field: a body that names it is refused on every build.
     const spawnDigest = commandDigest({ op: "task_spawn", ...wire });
-    const read = this.profiles ? receivedSpawn(wire) : { spawn: wire };
+    const read: ReturnType<typeof receivedSpawn> = Object.hasOwn(wire, "exactStart") ? { reason: "invalid_schema" }
+      : this.profiles ? receivedSpawn(wire) : { spawn: wire };
+    const version = (wire as { orchestrationVersion?: unknown }).orchestrationVersion;
     const spawn: Spawn = "spawn" in read ? read.spawn
-      : { ...wire, ...((wire as { orchestrationVersion?: unknown }).orchestrationVersion === 2 && { orchestrationVersion: 1 }) };
-    if (!("spawn" in read)) delete spawn.profile;
+      : { ...wire, ...((version === 2 || version === 3) && { orchestrationVersion: 1 }) };
+    if (!("spawn" in read)) {
+      delete spawn.profile;
+      delete spawn.exactStart;
+    }
     const row = this.journal.target(spawn.attempt);
     if (row) {
       if (row.parent === sender.device && row.task === spawn.task &&
@@ -1864,6 +1871,7 @@ export class Subtasks {
       spawn: { ...spawn, refs: references.map(({ ref }) => ({ ref })) }, spawnDigest, state: "requested",
       ...(spawn.orchestrationVersion && { orchestrationVersion: spawn.orchestrationVersion }),
       ...(this.profiles && spawn.profile && { profile: spawn.profile }),
+      ...(spawn.exactStart && { exactStart: true as const }),
       ...(spawn.returns !== undefined && { returns: spawn.returns }),
       grantedRefs: references.map(({ ref }) => ref),
       ...(spawn.workspace === "worktree" && { isolated: spawn.base === undefined ? {} : { base: spawn.base } }),

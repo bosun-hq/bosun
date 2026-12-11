@@ -1,6 +1,6 @@
 // Subtasks that run under a native execution profile (§§8.4, 8.6): the wire form of their spawn and the target's
 // consent to run one.
-import { headerProfileState, isChildProfile, PROFILE_RUNTIMES, type ProfileId, type TaskPolicyRule } from "@bosun/protocol";
+import { headerProfileState, isChildProfile, isWorkspaceCommit, PROFILE_RUNTIMES, type ProfileId, type TaskPolicyRule } from "@bosun/protocol";
 import type { Spawn } from "./journal.ts";
 
 /** How long an attempt may wait for its source consent before it ends `not_started` (`expired`). */
@@ -20,15 +20,22 @@ export function wireSpawn(spawn: Spawn): Spawn | (Omit<Spawn, "orchestrationVers
 
 /**
  * The journal form of a received spawn on a writer that enforces profiles. Version 2 needs a subtask profile of the
- * spawn's runtime; version 1 never carries one. Anything else is `invalid_schema`.
+ * spawn's runtime; version 1 never carries one. Version 3 is version 1 with an exact start: a worktree at a full
+ * lowercase object ID, with or without that profile. Anything else is `invalid_schema`.
  */
 export function receivedSpawn(body: Spawn): { spawn: Spawn } | { reason: "invalid_schema" } {
   const version = (body as { orchestrationVersion?: unknown }).orchestrationVersion;
   const named = Object.hasOwn(body, "profile");
+  const profile: unknown = body.profile;
+  const childProfile = isChildProfile(profile) && PROFILE_RUNTIMES[profile] === body.runtime ? profile : undefined;
   if (version === 2) {
-    const profile: unknown = body.profile;
-    if (!named || !isChildProfile(profile) || PROFILE_RUNTIMES[profile] !== body.runtime) return { reason: "invalid_schema" };
-    return { spawn: { ...body, orchestrationVersion: 1, profile } };
+    if (!named || childProfile === undefined) return { reason: "invalid_schema" };
+    return { spawn: { ...body, orchestrationVersion: 1, profile: childProfile } };
+  }
+  if (version === 3) {
+    if (body.workspace !== "worktree" || !isWorkspaceCommit(body.base) || body.base !== body.base.toLowerCase() ||
+        named && childProfile === undefined) return { reason: "invalid_schema" };
+    return { spawn: { ...body, orchestrationVersion: 1, exactStart: true } };
   }
   return named ? { reason: "invalid_schema" } : { spawn: body };
 }

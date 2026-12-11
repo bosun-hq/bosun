@@ -1320,7 +1320,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `secret_provide` | `thread`, `item`, `request`, `bind`, `sealed`, `delivery`, `origin` | Supplies a `secret_request`. `sealed` = libsodium sealed box of `canonical({request, bind, value})` to the **target machine's** X25519 key (from the signed device list). The sealed box only hides the value; who may provide it is decided by the command signature. Sent only to the target's mailbox, never written to any thread log. `delivery` is exactly one of `use` \| `runtime_login` \| `file` and must be one the item offers; it is signed, so a relay or another device cannot turn a `use` grant into a login or a file. Checks: see *Secret command checks* below. |
 | `secret_decline` | `thread`, `item`, `request`, `bind`, `origin` | The user refuses; the agent's tool call returns "declined by user". Same checks as `secret_provide`. |
 | `secret_delete` | `thread`, `item`, `request`, `bind`, `origin` | Deletes a provided value before `deleteAt`; the item becomes `cancelled` with `reason: "deleted"`. Same signature, target and generation checks as `secret_provide` (the item may be `completed`). |
-| `task_spawn` | `task`, `attempt`, `notAfter`, `workspace`?, `base`?, `orchestrationVersion`?, `returns`?, `profile`?, … (§8.1) | Machine-to-machine: create one attempt of a subtask. `returns` requires `orchestrationVersion: 1` or `2` (§§8.7–8.8). `profile` is sent only with `orchestrationVersion: 2`, which is version 1 plus `profile` (§8.8). |
+| `task_spawn` | `task`, `attempt`, `notAfter`, `workspace`?, `base`?, `orchestrationVersion`?, `returns`?, `profile`?, … (§8.1) | Machine-to-machine: create one attempt of a subtask. `returns` requires `orchestrationVersion: 1`, `2` or `3` (§§8.7–8.8). `profile` is sent only with `orchestrationVersion: 2`, which is version 1 plus `profile`, or optionally with `orchestrationVersion: 3`, which is version 1 plus the exact-start requirement of §8.4.1 (§8.8). |
 | `limit_resume` | `thread`, `pauseId`, `run` \| `attempt` (ids, exactly one target), `enabled` (boolean), `now`? (boolean), `origin: "user"` | Toggles auto-resume for the exact pause, or requests a manual continue (§5.7). See the checks below. |
 | `task_ack` | `task`, `attempt`, `state`, `reason`?, `result`?, `failure`?, `limit`?, `resultFormat`?, `resultOverflow`?, `startFailure`?, `followupsClosed`?, `destroyed`? | Exact target to exact parent. Version-1 field constraints are in §§8.4 and 8.7–8.8. `paused` carries `reason: "usage_limit"` and `limit` (the `limit` record's `data`); the target re-sends it whenever `limit` changes, and a same-state ack only updates the card. |
 | `task_send` | `task`, `attempt`, `text`, `delivery` (`queue` \| `steer`), `refs`, `expectedRun` (required for `steer`) | Follow-up to an exact subtask attempt. The client form also requires `thread`, `parentThread` and `origin: "user"` and supports queue delivery (§8.3.1). Before any native call, the target checks a `steer` against the attempt's current run. A different run is rejected with `stale_run`, and a paused attempt is rejected with `limited`. Results are stored and replayed per `(from, id)` (§5.1). |
@@ -5138,9 +5138,7 @@ attempt runs on and drops any profile an earlier attempt carried.
 - **Agent retry and reassign** check eligibility before the approval and
   again before the old attempt is retired; the consent is recorded in the
   transaction that retires it.
-- **Target trust.** The target treats the authenticated source writer's
-  version-2 spawn (§8.8) as that writer's attestation that this consent
-  exists. Its own permission, `ask` and launch checks are in §8.6.
+- **Target trust.** The target treats the authenticated source writer's spawn that names a profile, `orchestrationVersion: 2` or, for an exact start, `3` (§8.8), as that writer's attestation that this consent exists. Its own permission, `ask` and launch checks are in §8.6.
 
 **Delivery of results: one durable decision.**
 - **Claim.** For each `(parent thread, task, attempt, outcomeDigest)`, bosund keeps one durable **delivery claim** across adapter sessions. Injection (§8.1 step 5) and a `task_status` response that carries the final outcome details share the claim. Hash the canonical closed outcome fields present among `{ state, reason, failure, result, resultFormat, resultOverflow }`. Exclude queue, lifecycle and cleanup updates. Intermediate start failures are readable as state but carry no final outcome claim.
@@ -5241,6 +5239,10 @@ returns `not_started` with `reason: "invalid_base"`. The target cannot
 fall back to its own HEAD. Explicit `isolation` is mutually exclusive with
 the legacy MCP `workspace` and `base` inputs. Calls using only the legacy
 inputs keep the §5.11 defaults. Shared isolation carries no base.
+
+**Exact start.** A `task_spawn` with `orchestrationVersion: 3` requires an exact start. It is version 1 with `workspace: "worktree"` and `base` a full lowercase object ID (§5.11), and it may name `profile` under version 2's rules. Lifecycle and acknowledgement are version 1's; failed starts are as in §8.8. The target records the start handoff only after a final check, made after the runtime session is prepared, with nothing awaited between the check's last observation and the handoff. The check is a sequence of observations made one after another: the attempt's own registered, unlocked worktree is on its branch; `HEAD` is the commit `base` names; `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` reports no entry; and no index entry carries the assume-unchanged or skip-worktree flag. Each fact holds when it is observed. The check does not freeze the worktree: a change that another process makes while the check runs is outside what it detects. For example, a switch to a different clean commit after `HEAD` was read leaves the check passing, and the attempt starts from that commit. The target runs the same check after every provisioning of the attempt, including after a restart or a deferred launch. An observed difference ends the attempt `not_started` with `conflict`. A check that cannot complete, or that finds a hidden index entry, ends it with `unavailable`. A sparse checkout that leaves tracked files out has such entries; one whose patterns include every tracked file does not, and starts. A check that is temporarily blocked defers the launch, and the attempt ends `expired` if it is never unblocked before its deadline. Neither outcome resets or removes the worktree, and its later cleanup follows this section. Ignored files, checkout filters and line-ending conversion follow the repository's configuration. Every other worktree attempt starts only when `HEAD` is observed at the resolved base at each provisioning.
+
+**Missing worktree.** The target never recreates a worktree whose registration it recorded. If the loss is first observed by a launch, as always when the child thread was never created, the attempt ends `not_started` with `conflict`. If recovery of an existing child thread confirms the loss first, the target ends the attempt with reason `worktree_missing`, in the state its current state allows. Before the start handoff the attempt ends `not_started`. When the handoff is recorded but the runtime has not started, or the attempt is `paused`, it ends `cancelled`. When it is running or waiting, including while a cancellation is pending, it ends `failed`. A `done` attempt keeps its result and closes follow-ups. An attempt that already ended otherwise keeps its state.
 
 Require verified `taskOrchestrationV1: true` and `worktreeWorkspace: true`
 from the target for explicit worktree isolation. An unsupported target
@@ -5363,20 +5365,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
-  - **Profile spawns.** A target that implements profile subtasks admits
-    a spawn for a runtime that runs only under a profile (§5.3) only as
-    `orchestrationVersion: 2` naming that runtime's subtask profile; this
-    version admits only DSH under `dsh_native_default`; a spawn naming
-    `agy`, with or without a profile, never starts. A version-2 spawn
-    that names any other runtime, has no `profile`, or names a different
-    profile, or a version-1 spawn that names a profile, ends `not_started` with
-    `invalid_schema`. For spawns that pass schema checks, the immediate
-    rejections above apply first. An otherwise eligible version-1 DSH
-    spawn without a profile ends `not_started` with
-    `runtime_not_allowed`. The same outcome applies when the operator
-    disabled the profile (§11.5), the spawn mode differs from
-    `approval_required`, or the effective cap is below
-    `approval_required`. After rejecting inactive
+  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; a spawn naming `agy`, with or without a profile, never starts. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
     machines, reject rules, disallowed projects or runtimes, unavailable
     profiles and insufficient ceilings, a matching profile entry follows
     the rule's decision. Without a matching profile entry, an otherwise
