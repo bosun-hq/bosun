@@ -1,7 +1,7 @@
 // A parent thread whose subtasks run in their own worktrees of a real repository, with adapters the test drives turn by
 // turn. The parent and its children run on one machine.
 import { join } from "node:path";
-import { parseTaskRetry, retryActionDigest, type RecordBody } from "@bosun/protocol";
+import { parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
 import type { AdapterConfig, BosunMode, RunOutcome, RuntimeAdapter, StartRunInput } from "../adapters/types.ts";
 import { runArgv } from "../exec.ts";
 import { StaticProjectRegistry } from "../projects.ts";
@@ -142,10 +142,12 @@ export async function spawnWorktreeChild(f: Fixture, turn: Turn, input: Record<s
 export const taskCard = (f: Fixture, thread: string, task: string, pred: (card: RecordBody) => boolean, what: string) =>
   f.client.waitFor(thread, record => record.kind === "task" && record.item === task && pred(record), what, 5_000);
 
+/** The command a client signs for the card's published offer, of either action version. */
 export function retryBody(card: RecordBody) {
-  const retry = parseTaskRetry(card.data.retry);
-  return { op: "task_retry", thread: retry.action.thread, task: retry.action.task, attempt: retry.action.from,
-    action: retryActionDigest(retry.action), mode: retry.mode, origin: "user" };
+  const retry = card.data.retry as { mode: string; action: unknown };
+  const action = parseAnyRetryAction(retry.action);
+  return { op: "task_retry", thread: action.thread, task: action.task, attempt: action.from,
+    action: retryActionDigest(action), mode: retry.mode, origin: "user" };
 }
 
 /** The single turn of the child that `card` names, once it started. */
