@@ -155,6 +155,11 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   activeState?: ActiveState;
   proof?: "revoked" | "target_ack" | "unsent";
   outcome?: TaskAck;
+  /**
+   * The person stopped waiting for this attempt of a revoked machine (§8.1b). It is a decision, not end proof: state,
+   * outcome and proof stay as they were.
+   */
+  abandoned?: { at: number; client: string; command: string; revokedSeq: number };
 }
 
 export interface TargetAttempt extends AttemptId {

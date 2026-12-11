@@ -2236,7 +2236,8 @@ export class Bosund {
     });
   }
 
-  private deletionGraph(): DeletionDependency[] {
+  /** `root`: the thread a deletion request names; absent when only a thread's dependants are asked for. */
+  private deletionGraph(root?: string): DeletionDependency[] {
     const { store } = this.opts;
     const journal = this.subtasks.journal;
     const parents = journal.parents();
@@ -2253,10 +2254,15 @@ export class Bosund {
         local && row.proof === "target_ack" && child?.startHandoff === false && isTerminal(child.state) && isTerminal(row.state);
       const absent = notStarted && !store.thread(row.childThread) && !store.lastEnvelope(row.childThread);
       if (absent) absentAttempts.add(row.attempt);
+      // Deleting a replaced attempt's own child here closes its follow-ups in the admission transaction, with its
+      // retirement proof (§5.2.4).
+      const closedAtAdmission = local && row.childThread === root && child?.state === "done" &&
+        parents.some(link => link.retiring === row.attempt && link.parentThread !== root);
       const closingFollowUps = row.state === "done" && row.orchestrationVersion === 1 && row.cancelReason !== undefined &&
-        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true;
+        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true && !closedAtAdmission;
       const settled = absent || (isTerminal(row.state) && row.proof !== "revoked" && row.outcome?.reason !== "target_revoked" &&
-        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps && (!row.retiring || !this.subtasks.retirementPending(row)) &&
+        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps &&
+        (!row.retiring || !this.subtasks.taskRetirementPending(row.task)) &&
         (!local || child?.childThread === row.childThread));
       edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled, ...(absent && { absent }) });
       if (settled) continue;
@@ -2732,7 +2738,7 @@ export class Bosund {
           if (!this.canReconcileDeletion()) throw new CommandError("unsupported_op");
           thread = request.thread;
           this.deletions.admit(request, digest, {
-            graph: () => this.deletionGraph(),
+            graph: () => this.deletionGraph(request.thread),
             inspect: id => this.inspectDeletion(id),
             recordRetirement: threads => {
               if (!this.subtasks.recordDeletionRetirement(threads)) throw new CommandError("busy");

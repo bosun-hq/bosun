@@ -70,7 +70,7 @@ export function rowAction(row: ParentAttempt, profiles = false): RowAction | und
   const input = plan?.input;
   if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
       plan.dependencies.length || plan.includeResults !== false || row.dependencyAttempts?.length ||
-      input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
+      input.handoff !== undefined || input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
       (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
   const worktree = input.workspace === "worktree";
   if (worktree

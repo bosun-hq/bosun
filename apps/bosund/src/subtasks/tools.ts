@@ -1047,7 +1047,7 @@ export class TaskTools {
     if (caller.mode === "read_only") throw new TaskToolError("read_only");
     const previous = owned(this.tasks, caller, input.task);
     if (previous.breaker?.state === "open") throw new TaskToolError("breaker_open");
-    if (this.tasks.retirementPending(previous)) throw new TaskToolError("busy");
+    if (this.tasks.taskRetirementPending(previous.task)) throw new TaskToolError("busy");
     const delegate = previous.delegation;
     if (!delegate || previous.outcome?.reason === "too_large") invalid();
     const original = delegate.input;
