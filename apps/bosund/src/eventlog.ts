@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import {
-  activeFences, createFenceTables, freshStore, installFenceGuards, LocalStateRefusedError, maxLocalStateVersion, ownedTransaction, precheckLocalState, checkLocalState,
+  createFenceTables, fencesActive, freshStore, installFenceGuards, LocalStateRefusedError, maxLocalStateVersion, ownedTransaction, precheckLocalState, checkLocalState,
   REQUIRED_FEATURE_SCHEMA, syncSchemaVersion,
 } from "./local-fences.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
@@ -185,47 +185,48 @@ export class SqliteEventLog implements EventLog {
     // An existing store is checked without changing any file first, and a store that cannot be checked that way is
     // refused. Nothing persistent happens before admission: the WAL conversion waits until migration has admitted the
     // store under the write lock.
-    const fresh = freshStore(path);
-    if (!fresh) precheckLocalState(path);
+    if (!freshStore(path)) precheckLocalState(path);
     this.db = new Database(path, { create: true, strict: true });
-    if (fresh) this.db.run("PRAGMA journal_mode = WAL");
-    this.db.run("PRAGMA synchronous = NORMAL");
-    this.db.run("PRAGMA foreign_keys = ON");
-    this.db.run("PRAGMA busy_timeout = 5000");
-    this.migrate();
-    if (this.journalMode() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
-    // Every registered table exists now (migration ran each fence's schema), so each is guarded before any write.
-    installFenceGuards(this.db);
+    try {
+      this.db.run("PRAGMA synchronous = NORMAL");
+      this.db.run("PRAGMA foreign_keys = ON");
+      this.db.run("PRAGMA busy_timeout = 5000");
+      this.migrate();
+      if (path !== ":memory:" && this.journalMode() !== "wal") {
+        this.db.run("PRAGMA journal_mode = WAL");
+        this.db.run("PRAGMA wal_checkpoint(PASSIVE)");
+      }
+      // Every registered table exists now (migration ran each fence's schema), so each is guarded before any write.
+      installFenceGuards(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   private migrate(): void {
-    try {
-      // The owner's IMMEDIATE transaction is the writer exclusion: admission is checked again under it before any DDL,
-      // and the owner reconciles the known fences before commit.
-      ownedTransaction(this.db, () => {
-        const refusal = checkLocalState(this.db);
-        if (refusal) throw new LocalStateRefusedError(refusal);
-        const current = userVersion(this.db);
-        this.db.run(SCHEMA);
-        // Created by a build that registers fences; until then the schema is the previous release's, and an absent
-        // table holds no names.
-        if (activeFences().length) {
-          this.db.run(REQUIRED_FEATURE_SCHEMA);
-          createFenceTables(this.db);
-        }
-        if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
-        const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
-        if (!fence.some(({ name }) => name === "service_state")) {
-          this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");
-          this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1))");
-        }
-        if (current === 5) syncSchemaVersion(this.db, THREAD_DELETE_SCHEMA_VERSION);
-        if (current < EVENT_LOG_SCHEMA_VERSION) syncSchemaVersion(this.db);
-      });
-    } catch (error) {
-      if (error instanceof LocalStateRefusedError) this.db.close();
-      throw error;
-    }
+    // The owner's IMMEDIATE transaction is the writer exclusion: admission is checked again under it before any DDL,
+    // and the owner reconciles the known fences before commit.
+    ownedTransaction(this.db, () => {
+      const refusal = checkLocalState(this.db);
+      if (refusal) throw new LocalStateRefusedError(refusal);
+      const current = userVersion(this.db);
+      this.db.run(SCHEMA);
+      // Created by a build that registers fences; until then the schema is the previous release's, and an absent
+      // table holds no names.
+      if (fencesActive()) {
+        this.db.run(REQUIRED_FEATURE_SCHEMA);
+        createFenceTables(this.db);
+      }
+      if (profilesEnforced()) this.db.run(NATIVE_PROFILE_FENCE_SCHEMA);
+      const fence = this.db.query<{ name: string }, []>("PRAGMA table_info(thread_delete_fence)").all();
+      if (!fence.some(({ name }) => name === "service_state")) {
+        this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN service_state INTEGER NOT NULL DEFAULT 0 CHECK (service_state BETWEEN 0 AND 2)");
+        this.db.run("ALTER TABLE thread_delete_fence ADD COLUMN local_done INTEGER NOT NULL DEFAULT 0 CHECK (local_done IN (0, 1))");
+      }
+      if (current === 5) syncSchemaVersion(this.db, THREAD_DELETE_SCHEMA_VERSION);
+      if (current < EVENT_LOG_SCHEMA_VERSION) syncSchemaVersion(this.db);
+    });
   }
 
   journalMode(): string {

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
@@ -66,7 +66,7 @@ function namedFences(): boolean {
 }
 
 /** Whether this build keeps names at all. An empty registry has nothing to keep, so it adds no work to any commit. */
-function fencesActive(): boolean {
+export function fencesActive(): boolean {
   return namedFences() && activeFences().length > 0;
 }
 
@@ -91,7 +91,7 @@ export interface PresentFence { name: string; release: string }
  */
 function validateFenceTable(db: Database): void {
   const columns = db.query<{ name: string; type: string; notnull: number; dflt_value: unknown; pk: number }, []>(
-    "PRAGMA table_info(required_feature)").all();
+    "PRAGMA main.table_info(required_feature)").all();
   const column = (name: string) => columns.find(c => c.name === name);
   const name = column("name");
   const release = column("release");
@@ -105,9 +105,12 @@ function validateFenceTable(db: Database): void {
 
 /** The names on disk. Throws when the table exists but cannot be read as names, or has an unexpected shape. */
 export function presentFences(db: Database): PresentFence[] {
-  if (!tableExists(db, "required_feature")) return [];
+  const entry = db.query<{ type: string }, []>(
+    "SELECT type FROM main.sqlite_schema WHERE name = 'required_feature' AND type IN ('table', 'view')").get();
+  if (!entry) return [];
+  if (entry.type !== "table") throw new Error("required_feature is not a table");
   validateFenceTable(db);
-  return db.query<PresentFence, []>("SELECT name, release FROM required_feature ORDER BY name").all()
+  return db.query<PresentFence, []>("SELECT name, release FROM main.required_feature ORDER BY name").all()
     .map(({ name, release }) => ({ name: String(name), release: String(release) }));
 }
 
@@ -166,9 +169,9 @@ export function syncLocalFences(db: Database): void {
     throw new Error("local fence: a change of names or of version 9 outside a transaction");
   }
   const release = testBuild()?.release ?? VERSION;
-  for (const name of remove) db.query("DELETE FROM required_feature WHERE name = ?").run(name);
+  for (const name of remove) db.query("DELETE FROM main.required_feature WHERE name = ?").run(name);
   // Only newly held names are written: a name that holds keeps its first setter's release.
-  for (const name of insert) db.query("INSERT INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
+  for (const name of insert) db.query("INSERT INTO main.required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
   setVersion(db, version);
   testBuild()?.onBoundary?.(db);
 }
@@ -203,7 +206,8 @@ const guardName = (table: string, op: string) => `local_fence_guard_${table}_${o
  * fence's `schema`, and the open fails.
  */
 export function installFenceGuards(db: Database): void {
-  if (!fencesActive() || db.inTransaction) return;
+  if (!fencesActive()) return;
+  if (db.inTransaction) throw new Error("local fence: guards must be installed outside a transaction");
   db.run("CREATE TEMP TABLE IF NOT EXISTS local_fence_owner (owner INTEGER NOT NULL)");
   for (const table of guardTables()) {
     if (!tableExists(db, table)) throw new Error(`local fence: registered table ${table} was not created by its fence's schema`);
@@ -217,14 +221,16 @@ export function installFenceGuards(db: Database): void {
 }
 
 /**
- * Before each owned commit: every guard must still exist. Dropping or recreating a registered table removes its TEMP
- * triggers, and writes in between would be unguarded, so a lost guard fails the transaction rather than being reinstalled.
+ * Before each owned commit: every guard must still exist and point at its registered table. Dropping, renaming or
+ * recreating a registered table removes or retargets its TEMP triggers, and writes in between would be unguarded, so a
+ * lost guard fails the transaction rather than being reinstalled.
  */
 function verifyFenceGuards(db: Database): void {
-  const expected = guardTables().flatMap(table => ["insert", "update", "delete"].map(op => guardName(table, op)));
-  const present = new Set(db.query<{ name: string }, []>("SELECT name FROM temp.sqlite_schema WHERE type = 'trigger'").all()
-    .map(row => row.name));
-  const lost = expected.filter(name => !present.has(name));
+  const expected = guardTables().flatMap(table => ["insert", "update", "delete"].map(op => [guardName(table, op), table] as const));
+  const present = new Map(db.query<{ name: string; tbl_name: string }, []>(
+    "SELECT name, tbl_name FROM temp.sqlite_schema WHERE type = 'trigger'").all()
+    .map(row => [row.name, row.tbl_name]));
+  const lost = expected.filter(([name, table]) => present.get(name) !== table).map(([name]) => name);
   if (lost.length) throw new Error(`local fence: guards lost (${lost.join(", ")}); a registered table was recreated`);
 }
 
@@ -353,7 +359,7 @@ export interface LocalStateInspection { found: number; names: PresentFence[]; re
 export function freshStore(path: string): boolean {
   if (path === ":memory:") return true;
   const st = lstatSync(path, { throwIfNoEntry: false });
-  return !st || (st.isFile() && st.size === 0 && !existsSync(`${path}-wal`) && !existsSync(`${path}-journal`));
+  return (!st || (st.isFile() && st.size === 0)) && !existsSync(`${path}-wal`) && !existsSync(`${path}-journal`);
 }
 
 const SIDECARS = ["-wal", "-journal", "-shm"] as const;
@@ -452,14 +458,14 @@ export function repairLocalState(path: string): { repaired: boolean; version: nu
       const held = heldFences(db);
       const existing = presentFences(db).map(row => row.name);
       for (const name of existing) {
-        if (!held.includes(name)) db.query("DELETE FROM required_feature WHERE name = ?").run(name);
+        if (!held.includes(name)) db.query("DELETE FROM main.required_feature WHERE name = ?").run(name);
       }
       const release = testBuild()?.release ?? VERSION;
       for (const name of held) {
         if (existing.includes(name)) continue;
-        db.query("INSERT INTO required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
+        db.query("INSERT INTO main.required_feature (name, release, since) VALUES (?, ?, ?)").run(name, release, Date.now());
       }
-      if (held.length) setVersion(db, LOCAL_STATE_VERSION);
+      setVersion(db, held.length ? LOCAL_STATE_VERSION : Math.max(userVersion(db), legacyRequiredVersion(db)));
       const after = checkLocalState(db);
       if (after) throw new LocalStateRefusedError(after);
       const persisted = presentFences(db).map(row => row.name);
@@ -482,7 +488,10 @@ export function recoverLocalState(path: string, into: string): LocalStateInspect
   const copy = join(into, "state.db");
   try {
     for (const [index, suffix] of files.entries()) {
-      if (before[index] && suffix !== "-shm") copyFileSync(path + suffix, copy + suffix, constants.COPYFILE_EXCL);
+      if (before[index] && suffix !== "-shm") {
+        copyFileSync(path + suffix, copy + suffix, constants.COPYFILE_EXCL);
+        chmodSync(copy + suffix, 0o600);
+      }
     }
     if (files.some((suffix, index) => before[index] !== fileStamp(path + suffix))) {
       throw new Error("state.db changed during recovery; stop the service and retry");
