@@ -18,6 +18,7 @@ import { ApprovalBatchBar } from "./cards/ApprovalBatchBar";
 import { ApprovalReviewBar } from "./cards/ApprovalReviewModal";
 import { pickOption, questionLocked, submitQuestion } from "./cards/QuestionCard";
 import { Composer, DraftRecovery } from "./Composer";
+import { ForkLines } from "./ForkSheet";
 import { DetailsPanel } from "./DetailsPanel";
 import { IncomingTasks } from "./IncomingTasks";
 import { PromptNav } from "./PromptNav";
@@ -323,6 +324,7 @@ export function ThreadView(props: { store: Store; right?: Store; splitDocked?: b
         <View testID="composer-dock" ref={measured("composer-dock")} class="pb-4 pt-1" onLayout={(e) => s.detailsCard.composerDock.set(e.bounds.size.height)}>
           <RunProgress store={s} />
           <QuietRun store={s} />
+          <ForkLines store={s} />
           <If when={s.summary()?.continuedFrom}>
             {(source) => (
               <View class="w-full max-w-[808px] flex-row items-center gap-2 self-center px-6 pb-2">

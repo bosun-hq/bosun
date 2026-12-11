@@ -176,9 +176,11 @@ export interface TurnSubmission {
 }
 
 /**
- * What became of the turn of a start that carries `submission`. `accepted`: a receipt for this turn exists, whatever
- * happens later. `refused`: proven never to have run (nothing was written, or the runtime rejected it before
- * execution). `unknown`: everything else.
+ * What became of the turn of a start that has to prove delivery: one that carries `submission`, or that requires a native
+ * receipt for a first turn (`requireNativeReceipt` without `resumes`). `accepted`: a correlated receipt for this turn
+ * exists, whatever happens later; a first turn's receipt is its emitted `user_message` record. `refused`: proven never to
+ * have run (nothing was written, or the runtime rejected it before execution). `unknown`: everything else. A receipt
+ * takes precedence over any error.
  */
 export type TurnDelivery = "accepted" | "refused" | "unknown";
 
@@ -189,10 +191,15 @@ export function turnDelivery(evidence: DeliveryEvidence): TurnDelivery {
   return evidence.receipt ? "accepted" : !evidence.written || evidence.rejected ? "refused" : "unknown";
 }
 
-/** Run one start, and answer a start that carries `submission` with its delivery. */
+/** Whether a start has to answer with its `TurnDelivery`. */
+export function deliveryRequired(input: Pick<StartRunInput, "submission" | "requireNativeReceipt" | "resumes">): boolean {
+  return !!input.submission || !!input.requireNativeReceipt && !input.resumes;
+}
+
+/** Run one start, and answer a start that has to prove delivery with its delivery. */
 export async function withDelivery(input: StartRunInput,
   start: (evidence?: DeliveryEvidence) => Promise<StartRunResult>): Promise<StartRunResult> {
-  if (!input.submission) return start();
+  if (!deliveryRequired(input)) return start();
   const evidence: DeliveryEvidence = { written: false, receipt: false, rejected: false };
   const result = await start(evidence);
   return { ...result, delivery: turnDelivery(evidence) };
@@ -317,7 +324,13 @@ export type SessionFailure = "resume_failed" | "session_size" | "model_changed";
 
 export type StartRunResult =
   | { ok: true; done: Promise<RunOutcome>; delivery?: TurnDelivery }
-  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true; delivery?: TurnDelivery };
+  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true;
+      delivery?: TurnDelivery };
+
+/** Whether the turn is proven not delivered. The host decides on `delivery`, not on `ok`, when the adapter reports it. */
+export function startRefused(result: StartRunResult): boolean {
+  return result.delivery ? result.delivery === "refused" : !result.ok && result.failure?.class !== "transport_error";
+}
 
 export interface RuntimeRoute {
   provider: string;

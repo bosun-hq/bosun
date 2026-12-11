@@ -7,6 +7,8 @@ import type { Store } from "../../store";
 import { Glyph } from "../glyphs";
 import { Button, Icon, ink } from "../kit";
 import { noticeIcon } from "./noticeIcon";
+import { forkCard } from "../../data/thread-fork";
+import { ForkedCard, ForkUncertainCard } from "./ForkNotice";
 
 const tone: Record<NoticeItem["tone"], { bg: string; ink: string }> = {
   danger: { bg: "bg-danger-bg", ink: ink.danger },
@@ -41,9 +43,22 @@ function NoticeLine(props: { item: () => NoticeItem; phone?: boolean }) {
 }
 
 export function Notice(props: { item: () => NoticeItem; store: Store; phone?: boolean }) {
-  return (
+  // A fork notice gets its card only where this thread's header proves it; a settlement keeps its own text.
+  const fork = () => forkCard(props.item().fork, props.store.forkOrigin());
+  const forked = () => { const card = fork(); return card?.code === "thread_forked" ? card : undefined; };
+  const uncertain = () => { const card = fork(); return card?.code === "fork_seed_uncertain" ? card : undefined; };
+  const plain = () => (
     <If when={props.item().quiet} else={<NoticeCard item={props.item} store={props.store} />}>
       <NoticeLine item={props.item} phone={props.phone} />
+    </If>
+  );
+  return (
+    <If when={forked()} else={
+      <If when={uncertain()} else={plain()}>
+        {(card) => <ForkUncertainCard item={props.item} fork={card} store={props.store} phone={props.phone} />}
+      </If>
+    }>
+      {(card) => <ForkedCard item={props.item} fork={card} store={props.store} phone={props.phone} />}
     </If>
   );
 }

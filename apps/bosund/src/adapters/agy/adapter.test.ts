@@ -841,3 +841,12 @@ test("the shared ACP tables cover the pinned schema for both runtimes", () => {
   expect(STOP_REASONS.refusal[0]).toMatchObject({ failure: { message: "Antigravity refused to continue" } });
   expect(ERROR_CODES[-32000][0]).toMatchObject({ failure: { message: "Antigravity requires sign-in" } });
 });
+
+test("reports the delivery of a receipt-required turn", async () => {
+  const { adapter, start } = await peer();
+  const result = await start(script(chunk("a"), { end: { stopReason: "end_turn" } }), { requireNativeReceipt: true });
+  expect(result.delivery).toBe("accepted");
+  if (result.ok) await result.done;
+  await adapter.close();
+  expect(await start("hello", { requireNativeReceipt: true })).toMatchObject({ ok: false, code: "closed", delivery: "refused" });
+});

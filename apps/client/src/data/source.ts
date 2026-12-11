@@ -1,3 +1,4 @@
+import type { ForkPreview } from "./thread-fork";
 import type { PrCheckoutResult } from "@bosun/protocol";
 import type { ArtifactSourcePort } from "./artifacts";
 import type { GitHubPreviewSource } from "./github-previews";
@@ -69,6 +70,27 @@ export interface ComposerDraftStorage {
  * Commands resolve once the source accepted them; their effects arrive as events too, so the
  * UI has one path for local and remote changes.
  */
+export interface ThreadForkPort {
+  /** The cut the writer would make for this message, from the verified records; undefined when it cannot be forked. */
+  preview(threadId: ThreadId, itemId: string): Promise<ForkPreview | undefined>;
+  /** Signs `thread_fork` to the source's writer. `descriptor` repeats an earlier attempt whose answer never arrived. */
+  fork(source: ThreadId, intent: ForkRequest, descriptor?: { thread: string; nonce: string }): Promise<ForkOutcome>;
+  /** Signs `thread_fork_seed_settle` for exactly the published attempt. */
+  settle(threadId: ThreadId, item: string, attempt: string, choice: "resend" | "without"): Promise<{ ok: true } | { ok: false; reason: string }>;
+}
+
+export type ForkRequest = {
+  item: string;
+  expectedRuntimeEpoch: number;
+  mode: PermissionMode;
+  profile?: ProfileId;
+  workspace?: "worktree";
+};
+
+export type ForkOutcome =
+  | { ok: true; threadId: ThreadId }
+  | { ok: false; reason: string; descriptor?: { thread: string; nonce: string } };
+
 export interface DataSource extends ServerDiscoverySource {
   /** Signed-in account identifier, when backed by an enrolled identity (scopes encrypted preview cache wipes). */
   readonly accountId?: string | undefined;
@@ -214,6 +236,8 @@ export interface DataSource extends ServerDiscoverySource {
    * thread menu draws 删除线程 only for a thread whose writer machine advertises `threadDeletion: true` and only while this
    * port exists; the route checks the capability again when it is invoked. `unknown_thread` is never a success. */
   deleteThread?: ((threadId: ThreadId) => Promise<ThreadDeleteOutcome>) | undefined;
+  /** Thread fork (docs/protocol.md, Thread fork), offered only while the thread's writer advertises `threadFork: true`. */
+  threadFork?: ThreadForkPort | undefined;
   /** Whether the account service advertised `threadDelete: true` in its authenticated `welcome` (§7.1). Absent for a source
    * with no account service (a fixture), which then needs only the writer's capability. */
   accountThreadDeletion?: (() => boolean) | undefined;

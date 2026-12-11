@@ -47,6 +47,9 @@ import { matchesTimelineItem, windowLabel } from "./data/limits";
 import { isWaitingDecision, latchSubagents, parentTimelineItems } from "./data/subagent";
 import { subagentGrouper } from "./data/subagentGroup";
 import { warningGrouper } from "./data/warning-group";
+import { consentSheet } from "./data/native-profiles";
+import { defaultWorkspaceChoice, workspaceField, workspaceOptions } from "./data/new-thread-workspace";
+import { FORK_COPY, forkableMessages, forkedFromTitle, forkModes, forkRefusal, forkSettleRefusal, type ForkKind, type ForkPreview } from "./data/thread-fork";
 import { dedupeApprovals, workGrouper } from "./data/work-groups";
 import { turnFooters } from "./data/turn-footer";
 import { liveRuns as liveRunsOf, type LiveRuns, NO_LIVE_RUNS, sameLiveRuns } from "./data/tool-run";
@@ -2605,6 +2608,143 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   // ── Execution profile of the open thread (§§3.3, 5.9) ────────────────────────────────────────────────────────────
   /** The explainer of the open thread's profile chip or marker, and the adoption confirmation it leads to: one per window, for
    * the thread it was opened on, with the header state it showed. Opening another thread closes it. */
+  // ── thread fork (docs/protocol.md, Thread fork) ───────────────────────────
+  /** The writer that would fork this thread: only an owned, writable thread that is not imported, a child or a scratch
+   * one, whose writer advertises `threadFork: true` and is reachable. */
+  const forkWriter = (thread: ThreadSummary | null | undefined): Machine | undefined => {
+    if (!thread || !source.threadFork || source.readOnly || thread.writerRevoked || isImported(thread) || thread.parentThreadId ||
+        thread.relationshipHeader?.codexChild || thread.location.scratch || connection() !== "connected") return;
+    const writer = machine(thread.location.machineId);
+    return writer?.threadFork === true && (writer.online || writer.presenceUnknown === true) ? writer : undefined;
+  };
+  const noForks: ReadonlyMap<string, ForkKind> = new Map();
+  const forkables = computed(() => forkWriter(summary()) && loadedId() === selectedId() && !readOnly()
+    ? forkableMessages(items(), activeRun()) : noForks);
+  /** Whether a message offers 从这里分叉, and also 从这里重新开始. */
+  const forkKind = (itemId: string): ForkKind | undefined => forkables().get(itemId);
+  type ForkSheetState = {
+    source: ThreadId; item: string; restart: boolean; preview: ForkPreview | null; mode: PermissionMode;
+    workspace: "shared" | "worktree"; archive: boolean; busy: boolean; error?: string; descriptor?: { thread: string; nonce: string };
+    /** The dirty-checkout rule chose the new worktree, and the person has not chosen since. */
+    dirtyDefault: boolean;
+  };
+  const forkSheet = signal<ForkSheetState | null>(null);
+  /** What a fork's draft could not carry, by the fork's id, until its first message is sent. */
+  const forkReattach = signal<ReadonlyMap<ThreadId, readonly string[]>>(new Map());
+  const forkThreadOf = (id: ThreadId) => threads().find((t) => t.id === id) ?? (summary()?.id === id ? summary() ?? undefined : undefined);
+  const forkProject = (thread: ThreadSummary) =>
+    registeredProjects().find((p) => p.machineId === thread.location.machineId && p.id === thread.location.projectId);
+  /** A fork runs in a project's checkout or a new worktree, never in a scratch directory. */
+  const forkCaps = (writer: Machine | undefined) => ({ worktree: writer?.worktreeWorkspace === true, scratch: false });
+  const updateFork = (patch: Partial<ForkSheetState>) => forkSheet.update((sheet) => sheet && { ...sheet, ...patch });
+  /** What the open fork sheet shows, from the source as it is now. */
+  const forkView = () => {
+    const sheet = forkSheet();
+    const thread = sheet && forkThreadOf(sheet.source);
+    if (!sheet || !thread) return null;
+    const writer = forkWriter(thread);
+    const runtime = runtimeId(thread.location.runtime);
+    const profile = runtimeProfile(runtime);
+    const modes = forkModes(capsOf(thread.location.machineId, thread.location.runtime),
+      profile ? "approval_required" : thread.location.permissionMode);
+    const caps = forkCaps(writer);
+    return {
+      ...sheet, title: thread.title, runtime: thread.location.runtime, modes,
+      /** Empty on a machine without worktrees: there is nothing to choose. */
+      workspaces: caps.worktree ? workspaceOptions(caps) : [],
+      dirtyDefault: sheet.dirtyDefault && sheet.workspace === "worktree",
+      consent: profile && writer ? consentSheet(profile, writer.name, { kind: "fork", thread: thread.title },
+        machineRelaysQuestions(writer, profile)) : undefined,
+      ready: !!writer && !!sheet.preview && modes.includes(sheet.mode) && !sheet.busy,
+    };
+  };
+  const openFork = async (itemId: string, restart: boolean) => {
+    const thread = summary();
+    const writer = forkWriter(thread);
+    if (!thread || !writer || !forkKind(itemId) || forkSheet()) return;
+    const profile = runtimeProfile(runtimeId(thread.location.runtime));
+    const modes = forkModes(capsOf(thread.location.machineId, thread.location.runtime),
+      profile ? "approval_required" : thread.location.permissionMode);
+    // The new-thread default: what was last created for this project here, else a worktree when the checkout is dirty.
+    const { projectId, machineId } = thread.location;
+    const chosen = defaultWorkspaceChoice(forkProject(thread), forkCaps(writer),
+      projectId ? workspaceChoices.get(machineId, projectId) : undefined);
+    const opened: ForkSheetState = { source: thread.id, item: itemId, restart, preview: null, mode: modes.at(-1) ?? "read_only",
+      workspace: chosen.choice === "worktree" ? "worktree" : "shared", dirtyDefault: chosen.reason === "dirty", archive: false, busy: false };
+    forkSheet.set(opened);
+    const preview = await source.threadFork!.preview(thread.id, itemId).catch(() => undefined);
+    const now = forkSheet();
+    if (!now || now.source !== opened.source || now.item !== itemId) return;
+    if (preview) updateFork({ preview });
+    else updateFork({ error: forkRefusal("invalid") });
+  };
+  const closeFork = () => { if (!forkSheet()?.busy) forkSheet.set(null); };
+  const confirmFork = async () => {
+    const view = forkView();
+    const thread = view && forkThreadOf(view.source);
+    if (!view || !thread || !view.ready || !view.preview) return;
+    const preview = view.preview;
+    const profile = runtimeProfile(runtimeId(thread.location.runtime));
+    updateFork({ busy: true });
+    forkSheet.update((sheet) => sheet && { ...sheet, error: "" });
+    const outcome = await source.threadFork!.fork(view.source, {
+      item: view.item, expectedRuntimeEpoch: thread.runtimeEpoch ?? 0, mode: view.mode, ...(profile && { profile }),
+      ...workspaceField(view.workspace, forkCaps(forkWriter(thread))),
+    }, view.descriptor).catch(() => ({ ok: false as const, reason: "failed", descriptor: view.descriptor }));
+    if (disposed) return;
+    if (!outcome.ok) {
+      updateFork({ busy: false, ...(outcome.descriptor && { descriptor: outcome.descriptor }),
+        error: outcome.reason === "unconfirmed" ? "还没有收到确认；再试一次会接着同一个请求。" : forkRefusal(outcome.reason) });
+      return;
+    }
+    const { projectId, machineId } = thread.location;
+    if (view.workspaces.length && projectId) workspaceChoices.remember(machineId, projectId, view.workspace);
+    forkSheet.set(null);
+    const created = outcome.threadId;
+    if (preview.reattach.length) forkReattach.update((all) => new Map(all).set(created, preview.reattach));
+    // The fork is shown as made before, and whatever happens to, the archive step.
+    await open(created);
+    if (selectedId() === created && preview.draft && !draft().trim()) {
+      draft.set(preview.draft);
+      if (preferences.state().value.account.syncDrafts) {
+        void source.publishDraft?.(created, { text: preview.draft, refs: [], attachments: [] }).catch(() => {});
+      }
+    }
+    if (view.restart && view.archive && !forkThreadOf(view.source)?.archived && !await setArchived(view.source, true)) {
+      setFailure(view.source, FORK_COPY.archiveFailed);
+    }
+  };
+  /** The source of the open thread, from its own verified header; ignored when the source here has another writer. */
+  const forkOrigin = computed(() => {
+    const thread = summary();
+    const origin = thread?.forkedFrom;
+    if (!thread || !origin) return;
+    const from = threads().find((t) => t.id === origin.sourceThread);
+    return from && from.location.machineId !== thread.location.machineId ? undefined : origin;
+  });
+  const forkHeader = () => {
+    const origin = forkOrigin();
+    if (!origin) return;
+    const from = threads().find((t) => t.id === origin.sourceThread);
+    return {
+      title: forkedFromTitle(from?.title ?? "另一线程"),
+      chip: origin.seed === "none" ? FORK_COPY.blankChip : FORK_COPY.excerptChip,
+      ...(from && { open: () => void open(origin.sourceThread, false, origin.anchor) }),
+    };
+  };
+  /** Attempts of the open thread that have a settlement notice: their uncertain card has no choice left. */
+  const forkSettled = computed(() => new Set(items().flatMap((item) =>
+    item.kind === "notice" && item.fork?.code === "fork_seed_settled" ? [item.fork.attempt] : [])));
+  const forkSettling = signal<{ attempt: string; busy: boolean; error?: string } | null>(null);
+  const canSettleFork = () => !!forkWriter(summary()) && !readOnly();
+  const settleFork = async (item: string, attempt: string, choice: "resend" | "without") => {
+    const thread = selectedId();
+    if (!thread || !canSettleFork() || forkSettling()?.busy) return;
+    forkSettling.set({ attempt, busy: true });
+    const outcome = await source.threadFork!.settle(thread, item, attempt, choice).catch(() => ({ ok: false as const, reason: "failed" }));
+    if (!disposed) forkSettling.set(outcome.ok ? null : { attempt, busy: false, error: forkSettleRefusal(outcome.reason) });
+  };
+
   const profileExplainer = signal<{ thread: ThreadId; writer: MachineId; step: "explain" | "adopt"; epoch: number; runtime: string; recorded: boolean } | null>(null);
   effect(() => {
     const open = profileExplainer();
@@ -3911,6 +4051,20 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     quietRunSince,
     queued,
     details,
+    forkKind,
+    forkSheet,
+    forkView,
+    openFork,
+    updateFork,
+    closeFork,
+    confirmFork,
+    forkReattach,
+    forkOrigin,
+    forkHeader,
+    forkSettled,
+    forkSettling,
+    canSettleFork,
+    settleFork,
     serverTarget,
     serverSnapshot,
     serverDiscovery,

@@ -30,6 +30,8 @@ import { McpSession } from "./mcp/session.ts";
 //   A `new` that cannot start yet only because the mailbox is draining or older items wait keeps FIFO order.
 import { canonicalBytes, sha256, type BlobReference } from "@bosun/crypto";
 import { base32 } from "@bosun/identity";
+import { forkSeedText, type ForkSeedContent } from "./thread-fork.ts";
+import { ForkSeedState } from "./thread-fork-seed.ts";
 import {
   checkSendNotAfterAdmission, formatArtifactReplyPrompt, isSendNotAfterExpired, readMessageVia, readSendNotAfter,
   type ArtifactMessageVia, type FramePayload, type LimitState, type RecordBody, ProtocolError, resultReason,
@@ -42,7 +44,7 @@ import {
 import type {
   AdapterConfig, AdapterSink, BosunMode, CommandResult, DeltaFrame, NativeChildBinding, NativeChildSink, RunOutcome, RuntimeAdapter, SessionFailure, StartRunInput, StartRunResult, UserInput,
 } from "./adapters/types.ts";
-import { defaultNewId, dispatchRefusal, NativeImportUnavailable, NativeSessionMissing } from "./adapters/types.ts";
+import { defaultNewId, dispatchRefusal, NativeImportUnavailable, NativeSessionMissing, startRefused } from "./adapters/types.ts";
 import { type CommandBody, CommandError } from "./commands.ts";
 import type { SecretEndpoint, SecretService } from "./secrets/index.ts";
 import { serveSecretMcp } from "./secrets/mcp.ts";
@@ -53,7 +55,7 @@ import { TaskApproval } from "./subtasks/approval.ts";
 import { serveTaskMcp, type TaskMcp } from "./subtasks/mcp.ts";
 import type { TaskDeliverySession } from "./subtasks/journal.ts";
 import { TASK_TOOL_TIMEOUT_SEC, type TaskCaller, type TaskTools, type TaskToolsHost, type TaskResultSchema } from "./subtasks/tools.ts";
-import type { CommandDisposition, CommandProgress, DaemonStore, NativeSession, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
+import type { CommandDisposition, CommandProgress, DaemonStore, ForkSeedRow, NativeSession, RuntimeHandoff, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
 import type { ThreadWriter } from "./writer.ts";
 import { ThreadLimit, type LimitClock, type LimitRuntimeState, type TaskStopState } from "./thread-limit.ts";
 import type { ProofSystem } from "./process-proof.ts";
@@ -95,6 +97,8 @@ export interface ThreadDeps {
   checkProject?: () => Promise<void>;
   billingPreferences?: RuntimeBillingPreferences;
   importContext?: () => string | undefined;
+  /** Open a fork's sealed first-turn seed (§*Thread fork*). */
+  openForkSeed?: (sealed: string) => ForkSeedContent;
   importNativePending?: () => boolean;
   importedCodexFork?: () => CodexImportedFork | undefined;
   prepareImportedNative?: (message: Pick<UserInput, "item" | "from" | "origin">) => Promise<(() => boolean) | void>;
@@ -230,6 +234,7 @@ export class ThreadRuntime {
   private readonly acceptedContext = new Set<string>();
   private runtimeEpochValue: number;
   private taggedHandoff: { run: string; receipt: HandoffReceipt } | undefined;
+  private readonly forkSeed: ForkSeedState;
 
   constructor(
     readonly info: ThreadInfo,
@@ -239,6 +244,14 @@ export class ThreadRuntime {
     const savedEpoch = deps.store.item(info.thread, "itm_thread")?.data.runtimeEpoch;
     this.runtimeEpochValue = typeof savedEpoch === "number" && Number.isSafeInteger(savedEpoch) && savedEpoch >= 0 ? savedEpoch : 0;
     this.taskApproval = new TaskApproval(writer, deps.now, () => this.runtimeEpoch);
+    this.forkSeed = new ForkSeedState({
+      thread: info.thread, store: deps.store, writer, now: deps.now, log: deps.log,
+      clearUncertainSession: () => this.clearUncertainSession(),
+      commitSwitch: () => {
+        const handoff = deps.store.runtimeHandoff(info.thread);
+        if (handoff?.seedReceipt) this.commitHandoff({ epoch: handoff.epoch, ...handoff.seedReceipt, method: "tagged_prefix" });
+      },
+    });
     this.limit = new ThreadLimit({
       info, writer, store: deps.store, canDispatch: deps.canDispatch, log: deps.log,
       ...(deps.processProof && { proof: deps.processProof }),
@@ -342,10 +355,16 @@ export class ThreadRuntime {
           const delivered = run && previous && run === (previous.data.dispatch as { run?: string } | undefined)?.run;
           const tagged = body.kind === "user_message" && body.status === "completed" && this.taggedHandoff?.run === run
             ? this.taggedHandoff : undefined;
-          if (run && (delivered || tagged) && this.adapter?.runtime !== CLAUDE.id) {
+          const seeded = !!run && body.kind === "user_message" && body.status === "completed" && this.forkSeed.matches(body.item, run);
+          if (run && (delivered || tagged || seeded) && this.adapter?.runtime !== CLAUDE.id) {
             this.acceptedContext.add(run);
             const handoff = tagged?.receipt;
-            if (handoff) this.commitHandoff(handoff, () => {
+            // A fork seed's receipt here is the recorded message itself, so one transaction holds both.
+            if (seeded) this.forkSeed.consume(body.item, run, () => {
+              if (this.replacement) this.commitReplacement(body);
+              else this.writer.write(body);
+            });
+            else if (handoff) this.commitHandoff(handoff, () => {
               if (this.replacement) this.commitReplacement(body);
               else this.writer.write(body);
             });
@@ -366,7 +385,9 @@ export class ThreadRuntime {
         if (adapter?.runtime !== CLAUDE.id || adapter.activeRunId !== run) return;
         this.acceptedContext.add(run);
         const handoff = this.taggedHandoff?.run === run ? this.taggedHandoff.receipt : undefined;
-        if (handoff) this.commitHandoff(handoff, () => this.commitReplacement());
+        // The message was recorded just before this call: the seed transaction verifies it.
+        if (this.forkSeed.matches(item, run)) this.forkSeed.consume(item, run, () => this.commitReplacement());
+        else if (handoff) this.commitHandoff(handoff, () => this.commitReplacement());
         else if (this.replacement) this.commitReplacement();
         this.writer.atomic(() => this.recordTaskResultReceipt(adapter.runtimeGen, item, run));
       },
@@ -431,6 +452,7 @@ export class ThreadRuntime {
         data: { level: "info", code: "server_restarted", text: interrupted ? "bosund restarted; the run was interrupted." : "bosund restarted; the run was cancelled." },
       });
     }
+    await this.recoverForkSeed();
     const replacement = store.sessionReplacement(this.thread);
     const retry = replacement?.turn;
     if (retry) {
@@ -819,7 +841,7 @@ export class ThreadRuntime {
   }
 
   private async ensureAdapter(saved?: LimitRuntimeState, replacement?: SessionReplacement, reconcile = false,
-    importAuthority?: () => boolean): Promise<RuntimeAdapter> {
+    importAuthority?: () => boolean, attempted?: string): Promise<RuntimeAdapter> {
     using reservation = this.deps.reserveProject?.();
     if (this.deps.workspaceBlocked?.()) throw new CommandError("closed");
     if (this.deps.importNativePending?.()) throw new CommandError("unavailable");
@@ -842,10 +864,10 @@ export class ThreadRuntime {
       const epoch = this.runtimeEpoch;
       const previousPending = PENDING_KINDS.flatMap(k => store.items(this.thread, k, "waiting"));
       const prior = store.nativeSession(this.thread, this.info.runtime);
-      const resume = saved ? saved.session : replacement
+      const resume = attempted ?? (saved ? saved.session : replacement
         ? reconcile ? replacement.native : undefined
-        : prior ? prior.initialized ? prior.native : null : this.info.nativeThread;
-      const freshSession = !saved && !replacement && prior && !prior.initialized ? prior.native : undefined;
+        : prior ? prior.initialized ? prior.native : null : this.info.nativeThread);
+      const freshSession = !attempted && !saved && !replacement && prior && !prior.initialized ? prior.native : undefined;
       const settings = replacement?.settings ?? this.runSettings();
       const model = saved ? saved.route.model : settings ? settings.model : this.info.model;
       let native: string | undefined;
@@ -1065,9 +1087,26 @@ export class ThreadRuntime {
   private saveBinding(binding: NativeSession): void {
     const { store } = this.deps;
     const attempt = store.runtimeHandoff(this.thread)?.attempted;
-    store.setNativeSession(this.thread, this.info.runtime,
-      attempt === binding.native ? { ...binding, handoffUncertain: true } : binding);
+    const seed = this.forkSeed.row;
+    // The session of an in-flight seed is recorded with the binding that first names it.
+    const names = seed?.state === "attempted" && seed.session === null;
+    const seeded = !!seed && seed.state !== "pending" && (names || seed.session === binding.native);
+    const save = () => {
+      if (names) store.setForkSeed(this.thread, { ...seed!, session: binding.native });
+      store.setNativeSession(this.thread, this.info.runtime,
+        attempt === binding.native || seeded ? { ...binding, handoffUncertain: true } : binding);
+    };
+    if (names) this.writer.atomic(save, true);
+    else save();
     this.info.nativeThread = binding.native;
+  }
+
+  private clearUncertainSession(): void {
+    const binding = this.binding ?? this.deps.store.nativeSession(this.thread, this.info.runtime);
+    if (!binding) return;
+    const { handoffUncertain: _uncertain, ...confirmed } = binding;
+    this.deps.store.setNativeSession(this.thread, this.info.runtime, confirmed);
+    if (this.binding) this.binding = confirmed;
   }
 
   private replacementNotice(generation: string): string {
@@ -1179,7 +1218,9 @@ export class ThreadRuntime {
   async configureRuntime(runtime: string, model: string | null): Promise<void> {
     if (this.closed || this.locked || this.opening || this.activeRun || this.limit.held ||
         this.deps.canWrite?.() === false || this.deps.workspaceBlocked?.() ||
-        this.deps.store.sessionReplacement(this.thread) || this.hasUnresolvedDelivery()) throw new CommandError("busy");
+        this.deps.store.sessionReplacement(this.thread) || this.hasUnresolvedDelivery() || this.forkSeed.unsettled) {
+      throw new CommandError("busy");
+    }
     const settings = this.runSettings();
     if (runtime === this.info.runtime && model === (settings ? settings.model : this.info.model)) return;
     // A local route change carries no client signature, so it can never select a runtime that needs a profile.
@@ -1210,7 +1251,8 @@ export class ThreadRuntime {
     if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
     if (store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
     if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
-    if (this.locked || this.opening || this.starting || this.activeRun) throw new CommandError("busy");
+    // An unsettled fork seed is the person's to settle, never abandoned by a switch.
+    if (this.locked || this.opening || this.starting || this.activeRun || this.forkSeed.unsettled) throw new CommandError("busy");
     const epoch = this.runtimeEpoch;
     if (cmd.expectedRuntimeEpoch !== epoch || !Number.isSafeInteger(epoch + 1)) throw new CommandError("stale_runtime");
     const profile = profilesEnforced() ? this.admitSwitchProfile(cmd) : undefined;
@@ -1356,7 +1398,7 @@ export class ThreadRuntime {
   private async restartSession(ctx: Pick<CommandContext, "id" | "from" | "persist">, prior?: SessionReplacement): Promise<ApplyResult> {
     if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
     if (this.closed || this.locked || this.opening || this.activeRun || this.limit.held || this.nativeImportFirstTurn() ||
-        (!prior && this.deps.store.sessionReplacement(this.thread))) throw new CommandError("busy");
+        this.forkSeed.unsettled || (!prior && this.deps.store.sessionReplacement(this.thread))) throw new CommandError("busy");
     if (this.hasUnresolvedDelivery() || this.deps.store.items(this.thread, "user_message", "running").length) {
       return unknownDisposition({});
     }
@@ -1746,6 +1788,8 @@ export class ThreadRuntime {
   private async startWithHandoff(adapter: RuntimeAdapter, input: StartRunInput): Promise<StartRunResult> {
     const { store } = this.deps;
     if (this.deps.scratchAvailable?.(true) === false) return { ok: false, code: "unavailable" };
+    const seed = input.resumes ? null : store.forkSeed(this.thread);
+    if (seed) return this.startWithSeed(adapter, input, seed);
     const handoff = store.runtimeHandoff(this.thread);
     if (!handoff || input.resumes) return this.gatedSubmission() ?? adapter.startRun(input);
     const target = handoff.imported ? handoff.source : await this.describeWorkspace(this.writer.deviceId);
@@ -1809,11 +1853,153 @@ export class ThreadRuntime {
     }
     this.taggedHandoff = { run: input.run, receipt: { ...receipt, method: "tagged_prefix" } };
     const result = await adapter.startRun({ ...input, recoveredContext, requireNativeReceipt: true });
-    if (!result.ok && result.failure?.class !== "transport_error" && store.runtimeHandoff(this.thread)?.epoch === receipt.epoch) {
+    if (startRefused(result) && store.runtimeHandoff(this.thread)?.epoch === receipt.epoch) {
       setAttempt(false);
       this.taggedHandoff = undefined;
     }
     return result;
+  }
+
+  /**
+   * A fork's first turn (§*Thread fork*): the seed, then any runtime switch context, as a tagged prefix that needs a
+   * native receipt. The attempt is durable before the submission.
+   */
+  private async startWithSeed(adapter: RuntimeAdapter, input: StartRunInput, seed: ForkSeedRow): Promise<StartRunResult> {
+    const { store } = this.deps;
+    const refused = (code: "closed" | "runtime_error" = "closed"): StartRunResult => ({ ok: false, code, delivery: "refused" });
+    if (seed.state !== "pending") throw new CommandError("delivery_unknown");
+    let recoveredContext: string;
+    try { recoveredContext = forkSeedText(this.deps.openForkSeed!(seed.sealed)); }
+    catch { return refused("runtime_error"); }
+    const handoff = store.runtimeHandoff(this.thread);
+    let seedReceipt: RuntimeHandoff["seedReceipt"];
+    if (handoff) {
+      const target = await this.describeWorkspace(this.writer.deviceId);
+      if (!this.canDispatchHandoff(adapter, input) || this.runtimeEpoch !== handoff.epoch) return refused();
+      const workspace = compareWorkspaces(handoff.source, target);
+      const position = this.writer.position();
+      const switched = sessionContext(store, this.writer, adapter, this.binding?.position ?? null,
+        { source: handoff.source, target, match: workspace }, recoveredContext);
+      if (!switched) return refused("runtime_error");
+      recoveredContext += switched;
+      seedReceipt = { position, workspace };
+    }
+    const gated = this.gatedSubmission();
+    if (gated) return { ...gated, delivery: "refused" };
+    if (!this.canDispatchHandoff(adapter, input)) return refused();
+    const session = adapter.nativeThreadId;
+    const attempt = this.writer.atomic(() => {
+      const row = this.forkSeed.attempt(seed, input.message.item, input.run, session, !!handoff);
+      if (handoff) store.setRuntimeHandoff(this.thread, { ...handoff, attempted: session ?? row.attempt!, seedReceipt: seedReceipt! });
+      if (this.binding && this.binding.native === session) this.saveBinding(this.binding);
+      return row;
+    }, true);
+    const result = await adapter.startRun({ ...input, recoveredContext, requireNativeReceipt: true });
+    // A recorded message is a receipt whatever the start reported.
+    if (this.forkSeed.recorded()) this.forkSeed.consume(input.message.item, input.run);
+    else if (!result.ok && startRefused(result) && this.forkSeed.row?.attempt === attempt.attempt) {
+      this.refuseSeededTurn(attempt, input.message.item,
+        result.failure?.class === "runtime_unavailable" ? "runtime_unavailable" : result.code);
+    }
+    return result;
+  }
+
+  /** The runtime certainly did not take the seed: it is pending again, with the message refused, in one commit. */
+  private refuseSeededTurn(attempt: ForkSeedRow, item: string, reason: string): void {
+    const { store } = this.deps;
+    this.writer.atomic(() => {
+      this.forkSeed.release(attempt);
+      const handoff = store.runtimeHandoff(this.thread);
+      if (attempt.combined && handoff) {
+        const { attempted: _attempted, seedReceipt: _receipt, ...rest } = handoff;
+        store.setRuntimeHandoff(this.thread, rest);
+      }
+      this.clearUncertainSession();
+      this.refuse(item, reason);
+    }, true);
+  }
+
+  /**
+   * After a restart with a seed in flight: a recorded message proves delivery, else a read-only confirmation of that
+   * exact session. No prompt is submitted. Anything else is uncertain.
+   */
+  private async recoverForkSeed(): Promise<void> {
+    const seed = this.forkSeed.row;
+    if (seed?.state !== "attempted") return;
+    const { store, now } = this.deps;
+    if (this.forkSeed.recorded()) {
+      this.forkSeed.consume(seed.item!, seed.run!);
+      return;
+    }
+    const message = store.item(this.thread, seed.item!);
+    if (message?.status === "running" && seed.session) {
+      try {
+        const adapter = await this.ensureAdapter(undefined, undefined, false, undefined, seed.session);
+        if (adapter.nativeThreadId === seed.session && await adapter.confirmsMessage?.(message.item)) {
+          const { dispatch: _dispatch, queue: _queue, ...data } = message.data;
+          this.forkSeed.consume(message.item, seed.run!,
+            () => this.writer.write({ ...message, status: "completed", ts: now(), run: seed.run!, data }));
+          if (adapter.releaseIdleWriter) await this.closeAdapter().catch(() => {});
+          return;
+        }
+      } catch { /* Unavailable or unverifiable native history proves nothing. */ }
+      await this.closeAdapter().catch(() => {});
+    }
+    const current = store.item(this.thread, seed.item!);
+    if (current?.status === "running") this.markUnknown(current, seed.run!);
+    else this.forkSeed.uncertain();
+  }
+
+  /** `thread_fork_seed_settle`, S3 to S8: the person's choice for one uncertain attempt. */
+  private async settleForkSeed(cmd: Extract<CommandBody, { op: "thread_fork_seed_settle" }>, ctx: CommandContext): Promise<ApplyResult> {
+    const { store } = this.deps;
+    if (store.forkIntent(this.thread) === undefined) throw new CommandError("unsupported_target");
+    if (store.item(this.thread, cmd.item)?.kind !== "user_message") throw new CommandError("unknown_item");
+    const uncertain = (): ForkSeedRow => {
+      const row = this.forkSeed.row;
+      if (!row || row.state === "pending") throw new CommandError("already_resolved");
+      if (row.state === "attempted" && row.attempt === cmd.attempt) throw new CommandError("busy");
+      if (row.attempt !== cmd.attempt || row.item !== cmd.item) throw new CommandError("already_resolved");
+      return row;
+    };
+    uncertain();
+    if (this.locked !== null) throw new CommandError("busy");
+    const result = { outcome: "accepted", disposition: "applied", thread: this.thread, item: cmd.item } as const;
+    this.locked = "fork_seed";
+    try {
+      await this.closeAdapter();
+      ctx.reauthorize?.();
+      this.binding = undefined;
+      this.writer.atomic(() => {
+        // Compared and consumed in this one transaction: a later attempt of the same message never matches.
+        const row = uncertain();
+        if (cmd.choice === "resend") {
+          const binding = store.nativeSession(this.thread, this.info.runtime);
+          if (binding) {
+            const fresh = ForkSeedState.freshReservation(binding);
+            store.setNativeSession(this.thread, this.info.runtime, fresh);
+            this.info.nativeThread = fresh.native;
+          }
+          this.forkSeed.release(row);
+          const handoff = store.runtimeHandoff(this.thread);
+          if (row.combined && handoff) {
+            const { attempted: _attempted, seedReceipt: _receipt, ...rest } = handoff;
+            store.setRuntimeHandoff(this.thread, rest);
+          }
+        } else {
+          store.setForkSeed(this.thread, null);
+          if (row.combined) store.setRuntimeHandoff(this.thread, null);
+          this.clearUncertainSession();
+        }
+        this.forkSeed.settled(row, cmd.choice);
+        ctx.persist({ kind: "final", result });
+      }, true);
+      this.taggedHandoff = undefined;
+      return result;
+    } finally {
+      this.locked = null;
+      this.wake();
+    }
   }
 
   /** The profile gate (§5.3) for this thread as it is now, or `undefined` when it may run. */
@@ -1921,8 +2107,10 @@ export class ThreadRuntime {
   // ── commands ───────────────────────────────────────────────────────────────
 
   /** Apply one verified client command. Throws CommandError on rejection. */
-  async apply(cmd: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+  async apply(cmd: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     switch (cmd.op) {
+      case "thread_fork_seed_settle":
+        return this.settleForkSeed(cmd, ctx);
       case "session_restart":
         return this.restartSession(ctx);
       case "thread_settings":
@@ -2111,7 +2299,8 @@ export class ThreadRuntime {
     catch (error) { throw new CommandError(error instanceof ProtocolError ? error.code : "invalid"); }
     if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
     if (this.limit.waiting && cmd.delivery === "steer") throw new CommandError("limited");
-    const delivery = this.limit.waiting ? "queue" : cmd.delivery;
+    const held = () => this.limit.waiting || this.forkSeed.unsettled;
+    const delivery = held() && cmd.delivery !== "steer" ? "queue" : cmd.delivery;
     const message: UserInput = {
       item, text: cmd.text, origin: task ? task.origin : "user",
       from: task?.origin === "agent" ? task.parent : ctx.from,
@@ -2142,7 +2331,7 @@ export class ThreadRuntime {
       if (isSendNotAfterExpired(cmd.notAfter, this.deps.now())) throw new CommandError("expired");
       const result = { outcome: "accepted", disposition: "queued", item } as const;
       this.requireAttachmentAuthority(prepared, ctx.from);
-      const queuedBody = this.pendingBody(message, this.limit.waiting ? "queue" : delivery, this.nextPosition());
+      const queuedBody = this.pendingBody(message, held() && delivery !== "steer" ? "queue" : delivery, this.nextPosition());
       this.writer.write({ ...queuedBody, data: { ...queuedBody.data, ...binding } },
         () => ctx.persist({ kind: "final", result }));
       void this.dispatchNext();
@@ -2259,6 +2448,10 @@ export class ThreadRuntime {
         void this.dispatchNext();
         return applied;
       case "retry": {
+        // The message whose seed delivery is unknown waits for the choice about the seed.
+        if (unknown && this.forkSeed.row?.state === "uncertain" && this.forkSeed.row.item === current.item) {
+          throw new CommandError("busy");
+        }
         const { dispatch: _dropped, ...data } = current.data;
         if (state === "refused" || unknown) this.writer.write({ ...current, ts: now, status: "pending", data }, persist);
         else persist();
@@ -2445,7 +2638,7 @@ export class ThreadRuntime {
       });
     }
     if (this.activeRun !== null) this.steerTaskResult();
-    if (this.closed || this.limit.held || this.locked || this.fetchingQueued || this.folderRetry ||
+    if (this.closed || this.limit.held || this.forkSeed.unsettled || this.locked || this.fetchingQueued || this.folderRetry ||
         this.activeRun !== null || !this.deps.canDispatch()) return;
     this.resultSteerRefused.clear();
     let head = this.pendingQueue()[0];
@@ -2557,7 +2750,7 @@ export class ThreadRuntime {
         return null;
       }
     }
-    if (this.closed || this.limit.held || this.locked !== null || this.adapter !== (adapter ?? null) ||
+    if (this.closed || this.limit.held || this.forkSeed.unsettled || this.locked !== null || this.adapter !== (adapter ?? null) ||
         !this.deps.canDispatch() || adapter?.activeRunId) {
       if (codexFirstTurn) await releaseUnusedImport();
       return null;
@@ -2626,7 +2819,7 @@ export class ThreadRuntime {
     // Task results queued back to back reach the parent in this one turn, in queue order. The batch is fixed
     // when it is written as dispatching; a result queued later waits for a steer or the next run.
     const batch = typeof resultGen === "string" && !ctx && !prepared && adapter?.batchInput && !replacement &&
-      !nativeFirstTurn && !store.runtimeHandoff(this.thread) ? this.resultBatch(base, resultGen) : [];
+      !nativeFirstTurn && !store.runtimeHandoff(this.thread) && !store.forkSeed(this.thread) ? this.resultBatch(base, resultGen) : [];
     const items = [item, ...batch.map(body => body.item)];
     let retryClosed = false;
     let advanceAfterExpiry = false;
@@ -2640,7 +2833,8 @@ export class ThreadRuntime {
         if (replacement) store.setSessionReplacement(this.thread, replacement);
       }, true);
       const start = (target: RuntimeAdapter) => {
-        const recoveredContext = nativeFirstTurn || typeof resultGen === "string" || store.runtimeHandoff(this.thread) ? undefined
+        const recoveredContext = nativeFirstTurn || typeof resultGen === "string" || store.runtimeHandoff(this.thread) ||
+            store.forkSeed(this.thread) ? undefined
           : sessionContext(store, this.writer, target, this.binding?.position ?? null);
         if (recoveredContext !== undefined) {
           const cursorUnverifiable = Boolean(this.binding?.position && !this.writer.verifies(this.binding.position));
@@ -2754,7 +2948,7 @@ export class ThreadRuntime {
         advanceAfterExpiry = true;
         return null;
       }
-      if (res && !res.ok && res.failure?.class === "usage_limit" && !codexFirstTurn) {
+      if (res && !res.ok && res.delivery !== "unknown" && res.failure?.class === "usage_limit" && !codexFirstTurn) {
         const { dispatch: _dispatch, ...data } = current.data;
         this.writer.atomic(() => {
           this.limit.recordRun({
@@ -2764,7 +2958,7 @@ export class ThreadRuntime {
         });
         return queued;
       }
-      if (res && !res.ok && res.failure?.class !== "transport_error") {
+      if (res && !res.ok && startRefused(res)) {
         if (res.code === "runtime_unavailable") {
           if (codexFirstTurn) await releaseUnusedImport();
           if (ctx) {
@@ -2887,10 +3081,13 @@ export class ThreadRuntime {
   private markUnknown(body: RecordBody, run?: string, commit?: () => void): void {
     if (body.status !== "running") return;
     const prev = body.data.dispatch as Record<string, unknown> | undefined;
-    this.writer.write({
+    const write = () => this.writer.write({
       ...body, ts: this.deps.now(), status: "waiting",
       data: { ...body.data, dispatch: { ...prev, state: "unknown", ...(run ? { run } : {}), at: this.deps.now() } },
     }, commit);
+    const seed = this.forkSeed.row;
+    if (seed?.state === "attempted" && seed.item === body.item) this.forkSeed.uncertain(write);
+    else write();
     this.deps.log(`delivery unknown thread=${this.thread} item=${body.item}`);
   }
 

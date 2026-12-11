@@ -11,6 +11,7 @@ import { createLoadPhase, SkeletonRows } from "../loadState";
 import { measured, measuredAs } from "../measure";
 import { mobileCard, type MobileCardOptions } from "./cards/registry";
 import { ChoiceSheet, type Choice } from "./ChoiceSheet";
+import { FORK_COPY } from "../../data/thread-fork";
 import { PillButton } from "./kit";
 import { coverWhile, type MobileNav } from "./nav";
 
@@ -36,6 +37,9 @@ export function ThreadTimeline(props: { store: Store; nav?: MobileNav; cards?: M
     if (item.kind === "user" && item.failed && s.canRetryMessage(item.id)) {
       out.push({ id: "retry", label: "重试" });
     }
+    const forkable = s.forkKind(item.id);
+    if (forkable) out.push({ id: "fork", label: FORK_COPY.fork });
+    if (forkable === "message") out.push({ id: "restart", label: FORK_COPY.restart });
     return out;
   };
   const menuOpen = () => menuItem() !== null && menuChoices().length > 0;
@@ -46,6 +50,8 @@ export function ThreadTimeline(props: { store: Store; nav?: MobileNav; cards?: M
     if (id === "copy") copyMessageMarkdown(item.id, item.md);
     else if (id === "quote") s.quoteMessageItem(item);
     else if (id === "retry") void s.retryFailedMessage(item.id);
+    else if (id === "fork") void s.openFork(item.id, false);
+    else if (id === "restart") void s.openFork(item.id, true);
   };
   const openPhase = createLoadPhase(
     () => Boolean(s.selectedId() && s.loadedId() !== s.selectedId() && !s.timelineError() && !s.summary()?.historyUnavailable),

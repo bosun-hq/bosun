@@ -24,6 +24,8 @@ import type { DiffAttempt, ReviewableChange } from "./live-diff-notes";
 import type { ChildRelationship, RelationshipHeader } from "./threadRelationships";
 
 import type { ContinueMethod, ImportedThreadHeader } from "./t3";
+import type { ForkedFrom } from "@bosun/protocol";
+import type { ForkNotice } from "./thread-fork";
 
 export type MachineId = string;
 export type ThreadId = string;
@@ -62,6 +64,8 @@ export type Machine = {
   /** §11.5 `taskUserRetry: true` in the signed inventory of this machine: as a thread's writer it applies `task_retry` and
    * publishes `retry` on ended task cards (§8.8). Literal `true` only. */
   taskUserRetry?: true;
+  /** §11.5 `threadFork: true` in the signed inventory: as a thread's writer it forks the thread. Literal `true` only. */
+  threadFork?: true;
   /** §§8.4, 8.6 `taskProfileChildren: true` in the signed inventory: the machine admits subtasks under the subtask profiles its
    * runtime rows list. Read only; nothing is offered from it yet. */
   taskProfileChildren?: true;
@@ -191,6 +195,8 @@ export type ThreadSummary = {
   /** Imported history (T3, Claude Code or Codex). Null preserves read-only status for a malformed import header. */
   imported?: ImportedThreadHeader | null;
   continuedFrom?: { threadId: ThreadId; method: ContinueMethod };
+  /** The verified genesis header's fork lineage. */
+  forkedFrom?: ForkedFrom;
 };
 
 export type ThreadMetadata = Partial<Pick<ThreadSummary, "title" | "archived" | "pinned" | "readUpTo" | "syncedDraft">>;
@@ -648,6 +654,8 @@ export type NoticeItem = {
   quiet?: true;
   /** The record's `data.code`, kept on warnings so a group can say what kind they are. */
   code?: string;
+  /** A fork notice's structured fields, shown as a card only where the thread's header proves them (data/thread-fork). */
+  fork?: ForkNotice;
   /** The one action a notice can carry, and only where the app can perform it (never a dead
    * button): `cancel_queue` drops the messages waiting in this thread's queue. */
   action?: { label: string; kind: "cancel_queue" };

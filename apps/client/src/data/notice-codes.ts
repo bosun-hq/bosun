@@ -8,6 +8,7 @@
 // the 工作记录 line's style, no card); something that stopped the work, failed or wants the person to do something is a CARD
 // (Desktop-Interactions, 状态与错误). A record the timeline has another row for, or that only carries machine state, is hidden.
 // A code this table does not know keeps the record's own text as a card, as plain text and cut to a bounded length.
+import { FORK_NOTICE_CODES } from "@bosun/protocol";
 import { RUNTIMES } from "./runtime-registry";
 import type { NoticeItem } from "./types";
 
@@ -114,13 +115,19 @@ const table = new Map<string, Entry>([
 export const RAW_TEXT_CODES: ReadonlySet<string> = new Set(["configWarning", "deprecationNotice", "warning", "guardianWarning"]);
 export const RAW_TEXT_PREFIXES: readonly string[] = ["t3_"];
 
+/**
+ * The writer's own notices whose text is written in Chinese by the daemon and shown as written (plain, bounded): a thread
+ * fork's. The structured fork cards replace them only where the records prove their origin (data/thread-fork.ts).
+ */
+export const WRITER_TEXT_CODES: ReadonlySet<string> = FORK_NOTICE_CODES;
+
 /** Codes the protocol documents but no daemon writes today (they keep their copy for a writer that does). */
 export const DOCUMENTED_ONLY_CODES: ReadonlySet<string> = new Set(["context_recovered", "runtime_updated", "hash_chain_break"]);
 
 export const knownNoticeCodes = (): string[] => [...table.keys()];
 export const isKnownNoticeCode = (code: string) => table.has(code);
 export const isRawTextNoticeCode = (code: string) =>
-  RAW_TEXT_CODES.has(code) || RAW_TEXT_PREFIXES.some(prefix => code.startsWith(prefix));
+  RAW_TEXT_CODES.has(code) || WRITER_TEXT_CODES.has(code) || RAW_TEXT_PREFIXES.some(prefix => code.startsWith(prefix));
 
 const RAW_LIMIT = 500;
 

@@ -20,12 +20,12 @@ import { RecallHistory } from "./recall/history.ts";
 import { parseRecallGrant, RECALL_GRANT, RECALL_REGISTRATION, recallTools } from "./recall/tools.ts";
 import { AccountSettingsSubscription, usageLimitDefaults } from "@bosun/identity/account-settings";
 import { buildRecoveryRotationSupport, Keyring, openGrant, verifyRecoveryRotationSupportRequest } from "@bosun/identity";
-import { resolveSettings } from "./thread-settings.ts";
+import { resolveSettings, type RunSettings } from "./thread-settings.ts";
 import { IMPLEMENTED_PROFILES, runtimeProfile, type ProfileId } from "@bosun/protocol";
 import { advertisedProfiles, headerProfile, profileMachine, profilesEnforced, type ProfileMachine } from "./profiles.ts";
 import { childRuntimeMatches, wireSpawn } from "./subtasks/profile-children.ts";
 import { profileChildTarget } from "./subtasks/user-retry.ts";
-import { MCP_CLIENT_OPS } from "@bosun/protocol";
+import { FORK_CLIENT_OPS, MCP_CLIENT_OPS } from "@bosun/protocol";
 import { McpManagement, type ManagedMcpRegistration } from "./mcp/management.ts";
 import { McpRules } from "./mcp/rules.ts";
 // bosund core: identity, state, relay session, command dispatch and thread runtimes (BOS-106).
@@ -57,7 +57,9 @@ import { enqueueThreadS3Deletes, S3DeleteOutbox, type S3DrainResult, type S3Outb
 import { DaemonUserS3Storage } from "./s3-storage.ts";
 import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
 import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
-import { effectiveMode } from "./adapters/mode.ts";
+import { effectiveMode, modeRank } from "./adapters/mode.ts";
+import { withinContextBudget } from "./session-context.ts";
+import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
 import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
@@ -74,7 +76,12 @@ import {
   type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
   type CommandResultBody,
 } from "@bosun/protocol";
-import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
+import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody, type ThreadForkCommand } from "./commands.ts";
+import {
+  type ForkIntent, forkIntent, type ForkSeedContent, forkRoute, forkSeedContent, openForkState, type PreparedFork, resolveForkCut, runtimeEpochOf,
+  sameForkIntent, sameForkRoute, sealForkState, threadForkedNotice,
+} from "./thread-fork.ts";
+import { threadForkEnabled } from "./thread-fork-switch.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
 import { ProjectFileError } from "./files/index.ts";
 import { fileSpoolBudget, FRAME_TTL_MS, isFileOperation, parseFileRequest, prepareFileResult } from "./files/results.ts";
@@ -666,6 +673,7 @@ export class Bosund {
         scratchDirectoryManagement: () => this.scratchManagement?.available() === true,
         threadDeletion: () => this.canReconcileDeletion(),
         taskUserRetry: () => this.taskTools !== undefined,
+        threadFork: () => threadForkEnabled(),
         runtimeProfiles: runtime => advertisedProfiles(runtime, this.profileMachine),
         taskProfileChildren: () => true,
         taskProfilePolicy: () => this.subtasks.taskProfilePolicy(),
@@ -2651,12 +2659,13 @@ export class Bosund {
           this.flushPrivateReplies();
         }
       // Older PR reads have no stored project/epoch scope. A successful legacy reply cannot authorize replay.
-      } else if (known.result && (deletion || scratchOperation || ![...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) &&
+      } else if (known.result && (deletion || scratchOperation || operation.op === "thread_fork" ||
+                   ![...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) &&
                  (!permissionOperation || !rejection) &&
                  (operation.op !== CODEX_RESET_CREDIT_DETAILS || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(scratchOperation || operation.op === CAPTURE_REF) || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(isPrReadOperation(operation.op) || isGitHubPreviewOp(operation.op)) || known.outcome !== "accepted:applied") &&
-                 (!known.resultQueued || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
+                 (!known.resultQueued || FORK_CLIENT_OPS.has(operation.op) || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
                    operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
                    (operation.op === "thread_create" && typeof operation.thread === "string" && store.scratchRemoval(operation.thread)) ||
                     operation.op === PROJECT_REMOVE || operation.op === RECALL_GRANT || checkout || deletion || isGitHubPreviewOp(operation.op))) {
@@ -2700,7 +2709,9 @@ export class Bosund {
           this.resumeThreadDeletions();
           return;
         }
-      } else if (!scratchOperation && !rejection && [...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) {
+      } else if (!scratchOperation && !rejection && operation.op !== "thread_fork" &&
+                 [...this.deletionCommandScopes(operation)].some(id => store.deletionFenced(id))) {
+        // A fork answers for a fenced destination or source itself (`thread_exists`, `closed`, or its saved answer).
         throw new CommandError("busy");
       } else if (scratchOperation && rejection) {
         throw new CommandError(rejection);
@@ -3240,7 +3251,7 @@ export class Bosund {
             result = committed.result;
             this.publishInventory();
           } else {
-            if (!CLIENT_OPS.has(op)) throw new CommandError("unsupported_op");
+            if (!CLIENT_OPS.has(op) && !(threadForkEnabled() && FORK_CLIENT_OPS.has(op))) throw new CommandError("unsupported_op");
             const body = parseCommandBody(operation);
             if (body.op === "limit_resume" && body.now && !this.drained) {
               // Leave the signed request unacknowledged until the current mailbox reaches its barrier.
@@ -3257,6 +3268,10 @@ export class Bosund {
               if (!await this.continueImport(body, persist, session)) return;
               if (store.ledger(sender.device, envelope.id)) return;
               result = IMPORT_CONTINUED;
+            } else if (body.op === "thread_fork") {
+              if (!await this.forkThread(body, persist, session)) return;
+              if (store.ledger(sender.device, envelope.id)) return;
+              result = THREAD_CREATED;
             } else {
               result = await this.apply(body, { id: envelope.id, from: sender.device, to: this.deviceId, authorization: envelope, persist,
                 reauthorize: () => this.authorizeCommand(opened) });
@@ -4834,7 +4849,7 @@ export class Bosund {
     const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS;
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;
@@ -4870,19 +4885,20 @@ export class Bosund {
     return result;
   }
 
-  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     const switching = body.op === "thread_runtime_switch";
+    const settling = body.op === "thread_fork_seed_settle";
     const artifactOp = body.op === "artifact_reply" || body.op === "artifact_delete";
     if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError(switching ? "closed" : "not_found");
     if ((switching || artifactOp) && this.opts.store.isImportedThread(body.thread)) throw new CommandError("read_only_thread");
     const existing = this.threads.get(body.thread);
     const info = existing ? null : this.opts.store.thread(body.thread);
     if (!existing && !info) {
-      const author = (body.op === "limit_resume" || body.op === "session_restart" || switching || artifactOp) ? this.opts.store.lastEnvelope(body.thread)?.author : undefined;
+      const author = (body.op === "limit_resume" || body.op === "session_restart" || switching || artifactOp || settling) ? this.opts.store.lastEnvelope(body.thread)?.author : undefined;
       throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
     }
     if (!this.opts.identity.canWriteThread(body.thread)) {
-      throw new CommandError(body.op === "session_restart" || switching || artifactOp ? "not_target" : "busy");
+      throw new CommandError(body.op === "session_restart" || switching || artifactOp || settling ? "not_target" : "busy");
     }
     if (this.opts.store.scratchRemoval(body.thread) && (body.op === "send" || body.op === "queue_edit" || body.op === "artifact_reply")) {
       throw new CommandError("unavailable");
@@ -4922,7 +4938,8 @@ export class Bosund {
       : null;
     const existing = store.preparedThread(body.thread) ?? store.thread(body.thread);
     if (existing) {
-      if (("nonce" in existing && existing.continuation) || store.importContinuation(body.thread)) throw new CommandError("thread_exists");
+      if (("nonce" in existing && (existing.continuation || existing.fork)) || store.importContinuation(body.thread) ||
+          store.forkIntent(body.thread)) throw new CommandError("thread_exists");
       const creation = ("nonce" in existing ? existing.creation?.selection : store.threadSettings(body.thread)?.creation)
         ?? (existing.model === null ? {} : { model: existing.model });
       let creationRuntime = existing.scratch?.creationRuntime ?? store.item(body.thread, "itm_thread")?.data.runtime ?? existing.runtime;
@@ -4990,7 +5007,7 @@ export class Bosund {
    * own profile and `approval_required` (`unsupported_setting`); a profile this writer does not execute now is
    * `runtime_unavailable`.
    */
-  private admitCreateProfile(body: Extract<CommandBody, { op: "thread_create" }>): void {
+  private admitCreateProfile(body: { thread: string; runtime: string; project: string | null; mode: BosunMode; profile?: string }): void {
     const profile = runtimeProfile(body.runtime);
     if (!profile) {
       if (body.profile !== undefined) throw new CommandError("invalid");
@@ -5074,6 +5091,131 @@ export class Bosund {
       creation: { selection: {}, settings }, continuation,
     };
     return await this.prepareGenesis(info, persist, session, false);
+  }
+
+  private openFork(thread: string, sealed: string): PreparedFork {
+    return openForkState<PreparedFork>(this.opts.identity.machine, thread, sealed);
+  }
+
+  /** `thread_fork` (§*Thread fork*): checks F2 to F14 in order. Authority is fixed at the synchronous prepare commit. */
+  private async forkThread(body: ThreadForkCommand, persist: CommandContext["persist"], session: number): Promise<boolean> {
+    const { store, identity, projects } = this.opts;
+    if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError("not_found");
+    if (identity.list.frozen) throw new CommandError("fork");
+    if (identity.threadIdFor(body.nonce) !== body.thread) throw new CommandError("bad_thread_id");
+    // The destination answers before any current state is read, so a completed or rejected intent replays unchanged.
+    if (store.deletionFenced(body.thread)) throw new CommandError("thread_exists");
+    const intent = forkIntent(body);
+    const prepared = store.preparedThread(body.thread);
+    if (prepared || store.thread(body.thread)) {
+      const saved = prepared ? prepared.fork && this.openFork(body.thread, prepared.fork.sealed).intent
+        : (sealed => sealed ? openForkState<ForkIntent>(identity.machine, body.thread, sealed) : undefined)(store.forkIntent(body.thread));
+      if (!saved || !sameForkIntent(saved, intent)) throw new CommandError("thread_exists");
+      if (!prepared) return true;
+      if (prepared.rejected) throw new CommandError(prepared.rejected);
+      persist({ kind: "thread_create" });
+      return await this.completePreparedThread(prepared, session);
+    }
+    if (body.method !== "context") throw new CommandError("unavailable");
+    const projectId = this.forkSource(body).source.project!;
+    using reservation = this.retirement?.reserve(projectId, "runtime");
+    const project = projects.resolve(projectId);
+    if (!project) throw new CommandError("unknown_project");
+    if (projects.folderAccess) {
+      await this.verifyProjectFolders(project.id, [project.path]);
+      if (projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
+    }
+    this.admitFork(body, this.forkSource(body).source);
+    const workspaceRequest = body.workspace === "worktree"
+      ? commandDigest({ source: "fork", project: project.id, intent }) : null;
+    if (!workspaceRequest && !this.workspaces.matches(body.thread, null)) throw new CommandError("thread_exists");
+    const cwd = workspaceRequest
+      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path;
+    const directory = this.forkSource(body).source.cwd;
+    const changesNotCopied = cwd === directory ? false : await workspaceStatus(directory, workspaceGit(directory))
+      .then(status => status.modified + status.untracked > 0, () => "unknown" as const);
+
+    // The final snapshot. Nothing awaits from here to the prepare commit.
+    const { source, cut } = this.forkSource(body);
+    if (source.project !== project.id || projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
+    this.admitFork(body, source);
+    const route = forkRoute(store, source);
+    const workspace = workspaceRequest ? "worktree" : cwd === source.cwd ? "same" : "checkout";
+    const estimator = this.threads.get(source.thread)?.currentAdapter ?? undefined;
+    const { seed, empty } = forkSeedContent(store, source.thread, cut.kept, workspace,
+      text => withinContextBudget(estimator, text));
+    const fork: PreparedFork = {
+      intent, kept: cut.kept, seed, empty, workspace, changesNotCopied, route, sourceMode: source.mode,
+      lineage: { sourceThread: source.thread, anchor: body.item, through: cut.through, method: "context",
+        seed: cut.through === null ? "none" : "excerpt" },
+    };
+    const settings: RunSettings = { model: route.settingsModel, effort: route.effort as RunSettings["effort"], fast: route.fast };
+    const profile = profilesEnforced() ? body.profile as ProfileId | undefined : undefined;
+    const info: PreparedThread = {
+      thread: body.thread, nonce: body.nonce, runtime: source.runtime, project: project.id, cwd,
+      model: settings.model, mode: body.mode, createdAt: this.now(), ...(profile !== undefined && { profile }),
+      creation: { selection: {
+        ...(settings.model !== null && { model: settings.model }), ...(settings.effort !== null && { effort: settings.effort }),
+        ...(settings.fast && { fast: true }),
+      }, settings },
+      fork: { sealed: sealForkState(identity.machine, body.thread, fork) },
+    };
+    return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+  }
+
+  /** F5 to F9: the source and the cut, from current state. */
+  private forkSource(body: ThreadForkCommand): { source: ThreadInfo; cut: ReturnType<typeof resolveForkCut> } {
+    const { store, identity } = this.opts;
+    const source = store.thread(body.sourceThread);
+    if (!source) {
+      const author = store.lastEnvelope(body.sourceThread)?.author;
+      throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
+    }
+    if (!identity.canWriteThread(source.thread)) throw new CommandError("not_target");
+    if (store.isImportedThread(source.thread)) throw new CommandError("read_only_thread");
+    if (store.item(source.thread, "itm_thread")?.data.parent || source.scratch || source.project === null ||
+        source.thread === this.subtasks.journal.incomingThread()) throw new CommandError("unsupported_target");
+    if (store.deletionFenced(source.thread) || this.workspaces.blocked(source.thread)) throw new CommandError("closed");
+    if (!this.recovered.has(source.thread)) throw new CommandError("busy");
+    if (runtimeEpochOf(store, source.thread) !== body.expectedRuntimeEpoch) throw new CommandError("stale_runtime");
+    return { source, cut: resolveForkCut(store, source.thread, body.item) };
+  }
+
+  /** F11 and F12: the runtime is usable, the mode narrows and the profile is freshly consented. */
+  private admitFork(body: ThreadForkCommand, source: ThreadInfo): void {
+    const runtime = this.opts.discovery?.inventory.inventory().find(entry => entry.id === source.runtime);
+    if (this.opts.discovery && (!runtime?.installed || runtime.login === "logged_out" ||
+        (!runtime.health.ok && runtime.health.failure?.class !== "unknown"))) throw new CommandError("runtime_unavailable");
+    if (this.forkModeWider(body.mode, source)) throw new CommandError("unsupported_setting");
+    if (profilesEnforced()) this.admitCreateProfile({ thread: body.thread, runtime: source.runtime, project: source.project,
+      mode: body.mode, ...(body.profile !== undefined && { profile: body.profile }) });
+  }
+
+  private forkModeWider(mode: BosunMode, source: ThreadInfo): boolean {
+    const cap = this.opts.openAdapter.permissionModeCap?.(source.runtime);
+    return modeRank(mode) > modeRank(source.mode as BosunMode) ||
+      ((mode === "auto_edit" || mode === "full_access") && (!cap || effectiveMode(mode, cap) !== mode));
+  }
+
+  /** The genesis recheck of a prepared fork. Synchronous: it runs inside the genesis transaction. */
+  private revalidateFork(info: PreparedThread): ResultReason | undefined {
+    const { store, projects } = this.opts;
+    const fork = this.openFork(info.thread, info.fork!.sealed);
+    const source = store.thread(fork.intent.sourceThread);
+    if (!source || store.deletionFenced(source.thread)) return "closed";
+    if (runtimeEpochOf(store, source.thread) !== fork.intent.expectedRuntimeEpoch ||
+        !sameForkRoute(forkRoute(store, source), fork.route)) return "stale_runtime";
+    if (this.forkModeWider(info.mode as BosunMode, source)) return "unsupported_setting";
+    if (profilesEnforced() && info.profile !== undefined) {
+      try {
+        this.admitCreateProfile({ thread: info.thread, runtime: info.runtime, project: info.project, mode: info.mode as BosunMode,
+          profile: info.profile });
+      } catch (error) {
+        if (error instanceof CommandError) return resultReason(error.code);
+        throw error;
+      }
+    }
+    if (info.project === null || !projects.resolve(info.project)) return "project_removed";
   }
 
   private reserveImportSource(thread: string): Disposable | undefined {
@@ -5231,6 +5373,7 @@ export class Bosund {
           const bytes = writer.measure(this.header(info));
           if (bytes > writer.maxBytes) throw new RecordTooLargeError(bytes);
           store.prepareThread(info);
+          if (info.fork) store.setForkPrepare(info.thread, true);
           persist({ kind: "thread_create" });
         });
         return this.completePreparedThread(info, session);
@@ -5238,6 +5381,8 @@ export class Bosund {
       // Shared-token development and local-only creation can commit without a relay pin.
       if (worktree) await this.workspaces.provision(info.thread);
       store.atomic(() => {
+        const stale = info.fork && this.revalidateFork(info);
+        if (stale) throw new CommandError(stale);
         identity.createThreadKey(info.thread, info.nonce);
         this.writeGenesis(info);
         persist({ kind: "final", result: info.continuation ? IMPORT_CONTINUED : THREAD_CREATED });
@@ -5368,33 +5513,37 @@ export class Bosund {
       if (!store.preparedThread(info.thread)) return !!store.thread(info.thread);
       if (!eligible()) return false;
     }
-    const result: CommandDisposition = grant === "stored" ? (info.continuation ? IMPORT_CONTINUED : THREAD_CREATED)
-      : { outcome: "rejected", reason: grant };
     const finalized = intents();
     const replies: string[] = [];
+    let refused: ResultReason | undefined = grant === "stored" ? undefined : grant;
     store.durable(() => {
-      if (grant === "stored") {
-        identity.markGrantStored(info.thread, "k1", this.deviceId);
+      // A fork is not created under authority that changed since it was prepared.
+      if (!refused && info.fork) refused = this.revalidateFork(info);
+      const result: CommandDisposition = refused ? { outcome: "rejected", reason: refused }
+        : info.continuation ? IMPORT_CONTINUED : THREAD_CREATED;
+      if (grant === "stored") identity.markGrantStored(info.thread, "k1", this.deviceId);
+      if (!refused) {
         this.writeGenesis(info);
         store.clearThreadPrepare(info.thread);
       } else {
         // Keep the original key fenced even when this grant was refused.
-        store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, grant);
+        store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, refused);
       }
+      if (info.fork) store.setForkPrepare(info.thread, false);
       for (const { sender, id, digest } of finalized) {
         const client = identity.list.isActive(sender) ? identity.list.get(sender) : undefined;
         const reply = client && this.result(id, client, { ...result, thread: info.thread });
         const sealed = reply ? JSON.stringify(reply) : null;
         store.recordCommand({
           sender, id, digest, resultId: reply ? reply.id : null, result: sealed,
-          outcome: reply ? grant === "stored" ? "accepted:applied" : `rejected:${grant}` : "dropped",
+          outcome: reply ? refused ? `rejected:${refused}` : "accepted:applied" : "dropped",
         }, this.now());
         if (sealed) replies.push(sealed);
       }
     });
     this.prepareRetryDelay = PREPARE_RETRY_MS;
     // Offer reader grants before the accepted result lets the client send the first message.
-    if (grant === "stored") this.threadCreated(info);
+    if (!refused) this.threadCreated(info);
     for (const reply of replies) this.sendMailbox(reply);
     for (const { sender, id } of finalized) this.relay?.send({ v: 0, t: "ack", from: sender, id });
     return true;
@@ -5417,7 +5566,15 @@ export class Bosund {
       } });
     }
     const writer = this.writer(info.thread);
+    const fork = info.fork && this.openFork(info.thread, info.fork.sealed);
+    if (fork) {
+      const { machine } = this.opts.identity;
+      store.saveForkIntent(info.thread, sealForkState(machine, info.thread, fork.intent));
+      store.setForkSeed(info.thread, { sealed: sealForkState(machine, info.thread, fork.seed), state: "pending",
+        attempt: null, item: null, run: null, session: null, combined: false });
+    }
     writer.write(this.header(info));
+    if (fork) writer.write(threadForkedNotice(fork, info.createdAt));
     this.workspaces.publishInitial(info.thread, writer);
   }
 
@@ -5446,7 +5603,7 @@ export class Bosund {
   }
 
   /** Thread header: the first record of epoch 0 (protocol §3.3 `thread`). */
-  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation" | "profile">) {
+  private header(info: Pick<PreparedThread, "thread" | "runtime" | "model" | "mode" | "project" | "cwd" | "createdAt" | "creation" | "continuation" | "profile" | "fork">) {
     return {
       item: "itm_thread", kind: "thread" as const, ts: info.createdAt, status: "completed" as const,
       data: {
@@ -5456,6 +5613,7 @@ export class Bosund {
         ...(info.continuation && { runtimeEpoch: 0,
           continuedFrom: { sourceThread: info.continuation.sourceThread, method: info.continuation.method },
           ...(info.continuation.method === "context" && { continuationContext: info.continuation.context }) }),
+        ...(info.fork && { runtimeEpoch: 0, forkedFrom: this.openFork(info.thread, info.fork.sealed).lineage }),
         ...(info.profile && { profile: headerProfile(info.profile, 0) }),
       },
     };
@@ -5600,6 +5758,7 @@ export class Bosund {
     });
     const rt = new ThreadRuntime(info, writer, {
       store: this.opts.store,
+      openForkSeed: sealed => openForkState<ForkSeedContent>(identity.machine, info.thread, sealed),
       profiles: this.profileMachine,
       agyUnavailable: () => this.agyUnavailable(),
       importContext: () => {

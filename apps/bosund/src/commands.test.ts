@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { CommandError, parseCommandBody } from "./commands.ts";
+import { describe, expect, test } from "bun:test";
+import { CLIENT_OPS, CommandError, parseCommandBody } from "./commands.ts";
 import { relayEndpoint } from "./relay-client.ts";
 
 const code = (fn: () => unknown) => {
@@ -54,4 +54,34 @@ test("relay mode needs an explicit opt-in while relays authenticate with a share
   expect(await relaySettings(paths, {}, null)).toBeNull();
   await expect(relaySettings(paths, env, null)).rejects.toThrow(/BOSUN_SHARED_TOKEN_RELAY=1/);
   expect(await relaySettings(paths, { ...env, BOSUN_SHARED_TOKEN_RELAY: "1" }, null)).toEqual({ url: env.BOSUN_RELAY_URL, token: "t" });
+});
+
+describe("thread fork commands", () => {
+  const thread = "thr_" + "a".repeat(26);
+  const fork = {
+    op: "thread_fork", thread, nonce: "bm9uY2U", sourceThread: "thr_source", item: "itm_a", expectedRuntimeEpoch: 0,
+    method: "context", mode: "approval_required",
+  };
+  const settle = { op: "thread_fork_seed_settle", thread, item: "itm_a", attempt: "fsa_" + "a".repeat(26), choice: "resend" };
+  test("parses closed bodies, keeps native for admission to refuse, and drops the shared default", () => {
+    expect(parseCommandBody({ ...fork, workspace: "shared" })).toEqual(fork as never);
+    expect(parseCommandBody({ ...fork, method: "native", workspace: "worktree", base: "main" }))
+      .toEqual({ ...fork, method: "native", workspace: "worktree", base: "main" } as never);
+    expect(parseCommandBody(settle)).toEqual(settle as never);
+  });
+
+  test("refuses unknown fields, missing authority and unknown names", () => {
+    for (const body of [
+      { ...fork, project: "prj" }, { ...fork, method: "other" }, { ...fork, mode: undefined }, { ...fork, mode: "sudo" },
+      { ...fork, profile: "unknown" }, { ...fork, workspace: "attach" }, { ...fork, expectedRuntimeEpoch: -1 },
+      { ...fork, nonce: "not base64url!" }, { ...fork, item: "" },
+      { ...settle, attempt: "fsa_short" }, { ...settle, choice: "again" }, { ...settle, extra: 1 },
+    ]) expect(code(() => parseCommandBody(body as Record<string, unknown>))).toBe("invalid");
+    expect(code(() => parseCommandBody({ ...fork, base: "main" }))).toBe("invalid_base");
+  });
+
+  test("the daemon admits both ops behind the build switch, not through the general list", () => {
+    expect(CLIENT_OPS.has("thread_fork")).toBe(false);
+    expect(CLIENT_OPS.has("thread_fork_seed_settle")).toBe(false);
+  });
 });

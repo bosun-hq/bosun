@@ -423,3 +423,16 @@ test("maps each ACP error code of the table before the HTTP status heuristics", 
   expect(unknown.outcome.failure).toEqual({ class: "permission_error", retryable: false, message: "Provider denied the request" });
   expect(unknown.logs).toEqual(["dsh acp unhandled error_code -1 thread=thread run=run"]);
 }));
+
+test.each([
+  ["a receipt", { send: [chunk("agent_message_chunk", { type: "text", text: "a" })] }, "accepted"],
+  ["a rejection before execution", { end: { error: { code: -32602, message: "bad params" } } }, "refused"],
+  ["an internal error", { end: { error: { code: -32603, message: "failed" } } }, "unknown"],
+] as const)("reports the delivery of a receipt-required turn: %s", (_name, steps, delivery) => withPeer(async ({ adapter }) => {
+  const result = await adapter.startRun({
+    run: "run", trigger: "user", delivery: "new", requireNativeReceipt: true,
+    message: { item: "user", text: script(steps as Parameters<typeof script>[0]), origin: "user", from: "device" },
+  });
+  expect(result.delivery).toBe(delivery);
+  if (result.ok) await result.done;
+}));

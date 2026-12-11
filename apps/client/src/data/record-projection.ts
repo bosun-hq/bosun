@@ -354,6 +354,15 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     return this.serial(async () => cursorValue(this.states.get(threadId)?.cursor ?? (await this.readCursor(threadId)).cursor));
   }
 
+  /** Every committed item of a thread, in record order. */
+  threadRecords(threadId: string): Promise<RecordBody[]> {
+    return this.serial(async () => {
+      if (this.isDeleted(threadId)) return [];
+      const state = await this.state(threadId);
+      return this.revocation(state)?.historyUnavailable ? [] : ordered(state.rows);
+    });
+  }
+
   /** Signed-command builders use the verified latest body for request binds. */
   record(threadId: string, itemId: string): Promise<RecordBody | undefined> {
     return this.serial(async () => {

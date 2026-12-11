@@ -1531,3 +1531,21 @@ test("interrupting a turn during Codex billing verification makes the steer stal
     await adapter.close();
   }
 });
+
+test.each([
+  ["rejected-start", "refused"],
+  ["unconfirmed-start", "unknown"],
+  ["lost-start-result", "accepted"],
+] as const)("reports the delivery of a receipt-required turn (%s)", async (scenario, delivery) => {
+  const h = harness(scenario);
+  const adapter = await openCodexAdapter(h);
+  try {
+    const result = await adapter.startRun({
+      run: "run-delivery", trigger: "user", delivery: "new", requireNativeReceipt: true, message: message(),
+    });
+    expect(result.delivery).toBe(delivery);
+    expect(new Set(h.records.filter(record => record.kind === "user_message").map(record => record.item)).size).toBe(delivery === "accepted" ? 1 : 0);
+  } finally {
+    await adapter.close();
+  }
+});

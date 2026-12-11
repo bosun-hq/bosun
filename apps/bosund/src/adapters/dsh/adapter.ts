@@ -10,7 +10,7 @@ import { AcpRpcError, object, type Peer } from "../acp/peer.ts";
 import {
   CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, SESSION_UPDATES, TOOL_CONTENT, logName, tier,
 } from "../acp/acp.ts";
-import { promptError, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
+import { promptError, rejectedBeforeExecution, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
 import { AcpPermissions, oneTimeChoices } from "../acp/permission.ts";
 import { DSH_OUTCOMES } from "./outcome.ts";
 import { openPeer } from "./launch.ts";
@@ -317,8 +317,6 @@ class DshAdapter implements RuntimeAdapter {
       if (error instanceof AcpRpcError) native = run.evidence && true;
       status = this.stopReason ?? "failed";
       const mapped = promptError(DSH_OUTCOMES, error, { account: run.account, unconfirmed: !!run.accepted });
-      // An error response before any acceptance rejected the turn before it ran.
-      if (mapped.kind === "rpc" && run.accepted && run.evidence) run.evidence.rejected = true;
       if (mapped.kind === "cancelled") {
         status = this.stopReason ?? (run.interrupted ? "interrupted" : "cancelled");
       } else if (mapped.kind === "usage_limit") {
@@ -326,6 +324,7 @@ class DshAdapter implements RuntimeAdapter {
         failure = mapped.failure;
       } else if (mapped.kind === "rpc") {
         if (run.pendingMessage && run.accepted && mapped.error.sessionFailure) run.sessionFailure = mapped.error.sessionFailure;
+        if (run.accepted && run.evidence && rejectedBeforeExecution(mapped.error)) run.evidence.rejected = true;
         failure = mapped.failure;
         if (mapped.unknownCode) this.trace(run, `error_code ${mapped.unknownCode}`);
       } else {

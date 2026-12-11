@@ -3,6 +3,8 @@ import { b64u, durableMessageText, fromB64u, messageTextSelection, normalizePerm
 import {
   contextFromInitialMessage, contextFromTask, questionOptions, subtaskPlanReview, type SubtaskApproval, type SubtaskApprovalOptions, type SubtaskFileChangePreview, type SubtaskQuestion,
 } from "../data/subtask-records";
+import { forkPreview } from "../data/thread-fork";
+import type { ThreadForkPort } from "../data/source";
 import { taskItem, timelineItem } from "../data/record-view";
 import { sameSecretBinding, waitingSecretBinding } from "../data/secrets";
 import { EMPTY_STATUS } from "../data/status";
@@ -69,6 +71,7 @@ function attachmentInput(attachments: readonly PendingAttachment[]): Pick<Messag
 export interface CommandRecords {
   canDeleteThread?(thread: string, writer: string): boolean;
   record(threadId: string, itemId: string): Promise<RecordBody | undefined>;
+  threadRecords?(threadId: string): Promise<RecordBody[]>;
   committedRecord?(threadId: string, itemId: string): RecordBody | undefined;
   threadLive?(threadId: string): boolean;
   initialMessage?(threadId: string): Promise<RecordBody | undefined>;
@@ -159,6 +162,33 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   get metadataEdits() { return this.source.metadataEdits; }
   get canContinueImportedThread() { return this.source.canContinueImportedThread; }
   get continueImportedThread() { return this.source.continueImportedThread; }
+
+  /** Thread fork: the preview reads the verified records; both signed ops check the writer's capability again here. */
+  get threadFork(): ThreadForkPort | undefined {
+    const read = this.records.threadRecords?.bind(this.records);
+    if (!read) return;
+    const writer = async (thread: string): Promise<string | undefined> => {
+      const target = await this.writer(thread);
+      const machine = (await this.source.machines()).find(row => row.id === target);
+      return machine?.threadFork === true ? target : undefined;
+    };
+    return {
+      preview: async (thread, item) => forkPreview(await read(thread), item, body => {
+        const row = timelineItem(body);
+        return row?.kind === "user"
+          ? [...row.refs?.map(ref => ref.label) ?? [], ...row.attachments?.map(attachment => attachment.name) ?? []]
+          : [];
+      }),
+      fork: async (thread, intent, descriptor) => {
+        const target = await writer(thread);
+        return target ? this.client.threadFork(target, thread, intent, descriptor) : { ok: false, reason: "unsupported_op" };
+      },
+      settle: async (thread, item, attempt, choice) => {
+        const target = await writer(thread);
+        return target ? this.client.threadForkSeedSettle(target, thread, item, attempt, choice) : { ok: false, reason: "unsupported_op" };
+      },
+    };
+  }
 
   get artifacts(): ArtifactSourcePort {
     return {

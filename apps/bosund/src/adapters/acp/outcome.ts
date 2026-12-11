@@ -78,6 +78,15 @@ export type PromptError =
   | { kind: "transport"; failure: Failure };
 
 /**
+ * Protocol-level answers that reject a prompt before any turn exists: parse error, invalid request or params, unknown
+ * method, authentication required, unknown resource, or a session the runtime cannot continue. An internal or provider
+ * error can follow partial execution and proves nothing.
+ */
+export function rejectedBeforeExecution(error: AcpRpcError): boolean {
+  return !!error.sessionFailure || ([-32700, -32600, -32601, -32602, -32000, -32002] as unknown[]).includes(error.code);
+}
+
+/**
  * The failure a rejected `session/prompt` reports. `unconfirmed` is true while the runtime has not confirmed a
  * continued turn: only a validation or permission error is then reported as itself.
  */

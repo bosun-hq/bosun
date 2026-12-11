@@ -105,6 +105,15 @@ Names are of two kinds. Most mark work in flight, such as a queued retry, a hand
 
 `runtime_submission_open` marks a paused subtask's continue whose end the daemon has not yet proven. It clears on its own once the continue is proven finished or stopped. A continue whose delivery could not be confirmed, a continue on a Codex server that other threads still use, or work from before the upgrade can keep it set until the machine restarts. Rolling back to an earlier release while such a continue is unresolved lets that release acknowledge the cancel early; acknowledgements it sends cannot be withdrawn later.
 
+What releases each name:
+
+| Name | Blocks rollback while | Remedy |
+|---|---|---|
+| `runtime_submission_open` | a paused subtask's continue is not yet proven finished or stopped | Start a build that knows it and let the proof finish; restart the machine for the cases named above. |
+| `retry_exact_base` | a user retry that starts from an exact commit is queued unsent, or its attempt's start has not been handed to a runtime | Start a build that knows it and let the retry start or end, or cancel it. |
+| `thread_fork_prepared` | a fork is being created | Start a build that knows it, with network access, and let the fork finish or be rejected. |
+| `thread_fork_seed` | a forked thread has not yet received its first-turn excerpt, or its delivery is unknown | Start a build that knows it. Then either send a first message in that thread or delete it. If the thread shows "无法确认第一轮是否已收到摘录", choose 重新发送摘录 or 不带摘录继续 (or delete it). |
+
 To see the names without starting a daemon, run `bosun local-state show` with a build that knows them, or `sqlite3 <data directory>/state.db 'SELECT name, release FROM required_feature'`. The data directory is `$BOSUN_HOME` when it is set. Otherwise it is `~/.bosun` for the production service, `~/.bosun-staging` for the staging service installed with `bosun service install --staging`, `~/.bosun-staging-app` for the staging app's service, and `~/Library/Application Support/Bosun Staging/Local Mode/state` for the staging app's local-only service. When the app finds another account's data in its default directory, it uses `identities/` under the same `Application Support` folder instead. Do not edit `state.db` to remove a name: the state behind it remains, and the older release would misread it.
 
 `bosun local-state repair` repairs names recorded below version 9. Stop the service and use a build that knows every listed name. Repair removes a name only when the build can show the state behind it is gone. If any name still applies, repair raises the version to 9. If all names can be cleared, repair keeps the numbered version. Both `show` and `repair` leave schema migrations and journal-mode conversion to daemon startup. A store at version 9 without names is refused even by the build that wrote it. Restore the data directory from a verified backup. For an unknown name or a malformed name table, use a build that can read and account for the names, or restore a verified backup.

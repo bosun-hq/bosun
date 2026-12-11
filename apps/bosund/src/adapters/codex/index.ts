@@ -16,7 +16,7 @@ import { CODEX_CLOSED_TOOL_PATH, codexLaunch, createCodexBunPath } from "./launc
 import { parseRecordBody, progressTerminal, progressTime, type ChildProgressStatus, type ItemKind, type ItemStatus, type NativeIds, type LimitWindow, type ProgressTerminal, type RecordBody } from "@bosun/protocol";
 import { computeBind, computeQuestionBind, sameBind } from "../bind.ts";
 import {
-  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader,
+  attachmentPaths, taskReferenceHint, cancelPreviousPending, defaultNewId, dispatchRefusal, provenanceHeader, 
   NativeImportUnavailable, NativeSessionMissing, type AdapterConfig, type BosunMode, type CommandResult,
   type Failure, type InterruptInput, type RunOutcome, type RuntimeAdapter, type StartRunInput,
   type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer, type VerifiedApproval, transportGate, withDelivery, type DeliveryEvidence, type TurnSubmission,
@@ -628,7 +628,8 @@ class CodexAdapter implements RuntimeAdapter {
       if (error instanceof NativeSessionMissing) return { ok: false, code: "runtime_error", sessionFailure: error.reason };
       return this.commandFailure(error);
     } finally {
-      if (evidence) evidence.receipt = !!submission.accepted;
+      // A first turn's receipt is its emitted `user_message`; a continued one has none, so the accepted dispatch is it.
+      if (evidence) evidence.receipt = !!submission.emitted || !!resumes && !!submission.accepted;
       this.submitting = undefined;
       if (!submission.accepted && this.last) await this.releaseIdleWriter().catch(() => {});
     }
@@ -710,7 +711,7 @@ class CodexAdapter implements RuntimeAdapter {
     const showTaskResult = this.options.childThread && this.taskMcpHttp && this.options.taskMcp?.resultSchema !== undefined;
     this.dispatches.set(message.item, submission);
     // The final gate of a new turn, run in the block that writes `turn/start`.
-    const gate = !expectedTurn && (submission.proof || canDispatch) ? () => {
+    const gate = !expectedTurn && (submission.evidence || canDispatch) ? () => {
       const refusal = transportGate({ ...(submission.proof && { submission: submission.proof }), ...(canDispatch && { canDispatch }) },
         this.server.rpc.pid);
       if (refusal) throw new CodexAdapterError(refusal === "unavailable" ? "scratch_unavailable" : "dispatch_closed");

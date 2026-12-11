@@ -17,6 +17,7 @@ import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
 import { scratchListBody, scratchRemoveBody, scratchRemoveFailure, type ScratchDirectory, type ScratchRemoveOutcome } from "../data/scratch";
 import { projectRemoveBody, projectRemoveFailure, PROJECT_REMOVE, type RemoveProjectOutcome } from "../data/project-removal";
 import { threadDeleteBody, threadDeleteFailure, THREAD_DELETE } from "../data/thread-deletion";
+import type { ForkOutcome, ForkRequest } from "../data/source";
 import { TASK_CANCEL, TASK_REOPEN, taskCancelBody, taskCommandFailure, taskReopenBody, type TaskCommandOutcome } from "../data/subtask-actions";
 import { TASK_RETRY, taskRetryBody, taskRetryFailure, type TaskRetryOutcome } from "../data/subtask-retry";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
@@ -367,6 +368,41 @@ export class CommandClient {
     const resolved = this.resolveNewThreadDescriptor(input.machineId, descriptor);
     await this.sendTo(input.machineId, threadCreateBody(input, resolved), this.resultTimeoutMs, onQueued);
     return resolved.thread;
+  }
+
+  /**
+   * `thread_fork` (docs/protocol.md, Thread fork) to the source's writer. A lost answer returns the descriptor, so a
+   * second press repeats the same intent and the writer answers for the thread it may already have made.
+   */
+  async threadFork(target: string, source: string, intent: ForkRequest, descriptor?: NewThreadDescriptor):
+    Promise<ForkOutcome> {
+    const { thread, nonce } = this.resolveNewThreadDescriptor(target, descriptor);
+    const { item, expectedRuntimeEpoch, mode, profile, workspace } = intent;
+    const body = { op: "thread_fork" as const, thread, nonce, sourceThread: source, item: wireId(item, "item"), expectedRuntimeEpoch,
+      method: "context" as const, mode, ...(profile !== undefined && { profile }), ...(workspace !== undefined && { workspace }) };
+    let result: CommandResult;
+    try {
+      result = await this.sendTo(target, body, Math.min(60_000, this.resultTimeoutMs));
+    } catch (error) {
+      if (error instanceof CommandOutcomeError) result = error.result;
+      else if (error instanceof CommandNotSubmittedError) return { ok: false, reason: "not_sent" };
+      else return { ok: false, reason: "unconfirmed", descriptor: { thread, nonce } };
+    }
+    if (result.outcome === "accepted" && result.thread === thread) return { ok: true, threadId: thread };
+    return { ok: false, reason: result.outcome === "accepted" ? "unconfirmed" : result.reason,
+      ...(result.outcome !== "rejected" && { descriptor: { thread, nonce } }) };
+  }
+
+  /** `thread_fork_seed_settle`: the person's choice about one uncertain attempt, named exactly as published. */
+  async threadForkSeedSettle(target: string, thread: string, item: string, attempt: string, choice: "resend" | "without"):
+    Promise<{ ok: true } | { ok: false; reason: string }> {
+    try {
+      const result = await this.sendTo(target, { op: "thread_fork_seed_settle", thread, item: wireId(item, "item"), attempt, choice });
+      return result.outcome === "accepted" ? { ok: true } : { ok: false, reason: result.reason };
+    } catch (error) {
+      if (error instanceof CommandOutcomeError) return { ok: false, reason: error.result.reason };
+      throw error;
+    }
   }
 
   async continueImport(target: string, intent: ImportContinuationIntent): Promise<CommandResult> {

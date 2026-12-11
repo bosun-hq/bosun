@@ -43,6 +43,7 @@ import { QuoteSelection, ReferenceChips } from "./References";
 import { SubagentCard } from "./SubagentCard";
 import { SubagentGroup } from "./SubagentGroup";
 import { SubtaskCard } from "./SubtaskCard";
+import { FORK_COPY } from "../data/thread-fork";
 import { TaskResultRow } from "./TaskResultRow";
 import { mobileCard } from "./mobile/cards/registry";
 
@@ -302,6 +303,26 @@ function DesktopMessageFooter(props: {
           <Glyph name="quote" size={13} color={ink.description} />
         </MessageActionButton>
       </If>
+      <If when={props.store.forkKind(props.item().id)}>
+        <MessageActionButton
+          testID={`msg-fork:${props.item().id}`}
+          label={FORK_COPY.fork}
+          onPress={() => void props.store.openFork(props.item().id, false)}
+          {...focusProps("fork")}
+        >
+          <Icon name="branch" size={13} color={ink.description} />
+        </MessageActionButton>
+      </If>
+      <If when={props.store.forkKind(props.item().id) === "message"}>
+        <MessageActionButton
+          testID={`msg-restart:${props.item().id}`}
+          label={FORK_COPY.restart}
+          onPress={() => void props.store.openFork(props.item().id, true)}
+          {...focusProps("restart")}
+        >
+          <Glyph name="refresh" size={13} color={ink.description} />
+        </MessageActionButton>
+      </If>
       <If when={props.align === "left" ? time() : null}>
         {(t) => (
           <Text testID={`msg-time:${props.item().id}`} tooltip={t().full} class="shrink-0 px-1 text-xs tabular-nums text-helper">
@@ -363,7 +384,8 @@ function mobileMenuSignature(item: UserItem | AssistantItem, store: Store): stri
   const copy = item.md.length > 0 ? "c" : "";
   const quote = !store.readOnly() && item.md.trim().length > 0 && !(item.kind === "user" && item.failed) ? "q" : "";
   const retry = item.kind === "user" && item.failed && store.canRetryMessage(item.id) ? "r" : "";
-  return `${copy}${quote}${retry}`;
+  const kind = store.forkKind(item.id);
+  return `${copy}${quote}${retry}${kind ? "f" : ""}${kind === "message" ? "s" : ""}`;
 }
 
 function mobileAccessibilityActionsFor(sig: string) {
@@ -372,6 +394,8 @@ function mobileAccessibilityActionsFor(sig: string) {
   if (sig.includes("c")) actions.push({ name: "copy", label: "复制" });
   if (sig.includes("q")) actions.push({ name: "quote", label: "引用到输入框" });
   if (sig.includes("r")) actions.push({ name: "retry", label: "重试" });
+  if (sig.includes("f")) actions.push({ name: "fork", label: FORK_COPY.fork });
+  if (sig.includes("s")) actions.push({ name: "restart", label: FORK_COPY.restart });
   return actions.length ? actions : undefined;
 }
 
@@ -379,6 +403,8 @@ function runMobileMessageAction(name: string, item: UserItem | AssistantItem, st
   if (name === "copy" && item.md.length > 0) copyMessageMarkdown(item.id, item.md);
   else if (name === "quote") store.quoteMessageItem(item);
   else if (name === "retry") void store.retryFailedMessage(item.id);
+  else if (name === "fork") void store.openFork(item.id, false);
+  else if (name === "restart") void store.openFork(item.id, true);
 }
 
 function mobileSelectionMenuFor(
@@ -398,6 +424,8 @@ function mobileSelectionMenuFor(
   if (sig.includes("r")) {
     items.push({ label: "重试", onSelect: () => { void store.retryFailedMessage(getItem().id); } });
   }
+  if (sig.includes("f")) items.push({ label: FORK_COPY.fork, onSelect: () => { void store.openFork(getItem().id, false); } });
+  if (sig.includes("s")) items.push({ label: FORK_COPY.restart, onSelect: () => { void store.openFork(getItem().id, true); } });
   if (onMessageMenu && items.length > 0) {
     items.push({ label: "更多操作…", onSelect: () => onMessageMenu(getItem()) });
   }
