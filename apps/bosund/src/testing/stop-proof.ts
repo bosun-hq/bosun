@@ -163,6 +163,7 @@ export interface PausedChild {
   task: string;
   attempt: string;
   pauseRun: string;
+  parentStarts: StartRunInput[];
   /** The parent agent's own tool call. */
   tool(name: string, input: Record<string, unknown>): Promise<unknown>;
   /** A client command to the machine that runs the child. */
@@ -189,7 +190,14 @@ export interface PausedChild {
   cleanup(): Promise<void>;
 }
 
-export async function pausedChild(): Promise<PausedChild> {
+/** For the tests of reassign (§8.8): both machines take carried context, and the parent machine is a destination. */
+export interface PausedChildOptions {
+  pauseActions?: boolean;
+  /** What the parent machine's runtime does with a start; the default fake accepts it. */
+  parentStart?: (input: StartRunInput) => StartRunResult | undefined;
+}
+
+export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
   const fx = await fixture({ signedRelay: true });
   const clock = new Clock();
   const child = new ChildRuntime(clock);
@@ -199,22 +207,39 @@ export async function pausedChild(): Promise<PausedChild> {
   });
   let target = await startTarget();
   let binding: NonNullable<AdapterConfig["taskMcp"]> | undefined;
-  const parent = await fx.bosund({
+  /** The turns the parent machine's runtimes were asked to start. */
+  const parentStarts: StartRunInput[] = [];
+  const startParent = () => fx.bosund({
+    ...(options.pauseActions && { limitClock: clock, processProof: child.proof }),
     taskMcp: {
       targets: () => [{
         device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
         projects: [{ id: fx.project.id, name: "fixture" }],
-        runtimes: [{ id: "codex", loggedIn: true, models: [], limited: false }], policy: "accept",
-      }],
+        runtimes: [{ id: "codex", loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false }],
+        policy: "accept", ...(options.pauseActions && { pauseActions: true as const, defaultModels: { codex: "test-model" } }),
+      }, ...(options.pauseActions ? [{
+        device: fx.machine.device, name: "parent", online: true, lastSeen: 1, taskOrchestrationV1: true as const,
+        pauseActions: true as const, projects: [{ id: fx.project.id, name: "fixture" }],
+        runtimes: [{ id: "claude", loggedIn: true, models: ["test-model"], limited: false }], policy: "accept" as const,
+        defaultModels: { claude: "test-model" },
+      }] : [])],
       cap: () => "auto",
+      ...(options.pauseActions && { admit: () => ({ state: "accepted" as const, cap: "auto" as const }) }),
     },
     openAdapter: async (_info, config) => {
-      binding = config.taskMcp;
-      return Object.assign(await FakeRuntimeAdapter.open(config), {
+      binding ??= config.taskMcp;
+      const adapter = await FakeRuntimeAdapter.open(config);
+      const start = adapter.startRun.bind(adapter);
+      return Object.assign(adapter, {
         route: { provider: "claude", model: null, mode: "full_access" as const },
+        startRun: async (input: StartRunInput) => {
+          parentStarts.push(input);
+          return options.parentStart?.(input) ?? start(input);
+        },
       });
     },
   });
+  const parent = await startParent();
   const thread = await fx.createThread("claude", { mode: "auto" });
   await fx.client.call({ op: "send", thread, text: "hold parent", delivery: "new" });
   let calls = 0;
@@ -240,7 +265,7 @@ export async function pausedChild(): Promise<PausedChild> {
   const terminalAcks = () => journal().acks().filter(({ effect }) => effect.ack.attempt === attempt &&
     ["cancelled", "done", "failed"].includes(effect.ack.state));
   const context: PausedChild = {
-    fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!,
+    fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!, parentStarts,
     get target() { return target; },
     parent,
     tool,

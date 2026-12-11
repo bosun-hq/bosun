@@ -41,7 +41,8 @@ export class TaskRefGrants {
    * Read-only admission of one outbound command: the grant record it would replace, its expiry against `now`
    * and a free outbox id. `record` applies the same check before writing; returns the outbox expiry.
    */
-  admit(parent: string, envelope: CommandEnvelope, body: Outbound, now: number, options?: { idempotent?: boolean }): number {
+  admit(parent: string, envelope: CommandEnvelope, body: Outbound, now: number,
+    options?: { idempotent?: boolean; replaces?: string }): number {
     const { task, attempt } = attemptId(body);
     const previous = this.attempt(task);
     let expires: number;
@@ -49,7 +50,9 @@ export class TaskRefGrants {
       if (typeof body.notAfter !== "number" || !Number.isSafeInteger(body.notAfter) || body.notAfter <= now) {
         throw new CommandError("invalid");
       }
+      // A reassign's dry run names the paused attempt it will cancel in the same transaction that creates it.
       if (previous && (previous.parent !== parent || previous.attempt === attempt || (previous.not_after > now &&
+          previous.attempt !== options?.replaces &&
           (READ_STATES.has(previous.state) || ["requested", "not_delivered", "pending_policy", "paused"].includes(previous.state))))) {
         throw new CommandError("busy");
       }

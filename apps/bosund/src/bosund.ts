@@ -794,7 +794,7 @@ export class Bosund {
           childThread: thread => !!opts.store.item(thread, "itm_thread")?.data.parent,
           allowChildSpawn: () => opts.taskOrchestration?.allowChildSpawn === true,
           runtimeGen: thread => this.threads.get(thread)?.currentAdapter?.runtimeGen ?? "",
-          sealSpawn: (spawn, id) => this.sealRetrySpawn(spawn, id, stageRefusal),
+          sealSpawn: (spawn, id, replaces) => this.sealRetrySpawn(spawn, id, stageRefusal, replaces),
           withdrawal: (row, claim) => this.retryWithdrawal(row, claim),
           pauseActions: () => profilesEnforced(),
           dequeueReady: row => this.drained && this.identityReady && !opts.identity.list.frozen &&
@@ -3849,7 +3849,7 @@ export class Bosund {
   /** Everything `sendTaskCommand` checks before it writes, with the envelope signed and sealed. Writes nothing. */
   private checkTaskCommand(thread: string, target: string, body: Record<string, unknown> & {
     op: "task_spawn" | "task_send" | "task_cancel";
-  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean }, at = this.now()) {
+  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean; replaces?: string | undefined }, at = this.now()) {
     if (!this.reads.ownsThread(thread)) throw new CommandError("not_found");
     this.opts.identity.list.requireOpen();
     if (this.opts.identity.list.get(target)?.revokedSeq !== undefined) throw new CommandError("target_revoked");
@@ -3868,7 +3868,8 @@ export class Bosund {
     const wire = options?.localOnly && body.op !== "task_cancel"
       ? { ...body, refs: this.wireTaskReferences(thread, target, sources) } : body;
     const { envelope, text } = this.taskEnvelope(target, options?.id ?? "cmd_" + crypto.randomUUID(), wire);
-    this.taskGrants.admit(thread, envelope, body, at, { ...(options?.idempotent && { idempotent: true }) });
+    this.taskGrants.admit(thread, envelope, body, at,
+      { ...(options?.idempotent && { idempotent: true }), ...(options?.replaces && { replaces: options.replaces }) });
     return { envelope, text, sources };
   }
 
@@ -3876,8 +3877,8 @@ export class Bosund {
    * A user retry's spawn checked in full, read-only: staging, content, ownership, identity, writer readiness, the
    * sealed envelope under its real command id, and the outbox admission at this time. The result is persisted as is.
    */
-  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined):
-    SealedSpawn | { reason: ResultReason } {
+  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined,
+    replaces?: string): SealedSpawn | { reason: ResultReason } {
     const stage = stageRefusal(spawn);
     if (stage) return { reason: stage };
     const thread = spawn.parentThread;
@@ -3895,7 +3896,8 @@ export class Bosund {
     if (!this.taskWriterReady(thread)) return { reason: "busy" };
     const at = this.now();
     try {
-      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" }, { id, localOnly: true }, at);
+      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" },
+        { id, localOnly: true, replaces }, at);
       return { spawn: structuredClone(spawn), envelope, at };
     } catch (error) {
       const code = error instanceof CommandError || error instanceof ProtocolError ? error.code : undefined;

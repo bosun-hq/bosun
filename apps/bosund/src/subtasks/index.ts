@@ -1807,7 +1807,7 @@ export class Subtasks {
         return error instanceof ProtocolError && error.code === "too_large" ? "too_large" : "invalid";
       }
       if (candidate.returns !== undefined && commandDigest(candidate.returns) !== action.returns) return "invalid";
-      const checked = host.sealSpawn(candidate, commandId);
+      const checked = host.sealSpawn(candidate, commandId, old.attempt);
       return "reason" in checked ? checked.reason : undefined;
     };
     const unsealable = sealable(spawn);

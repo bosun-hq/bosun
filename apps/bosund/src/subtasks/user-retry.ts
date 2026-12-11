@@ -44,8 +44,11 @@ export interface UserRetryHost {
   allowChildSpawn(): boolean;
   /** The parent's current adapter generation, or "" when none is loaded. */
   runtimeGen(thread: string): string;
-  /** Everything staging and the sealed outbox would check, with the real command id; nothing is written. */
-  sealSpawn(spawn: Spawn, commandId: string): SealedSpawn | { reason: ResultReason };
+  /**
+   * Everything staging and the sealed outbox would check, with the real command id; nothing is written. `replaces`: the
+   * attempt a reassign cancels as it creates this one.
+   */
+  sealSpawn(spawn: Spawn, commandId: string, replaces?: string): SealedSpawn | { reason: ResultReason };
   /**
    * How a `claimed` result of the ended attempt is withdrawn: `busy` when a handoff is in progress or its message
    * cannot be matched, otherwise a function that cancels the still pending, never dispatched message.
