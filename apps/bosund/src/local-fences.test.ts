@@ -291,12 +291,14 @@ function fencedStore(journal: "wal" | "delete"): void {
 for (const journal of ["delete", "wal"] as const) {
   test(`an unknown name is refused before anything changes (${journal === "delete" ? "rollback journal" : "WAL"})`, () => {
     fencedStore(journal);
+    const beforeFiles = readdirSync(dir).sort();
     const before = [sha(path), sha(`${path}-wal`)];
-    expect(existsSync(`${path}-wal`)).toBe(journal === "wal");
+    if (journal === "delete") expect(existsSync(`${path}-wal`)).toBe(false);
     setTestBuild(ONLY_BETA);
     expect(() => new SqliteEventLog(path)).toThrow(LocalStateRefusedError);
     expect(() => new SqliteEventLog(path)).toThrow("  test_alpha (set by bosun 9.9.0)");
     expect([sha(path), sha(`${path}-wal`)]).toEqual(before);
+    expect(readdirSync(dir).sort()).toEqual(beforeFiles);
     setTestBuild(undefined);
     raw(db => {
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: journal });
@@ -692,12 +694,19 @@ test("a WAL copy without sidecars is checked without creating them, and refused 
 });
 
 test("a store that cannot be inspected without changing it is refused, and nothing is created", () => {
-  fencedStore("wal");
+  setTestBuild(BOTH);
+  const live = open();
+  live.db.run("PRAGMA wal_autocheckpoint = 0");
+  set(live.db, "alpha", true);
   const copy = join(dir, "copy");
   mkdirSync(copy);
   const file = join(copy, "state.db");
-  writeFileSync(file, readFileSync(path));
-  writeFileSync(`${file}-wal`, readFileSync(`${path}-wal`)); // a -wal without its -shm
+  try {
+    writeFileSync(file, readFileSync(path));
+    writeFileSync(`${file}-wal`, readFileSync(`${path}-wal`)); // a -wal without its -shm
+  } finally {
+    live.close();
+  }
   const before = [sha(file), sha(`${file}-wal`)];
   setTestBuild(BOTH);
   expect(() => new SqliteEventLog(file)).toThrow("state.db could not be checked without changing it (a -wal file without its -shm file)");

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
+import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
@@ -380,9 +380,13 @@ export function withLocalStateInspection<T>(path: string, read: (db: Database) =
   const journal = existsSync(path + "-journal");
   if (wal && !shm) throw new Error("a -wal file without its -shm file");
   const immutable = !wal && !journal && !shm;
-  const db = new Database(immutable
-    ? `file:${path.split("/").map(encodeURIComponent).join("/")}?immutable=1`
-    : path, { readonly: true });
+  // Pass SQLITE_OPEN_URI explicitly so `file:...?immutable=1` works on Linux builds compiled without SQLITE_USE_URI.
+  const db = immutable
+    ? new Database(
+        `file:${path.split("/").map(encodeURIComponent).join("/")}?immutable=1`,
+        sqliteConstants.SQLITE_OPEN_READONLY | sqliteConstants.SQLITE_OPEN_URI,
+      )
+    : new Database(path, { readonly: true });
   try {
     db.run("PRAGMA busy_timeout = 5000");
     db.run("BEGIN");
