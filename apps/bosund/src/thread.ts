@@ -339,18 +339,16 @@ export class ThreadRuntime {
           const delivered = run && previous && run === (previous.data.dispatch as { run?: string } | undefined)?.run;
           const tagged = body.kind === "user_message" && body.status === "completed" && this.taggedHandoff?.run === run
             ? this.taggedHandoff : undefined;
-          if (run && body.kind === "user_message" && body.status === "completed" && this.adapter?.runtime !== "claude" &&
-              this.forkSeed.matches(body.item, run)) {
-            // This runtime's receipt is the recorded message itself, so one transaction holds both.
+          const seeded = !!run && body.kind === "user_message" && body.status === "completed" && this.forkSeed.matches(body.item, run);
+          if (run && (delivered || tagged || seeded) && this.adapter?.runtime !== "claude") {
             this.acceptedContext.add(run);
-            this.forkSeed.consume(body.item, run, () => {
+            const handoff = tagged?.receipt;
+            // A fork seed's receipt here is the recorded message itself, so one transaction holds both.
+            if (seeded) this.forkSeed.consume(body.item, run, () => {
               if (this.replacement) this.commitReplacement(body);
               else this.writer.write(body);
             });
-          } else if (run && (delivered || tagged) && this.adapter?.runtime !== "claude") {
-            this.acceptedContext.add(run);
-            const handoff = tagged?.receipt;
-            if (handoff) this.commitHandoff(handoff, () => {
+            else if (handoff) this.commitHandoff(handoff, () => {
               if (this.replacement) this.commitReplacement(body);
               else this.writer.write(body);
             });
