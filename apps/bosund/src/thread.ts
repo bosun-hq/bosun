@@ -525,6 +525,7 @@ export class ThreadRuntime {
   wake(): void {
     this.expirePending();
     this.limit.arm();
+    this.limit.checkStop();
     void this.dispatchNext();
   }
 

@@ -358,3 +358,23 @@ test("a redelivered cancel for an attempt whose records are gone says nothing un
   redeliver();
   expect(acks().length).toBeGreaterThan(0);
 });
+
+test("mixed versions: the held acknowledgement is the existing task_ack, and no successor starts while it is held", async () => {
+  t = await pausedChild();
+  t.child.next = "unknown";
+  await t.resume();
+  await t.cancel();
+  expect(await t.held()).toBe(true);
+  // An older parent reads exactly what it always has: no new field.
+  const held = t.target.bosund.subtasks.journal.effects(500)
+    .flatMap(({ effect }) => effect.kind === "ack" && effect.ack.attempt === t.attempt ? [effect.ack] : [])
+    .filter(ack => ack.state === "cancelled");
+  expect(held).toEqual([{ task: t.task, attempt: t.attempt, state: "cancelled" }]);
+  // An agent's retry meanwhile may stage a new attempt, but it starts only after the old one has ended.
+  await t.tool("retry_task", { task: t.task, runtime: "codex" }).catch(() => {});
+  await Bun.sleep(200);
+  expect(t.target.bosund.subtasks.journal.target(t.task + ".a2")).toBeNull();
+  await reboot();
+  await t.released().catch(() => {});
+  expect(t.parent.bosund.subtasks.journal.parent(t.attempt)?.state).toBe("cancelled");
+});

@@ -111,6 +111,8 @@ export class ThreadLimit {
   /** The cancelled attempt whose stop is being driven. */
   private stopping: string | undefined;
   private pursuing = false;
+  /** When open rows are next looked at: kept across re-arming, so frequent work cannot postpone it. */
+  private proveAt: number | undefined;
   private checking: "idle" | "running" | "again" = "idle";
 
   constructor(private readonly opts: Options) {}
@@ -702,19 +704,23 @@ export class ThreadLimit {
     const resumeAt = dispatching && state?.status === "waiting" ? state.data.resumeAt : null;
     // An unproven turn or an open stop is looked at again every period.
     const proving = this.stopping !== undefined || this.openRows.length > 0;
+    const now = this.opts.clock.now();
+    this.proveAt = proving ? this.proveAt ?? now + MAX_TIMER_DELAY : undefined;
     if (!recovery && resumeAt === null && !proving) return;
-    const delay = recovery || resumeAt === null ? MAX_TIMER_DELAY
-      : Math.max(0, Math.min(resumeAt - this.opts.clock.now(), MAX_TIMER_DELAY));
+    const delay = Math.max(0, Math.min(MAX_TIMER_DELAY, ...(!recovery && resumeAt !== null ? [resumeAt - now] : []),
+      ...(this.proveAt !== undefined ? [this.proveAt - now] : [])));
     this.clearTimer = this.opts.clock.setTimer(delay, () => {
       const failed = () => this.opts.log(`limit scheduler failed thread=${this.thread}`);
-      if (proving) {
+      const prove = this.proveAt !== undefined && this.proveAt <= this.opts.clock.now();
+      if (prove) {
+        this.proveAt = undefined;
         void this.serial(() => this.settle()).then(() => {
           this.pursueStop();
           this.checkStop();
         }).catch(failed);
         if (!recovery && resumeAt === null) return;
       }
-      const work = recovery ? this.recover() : resumeAt! <= this.opts.clock.now()
+      const work = recovery ? this.recover() : resumeAt !== null && resumeAt <= this.opts.clock.now()
         ? this.serial(() => this.resume(state!)) : Promise.resolve(this.arm());
       void work.catch(failed);
     });

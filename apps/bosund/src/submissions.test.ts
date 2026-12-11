@@ -2,7 +2,7 @@
 // (R10), what an earlier release leaves behind, and what the first upgrade captures.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LIMIT_ITEM, type TaskState } from "@bosun/protocol";
@@ -235,3 +235,59 @@ test("a boot that cannot be read at capture is left empty", () => {
     store.close();
   });
 });
+
+// The released binary from before named fences (BOSUN_PRE_FENCE_BINARY=/path/to/bosun), on throwaway data directories and
+// with `status` only. Its own continue, overwrite and delete need a running daemon with a relay, so those writes are made
+// here as it makes them, by a connection that knows nothing of this feature; the triggers are the file's own.
+const PRE_FENCE_BINARY = process.env.BOSUN_PRE_FENCE_BINARY;
+test.skipIf(!PRE_FENCE_BINARY)("downgrade, overwrite and delete, re-upgrade around a real pre-mechanism binary", async () => {
+  const home = mkdtempSync(join(dir, "older-"));
+  chmodSync(home, 0o700);
+  const file = join(home, "state.db");
+  const reopen = () => new DaemonStore(new SqliteEventLog(file));
+  const status = async () => {
+    const child = Bun.spawn([PRE_FENCE_BINARY!, "status", "--json"],
+      { env: { ...process.env, BOSUN_HOME: home, NODE_ENV: "" }, stdout: "pipe", stderr: "pipe" });
+    return { code: await child.exited, err: await new Response(child.stderr).text() };
+  };
+
+  // 1. A held store is refused, and nothing changes.
+  let store = reopen();
+  genesis(store.log.db, "thr_child", "tsk_1.a1");
+  insert(store);
+  store.close();
+  const digest = () => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+  const held = digest();
+  const refused = await status();
+  expect(refused.code).not.toBe(0);
+  expect(refused.err).toContain("state.db schema 9 is newer than this bosun (8)");
+  expect(digest()).toBe(held);
+
+  // 2. After release it opens the store, and the triggers stay in the file.
+  store = reopen();
+  store.atomic(() => {
+    store.submissions.settle("run_1", "native_end", 2);
+    store.submissions.close("run_1", 2);
+  });
+  store.close();
+  expect((await status()).code).toBe(0);
+
+  const older = new Database(file);
+  upsert(older, "thr_child", saved("run_first", false));
+  upsert(older, "thr_child", saved("run_second", false));
+  older.query("DELETE FROM limit_runtime WHERE thread = 'thr_child'").run();
+  older.query("DELETE FROM items WHERE thread = 'thr_child'").run();
+  older.query("DELETE FROM thread_state WHERE thread = 'thr_child'").run();
+  older.close();
+  expect((await status()).code).toBe(0);
+
+  // 3. This build keeps both continues as obligations of the attempt until a reboot, and the older binary is refused again.
+  store = reopen();
+  expect(store.submissions.open({ attempt: "tsk_1.a1" }).map(row => row.run).sort())
+    .toEqual(["legacy:thr_child:run_first", "legacy:thr_child:run_second"]);
+  const journal = new SubtaskJournal(store.log.db);
+  journal.emit({ kind: "ack", to: "dev_parent", ack: { task: "tsk_1", attempt: "tsk_1.a1", state: "cancelled" } });
+  expect(journal.acks()).toEqual([]);
+  store.close();
+  expect((await status()).code).not.toBe(0);
+}, 60_000);
