@@ -163,6 +163,7 @@ export interface PausedChild {
   task: string;
   attempt: string;
   pauseRun: string;
+  anchor?: string;
   /** The parent agent's own tool call. */
   tool(name: string, input: Record<string, unknown>): Promise<unknown>;
   /** A client command to the machine that runs the child. */
@@ -189,12 +190,17 @@ export interface PausedChild {
   cleanup(): Promise<void>;
 }
 
-export async function pausedChild(): Promise<PausedChild> {
+export async function pausedChild({
+  withAnchor = false,
+  runtime = "codex",
+  openAdapter,
+}: { withAnchor?: boolean; runtime?: RuntimeAdapter["runtime"]; openAdapter?: AdapterFactory } = {}): Promise<PausedChild> {
   const fx = await fixture({ signedRelay: true });
   const clock = new Clock();
   const child = new ChildRuntime(clock);
+  child.runtime = runtime;
   const startTarget = () => fx.bosund({
-    machine: fx.peer, openAdapter: child.open, limitClock: clock, processProof: child.proof,
+    machine: fx.peer, openAdapter: openAdapter ?? child.open, limitClock: clock, processProof: child.proof,
     taskMcp: { targets: () => [], cap: () => "read_only", admit: () => ({ state: "accepted", cap: "read_only" }) },
   });
   let target = await startTarget();
@@ -204,7 +210,7 @@ export async function pausedChild(): Promise<PausedChild> {
       targets: () => [{
         device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
         projects: [{ id: fx.project.id, name: "fixture" }],
-        runtimes: [{ id: "codex", loggedIn: true, models: [], limited: false }], policy: "accept",
+        runtimes: [{ id: runtime, loggedIn: true, models: [], limited: false }], policy: "accept",
       }],
       cap: () => "auto",
     },
@@ -216,6 +222,13 @@ export async function pausedChild(): Promise<PausedChild> {
     },
   });
   const thread = await fx.createThread("claude", { mode: "auto" });
+  let anchor: string | undefined;
+  if (withAnchor) {
+    await fx.client.call({ op: "send", thread, text: "before the task", delivery: "new" });
+    const reply = await fx.client.waitFor(thread, item => item.kind === "assistant_message" && item.status === "completed");
+    await fx.client.waitFor(thread, item => item.item === reply.run && item.status === "completed");
+    anchor = reply.item;
+  }
   await fx.client.call({ op: "send", thread, text: "hold parent", delivery: "new" });
   let calls = 0;
   const tool = async (name: string, input: Record<string, unknown>) => {
@@ -223,7 +236,7 @@ export async function pausedChild(): Promise<PausedChild> {
     return JSON.parse(result.content[0]!.text) as unknown;
   };
   const { task, attempt } = await tool("spawn_task", {
-    target: fx.peer.device, project: fx.project.id, runtime: "codex", text: "hit limit",
+    target: fx.peer.device, project: fx.project.id, runtime, text: "hit limit",
   }) as { task: string; attempt: string };
   await until(() => target.bosund.subtasks.journal.target(attempt)?.state === "pending_policy", 3000, "task policy");
   const offered = target.bosund.subtasks.journal.target(attempt)!;
@@ -240,6 +253,7 @@ export async function pausedChild(): Promise<PausedChild> {
   const terminalAcks = () => journal().acks().filter(({ effect }) => effect.ack.attempt === attempt &&
     ["cancelled", "done", "failed"].includes(effect.ack.state));
   const context: PausedChild = {
+    ...(anchor && { anchor }),
     fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!,
     get target() { return target; },
     parent,
