@@ -956,6 +956,7 @@ export class Bosund {
     await resetAttachmentSpool(this.attachmentDir);
     if (this.stopping) return;
     this.prunePrivateState();
+    this.workspaces.continuations.reconcile();
     const { store, identity, home } = this.opts;
     if (this.retirement && this.opts.projects instanceof FileProjectRegistry) {
       try {
@@ -4967,6 +4968,8 @@ export class Bosund {
         (!runtime.health.ok && runtime.health.failure?.class !== "unknown"))) throw new CommandError("runtime_unavailable");
     if (!this.workspaces.matches(body.thread, null)) throw new CommandError("thread_exists");
     const settings = resolveSettings(this.models(source.runtime), {});
+    // §5.2: refuse a directory inside an attached worktree, and keep one from being attached around this one.
+    using _pin = this.workspaces.continuations.hold(body.thread, workspace.cwd.path);
     const continuation = body.method === "native"
       ? await this.prepareNativeImport(body, source, workspace, settings.model)
       : prepareImportContext(store, identity, this.writer(source.thread), { ...body, workspace });
@@ -5137,6 +5140,7 @@ export class Bosund {
           const writer = this.writer(info.thread);
           const bytes = writer.measure(this.header(info));
           if (bytes > writer.maxBytes) throw new RecordTooLargeError(bytes);
+          if (info.continuation) this.workspaces.continuations.confirm(info.thread);
           store.prepareThread(info);
           persist({ kind: "thread_create" });
         });
@@ -5145,6 +5149,7 @@ export class Bosund {
       // Shared-token development and local-only creation can commit without a relay pin.
       if (worktree) await this.workspaces.provision(info.thread);
       store.atomic(() => {
+        if (info.continuation) this.workspaces.continuations.confirm(info.thread);
         identity.createThreadKey(info.thread, info.nonce);
         this.writeGenesis(info);
         persist({ kind: "final", result: info.continuation ? IMPORT_CONTINUED : THREAD_CREATED });
@@ -5287,6 +5292,7 @@ export class Bosund {
       } else {
         // Keep the original key fenced even when this grant was refused.
         store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, grant);
+        this.workspaces.continuations.remove(info.thread);
       }
       for (const { sender, id, digest } of finalized) {
         const client = identity.list.isActive(sender) ? identity.list.get(sender) : undefined;
@@ -5310,6 +5316,7 @@ export class Bosund {
   private writeGenesis(info: PreparedThread): void {
     const { store } = this.opts;
     store.createThread(info, info.createdAt);
+    if (info.continuation) this.workspaces.continuations.remove(info.thread);
     if (store.profiles) {
       store.profiles.recordCreation(info.thread, { runtime: info.scratch?.creationRuntime ?? info.runtime, profile: info.profile ?? null });
       // A preparation recorded before profiles existed completes as the thread it was admitted as.

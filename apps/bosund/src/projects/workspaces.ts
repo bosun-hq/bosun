@@ -11,8 +11,9 @@ import type { DaemonStore } from "../store.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
 import { attachmentsOf, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
+import { ContinuationPins } from "./continuation-pins.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
-import { directoryIdentityAt } from "./linked-identity.ts";
+import { chainContains, directoryIdentityAt, type AncestorChain } from "./linked-identity.ts";
 import { resolveWorkspaceBase, workspacePrTarget, type WorkspacePrTarget } from "./workspace-base.ts";
 import {
   canonical, gitCommit, gitCommon, gitWorktrees, protectedWorkspaceBlockers, visibleWorkspaceIndex,
@@ -124,9 +125,11 @@ export class Workspaces {
   private readonly missingChecks = new Map<string, Promise<boolean | FolderProbeDelay>>();
   private tick: Promise<void> | undefined;
   private readonly rootIdentities = new Map<string, DirectoryIdentity>();
+  readonly continuations: ContinuationPins;
 
   constructor(private readonly options: WorkspaceOptions) {
     this.root = join(realpathSync(options.home), "worktrees");
+    this.continuations = new ContinuationPins(options.store);
     // `workspace_attachments` is created by its local fence's schema, so that it is guarded before any write.
     options.store.log.db.run(`
       CREATE TABLE IF NOT EXISTS isolated_workspaces (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
@@ -519,6 +522,11 @@ export class Workspaces {
       this.editorOpen(row) || this.options.hasTunnel(row.id) || this.activeInside(row);
   }
 
+  /** Pending continuations, as attach admission and the listing see them. */
+  livePins(): AncestorChain[] {
+    return this.continuations.live();
+  }
+
   /** Record the identity of a thread's working directory when its folder is verified. */
   recordRoot(thread: string, identity: DirectoryIdentity): void {
     this.rootIdentities.set(thread, identity);
@@ -599,6 +607,8 @@ export class Workspaces {
    */
   recordAttachment(attachment: Attachment): void {
     this.options.store.durable(() => {
+      // A continuation that may be running inside the target, or whose directory is not fully known, comes first.
+      if (this.livePins().some(pin => !pin.complete || chainContains(pin.ancestors, attachment.root))) fail("busy");
       if (attachment.source === "managed") {
         const row = this.get(attachment.target);
         if (!row?.gitDir) fail("not_found");
