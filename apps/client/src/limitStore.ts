@@ -302,7 +302,7 @@ export function createLimitStore(src: LimitSource, deps: Deps) {
     resume: reportResume,
     /** 全部重置后继续: a limit_resume for every attempt of the group. */
     resumeAll: (thread: ThreadId, attempts: string[], enabled = true) => bulk(attempts, (id) => resume(thread, { attempt: id }, enabled)),
-    cancel: (thread: ThreadId, attemptId: string) => src.cancelAttempt(thread, attemptId),
+    cancel: (thread: ThreadId, attemptId: string) => bulk([attemptId], (id) => src.cancelAttempt(thread, id)),
     cancelAll: (thread: ThreadId, ids: string[]) => bulk(ids, (id) => src.cancelAttempt(thread, id)),
     retryNow: async (thread: ThreadId, target: ResumeTarget) => {
       const key = targetKey(thread, target);

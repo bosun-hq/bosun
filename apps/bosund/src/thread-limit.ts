@@ -88,7 +88,7 @@ export class ThreadLimit {
   get handoffRun() { return this.saved?.handoff?.input.run; }
   get resuming() { return this.operation !== undefined; }
 
-  private write(run: string, data: LimitState, status: "waiting" | "completed", commit?: () => void) {
+  private write(run: string, data: LimitState, status: "waiting" | "completed" | "cancelled", commit?: () => void) {
     const taskPaused = status === "waiting" ? this.opts.taskPaused : undefined;
     this.opts.writer.write({ item: LIMIT_ITEM, kind: "limit", run, status, ts: this.opts.clock.now(), data: { ...data } },
       taskPaused ? () => {
@@ -428,7 +428,7 @@ export class ThreadLimit {
     if (!state || state.run !== run || state.data.attempt !== attempt || state.data.pauseId !== pauseId || this.saved?.handoff) return false;
     if (state.status !== "waiting") return true;
     this.opts.writer.atomic(() => {
-      this.write(run, { ...state.data, autoResume: false, resumeAt: null }, "completed");
+      this.write(run, { ...state.data, autoResume: false, resumeAt: null }, "cancelled");
       this.opts.store.setLimitRuntime(this.thread, null);
     });
     this.arm();

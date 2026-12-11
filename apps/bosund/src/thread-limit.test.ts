@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, renameSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Keyring, openCommand } from "@bosun/identity";
+import { createDevice, Keyring, openCommand } from "@bosun/identity";
 import { stageAccountSetting, type AccountSettingEnvelope } from "@bosun/identity/account-settings";
 import { LIMIT_ITEM, LIMIT_RESUME_TEXT, commandDigest, parseLimitRecord } from "@bosun/protocol";
 import { codexQuotaProbe } from "./adapters/codex/limits.ts";
@@ -12,7 +13,11 @@ import {
   type StartRunInput, type StartRunResult,
 } from "./adapters/types.ts";
 import { fixture, relayUrl, TestClient, until, type Fixture } from "./testing/e2e.ts";
-import type { LimitClock } from "./thread-limit.ts";
+import { SqliteEventLog } from "./eventlog.ts";
+import type { IdentityProvider } from "./identity.ts";
+import { DaemonStore } from "./store.ts";
+import { ThreadLimit, type LimitClock, type LimitRuntimeState } from "./thread-limit.ts";
+import { ThreadWriter } from "./writer.ts";
 import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "./profiles.ts";
 import type { AdapterFactory } from "./thread.ts";
 
@@ -606,5 +611,156 @@ test("a continue the profile gate refuses keeps the gate's failure on a run and 
     expect(t.state()?.status).toBe("waiting");
   } finally {
     setProfileEnforcement(NATIVE_PROFILE_ENFORCEMENT);
+  }
+});
+
+function childPause(status: "waiting" | "completed" = "waiting", handoff = false) {
+  const dir = mkdtempSync(join(tmpdir(), "bosun-limit-cancel-"));
+  const store = new DaemonStore(new SqliteEventLog(join(dir, "state.db")));
+  const threadKey = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
+  const identity = { machine: createDevice("machine"), threadKey: () => threadKey } as unknown as IdentityProvider;
+  const thread = "thr_child_pause";
+  store.createThread({ thread, runtime: "codex", project: null, cwd: dir, model: null, mode: "read_only" }, 1);
+  const writer = new ThreadWriter(thread, store, identity, () => {});
+  const clock = new Clock();
+  const data = {
+    attempt: "tsk_1.a1", pauseId: "pause_1", account, window: { kind: "five_hour" }, resetAt: clock.now() + 60_000,
+    autoResume: status === "waiting", resumeAt: status === "waiting" ? clock.now() + 60_000 : null, postponed: 0,
+  } as const;
+  writer.write({ item: LIMIT_ITEM, kind: "limit", run: "run_child", status, ts: clock.now(), data: { ...data } });
+  const saved: LimitRuntimeState = { session: "native-session", route };
+  if (handoff) saved.handoff = { pauseId: data.pauseId, input: { run: "run_continue" } as StartRunInput };
+  store.setLimitRuntime(thread, saved);
+  const notices = () => store.items(thread, "notice").length;
+  const timers: number[] = [];
+  const limit = new ThreadLimit({
+    info: { thread, runtime: "codex", project: null, cwd: dir, model: null, mode: "read_only", nativeThread: null, createdAt: 1 },
+    store, writer, clock: { ...clock, now: clock.now, random: clock.random, setTimer: (delay, tick) => { timers.push(delay); return clock.setTimer(delay, tick); } },
+    canDispatch: () => true, attempt: () => data.attempt,
+    open: async () => { throw new Error("unexpected open"); }, track: () => {}, log: () => {},
+  });
+  const record = () => store.item(thread, LIMIT_ITEM);
+  const close = () => { limit.close(); store.close(); rmSync(dir, { recursive: true, force: true }); };
+  return { store, thread, limit, data, record, notices, timers, close };
+}
+
+test("cancelling a waiting child pause writes it cancelled and drops the schedule and saved runtime", () => {
+  const t = childPause();
+  try {
+    const before = t.notices();
+    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    const after = parseLimitRecord(t.record());
+    expect(after.status).toBe("cancelled");
+    expect(after.data).toMatchObject({ pauseId: t.data.pauseId, attempt: t.data.attempt, autoResume: false, resumeAt: null });
+    expect(t.store.limitRuntime(t.thread)).toBeNull();
+    expect(t.notices()).toBe(before);
+    expect(t.store.items(t.thread, "notice").some(item => item.data.code === "limit_resumed")).toBe(false);
+    expect(t.timers).toEqual([]);
+    expect(t.limit.waiting).toBe(false);
+    // A repeated effect after a restart finds nothing waiting and changes nothing.
+    const written = JSON.stringify(t.record());
+    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    expect(JSON.stringify(t.record())).toBe(written);
+  } finally { t.close(); }
+});
+
+test("cancelling a pause whose continue already completed leaves the record intact", () => {
+  const t = childPause("completed");
+  try {
+    const before = JSON.stringify(t.record());
+    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    expect(JSON.stringify(t.record())).toBe(before);
+    expect(parseLimitRecord(t.record()).status).toBe("completed");
+  } finally { t.close(); }
+});
+
+test("cancelling a pause refuses a saved handoff or a mismatched run, attempt or pause and changes nothing", () => {
+  const t = childPause("waiting", true);
+  try {
+    const before = JSON.stringify(t.record());
+    const saved = JSON.stringify(t.store.limitRuntime(t.thread));
+    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(false);
+    expect(JSON.stringify(t.record())).toBe(before);
+    expect(JSON.stringify(t.store.limitRuntime(t.thread))).toBe(saved);
+  } finally { t.close(); }
+  const u = childPause();
+  try {
+    const before = JSON.stringify(u.record());
+    for (const [run, attempt, pauseId] of [["run_other", u.data.attempt, u.data.pauseId], ["run_child", "tsk_1.a2", u.data.pauseId],
+      ["run_child", u.data.attempt, "pause_other"]] as const) {
+      expect(u.limit.cancelTask(run, attempt, pauseId)).toBe(false);
+    }
+    expect(JSON.stringify(u.record())).toBe(before);
+    expect(u.store.limitRuntime(u.thread)).not.toBeNull();
+  } finally { u.close(); }
+});
+
+test("a client cancel of a paused child on another machine ends the card cancelled and the pause record cancelled", async () => {
+  const fx = f = await fixture({ signedRelay: true });
+  const clock = new Clock();
+  clock.jumpTo(Date.now());
+  const native = new Native(clock.now() + 1_000);
+  const target = await fx.bosund({
+    machine: fx.peer, openAdapter: native.open, limitClock: clock,
+    taskMcp: { targets: () => [], cap: () => "read_only", admit: () => ({ state: "accepted", cap: "read_only" }) },
+  });
+  let binding: NonNullable<AdapterConfig["taskMcp"]> | undefined;
+  const parent = await fx.bosund({
+    taskMcp: {
+      targets: () => [{
+        device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
+        projects: [{ id: fx.project.id, name: "fixture" }],
+        runtimes: [{ id: "codex", loggedIn: true, models: [], limited: false }], policy: "accept",
+      }],
+      cap: () => "auto",
+    },
+    openAdapter: async (_info, config) => {
+      binding = config.taskMcp;
+      return Object.assign(await FakeRuntimeAdapter.open(config), {
+        route: { provider: "claude", model: null, mode: "full_access" as const },
+      });
+    },
+  });
+  const thread = await fx.createThread("claude", { mode: "auto" });
+  expect(await fx.client.call({ op: "send", thread, text: "hold parent", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+  const spawned = await binding!.call("spawn_task", {
+    target: fx.peer.device, project: fx.project.id, runtime: "codex", text: "hit limit",
+  }, 1, new AbortController().signal);
+  const { task, attempt } = JSON.parse(spawned.content[0]!.text) as { task: string; attempt: string };
+  await until(() => target.bosund.subtasks.journal.target(attempt)?.state === "pending_policy", 3000, "task policy");
+  const row = target.bosund.subtasks.journal.target(attempt)!;
+  const targetClient = new TestClient(fx.client.keys, () => fx.relay.port!, fx.peer, fx.client.list, true);
+  await targetClient.connect();
+  try {
+    expect(await targetClient.call({
+      op: "task_decide", task, attempt, request: row.policyOffer!.data.request,
+      spawnDigest: row.policyOffer!.data.spawnDigest, decision: "accept",
+    })).toMatchObject({ outcome: "accepted" });
+    await fx.client.waitFor(thread, item => item.item === task && item.data.state === "paused", "parent paused card");
+    const child = row.childThread!;
+    const pause = parseLimitRecord(target.store.item(child, LIMIT_ITEM));
+    expect(pause.status).toBe("waiting");
+
+    // The client's signed cancel for the exact paused attempt, to the parent writer (§8.1a).
+    const cancel = await fx.client.call({ op: "task_cancel", thread, task, attempt, origin: "user" });
+    expect(cancel).toMatchObject({ outcome: "accepted" });
+    expect(parent.store.item(thread, task)?.data.state).toMatch(/^(cancelling|cancelled)$/);
+    expect(parent.bosund.subtasks.parent(task)?.state).toMatch(/^(cancelling|cancelled)$/);
+
+    await until(() => target.bosund.subtasks.journal.target(attempt)?.state === "cancelled", 3000, "target journaled the cancel");
+    await until(() => parseLimitRecord(target.store.item(child, LIMIT_ITEM)).status === "cancelled", 3000, "pause record cancelled");
+    const cancelled = parseLimitRecord(target.store.item(child, LIMIT_ITEM));
+    expect(cancelled.data).toMatchObject({ pauseId: pause.data.pauseId, attempt, autoResume: false, resumeAt: null });
+    expect(target.store.limitRuntime(child)).toBeNull();
+    await fx.client.waitFor(thread, item => item.item === task && item.data.state === "cancelled", "parent card cancelled");
+    expect(parent.bosund.subtasks.parent(task)).toMatchObject({ state: "cancelled", proof: "target_ack" });
+    await until(() => parent.store.items(thread, "user_message").some(item => item.data.taskResultAttempt === attempt),
+      3000, "parent agent told of the cancel");
+    expect(parent.store.items(thread, "user_message").filter(item => item.data.taskResultAttempt === attempt)).toHaveLength(1);
+    // No continue was ever started for the cancelled pause.
+    clock.jumpTo(native.resetAt! + 120_000);
+    expect(native.starts).toHaveLength(1);
+  } finally {
+    targetClient.disconnect();
   }
 });

@@ -3,7 +3,8 @@
 import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 import { FakeDataSource } from "./testing/fixtures/fake";
-import { LIMIT_SETTINGS_KEY, parseLimitSettings, resetText, type ResumeTarget, untilText } from "./src/data/limits";
+import { LIMIT_SETTINGS_KEY, type LimitSnapshot, type LimitSource, parseLimitSettings, resetText, type ResumeTarget, untilText } from "./src/data/limits";
+import { createLimitStore } from "./src/limitStore";
 import { quotaStaleText } from "./src/data/status";
 import { limitClockStart, limitTimes } from "./testing/fixtures/limitFixtures";
 import type { SubtaskItem } from "./src/data/types";
@@ -354,4 +355,53 @@ test("the strip's observation wording: empty while a reading is fresh, the usual
   expect(quotaStaleText(now - 31 * 60_000, now)).toBe("更新于 16:09");
   expect(quotaStaleText(undefined, now)).toBe("更新时间未知");
   expect(quotaStaleText(null, now)).toBe("更新时间未知");
+});
+
+/** A limit source whose cancel the writer refuses for the attempts in `refuse`. */
+function refusingSource(refuse: Set<string>) {
+  const calls: [string, string][] = [];
+  const snapshot: LimitSnapshot = { accounts: [], threads: {}, attempts: {}, bindings: {} };
+  const src: LimitSource = {
+    now: () => START,
+    canCancelAttempt: true,
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+    limitResume: async () => {},
+    retryNow: async () => false,
+    reassign: async () => { throw new Error("unexpected reassign"); },
+    cancelAttempt: async (thread, attempt) => {
+      calls.push([thread, attempt]);
+      if (refuse.has(attempt)) throw new Error(`refused ${attempt}`);
+    },
+  };
+  const deps = { selectedId: () => "thr_1", threads: () => [], items: () => [], machines: () => [], connection: () => "connected" as const };
+  return { limits: createLimitStore(src, deps), calls };
+}
+
+test("取消 on one paused card: a refusal stays on that attempt's row and a later success clears it", async () => {
+  const refuse = new Set(["tsk_1"]);
+  const { limits, calls } = refusingSource(refuse);
+  try {
+    await limits.cancel("thr_1", "tsk_1");
+    expect(calls).toEqual([["thr_1", "tsk_1"]]);
+    expect(limits.failures()).toEqual({ tsk_1: "refused tsk_1" });
+    refuse.clear();
+    await limits.cancel("thr_1", "tsk_1");
+    expect(limits.failures()).toEqual({});
+  } finally {
+    limits.dispose();
+  }
+});
+
+test("停止全部 signs one cancel per attempt; a later single cancel touches only its own row", async () => {
+  const { limits, calls } = refusingSource(new Set(["tsk_2"]));
+  try {
+    await limits.cancelAll("thr_1", ["tsk_1", "tsk_2", "tsk_1"]);
+    expect(calls).toEqual([["thr_1", "tsk_1"], ["thr_1", "tsk_2"]]);
+    expect(limits.failures()).toEqual({ tsk_2: "refused tsk_2" });
+    await limits.cancel("thr_1", "tsk_1");
+    expect(limits.failures()).toEqual({ tsk_2: "refused tsk_2" });
+  } finally {
+    limits.dispose();
+  }
 });

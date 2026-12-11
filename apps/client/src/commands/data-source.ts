@@ -18,7 +18,7 @@ import { PR_SNAPSHOT_ITEM, parsePullRequestSnapshot, pullRequestFromRecord } fro
 import { canMergePullRequest, samePullRequest, type ApprovalDecision, type LineRange, type PendingAttachment, type PullRequestRef, type QuestionAnswer as CardQuestionAnswer, type ReferenceContent, type ReferenceInput, type ReferenceLink, type ReferenceProvenance, type ReplyTarget, type SecretDecision, type SecretRequestBinding } from "../data/types";
 import type { ScratchSource } from "../data/scratch";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
-import { cancelAction, type TaskCommandOutcome } from "../data/subtask-actions";
+import { cancelAction, taskCommandMessage, type TaskCommandOutcome } from "../data/subtask-actions";
 import { RETRYABLE_STATES, subtaskRetryOf, type TaskRetryOutcome } from "../data/subtask-retry";
 import { CommandClient, CommandNotSubmittedError, CommandOutcomeError } from "./client";
 import { logSendFailure } from "./send-errors";
@@ -323,7 +323,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     return version;
   }
 
-  /** Reads and the limit snapshot come from the projection. `limit_resume` is signed here. */
+  /** Reads and the limit snapshot come from the projection. `limit_resume` and the cancel of a paused attempt are signed here. */
   readonly limits: LimitSource = {
     now: () => this.source.limits.now(),
     snapshot: () => this.source.limits.snapshot(),
@@ -333,11 +333,33 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       const result = await this.resume(thread, target, true, true);
       return result.outcome === "accepted" && (result.disposition === "dispatched" || result.run !== undefined);
     },
+    // `canReassign` stays unset, so no reassign control is drawn: there is no signed client command for it yet.
     reassign: async (_thread: string, _target: ResumeTarget, _to: ReassignChoice, _carry: boolean) => {
       throw new ProtocolError("unsupported_op", "Reassigning a paused attempt has no signed client command");
     },
-    cancelAttempt: async () => { throw new ProtocolError("unsupported_op", "Cancelling a paused attempt has no signed client command"); },
+    // No source-wide `canCancelAttempt`: the store offers 取消 per card through `subtaskCommands` and the card's own gate.
+    cancelAttempt: (parent, item) => this.cancelPaused(parent, item),
   };
+
+  /**
+   * 取消 on a paused subtask card (§5.7, §8.1a): the existing client `task_cancel` for the exact current attempt of the verified
+   * task record. `item` is the card's task item. Anything other than `applied` throws, in the words the task board uses.
+   */
+  private async cancelPaused(parent: string, item: string): Promise<void> {
+    const pause = this.source.limits.snapshot().attempts[item];
+    let outcome: TaskCommandOutcome;
+    if (pause?.thread !== parent) outcome = { kind: "stale" };
+    else {
+      let record: RecordBody | undefined;
+      try { record = await this.records.record(parent, item); } catch { record = undefined; }
+      const card = record?.kind === "task" ? taskItem(record) : undefined;
+      // The pause the card showed must still be the record's current attempt: a press for a1 never cancels a2.
+      outcome = card?.state === "paused" && card.task && card.attempt === pause.attempt
+        ? await this.taskCommand(parent, { item, task: card.task, attempt: pause.attempt }, undefined)
+        : { kind: "stale" };
+    }
+    if (outcome.kind !== "applied") throw new Error(taskCommandMessage("cancel", outcome.kind));
+  }
 
   /** §5.5.1: the source machine answers with an inline `reference`; the client re-checks it against the record. */
   async readRef({ ref, range, thread }: { ref: string; range?: LineRange; thread?: string }): Promise<ReferenceContent> {

@@ -565,6 +565,12 @@ test("a quota stop racing cancellation queues limit cleanup and makes the interr
     { kind: "cancel_limit", id, childThread: run.childThread, run: run.run, pauseId: limit.pauseId },
     { kind: "ack", to: parent.device, ack: { ...id, state: "cancelled" } },
   ]);
+  // The terminal ACK waits for the pause record to be written cancelled on the child thread.
+  expect(c.journal.acks()).toEqual([]);
+  c.journal.finishEffect(c.journal.effects().find(({ effect }) => effect.kind === "interrupt")!.id);
+  expect(c.journal.acks()).toEqual([]);
+  c.journal.finishEffect(c.journal.effects().find(({ effect }) => effect.kind === "cancel_limit")!.id);
+  expect(c.journal.acks()).toMatchObject([{ effect: { ack: { ...id, state: "cancelled" } } }]);
   drainAcks(c, p);
   expect(p.parent(id.task)).toMatchObject({ state: "cancelled", proof: "target_ack" });
 });

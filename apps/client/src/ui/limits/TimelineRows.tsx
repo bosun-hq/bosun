@@ -128,7 +128,15 @@ function Group(props: { item: () => LimitGroupItem; store: Store; onShowDetails?
   const allScheduled = () => g().members.every(scheduled);
   const subtasks = () => s.summary()?.subtasks ?? [];
   const counts = () => waitingText(subtasks().map((i) => i.state));
-  const live = () => subtasks().filter((i) => i.state === "running" || i.state === "paused").map((i) => i.id);
+  const live = () => subtasks().filter((i) => i.state === "running" || i.state === "paused");
+  // 停止全部 sends each running or paused member its own card's signed stop or cancel, under that card's gate: a member whose
+  // command could not be sent is left out, and the label then counts only the members it covers. A refusal shows on that card.
+  const parent = () => (s.loadedId() !== null && s.loadedId() === s.selectedId() ? s.loadedId() : null);
+  const stoppable = () => {
+    const p = parent();
+    return p ? live().flatMap((i) => s.limitCancel(p, i) ?? []) : [];
+  };
+  const stopLabel = () => (stoppable().length === live().length ? "停止全部" : `停止其中 ${stoppable().length} 个`);
   return (
     <View testID={`limit-group:${g().key}`} class="overflow-hidden rounded-[14px] border border-hairline bg-surface shadow-xs">
       <View class="flex-row flex-wrap items-center gap-2.5 border-b border-warning-border bg-warning-bg px-4 py-3">
@@ -163,7 +171,9 @@ function Group(props: { item: () => LimitGroupItem; store: Store; onShowDetails?
             >
               <Dot color={seriesColor(m().target)} size={8} />
               <Text class="flex-1 truncate text-[13px] text-body">{m().title}</Text>
-              <If when={l.failures()[m().id]}>{(f) => <Text class="text-xs text-danger">{`没有发出：${f()}`}</Text>}</If>
+              <If when={parent() ? s.limitCancelRefusal(parent()!, m()) : undefined}>
+                {(f) => <Text testID={`group-error:${m().id}`} class="text-xs text-danger">{f()}</Text>}
+              </If>
               <If
                 when={scheduled(m().id)}
                 else={<Badge testID={`group-state:${m().id}`} text="已暂停" tone="warning" />}
@@ -186,8 +196,8 @@ function Group(props: { item: () => LimitGroupItem; store: Store; onShowDetails?
             <Text class="text-xs text-description">详情</Text>
           </View>
         </If>
-        <If when={l.source.canCancelAttempt}>
-          <SmallButton testID="stop-all" label="停止全部" onPress={() => void l.cancelAll(thread(), live())} />
+        <If when={stoppable().length > 0}>
+          <SmallButton testID="stop-all" label={stopLabel()} onPress={() => void Promise.all(stoppable().map((c) => c.press()))} />
         </If>
       </View>
     </View>

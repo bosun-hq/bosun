@@ -23,7 +23,7 @@ import { ARCHIVE_ECHO_TIMEOUT_MS, ARCHIVE_SLOW, ARCHIVE_UNCERTAIN, archiveWaitin
 import { hasNewResult, markerPosition, readEdit, seesLatest, type ReadPosition } from "./data/read-position";
 import { newerSubtaskAttempt } from "./data/task-board";
 import { canRetryAgain, retryConfirmation, retryPressKey, subtaskRetryControl, taskRetryMessage, type RetryConfirmation, type RetryControl, type RetryPress, type SubtaskCardRef, type SubtaskRetryView, type TaskRetryOutcome } from "./data/subtask-retry";
-import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
+import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskActionLabels, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
 import type { ModelChoice } from "./models";
 // UI state over a DataSource: the snapshot of the open thread, kept current by the source's
 // events. Streaming deltas are merged once per frame (QuickJS has no JIT).
@@ -1253,6 +1253,30 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         }
       }, TASK_PRESS_SETTLE_MS);
     }
+  };
+  /**
+   * 取消 on a paused card and each member of a limit group's 停止全部 (§5.7, §8.1a). A source with the signed card commands
+   * offers the card's own control under the card's own gate (exact current attempt, writable thread, capable and reachable
+   * writer, live connection) and sends it the card's way, so a refusal is the card's message. A source without them (the fake)
+   * keeps its limit source's cancel, when it has one. `undefined`: nothing this card could send, so nothing is drawn.
+   */
+  const limitCancel = (parent: ThreadId, subtask: Parameters<typeof pressKey>[0] & { id: string; task?: string | undefined }):
+    { control: SubtaskControl; press: () => Promise<void> } | undefined => {
+    if (subtask.state !== "running" && subtask.state !== "paused") return undefined;
+    if (source.subtaskCommands) {
+      const control = subtaskControlsFor(parent, subtask).find((entry) => entry.action === "stop" || entry.action === "cancel");
+      return control && { control, press: () => runSubtaskControl(parent, subtask, control.action) };
+    }
+    if (!limits.source.canCancelAttempt) return undefined;
+    const action = subtask.state === "running" ? "stop" : "cancel";
+    return { control: { action, label: taskActionLabels[action] }, press: () => limits.cancel(parent, subtask.id) };
+  };
+  /** Why the last 取消 or 停止 of a limit card or group row did not go through, in the card's words; `undefined` when it did. */
+  const limitCancelRefusal = (parent: ThreadId, subtask: Parameters<typeof pressKey>[0] & { id: string }): string | undefined => {
+    const press = subtaskPress(parent, subtask);
+    if (press?.phase === "failed") return press.message;
+    const failure = limits.failures()[subtask.id];
+    return failure === undefined ? undefined : `没有发出：${failure}`;
   };
   /** The parent's verified summary row of one subtask card: the task's current card, with the writer's retry offer if any. */
   const subtaskRow = (parent: ThreadId, item: string): SubtaskSummary | undefined => {
@@ -3760,6 +3784,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     decideTaskBoardApproval,
     subtaskPress,
     runSubtaskControl,
+    limitCancel,
+    limitCancelRefusal,
     subtaskRetry: subtaskRetryFor,
     subtaskRetryPress,
     taskRetryRequest,

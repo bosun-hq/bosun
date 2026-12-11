@@ -9,6 +9,7 @@ import { SignedCommandDataSource } from "../../apps/client/src/commands/data-sou
 import { resultCommandId } from "../../apps/client/src/commands/result.ts";
 import { account, ACTIVE, fixtureEntries, mini, phone } from "../../packages/identity/src/fixture.ts";
 import type { Machine } from "../../apps/client/src/data/types.ts";
+import { taskCommandMessage, type TaskCommandOutcome } from "../../apps/client/src/data/subtask-actions.ts";
 
 const THREAD = "thr_abcdefghijklmnopqrstuvwxyz";
 const TASK = "tsk_3";
@@ -271,12 +272,15 @@ function record(overrides: Record<string, unknown> = {}, task = TASK, attempt = 
 
 function source(options: {
   machine?: Partial<Machine> | null; connection?: "connected" | "offline"; revoked?: boolean; imported?: boolean; task?: RecordBody | undefined; unknownThread?: boolean;
+  /** The limit snapshot's paused attempts, keyed by task item. */
+  paused?: Record<string, { thread: string; attempt: string }>; cancelOutcome?: TaskCommandOutcome;
 } = {}) {
   const sent: unknown[][] = [];
   const machine: Machine | null = options.machine === null ? null
     : { id: WRITER, name: "Mini", online: true, lastSeen: "", taskOrchestrationV1: true, ...options.machine };
   const task = "task" in options ? options.task : record();
   const services = {
+    limits: { snapshot: () => ({ accounts: [], threads: {}, attempts: options.paused ?? {}, bindings: {} }) },
     connection: () => options.connection ?? "connected",
     machines: async () => machine ? [machine] : [],
     thread: async (id: string) => {
@@ -290,7 +294,7 @@ function source(options: {
       : task,
   };
   const client = {
-    taskCancel: async (...args: unknown[]) => { sent.push(["cancel", ...args]); return { kind: "applied" as const }; },
+    taskCancel: async (...args: unknown[]) => { sent.push(["cancel", ...args]); return options.cancelOutcome ?? { kind: "applied" as const }; },
     taskReopen: async (...args: unknown[]) => { sent.push(["reopen", ...args]); return { kind: "applied" as const }; },
     taskRetry: async (...args: unknown[]) => { sent.push(["retry", ...args]); return { kind: "applied" as const }; },
   };
@@ -366,6 +370,59 @@ describe("invocation-time checks", () => {
   test("presence not known yet is not offline", async () => {
     const f = source({ machine: { online: false, presenceUnknown: true } });
     expect(await f.data.subtaskCommands.cancel(THREAD, { item: TASK, task: TASK, attempt: A1 })).toEqual({ kind: "applied" });
+  });
+});
+
+describe("cancel of a paused attempt from the limit card", () => {
+  const paused = () => record({ state: "paused", reason: "usage_limit" });
+  const pausedHere = { [TASK]: { thread: THREAD, attempt: A1 } };
+  const cancel = (f: ReturnType<typeof source>) => f.data.limits.cancelAttempt(THREAD, TASK);
+
+  test("signs one client task_cancel for the exact paused attempt to the parent's writer", async () => {
+    const f = source({ task: paused(), paused: pausedHere });
+    expect(f.data.limits.canCancelAttempt).toBeFalsy();
+    expect(f.data.limits.canReassign).toBeFalsy();
+    await cancel(f);
+    expect(f.sent).toEqual([["cancel", WRITER, THREAD, TASK, A1]]);
+  });
+
+  test("a refusal from the writer is thrown in the card's words", async () => {
+    for (const kind of ["closed", "busy", "stale", "unknown", "refused"] as const) {
+      const f = source({ task: paused(), paused: pausedHere, cancelOutcome: { kind } });
+      await expect(cancel(f)).rejects.toThrow(taskCommandMessage("cancel", kind));
+      expect(f.sent).toHaveLength(1);
+    }
+  });
+
+  test("an attempt that is no longer paused, or a pause of another thread or attempt, is stale and signs nothing", async () => {
+    for (const [name, options] of [
+      ["the record moved on to running", { task: record({ state: "running" }), paused: pausedHere }],
+      ["the record holds a2", { task: record({ state: "paused", reason: "usage_limit" }, TASK, A2), paused: pausedHere }],
+      ["no pause in the snapshot", { task: paused(), paused: {} }],
+      ["a pause of another thread", { task: paused(), paused: { [TASK]: { thread: "thr_other", attempt: A1 } } }],
+      ["no task record", { task: undefined, paused: pausedHere }],
+    ] as const) {
+      const f = source(options as never);
+      await expect(cancel(f), name).rejects.toThrow(taskCommandMessage("cancel", "stale"));
+      expect(f.sent, name).toEqual([]);
+    }
+  });
+
+  test.each([
+    ["the writer does not advertise taskOrchestrationV1", { machine: { taskOrchestrationV1: undefined } }, "unsupported"],
+    ["the connection is not live", { connection: "offline" }, "not_sent"],
+    ["the writer is offline", { machine: { online: false } }, "offline"],
+    ["the thread is imported history", { imported: true }, "failed"],
+  ] as const)("%s: nothing is signed", async (_name, options, kind) => {
+    const f = source({ ...options, task: paused(), paused: pausedHere } as never);
+    await expect(cancel(f)).rejects.toThrow(taskCommandMessage("cancel", kind));
+    expect(f.sent).toEqual([]);
+  });
+
+  test("the board's cancel for a paused card signs the same command", async () => {
+    const f = source({ task: paused() });
+    expect(await f.data.subtaskCommands.cancel(THREAD, { item: TASK, task: TASK, attempt: A1 })).toEqual({ kind: "applied" });
+    expect(f.sent).toEqual([["cancel", WRITER, THREAD, TASK, A1]]);
   });
 });
 

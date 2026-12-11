@@ -229,6 +229,8 @@ export interface LimitSource {
   /** The source's clock (the fake one moves when a test moves it). */
   now(): number;
   readonly canReassign?: boolean;
+  /** Only for a source without signed card commands (the fake): `cancelAttempt` works at all. A source with them is gated
+   * per card instead (`store.limitCancel`). */
   readonly canCancelAttempt?: boolean;
   snapshot(): LimitSnapshot;
   /** `limit_resume`: schedules (or cancels) the continue at reset for a run or an attempt. */

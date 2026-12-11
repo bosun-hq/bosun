@@ -9,6 +9,7 @@ import type { Store } from "../../store";
 import { Badge, Button, seriesColor, TaskCard } from "../kit";
 import { ReassignTrigger } from "./Picker";
 import { targetWho } from "../../data/subtask-target";
+import { taskActionProgress } from "../../data/subtask-actions";
 
 
 export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store }) {
@@ -40,6 +41,18 @@ export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store
         ? { text: "可以继续", tone: "success" as const }
         : { text: "已暂停", tone: "warning" as const };
   const resume = (on: boolean) => void l.resume(thread(), { attempt: id() }, on);
+  // 取消: the card's own signed cancel, drawn only when this card's writer and connection can send it (store.limitCancel).
+  const parent = () => props.store.loadedId() !== null && props.store.loadedId() === props.store.selectedId() ? props.store.loadedId() : null;
+  const cancelControl = () => (parent() ? props.store.limitCancel(parent()!, props.item()) : undefined);
+  const press = () => (parent() ? props.store.subtaskPress(parent()!, props.item()) : undefined);
+  const held = () => press()?.phase === "busy" || press()?.phase === "applied";
+  const refusal = () => (parent() ? props.store.limitCancelRefusal(parent()!, props.item()) : undefined);
+  const cancel = () => (
+    <If when={press()?.phase === "failed" && press()?.retry === false ? undefined : cancelControl()}>
+      {(c) => <Button testID={`cancel:${id()}`} label={held() ? taskActionProgress[c().control.action] : c().control.label}
+        disabled={held()} variant="tertiary" onPress={() => void c().press()} />}
+    </If>
+  );
   const reassign = (variant: "primary" | "tertiary", label: string) => (
     <ReassignTrigger store={props.store} thread={thread()} targets={[{ attempt: id() }]} anchor={`card:${id()}`} label={label} variant={variant} testID={`reassign:${id()}`} />
   );
@@ -59,14 +72,12 @@ export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store
       <If when={l.retryNote()?.key === l.targetKey(thread(), { attempt: id() })}>
         <Text class="text-xs text-warning-fg">{l.retryNote()?.text ?? ""}</Text>
       </If>
-      <If when={l.failures()[id()]}>{(f) => <Text class="text-xs text-danger">{`没有发出：${f()}`}</Text>}</If>
+      <If when={refusal()}>{(f) => <Text testID={`paused-error:${id()}`} class="text-xs text-danger">{f()}</Text>}</If>
       <View class="flex-row flex-wrap items-center gap-1.5">
         <If when={look() === "paused"}>
           <Button testID={`resume:${id()}`} label="重置后继续" variant="primary" onPress={() => resume(true)} />
           {reassign("tertiary", "改派")}
-          <If when={l.source.canCancelAttempt}>
-            <Button testID={`cancel:${id()}`} label="取消" variant="tertiary" onPress={() => void l.cancel(thread(), id())} />
-          </If>
+          {cancel()}
         </If>
         <If when={look() === "scheduled"}>
           <Button testID={`unschedule:${id()}`} label="取消自动继续" variant="secondary" onPress={() => resume(false)} />
@@ -77,16 +88,12 @@ export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store
           <If when={p()?.resetAt != null}>
             <Button testID={`resume:${id()}`} label={`${weekday()}继续`} variant="tertiary" onPress={() => resume(true)} />
           </If>
-          <If when={l.source.canCancelAttempt}>
-            <Button testID={`cancel:${id()}`} label="取消" variant="tertiary" onPress={() => void l.cancel(thread(), id())} />
-          </If>
+          {cancel()}
         </If>
         <If when={look() === "ready"}>
           <Button testID={`continue:${id()}`} label="继续" variant="primary" onPress={() => void l.retryNow(thread(), { attempt: id() })} />
           {reassign("tertiary", "改派")}
-          <If when={l.source.canCancelAttempt}>
-            <Button testID={`cancel:${id()}`} label="取消" variant="tertiary" onPress={() => void l.cancel(thread(), id())} />
-          </If>
+          {cancel()}
         </If>
       </View>
     </TaskCard>

@@ -207,11 +207,11 @@ export type ControlInput = {
   connected: boolean;
 };
 
-/** A running (or lost) attempt is stopped; work that was never sent, or never started, is cancelled. */
+/** A running (or lost) attempt is stopped; work that was never sent, never started, or paused at a usage limit is cancelled. */
 export function cancelAction(state: SubtaskState): "stop" | "cancel" | undefined {
   switch (state) {
     case "running": case "stalled": return "stop";
-    case "queued": case "not_delivered": case "blocked": case "blocked_failed": return "cancel";
+    case "queued": case "not_delivered": case "blocked": case "blocked_failed": case "paused": return "cancel";
     default: return undefined;
   }
 }

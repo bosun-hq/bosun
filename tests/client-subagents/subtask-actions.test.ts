@@ -113,21 +113,29 @@ describe("which controls a subtask offers", () => {
   const base: ControlInput = { state: "running", task: "tsk_3", attempt: "tsk_3.a1", port: true, capable: true, writable: true, connected: true };
   const labels = (input: Partial<ControlInput>) => subtaskControls({ ...base, ...input }).map(control => control.label);
 
-  test("a running attempt is stopped, work that never ran is cancelled, an open breaker is reopened", () => {
+  test("a running attempt is stopped, work that never ran or is paused at a limit is cancelled, an open breaker is reopened", () => {
     expect(labels({ state: "running" })).toEqual(["停止"]);
     expect(labels({ state: "stalled" })).toEqual(["停止"]);
-    for (const state of ["queued", "not_delivered", "blocked", "blocked_failed"] as const) expect(labels({ state })).toEqual(["取消"]);
+    for (const state of ["queued", "not_delivered", "blocked", "blocked_failed", "paused"] as const) expect(labels({ state })).toEqual(["取消"]);
     expect(labels({ state: "failed", breaker: { chain: "chain_1", state: "open" } })).toEqual(["重新打开"]);
   });
 
   test("a state the signed commands do not cover has none: decisions are the board's own controls, final states are final", () => {
-    for (const state of ["sending", "accepted", "pending_policy", "waiting_permission", "not_started", "waiting_approval", "waiting_input", "paused",
+    for (const state of ["sending", "accepted", "pending_policy", "waiting_permission", "not_started", "waiting_approval", "waiting_input",
       "cancelling", "done", "failed", "declined", "cancelled", "unknown"] as const satisfies readonly SubtaskState[]) {
       expect(cancelAction(state)).toBeUndefined();
       expect(labels({ state })).toEqual([]);
     }
     expect(labels({ state: "failed", breaker: { chain: "chain_1", state: "closed" } })).toEqual([]);
     expect(labels({ state: "failed", breaker: { chain: "", state: "open" } })).toEqual([]);
+  });
+
+  test("a paused attempt is cancelled with the signed task_cancel, only while capable, writable and connected", () => {
+    expect(cancelAction("paused")).toBe("cancel");
+    expect(subtaskControls({ ...base, state: "paused" })).toEqual([{ action: "cancel", label: "取消" }]);
+    for (const off of [{ port: false }, { capable: false }, { writable: false }, { connected: false }, { attempt: "tsk_4.a1" }]) {
+      expect(labels({ state: "paused", ...off })).toEqual([]);
+    }
   });
 
   test("only for the exact current attempt: a record without a valid task and attempt has none", () => {
