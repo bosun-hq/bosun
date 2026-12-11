@@ -27,7 +27,8 @@ export function parseVersion(version: unknown): Triple | undefined {
 export function versionSupport(version: unknown, minimum: string): "supported" | "outdated" | "unparsable" {
   const reported = parseVersion(version);
   if (!reported) return "unparsable";
-  const lowest = parseVersion(minimum)!;
+  const lowest = parseVersion(minimum);
+  if (!lowest) throw new Error(`invalid minimum version: ${minimum}`);
   for (let index = 0; index < 3; index++) {
     if (reported[index]! !== lowest[index]!) return reported[index]! > lowest[index]! ? "supported" : "outdated";
   }

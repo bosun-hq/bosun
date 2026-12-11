@@ -43,7 +43,7 @@ export interface ManagedAcpAdapterConfig extends AdapterConfig {
 export interface ManagedAcpTiming {
   /** The whole open: process start, initialize, session, mode, model. */
   openMs: number;
-  /** A `session/set_mode default` must be answered and confirmed by a mode update within this. */
+  /** A `session/set_mode` to the native mode must be answered and confirmed by a mode update within this. */
   modeConfirmMs: number;
   /** After a stop Bosun initiated, the turn must end within this, or the process is closed. */
   safeStopMs: number;
@@ -146,8 +146,8 @@ interface Run {
   traced: Set<string>;
 }
 
-class ManagedAcpAdapter implements RuntimeAdapter {
-  readonly runtime: ManagedAcpDialect["runtime"];
+class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
+  readonly runtime: ManagedAcpDialect<GrantedEdit>["runtime"];
   readonly steerSemantics = "same_turn";
   readonly idleReleaseMs: number;
   private readonly timing: ManagedAcpTiming;
@@ -156,7 +156,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
   private peer!: Peer;
   private session: string | null = null;
   private version: string | null = null;
-  private tripwire!: GrantIntegrity;
+  private tripwire!: GrantIntegrity<GrantedEdit>;
   private readonly permissions: AcpPermissions<Run>;
   private run: Run | null = null;
   private starting = false;
@@ -188,12 +188,12 @@ class ManagedAcpAdapter implements RuntimeAdapter {
    */
   private readonly closedRows = new Set<string>();
 
-  constructor(private readonly dialect: ManagedAcpDialect, private readonly config: ManagedAcpAdapterConfig) {
+  constructor(private readonly dialect: ManagedAcpDialect<GrantedEdit>, private readonly config: ManagedAcpAdapterConfig) {
     this.runtime = dialect.runtime;
     this.idleReleaseMs = dialect.idleReleaseMs;
     this.name = dialect.displayName;
     this.text = texts(dialect.displayName);
-    this.timing = { ...TIMING, ...config.timing };
+    this.timing = { ...TIMING, ...dialect.launch.close, ...config.timing };
     this.permissions = new AcpPermissions<Run>({
       server: dialect.runtime, displayName: dialect.displayName, notice: dialect.notices.permissionUnavailable.notice,
       runtimeGen: config.runtimeGen,
@@ -1032,7 +1032,10 @@ function tokens(raw: unknown): Run["tokens"] {
 }
 
 /** Opens a thread adapter of the dialect's runtime. */
-export async function openManagedAcpAdapter(dialect: ManagedAcpDialect, config: ManagedAcpAdapterConfig): Promise<RuntimeAdapter> {
+export async function openManagedAcpAdapter<GrantedEdit = unknown>(
+  dialect: ManagedAcpDialect<GrantedEdit>,
+  config: ManagedAcpAdapterConfig,
+): Promise<RuntimeAdapter> {
   if (restrictiveRules(config.approvalRules?.())) throw dialect.unavailable(texts(dialect.displayName).RULES);
   const adapter = new ManagedAcpAdapter(dialect, config);
   cancelPreviousPending(config.previousPending, config.runtimeGen, config.sink, config.now ?? Date.now);

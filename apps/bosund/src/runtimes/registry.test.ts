@@ -18,6 +18,11 @@ test("the registry's ids, profiles and capabilities agree with the wire validato
   for (const runtime of RUNTIME_BILLING_RUNTIMES) expect(runtimeIds() as string[]).toContain(runtime);
   // Only one runtime publishes permission caps today, and the contract allows no key beyond the three it names.
   expect(runtimeIds(entry => entry.capabilities.permissionModes).every(id => ["claude", "codex", "dsh"].includes(id))).toBe(true);
+  // Descriptor structural invariants depended on by probe and gate paths.
+  for (const entry of descriptors()) {
+    if (entry.version === "first_line") expect(typeof entry.probe).toBe("function");
+    if (entry.capabilities.runtimeGate) expect(entry.profile).toBeDefined();
+  }
 });
 
 const ROOT = join(import.meta.dir, "..");
@@ -68,13 +73,14 @@ function code(text: string): string[] {
       block = false;
       line = line.slice(end + 2);
     }
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith("//") || trimmed.startsWith("*")) { out.push(""); continue; }
-    if (trimmed.startsWith("/*")) {
-      block = !trimmed.includes("*/");
-      out.push("");
-      continue;
+    let trimmed = line.trimStart();
+    while (trimmed.startsWith("/*")) {
+      const end = trimmed.indexOf("*/", 2);
+      if (end < 0) { block = true; line = ""; trimmed = ""; break; }
+      line = trimmed.slice(end + 2);
+      trimmed = line.trimStart();
     }
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*")) { out.push(""); continue; }
     out.push(line.replace(/\s\/\/ .*$/, ""));
   }
   return out;
@@ -122,4 +128,5 @@ test("the guard sees what it should", () => {
   expect(across(["const ids = [", "  CLAUDE.id,", "  CODEX.id,", "];"], DESCRIPTORS)).toEqual([1]);
   expect(LINE_EXCEPTIONS[0]![1].test(`if (runtime === "dsh") return;`)).toBe(false);
   expect(code(`const a = 1; // "claude"\n/** "codex" */\n * "dsh"`).join("")).toBe("const a = 1;");
+  expect(code(`/* comment */ if (runtime === "agy") return;`).some(line => ID.test(line))).toBe(true);
 });

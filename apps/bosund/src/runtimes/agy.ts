@@ -6,9 +6,9 @@ import { runtimeEnv, scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
 import type { LoginInfo, RuntimeDescriptor } from "./registry.ts";
 
 /**
- * The environment of every `agy` process, discovery's included: the writer's login environment without inherited
- * credentials of other runtimes or wrapper variables, with the CLI's self-update turned off so the version checked at
- * open is the one that keeps running.
+ * The environment of `agy` probe and adapter launches: the writer's login environment without inherited credentials of
+ * other runtimes or wrapper variables, with the CLI's self-update turned off so the version checked at open is the one
+ * that keeps running. (`versionEnv.discovery` keeps `discoverRuntimes`'s scrubbed environment.)
  */
 export function agyLaunchEnv(env: Env): Record<string, string> {
   return { ...runtimeEnv(scrubRuntimeLaunchEnv(env)) as Record<string, string>, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
