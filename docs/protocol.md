@@ -5798,6 +5798,7 @@ following optional additions to `task.data` and the corresponding
   `runtime` and `project` are the card's target, `workspace` is the
   card's isolation, and `text` is `commandDigest` of `contextSent.text`.
   A reader that cannot validate `retry` ignores it and keeps the card.
+  For a worktree action the reader shows, before the user signs, the base ID and that the target hands the attempt to the runtime only after successive checks of the new worktree succeed, among them that it is at the commit that ID names. It shows that a change another process makes during or after those checks can go unnoticed. It also shows that the attempt does not start, and the spent retry stays spent, in three cases: the target's repository has no object with exactly that ID; the check finds that the new worktree differs from that commit; or the target cannot verify that the new worktree is clean, as when its index hides entries (a sparse checkout that leaves tracked files out does). When the reader has the earlier attempt's workspace state from its child thread, it shows that state too.
 - `profile` for an attempt that names a subtask profile.
 - `resultFormat`, `result` and `resultOverflow` follow §8.7.
   A queued card has no child link until there is a child thread id.

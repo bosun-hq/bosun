@@ -9,7 +9,7 @@
 // 重试. Nothing here changes a card: after an accepted retry the card moves when the writer's verified record does.
 import {
   commandDigest, isImplementedProfile, normalizePermissionMode, parseAnyRetryAction, parseTaskClientCommand, ProtocolError, retryActionDigest,
-  TASK_USER_RETRY_LIMIT, type PermissionMode, type RecordBody, type RetryAction, type RetryActionV2,
+  TASK_USER_RETRY_LIMIT, type PermissionMode, type RecordBody, type RetryAction, type RetryActionV2, type WorkspaceView,
 } from "@bosun/protocol";
 import { retryProfileLines } from "./native-profiles";
 import { MODE_LABEL } from "./permissions";
@@ -43,6 +43,8 @@ export type SubtaskRetryContext = {
   turnsSince: number;
   /** The title of a sibling task with the same title or text that completed after the attempt ended. */
   duplicate?: string;
+  /** The ended attempt's `reason` code, as its card records it. */
+  reason?: string;
 };
 
 export type SubtaskRetryView = SubtaskRetry & SubtaskRetryContext;
@@ -109,7 +111,8 @@ export function retryContextOf(items: Iterable<RecordBody>, card: RecordBody, ti
     const otherText = contextFromTask(body)?.text;
     if ((title && otherTitle === title) || (sent !== undefined && otherText === sent)) duplicate = titleOf(body);
   }
-  return { turnsSince, ...(duplicate !== undefined && { duplicate }) };
+  return { turnsSince, ...(duplicate !== undefined && { duplicate }),
+    ...(typeof card.data.reason === "string" && { reason: card.data.reason }) };
 }
 
 // --- the control ---------------------------------------------------------------------------------------------------
@@ -189,6 +192,10 @@ export type RetryConfirmationInput = {
   project: string;
   /** The runtime's name. */
   runtime: string;
+  /** The ended attempt's worktree as its child thread records it, when this client has it. */
+  earlier?: WorkspaceView;
+  /** The ended attempt's `reason` code. */
+  reason?: string;
 };
 
 export type RetryConfirmation = {
@@ -199,6 +206,8 @@ export type RetryConfirmation = {
   statement?: string[];
   /** Said apart from the facts: something the person may want to check before retrying. */
   warnings: string[];
+  /** For a worktree: the whole object ID the lines name the start of, shown on expand. */
+  base?: string;
   textLabel: string;
   text: string;
   /** The first part of `text` shown before it is expanded; equal to `text` when it is short. */
@@ -211,6 +220,29 @@ export type RetryConfirmation = {
 /** How much of the task text the confirmation shows before 展开全文. */
 export const RETRY_TEXT_PREVIEW_CHARS = 600;
 export const RETRY_TEXT_PREVIEW_LINES = 12;
+
+/**
+ * What a retry in a new worktree starts from, what would keep it from starting, and what its checks cannot see (§8.8). The
+ * ID is called an object's, never a commit's: it may name an annotated tag, and this client does not read the target's
+ * repository.
+ */
+function worktreeLines(base: string, earlier: WorkspaceView | undefined): string[] {
+  return [
+    `工作区：新的工作树。启动前会检查它位于 ID 为 ${base.slice(0, 12)} 的对象所指的提交（这个对象是提交本身，或指向提交的附注标签），检查通过后才启动。`,
+    "以下任一情况下，这次尝试不会启动，但这次重试的次数仍会计入：那台机器的仓库里没有 ID 恰好是它的对象；启动前的检查发现新工作树和这个提交不一致（包括未提交或未跟踪的改动）；无法确认新工作树是干净的，例如索引里有被标记为隐藏的文件（稀疏检出排除了部分文件时就会这样），或检查没能完成。",
+    "这些检查是依次进行的。如果其他程序在检查期间或之后改动工作树（例如切换到另一个干净的提交），检查可能发现不了，运行时看到的内容就可能和这个提交不同。",
+    earlierWorktreeLine(earlier),
+  ];
+}
+
+function earlierWorktreeLine(earlier: WorkspaceView | undefined): string {
+  if (!earlier) return "上一次尝试的工作树（如果有）保持原样，这次重试不会改动或删除它。";
+  if (earlier.state === "cleaned") return "上一次尝试的工作树已经清理。";
+  if (earlier.state === "kept" && earlier.cleanupBlockers?.some(blocker => blocker !== "unverified")) {
+    return "上一次尝试的工作树里还有改动，它们留在原处，不会带到新的工作树。";
+  }
+  return "上一次尝试的工作树保持原样，按它自己的清理计划处理。";
+}
 
 /** The first lines of a text, at most `chars` characters and `lines` lines, and whether anything was left out. */
 export function boundedText(text: string, chars = RETRY_TEXT_PREVIEW_CHARS, lines = RETRY_TEXT_PREVIEW_LINES): { preview: string; truncated: boolean } {
@@ -230,9 +262,10 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   const model = action.modelSource === "sent"
     ? `模型：${action.model}，与上一次尝试指定的相同。`
     : `模型：${action.model}，是 ${machine} 上 ${runtime} 当前的默认模型。上一次尝试没有指定模型，这次会明确指定它，可能与上一次实际使用的模型不同。`;
-  const workspace = action.workspace === "shared"
-    ? "工作区：直接在这个项目的目录里工作（共享工作区）。上一次尝试在目录里留下的文件改动不会被撤销。"
-    : `工作区：新的工作树，基于提交 ${(action.base ?? "").slice(0, 12)}。`;
+  const base = action.workspace === "worktree" ? action.base ?? "" : undefined;
+  const workspace = base === undefined
+    ? ["工作区：直接在这个项目的目录里工作（共享工作区）。上一次尝试在目录里留下的文件改动不会被撤销。"]
+    : worktreeLines(base, input.earlier);
   // A version-2 action names the profile the new attempt runs under: the confirmation says what it means, and signing it is the
   // source consent for exactly that attempt (§8.8).
   const profiled = action.v === 2 ? retryProfileLines(action.profile, machine) : undefined;
@@ -242,7 +275,7 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
     `项目：${project}。这次批准的是 ${machine} 上以这个项目登记的目录，Bosun 不核对它是否还是上一次的同一个目录或检出。`,
     model,
     "运行时会自行解析模型名，并为每次尝试重新生成自己的指令。",
-    workspace,
+    ...workspace,
     profiled
       ? "权限：「需审批」。DSH 执行配置只在需审批下运行；这个线程当前的模式或目标机器的策略更严时，这次重试不会运行。"
       : `权限：最多「${MODE_LABEL[retry.mode]}」。这个线程当前的模式或目标机器的策略可能让它更严格，不会更宽。`,
@@ -252,6 +285,8 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
     "结果会在父线程可以接收时交给 agent，最多交一次；agent 也可以自己查询任务状态。",
   ];
   const warnings = [
+    ...(base !== undefined && (input.reason === "invalid_base" || input.reason === "not_a_repo")
+      ? ["上一次尝试在那台机器上无法使用这个 ID 或项目。"] : []),
     retry.turnsSince > 0 ? `上一次尝试结束后，父线程已经运行了 ${retry.turnsSince} 个回合。` : "上一次尝试结束后，父线程还没有运行新的回合。",
     ...(retry.duplicate !== undefined
       ? [`之后有一个标题或内容相同的子任务已经完成（“${retry.duplicate}”），这次重试可能是重复的。`] : []),
@@ -259,7 +294,7 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   const { preview, truncated } = boundedText(retry.text);
   return {
     title: profiled ? "用 DSH 执行配置重试这个子任务？" : "重试这个子任务？", lines, warnings,
-    ...(profiled && { statement: profiled.statement }), textLabel: "任务内容（与上一次完全相同，原样再发一次）", text: retry.text, preview, truncated,
+    ...(profiled && { statement: profiled.statement }), ...(base !== undefined && { base }), textLabel: "任务内容（与上一次完全相同，原样再发一次）", text: retry.text, preview, truncated,
     confirm: RETRY_LABEL, cancel: "取消",
   };
 }

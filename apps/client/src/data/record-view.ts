@@ -20,7 +20,7 @@ import { commandRow, compactionRow, errorRow, fileChangeRow, noticeRow, question
 import { subagentItem, subagentTag } from "./subagent";
 import type { RunLabel } from "./run-labels";
 import { namedByPrompt, threadDisplayTitle } from "./threadTitle";
-import { queuedText, subtaskReasonText } from "./subtask-copy";
+import { queuedText, subtaskReasonText, worktreeReasonText } from "./subtask-copy";
 import { taskResultDeliveries } from "./task-result-delivery";
 import { subtaskTitle } from "./subtask-title";
 import { contextFromTask, subtaskPlanReview } from "./subtask-records";
@@ -84,7 +84,8 @@ function subtaskBody(data: Record<string, unknown>, state: SubtaskState, queue: 
   if (awaitingSourceApproval(data)) return AWAITING_APPROVAL_TEXT;
   const reason = text(data.reason);
   const profiled = taskProfileOf(data) !== undefined ? profileTaskReasonText(reason) : undefined;
-  const known = profiled ?? subtaskReasonText(reason) ?? (breaker?.state === "open" && state === "failed" ? subtaskReasonText("start_breaker_open") : undefined);
+  const isolated = state === "not_started" && data.isolation === "worktree" ? worktreeReasonText(reason) : undefined;
+  const known = profiled ?? isolated ?? subtaskReasonText(reason) ?? (breaker?.state === "open" && state === "failed" ? subtaskReasonText("start_breaker_open") : undefined);
   // Only a reason code with words is printed: a code of any other shape (or free text from another writer) is hidden.
   return known ?? "";
 }

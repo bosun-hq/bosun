@@ -1336,7 +1336,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (!row || !control || control.disabled || row.attempt !== request.attempt || control.retry.digest !== request.digest ||
         control.retry.mode !== request.mode || selectedId() !== request.selection) return { kind: "changed" };
     const { action } = control.retry;
+    // The ended attempt's worktree, from its own thread.
+    const earlier = threads().find(thread => thread.id === row.childThreadId)?.workspace;
     return { kind: "ready", confirmation: retryConfirmation({
+      ...(earlier && { earlier }), ...(control.retry.reason !== undefined && { reason: control.retry.reason }),
       retry: control.retry, machine: machineName(machine(action.target), action.target),
       project: registeredProjects().find(project => project.machineId === action.target && project.id === action.project)?.name.trim() ||
         "未命名项目",
