@@ -102,6 +102,14 @@ export function contextFromInitialMessage(record: RecordBody | undefined, parent
   };
 }
 
+/**
+ * The card's text is what a replacement that ended before it was sent was to send (§8.8). It checks the card's retry and
+ * reassign offers, and is never shown as context the child received.
+ */
+export function neverSent(record: RecordBody): boolean {
+  return object(record.data.contextSent).unsent === true;
+}
+
 export function contextFromTask(record: RecordBody): SubtaskContext | undefined {
   const { text, refs, attachments, parentHistory } = object(record.data.contextSent);
   if (record.kind !== "task" || parentHistory !== false || typeof text !== "string" ||

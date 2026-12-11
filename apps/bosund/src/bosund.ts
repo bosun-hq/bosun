@@ -62,7 +62,7 @@ import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode, modeRank } from "./adapters/mode.ts";
 import { withinContextBudget } from "./session-context.ts";
 import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
-import { type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
+import { endedUnsent, offeredText, type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
 import { DirectQueueBudget, newThread, isDeviceId, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
@@ -4130,11 +4130,17 @@ export class Bosund {
     const row = limit.attempt ? tasks.journal.target(limit.attempt) : null;
     if (!row?.startClaim || !row.runtimeGen || row.childThread !== thread || row.run !== run) return;
     const id = { task: row.task, attempt: row.attempt };
-    // A child that asked for a secret is never carried (§8.8); no run is active at a pause, so none appears later.
-    const secret = this.opts.store.items(thread, "secret_request").length > 0;
     if (tasks.runtimeState({ id, childThread: thread, claim: row.startClaim, run, runtimeGen: row.runtimeGen },
-      { ...id, state: "paused", reason: "usage_limit",
-        limit: { ...limit, ...(secret && profilesEnforced() && { noCarry: "secret_request" as const }) } })) this.wakeTasks();
+      { ...id, state: "paused", reason: "usage_limit", limit: this.pausedLimit(thread, limit) })) this.wakeTasks();
+  }
+
+  /**
+   * The pause as its parent is told it. A child that asked for a secret is never carried (§8.8); no run is active at a
+   * pause, so none appears later.
+   */
+  private pausedLimit(thread: string, limit: LimitState): LimitState {
+    if (!profilesEnforced() || !this.opts.store.items(thread, "secret_request").length) return limit;
+    return { ...limit, noCarry: "secret_request" };
   }
 
   private observeChildRun(thread: string, run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void {
@@ -4247,7 +4253,8 @@ export class Bosund {
     } else if (outcome.failure?.class === "usage_limit") {
       const item = this.opts.store.item(thread, LIMIT_ITEM);
       if (item?.status === "waiting" && item.run === run) {
-        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit", limit: parseLimitRecord(item).data });
+        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit",
+          limit: this.pausedLimit(thread, parseLimitRecord(item).data) });
       }
     } else {
       runtime?.discardTaskFollowUps();
@@ -4761,12 +4768,17 @@ export class Bosund {
       } : outcome?.result !== undefined && { result: { summary: outcome.result } }),
       ...(outcome?.failure && { failure: outcome.failure }),
     } };
-    if (row.sentText !== undefined) {
+    // A replacement that ended before it was sent has nothing sent. The text it was to send stays on its card, marked as
+    // never sent: a reader checks the offers against it, and says its context never arrived.
+    const unsent = row.sentText === undefined && endedUnsent(row);
+    const text = offeredText(row);
+    if (text !== undefined) {
       const withContext = { ...card, data: { ...card.data, contextSent: {
-        text: row.sentText,
+        text,
         refs: original.refs.map(ref => ref.ref),
         attachments: original.attachments.map(attachment => attachment.id),
         parentHistory: false,
+        ...(unsent && { unsent: true }),
       } } };
       // A reader checks the retry action against the exact text sent, so the action needs the context beside it.
       // The reassign action binds that text too.

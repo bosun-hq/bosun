@@ -246,6 +246,8 @@ export interface CarriedSelection {
   run: string;
   fromAttempt: string;
   excerpt: string;
+  /** The task message of this claim: a receipt found after a restart is recorded from it. */
+  message: UserInput;
   /** The block handed to the runtime; empty when nothing fits its budget. */
   delivered: string;
   entries: number;

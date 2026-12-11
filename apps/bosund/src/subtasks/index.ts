@@ -22,6 +22,7 @@ import type { BosunMode, CommandResult, UserInput } from "../adapters/types.ts";
 import { taskResultDepth, validateTaskResult } from "./result-schema.ts";
 import { admitTarget, exactStartTarget, modeAtMost, modelPublished, resolveAction, RETRYABLE_STATES, RetryInvariantError, rowAction,
   strictestMode, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
+import { endedUnsent, offeredText } from "./user-retry.ts";
 import {
   type ActiveState,
   type AttemptId,
@@ -48,7 +49,7 @@ import {
 import { PROFILE_APPROVAL_WAIT, receivedSpawn, targetProfileConsent, withoutProfiles } from "./profile-children.ts";
 
 export { SubtaskJournal } from "./journal.ts";
-export { RetryInvariantError, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
+export { endedUnsent, offeredText, RetryInvariantError, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
 export type { AttemptId, ChildAnswer, ChildLaunch, ChildRun, Effect, ParentAttempt, PeerMessage, ProfileAuthorization, ResultClaim, Spawn, TaskAck } from "./journal.ts";
 export { profileSpawnDigest } from "./journal.ts";
 
@@ -914,6 +915,8 @@ export class Subtasks {
       if (this.journal.reassignIntent(row.attempt)) this.outbound?.received?.(row);
       this.writeParent(row);
       if (row.current && row.orchestrationVersion === 1) this.emitOutcome(row);
+      // The proof that ends a retirement changes what the current attempt's card offers.
+      else if (!row.current) this.republishCurrent(row.task);
       this.recheckDependencies();
       this.advanceQueue();
       return true;
@@ -1648,7 +1651,7 @@ export class Subtasks {
     // The stored form is JSON, so the admitted spawn is built in that form.
     const spawn: Spawn = JSON.parse(JSON.stringify({
       ...input, model: action.model, mode, task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun,
-      target: old.target, text: old.sentText!, refs: [], attachments: [], childKey, notAfter: this.now() + MAX_AGE,
+      target: old.target, text: offeredText(old)!, refs: [], attachments: [], childKey, notAfter: this.now() + MAX_AGE,
       orchestrationVersion: 1, ...(action.v === 2 && { profile: action.profile }),
       ...(action.workspace === "worktree" && { exactStart: true }),
     }));
@@ -1752,7 +1755,8 @@ export class Subtasks {
     const paused = old.state === "paused" && !givenUp;
     // Its machine is gone, so it is not retried where it was.
     if (givenUp && !to) return { reason: "unknown_target" };
-    if (!to || !paused && !(givenUp && old.state === "failed") || carry && !paused) return { reason: "closed" };
+    // A replacement that never left is moved like a given-up attempt that failed: it has nothing to stop or to carry.
+    if (!to || !paused && !(givenUp && old.state === "failed") && !endedUnsent(old) || carry && !paused) return { reason: "closed" };
     if (paused && old.outcome?.limit?.dispatch) return { reason: "dispatch_unknown" };
     if (carry && old.outcome?.limit?.noCarry) return { reason: "carry_secret" };
     if (carry && carry.excerpt === undefined && to.target !== old.target) return { reason: "bind_mismatch" };
@@ -1802,7 +1806,7 @@ export class Subtasks {
     // Built only from the listed sources: nothing is spread from the paused attempt's input.
     const spawn: Spawn = JSON.parse(JSON.stringify({
       task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun, target: action.target,
-      project: action.project, runtime: action.runtime, model: action.model, mode, workspace: "shared", text: old.sentText!,
+      project: action.project, runtime: action.runtime, model: action.model, mode, workspace: "shared", text: offeredText(old)!,
       ...(action.returns !== null && { returns: plan.input.returns }), refs: [], attachments: [], childKey,
       notAfter: this.now() + MAX_AGE, orchestrationVersion: 1, ...(action.v === 2 && { profile: action.profile }),
     }));
@@ -1866,8 +1870,8 @@ export class Subtasks {
     const { spawn, commandId } = prepared;
     this.journal.spendUserRetry(spawn.task, TASK_USER_RETRY_LIMIT);
     const old = this.journal.parent(prepared.old.attempt)!;
-    // A given-up attempt is already terminal, and nothing is sent to its removed machine.
-    if (!old.abandoned) this.cancelParent(old, "reassigned");
+    // A given-up attempt and a replacement that never left are already terminal: nothing is cancelled or sent.
+    if (!old.abandoned && !isTerminal(old.state)) this.cancelParent(old, "reassigned");
     old.current = false;
     this.journal.putParent(old);
     prepared.withdraw?.();
@@ -1933,7 +1937,7 @@ export class Subtasks {
     if (!host || !live || !plan || live.attempt !== row.attempt || live.orchestrationVersion !== 1 || !this.profiles ||
         !host.pauseActions?.()) return;
     const paused = live.state === "paused" && !live.abandoned;
-    if (!paused && !(live.abandoned && live.state === "failed")) return;
+    if (!paused && !(live.abandoned && live.state === "failed") && !(endedUnsent(live) && attemptEnded(live))) return;
     if (this.taskRetirementPending(live.task) || live.outcome?.limit?.dispatch || live.breaker?.state === "open") return;
     const used = this.journal.userRetriesUsed(live.task);
     if (used >= TASK_USER_RETRY_LIMIT) return;
@@ -2606,7 +2610,7 @@ export class Subtasks {
         row.firstTurnRun = first.run;
         this.journal.putIncoming(row.attempt);
         this.journal.claimIncoming(row.attempt, { claim: start.claim, run: first.run, fromAttempt, excerpt,
-          ...selectCarried(text, first.fits) });
+          message: start.input, ...selectCarried(text, first.fits) });
         this.journal.runtimeSubmissions.insert({ run: first.run, thread: start.childThread, attempt: row.attempt,
           purpose: "first_turn", runtime: row.spawn.runtime, boot: first.boot, createdAt: this.now() });
       }

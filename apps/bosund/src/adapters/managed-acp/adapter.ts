@@ -15,7 +15,7 @@ import {
 } from "../types.ts";
 import { approvalCommand, approvalPath } from "../approval-display.ts";
 import { elicitationTiers, MESSAGE_CONTENT, logName, tier } from "../acp/acp.ts";
-import { promptError, stopOutcome } from "../acp/outcome.ts";
+import { promptError, rejectedBeforeExecution, stopOutcome } from "../acp/outcome.ts";
 import { AcpRpcError, object, type Peer, type RpcId } from "../acp/peer.ts";
 import { AcpPermissions } from "../acp/permission.ts";
 import { commandOutput } from "../codex/records.ts";
@@ -544,8 +544,9 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       if (await ack.promise) return { ok: true, done };
       // The prompt was written but the runtime never showed it arrived: delivery is unknown, never replayed.
       if (this.run === run) await this.close();
-      await done;
-      return { ok: false, code: "runtime_error", failure: this.text.UNCONFIRMED };
+      const { failure } = await done;
+      // Refused before execution: the runtime's own answer says why, not that delivery is in doubt.
+      return { ok: false, code: "runtime_error", failure: evidence?.rejected && failure ? failure : this.text.UNCONFIRMED };
     } finally {
       clearTimeout(timer);
     }
@@ -591,10 +592,15 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       const counted = tokens(result.usage);
       if (counted) run.tokens = counted;
     } catch (error) {
-      // An error answering the prompt follows submission: the runtime received the message.
+      // An error answering the prompt follows submission: the runtime received the message. A carried first turn
+      // (§8.1) is the exception, when nothing receipted it and the answer proves it was rejected before execution:
+      // saying it was delivered would claim context the model never read.
       if (error instanceof AcpRpcError) {
         native = run.evidence && true;
-        this.confirm(run);
+        const { submission, requireNativeReceipt, resumes } = run.input;
+        if (run.accepted && run.evidence && submission && requireNativeReceipt && !resumes &&
+            (this.dialect.authenticationRequired(error) || rejectedBeforeExecution(error))) run.evidence.rejected = true;
+        else this.confirm(run);
       }
       const mapped = promptError(this.dialect.outcomes, error, { unconfirmed: false });
       status = run.interrupted ? "interrupted" : "failed";

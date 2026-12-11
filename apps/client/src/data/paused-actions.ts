@@ -11,15 +11,18 @@ import {
 import { MODE_LABEL } from "./permissions";
 import type { Project } from "./projects";
 import { isSubtaskRuntime, runtimeNames, SUBTASK_PROFILE_RUNTIME } from "./runtime-registry";
-import { contextFromTask } from "./subtask-records";
+import { contextFromTask, neverSent } from "./subtask-records";
 import { taskRetryFailure, taskRetryMessage, type TaskRetryFailureKind } from "./subtask-retry";
 import type { Machine, SubtaskState } from "./types";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-/** A card's validated `reassign`, with the text the new attempt is sent. */
-export type SubtaskReassign = TaskReassign & { text: string };
+/**
+ * A card's validated `reassign`, with the text the new attempt is sent. `unsent`: the card is a replacement that ended
+ * before it was sent, so nothing of it ran and there is nothing to stop or to carry.
+ */
+export type SubtaskReassign = TaskReassign & { text: string; unsent?: true };
 
 /** What the parent's verified card says about the actions on its current attempt. */
 export type SubtaskPausedFields = {
@@ -31,6 +34,8 @@ export type SubtaskPausedFields = {
   dispatchUnknown?: true;
   /** The attempt ended without a proven delivery of its carried first turn. */
   deliveryUnconfirmed?: true;
+  /** A replacement that ended before it was sent: nothing of it, context included, ever reached a runtime. */
+  neverSent?: true;
 };
 
 function read<T>(value: unknown, parse: (value: unknown) => T): T | undefined {
@@ -50,10 +55,11 @@ function reassignOf(body: RecordBody, parent: string): SubtaskReassign | undefin
   const target = object(data.target);
   const { action } = offer;
   const isolation = data.isolation === undefined ? "shared" : data.isolation;
+  const unsent = neverSent(body) && (data.state === "cancelled" || data.state === "not_started");
   if (action.thread !== parent || action.task !== data.task || action.from !== data.attempt || action.target !== target.machine ||
       action.runtime !== target.runtime || action.project !== target.project || action.workspace !== isolation ||
-      commandDigest(context.text) !== action.text || data.state !== "paused" && data.state !== "failed") return;
-  return { ...offer, text: context.text };
+      commandDigest(context.text) !== action.text || data.state !== "paused" && data.state !== "failed" && !unsent) return;
+  return { ...offer, text: context.text, ...(unsent && { unsent: true as const }) };
 }
 
 export function pausedFieldsOf(body: RecordBody, parent: string): SubtaskPausedFields {
@@ -66,6 +72,7 @@ export function pausedFieldsOf(body: RecordBody, parent: string): SubtaskPausedF
     ...(reassign && { reassign }), ...(retirement && { retirement }), ...(giveUp && { giveUp }), ...(abandoned && { abandoned }),
     ...(body.data.state === "paused" && object(body.data.limit).dispatch !== undefined && { dispatchUnknown: true as const }),
     ...(body.data.reason === "delivery_unconfirmed" && { deliveryUnconfirmed: true as const }),
+    ...(neverSent(body) && (body.data.state === "cancelled" || body.data.state === "not_started") && { neverSent: true as const }),
   };
 }
 
@@ -134,6 +141,7 @@ export const CARRY_LABEL = "带上子会话摘要和已改文件清单";
 export const CARRY_NOTE = "文件内容不会复制。";
 export const CARRY_SECRET = "该子会话处理过密钥，不能带上下文";
 export const CARRY_UNSUPPORTED = "该机器不支持带上下文";
+export const CARRY_NOT_SENT = "这次尝试没有发出，没有可带的上下文";
 export const VIEW_EXCERPT = "查看摘要";
 export const PREVIEW_RETRY_LABEL = "重试";
 export const SCROLL_TO_END = "看到摘要末尾后才能确认。";
@@ -141,6 +149,7 @@ export const SCROLL_TO_END = "看到摘要末尾后才能确认。";
 /** Why the carry toggle is disabled for a destination, or undefined when it can be turned on. */
 export function carryBlocked(offer: SubtaskReassign, machines: readonly Machine[], row: ReassignRow): string | undefined {
   if (offer.noCarry) return CARRY_SECRET;
+  if (offer.unsent) return CARRY_NOT_SENT;
   const supports = (id: string) => machines.find(machine => machine.id === id)?.pauseActions === true;
   return supports(offer.action.target) && supports(row.to.target) ? undefined : CARRY_UNSUPPORTED;
 }
@@ -185,8 +194,11 @@ export function reassignConfirmation(input: {
       ACCOUNT_NOTE + "。",
       `将用掉 1 次重试（已用 ${offer.used}/${offer.limit}）。`,
       ...(carry ? ["会带上子会话摘要和已改文件清单。", ...carryStatements(offer, row)] : ["不带上下文。"]),
-      "原尝试会被停止。如果它在停止前已完成，新尝试仍会运行，这次重试不退还。",
-      "原机器确认停止之前，新尝试不会开始。如果原机器再也无法回来，需要先把它从账号移除，再放弃原尝试。",
+      // An attempt that never left has nothing to stop.
+      ...(offer.unsent ? [] : [
+        "原尝试会被停止。如果它在停止前已完成，新尝试仍会运行，这次重试不退还。",
+        "原机器确认停止之前，新尝试不会开始。如果原机器再也无法回来，需要先把它从账号移除，再放弃原尝试。",
+      ]),
       ...(queuedFollowUps ? [`排队给原尝试的 ${queuedFollowUps} 条跟进不会带过去。`] : []),
       ...(input.deliveryUnconfirmed ? [MAY_HAVE_RUN] : []),
     ],
@@ -304,15 +316,17 @@ export function deliveryText(input: {
   carried: boolean;
   state: SubtaskState;
   deliveryUnconfirmed?: boolean | undefined;
+  /** The attempt ended before it was sent, whatever its state says. */
+  neverSent?: boolean | undefined;
 }): string | undefined {
-  const { notice, carried, state, deliveryUnconfirmed } = input;
+  const { notice, carried, state, deliveryUnconfirmed, neverSent } = input;
   if (notice) {
     return notice.delivered ? `上下文已送入（${notice.entries - notice.dropped} 段，略去 ${notice.dropped} 段）`
       : "上下文未送入：超出该运行时的预算";
   }
   if (deliveryUnconfirmed) return "上下文是否送达无法确认；这次尝试可能已经执行过一部分。不会自动重发。";
   if (!carried) return;
-  return state === "not_started" ? "上下文未送入" : "上下文：待确认";
+  return state === "not_started" || neverSent ? "上下文未送入" : "上下文：待确认";
 }
 
 // --- a paused top-level thread -----------------------------------------------------------------------------------

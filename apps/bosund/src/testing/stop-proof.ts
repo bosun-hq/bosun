@@ -160,6 +160,9 @@ export interface PausedChild {
   child: ChildRuntime;
   target: { bosund: Bosund; store: DaemonStore; identity: MachineIdentity };
   parent: { bosund: Bosund; store: DaemonStore };
+  /** Takes the child's machine offline, and brings it back on the same database. */
+  stopTarget(): Promise<void>;
+  startTargetAgain(): Promise<void>;
   /** Stops the parent machine's daemon, and starts it again on the same database. */
   stopParent(): Promise<void>;
   startParent(): Promise<void>;
@@ -205,11 +208,19 @@ export interface PausedChildOptions {
   pauseActions?: boolean;
   /** What the parent machine's runtime does with a start; the default fake accepts it. */
   parentStart?: (input: StartRunInput) => StartRunResult | Promise<StartRunResult> | undefined;
+  /** What the parent machine's native history answers about one message of a thread (§8.1 late receipts). */
+  parentConfirms?: (item: string) => boolean;
+  /** Each runtime the parent machine opens, with the sink it records through. */
+  parentOpened?: (config: AdapterConfig) => void;
+  /** The child's machine also publishes a second runtime, for a carry that stays on it. */
+  secondTargetRuntime?: true;
+  /** Every frame the relay receives and sends. */
+  observeFrame?: (direction: "received" | "sent", text: string) => void;
 }
 
 export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
   const { withAnchor = false, runtime = "codex", openAdapter } = options;
-  const fx = await fixture({ signedRelay: true });
+  const fx = await fixture({ signedRelay: true, ...(options.observeFrame && { observeFrame: options.observeFrame }) });
   const clock = new Clock();
   const child = new ChildRuntime(clock);
   child.runtime = runtime;
@@ -227,8 +238,10 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       targets: () => [{
         device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
         projects: [{ id: fx.project.id, name: "fixture" }],
-        runtimes: [{ id: runtime, loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false }],
-        policy: "accept", ...(options.pauseActions && { pauseActions: true as const, defaultModels: { [runtime]: "test-model" } }),
+        runtimes: [{ id: runtime, loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false },
+          ...(options.secondTargetRuntime ? [{ id: "claude", loggedIn: true, models: ["test-model"], limited: false }] : [])],
+        policy: "accept", ...(options.pauseActions && { pauseActions: true as const,
+          defaultModels: { [runtime]: "test-model", ...(options.secondTargetRuntime && { claude: "test-model" }) } }),
       }, ...(options.pauseActions ? [{
         device: fx.machine.device, name: "parent", online: true, lastSeen: 1, taskOrchestrationV1: true as const,
         pauseActions: true as const, projects: [{ id: fx.project.id, name: "fixture" }],
@@ -240,10 +253,12 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
     },
     openAdapter: async (_info, config) => {
       binding ??= config.taskMcp;
+      options.parentOpened?.(config);
       const adapter = await FakeRuntimeAdapter.open(config);
       const start = adapter.startRun.bind(adapter);
       return Object.assign(adapter, {
         route: { provider: "claude", model: null, mode: "full_access" as const },
+        ...(options.parentConfirms && { confirmsMessage: async (item: string) => options.parentConfirms!(item) }),
         startRun: async (input: StartRunInput) => {
           parentStarts.push(input);
           return options.parentStart?.(input) ?? start(input);
@@ -314,6 +329,11 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       await until(() => parent.bosund.subtasks.journal.parent(attempt)?.state === state, 3000, "parent has the terminal ack");
     },
     stopped: () => until(() => !journal().stopRequested(attempt) && journal().openSubmissions(attempt).length === 0, 3000, "stop complete"),
+    stopTarget: async () => {
+      await target.bosund.stop();
+      target.store.close();
+    },
+    startTargetAgain: async () => { target = await startTarget(); },
     stopParent: async () => {
       await parent.bosund.stop();
       parent.store.close();

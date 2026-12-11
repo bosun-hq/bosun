@@ -471,6 +471,7 @@ export class ThreadRuntime {
     const carried = this.deps.carried?.pending();
     const accepted = carried && store.item(this.thread, `itm:${carried.claim}`);
     if (accepted) this.acceptFirstTurn(accepted);
+    else if (carried) await this.recoverFirstReceipt(carried);
     const live = store.items(this.thread, "run").filter((r) => LIVE_RUN.has(r.status) && r.item !== this.limit.handoffRun);
     for (const run of live) {
       this.writer.write({ ...run, ts: now(), status: "cancelled", data: { ...run.data, endedAt: now(), reason: "server_restarted" } });
@@ -758,7 +759,7 @@ export class ThreadRuntime {
     }
   }
 
-  private firstTurnNotice(selection: Omit<CarriedSelection, "claim">, attempt: string): RecordBody {
+  private firstTurnNotice(selection: Omit<CarriedSelection, "claim" | "message">, attempt: string): RecordBody {
     const { run, fromAttempt, excerpt, bytes, entries, dropped, delivered } = selection;
     return {
       item: `ntc_task_handoff_${attempt}`, kind: "notice", run, ts: this.deps.now(), status: "completed",
@@ -788,10 +789,14 @@ export class ThreadRuntime {
     const carried = this.deps.carried?.pending();
     if (!carried || body.item !== `itm:${carried.claim}` || body.run !== carried.run) return false;
     const { submissions } = this.deps.store;
+    // A start already judged unknown reports no run for this turn: the receipt publishes, and the row stays open until
+    // the receiving process is proven gone, which is what ends the attempt.
+    const lost = submissions.get(carried.run)?.delivery === "unknown";
     this.writer.atomic(() => {
       this.writer.write(body);
       this.writer.write(this.firstTurnNotice(carried, carried.attempt));
       this.deps.carried!.accept(carried.attempt);
+      if (lost) return;
       submissions.markDelivery(carried.run, "accepted", carried.run);
       submissions.close(carried.run, this.deps.now());
     });
@@ -802,8 +807,13 @@ export class ThreadRuntime {
   private reconcileFirstTurn(row: Submission, evidence: SettledEvidence | null): void {
     const { submissions } = this.deps.store;
     const carried = this.deps.carried?.pending();
-    // Already accepted, or recorded under another claim: nothing depends on the row.
     if (!carried || carried.run !== row.run) {
+      // Accepted only after the start was judged unknown: the attempt still ends on the proven exit.
+      if (row.delivery === "unknown" && row.attempt && row.closedAt === null) {
+        if (evidence) this.deps.carried!.unconfirmed(row.attempt, row.run);
+        return;
+      }
+      // Already accepted, or recorded under another claim: nothing depends on the row.
       if (row.closedAt === null) submissions.close(row.run, this.deps.now());
       return;
     }
@@ -817,6 +827,23 @@ export class ThreadRuntime {
     submissions.markDelivery(row.run, "unknown");
     // Only once the receiving process is proven gone does the attempt end unconfirmed.
     if (evidence) this.deps.carried!.unconfirmed(carried.attempt, row.run);
+  }
+
+  /** Native history that names the turn is its receipt. Unavailable history proves nothing. */
+  private async acceptFromHistory(adapter: RuntimeAdapter, input: UserInput, run: string): Promise<void> {
+    if (adapter.isClosed || !await adapter.confirmsMessage?.(input.item).catch(() => false)) return;
+    this.acceptFirstTurn({ item: input.item, kind: "user_message", run, ts: this.deps.now(), status: "completed",
+      data: { text: input.text, from: input.from, origin: input.origin, delivery: "new", attachments: input.attachments ?? [],
+        refs: input.refs ?? [] } });
+  }
+
+  /** After a restart, a claim of unknown delivery is looked up in native history once. */
+  private async recoverFirstReceipt(carried: CarriedSelection): Promise<void> {
+    if (this.deps.store.submissions.get(carried.run)?.delivery !== "unknown") return;
+    try {
+      await this.acceptFromHistory(await this.ensureAdapter(), carried.message, carried.run);
+    } catch { /* A runtime that cannot be opened leaves delivery unconfirmed. */ }
+    await this.closeAdapter().catch(() => {});
   }
 
   /** What the start answered for a carried first turn. Delivery decides, never the run's outcome. */
@@ -859,11 +886,7 @@ export class ThreadRuntime {
     const { submissions } = this.deps.store;
     this.writer.atomic(() => submissions.markDelivery(run, "unknown"));
     // Native history correlated to this exact submission supersedes the delivery statement, not the attempt.
-    if (!adapter.isClosed && await adapter.confirmsMessage?.(input.item).catch(() => false)) {
-      this.acceptFirstTurn({ item: input.item, kind: "user_message", run, ts: this.deps.now(), status: "completed",
-        data: { text: input.text, from: input.from, origin: input.origin, delivery: "new", attachments: input.attachments ?? [],
-          refs: input.refs ?? [] } });
-    }
+    await this.acceptFromHistory(adapter, input, run);
     await this.haltStopped();
     await turn.done();
     return { unconfirmed: true };

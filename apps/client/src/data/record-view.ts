@@ -23,7 +23,7 @@ import { namedByPrompt, threadDisplayTitle } from "./threadTitle";
 import { queuedText, subtaskReasonText, worktreeReasonText } from "./subtask-copy";
 import { taskResultDeliveries } from "./task-result-delivery";
 import { subtaskTitle } from "./subtask-title";
-import { contextFromTask, subtaskPlanReview } from "./subtask-records";
+import { contextFromTask, neverSent, subtaskPlanReview } from "./subtask-records";
 import { retryContextOf, subtaskRetryOf } from "./subtask-retry";
 import { pausedFieldsOf } from "./paused-actions";
 import { MODE_LABEL } from "./permissions";
@@ -129,7 +129,7 @@ export function taskItem(body: RecordBody): SubtaskItem {
     ...(queue && { queue }),
     ...(breaker && { breaker }),
     ...(childThreadId && { childThreadId }),
-    ...(contextFromTask(body) && { contextAvailable: true }),
+    ...(contextFromTask(body) && !neverSent(body) && { contextAvailable: true }),
     ...(diffAttempt && { diffAttempt }),
     title: subtaskTitle({ title: data.title, instruction: object(data.contextSent).text, task, attempt }), state,
     body: subtaskBody(data, state, queue, breaker),

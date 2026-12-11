@@ -270,7 +270,7 @@ export function createPausedStore(deps: Deps) {
     return deliveryText({
       notice: card.childThreadId ? notices()[`${card.childThreadId}|${card.attempt}`] : undefined,
       carried: !!card.task && !!card.supersedes && carried().has(carriedKey(parent, card.task, card.supersedes)),
-      state: card.state, deliveryUnconfirmed: card.paused?.deliveryUnconfirmed,
+      state: card.state, deliveryUnconfirmed: card.paused?.deliveryUnconfirmed, neverSent: card.paused?.neverSent,
     });
   };
 
