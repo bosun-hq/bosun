@@ -788,10 +788,14 @@ export class ThreadRuntime {
     const carried = this.deps.carried?.pending();
     if (!carried || body.item !== `itm:${carried.claim}` || body.run !== carried.run) return false;
     const { submissions } = this.deps.store;
+    // A start already judged unknown reports no run for this turn: the receipt publishes, and the row stays open until
+    // the receiving process is proven gone, which is what ends the attempt.
+    const lost = submissions.get(carried.run)?.delivery === "unknown";
     this.writer.atomic(() => {
       this.writer.write(body);
       this.writer.write(this.firstTurnNotice(carried, carried.attempt));
       this.deps.carried!.accept(carried.attempt);
+      if (lost) return;
       submissions.markDelivery(carried.run, "accepted", carried.run);
       submissions.close(carried.run, this.deps.now());
     });
@@ -802,8 +806,13 @@ export class ThreadRuntime {
   private reconcileFirstTurn(row: Submission, evidence: SettledEvidence | null): void {
     const { submissions } = this.deps.store;
     const carried = this.deps.carried?.pending();
-    // Already accepted, or recorded under another claim: nothing depends on the row.
     if (!carried || carried.run !== row.run) {
+      // Accepted only after the start was judged unknown: the attempt still ends on the proven exit.
+      if (row.delivery === "unknown" && row.attempt && row.closedAt === null) {
+        if (evidence) this.deps.carried!.unconfirmed(row.attempt, row.run);
+        return;
+      }
+      // Already accepted, or recorded under another claim: nothing depends on the row.
       if (row.closedAt === null) submissions.close(row.run, this.deps.now());
       return;
     }

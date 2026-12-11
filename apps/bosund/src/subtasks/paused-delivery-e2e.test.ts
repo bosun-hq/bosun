@@ -143,6 +143,61 @@ test("a receipt recorded after the attempt ended unconfirmed publishes once and 
   expect(carriedStarts()).toHaveLength(1);
 });
 
+test("a receipt recorded while the process may still live publishes, and the attempt still ends unconfirmed", async () => {
+  let record: ((body: RecordBody) => void) | undefined;
+  await carried({ parentStart: lostReply, parentOpened: config => { record = config.sink.record; } });
+  await submitted();
+  await until(() => submissions()[0]?.delivery === "unknown", 5000, "unknown");
+  record!(receipt(carriedStarts()[0]!));
+  expect(notices()).toHaveLength(1);
+  // Nothing proves the process gone yet.
+  t.clock.period();
+  await Bun.sleep(100);
+  expect(target()?.state).toBe("accepted");
+  t.child.boot = "boot-2";
+  await unconfirmed();
+  expect(target()).toMatchObject({ state: "failed", outcome: { reason: "delivery_unconfirmed" } });
+  expect(notices()).toHaveLength(1);
+});
+
+test("native history that names the lost turn publishes at once, and the attempt still ends", async () => {
+  const known = new Set<string>();
+  await carried({
+    parentStart: input => {
+      const result = lostReply(input);
+      if (result) known.add(input.message.item);
+      return result;
+    },
+    parentConfirms: item => known.has(item),
+  });
+  await submitted();
+  await until(() => notice() !== null, 5000, "notice from history");
+  expect(t.parent.store.item(child(), carriedStarts()[0]!.message.item)).toMatchObject({ status: "completed" });
+  t.child.boot = "boot-2";
+  await unconfirmed();
+  expect(target()).toMatchObject({ state: "failed", outcome: { reason: "delivery_unconfirmed" } });
+  expect(notices()).toHaveLength(1);
+  expect(submissions()[0]!.closed_at).not.toBeNull();
+  await until(() => !presentFences(t.parent.store.log.db).some(fence => fence.name === "subtask_reassign"), 8000, "released");
+});
+
+test("a cancel of an attempt whose lost turn history confirms still completes", async () => {
+  const known = new Set<string>();
+  await carried({
+    parentStart: input => {
+      const result = lostReply(input);
+      if (result) known.add(input.message.item);
+      return result;
+    },
+    parentConfirms: item => known.has(item),
+  });
+  await until(() => notice() !== null, 8000, "notice from history");
+  expect(await t.fx.client.call({ op: "task_cancel", thread: t.thread, task: t.task, attempt: replacement(), origin: "user" }))
+    .toMatchObject({ outcome: "accepted" });
+  t.child.boot = "boot-2";
+  await until(() => { t.clock.period(); return row()?.state === "cancelled"; }, 10_000, "cancel settled");
+});
+
 test("after a restart, an acceptance record without its notice is completed from the stored claim", async () => {
   const call = held(true);
   const excerpt = await carried({ parentStart: call.start });
