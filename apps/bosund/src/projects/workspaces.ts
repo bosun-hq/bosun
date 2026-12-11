@@ -10,7 +10,7 @@ import type { ProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
-import { attachmentOf, attachmentsOf, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
+import { attachmentOf, attachmentsOf, countAttached, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
 import { ContinuationPins } from "./continuation-pins.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
 import { chainContains, directoryIdentityAt, type AncestorChain } from "./linked-identity.ts";
@@ -80,6 +80,11 @@ type WorkspaceOptions = {
   log?: (message: string) => void;
   /** The writer's threads that have a working directory of their own, for activity inside a worktree. */
   threadRoots?: () => Iterable<{ thread: string; cwd: string; recovered: boolean }>;
+};
+
+/** A provisioned, not cleaned workspace, as attach admission and the listing see it. */
+export type ManagedTarget = {
+  id: string; path: string; checkout: string; baseCommit: string; bytes?: number; task: boolean; pinned: boolean;
 };
 
 /** The places that take a bound thread's directory (§5.11); each is audited in root-consumers.test.ts. */
@@ -675,15 +680,54 @@ export class Workspaces {
    */
   recordAttachment(attachment: Attachment): void {
     this.options.store.durable(() => {
-      // A continuation that may be running inside the target, or whose directory is not fully known, comes first.
-      if (this.livePins().some(pin => !pin.complete || chainContains(pin.ancestors, attachment.root))) fail("busy");
-      if (attachment.source === "managed") {
-        const row = this.get(attachment.target);
-        if (!row?.gitDir) fail("not_found");
-        if (row.removal || row.cleaned || this.removing.has(row.id)) fail("busy");
-      }
+      if (attachment.source === "managed" && !this.get(attachment.target)?.gitDir) fail("not_found");
+      const path = attachment.source === "managed" ? this.get(attachment.target)!.path : String(attachment.data.path ?? "");
+      if (this.attachBusy(attachment.source, attachment.target, path, attachment.root)) fail("busy");
+      if (this.attachFull(attachment.root)) fail("workspace_ineligible");
       insertAttachment(this.options.store.log.db, attachment);
     });
+  }
+
+  /**
+   * The local, changeable reasons a target is busy: a removal recorded or running, a pull request checkout, or a
+   * continuation that may be running inside it or whose directory is not fully known.
+   */
+  attachBusy(source: "managed" | "linked", target: string, path: string, root: DirectoryIdentity | undefined): boolean {
+    if (source === "managed") {
+      const row = this.get(target);
+      if (!row?.gitDir || row.removal || row.cleaned || this.removing.has(row.id)) return true;
+    }
+    return this.checkoutLocked(path) ||
+      this.livePins().some(pin => !pin.complete || !!root && chainContains(pin.ancestors, root));
+  }
+
+  /** Whether the directory already has as many attached threads as it can take, counted by identity. */
+  attachFull(root: DirectoryIdentity): boolean {
+    return countAttached(this.options.store.log.db, root, ["prepared", "attached"]) >= MAX_WORKSPACE_ATTACHMENTS;
+  }
+
+  managedTargets(project: string): ManagedTarget[] {
+    return this.ids().flatMap(id => {
+      const row = this.get(id);
+      if (!row?.gitDir || row.cleaned || row.project !== project) return [];
+      return [{ id: row.id, path: row.path, checkout: row.checkout, baseCommit: row.baseCommit, pinned: row.pinned,
+        ...(row.bytes !== undefined && { bytes: row.bytes }), task: row.orchestrationVersion === 1 }];
+    });
+  }
+
+  get worktreesRoot(): string { return this.root; }
+
+  /** The writer's key for user-made worktree ids; a new device, or a lost row, starts a new one. */
+  linkKey(): Uint8Array {
+    const db = this.options.store.log.db;
+    const saved = db.query<{ device: string; generation: number; key: Uint8Array }, []>(
+      "SELECT device, generation, key FROM workspace_link_key WHERE id = 1",
+    ).get();
+    if (saved?.device === this.options.owner && saved.key.length === 32) return saved.key;
+    const key = crypto.getRandomValues(new Uint8Array(32));
+    this.options.store.durable(() => db.run("INSERT OR REPLACE INTO workspace_link_key VALUES (1, ?, ?, ?)",
+      [this.options.owner, (saved?.generation ?? 0) + 1, key]));
+    return key;
   }
 
   /** An attached workspace takes no part in cleanup: it is published kept, and an explicit action is refused. */

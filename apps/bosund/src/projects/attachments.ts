@@ -29,6 +29,13 @@ export function attachmentsOf(db: Database, target: string): { thread: string; s
   ).all(target);
 }
 
+/** The rows whose attached directory has this identity, whatever project or path names it. */
+export function countAttached(db: Database, root: DirectoryIdentity, states: readonly AttachmentState[]): number {
+  return db.query<{ state: AttachmentState }, [string, string, string]>(
+    "SELECT state FROM workspace_attachments WHERE root_dev = ? AND root_ino = ? AND root_birth = ?",
+  ).all(root.device, root.inode, root.birthtimeNs).filter(row => states.includes(row.state)).length;
+}
+
 /** The row that binds `thread` to a worktree it does not own. */
 export function attachmentOf(db: Database, thread: string): Attachment | undefined {
   const row = db.query<Omit<Attachment, "data" | "root"> & { data: string; root_dev: string; root_ino: string; root_birth: string }, [string]>(

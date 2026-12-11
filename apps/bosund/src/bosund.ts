@@ -69,11 +69,12 @@ import {
   MAX_RUNTIME_BILLING_TTL_MS, parseRuntimeBillingSet, RUNTIME_BILLING_SET,
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
-  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
+  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand, parseProjectWorkspacesCommand,
 } from "@bosun/protocol";
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
 import { ProjectFileError } from "./files/index.ts";
+import { listProjectWorkspaces, type ListingHost } from "./projects/listing.ts";
 import { fileSpoolBudget, FRAME_TTL_MS, isFileOperation, parseFileRequest, prepareFileResult } from "./files/results.ts";
 import { type GitHubOptions } from "./prs/index.ts";
 import { isPrReadOperation, parsePrRead, readPr } from "./prs/reads.ts";
@@ -324,6 +325,8 @@ export class Bosund {
   }>();
   private readonly taskTools?: TaskTools;
   private readonly workspaces: Workspaces;
+  /** §11.5 `workspaceAttach`: not advertised, so the listing is not served. */
+  private readonly workspaceAttach: boolean = false;
   private readonly prCheckout: PrCheckout;
   private readonly inFlightCommands = new Map<string, { digest: string; done: Promise<void> }>();
   private codexDetailInFlight = false;
@@ -2957,9 +2960,12 @@ export class Bosund {
             });
             if (cmd.op !== "permission_rule_list") this.approvalRulesChanged();
           }
+        } else if (op === "project_workspaces") {
+          const { project } = parseProjectWorkspacesCommand(operation);
+          // §5.11 "Listing": refused until this writer advertises it.
+          if (!this.workspaceAttach) throw new CommandError("unsupported_op");
+          result = { outcome: "accepted", disposition: "applied", projectWorkspaces: await this.listWorkspaces(project) };
         } else if (WORKSPACE_CLIENT_OPS.has(op)) {
-          // §5.11 "Listing" is refused until this writer advertises and serves it.
-          if (op === "project_workspaces") throw new CommandError("unsupported_op");
           const body = parseWorkspaceCommand(operation);
           if (body.op === "workspace_action" && "workspace" in body && this.ownsScratch(body.workspace)) {
             throw new CommandError("unknown_project");
@@ -5020,6 +5026,30 @@ export class Bosund {
     } catch {
       return false;
     }
+  }
+
+  private attachHost(): ListingHost {
+    const { store, projects, home } = this.opts;
+    return {
+      home, store, projects, workspaces: this.workspaces,
+      deleted: thread => store.deletionFenced(thread) ||
+        !!store.log.db.query("SELECT 1 FROM thread_delete_workspace WHERE thread = ?").get(thread),
+      committed: thread => !!store.thread(thread),
+      threads: () => store.threads().filter(info => !store.deletionFenced(info.thread) && !store.isImportedThread(info.thread))
+        .map(info => ({ thread: info.thread, cwd: info.cwd })),
+    };
+  }
+
+  private async listWorkspaces(project: string) {
+    using reservation = this.retirement?.reserve(project, "runtime");
+    const registration = this.opts.projects.resolve(project);
+    if (!registration) throw new CommandError("unknown_project");
+    if (this.opts.projects.folderAccess) {
+      await this.verifyProjectFolders(project, [registration.path]).catch(error => {
+        throw error instanceof CommandError && error.code === "not_found" ? new CommandError("unavailable") : error;
+      });
+    }
+    return await listProjectWorkspaces(this.attachHost(), project, registration.path);
   }
 
   /** The directory a thread's file reads use. A bound thread's is verified now and carries its identity. */
