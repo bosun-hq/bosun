@@ -51,3 +51,19 @@ test("a build without a local service still offers sign-in when its local sessio
   await app.press("id:reopen-sign-in");
   await app.waitFor("id:sign-in-dialog");
 });
+
+test("the first device of a new account signs up without a local service and waits for nothing", async () => {
+  const app = await launch("no-local-service-first");
+  await app.waitFor("id:sign-in-dialog");
+  await app.type("id:enrollment-email", "first@example.test");
+  await app.press("id:enrollment-submit-sign-in");
+  await app.waitFor("id:enrollment-otp");
+  await app.type("id:enrollment-otp", "000000");
+  await app.waitFor("id:sign-in-dialog", { state: "gone" });
+  await app.waitFor("id:new-thread-view");
+  expect(app.texts().join(" ")).toContain("completed-automatically");
+  expect(app.texts().join(" ")).not.toContain("正在启动本机");
+  expect(app.shows("id:local-mode-loading")).toBe(false);
+  expect(app.shows("id:local-startup-status")).toBe(false);
+  expect(app.shows("id:local-account-attachment-error")).toBe(false);
+});

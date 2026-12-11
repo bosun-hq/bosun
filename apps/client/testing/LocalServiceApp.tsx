@@ -181,8 +181,9 @@ mount(() => {
     );
   }
 
-  // A package built without the helper. "unopened" is the same build whose local session cannot be opened.
-  if (mode === "no-local-service" || mode === "no-local-service-unopened") {
+  // A package built without the helper. "unopened" is the same build whose local session cannot be opened, "first" signs
+  // up the account's first device, which completes by itself without the recovery code exam.
+  if (mode === "no-local-service" || mode === "no-local-service-unopened" || mode === "no-local-service-first") {
     const verified: VerifiedEnrollment = {
       kind: "verified",
       source: makeLocalDataSource(true),
@@ -205,7 +206,14 @@ mount(() => {
         return { kind: "local", source: makeLocalDataSource(false), localMachine: absentLocalMachine(), close() {} };
       },
       async sendSignInCode(email) { logAction(`code:${email}`); },
-      async signIn() { return verified; },
+      async signIn() {
+        if (mode !== "no-local-service-first") return verified;
+        return {
+          kind: "first" as const, close() {},
+          async prepare() { throw new Error("fixture: the first device completes by itself"); },
+          async completeAutomatically() { logAction("completed-automatically"); return { ...verified, offerLocalMachine: false }; },
+        };
+      },
     };
     return (
       <View class="flex-1">
