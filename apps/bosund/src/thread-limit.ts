@@ -338,14 +338,14 @@ export class ThreadLimit {
    * End the waiting pause without a continue, inside the caller's transaction: the user ended it, or the thread moved to
    * another runtime. The queue then drains.
    */
-  endPause(reason: "user" | "runtime_switched", text: string): void {
+  endPause(reason: "user" | "runtime_switched", text: string, runtime?: string): void {
     const current = this.record!;
     const { dispatch: _unknown, ...data } = current.data;
     this.write(current.run!, { ...data, autoResume: false, resumeAt: null }, "cancelled");
     this.opts.store.setLimitRuntime(this.thread, null);
     this.opts.writer.write({
       item: defaultNewId("ntc"), kind: "notice", run: current.run!, ts: this.opts.clock.now(), status: "completed",
-      data: { level: "info", code: "limit_ended", reason, text },
+      data: { level: "info", code: "limit_ended", reason, text, ...(runtime && { runtime }) },
     });
   }
 

@@ -1502,7 +1502,7 @@ export class ThreadRuntime {
         store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, settings);
         store.setRuntimeHandoff(this.thread, { epoch: epoch + 1, source });
         if (pauseId !== undefined) {
-          this.limit.endPause("runtime_switched", `Switched to ${cmd.runtime}. This run will not be continued.`);
+          this.limit.endPause("runtime_switched", `Switched to ${cmd.runtime}. This run will not be continued.`, cmd.runtime);
         }
         ctx.persist({ kind: "final", result });
       }, true);

@@ -103,6 +103,7 @@ const stepTestID: Record<DeviceStep["kind"], string> = { actions: "device-action
 function DeviceSheet(props: {
   step: () => DeviceStep | undefined; set: (next: OpenSheet | null) => void; close: () => void;
   account: () => SettingsAccount; code: (device: SettingsDevice) => string[] | undefined; removeNow: (device: SettingsDevice) => Promise<void>;
+  removalNote?: ((device: string) => string | undefined) | undefined;
 }) {
   // The step goes away with the sheet: the last one stays readable for the moment the sheet is leaving.
   let last: DeviceStep | undefined;
@@ -173,6 +174,7 @@ function DeviceSheet(props: {
               </If>
               <If when={step().kind === "remove"}>
                 <Consequences lines={removalLines(step().device)} />
+                <If when={props.removalNote?.(step().device.id)}>{(text) => <Text testID="remove-sheet:note" class="text-sm text-warning-fg">{text()}</Text>}</If>
                 <View class="gap-2 pt-1">
                   <DangerPill label={`移除 ${step().device.name}`} testID="remove-sheet:confirm" busy={removal.locked()} onPress={() => {}}
                     press={removal.press("confirm", () => { const device = step().device; props.close(); void props.removeNow(device); })} />
@@ -226,7 +228,8 @@ function DeviceRow(props: { device: SettingsDevice; onPress?: () => void; remova
   );
 }
 
-export function AccountPage(props: { account: SettingsAccount; onBack: () => void; /** 管理登录方式: pushes the 登录方式 page. Drawn only with the account's port. */ openLoginMethods?: () => void }) {
+export function AccountPage(props: { account: SettingsAccount; onBack: () => void; /** 管理登录方式: pushes the 登录方式 page. Drawn only with the account's port. */ openLoginMethods?: () => void;
+  removalNote?: (device: string) => string | undefined }) {
   const account = () => props.account;
   const sheet = signal<OpenSheet | null>(null);
   const close = () => sheet.set(null);
@@ -299,7 +302,7 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
             error={signOutFailed() ? "退出未完成，请重试。" : null} onClose={close} onConfirm={() => void signOut()} />
         </If>
         <If when={deviceStep() !== undefined}>
-          <DeviceSheet step={deviceStep} set={(next) => sheet.set(next)} close={close} account={account} code={code} removeNow={removeNow} />
+          <DeviceSheet step={deviceStep} set={(next) => sheet.set(next)} close={close} account={account} code={code} removeNow={removeNow} removalNote={props.removalNote} />
         </If>
       </>
     </PageFrame>

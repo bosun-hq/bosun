@@ -2,6 +2,7 @@
 // stays on the machine that ran it and continues there; nothing is sent again.
 //   C1 paused: 重置后继续 first. C2 scheduled: "18:00 继续", the machine continues it, no client
 //   needed. C3 a reset more than 12 hours away: 改派到… first. After the reset: 继续.
+import { PausedSubtaskControls } from "../PausedActions";
 import { Text, View } from "nsh";
 import { type AttemptPause, resetText, runtimeShort, windowShort } from "../../data/limits";
 import type { SubtaskItem } from "../../data/types";
@@ -27,7 +28,7 @@ export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store
       case "scheduled":
         return `到点由 ${t().machine} 接着原会话继续，你不用在线。`;
       case "long":
-        return `${t().machine} 上的 ${rt()} 达到${p()?.window === "weekly" ? "每周上限" : `${windowShort(p()?.window ?? "unknown")}上限`}，${when()} 重置。${l.source.canReassign ? "等这么久不划算，建议改派。" : ""}`;
+        return `${t().machine} 上的 ${rt()} 达到${p()?.window === "weekly" ? "每周上限" : `${windowShort(p()?.window ?? "unknown")}上限`}，${when()} 重置。${l.source.canReassign || (parent() && props.store.paused.offerOf(parent()!, id())) ? "等这么久不划算，建议改派。" : ""}`;
       case "ready":
         return `${rt()} 用量已重置，可以接着原会话继续。`;
       default:
@@ -96,6 +97,8 @@ export function PausedSubtaskCard(props: { item: () => SubtaskItem; store: Store
           {cancel()}
         </If>
       </View>
+      {/* 改派, and what the writer says about an attempt that has not retired (§8.8). */}
+      <PausedSubtaskControls store={props.store} parent={parent} item={id} state={() => "paused"} primary={look() === "long"} />
     </TaskCard>
   );
 }

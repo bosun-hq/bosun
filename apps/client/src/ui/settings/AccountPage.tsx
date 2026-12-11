@@ -217,10 +217,11 @@ function SignOutDialog(props: { signOut: () => Promise<void>; close: () => void 
   </Modal>;
 }
 
-function RemoveDialog(props: { device: SettingsDevice; remove: () => void; close: () => void }) {
+function RemoveDialog(props: { device: SettingsDevice; remove: () => void; close: () => void; note?: string | undefined }) {
   const name = () => props.device.name;
   return <Modal id="settings-remove-dialog" title={`移除 ${name()}？`} close={props.close} height={320}>
     <Bullets lines={removalLines(props.device)} />
+    <If when={props.note}>{(text) => <Text testID="settings-remove-note" class="text-sm text-warning-fg">{text()}</Text>}</If>
     <View class="mt-1.5 flex-row items-center justify-end gap-2">
       <View class="shrink-0"><Button testID="settings-remove-cancel" label="取消" variant="tertiary" onPress={props.close} /></View>
       <DangerButton id="settings-remove-confirm" label={`移除 ${name()}`} onPress={props.remove} />
@@ -304,7 +305,8 @@ const groups = [
   { id: "removed", title: "已移除", filter: (d: SettingsDevice) => !!d.removed },
 ];
 
-export function AccountPage(props: { account?: SettingsAccount; addDevice?: () => void; /** 管理登录方式: opens the in-app 登录方式 page. */ openLoginMethods?: () => void }) {
+export function AccountPage(props: { account?: SettingsAccount; addDevice?: () => void; /** 管理登录方式: opens the in-app 登录方式 page. */ openLoginMethods?: () => void;
+  /** More to say before removing a device. */ removalNote?: (device: string) => string | undefined }) {
   type Overlay = { kind: "rename" | "security" | "remove"; device: SettingsDevice } | { kind: "recovery" | "signout" | "relay" };
   const overlay = signal<Overlay | null>(null);
   const close = () => overlay.set(null);
@@ -388,7 +390,7 @@ export function AccountPage(props: { account?: SettingsAccount; addDevice?: () =
     <If when={overlay()?.kind === "recovery" ? props.account?.testRecovery : undefined}>{test => <RecoveryTestDialog test={test()} close={close} />}</If>
     <If when={overlay()?.kind === "relay" ? props.account?.changeRelay : undefined}>{change => <RelayDialog change={change()} close={close} />}</If>
     <If when={overlay()?.kind === "signout" ? props.account?.signOut : undefined}>{signOut => <SignOutDialog signOut={signOut()} close={close} />}</If>
-    <If when={props.account?.removeDevice ? device("remove") : null}>{target => <RemoveDialog device={target()} close={close}
+    <If when={props.account?.removeDevice ? device("remove") : null}>{target => <RemoveDialog device={target()} close={close} note={props.removalNote?.(target().id)}
       remove={() => { const chosen = target(); close(); void removeNow(chosen); }} />}</If>
   </View>;
 }

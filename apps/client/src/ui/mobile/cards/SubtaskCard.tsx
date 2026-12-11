@@ -3,6 +3,7 @@
 // pills; an "打开子会话" foot row with the run time. A control exists only when a signed command or a local view is behind
 // it, exactly as on the desktop card: the model (`createSubtaskModel`) is the desktop card's own, so what a state offers,
 // what it reads from the child and what it signs cannot drift apart. 重试 asks in a sheet before anything is signed (./SubtaskRetry).
+import { PausedSubtaskControls } from "../../PausedActions";
 import { signal, Text, View, type ViewRef } from "nsh";
 import type { PressProps, RowHandle } from "../../decisionGuard";
 import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions } from "../../../data/subtask-records";
@@ -355,6 +356,7 @@ export function MobileSubtaskCard(props: { item: () => SubtaskItem; store: Store
 
       <MobileSubtaskRetry store={store} parent={m.controlParent} subtask={item} />
       <MobileSubtaskApprovalLink store={store} parent={m.controlParent} subtask={item} />
+      <PausedSubtaskControls store={store} parent={m.controlParent} item={() => item().id} state={() => item().state} />
 
       <If when={acts().length > 0 || (item().state === "done" && item().tests)}>
         <View ref={actsRowRef} onLayout={actsRowLayout} class="flex-row items-center gap-2">
