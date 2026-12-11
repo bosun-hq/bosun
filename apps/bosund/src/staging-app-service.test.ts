@@ -835,3 +835,23 @@ test("a resumed activation returns the store refusal before any rollback", async
     }
   } finally { f.close(); }
 });
+
+test("staging status and update read pinned account from a cleanly closed WAL store without sidecars", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    const db = new Database(f.locations.state.stateDb, { create: true });
+    try {
+      db.run("PRAGMA journal_mode = WAL");
+      db.run("CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+      db.run("INSERT INTO identity_state VALUES ('account', ?), ('pair_relay', ?)", [account, base.relay]);
+      db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally { db.close(); }
+    rmSync(`${f.locations.state.stateDb}-wal`, { force: true });
+    rmSync(`${f.locations.state.stateDb}-shm`, { force: true });
+    expect(await f.request("status")).toEqual({ state: "ready", device, paired: true });
+    expect(existsSync(`${f.locations.state.stateDb}-wal`)).toBeFalse();
+    expect(existsSync(`${f.locations.state.stateDb}-shm`)).toBeFalse();
+    expect(await f.request("update", next)).toEqual({ state: "ready", device, paired: true });
+  } finally { f.close(); }
+});

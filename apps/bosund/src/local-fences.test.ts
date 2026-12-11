@@ -291,12 +291,14 @@ function fencedStore(journal: "wal" | "delete"): void {
 for (const journal of ["delete", "wal"] as const) {
   test(`an unknown name is refused before anything changes (${journal === "delete" ? "rollback journal" : "WAL"})`, () => {
     fencedStore(journal);
+    const beforeFiles = readdirSync(dir).sort();
     const before = [sha(path), sha(`${path}-wal`)];
-    expect(existsSync(`${path}-wal`)).toBe(journal === "wal");
+    if (journal === "delete") expect(existsSync(`${path}-wal`)).toBe(false);
     setTestBuild(ONLY_BETA);
     expect(() => new SqliteEventLog(path)).toThrow(LocalStateRefusedError);
     expect(() => new SqliteEventLog(path)).toThrow("  test_alpha (set by bosun 9.9.0)");
     expect([sha(path), sha(`${path}-wal`)]).toEqual(before);
+    expect(readdirSync(dir).sort()).toEqual(beforeFiles);
     setTestBuild(undefined);
     raw(db => {
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: journal });
@@ -692,12 +694,19 @@ test("a WAL copy without sidecars is checked without creating them, and refused 
 });
 
 test("a store that cannot be inspected without changing it is refused, and nothing is created", () => {
-  fencedStore("wal");
+  setTestBuild(BOTH);
+  const live = open();
+  live.db.run("PRAGMA wal_autocheckpoint = 0");
+  set(live.db, "alpha", true);
   const copy = join(dir, "copy");
   mkdirSync(copy);
   const file = join(copy, "state.db");
-  writeFileSync(file, readFileSync(path));
-  writeFileSync(`${file}-wal`, readFileSync(`${path}-wal`)); // a -wal without its -shm
+  try {
+    writeFileSync(file, readFileSync(path));
+    writeFileSync(`${file}-wal`, readFileSync(`${path}-wal`)); // a -wal without its -shm
+  } finally {
+    live.close();
+  }
   const before = [sha(file), sha(`${file}-wal`)];
   setTestBuild(BOTH);
   expect(() => new SqliteEventLog(file)).toThrow("state.db could not be checked without changing it (a -wal file without its -shm file)");
@@ -911,4 +920,93 @@ test("a leftover non-hot journal is readable and remains untouched", () => {
 test("a nullable rowid primary key is a malformed name table", () => {
   raw(db => db.run("CREATE TABLE required_feature (name TEXT PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)"));
   expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+});
+
+test("renaming and recreating a registered table fails the next owned commit", () => {
+  setTestBuild(BOTH);
+  const store = new DaemonStore(new SqliteEventLog(path));
+  try {
+    store.log.db.run("ALTER TABLE test_alpha_rows RENAME TO test_alpha_rows_old");
+    fenceTable(store.log.db, "test_alpha_rows");
+    expect(() => store.atomic(() => store.log.db.run("INSERT INTO test_alpha_rows VALUES ('r1')")))
+      .toThrow("guards lost (local_fence_guard_test_alpha_rows_insert");
+    expect(committed()).toEqual({ version: 1, names: [] });
+  } finally { store.close(); }
+});
+
+test("repair raises the numbered version when clearing names would otherwise under-fence higher numbered state", () => {
+  setTestBuild({ ...BOTH, profiles: true });
+  const store = new DaemonStore(open());
+  store.log.db.run("INSERT INTO native_profile_fence (kind, key) VALUES ('operator', 'dsh_native_default')");
+  store.close();
+  raw(db => {
+    db.run("PRAGMA user_version = 7");
+    db.run("INSERT INTO required_feature VALUES ('test_alpha', '9.9.0', 1)");
+  });
+  // A profiles-off build (ceiling 7) refuses to commit a repair that leaves live version-8 state behind.
+  setTestBuild({ ...BOTH, profiles: false });
+  const before = sha(path);
+  expect(() => repairLocalState(path)).toThrow("state.db schema 8 is newer than this bosun (7)");
+  expect(sha(path)).toBe(before);
+  // A profiles-on build clears the stale name and raises the store to 8 so profiles-off builds still refuse it.
+  setTestBuild({ ...BOTH, profiles: true });
+  expect(repairLocalState(path)).toEqual({ repaired: true, version: NATIVE_PROFILE_SCHEMA_VERSION, names: [] });
+  expect(committed()).toEqual({ version: NATIVE_PROFILE_SCHEMA_VERSION, names: [] });
+  setTestBuild({ ...BOTH, profiles: false });
+  expect(() => new SqliteEventLog(path)).toThrow("state.db schema 8 is newer than this bosun (7)");
+});
+
+test("a view named required_feature is refused as a malformed name table", () => {
+  raw(db => {
+    db.run("CREATE VIEW required_feature AS SELECT 'test_alpha' AS name, '9.9.0' AS release, 1 AS since");
+    db.run("PRAGMA user_version = 1");
+  });
+  const before = sha(path);
+  for (const build of [undefined, BOTH]) {
+    setTestBuild(build);
+    expect(() => new SqliteEventLog(path)).toThrow("required_feature table this bosun cannot read");
+    expect(sha(path)).toBe(before);
+  }
+});
+
+test("installFenceGuards refuses to silently skip when called inside a transaction", () => {
+  setTestBuild(BOTH);
+  const log = new SqliteEventLog(path);
+  try {
+    expect(() => log.db.transaction(() => installFenceGuards(log.db)).immediate()).toThrow("outside a transaction");
+  } finally { log.close(); }
+});
+
+test("recovering a read-only WAL backup succeeds with private 0600 permissions and missing BOSUN_HOME creates nothing", () => {
+  const source = join(dir, "source.db");
+  const writer = new Database(source);
+  try {
+    writer.run("PRAGMA journal_mode=WAL; CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('ok')");
+    writeFileSync(path, readFileSync(source));
+    writeFileSync(path + "-wal", readFileSync(source + "-wal"));
+    chmodSync(path, 0o400);
+    chmodSync(path + "-wal", 0o400);
+    const into = join(dir, "recovered-ro");
+    const result = localStateCli("recover", "--into", into);
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(statSync(join(into, "state.db")).mode & 0o777).toBe(0o600);
+    expect(raw(db => db.query("SELECT value FROM sample").get(), join(into, "state.db"))).toEqual({ value: "ok" });
+  } finally {
+    chmodSync(path, 0o600);
+    chmodSync(path + "-wal", 0o600);
+    writer.close();
+  }
+  const missing = join(dir, "nonexistent-home");
+  const missingRes = Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), "local-state", "repair"],
+    { env: { ...process.env, BOSUN_HOME: missing } });
+  expect(missingRes.exitCode).not.toBe(0);
+  expect(existsSync(missing)).toBeFalse();
+});
+
+test("an orphan -wal file without state.db is refused instead of treated as a fresh store", () => {
+  const orphan = join(dir, "orphan.db");
+  writeFileSync(`${orphan}-wal`, "orphan wal");
+  expect(() => new SqliteEventLog(orphan)).toThrow(LocalStateRefusedError);
+  expect(existsSync(orphan)).toBeFalse();
 });

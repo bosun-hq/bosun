@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 // Bun has no exclusive copy, atomic rename, or no-follow stat primitives.
 import { chmodSync, constants, copyFileSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,7 +5,7 @@ import { isAccountId, isDeviceId, stagingRelayEndpoints } from "@bosun/identity"
 import { bosunPaths, prepareSlot, validateSlotState, type BosunPaths } from "./config.ts";
 import { existingFileLockHeld, slotLock, wipePending } from "./enrollment.ts";
 import { runArgv, type Runner } from "./exec.ts";
-import { inspectLocalStateFile, refusalFields, supportedSchemaVersion } from "./local-fences.ts";
+import { freshStore, inspectLocalStateFile, refusalFields, supportedSchemaVersion, withLocalStateInspection } from "./local-fences.ts";
 import { stagingBundleVerifier } from "./local-takeover.ts";
 import { parsePidRecord, processIdentity, type PidRecord } from "./pidfile.ts";
 import {
@@ -121,14 +120,14 @@ function refuseUnopenableStore(paths: BosunPaths): void {
 function pinned(paths: BosunPaths): { account?: string; relay?: string } {
   if (!lstatSync(paths.stateDb, { throwIfNoEntry: false })) return {};
   validateSlotState(paths);
-  const db = new Database(paths.stateDb, { readonly: true });
-  try {
+  if (freshStore(paths.stateDb)) return {};
+  return withLocalStateInspection(paths.stateDb, db => {
     if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get()) return {};
     const read = db.query<{ v: string }, [string]>("SELECT v FROM identity_state WHERE k = ?");
     const account = read.get("account")?.v;
     const relay = read.get("pair_relay")?.v;
     return { ...(account && { account }), ...(relay && { relay }) };
-  } finally { db.close(); }
+  });
 }
 
 async function sha256(path: string): Promise<string> {
