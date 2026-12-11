@@ -63,8 +63,11 @@ export type MediatedApprovals = {
 export type RuntimeProfile = {
   id: ProfileId;
   name: string;
-  /** What the profile means, one fact per line. `machine` is the name of the machine that would run the runtime. */
-  statement: (machine: string) => string[];
+  /**
+   * What the profile means, one fact per line. `machine` is the name of the machine that would run the runtime.
+   * `relaysQuestions` is that machine saying it relays the runtime's questions (§11.5).
+   */
+  statement: (machine: string, relaysQuestions?: boolean) => string[];
   /** The statement in one line, for places that link to the full text. */
   summary?: string;
   /** The runtime also runs subtasks, under this profile. */
@@ -286,6 +289,10 @@ const ENTRIES = {
       { code: "agy_unmediated_action", tone: "danger", title: "Antigravity 报告了未经批准的操作", body: "它报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
       { code: "agy_quarantined", tone: "danger", title: "这个版本的 Antigravity CLI 已停用", body: "Antigravity 在另一个线程中报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
       { code: "agy_config_changed", line: "Antigravity 自行改了模型或思考强度，下一条消息前会改回线程的设置" },
+      // Questions (§10.5): neither carries any of the question.
+      { code: "agy_question_unavailable", tone: "warning", title: "Antigravity 的提问无法在 Bosun 中显示", body: "已取消这次提问，没有替你回答任何内容。" },
+      { code: "agy_secret_unsupported", tone: "warning", title: "Antigravity 的提问可能涉及密钥，未转发",
+        body: "这条提问的文字看起来与密码、令牌或密钥有关（按关键词判断，可能误判），Bosun 没有把它显示成提问卡，也没有替你回答。如需提供凭据，请在 Antigravity 自己的设置里配置，不要在消息里发送。" },
     ],
     cli: {
       minVersion: AGY_MIN_VERSION,
@@ -300,12 +307,13 @@ const ENTRIES = {
     profile: {
       id: "agy_native_default",
       name: "Antigravity 执行配置",
-      statement: machine => [
+      statement: (machine, relaysQuestions) => [
         "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
         "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
         "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
         `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,
         "你的提示词和项目内容会发送到 Antigravity 的模型和搜索服务，包括它提供的非 Google 模型。它的对话记录由 CLI 保存在 Bosun 之外，Bosun 无法删除。",
+        ...(relaysQuestions ? ["Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。"] : []),
         "Antigravity 是实验性的。",
       ],
     },

@@ -6936,7 +6936,15 @@ exports[`notices 1`] = `
     "title": "这个版本的 Antigravity CLI 已停用",
     "body": "Antigravity 在另一个线程中报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。"
   },
+  "agy_question_unavailable": {"form":"card","tone":"warning","icon":"alert","title":"Antigravity 的提问无法在 Bosun 中显示","body":"已取消这次提问，没有替你回答任何内容。"},
   "agy_rules_changed": {"form":"card","tone":"warning","icon":"alert","title":"一条适用于此线程的权限规则在这一轮中生效","body":"这一轮已取消；已经执行的操作无法撤销。"},
+  "agy_secret_unsupported": {
+    "form": "card",
+    "tone": "warning",
+    "icon": "alert",
+    "title": "Antigravity 的提问可能涉及密钥，未转发",
+    "body": "这条提问的文字看起来与密码、令牌或密钥有关（按关键词判断，可能误判），Bosun 没有把它显示成提问卡，也没有替你回答。如需提供凭据，请在 Antigravity 自己的设置里配置，不要在消息里发送。"
+  },
   "agy_unmediated_action": {
     "form": "card",
     "tone": "danger",

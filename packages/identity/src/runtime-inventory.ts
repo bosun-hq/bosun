@@ -49,6 +49,8 @@ export interface RuntimeSummary {
   buildState?: AgyBuildState;
   /** §5.16: what the writer last learned about a newer release of this CLI. Only a legal object is kept. */
   update?: RuntimeUpdate;
+  /** The writer relays this runtime's questions as question cards (§10.5, Questions); absent when it does not. */
+  relaysQuestions?: true;
 }
 
 export const AGY_BUILD_STATES = ["outdated", "quarantined", "quarantine_unsaved"] as const;
@@ -135,6 +137,7 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       ...(update && { update }),
       ...(models && { models }), ...(profiles && { profiles }), ...(buildState && { buildState }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),
+      ...(row.relaysQuestions === true && { relaysQuestions: true as const }),
       ...((typeof sessionLogUpload === "boolean" || typeof telemetry === "boolean") && { privacy: {
         ...(typeof sessionLogUpload === "boolean" && { sessionLogUpload }),
         ...(typeof telemetry === "boolean" && { telemetry }),

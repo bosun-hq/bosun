@@ -844,7 +844,7 @@ the request, never the display metadata.
             "answer": null,
             "bind": "b64url(sha256(canonical({request, questions, runtimeGen})))", "runtimeGen": "gen_4" } }
 ```
-One item carries 1–4 questions asked together (Claude `AskUserQuestion`, Codex `requestUserInput`, ACP elicitation, or a plain-text question the adapter detects). Each option has a `label`, an optional `description`, an optional `preview` (Markdown or code shown beside the options) and at most one `recommended: true`. `allowOther` adds a free-text answer. Resolution re-writes the item `completed` with `data.answer = { "q1": { "selected": ["发预发布 v0.2.2-rc.1"], "other": null, "note": null } }` and `data.resolution = { "by": "dev_…", "at": … }`, or `cancelled` with `reason` = `skipped` (the agent went on without an answer) \| `expired` \| `runtime_restarted`. Clients render it as a card, never as raw JSON; the raw tool input stays available only behind "查看原始数据".
+One item carries 1–4 questions asked together (Claude `AskUserQuestion`, Codex `requestUserInput`, ACP elicitation, or a plain-text question the adapter detects). Each option has a `label`, an optional `description`, an optional `preview` (Markdown or code shown beside the options) and at most one `recommended: true`. `allowOther` adds a free-text answer. Resolution re-writes the item `completed` with `data.answer = { "q1": { "selected": ["发预发布 v0.2.2-rc.1"], "other": null, "note": null } }` and `data.resolution = { "by": "dev_…", "at": … }`, or `cancelled` with `reason` = `skipped` (the agent went on without an answer) \| `expired` \| `runtime_restarted`. Clients render it as a card, never as raw JSON; the raw tool input stays available only behind "查看原始数据". A writer may also write a question that cannot be answered through Bosun: `status: "completed"`, `answer: null`, `delivery: "follow_up"`, no `bind` and an optional `runtimeGen`. It shows what the runtime asked; the user may send a new message, and an `answer` for it is rejected `stale_question`. A waiting item may carry `declinable: true`: the card then offers to decline, and a signed decline (§5.2 `answer`) re-writes the item `declined` with `answer: null` and `data.resolution = { by, at }`. Readers that do not know `declinable` ignore it and offer no decline.
 
 #### `plan_review` — the agent asks to start a plan
 ```json
@@ -943,7 +943,7 @@ A writer-owned item for an isolated workspace (§5.11). Its `data` fields are `i
 { "item": "itm_n1", "kind": "notice", "status": "completed",
   "data": { "level": "info", "code": "server_restarted", "text": "bosund restarted; the run was cancelled." } }
 ```
-Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`.
+Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content).
 
 The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
@@ -1316,7 +1316,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
 | `approve` | `thread`, `request`, `decision`, `bind`, `scope`, `planHash`?, `mode`?, `feedback`?, `profile`? | See §5.3; `planHash` and canonical `PermissionMode` only for `plan_review`; `feedback` only for plan decline or MCP decline (§5.10); `profile` only on a subtask approval that names one, where approving requires it (§8.4). |
-| `answer` | `thread`, `item`, `request`, `bind`, `answer`, `origin` | Answers a `question`; `answer` has the shape of `data.answer` above (per question id: `selected`, `other`, `note`). `item` is the `question` item id, `request` and `bind` must equal that item's `data.request` and `data.bind` (8.3), `origin` is always `"user"`. All fields are inside the signed command; the writer machine verifies the client device signature, that the item is still `waiting`, and that `bind` matches under the current `runtimeGen`, else rejects (`stale_question`). The same rule applies whether the answer is typed in the child thread or on the parent's task card. |
+| `answer` | `thread`, `item`, `request`, `bind`, `answer`, `origin`, `decline`? | Answers a `question`; `answer` has the shape of `data.answer` above (per question id: `selected`, `other`, `note`). `item` is the `question` item id, `request` and `bind` must equal that item's `data.request` and `data.bind` (8.3), `origin` is always `"user"`. All fields are inside the signed command; the writer machine verifies the client device signature, that the item is still `waiting`, and that `bind` matches under the current `runtimeGen`, else rejects (`stale_question`). The same rule applies whether the answer is typed in the child thread or on the parent's task card. `decline: true` is accepted only for an item with `declinable: true`, with `answer` equal to `{}`; it records that the user declined the question. A runtime section may state further answer rules for the items its adapter writes (§10.5, Questions); an answer that breaks them is rejected `invalid_answer` and the item stays waiting. |
 | `secret_provide` | `thread`, `item`, `request`, `bind`, `sealed`, `delivery`, `origin` | Supplies a `secret_request`. `sealed` = libsodium sealed box of `canonical({request, bind, value})` to the **target machine's** X25519 key (from the signed device list). The sealed box only hides the value; who may provide it is decided by the command signature. Sent only to the target's mailbox, never written to any thread log. `delivery` is exactly one of `use` \| `runtime_login` \| `file` and must be one the item offers; it is signed, so a relay or another device cannot turn a `use` grant into a login or a file. Checks: see *Secret command checks* below. |
 | `secret_decline` | `thread`, `item`, `request`, `bind`, `origin` | The user refuses; the agent's tool call returns "declined by user". Same checks as `secret_provide`. |
 | `secret_delete` | `thread`, `item`, `request`, `bind`, `origin` | Deletes a provided value before `deleteAt`; the item becomes `cancelled` with `reason: "deleted"`. Same signature, target and generation checks as `secret_provide` (the item may be `completed`). |
@@ -1923,6 +1923,10 @@ cascade line applies only to the eligible writer-owned set.
 - The signed body contains `bind`, copied from the `approval_request`. The machine recomputes `bind` from its pending native request (full action, choices, scope, native ids, current `runtimeGen`) and rejects on mismatch, so an approval cannot be replayed onto a different command, cwd, patch, permission set, turn, or a restarted runtime.
 - `scope`: `once` is the default. Offer `session`, `project`, and `machine` only when the writer can enforce the resulting rule for every matching invocation. MCP can additionally offer `server_readonly` under §5.10. Reject any selected scope outside the bound offer with `scope_not_offered`.
 - A parent agent, another machine or the relay can never produce an accepted approval (BOS-404).
+- A `question` is resolved only by a signed `answer`, or a signed
+  decline, for that item. Nothing answers or declines a question on the
+  user's behalf: a writer that closes one without the user cancels it.
+  An answer to a question is never a grant.
 
 Scratch threads restrict scope offers and rule matching as specified in §5.2.1.
 
@@ -2140,7 +2144,7 @@ configuration and withhold the affected capability.
   that asked was reported complete without a grant, or a refused call was
   still reported running when its turn's result arrived. Detection is
   limited to what ACP reports, as reported, and effects may already have
-  occurred. No Bosun confinement is configured, and any
+  occurred. For versions listed for questions, the CLI's questions reach the user as `question` cards (§10.5, Questions); answering one grants nothing. No Bosun confinement is configured, and any
   applicable `deny` or `ask` rule blocks it (§10.5).
 
 **Native-mediated execution profiles.** A native-mediated execution
@@ -6737,9 +6741,63 @@ filesystem, command or network confinement for it.
   bytes of JSON is answered cancelled with the same notice and stays
   tracked. A change to the bound action replaces the card. An approval
   re-checks rules, mode, quarantine and the grant conditions before it is
-  answered. Option metadata, including a warning the CLI attaches to an
-  option, is not shown.
-  `elicitation/create` is rejected with `-32601`.
+  answered. After the session, answerability and duplicate checks above and before
+  a card is published, a request whose tool call is named `ask_question`,
+  or whose params or any of whose options carry `_meta`, is answered
+  cancelled without a card, with notice `agy_question_unavailable` or
+  `agy_permission_unavailable` respectively; it is never granted, and its
+  call stays tracked (Grant integrity), so a later report of completion
+  is `ran_without_grant`. A duplicate is handled as a duplicate whatever
+  it carries. A supported version's published conformance run records
+  that its requests and options carry no metadata.
+- **Questions.** The CLI's questions are relayed only for reported
+  versions on the writer release's list of question versions. The list
+  is empty in the release that introduces this bullet; a version is
+  added only by a release that records a passing run of Bosun's own
+  conformance kit for that exact version, which drives the shipping
+  adapter with client-signed grants and refusals over the complete case
+  list under both advertisements and, for every case, finds the same set
+  of run results under both: a run's result is, for each tool name and
+  kind, how many invocations asked for permission and how many did not,
+  and the two sets are compared after three runs under each advertisement
+  and, while they differ, after up to two further rounds of three each.
+  The operator may set `agyQuestions: false` to relay none. For a listed
+  version the adapter advertises `elicitation: { form: {} }` and no other
+  client capability; it advertises it only when the version discovery
+  read is listed, and when the version `initialize` reports is not
+  listed it closes the process before any session call and opens it
+  again without it. Otherwise it advertises none, and `elicitation/create`
+  is rejected with `-32601`.
+  When relaying, a form for the adapter's session, received while a run
+  accepts requests, whose `toolCallId` names a question tool call
+  (`ask_question`) first reported in that run, not yet ended and with no
+  earlier form, becomes one `question` card with `declinable: true` when
+  its schema is a flat object of fields `q1`…`qN` (N at most 4), each a
+  titled single- or multi-choice field, each paired by key with a
+  free-text field `qN_other`, within the bounds the writer states. A form
+  or question whose text a keyword heuristic finds to concern a
+  password, token or key, or that carries a secret marker, is answered
+  `cancel` and is not shown in any form, with notice
+  `agy_secret_unsupported`; the heuristic can refuse a harmless question
+  and miss a paraphrase. Any other form is answered `cancel` with notice
+  `agy_question_unavailable`. An answer is sent as `accept` with the
+  chosen values and other text, a signed decline as `decline`; every
+  closure by Bosun is `cancel`, after `session/cancel` when Bosun cancels
+  the turn, and a request the CLI cancels is answered with error
+  `-32800`; a process that ended gets no reply. There is no timeout. The
+  first valid answer resolves the card; a later one is rejected
+  `stale_question`. Each question is answered by a selection or other
+  text, a single choice by at most one selection; a note is not
+  accepted. A form answer is never a grant and changes the state of no
+  tool call. A question tool call is never shown with its raw input:
+  when it is not shown as a card, it is shown, after its turn ends, as a
+  question to reply to with a new message (`delivery: "follow_up"`) when
+  it was displayable and not relayable and the writer release records that
+  a conformance run showed an ordinary message running a normal turn after
+  an unanswered question, or otherwise as a tool call without its input. Bosun cannot tell which native agent asked. Answers
+  are stored in the question record and in the CLI's own storage, like
+  a message. While it relays them the writer advertises
+  `runtimes[].relaysQuestions` (§11.5).
 - **Turns.** One prompt at a time; `steer` returns `stale_run`. A
   transport failure before the prompt line is written leaves the message
   queued. The message is delivered once the CLI shows it received the
@@ -6936,6 +6994,15 @@ The parent machine picks the child thread with the **target as writer** (`thread
   parsed cannot run and carries no `buildState`. Such a row also reports `healthy: false`
   and carries no `profiles`. A reader drops any other value and the field
   on any other runtime. Older readers ignore it.
+- **`runtimes[].relaysQuestions`.** `true` on the `agy` row while the
+  writer relays that CLI's questions (§10.5, Questions): `agyQuestions`
+  is not turned off, and the version discovery read and the version
+  `initialize` reported are both on its list of question versions,
+  supported and not quarantined, for a CLI that is not signed out.
+  Otherwise the field is absent. A reader keeps only literal `true`, and
+  a client says in that runtime's consent statement that questions arrive
+  as question cards only for a row that carries it. Older readers ignore
+  it.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is

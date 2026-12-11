@@ -57,6 +57,7 @@ export const CLAUDE = {
     localRoute: true, switchEffort: true, liveSettings: true, taskTools: true, mcpTransport: "in_process", taskToolTimeout: true,
     subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: true, permissionModes: true,
     nativeHistory: true, runtimeGate: false, legacyProfileException: false,
+    elicitation: "reject",
   },
   open: async ctx => (await import("./claude-open.ts")).openClaude(ctx),
 } as const satisfies RuntimeDescriptor;

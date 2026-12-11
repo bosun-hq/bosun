@@ -546,7 +546,9 @@ export type QuestionItem = {
   machine: string;
   runtime: string;
   questions: Question[];
-  state: "waiting" | "answered" | "unanswered" | "skipped";
+  state: "waiting" | "answered" | "unanswered" | "skipped" | "declined";
+  /** A waiting card the person may also decline with a signed command (§5.2 `answer`). */
+  declinable?: boolean;
   answer?: QuestionAnswer;
   /** "你在 iPhone 上选的 · 15:22" */
   resolution?: string;

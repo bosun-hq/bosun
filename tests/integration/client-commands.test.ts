@@ -883,6 +883,19 @@ describe("signed client commands", () => {
     }
   });
 
+  test("a decline is a signed answer with no picks, and only for a card that offers it", async () => {
+    const f = fixture();
+    const data = { request: "qst_1", bind: BIND, questions: [{ id: "q1", allowOther: true }] };
+    f.put(record("itm_q", "question", data), CHILD);
+    await expect(f.source.commandActions!.declineQuestion!(CHILD, "itm_q")).rejects.toMatchObject({ code: "invalid_answer" });
+    expect(f.sent).toEqual([]);
+    f.put(record("itm_q", "question", { ...data, declinable: true }), CHILD);
+    const { body, envelope } = await f.completes(f.source.commandActions!.declineQuestion!(CHILD, "itm_q"));
+    expect(envelope.to).toBe(vm.device);
+    expect(body).toEqual({ op: "answer", thread: CHILD, item: "itm_q", request: "qst_1", bind: BIND, answer: {}, origin: "user",
+      decline: true });
+  });
+
   test("the parent card signs a reviewed option and refuses a changed child question", async () => {
     const f = fixture();
     f.put(record("itm_task", "task", { ...TASK_DATA, run: RUN }));

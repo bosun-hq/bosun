@@ -10,20 +10,22 @@ import { nearContextLimit } from "../session-failure.ts";
 import {
   attachmentPaths, cancelPreviousPending, defaultNewId, dispatchRefusal, NativeSessionMissing,
   type AdapterConfig, type ApprovalChoice, type CommandResult, type Failure, type InterruptInput, type RecordBody,
-  type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedApproval,
+  type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedAnswer, type VerifiedApproval,
 } from "../types.ts";
 import { approvalCommand, approvalPath } from "../approval-display.ts";
-import { CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, logName, tier } from "../acp/acp.ts";
+import { elicitationTiers, MESSAGE_CONTENT, logName, tier } from "../acp/acp.ts";
 import { promptError, stopOutcome } from "../acp/outcome.ts";
 import { AcpRpcError, object, type Peer, type RpcId } from "../acp/peer.ts";
 import { AcpPermissions } from "../acp/permission.ts";
 import { commandOutput } from "../codex/records.ts";
+import { descriptor } from "../../runtimes/registry.ts";
 import type { Env } from "../../config.ts";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
 import { configOption, currentValue, listedEfforts } from "./catalog.ts";
 import type { ManagedAcpDialect } from "./dialect.ts";
 import { GrantIntegrity, type Breach } from "./grant-integrity.ts";
 import { openManagedAcpPeer } from "./launch.ts";
+import { QuestionRelay, type QuestionCall } from "./questions.ts";
 import type { ManagedAcpState } from "./state.ts";
 
 type Json = Record<string, unknown>;
@@ -138,6 +140,8 @@ interface Run {
   tools: Map<string, Record<string, unknown>>;
   rows: Map<string, Row>;
   refused: Set<string>;
+  /** The question tool calls first reported in this run: they have no row until it is finalised. */
+  questions: Map<string, QuestionCall>;
   contextUsage?: { used: number; size: number };
   tokens?: { input: number; cachedInput: number; output: number; reasoning: number };
   /** The stop Bosun initiated in this turn, and the failure it ends with (none for a rules stop: `cancelled`). */
@@ -174,6 +178,15 @@ class ManagedAcpAdapter implements RuntimeAdapter {
   private modeWaiter: ((mode: string) => void) | undefined;
   private unsubscribe: (() => void) | undefined;
   private idleTraced = new Set<string>();
+  /** The runtime's questions, for a dialect that has them. */
+  private readonly questions: QuestionRelay<Run> | undefined;
+  /** What the runtime's `elicitation/create` requests get, and the request and notification tiers that follow. */
+  private readonly elicitation: "form" | "reject";
+  private readonly tiers: ReturnType<typeof elicitationTiers>;
+  /** Form elicitation was advertised to this process and its reported version is listed: questions are relayed. */
+  private relaying = false;
+  /** Processes launched: only the current one is heard, so a replaced one's end does not close the adapter. */
+  private launched = 0;
   /**
    * Rows of finalised runs that were still running when their prompt returned, by tool call ID: a granted command can
    * complete after the prompt's result, and its late updates finish the row of the run it started in.
@@ -204,7 +217,8 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       isRecallCall: () => false,
       managedRules: () => this.grantRefusal(),
       choices: answerableChoices,
-      bindable: call => this.bindable(call),
+      // A call that came to name the question tool after its card was published gets no replacement card.
+      bindable: call => this.bindable(call) && !this.questions?.isQuestionTool(call),
       display: (call, tool, id) => this.display(call, tool, id),
       answered: (tool, id, outcome, call, delivered) => {
         if (outcome !== "allow_once" && delivered) this.run?.refused.add(tool);
@@ -216,6 +230,18 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       emit: record => this.emit(record),
       newId: prefix => this.id(prefix),
       now: () => this.now(),
+    });
+    this.elicitation = descriptor(dialect.runtime)?.capabilities.elicitation === "form" && dialect.questions ? "form" : "reject";
+    this.tiers = elicitationTiers(this.elicitation);
+    this.questions = dialect.questions && new QuestionRelay<Run>(dialect.questions, {
+      runtimeGen: config.runtimeGen,
+      reply: (id, result) => this.peer.reply(id, result),
+      reject: (id, code, message) => this.peer.reject(id, code, message),
+      record: (run, kind, status, data, item, ids) => this.record(run, kind, status, data, item, ids),
+      emit: record => this.emit(record),
+      newId: prefix => this.id(prefix),
+      now: () => this.now(),
+      trace: (run, what) => this.trace(run, what),
     });
   }
 
@@ -249,16 +275,10 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     try {
       // The saved quarantine is read again before every process open.
       this.config.state.beforeOpen();
-      this.peer = await openManagedAcpPeer(this.dialect, {
-        binary: this.config.binary, env: this.config.env, cwd: this.config.cwd, signal: abort.signal,
-        close: { termAfterMs: this.timing.termAfterMs, killAfterMs: this.timing.killAfterMs },
-        ...(this.config.artifactEnv && { artifactEnv: this.config.artifactEnv }),
-        onMessage: message => this.receive(message),
-        onExit: () => { this.closed = true; },
-        ...(this.config.log && { log: this.config.log }),
-        ...(this.config.now && { now: this.config.now }),
-      });
-      await Promise.race([this.openSession(), expired]);
+      await this.launch(abort.signal);
+      // §10.5: form elicitation is advertised only when the version discovery read is listed.
+      const advertise = this.elicitation === "form" && this.config.state.relaysQuestions(this.config.discoveredVersion);
+      await Promise.race([this.openSession(advertise, abort.signal), expired]);
     } catch (error) {
       await this.close();
       throw error;
@@ -267,9 +287,23 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     }
   }
 
-  private async openSession() {
+  private async launch(signal: AbortSignal) {
+    const launch = ++this.launched;
+    this.peer = await openManagedAcpPeer(this.dialect, {
+      binary: this.config.binary, env: this.config.env, cwd: this.config.cwd, signal,
+      close: { termAfterMs: this.timing.termAfterMs, killAfterMs: this.timing.killAfterMs },
+      ...(this.config.artifactEnv && { artifactEnv: this.config.artifactEnv }),
+      onMessage: message => { if (launch === this.launched) this.receive(message); },
+      onExit: () => { if (launch === this.launched) this.closed = true; },
+      ...(this.config.log && { log: this.config.log }),
+      ...(this.config.now && { now: this.config.now }),
+    });
+  }
+
+  private async openSession(advertise: boolean, signal: AbortSignal): Promise<void> {
     const initialized = object(await this.peer.request("initialize", {
-      protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "bosun", version: "0.1.0" },
+      protocolVersion: 1, clientCapabilities: advertise ? { elicitation: { form: {} } } : {},
+      clientInfo: { name: "bosun", version: "0.1.0" },
     }));
     if (initialized.protocolVersion !== 1) throw new Error("Unsupported ACP version");
     // The version gate runs after initialize and before any session call.
@@ -278,6 +312,14 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     const gate = this.config.state.versionGate(this.version);
     if (this.config.discoveredVersion !== undefined && this.config.discoveredVersion !== this.version) this.config.state.forgetLogin();
     if (gate) throw this.dialect.unavailable(gate.failure);
+    if (advertise && !this.config.state.relaysQuestions(this.version)) {
+      // §10.5: a form advertised to a version that is not listed. Closed before any session call, opened again without.
+      this.launched++;
+      await this.peer.close();
+      await this.launch(signal);
+      return this.openSession(false, signal);
+    }
+    this.relaying = advertise;
     this.unsubscribe = this.config.state.quarantine.onQuarantine(version => {
       if (version === this.version) this.quarantined();
     });
@@ -463,7 +505,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     const ack = Promise.withResolvers<boolean>();
     const run: Run = {
       id: input.run, trigger: input.trigger, interrupted: false, accepted: ack.resolve, input,
-      tools: new Map(), rows: new Map(), refused: new Set(), traced: new Set(),
+      tools: new Map(), rows: new Map(), refused: new Set(), questions: new Map(), traced: new Set(),
     };
     this.run = run;
     let written = false;
@@ -548,6 +590,10 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     // initiated, is checked, and every refusal of this window leaves the check; only then is the halt read, so a breach
     // found at the end of the window fails the run.
     const unconfirmed = run.accepted !== undefined;
+    // Open questions first (§10.5): a turn that ended on its own went on without an answer; otherwise the process or the
+    // turn is gone.
+    this.questions?.closeAll(resulted && !this.closed ? "skipped" : "runtime_restarted", !this.closed);
+    this.questions?.flush();
     this.permissions.cancelAll(this.closed ? "runtime_restarted" : !unconfirmed && run.interrupted ? "interrupted" : "run_ended", !this.closed);
     this.tripwire.windowEnded(resulted && !this.closed && !run.interrupted && !run.halt);
     clearTimeout(run.safeStop);
@@ -585,6 +631,13 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       this.closeRow(tool);
       this.emit(this.record(run, ...this.rowBody(row, run.tools.get(tool) ?? {}, "interrupted"), row.item, { item: tool }));
     }
+    this.questions?.present(run, {
+      relaying: this.relaying,
+      canPrompt: !this.halted && !run.halt && !restrictiveRules(this.config.approvalRules?.()) &&
+        !this.config.state.versionGate(this.version),
+    });
+    // A question call's later reports go nowhere: its presentation is decided.
+    for (const tool of run.questions.keys()) this.closeRow(tool);
     this.run = null;
     if (this.halted === "drift" || this.halted === "quarantine") void this.close();
     return { run: run.id, status, ...(failure ? { failure } : {}) };
@@ -608,7 +661,8 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     } catch {
       sent = false;
     }
-    // Every open request is answered `cancelled` after the cancel notification.
+    // After the cancel notification, every open question is answered `cancel`, then every open request `cancelled`.
+    sent = (this.questions?.closeAll("skipped", !this.closed) ?? true) && sent;
     sent = this.permissions.cancelAll("interrupted", !this.closed) && sent;
     if (input.force) {
       await this.close();
@@ -625,6 +679,9 @@ class ManagedAcpAdapter implements RuntimeAdapter {
 
   async close() {
     this.closed = true;
+    // A process that is ending gets no reply: its open questions close as restarted.
+    this.questions?.closeAll("runtime_restarted", false);
+    this.questions?.flush();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     await this.peer?.close();
@@ -643,6 +700,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     if (run || reason !== "rules") {
       try { this.peer.notify("session/cancel", { sessionId: this.session }); } catch { /* The process is gone. */ }
     }
+    this.questions?.closeAll("skipped", !this.closed);
     this.permissions.cancelAll(reason === "drift" ? "mode_changed" : reason === "quarantine" ? "quarantined" : "rules_changed", !this.closed);
     const stop = reason === "drift" ? "modeChanged" : reason === "rules" ? "rulesChanged"
       : this.breachedHere ? "unmediatedAction" : "quarantined";
@@ -696,6 +754,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       }
       this.state(update);
       const tool = kind === "tool_call" || kind === "tool_call_update" ? update.toolCallId : undefined;
+      if (typeof tool === "string" && !run) this.questions?.outside(tool, update);
       if (typeof tool === "string" && this.closedRows.has(tool)) return;
       const late = typeof tool === "string" ? this.lateRows.get(tool) : undefined;
       if (late && late !== run) {
@@ -713,11 +772,17 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       return;
     }
     if (typeof id !== "number" && typeof id !== "string") {
-      if (tier(CLIENT_NOTIFICATIONS, method) !== "consumed") this.trace(run, `notification ${logName(method)}`);
+      // Closes the card of the request it names; one that names a permission request leaves it open until the turn ends.
+      if (this.elicitation === "form" && method === "$/cancel_request") this.questions?.cancelRequest(params.requestId);
+      if (tier(this.tiers.notifications, method) !== "consumed") this.trace(run, `notification ${logName(method)}`);
       return;
     }
     if (method === "session/request_permission") {
       this.permissionRequest(run, id, params);
+      return;
+    }
+    if (method === "elicitation/create" && this.elicitation === "form") {
+      this.question(run, id, params);
       return;
     }
     if (typeof method === "string" && method.toLowerCase().includes("elicit")) {
@@ -731,8 +796,20 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     }
     // fs/*, terminal/* and unknown methods. Parameter values may hold paths or file content: log keys only.
     const keys = Object.keys(params).slice(0, 16).map(logName).sort().join(",");
-    this.trace(run, `request ${logName(method)}${tier(CLIENT_REQUESTS, method) ? "" : " (not in schema)"} keys=${keys || "-"}`);
+    this.trace(run, `request ${logName(method)}${tier(this.tiers.requests, method) ? "" : " (not in schema)"} keys=${keys || "-"}`);
     this.peer.reject(id, -32601, "Unsupported ACP request");
+  }
+
+  /** `elicitation/create` of a runtime whose forms become question cards. */
+  private question(run: Run | null, id: RpcId, params: Json) {
+    const own = params.sessionId === this.session;
+    if (!this.relaying) {
+      if (run && !run.interrupted && own) this.questions!.notice(run, this.dialect.questions!.notices.unavailable, params.toolCallId as string);
+      this.peer.reject(id, -32601, "Elicitation is unsupported");
+      return;
+    }
+    if (run && own) this.confirm(run);
+    this.questions!.form(run, id, params, { own, accepting: !!run && !run.interrupted && !run.halt && !this.grantRefusal() });
   }
 
   /**
@@ -775,6 +852,22 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     // The call asks again, admitted: from now on it belongs to the window it asks in.
     this.lateRows.delete(tool);
     this.closedRows.delete(tool);
+    const refusal = this.questions?.refusePermission(merged, params);
+    if (refusal) {
+      // The question tool, or metadata Bosun cannot show: never published, never granted, and tracked like any refusal.
+      if (run) {
+        this.confirm(run);
+        if (refusal === "P1") this.questions!.notice(run, this.dialect.questions!.notices.unavailable, tool);
+        else this.emit(this.record(run, "notice", "completed", {
+          level: "warning", code: this.dialect.notices.permissionUnavailable.notice,
+          text: `${this.name} sent metadata with a permission request that Bosun does not show; it was answered cancelled`,
+        }));
+      }
+      const delivered = cancel();
+      if (delivered) run?.refused.add(tool);
+      this.tripwire.answered(tool, id, "cancelled", merged, delivered);
+      return;
+    }
     if (run && !run.interrupted && !run.halt) {
       this.confirm(run);
       this.permissions.request(run, id, params);
@@ -870,7 +963,13 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       if (tier(this.dialect.toolContent, type) !== "rendered") this.trace(run, `tool_content ${logName(type)}`);
     }
     this.permissions.toolCall(run, tool, update);
-    this.row(run, tool, run.tools.get(tool) ?? {});
+    const call = run.tools.get(tool) ?? {};
+    // A question call is never written as it goes; a row it had before it named the question tool takes no more updates.
+    if (this.questions?.track(run, tool, call)) {
+      run.rows.delete(tool);
+      return;
+    }
+    this.row(run, tool, call);
   }
 
   /**
@@ -983,8 +1082,9 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     return this.permissions.resolve(run && !run.interrupted && !run.halt ? run : undefined, input);
   }
 
-  async answer(): Promise<CommandResult> {
-    return { ok: false, code: "stale_question" };
+  /** A signed answer or decline of a question card. It is never a grant. */
+  async answer(input: VerifiedAnswer): Promise<CommandResult> {
+    return this.questions?.answer(input) ?? { ok: false, code: "stale_question" };
   }
 }
 

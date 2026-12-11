@@ -72,3 +72,9 @@ describe("inventory readers", () => {
     expect(open(mac, { taskProfileChildren: true })).not.toHaveProperty("taskProfileChildren");
   });
 });
+
+test("a runtime row's relaysQuestions is kept only as literal true", () => {
+  const read = (relaysQuestions: unknown) => readRuntimeSummaries([{ id: "agy", login: "logged_in", relaysQuestions }])![0]!;
+  expect(read(true).relaysQuestions).toBe(true);
+  for (const value of [false, "true", 1, null, {}, undefined]) expect(read(value)).not.toHaveProperty("relaysQuestions");
+});
