@@ -2,8 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { type Env, userHome } from "../../config.ts";
 import { runArgv, type Runner } from "../../exec.ts";
-import { scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
-import { runtimeEnv } from "../../runtimes.ts";
+import { runtimeEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
 
 export interface ClaudeLaunchPolicy {
   /** Opt in only through a trusted per-machine configuration. */
@@ -29,6 +28,11 @@ export function claudeLaunchEnv(inherited: Env, policy: ClaudeLaunchPolicy = {})
 /** Transcript location for a Claude process with this effective environment. */
 export function claudeStateHome(env: Env): string {
   return resolve(env.CLAUDE_CONFIG_DIR || join(userHome(env), ".claude"));
+}
+
+/** The global config file (`.claude.json`) such a process reads: in the config directory the launch sets, else in the home. */
+export function claudeConfigFile(env: Env): string {
+  return env.CLAUDE_CONFIG_DIR ? join(claudeStateHome(env), ".claude.json") : join(userHome(env), ".claude.json");
 }
 
 /** A live TUI updates this hint on resume. The CLI status command can write settings at startup. */

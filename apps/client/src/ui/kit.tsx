@@ -2,6 +2,7 @@
 // `.btn`, `.icon-btn`, `.badge`, `.task`, `.task-foot` and `.chip`, in theme.json's tokens.
 import { effect, Image, type JSX, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
 import { asGroup } from "./a11y";
+import { seriesOf, tileClasses, tileGlyph } from "../data/runtime-registry";
 import type { PressProps } from "./decisionGuard";
 import arrowUp from "../../assets/icons/arrow-up.svg";
 import asterisk from "../../assets/icons/asterisk.svg";
@@ -164,20 +165,14 @@ export function Dot(props: { color: string; size?: number; label?: string; testI
   );
 }
 
-/** Series color of a runtime: Codex blue, Claude orange. */
+/** Series color of a runtime: Codex blue, Claude orange (data/runtime-registry.ts). */
 export function seriesColor(runtime: string): string {
-  if (runtime.includes("Codex")) return "bg-series-codex";
-  if (runtime.includes("Claude")) return "bg-series-claude";
-  if (runtime.includes("DSH")) return "bg-series-dsh";
-  return "bg-description";
+  return seriesOf(runtime)?.dot ?? "bg-description";
 }
 
 /** A runtime's series color as a hex value (icon tints). */
 export function seriesInk(runtime: string): string {
-  if (runtime.includes("Codex")) return ink.codex;
-  if (runtime.includes("Claude")) return ink.claude;
-  if (runtime.includes("DSH")) return ink.dsh;
-  return ink.description;
+  return token(seriesOf(runtime)?.ink ?? "description");
 }
 
 export type TileStatus = "waiting" | "running" | "new" | null;
@@ -192,15 +187,10 @@ const tileStatusClass: Record<Exclude<TileStatus, null>, string> = {
  * (an asterisk for Claude, a hexagon for Codex). */
 export function RuntimeTile(props: { runtime: string; status?: TileStatus; size?: number; brand?: boolean; label?: string; statusTestID?: string }) {
   const size = () => props.size ?? 18;
-  const glyph = (): IconName => !props.brand ? "prompt" : props.runtime.includes("Claude") ? "asterisk" : props.runtime.includes("Codex") ? "hexagonDot" : "prompt";
+  const glyph = (): IconName => !props.brand ? "prompt" : tileGlyph(props.runtime);
   return (
     <View accessibilityLabel={props.label} class="items-center justify-center" style={{ width: size(), height: size(), borderRadius: size() <= 14 ? 4 : 6 }}
-      classList={{
-        "bg-series-codex/15": props.runtime.includes("Codex"),
-        "bg-series-claude/15": props.runtime.includes("Claude"),
-        "bg-series-dsh/15": props.runtime.includes("DSH"),
-        "bg-fill-weak": !/Codex|Claude|DSH/.test(props.runtime),
-      }}>
+      classList={tileClasses(props.runtime)}>
       <Icon name={glyph()} size={Math.round(size() * 0.67)} color={seriesInk(props.runtime)} />
       <If when={props.status}>
         {(st) => (

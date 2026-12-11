@@ -5,11 +5,13 @@
 // `runtimes/<id>.ts`. The wire validators in `@bosun/protocol` and `@bosun/identity` keep their own closed lists.
 import type { ProfileId } from "@bosun/protocol";
 import type { Env } from "../config.ts";
+import type { ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import type { Runner } from "../exec.ts";
 import type { AdapterConfig, BosunMode, RuntimeAdapter } from "../adapters/types.ts";
 import type { FactoryOptions } from "../adapters/factory.ts";
 import type { AdapterFactory } from "../thread.ts";
-import type { ProbeContext, ProbeRow } from "../inventory/runtimes-probe.ts";
+import type { ProbeContext, ProbeOptions, ProbeRow } from "../inventory/runtimes-probe.ts";
+import type { RuntimeUpdateFields } from "../runtime-updates/sources.ts";
 import type { RuntimeStatus } from "../runtimes.ts";
 import { AGY } from "./agy.ts";
 import { CLAUDE } from "./claude.ts";
@@ -32,6 +34,16 @@ export interface LoginContext {
   binary: string;
   run: Runner;
   timeoutMs: number;
+  /** The Claude launch policy, so a login check reads the home a launch would use. */
+  claudeLaunchPolicy?: ClaudeLaunchPolicy;
+}
+
+/** What `bosund status` gives a runtime that asks its own process who is signed in. */
+export interface StatusLoginContext {
+  env: Env;
+  binary: string;
+  timeoutMs: number;
+  options: Pick<ProbeOptions, "readCodexAccount">;
 }
 
 /** What an adapter opener gets from the production factory. */
@@ -58,6 +70,8 @@ export interface RuntimeDescriptor {
     /** This runtime's own absolute install locations, tried last. */
     candidates(home: string): string[];
   };
+  /** How this CLI is installed and updated, for the update checks. */
+  readonly update: RuntimeUpdateFields;
   /** Discovery and the inventory probe run this runtime in the writer's login-shell environment when one is given. */
   readonly loginShellEnv: boolean;
   /** The environment of `--version`, in runtime discovery and in the inventory probe. */
@@ -69,6 +83,11 @@ export interface RuntimeDescriptor {
   readonly version: "parsed" | "first_line";
   /** Read-only login check from the runtime's own files; it never reads secret values. */
   login(ctx: LoginContext): Promise<LoginInfo>;
+  /**
+   * For a runtime whose login files cannot tell what the inventory publishes: `bosund status` asks the runtime itself.
+   * Returns the state and where it came from, or undefined where it does not answer.
+   */
+  statusLogin?(ctx: StatusLoginContext): Promise<{ state: LoginState; detail: string } | undefined>;
   /** The inventory probe after `--version`: login, accounts, catalog and quota. Without it, `login` alone. */
   probe?(ctx: ProbeContext): Promise<ProbeRow>;
   /** Where the model catalog comes from. */

@@ -19,6 +19,8 @@ import { readInviteFile, readInviteStdin } from "./join-invite.ts";
 import { addProject, FileProjectRegistry, listProjects, projectsPath } from "./projects/index.ts";
 import { type Runner, runArgv } from "./exec.ts";
 import { type DiscoveryOptions, type RuntimeStatus, discoverRuntimes } from "./runtimes.ts";
+import type { CodexAccountReader } from "./inventory/runtimes-probe.ts";
+import { descriptor } from "./runtimes/registry.ts";
 import {
   type ServiceContext,
   type ServiceStatus,
@@ -60,6 +62,8 @@ export interface CliIO {
   platform: NodeJS.Platform;
   confirm?(prompt: string, signal: AbortSignal): Promise<boolean>;
   readInviteStdin?(): Promise<string>;
+  /** Replaces the Codex app-server account read of `status` (tests). */
+  readCodexAccount?: CodexAccountReader;
   /** Overrides for runtime discovery (tests keep it hermetic with `extraDirs: []`). */
   discovery?: Omit<DiscoveryOptions, "env" | "run">;
 }
@@ -202,6 +206,24 @@ function describeService(s: ServiceStatus | null): string {
   return `${s.platform}: ${parts.join(", ")}`;
 }
 
+/**
+ * Sign-in as the inventory reads it, for a runtime whose files cannot tell (descriptor `statusLogin`). Where the runtime
+ * does not answer, what the files suggest stands.
+ */
+async function withReportedSignIn(runtimes: RuntimeStatus[], io: CliIO): Promise<RuntimeStatus[]> {
+  return Promise.all(runtimes.map(async runtime => {
+    const spec = descriptor(runtime.id);
+    if (!spec?.statusLogin || !runtime.path || runtime.error) return runtime;
+    const reported = await spec.statusLogin({
+      binary: runtime.path, env: spec.loginShellEnv ? io.discovery?.nativeEnv ?? io.env : io.env,
+      timeoutMs: io.discovery?.timeoutMs ?? 10_000,
+      options: { ...(io.readCodexAccount && { readCodexAccount: io.readCodexAccount }) },
+    });
+    return !reported || reported.state === runtime.login.state ? runtime
+      : { ...runtime, login: { state: reported.state, method: null, detail: reported.detail } };
+  }));
+}
+
 async function cmdStatus(args: ParsedArgs, io: CliIO): Promise<number> {
   rejectUnknown(args, ["json"]);
   const paths = bosunPaths(bosunHome(io.env));
@@ -212,7 +234,7 @@ async function cmdStatus(args: ParsedArgs, io: CliIO): Promise<number> {
   log.close();
   const platform = servicePlatform(io.platform);
   const [runtimes, pid, service] = await Promise.all([
-    discoverRuntimes({ ...io.discovery, env: io.env, run: io.run }),
+    discoverRuntimes({ ...io.discovery, env: io.env, run: io.run }).then(found => withReportedSignIn(found, io)),
     daemonPid(paths),
     platform ? serviceStatus(serviceStatusContext(serviceContext(paths, io))) : Promise.resolve(null),
   ]);

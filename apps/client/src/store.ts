@@ -1,6 +1,7 @@
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
+import { runtimeByLabel } from "./data/runtime-registry";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
@@ -82,7 +83,9 @@ import { advertisesScratch, scratchGroupKey, scratchRefusal } from "./projects/s
 import { progressView, subtaskItem, type RunProgress } from "./data/progress";
 import { lastProgressAt } from "./data/quiet-run";
 import { withPullRequests } from "./data/pull-requests";
-import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, openNewTerminalTab, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { rememberWorkspace, workspaceMemoryKey, type NewThreadWorkspaceChoice, type RememberedWorkspaces } from "./data/new-thread-workspace";
+import { sharingIndex, type SharingIndex } from "./data/workspace-sharing";
 import { importedAt, isImported, resolveImportedResume, type ContinueMethod, type ContinueResult } from "./data/t3";
 import type {
   ApprovalDecision,
@@ -312,6 +315,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   repository = source.chatSettings, attachmentExporter = directory?.attachmentExporter) {
   const preferences = directory?.preferences ?? createPreferences(repository);
   const modelChoices = directory?.modelChoices ?? createModelChoices(repository);
+  const workspaceChoices = directory?.workspaceChoices ?? createWorkspaceChoices(repository);
   const connection = signal<ConnectionState>(source.connection());
   const metadataRecovery = signal<ReadonlySet<ThreadId>>(new Set());
   const machines = directory?.machines ?? signal<Machine[]>([]);
@@ -1163,6 +1167,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return topLevelThreads(q ? rows.filter((t) => (includeArchived() || !t.archived) && t.title.toLowerCase().includes(q)) : rows.filter((t) => !t.archived));
   });
   /** Archived threads leave the project tree and wait in the sidebar's 已归档 section, newest first. */
+  const workspaceSharing = directory?.workspaceSharing ?? computed(() => sharingIndex(threads()));
   const archivedThreads = computed(() => threads().filter((t) => t.archived && !t.relationshipHeader?.codexChild)
     .sort((a, b) => sortTime(b) - sortTime(a)));
   const archivedOpen = signal(false);
@@ -2492,7 +2497,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Only Claude Code supports immediate mid-turn permission mode switching via SDK `query.setPermissionMode`. */
   const supportsMidTurnModeSwitch = () => {
     const location = summary()?.location;
-    return !!location && runtimeId(location.runtime) === "claude";
+    return !!location && !!runtimeByLabel(location.runtime)?.midTurnModeSwitch;
   };
   const sendMode = async (id: string, request: ModeRequest, machine: string, strict = false): Promise<PermissionMode | undefined> => {
     patchRequest(id, request, { state: "sending" });
@@ -3758,6 +3763,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     chatSettingsOpen,
     preferences,
     modelChoices,
+    workspaceChoices,
+    /** Which unarchived threads work in each directory (data/workspace-sharing), once per thread list. */
+    workspaceSharing,
     replyCompletion,
     lastSendAt: () => sentAt,
     status,
@@ -3871,6 +3879,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     },
     screen,
     selectedId,
+    /** Threads viewed on this client, most recent first. */
+    recentThreads: (): ThreadId[] => history.slice().reverse(),
     loadedId,
     summary,
     runLabelOf,
@@ -4000,6 +4010,19 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           split.open({ kind: "terminal" });
         }
       });
+    },
+    /** The sign-in and update sheets' shortcut: that thread, with a new tab in its bottom terminal. Nothing is typed into it. */
+    openSignInTerminal: (id: ThreadId) => {
+      // Counted before the thread opens: a terminal view that mounts on the way opens a thread's first terminal itself.
+      const before = terminals.get(resolveThread(id))?.getSnapshot().tabs.length ?? 0;
+      void open(id);
+      const tabs = terminal();
+      if (!tabs || !terminalEntry()) return;
+      openNewTerminalTab(tabs, () => batch(() => {
+        split.restoreMain();
+        split.close("terminal");
+        setTerminalOpen(true);
+      }), before);
     },
     closeTerminal: () => batch(() => {
       setTerminalOpen(false);
@@ -4717,6 +4740,27 @@ function createModelChoices(repository?: ChatSettingsRepository) {
   };
 }
 
+/** The workspace of the last thread created per project (device setting `newThreadWorkspace`). Written when a thread is
+ * created, never on a toggle; read for the new-thread default. */
+function createWorkspaceChoices(repository?: ChatSettingsRepository) {
+  const saved = signal<RememberedWorkspaces>({});
+  const loaded = Promise.resolve().then(() => repository?.readWorkspaceChoices()).then(read => {
+    // A choice made before the read finished is newer than the stored one.
+    if (read) saved.update(now => Object.entries(now).reduce((all, [key, choice]) => rememberWorkspace(all, key, choice), read));
+  }, () => {});
+  let writes = loaded;
+  return {
+    get: (machineId: string, projectId: string): NewThreadWorkspaceChoice | undefined => saved()[workspaceMemoryKey(machineId, projectId)],
+    all: () => saved(),
+    loaded,
+    settled: () => writes,
+    remember(machineId: string, projectId: string, choice: NewThreadWorkspaceChoice) {
+      saved.update(now => rememberWorkspace(now, workspaceMemoryKey(machineId, projectId), choice));
+      if (repository) writes = writes.then(() => repository.writeWorkspaceChoices(saved())).catch(() => {});
+    },
+  };
+}
+
 type StoreDirectory = {
   attachmentExporter?: AttachmentExporter | undefined;
   machines: Signal<Machine[]>;
@@ -4727,6 +4771,8 @@ type StoreDirectory = {
   chatSettingsOpen: Signal<boolean>;
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
+  workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;
+  workspaceSharing?: () => SharingIndex;
   showUsageLimits?: () => void;
 };
 

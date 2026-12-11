@@ -79,6 +79,8 @@ export interface CommandActions {
   /** Saves the machine's terminal preference. Observe the effective mode through verified discovery (§5.12). */
   setTerminalPolicy?(machineId: string, mode: TerminalPolicyMode, ifRevision: number): Promise<void>;
   setRuntimeBilling?(machineId: string, runtime: RuntimeBillingRuntime, mode: RuntimeBillingMode, ifRevision: number): Promise<void>;
+  /** Turns the machine's update checks on or off (§5.16). Observe the value through verified discovery. */
+  setRuntimeUpdateChecks?(machineId: string, enabled: boolean, ifRevision: number): Promise<void>;
   machineStatus?(machineId: string): Promise<{ inventorySeq: number; lastSeenAt: number }>;
   /** Revoke the exact enrolled machine after the user confirms. It may be offline. */
   removeMachine?: ((machineId: string) => Promise<MachineRemovalResult>) | undefined;

@@ -2,6 +2,7 @@ import { runtimeLimitIsCurrent, type RuntimeLimitSummary } from "@bosun/identity
 import { runtimeNames } from "./runtime-labels";
 import type { ConnectionState, Machine, Runtime } from "./types";
 import type { UsageFilter } from "./usageModel";
+import { runtimeById } from "./runtime-registry";
 
 export type RuntimeQuota = {
   runtime: Runtime;
@@ -43,14 +44,12 @@ export function usageQuota(
   });
 }
 
-const LIVE_QUOTA_RUNTIMES = new Set(["claude", "codex"]);
-
 /** True when at least one online machine has a logged-in quota-bearing runtime (Claude/Codex) without current quota windows. */
 export function hasMissingLiveQuota(machines: readonly Machine[], now: number): boolean {
   for (const machine of machines) {
     if (!machine.online || machine.presenceUnknown || machine.runtimes == null) continue;
     for (const runtime of machine.runtimes) {
-      if (!LIVE_QUOTA_RUNTIMES.has(runtime.id) || runtime.login !== "logged_in") continue;
+      if (!runtimeById(runtime.id)?.usage.liveQuota || runtime.login !== "logged_in") continue;
       const hasRuntimeWindow = runtime.limits.some(limit =>
         (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now));
       const hasAccountWindow = (machine.usage?.accounts ?? []).some(account =>

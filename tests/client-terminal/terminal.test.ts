@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createTerminalRateLimiter, createTerminalTabs, DEFAULT_TERMINAL_LIMITS, machineSupportsTerminal,
-  terminalAvailability,
+  openNewTerminalTab, signInTerminalTarget, terminalAvailability,
   type TerminalErrorCode, type TerminalExit, type TerminalHandle, type TerminalLimits, type TerminalLinkState,
   type TerminalOpenRequest, type TerminalSink, type TerminalTabs, type TerminalTransport,
 } from "../../apps/client/src/data/terminal";
@@ -369,6 +369,30 @@ describe("lifecycle", () => {
     expect(cursor.tabs.getSnapshot().tabs[0]!.state).toBe("live");
   });
 
+  test.each(["terminal_denied", "terminal_disabled", "terminal_unpinned", "unknown_project", "project_removed"] as const)(
+    "a %s refusal is shown at once and never retried", code => {
+      for (const reached of ["on the first open", "on a live terminal"]) {
+        const { tabs, transport, advance } = setup();
+        tabs.add();
+        const handle = transport.handles[0]!;
+        if (reached === "on a live terminal") handle.emitState("live");
+        handle.emitError(code);
+        advance(60_000);
+        expect(tabs.getSnapshot().tabs[0]).toMatchObject({ state: "closed", error: code });
+        expect(handle.attaches).toEqual([]);
+        expect(transport.handles).toHaveLength(1);
+      }
+    });
+
+  test("an unavailable writer is still retried", () => {
+    const { tabs, transport, advance } = setup();
+    tabs.add();
+    transport.handles[0]!.emitError("unavailable");
+    advance(1_000);
+    expect(tabs.getSnapshot().tabs[0]).toMatchObject({ state: "reconnecting" });
+    expect(transport.handles[0]!.attaches).toEqual([0]);
+  });
+
   test("dispose detaches terminals without closing them", () => {
     const { tabs, live } = setup();
     tabs.add();
@@ -492,5 +516,86 @@ describe("input and limits", () => {
     time += 1000;
     expect(limiter.tryTake(1, 65_535)).toBe(true);
     expect(limiter.tryTake(1, 65_536)).toBe(false);
+  });
+});
+
+describe("the sign-in sheet's terminal shortcut", () => {
+  const machine = { id: "dev_m", online: true, inventorySeq: 1, terminalInstance: INSTANCE,
+    terminalPolicy: { mode: "account" as const, revision: 1, localOverride: null } };
+  const projects = ["prj_a", "prj_b"].map(id => ({ id, machineId: "dev_m", name: `name of ${id}`, remote: null, branch: null,
+    runtimes: [], lastUsedAt: null }));
+  const thread = (id: string, projectId: string | undefined, updatedAt: number, extra: Record<string, unknown> = {},
+    location: Record<string, unknown> = {}) => ({
+    id, title: id, updatedAt, badge: null, messageCount: 0, subtasks: [],
+    location: { machineId: "dev_m", runtime: "Codex" as const, project: "", ...(projectId && { projectId }),
+      path: "", model: "", branch: "", mode: "", ...location },
+    ...extra,
+  }) as never;
+  const target = (threads: never[], overrides: Partial<Parameters<typeof signInTerminalTarget>[0]> = {},
+    context: Partial<Parameters<typeof signInTerminalTarget>[1]> = {}) => signInTerminalTarget(
+    { ...machine, ...overrides }, { threads, projects, connection: "connected", writable: () => true, ...context });
+
+  test("opens in the most recently used thread of the only project that qualifies", () => {
+    const threads = [thread("thr_old", "prj_a", 1), thread("thr_new", "prj_a", 5), thread("thr_scratch", "prj_a", 9, {}, { scratch: true }),
+      thread("thr_none", undefined, 9), thread("thr_other", "prj_b", 9, {}, { machineId: "dev_other" }),
+      thread("thr_unregistered", "prj_gone", 9), thread("thr_archived", "prj_b", 9, { archived: true })];
+    expect(target(threads)).toEqual({ kind: "thread", thread: "thr_new" });
+  });
+
+  test("asks which project when several qualify, most recent first", () => {
+    expect(target([thread("thr_a", "prj_a", 2), thread("thr_b", "prj_b", 3), thread("thr_a2", "prj_a", 1)])).toEqual({
+      kind: "pick", candidates: [
+        { thread: "thr_b", projectId: "prj_b", project: "name of prj_b" },
+        { thread: "thr_a", projectId: "prj_a", project: "name of prj_a" },
+      ],
+    });
+  });
+
+  test("is offered only under §5.12's rules", () => {
+    const threads = [thread("thr_a", "prj_a", 1)];
+    expect(target(threads)).toBeDefined();
+    expect(target(threads, { terminalInstance: undefined })).toBeUndefined();
+    expect(target(threads, { online: false })).toBeUndefined();
+    expect(target(threads, {}, { connection: "reconnecting" })).toBeUndefined();
+    expect(target(threads, { terminalPolicy: undefined })).toBeUndefined();
+    expect(target(threads, { terminalPolicy: { mode: "disabled", revision: 1, localOverride: null } })).toBeUndefined();
+    expect(target(threads, { terminalPolicy: { mode: "account", revision: 1, localOverride: "disabled" } })).toBeUndefined();
+    expect(target(threads, { terminalPolicy: { mode: "disabled", revision: 1, localOverride: "account" } })).toBeDefined();
+    expect(target(threads, {}, { writable: () => false })).toBeUndefined();
+    expect(target(threads, {}, { projects: [] })).toBeUndefined();
+    expect(target([])).toBeUndefined();
+  });
+
+  test.each([
+    ["already shown when the panel appears", false],
+    ["shown by the panel itself as it appears", true],
+  ])("opens exactly one new terminal and sends it no input (%s)", (_, panelOpensOne) => {
+    const t = setup();
+    openNewTerminalTab(t.tabs, () => { if (panelOpensOne) t.tabs.add(); });
+    expect(t.transport.handles).toHaveLength(1);
+    expect(t.transport.handles[0]!.request).toMatchObject({ threadId: "thr_1", machineId: "dev_m", instance: INSTANCE });
+    t.live();
+    t.advance(60_000);
+    expect(t.transport.handles[0]!.inputs).toEqual([]);
+  });
+
+  test("adds none when a panel opened the first terminal while the thread was brought on screen", () => {
+    const t = setup();
+    // The thread had none; its panel mounted with the thread and opened one before the shortcut looked.
+    t.tabs.add();
+    openNewTerminalTab(t.tabs, () => {}, 0);
+    expect(t.transport.handles).toHaveLength(1);
+  });
+
+  test("adds a tab beside the terminals a thread already has, after attaching them again", () => {
+    const t = setup();
+    t.tabs.add();
+    const first = t.live();
+    t.tabs.setPanelVisible(false);
+    openNewTerminalTab(t.tabs, () => {});
+    expect(t.transport.handles).toHaveLength(2);
+    expect(first.attaches).toEqual([0]);
+    expect(t.tabs.getSnapshot().focusedId).toBe(ids(t.tabs)[1]!);
+    expect(t.transport.handles.flatMap(handle => handle.inputs)).toEqual([]);
   });
 });

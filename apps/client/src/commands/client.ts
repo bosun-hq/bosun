@@ -6,6 +6,7 @@ import {
 } from "@bosun/protocol";
 import { PR_CHECKOUT, PR_CHECKOUT_TTL_MS, parsePrCheckoutRequest, type PrCheckoutResult } from "@bosun/protocol";
 import { isRuntimeBillingMode, MAX_RUNTIME_BILLING_TTL_MS, RUNTIME_BILLING_RUNTIMES, RUNTIME_BILLING_SET,
+  MAX_RUNTIME_UPDATE_CHECKS_TTL_MS, RUNTIME_UPDATE_CHECKS_SET,
   type RuntimeBillingMode, type RuntimeBillingRuntime } from "@bosun/protocol";
 import { PERMISSION_CLIENT_OPS, parsePermissionCommand, readPermissionResult, type PermissionCommand } from "@bosun/protocol";
 import { canonicalBytes, sealBox } from "@bosun/crypto";
@@ -194,6 +195,15 @@ export class CommandClient {
     }
     const expiresAt = Date.now() + MAX_RUNTIME_BILLING_TTL_MS / 2;
     await this.sendTo(target, { op: RUNTIME_BILLING_SET, runtime, mode, ifRevision, expiresAt },
+      Math.min(30_000, this.resultTimeoutMs));
+  }
+
+  async setRuntimeUpdateChecks(target: string, enabled: boolean, ifRevision: number): Promise<void> {
+    if (!isDeviceId(target) || typeof enabled !== "boolean" || !isPolicyRevision(ifRevision)) {
+      throw new ProtocolError("invalid", "Invalid runtime update check change");
+    }
+    const expiresAt = Date.now() + MAX_RUNTIME_UPDATE_CHECKS_TTL_MS / 2;
+    await this.sendTo(target, { op: RUNTIME_UPDATE_CHECKS_SET, enabled, ifRevision, expiresAt },
       Math.min(30_000, this.resultTimeoutMs));
   }
 
@@ -901,7 +911,7 @@ export class CommandClient {
         }
         pending.finish(result);
       } catch (error) {
-        if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
+        if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === RUNTIME_UPDATE_CHECKS_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
             pending.op === PROJECT_REMOVE || pending.op === THREAD_DELETE || pending.op === TASK_CANCEL || pending.op === TASK_REOPEN ||
             pending.op === TASK_RETRY) {
           pending.fail(error);
@@ -1039,6 +1049,7 @@ export class CommandClient {
     this.requireThreadNotDeleted(body);
     if (body.op !== "read_ref" && body.op !== "project_add" && body.op !== PROJECT_REMOVE && body.op !== "scratch_list" && body.op !== "native_rule_revoke" &&
         body.op !== "machine_direct_set" && body.op !== TERMINAL_POLICY_SET && body.op !== RUNTIME_BILLING_SET &&
+        body.op !== RUNTIME_UPDATE_CHECKS_SET &&
         !MACHINE_SETTINGS_NETWORK_OPS.has(body.op) && !PERMISSION_CLIENT_OPS.has(body.op) && !TASK_POLICY_CLIENT_OPS.has(body.op) && !MCP_CLIENT_OPS.has(body.op)) {
       wireId(body.thread, "thread");
     }

@@ -1,20 +1,15 @@
 // The identity colours of the runtimes in charts (#674): fixed, whatever runtimes a filter or a range leaves.
 // The nearest Fish slots to the app's brand colours: Claude Code the orange (fish-6), Codex the blue (fish-1),
-// DSH the violet (fish-3). A runtime nobody knows takes the free Fish slots in order (by name, so it is stable),
-// then Other. One runtime alone is not the single-series ink: that stays for charts of one generic series.
-import { OTHER_TOKEN, type FishToken } from "./palette";
-
-const KNOWN: { match: string; token: FishToken }[] = [
-  { match: "Claude", token: "fish-6" },
-  { match: "Codex", token: "fish-1" },
-  { match: "DSH", token: "fish-3" },
-];
+// DSH the violet (fish-3) (data/runtime-registry.ts). A runtime nobody knows takes the free Fish slots in order (by name,
+// so it is stable), then Other. One runtime alone is not the single-series ink: that stays for charts of one generic series.
+import { CHART_TOKENS, chartToken } from "../../../data/runtime-registry";
+import { OTHER_TOKEN, SERIES_TOKENS, type FishToken } from "./palette";
 
 /** The slots no known runtime holds, in Fish order. */
-const FREE: FishToken[] = ["fish-2", "fish-4", "fish-5", "fish-7", "fish-8"];
+const FREE: FishToken[] = SERIES_TOKENS.filter(token => !CHART_TOKENS.has(token));
 
 /** The fixed colour of a known runtime; null for one the app has no identity for. */
-export const knownRuntimeToken = (runtime: string): FishToken | null => KNOWN.find((k) => runtime.includes(k.match))?.token ?? null;
+export const knownRuntimeToken = (runtime: string): FishToken | null => chartToken(runtime);
 
 /** The colour of each of `runtimes`: known ones fixed, the others the free slots by name, then Other. */
 export function runtimeTokens(runtimes: readonly string[]): Map<string, FishToken> {

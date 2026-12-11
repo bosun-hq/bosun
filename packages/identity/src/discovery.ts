@@ -1,7 +1,7 @@
 // Discovery (BOS-203, protocol §11.5): each device publishes one encrypted, signed inventory record under the account
 // key; the relay keeps the latest per device without reading it. Plus the per-direction reachability shown in the UI.
 import { canonicalBytes, xchacha20poly1305Open, xchacha20poly1305Seal } from "@bosun/crypto";
-import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
+import { b64u, fromB64u, ProtocolError, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readRuntimeUpdateChecks, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type RuntimeUpdateChecksSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceList } from "./device-list.ts";
 import { readInventoryRuntimeBilling, readInventoryRuntimeQuota } from "./discovery-extensions.ts";
@@ -22,6 +22,8 @@ export interface Inventory {
   terminalInstance?: string;
   terminalPolicy?: TerminalPolicySnapshot;
   runtimeBilling?: RuntimeBillingSnapshot;
+  /** §5.16: this machine's update-check setting. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   runtimeQuotaV1?: true;
   runtimeQuota?: RuntimeQuotaSnapshot;
   scratchThreads?: true;
@@ -188,6 +190,11 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     const verified = billing && readInventoryRuntimeBilling(new TextDecoder().decode(plain), billing);
     if (verified) inventory.runtimeBilling = verified;
     else delete inventory.runtimeBilling;
+  }
+  if (inventory.runtimeUpdateChecks !== undefined) {
+    const checks = author.role === "machine" ? readRuntimeUpdateChecks(inventory.runtimeUpdateChecks) : undefined;
+    if (checks) inventory.runtimeUpdateChecks = checks;
+    else delete inventory.runtimeUpdateChecks;
   }
   if (inventory.runtimeQuotaV1 !== undefined || inventory.runtimeQuota !== undefined) {
     const verified = author.role === "machine" && env.key === ctx.list.accountKeyForPublication(true)

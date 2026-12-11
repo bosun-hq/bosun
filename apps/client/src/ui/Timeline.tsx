@@ -3,6 +3,7 @@
 import { classifyReadAttachmentError } from "../data/attachment-storage";
 import { matchesTimelineItem } from "../data/limits";
 import { messageTimeParts } from "../data/reset-time";
+import { withoutCodeSuffix } from "../data/runtime-registry";
 import { cleanup, Clipboard, computed, type JSX, signal, Text, token, untracked, View } from "nsh";
 import type { MenuItem } from "nsh/desktop";
 import type { Store } from "../store";
@@ -793,7 +794,7 @@ function BriefRow(props: { item: () => BriefItem; store: Store }) {
   const dispatcher = () => {
     const runtime = props.item().runtime || props.store.threads().find(thread => thread.id === props.item().source)
       ?.subtasks.find(task => task.childThreadId === props.store.selectedId())?.dispatchedBy;
-    return runtime ? `主线程的 ${runtime.replace(/ Code$/, "")}` : "主线程";
+    return runtime ? `主线程的 ${withoutCodeSuffix(runtime)}` : "主线程";
   };
   return (
     <View testID="task-brief" class="gap-1.5 rounded-xl border border-hairline bg-fill-weak px-3 py-2.5">

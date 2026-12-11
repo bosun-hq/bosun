@@ -1,5 +1,6 @@
 // The iPhone new-thread page on the fake source: a start action that records the input it was given (shown in `created-input`),
-// the fake machines' modes and project inventory. `caps=none|read_only`, `projects=none`, `bare=1` (no project inventory at all).
+// the fake machines' modes and project inventory. `caps=none|read_only`, `projects=none`, `bare=1` (no project inventory at all),
+// `workspace=1` (the Mac mini advertises worktrees and scratch threads, for the 工作区 sheet's three rows).
 import { host, mount, signal, Text, View } from "nsh";
 import { NavPage, NavStack } from "nsh/base";
 import type { CommandActions } from "../src/commands/types";
@@ -33,7 +34,12 @@ mount(() => {
       return { thread: "fixture-thread", message: "unconfirmed" };
     },
   };
-  const source: DataSource = Object.assign(new ProjectModelSource({ permissions, connectDelayMs: 0 }), { commandActions });
+  const models = new ProjectModelSource({ permissions, connectDelayMs: 0 });
+  if (host.params.workspace) {
+    const machines = models.machines.bind(models);
+    models.machines = async () => (await machines()).map(m => m.id === "mac-mini" ? { ...m, worktreeWorkspace: true as const, scratchThreads: true as const } : m);
+  }
+  const source: DataSource = Object.assign(models, { commandActions });
   const store = createStore(source);
   void store.load();
   const projects: ProjectSource | undefined = host.params.bare ? undefined

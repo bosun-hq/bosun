@@ -1,8 +1,9 @@
+import type { Runtime } from "./runtime-registry";
 import type { ArtifactKind, ArtifactMessageVia, MachineSettings, ProfileId, TaskProfilePolicy } from "@bosun/protocol";
 import type { ApprovalProfile, ThreadProfile } from "./native-profiles";
 import type { McpRisk, McpServerSummary } from "./mcp-inventory";
 import type { PermissionApprovalScope, PermissionMode } from "@bosun/protocol";
-import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
+import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
 import type { NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { ReadPosition } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
@@ -27,7 +28,7 @@ import type { ContinueMethod, ImportedThreadHeader } from "./t3";
 export type MachineId = string;
 export type ThreadId = string;
 
-export type Runtime = "Claude Code" | "Codex" | "DSH" | "Antigravity";
+export type { Runtime };
 
 export type Machine = {
   id: MachineId;
@@ -87,6 +88,8 @@ export type Machine = {
   terminalPolicy?: TerminalPolicySnapshot;
   /** §5.14 preferences from this machine's latest verified discovery. */
   runtimeBilling?: RuntimeBillingSnapshot;
+  /** §5.16: this machine's update-check setting from its verified discovery. Omission means no switch. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   /** The writer's daemon-instance ID from discovery. Omission means the terminal is unavailable. */
   terminalInstance?: string;
 };

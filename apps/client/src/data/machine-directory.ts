@@ -1,5 +1,5 @@
 import { isDeviceId, readDiscoveredProjects, readNativeImportReport, readProjectSummaries, readRuntimeSummaries, readUsageSummary, type DiscoveredProject as VerifiedCandidate, type ProjectSummary } from "@bosun/identity";
-import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readTaskProfilePolicy, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
+import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCaps, readRuntimeBilling, readRuntimeUpdateChecks, readTaskProfilePolicy, readTerminalPolicy, readWorkspaceCleanup, type DirectLanInventory } from "@bosun/protocol";
 import { isSshHost } from "../editorTargets";
 import type { ClientIdentityPort } from "../identity";
 import { isMachineName, machineName, unnamedLabel } from "./machine-name";
@@ -10,7 +10,7 @@ import { runtimeNames } from "./runtime-labels";
 import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
-type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
+type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" | "runtimeUpdateChecks" |
   "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
@@ -163,7 +163,8 @@ export class MachineDirectory implements ProjectSource {
     const workspaceCleanup = inventory.worktreeWorkspace === true && readWorkspaceCleanup(inventory.workspaceCleanup);
     const mcpServers = readMcpServerSummaries(inventory.mcpServers);
     const usage = readUsageSummary(inventory.usage, inventory.at);
-    const runtimes = readRuntimeSummaries(inventory.runtimes);
+    const runtimes = readRuntimeSummaries(inventory.runtimes, inventory.at);
+    const runtimeUpdateChecks = readRuntimeUpdateChecks(inventory.runtimeUpdateChecks);
     const permissionCaps = projectPermissionCaps(inventory.permissionCaps, runtimes);
     const nativeImport = readNativeImportReport(inventory.nativeImport);
     const machineSettings = readMachineSettings(inventory.machineSettings);
@@ -193,6 +194,7 @@ export class MachineDirectory implements ProjectSource {
       ...(usage && { usage }),
       ...(terminalPolicy && { terminalPolicy }),
       ...(runtimeBilling && { runtimeBilling }),
+      ...(runtimeUpdateChecks && { runtimeUpdateChecks }),
       ...(terminalMode !== "disabled" && isTerminalHandle(terminalInstance) && { terminalInstance }),
       ...(inventory.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
       ...(workspaceCleanup && { workspaceCleanup }),
@@ -339,6 +341,7 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.usage && { usage: summary.usage }),
         ...(summary?.terminalPolicy && { terminalPolicy: { ...summary.terminalPolicy } }),
         ...(runtimeBilling && { runtimeBilling }),
+        ...(summary?.runtimeUpdateChecks && { runtimeUpdateChecks: { ...summary.runtimeUpdateChecks } }),
         ...(this.awaitingTerminalInventory.has(id) ? { terminalInventoryPending: true as const }
           : summary?.terminalInstance && { terminalInstance: summary.terminalInstance }),
         ...(summary?.worktreeWorkspace && { worktreeWorkspace: true as const }),

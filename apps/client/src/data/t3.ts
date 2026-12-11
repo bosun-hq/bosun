@@ -17,6 +17,9 @@ export type T3ImportReport = {
 /** Where an imported thread came from: T3, or a local Claude Code or Codex session. */
 export type ImportSource = "t3" | "claude" | "codex";
 export type NativeImportSource = Exclude<ImportSource, "t3">;
+/** The CLIs whose own session history can be imported (a closed list of the import format). */
+export const isNativeImportSource = (value: unknown): value is NativeImportSource => value === "claude" || value === "codex";
+export const isImportSource = (value: unknown): value is ImportSource => value === "t3" || isNativeImportSource(value);
 
 /** Fields the client reads from BOS-601's imported thread record. */
 export type T3ThreadHeader = {
@@ -167,7 +170,7 @@ function isNativeHeader(value: unknown): value is NativeImportHeader<NativeImpor
   const group = object(data.group);
   const native = object(header.native);
   const source = origin.source;
-  if (source !== "claude" && source !== "codex") return false;
+  if (!isNativeImportSource(source)) return false;
   const sessionId = origin.sessionId;
   if (!identifier(sessionId) || sessionId.length > SESSION_ID_MAX) return false;
   const sessions = data.nativeSessions;
@@ -254,7 +257,7 @@ export function resolveImportedResume(value: unknown): { session: NativeResume }
   if (!native || !session || session.id !== native.thread || session.provider !== native.provider || data.runtime !== native.provider) {
     return { reason: "unbound" };
   }
-  if (native.provider !== "claude" && native.provider !== "codex") return { reason: "unsupported" };
+  if (!isNativeImportSource(native.provider)) return { reason: "unsupported" };
   // The header's cwd can be a project/worktree fallback. Resume needs the native session's cwd.
   if (!identifier(session.cwd) || !session.cwd.startsWith("/")) return { reason: "missing-cwd" };
   return { session: { machineId: data.machine, provider: native.provider, nativeThreadId: native.thread, cwd: session.cwd, fork: true } };

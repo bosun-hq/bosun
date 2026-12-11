@@ -17,6 +17,7 @@ import { taskCommandFailure, taskCommandMessage, type TaskCommandFailureKind } f
 import { subtaskReasonText } from "./subtask-copy";
 import { contextFromTask } from "./subtask-records";
 import type { SubtaskBreaker, SubtaskState } from "./types";
+import { SUBTASK_PROFILE_RUNTIME } from "./runtime-registry";
 
 export const TASK_RETRY = "task_retry";
 
@@ -244,7 +245,7 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
     "运行时会自行解析模型名，并为每次尝试重新生成自己的指令。",
     workspace,
     profiled
-      ? "权限：「需审批」。DSH 执行配置只在需审批下运行；这个线程当前的模式或目标机器的策略更严时，这次重试不会运行。"
+      ? `权限：「需审批」。${SUBTASK_PROFILE_RUNTIME.profile.name}只在需审批下运行；这个线程当前的模式或目标机器的策略更严时，这次重试不会运行。`
       : `权限：最多「${MODE_LABEL[retry.mode]}」。这个线程当前的模式或目标机器的策略可能让它更严格，不会更宽。`,
     ...(action.returns !== null ? ["需要返回与上一次相同格式的结构化结果。"] : []),
     "重试在新的子线程里进行，不会接续上一次尝试的子线程：那里的对话和进度不会带过来，也不带附件、引用或其他任务的结果。",
@@ -258,7 +259,7 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   ];
   const { preview, truncated } = boundedText(retry.text);
   return {
-    title: profiled ? "用 DSH 执行配置重试这个子任务？" : "重试这个子任务？", lines, warnings,
+    title: profiled ? `用 ${SUBTASK_PROFILE_RUNTIME.profile.name}重试这个子任务？` : "重试这个子任务？", lines, warnings,
     ...(profiled && { statement: profiled.statement }), textLabel: "任务内容（与上一次完全相同，原样再发一次）", text: retry.text, preview, truncated,
     confirm: RETRY_LABEL, cancel: "取消",
   };

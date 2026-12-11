@@ -4,7 +4,7 @@ import { FakeDataSource } from "./fixtures/fake";
 import type { Project, ProjectSource } from "../src/data/projects";
 import type { DataSource } from "../src/data/source";
 import { t3Report } from "../src/data/fixtures";
-import type { Machine } from "../src/data/types";
+import type { Machine, ThreadSummary } from "../src/data/types";
 import { createStore } from "../src/store";
 import { SettingsPage, type SettingsSection } from "../src/ui/settings/SettingsPage";
 
@@ -46,9 +46,25 @@ mount(() => {
     createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,
     answer: unavailable, provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
     async workspaceCleanupSettings(machine, after) { record(`settings ${machine} ${after}`); },
-    async workspaceAction(machine, action) { record(`action ${machine} ${action.action}`); },
+    async workspaceAction(machine, action) { record(`action ${machine} ${action.action}${"workspace" in action && action.workspace ? ` ${action.workspace}` : ""}`); },
   };
   const fake = new FakeDataSource();
+  // `workspaces=1`: three synced threads on Fixture Mini own worktrees (one cleaned, one archived) and one works in the checkout,
+  // for the 工作区列表 under the cleanup row.
+  if (host.params.workspaces) {
+    const origThreads = fake.threads.bind(fake);
+    const ws = (id: string, state: "active" | "kept" | "cleaned", extra: Record<string, unknown> = {}) => ({
+      id, owner: "mini", branch: `bosun/${id}`, baseCommit: "a".repeat(40), pinned: false, state, cleanAt: null, ...extra,
+    });
+    const shaped: Record<string, (t: ThreadSummary) => ThreadSummary> = {
+      "t-pay": t => ({ ...t, updatedAt: 3, workspace: ws("t-pay", "active", { bytes: 3 * 1024 * 1024 }) as ThreadSummary["workspace"] }),
+      "t-berth": t => ({ ...t, updatedAt: 2, archived: true, workspace: ws("t-berth", "kept", { pinned: true }) as ThreadSummary["workspace"] }),
+      "t-release": t => ({ ...t, updatedAt: 1, workspace: ws("t-release", "cleaned", { bytes: 0 }) as ThreadSummary["workspace"] }),
+      "t-deploy": t => ({ ...t, location: { ...t.location, projectId: "prj_mini", path: "~/src/shared" } }),
+    };
+    fake.threads = async () => (await origThreads()).map(t => shaped[t.id]
+      ? { ...t, ...shaped[t.id]!({ ...t, location: { ...t.location, machineId: "mini", projectId: "prj_mini", path: "" } }) } : t);
+  }
   Object.defineProperty(fake, "t3Imports", {
     value: host.params.noimport ? undefined : async () => host.params.noreports ? [] : [{ machineId: "mini", report: t3Report(10) }],
   });

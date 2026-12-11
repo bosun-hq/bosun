@@ -18,6 +18,7 @@ import { PullRequestCard } from "./PullRequests";
 import { subtaskLook } from "./SubtaskCard";
 import { ThreadRelationships } from "./ThreadRelationships";
 import { ThreadServers } from "./ThreadServers";
+import { WorkspaceSection } from "./WorkspaceChip";
 
 /** A group of the details card: rows on the panel, a hairline between groups, no cards inside. */
 function Section(props: { title?: string; children: import("nsh").JSX.Element }) {
@@ -148,6 +149,8 @@ export function DetailsPanel(props: {
                   </View>
                 )}
               </If>
+              {/* Where the thread works: the same block as the composer chip's popover. */}
+              <WorkspaceSection store={s} />
               <If when={showEditor() ? s.editors : undefined}>
                 {(editors) => <OpenInEditor editors={editors()} selection={editorSelection} />}
               </If>

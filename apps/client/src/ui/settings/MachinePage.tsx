@@ -15,15 +15,15 @@ import type { LocalService } from "../local-service/service";
 import { LocalServiceSection } from "../local-service/SettingsSection";
 import { ScratchSection } from "./ScratchSection";
 import { EXPERIMENTAL_TAG, runtimeNames } from "../../data/runtime-labels";
-import { agyRowBlock } from "../../data/native-profiles";
-
-
-
-/** Antigravity is listed only on a machine that reports it (an experimental runtime is not shown as missing everywhere). */
-export const reportsAgy = (machine: Machine) => !!machine.runtimes?.some(runtime => runtime.id === "agy");
+import { runtimeRowBlock } from "../../data/native-profiles";
+import { runtimeById, settingsRuntimes } from "../../data/runtime-registry";
+import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
+import { SignInButton } from "../SignInSheet";
+import { RuntimeUpdateLines, RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
 /** One runtime of one machine, as the board draws it. Shared by the machine page and the runtimes page. */
-export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean }) {
+export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean;
+  /** For the update hint's actions; `leave` closes the page when a terminal opens. */ store?: Store | undefined; leave?: (() => void) | undefined }) {
   const runtime = () => props.machine.runtimes?.find(runtime => runtime.id === props.id);
   const limit = () => runtime()?.limits.find(limit => limit.remaining !== null && runtimeLimitIsCurrent(limit, Date.now()));
   const privacy = () => {
@@ -39,11 +39,11 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
       <View class="flex-row flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <Text class="shrink-0 text-sm font-medium" classList={{ "text-title": !!runtime(), "text-subtitle": !runtime() }}>{runtimeNames[props.id]}</Text>
         <If when={runtime()?.version}><Text class="min-w-0 shrink font-mono text-xs text-description">{runtime()?.version}</Text></If>
-        <If when={props.id === "agy"}><Text testID={`settings-runtime-tag:${props.id}`} class="shrink-0 text-xs text-description">{EXPERIMENTAL_TAG}</Text></If>
+        <If when={runtimeById(props.id)?.experimental}><Text testID={`settings-runtime-tag:${props.id}`} class="shrink-0 text-xs text-description">{EXPERIMENTAL_TAG}</Text></If>
       </View>
       <If when={runtime()} else={<Text class="text-xs leading-4 text-description">这台机器上未安装</Text>}>
-        <If when={props.id === "dsh" && privacy()}><Text class="text-xs leading-4 text-description">{privacy()}</Text></If>
-        <If when={props.id === "agy" ? agyRowBlock(runtime(), "") : undefined}>
+        <If when={runtimeById(props.id)?.settings.privacy && privacy()}><Text class="text-xs leading-4 text-description">{privacy()}</Text></If>
+        <If when={runtimeRowBlock(props.id, runtime(), "")}>
           {(reason) => <Text testID={`settings-runtime-blocked:${props.machine.id}:${props.id}`} class="text-xs leading-4 text-warning-fg">{reason()}</Text>}
         </If>
         <If when={limit()}>{(item) => {
@@ -56,6 +56,7 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
             <Text class="shrink-0 text-xs leading-4 text-description">{`剩余 ${Math.round((item().remaining ?? 0) * 100)}%${item().resetAt ? `，${resetText(item().resetAt!, Date.now())}` : ""}`}</Text>
           </View>;
         }}</If>
+        <RuntimeUpdateLines id={props.id} machine={props.machine} store={props.store} leave={props.leave} />
       </If>
     </View>
     <If when={runtime()?.login === "logged_in" || runtime()?.login === "logged_out"}>
@@ -64,6 +65,7 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
         <Text class="text-sm text-subtitle">{runtime()?.login === "logged_in" ? "已登录" : "未登录"}</Text>
       </View>
     </If>
+    <SignInButton machine={props.machine} runtime={props.id} />
   </View>;
 }
 
@@ -151,8 +153,16 @@ function PrivateNetworkRow(props: { machine: Machine; store: Store }) {
   </If>;
 }
 
+/** One machine's runtime rows, in settings order: a runtime listed only where it is reported has none elsewhere. */
+export function RuntimeRows(props: { machine: Machine; install?: boolean; store?: Store | undefined; leave?: (() => void) | undefined }) {
+  const listed = () => settingsRuntimes(props.machine.runtimes ?? []);
+  return <Each of={listed()}>{(runtime, index) =>
+    <RuntimeRow id={runtime().id} machine={props.machine} install={props.install} last={index() === listed().length - 1}
+      store={props.store} leave={props.leave} />}</Each>;
+}
+
 /** Header, runtimes, the board's intake and removal sections, and workspace cleanup. */
-export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void;
+export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void; leave?: () => void;
   /** Given only to the page of this Mac, and only where the host supplies the local-service port. */ localService?: LocalService }) {
   const status = () => machineStatus(props.machine);
   const editor = props.store ? machineEditor(() => props.machine, props.store) : undefined;
@@ -178,10 +188,12 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
     <If when={props.localService}>{service => <LocalServiceSection service={service()} />}</If>
     <If when={props.machine.runtimes}>
       <Section title="运行时">
-        <RuntimeRow id="claude" machine={props.machine} install />
-        <RuntimeRow id="dsh" machine={props.machine} install />
-        <RuntimeRow id="codex" machine={props.machine} install last={!reportsAgy(props.machine)} />
-        <If when={reportsAgy(props.machine)}><RuntimeRow id="agy" machine={props.machine} install last /></If>
+        <RuntimeRows machine={props.machine} install store={props.store} leave={props.leave} />
+        <View class="px-1 pt-3"><Text testID="settings-runtimes-statement" class="text-xs leading-4 text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text></View>
+        <If when={props.store}>{store => <>
+          <RuntimeUpdateSuggestion machine={props.machine} store={store()} />
+          <RuntimeUpdateSettingRow machine={props.machine} store={store()} />
+        </>}</If>
       </Section>
     </If>
     <If when={props.store}>{store => <>

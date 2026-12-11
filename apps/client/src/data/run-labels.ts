@@ -13,6 +13,7 @@
 //   - The `run`, `assistant_message` and `usage` records carry no runtime of their own (usage names its model).
 // Anything that sits before every recorded event (a history reached through a snapshot of a thread that has switched, whose earlier
 // header versions are not in it) has no label: none, never the current setting.
+import { runtimeById, runtimeByLabel } from "./runtime-registry";
 import type { Runtime } from "./types";
 
 /** A place in the log: the verified record's epoch and seq; `seedOrder` orders items an epoch snapshot carried. */
@@ -28,8 +29,6 @@ export type HeaderEvent = RunSegment & { runtimeEpoch: number };
 /** Row positions as the projection keeps them: the latest version, and the first appearance when it moved. */
 export type RowPosition = { epoch: number; seq: number; firstEpoch?: number; firstSeq?: number; seedOrder?: number };
 
-const RUNTIMES: Record<string, Runtime> = { claude: "Claude Code", codex: "Codex", dsh: "DSH", agy: "Antigravity" };
-const KNOWN: readonly Runtime[] = ["Claude Code", "Codex", "DSH", "Antigravity"];
 const START: LogPoint = { epoch: 0, seq: 0 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -56,7 +55,7 @@ export function firstPoint(position: RowPosition): LogPoint {
 
 /** The runtime a header or record names; an unknown or absent one is not recorded (never "Claude Code" by default). */
 export function runtimeOfId(value: unknown): Runtime | undefined {
-  return typeof value === "string" ? RUNTIMES[value] : undefined;
+  return runtimeById(value)?.label;
 }
 
 const compact = (label: { [K in keyof RunLabel]?: RunLabel[K] | undefined }): RunLabel => ({
@@ -99,7 +98,7 @@ export function storedEvents(header: unknown): HeaderEvent[] {
       const place = point(at);
       const epoch = whole(runtimeEpoch);
       return place && epoch !== undefined
-        ? [{ at: place, runtimeEpoch: epoch, ...compact({ runtime: KNOWN.find(name => name === runtime), model: word(model), effort: word(effort) }) }]
+        ? [{ at: place, runtimeEpoch: epoch, ...compact({ runtime: runtimeByLabel(runtime)?.label, model: word(model), effort: word(effort) }) }]
         : [];
     });
   }

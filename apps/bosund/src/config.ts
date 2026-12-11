@@ -71,6 +71,11 @@ export interface BosunConfig {
    * implemented profile. Read at startup only; an unreadable value disables every profile.
    */
   nativeProfiles?: boolean | string[];
+  /**
+   * The operator's switch for runtime CLI update checks (§5.16), read at startup only. Absent follows the signed setting;
+   * anything but `true` turns checks off on this machine.
+   */
+  runtimeUpdateChecks?: boolean;
 }
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";

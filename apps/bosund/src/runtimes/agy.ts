@@ -1,7 +1,9 @@
 // The Antigravity CLI: its descriptor and launch environment. Its adapter opener is `agy-open.ts`, loaded on first open;
 // the adapter is its dialect (`adapters/agy/`) of the generic managed-ACP adapter. Its sign-in is checked over ACP by the
 // inventory probe, never from its files. This module imports only leaf modules, so any module may import it.
+import { AGY_MINIMUM_VERSION } from "../adapters/agy/versions.ts";
 import type { Env } from "../config.ts";
+import { cask, native } from "../runtime-updates/sources.ts";
 import { runtimeEnv, scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
 import type { LoginInfo, RuntimeDescriptor } from "./registry.ts";
 
@@ -18,6 +20,13 @@ export const AGY = {
   id: "agy",
   name: "Antigravity",
   binary: { command: "agy", candidates: () => [] },
+  update: {
+    updates: [native({ launcher: ".local/bin/agy" }, false), cask("antigravity-cli", "latest")],
+    selfUpdateOff: { env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } },
+    docs: "https://antigravity.google/docs/cli/install",
+    version: { minimum: AGY_MINIMUM_VERSION },
+    quarantines: true,
+  },
   loginShellEnv: true,
   versionEnv: { discovery: env => runtimeEnv(scrubRuntimeLaunchEnv(env)), probe: env => agyLaunchEnv(env) },
   version: "first_line",

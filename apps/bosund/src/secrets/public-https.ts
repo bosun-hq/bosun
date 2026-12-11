@@ -2,7 +2,7 @@ import { BlockList, isIP } from "node:net"; // Bun has no native CIDR membership
 import { checkServerIdentity } from "node:tls"; // Verify the certificate against the approved hostname, not the pinned IP.
 
 export type BrokerFetch = (url: URL, init: BunFetchRequestInit) => Promise<Response>;
-type Resolver = (hostname: string) => Promise<readonly { address: string }[]>;
+export type PublicResolver = (hostname: string, signal?: AbortSignal) => Promise<readonly { address: string }[]>;
 
 // Special-purpose, non-public and multicast ranges. Check IPv6 separately so mapped or
 // transition addresses cannot smuggle a private IPv4 destination into a public connection.
@@ -27,19 +27,35 @@ function isPublicAddress(address: string): boolean {
     globalUnicast.check(address, "ipv6") && !blocked.check(address, "ipv6");
 }
 
+/** The lookup takes no signal of its own, so the request's signal ends the wait for it. */
+async function abortable<T>(work: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
+  if (!signal) return work;
+  void work.catch(() => {});
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers<never>();
+  const abort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([work, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 /** Resolve once per call, then connect to the checked address without a second DNS lookup. */
 export function publicHttps(
-  resolve: Resolver = hostname => Bun.dns.lookup(hostname, { backend: "system" }),
+  resolve: PublicResolver = hostname => Bun.dns.lookup(hostname, { backend: "system" }),
   connect: BrokerFetch = fetch,
+  refusal = "Secret broker destination must resolve to public addresses.",
 ): BrokerFetch {
   return async (url, init) => {
     init.signal?.throwIfAborted();
     const hostname = url.hostname;
-    const addresses = await resolve(hostname);
+    const addresses = await abortable(resolve(hostname, init.signal ?? undefined), init.signal);
     init.signal?.throwIfAborted();
     const first = addresses[0];
     if (!first || addresses.some(({ address }) => !isPublicAddress(address))) {
-      throw new Error("Secret broker destination must resolve to public addresses.");
+      throw new Error(refusal);
     }
 
     const pinnedUrl = new URL(url);

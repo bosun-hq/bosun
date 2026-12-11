@@ -153,3 +153,26 @@ test("import page without reports or a readable source", async () => {
   expect(unavailable.texts()).toContain("bosun import t3");
   expect(unavailable.texts().join("\n")).not.toMatch(unwired);
 });
+
+test("工作区列表: the machine's known workspaces, newest first, cleaned omitted, with the honest footer", async () => {
+  const app = await start({ workspaces: "1" });
+  await app.waitFor("id:workspace-list-toggle:mini");
+  expect(app.shows("id:workspace-list-toggle:mini >> text:工作区列表 · 2")).toBe(true);
+  await app.press("id:workspace-list-toggle:mini");
+  await app.waitFor("id:workspace-row:t-pay");
+  expect(app.shows("id:workspace-row:t-berth")).toBe(true);
+  // The cleaned one is not listed; the archived owner's is, marked.
+  expect(app.shows("id:workspace-row:t-release")).toBe(false);
+  expect(app.shows("id:workspace-row:t-berth >> text:/已归档/")).toBe(true);
+  expect(app.shows("id:workspace-row:t-pay >> text:/3 MB/")).toBe(true);
+  expect(app.texts()).toContain("只显示这台设备已同步的线程的工作区；所属线程已删除的工作区不会出现");
+});
+
+test("工作区列表: a row's menu sends the chip's actions", async () => {
+  const app = await start({ workspaces: "1" });
+  await app.press("id:workspace-list-toggle:mini");
+  await app.waitFor("id:workspace-row:t-berth");
+  await app.press("id:workspace-row:t-berth-menu");
+  await app.press("id:workspace-row:t-berth-unpin");
+  await app.waitFor("text:/action mini unpin t-berth/");
+});

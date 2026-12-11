@@ -1,0 +1,431 @@
+// What the client knows about each agent runtime, in one place: names, icon and colour, list order, which controls and
+// settings apply, how its records read, and the words for its profile and notices. Everything else in the client asks
+// this module; none of it names a runtime id or tests a runtime's label (tests/client-runtime-registry/guard.test.ts).
+// Pure TypeScript: its imports are types only, so `bun test` reads it.
+//
+// Adding a runtime is adding one entry to ENTRIES, once the wire lists in the identity and protocol packages name its
+// id and profile: the types below do not compile until every id and profile has its entry.
+//
+// An id or label with no entry is an unknown runtime. It is shown as it was written, and gets no control of its own.
+import type { RuntimeSummary } from "@bosun/identity";
+import type { ProfileId } from "@bosun/protocol";
+import type { FishToken } from "../ui/charts/fish/palette";
+
+export type RuntimeId = RuntimeSummary["id"];
+
+/** The glyphs a runtime is drawn with: names of the kit's icons (named here, so this module imports no UI). */
+export type MarkGlyph = "asterisk" | "hexagonDot" | "prompt";
+/** A theme colour a runtime is drawn in; "description" is the neutral grey. */
+export type MarkColor = "series-claude" | "series-codex" | "series-dsh" | "description";
+
+/** A runtime with a colour of its own. Any label that contains `match` takes it. */
+export type RuntimeSeries = {
+  match: string;
+  /** Where a label contains two runtimes' names, the lower number wins a dot, an ink or a tile. */
+  precedence: number;
+  /** The dot or bar class. */
+  dot: string;
+  /** The class of the tile behind its glyph. */
+  tile: string;
+  ink: MarkColor;
+  /** The slot in the chart palette. */
+  chart: FishToken;
+  /** Its glyph on a branded tile; the prompt glyph without one. */
+  tileGlyph?: MarkGlyph;
+};
+
+/** How the records of one provider differ from the common reading. */
+export type RecordTraits = {
+  /** An added file's diff is the file's content, not a patch. */
+  addDiffIsContent?: true;
+  /** Collaboration calls name the children they act on: a missing child reads as unknown, and a call that names none draws nothing. */
+  namesNativeChildren?: true;
+  /** The tool that returns a generated image. */
+  imageTool?: string;
+  /** What approving for the session adds, when the request offers it for the files it changes. */
+  sessionPatchText?: (files: readonly string[]) => string;
+};
+
+/** A runtime whose own permission requests Bosun mediates under a signed execution profile (§10.5): each card shows its bound
+ * call exactly (data/exact-display.ts) and is decided on its own. */
+export type MediatedApprovals = {
+  /** Allowed once or not at all: nothing wider is offered, whatever the record lists. */
+  onceOnly?: true;
+  /** The signed action carries its own directory, which the card shows in place of the record's. */
+  boundCwd?: true;
+  /** A tool call is a card titled with the runtime, never an MCP tool line. */
+  ownCallCard?: true;
+  /** What an edit approval covers, one sentence per kind of change, in the order shown. */
+  editNotes?: Readonly<Record<string, string>>;
+};
+
+/** The execution profile a runtime runs under (§5.3), and what the person reads before signing for it. */
+export type RuntimeProfile = {
+  id: ProfileId;
+  name: string;
+  /** What the profile means, one fact per line. `machine` is the name of the machine that would run the runtime. */
+  statement: (machine: string) => string[];
+  /** The statement in one line, for places that link to the full text. */
+  summary?: string;
+  /** The runtime also runs subtasks, under this profile. */
+  subtasks?: true;
+  /** For a thread that records no profile: what applies to one begun before profiles were recorded. */
+  legacyThreads?: string;
+};
+
+/** A runtime that reports why its CLI cannot run (`buildState`): the version it needs and one line per reason. */
+export type RuntimeCli = {
+  minVersion: string;
+  reasons: Readonly<Record<"notInstalled" | "signedOut" | "outdated" | "quarantined" | "unavailable", (machine: string) => string>>;
+};
+
+/** A command a person runs to sign a runtime in, shown as text to copy, with where it is typed or when it is the one to use. */
+export type SignInCommand = { readonly command: string; readonly note?: string };
+
+export type RuntimeNotice = { code: string } & ({ line: string } | { tone: "warning" | "danger"; title: string; body: string });
+
+/** One route a CLI is updated by (§5.16), named by install kind and channel as a machine reports them. The commands are the
+ * vendor's own, shown as text to copy: Bosun runs none of them. */
+export type UpdateRoute =
+  /** A vendor standalone install. `directory`: where its command sits, under the home directory. */
+  | { kind: "native"; channel: null; command: string; directory: string }
+  /** A global npm install; the command names the offered version. */
+  | { kind: "npm_global"; channel: "latest"; package: string }
+  | { kind: "homebrew"; channel: "latest" | "stable"; cask: string };
+
+/** What the client knows about updating a runtime's CLI. */
+export type RuntimeUpdates = {
+  /** The command a person types to run the CLI, which a check line names. */
+  cliName?: string;
+  /** The routes a command is shown for. A route without one here gets the documentation page or nothing. */
+  routes?: readonly UpdateRoute[];
+  /** The vendor's install and update page. */
+  docs?: string;
+  /** What a row says for a copy that sits inside an application, which updates it. */
+  updatedBy?: string;
+};
+
+type RuntimeSpec = {
+  /** The name it is shown and keyed by. */
+  label: string;
+  /** The product's own name, where the boards use it ("Claude"). */
+  shortLabel: string;
+  /** Offered as experimental: marked wherever the runtime is named for a choice. */
+  experimental?: true;
+  /** The mark in the model pickers. */
+  mark: { icon: MarkGlyph; color: MarkColor };
+  series?: RuntimeSeries;
+  settings: {
+    /** Position in the settings lists. */
+    rank: number;
+    /** No row on a machine that does not report it, instead of one that says it is not installed. */
+    onlyWhenReported?: true;
+    /** Its dot on the phone's machine page, when not its series colour. */
+    dot?: string;
+    /** It reports what it does with session logs and telemetry. */
+    privacy?: true;
+  };
+  usage: {
+    /** The heading of its block in the status bar's quota popover. */
+    title: string;
+    /** It has a place in the usage charts, the status bar and the quota popover. */
+    series?: true;
+    /** The usage page has no daily history to show when filtered to it. */
+    noHistory?: true;
+    /** Its quota windows are expected on a signed-in machine. */
+    liveQuota?: true;
+    /** The account named in the limit picker, in place of the account's label. */
+    accountName?: string;
+    /** Left out of a narrow status bar. */
+    hiddenWhenNarrow?: true;
+  };
+  /** Another machine may be asked to run a subtask on it. */
+  subtaskTarget: boolean;
+  /** Its permission mode changes during a turn. */
+  midTurnModeSwitch?: true;
+  /** A secret can be delivered to its login. */
+  secretLogin?: true;
+  /** The runtime's own sign-in commands, in the order shown. Without any, none is offered and nothing is guessed. */
+  signIn?: readonly SignInCommand[];
+  updates?: RuntimeUpdates;
+  /** Its built-in tools are recorded under its id as the server. */
+  builtinTools?: true;
+  /** The title of its own consent card for a subtask dispatch. */
+  spawnConsentLabel?: string;
+  records?: RecordTraits;
+  approvals?: MediatedApprovals;
+  /** The notice codes only this runtime's writer emits (§3.3), in table order. */
+  notices?: readonly RuntimeNotice[];
+  cli?: RuntimeCli;
+  profile?: RuntimeProfile;
+};
+
+/** "mac-mini 上", or "这台机器上" where the line sits under the machine's own name (`machine` empty). */
+const on = (machine: string) => machine ? `${machine} 上` : "这台机器上";
+
+const AGY_MIN_VERSION = "1.5.25";
+
+const ENTRIES = {
+  claude: {
+    label: "Claude Code",
+    shortLabel: "Claude",
+    mark: { icon: "asterisk", color: "series-claude" },
+    series: { match: "Claude", precedence: 1, dot: "bg-series-claude", tile: "bg-series-claude/15", ink: "series-claude", chart: "fish-6",
+      tileGlyph: "asterisk" },
+    settings: { rank: 0 },
+    usage: { title: "Claude 额度", series: true, liveQuota: true },
+    subtaskTarget: true,
+    midTurnModeSwitch: true,
+    secretLogin: true,
+    signIn: [
+      // Claude Code's `claude --help` (2.1.332).
+      { command: "claude" },
+      // Claude Code's own messages ask for this one: "Please run /login to sign in again." (2.1.332).
+      { command: "/login", note: "启动后在 Claude Code 里输入" },
+    ],
+    builtinTools: true,
+    spawnConsentLabel: "Claude Code 请求派发子任务",
+    updates: {
+      cliName: "claude",
+      routes: [
+        { kind: "native", channel: null, command: "claude update", directory: ".local/bin" },
+        { kind: "npm_global", channel: "latest", package: "@anthropic-ai/claude-code" },
+        { kind: "homebrew", channel: "stable", cask: "claude-code" },
+        { kind: "homebrew", channel: "latest", cask: "claude-code@latest" },
+      ],
+      docs: "https://code.claude.com/docs/en/setup",
+    },
+  },
+  codex: {
+    label: "Codex",
+    shortLabel: "Codex",
+    mark: { icon: "hexagonDot", color: "series-codex" },
+    series: { match: "Codex", precedence: 0, dot: "bg-series-codex", tile: "bg-series-codex/15", ink: "series-codex", chart: "fish-1",
+      tileGlyph: "hexagonDot" },
+    settings: { rank: 2 },
+    usage: { title: "Codex 额度", series: true, liveQuota: true },
+    subtaskTarget: true,
+    secretLogin: true,
+    signIn: [
+      // `codex login --help`: "Manage login" (codex-cli 0.174.0).
+      { command: "codex login" },
+      // Listed by `codex login --help`; codex-cli 0.174.0 itself says "On a remote or headless machine? Use
+      // `codex login --device-auth` instead."
+      { command: "codex login --device-auth", note: "没有浏览器的机器上用这一条" },
+    ],
+    spawnConsentLabel: "Codex 请求派发子任务",
+    updates: {
+      cliName: "codex",
+      routes: [
+        { kind: "npm_global", channel: "latest", package: "@openai/codex" },
+        { kind: "homebrew", channel: "latest", cask: "codex" },
+      ],
+      updatedBy: "由 Codex 桌面应用更新",
+    },
+    records: {
+      addDiffIsContent: true,
+      namesNativeChildren: true,
+      imageTool: "imageGeneration",
+      sessionPatchText: files => `本会话内，Codex 可直接对 ${files.join("、")} 应用补丁`,
+    },
+    notices: [{ code: "thread_writer_conflict", tone: "warning", title: "此线程在另一个 Codex 客户端中打开", body: "先在那里关闭，再重试。" }],
+  },
+  dsh: {
+    label: "DSH",
+    shortLabel: "DSH",
+    mark: { icon: "asterisk", color: "series-dsh" },
+    series: { match: "DSH", precedence: 2, dot: "bg-series-dsh", tile: "bg-series-dsh/15", ink: "series-dsh", chart: "fish-3" },
+    settings: { rank: 1, dot: "bg-helper", privacy: true },
+    updates: { updatedBy: "由 DeepSeek Harness 应用更新" },
+    usage: { title: "DSH 用量", series: true, noHistory: true, accountName: "DeepSeek", hiddenWhenNarrow: true },
+    subtaskTarget: true,
+    approvals: {},
+    notices: [{ code: "dsh_permission_unavailable", tone: "warning", title: "DSH 没有给出可审阅的权限请求", body: "已取消这次请求。" }],
+    profile: {
+      id: "dsh_native_default",
+      name: "DSH 执行配置",
+      statement: machine => [
+        "DSH 自行决定哪些操作要先问你。它发来的每个请求，Bosun 都显示为一张一次性的审批卡片，只对那一次操作有效；Bosun 从不替你作答。",
+        "DSH 不经询问就执行的操作，Bosun 不做核实；DSH 会不经询问执行哪些操作，也还没有测量过。",
+        `你批准的命令以 ${machine} 上运行 Bosun 的系统用户的权限执行。`,
+        `只要 ${machine} 上有适用的 Bosun 权限规则，DSH 就不会运行：这些规则无法用在 DSH 上。`,
+      ],
+      summary: "DSH 自行决定哪些操作要先问你；Bosun 只能审批它发来的请求，不核实它不经询问执行的操作。",
+      subtasks: true,
+      legacyThreads: "这个线程是在 Bosun 记录执行配置之前开始的。机器把它登记为升级前已有的 DSH 线程时，它可以照旧运行；没有登记时，在记录执行配置或换成其他运行时之前，它不会再运行，发出的消息会留在队列里。",
+    },
+  },
+  agy: {
+    label: "Antigravity",
+    shortLabel: "Antigravity",
+    experimental: true,
+    // Antigravity has no series colour or mark of its own: the neutral prompt glyph.
+    mark: { icon: "prompt", color: "description" },
+    // An experimental runtime is not shown as missing everywhere.
+    settings: { rank: 3, onlyWhenReported: true },
+    usage: { title: "Antigravity 用量" },
+    subtaskTarget: false,
+    // Gated and unpinnable: no command is ever shown for it.
+    updates: { docs: "https://antigravity.google/docs/cli/install" },
+    approvals: {
+      onceOnly: true,
+      boundCwd: true,
+      ownCallCard: true,
+      editNotes: {
+        update: "批准后会把文件里的一处旧文本换成新文本；换的是哪一处、文件其余内容是什么，不在这次批准之内。",
+        edit: "批准后会写入整个文件；文件原来的内容不在这次批准之内。",
+      },
+    },
+    // A request Bosun could not show, a stop because Antigravity or a rule changed under the turn, and a version the Bosun on
+    // this machine stopped after Antigravity reported an action that did not match what was approved, or reported an action it
+    // had asked about as completed without an approval (§10.5).
+    notices: [
+      { code: "agy_permission_unavailable", tone: "warning", title: "Antigravity 的权限请求无法显示", body: "已取消这次请求，没有授予任何权限。" },
+      { code: "agy_mode_changed", tone: "warning", title: "Antigravity 自行切换了模式", body: "Bosun 没有要求这次切换，这一轮已停止。" },
+      { code: "agy_rules_changed", tone: "warning", title: "一条适用于此线程的权限规则在这一轮中生效", body: "这一轮已取消；已经执行的操作无法撤销。" },
+      { code: "agy_unmediated_action", tone: "danger", title: "Antigravity 报告了未经批准的操作", body: "它报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
+      { code: "agy_quarantined", tone: "danger", title: "这个版本的 Antigravity CLI 已停用", body: "Antigravity 在另一个线程中报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
+      { code: "agy_config_changed", line: "Antigravity 自行改了模型或思考强度，下一条消息前会改回线程的设置" },
+    ],
+    cli: {
+      minVersion: AGY_MIN_VERSION,
+      reasons: {
+        notInstalled: machine => `${on(machine)}没有安装 Antigravity CLI。`,
+        signedOut: machine => `${on(machine)}的 Antigravity CLI 未登录，登录后再用。`,
+        outdated: machine => `${on(machine)}的 Antigravity CLI 版本过旧（需要 ${AGY_MIN_VERSION} 或更新），在终端运行 agy update 后再用。`,
+        quarantined: machine => `Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。${machine ? `${machine} 上的` : "这台机器上的"} Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。`,
+        unavailable: machine => `${on(machine)}的 Antigravity CLI 现在不能使用。`,
+      },
+    },
+    profile: {
+      id: "agy_native_default",
+      name: "Antigravity 执行配置",
+      statement: machine => [
+        "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
+        "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
+        "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
+        `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,
+        "你的提示词和项目内容会发送到 Antigravity 的模型和搜索服务，包括它提供的非 Google 模型。它的对话记录由 CLI 保存在 Bosun 之外，Bosun 无法删除。",
+        "Antigravity 是实验性的。",
+      ],
+    },
+  },
+} as const satisfies Record<RuntimeId, RuntimeSpec>;
+
+type Entry = (typeof ENTRIES)[RuntimeId];
+
+/** A runtime's label: what the client shows, and what its view models carry. */
+export type Runtime = Entry["label"];
+/** The runtimes a subtask can be sent to. */
+export type SubtaskRuntimeId = { [Id in RuntimeId]: (typeof ENTRIES)[Id]["subtaskTarget"] extends true ? Id : never }[RuntimeId];
+
+// Every profile the protocol names has its entry.
+true satisfies Exclude<ProfileId, Extract<Entry, { profile: object }>["profile"]["id"]> extends never ? true : never;
+
+export type ClientRuntime = Readonly<RuntimeSpec> & { readonly id: RuntimeId; readonly label: Runtime };
+
+/** Every runtime, in the order lists name them where no other order is said. */
+export const RUNTIMES: readonly ClientRuntime[] = (Object.keys(ENTRIES) as RuntimeId[]).map(id => ({ id, ...ENTRIES[id] }));
+
+const byId: ReadonlyMap<unknown, ClientRuntime> = new Map(RUNTIMES.map(runtime => [runtime.id, runtime]));
+const byLabel: ReadonlyMap<unknown, ClientRuntime> = new Map(RUNTIMES.map(runtime => [runtime.label, runtime]));
+
+/** The runtime of a wire id; undefined for anything this build does not know. */
+export const runtimeById = (id: unknown): ClientRuntime | undefined => byId.get(id);
+/** The runtime of a label; undefined for anything else. */
+export const runtimeByLabel = (label: unknown): ClientRuntime | undefined => byLabel.get(label);
+
+export const runtimeNames = Object.fromEntries(RUNTIMES.map(runtime => [runtime.id, runtime.label])) as Record<RuntimeId, Runtime>;
+
+/** What a header written before runtimes were named runs, and what a new thread falls back to. */
+export const DEFAULT_RUNTIME: Runtime = ENTRIES.claude.label;
+const defaultMark = ENTRIES.claude.mark;
+
+/** The id under which a runtime's built-in tools are recorded. */
+export const BUILTIN_SERVER: string = RUNTIMES.find(runtime => runtime.builtinTools)!.id;
+
+// ---- names -----------------------------------------------------------------------------------------------------------
+
+/** "Claude Code" → "Claude": the boards name a runtime by its product, not by its binary. */
+export const runtimeShort = (runtime: string): string => runtimeByLabel(runtime)?.shortLabel ?? runtime;
+/** The same name as the usage-limit surfaces spell it: the text with " Code" cut out. */
+export const withoutCodeSuffix = (runtime: string): string => runtime.replace(" Code", "");
+
+export const EXPERIMENTAL_RUNTIMES: ReadonlySet<string> = new Set(RUNTIMES.filter(runtime => runtime.experimental).map(runtime => runtime.label));
+export const EXPERIMENTAL_TAG = "实验性";
+
+// ---- colour and glyph ------------------------------------------------------------------------------------------------
+
+type Coloured = ClientRuntime & { series: RuntimeSeries };
+const coloured = RUNTIMES.filter((runtime): runtime is Coloured => !!runtime.series);
+const byPrecedence = [...coloured].sort((a, b) => a.series.precedence - b.series.precedence);
+
+/** The series of the runtime a label names, anywhere in it. */
+export const seriesOf = (label: string): RuntimeSeries | undefined => byPrecedence.find(runtime => label.includes(runtime.series.match))?.series;
+/** The classes of a tile: every runtime's, each on where the label names it, and the neutral fill where it names none. */
+export const tileClasses = (label: string): Record<string, boolean> => Object.fromEntries([
+  ...byPrecedence.map(runtime => [runtime.series.tile, label.includes(runtime.series.match)]), ["bg-fill-weak", !seriesOf(label)]]);
+/** The glyph of a branded tile: of the first runtime in list order that has one and is named in the label. */
+export const tileGlyph = (label: string): MarkGlyph =>
+  coloured.find(runtime => runtime.series.tileGlyph && label.includes(runtime.series.match))?.series.tileGlyph ?? "prompt";
+/** The chart slot of the runtime a label names, null for one with no colour of its own. */
+export const chartToken = (label: string): FishToken | null => coloured.find(runtime => label.includes(runtime.series.match))?.series.chart ?? null;
+export const CHART_TOKENS: ReadonlySet<FishToken> = new Set(coloured.map(runtime => runtime.series.chart));
+
+/** The mark of a model picker; a label no runtime has takes the default runtime's. */
+export const runtimeMark = (label: string): ClientRuntime["mark"] => runtimeByLabel(label)?.mark ?? defaultMark;
+/** The mark of a runtime that has no colour of its own, if the label names one. */
+export const plainMark = (label: string): ClientRuntime["mark"] | undefined => {
+  const runtime = runtimeByLabel(label);
+  return runtime && !runtime.series ? runtime.mark : undefined;
+};
+/** The mark among the coloured runtimes: the label's own, else the default runtime's. */
+export const colouredMark = (label: string): ClientRuntime["mark"] => plainMark(label) ? defaultMark : runtimeMark(label);
+
+// ---- lists -----------------------------------------------------------------------------------------------------------
+
+const settingsOrder = [...RUNTIMES].sort((a, b) => a.settings.rank - b.settings.rank);
+
+/** The runtimes of a settings list for a machine that reports `reported`: every one, except those only listed where reported. */
+export const settingsRuntimes = (reported: readonly { id: string }[]): ClientRuntime[] =>
+  settingsOrder.filter(runtime => !runtime.settings.onlyWhenReported || reported.some(row => row.id === runtime.id));
+/** The reported ones alone, in the same order. */
+export const reportedRuntimes = (reported: readonly { id: string }[]): ClientRuntime[] =>
+  settingsOrder.filter(runtime => reported.some(row => row.id === runtime.id));
+
+export const PRIVACY_RUNTIMES: readonly ClientRuntime[] = RUNTIMES.filter(runtime => runtime.settings.privacy);
+/** The labels with a place in the usage charts, in stack order. */
+export const USAGE_RUNTIMES: readonly Runtime[] = RUNTIMES.filter(runtime => runtime.usage.series).map(runtime => runtime.label);
+export const SUBTASK_RUNTIMES: readonly ClientRuntime[] = RUNTIMES.filter(runtime => runtime.subtaskTarget);
+export const isSubtaskRuntime = (id: unknown): id is SubtaskRuntimeId => runtimeById(id)?.subtaskTarget === true;
+
+// ---- records ---------------------------------------------------------------------------------------------------------
+
+const commonRecords: RecordTraits = {};
+/** How the records written by `provider` read. */
+export const recordTraits = (provider: unknown): RecordTraits => runtimeById(provider)?.records ?? commonRecords;
+
+/** What approving for the session adds where a request offers it for the files it changes: the words of the one runtime that
+ * does (an approval item carries the files, not the runtime). */
+export const SESSION_PATCH_TEXT = RUNTIMES.find(runtime => runtime.records?.sessionPatchText)!.records!.sessionPatchText!;
+
+// ---- profiles --------------------------------------------------------------------------------------------------------
+
+export type ProfileRuntime = ClientRuntime & { readonly profile: RuntimeProfile };
+const profiled = RUNTIMES.filter((runtime): runtime is ProfileRuntime => !!runtime.profile);
+
+export const profiledRuntime = (id: unknown): ProfileRuntime | undefined => profiled.find(runtime => runtime.id === id);
+const profiledLabels: ReadonlyMap<string, string> = new Map(profiled.map(runtime => [runtime.id, runtime.label]));
+/** A profile runtime as sentences name it; a wire id with no entry here is written as it is. */
+export const profiledLabel = (wire: string): string => profiledLabels.get(wire) ?? wire;
+export const runtimeOfProfile = (profile: ProfileId): ProfileRuntime | undefined => profiled.find(runtime => runtime.profile.id === profile);
+
+/**
+ * The runtime whose profile also covers subtasks. The sentences about profile subtasks (the spawn and incoming cards, the
+ * policy switch, the retry confirmation) are about it, and it is what a profile line falls back to when nothing names one.
+ * A second runtime with `subtasks` would need those sentences to take the profile's own runtime.
+ */
+export const SUBTASK_PROFILE_RUNTIME: ProfileRuntime = profiled.find(runtime => runtime.profile.subtasks)!;
+
+/** The Antigravity entry, for the two functions native-profiles.ts offers under its name. */
+export const ANTIGRAVITY: ProfileRuntime = profiled.find(runtime => runtime.id === "agy")!;
