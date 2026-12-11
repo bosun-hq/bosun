@@ -29,6 +29,7 @@ import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
 import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
 import { SubtaskRetryDialog } from "./ui/SubtaskRetry";
 import { ProfileExplainerDialog } from "./ui/ProfileChip";
+import { ForkDialog } from "./ui/ForkSheet";
 import { connectSplit, SplitPane } from "./ui/SplitPane";
 import { StatusBar } from "./ui/StatusBar";
 import { TerminalDock } from "./ui/TerminalPanel";
@@ -353,7 +354,8 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
       </If>
       {/* The execution profile explainer and adoption confirmation of each composer's thread. */}
       <ProfileExplainerDialog store={store} />
-      <If when={open()}><ProfileExplainerDialog store={right} /></If>
+      <ForkDialog store={store} />
+      <If when={open()}><ProfileExplainerDialog store={right} /><ForkDialog store={right} /></If>
     </View>
   );
 }

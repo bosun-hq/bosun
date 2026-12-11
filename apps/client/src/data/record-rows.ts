@@ -5,6 +5,7 @@
 import { isBlobId, isStorageId, MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import { terminalOutput, type RecordBody } from "@bosun/protocol";
 import { knownNotice, noticeLineText, plainNoticeText, presentNotice } from "./notice-codes";
+import { forkNoticeOf } from "./thread-fork";
 import { reviewableChanges, truncatedChangeField } from "./live-diff-notes";
 import { plainValue } from "./network-host";
 import { builtinTool, isImageGeneration, toolLabel } from "./tool-labels";
@@ -187,7 +188,8 @@ export function noticeRow(body: RecordBody): NoticeItem | undefined {
     const shown = presentNotice(data);
     if (shown.form === "hidden") return;
     const quiet = shown.form === "line";
-    return { kind: "notice", id, tone: shown.tone, icon: shown.icon, title: quiet ? noticeLineText(shown) : shown.title,
+    const fork = forkNoticeOf(data);
+    return { kind: "notice", id, tone: shown.tone, icon: shown.icon, ...(fork && { fork }), title: quiet ? noticeLineText(shown) : shown.title,
       body: quiet ? "" : shown.body, ...(quiet && { quiet: true as const }), ...(shown.tone === "warning" && code && { code }) };
   } catch {
     // One bad record must not break the thread's rows: it is the unknown-code card, its text as plain text.

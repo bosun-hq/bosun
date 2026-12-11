@@ -23,6 +23,7 @@ const REASONS = new Set([
   "unsupported_setting", "read_only_thread", "unknown_rule", "stale_rule", "unknown_candidate", "duplicate", "not_readable",
   "artifact_deleted", "thread_archived",
 ]);
+const FORK_REASONS = new Set(["stale_runtime", "unsupported_target", "project_removed", "invalid_base", "not_a_repo"]);
 const MCP_REASONS = new Set([
   "oauth_expired", "oauth_used", "oauth_unavailable", "oauth_state_mismatch", "stale_registration",
   "unknown_rule", "risk_changed", "unclassified_tool", "mcp_config_update_failed",
@@ -176,6 +177,7 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
   if (disposition === undefined && (outcome === "rejected" || (outcome === "indeterminate" && reason === "delivery_unknown"))) {
     const code = wireId(reason, "reason");
     const allowed = REASONS.has(code) || (op === "task_send" && code === "stale_attempt") ||
+      ((op === "thread_fork" || op === "thread_fork_seed_settle") && FORK_REASONS.has(code)) ||
       (mcpOperation && MCP_REASONS.has(code)) || (op === "pr.merge" && PR_MERGE_REASONS.has(code)) ||
       (op === "pr.diff" && (code === "auth" || code === "rate_limited")) ||
       (op === "quota_refresh" && code === "rate_limited");

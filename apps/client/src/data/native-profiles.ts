@@ -164,7 +164,8 @@ export function agyRowBlock(row: NonNullable<Machine["runtimes"]>[number] | unde
 export type ConsentPurpose =
   | { kind: "create"; project: string }
   | { kind: "scratch" }
-  | { kind: "switch"; thread: string; from: string };
+  | { kind: "switch"; thread: string; from: string }
+  | { kind: "fork"; thread: string };
 
 export type ProfileConsentSheet = {
   title: string;
@@ -185,7 +186,8 @@ export type ProfileConsentSheet = {
 export function consentSheet(profile: ProfileId, machine: string, purpose: ConsentPurpose): ProfileConsentSheet {
   const runtime = profileRuntimeLabel(profile);
   const name = profileName(profile) ?? "执行配置";
-  const intro = purpose.kind === "create" ? `在 ${machine} 上用 ${runtime} 新建线程（项目：${purpose.project}），线程会记录 ${name}。`
+  const intro = purpose.kind === "fork" ? `在 ${machine} 上从线程“${purpose.thread}”分叉出一个用 ${runtime} 的新线程，新线程会记录 ${name}。`
+    : purpose.kind === "create" ? `在 ${machine} 上用 ${runtime} 新建线程（项目：${purpose.project}），线程会记录 ${name}。`
     : purpose.kind === "scratch" ? `在 ${machine} 上用 ${runtime} 新建临时线程，线程会记录 ${name}。`
     : `把线程“${purpose.thread}”从 ${purpose.from} 换成 ${runtime}（在 ${machine} 上），线程会记录 ${name}。`;
   return {

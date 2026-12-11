@@ -11,7 +11,7 @@ import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
 type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
-  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
+  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "threadFork" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
@@ -187,6 +187,7 @@ export class MachineDirectory implements ProjectSource {
       ...(inventory.taskOrchestrationV1 === true && { taskOrchestrationV1: true as const }),
       // §11.5: a parent writer that applies `task_retry` advertises the literal `true`.
       ...(inventory.taskUserRetry === true && { taskUserRetry: true as const }),
+      ...(inventory.threadFork === true && { threadFork: true as const }),
       ...(inventory.taskProfileChildren === true && { taskProfileChildren: true as const }),
       ...(taskProfilePolicy && { taskProfilePolicy }),
       ...(mcpServers && { mcpServers }),
@@ -333,6 +334,7 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.clientTaskSend && { clientTaskSend: true as const }),
         ...(summary?.taskOrchestrationV1 && { taskOrchestrationV1: true as const }),
         ...(summary?.taskUserRetry && { taskUserRetry: true as const }),
+        ...(summary?.threadFork && { threadFork: true as const }),
         ...(summary?.taskProfileChildren && { taskProfileChildren: true as const }),
         ...(summary?.taskProfilePolicy && { taskProfilePolicy: summary.taskProfilePolicy }),
         ...(summary?.mcpServers && { mcpServers: summary.mcpServers }),

@@ -897,6 +897,7 @@ export class LiveSession {
       },
       activeRun: (thread) => projection.activeRun(thread),
       record: (thread, item) => projection.record(thread, item),
+      threadRecords: (thread) => projection.threadRecords(thread),
       timelineVersion: async (thread, item) => {
         const version = await projection.timelineVersion(thread, item);
         const { keyring, list } = identity.recordContext(thread);

@@ -30,6 +30,7 @@ import { isKnownRuntime, runtimeLabel } from "./runtime-identity";
 import { approvalProfileOf, AWAITING_APPROVAL_TEXT, awaitingSourceApproval, profileTaskReasonText, taskProfileOf, threadProfileOf } from "./native-profiles";
 import { isScratchHeader, scratchLabel } from "../projects/scratch";
 import { importProjectChange, nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
+import { projectedFork } from "./thread-fork";
 import { nativeRelationships, relationshipHeader, taskRelationship } from "./threadRelationships";
 import type { AllowScope, ApprovalItem, ApprovalState, PlanItem, PlanReviewItem, QueuedMessage, Runtime, SubtaskBreaker, SubtaskItem, SubtaskQueue, SubtaskState, ThreadSummary, TimelineItem, WaitingKind, WorkLogActivity } from "./types";
 
@@ -643,7 +644,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const firstPrompt = text(messages.find(r => r.kind === "user_message" && !taskResultOf(r))?.data.text);
   const prompted = namedByPrompt({ title: text(data.title), firstPrompt, id });
   return {
-    ...provenance, ...projectedContinuation(canonical, id, writer),
+    ...provenance, ...projectedContinuation(canonical, id, writer), ...projectedFork(canonical, id, writer),
     ...(workspace && { workspace }), ...(usagePause && { usagePause }), ...(writerSettings && { writerSettings }),
     ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&

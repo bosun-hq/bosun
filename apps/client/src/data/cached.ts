@@ -12,6 +12,7 @@ import { parseRecordBody, parseWorkspaceRecord, WORKSPACE_ITEM, type RecordBody,
 import { messageSnippet, messageText } from "./messageText";
 import type { DataSource } from "./source";
 import { nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
+import { projectedFork } from "./thread-fork";
 import { threadDisplayTitle } from "./threadTitle";
 import { comparePosition, timelinePosition, type Machine, type Position, type QueuedMessage, type Runtime, type SearchHit, type ThreadSnapshot,
   type ThreadSummary, type TimelineItem, type TimelineRecord } from "./types";
@@ -75,7 +76,7 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   // A cached header says what the verified one said about its profile; imported history has none.
   const executionProfile = provenance.imported ? undefined : threadProfileOf(data);
   return {
-    ...provenance, ...projectedContinuation(canonicalHeader, id, machineId),
+    ...provenance, ...projectedContinuation(canonicalHeader, id, machineId), ...projectedFork(canonicalHeader, id, machineId),
     ...(workspace && { workspace }), ...(writerSettings && { writerSettings }), ...(runLabels.length && { runLabels }),
     ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&

@@ -18,6 +18,7 @@ import { createLoadPhase } from "../loadState";
 import { MobileApprovalBatchBar } from "./cards/ApprovalBatchBar";
 import { MobileComposer, QueuedRows } from "./MobileComposer";
 import { MobileProfileLine } from "./ProfileSheet";
+import { ForkLines } from "../ForkSheet";
 import { coverWhile } from "./nav";
 import { ThreadHeader } from "./ThreadHeader";
 import { PullRequestSheet } from "./PullRequestSheet";
@@ -124,6 +125,7 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
       <ApprovalReviewBar store={s} mobile />
       <MobileApprovalBatchBar store={s} />
       <MobileProfileLine store={s} />
+      <ForkLines store={s} phone />
       <If when={s.readOnly()} else={<MobileComposer env={env} thread={id} onSent={latest} />}>
         <View testID="thread-readonly" class="pb-3" style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
           <If when={s.queued().length > 0}>
