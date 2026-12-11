@@ -100,10 +100,10 @@ function surviving(end: "cancelled" | "expired") {
   const waiting = current("tsk_1");
   if (end === "cancelled") f.p.cancel("tsk_1", "cancelled");
   else {
+    // The reservation outlives its approval while the old target stays silent.
     f.clock.at += 8 * 24 * 60 * 60 * 1000;
-    f.p.advanceQueue();
-    // Pending retirement holds it before its expiry is even looked at, so the person's cancel is what ends it.
-    f.p.cancel("tsk_1", "cancelled");
+    f.p.tick();
+    expect(current("tsk_1")).toMatchObject({ state: "not_started", outcome: { reason: "expired" } });
   }
   return { old, waiting };
 }
@@ -209,6 +209,7 @@ test("revoking the replaced attempt's machine frees nothing until the person giv
   f.clock.at += 8 * 24 * 60 * 60 * 1000;
   restarted.advanceQueue();
   restarted.advanceAutomaticRetries();
+  restarted.tick();
   restarted.applyRevocations({ get: () => ({ revokedSeq: 1 }) } as never);
   expect(f.p.journal.parent(old.attempt)!.abandoned).toBeUndefined();
   expect(() => f.p.reassign(f.spawn("tsk_1", {}, 3, f.machine.device), "cmd_x")).toThrow("attempt is retiring");

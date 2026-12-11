@@ -1,6 +1,7 @@
 // The admission of a signed reassign (protocol §8.8): the refusal order, byte-for-byte nothing written by a refusal, the
 // spawn it builds, what its replacement's retries carry, and the preview.
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { threadIdOf } from "@bosun/identity";
 import { commandDigest, parseHandoffText, parseLimit } from "@bosun/protocol";
 import { setProfileEnforcement } from "../profile-enforcement.ts";
 import { NATIVE_PROFILE_ENFORCEMENT } from "../profiles.ts";
@@ -219,6 +220,7 @@ test("the spawn is built only from the listed sources", () => {
     handoff: { fromAttempt: row.attempt, excerpt: carry.excerpt, text: expect.any(String) },
   } as unknown as Spawn);
   // The child key commits to the destination, and the carried text belongs to this attempt's approval alone.
+  expect(spawn.childKey.thread).toBe(threadIdOf({ account: f.keys.account, writer: to.target, nonce: spawn.childKey.nonce }));
   expect(spawn.childKey.thread).not.toBe(row.childThread);
   expect(next).toMatchObject({ target: to.target, state: "blocked", retiring: row.attempt, supersedes: row.attempt,
     queueApproved: true, userRetry: { from: row.attempt }, carriedFirstTurn: true });

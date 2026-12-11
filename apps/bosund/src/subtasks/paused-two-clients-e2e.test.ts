@@ -266,15 +266,35 @@ test("with the old machine offline the reservation holds, other tasks run, and a
 
 test("a continue that finishes first keeps its result to the old attempt, and the replacement still runs", async () => {
   const { body, call } = await paused();
-  t.child.next = "hang";
-  await t.autoResume();
-  await until(() => t.child.release !== undefined, 5000, "continue in flight");
-  // The parent has seen no running continue: the reassign is admitted on the paused attempt.
-  expect(await call(body())).toMatchObject({ outcome: "accepted" });
-  t.child.release!("complete");
+  t.child.next = "accept";
+  // The child's machine holds what it sends, and later what it receives, until the continue has finished.
+  const target = t.target.bosund as unknown as {
+    sendMailbox(text: string): boolean;
+    handleCommand(...args: unknown[]): Promise<void>;
+  };
+  const send = target.sendMailbox.bind(target);
+  const handle = target.handleCommand.bind(target);
+  const outgoing: string[] = [];
+  const incoming: unknown[][] = [];
+  target.sendMailbox = text => { outgoing.push(text); return true; };
+  const resumed = t.resume();
+  await until(() => t.child.starts.length === 1, 5000, "continue running");
+  expect(old().state).toBe("paused");
+  target.handleCommand = async (...args) => { incoming.push(args); };
+  const offer = parseTaskReassign(t.parent.bosund.subtasks.reassignCard(old()));
+  expect(await call({ ...body(), action: retryActionDigest(reassignAction(offer.action, to(), "test-model")!) }))
+    .toMatchObject({ outcome: "accepted" });
+  await until(() => incoming.length > 0, 5000, "cancel on its way");
+  t.child.finish!("completed");
+  await until(() => t.row()?.state === "done", 5000, "continue finished first");
+  target.sendMailbox = send;
+  target.handleCommand = handle;
+  for (const text of outgoing) send(text);
+  for (const args of incoming) await handle(...args);
+  await resumed;
+
   await until(() => next()?.state === "done", 15_000, "replacement done");
-  expect(["done", "cancelled"]).toContain(old().state);
-  expect(old().current).toBe(false);
+  expect(old()).toMatchObject({ state: "done", current: false });
   expect(journal().userRetriesUsed(t.task)).toBe(1);
   expect(t.parent.bosund.subtasks.taskRetirementPending(t.task)).toBe(false);
 });
