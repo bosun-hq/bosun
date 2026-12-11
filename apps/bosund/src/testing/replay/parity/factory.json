@@ -1,0 +1,310 @@
+[
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "claude",
+  "mode": "read_only",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "claude",
+  "mode": "approval_required",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "claude",
+  "mode": "full_access",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "codex",
+  "mode": "read_only",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "codex",
+  "mode": "approval_required",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "codex",
+  "mode": "full_access",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "dsh",
+  "mode": "read_only",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "dsh",
+  "mode": "approval_required",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "dsh",
+  "mode": "full_access",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "read_only",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "approval_required",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "full_access",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "other",
+  "mode": "read_only",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "other",
+  "mode": "approval_required",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "runtime": "other",
+  "mode": "full_access",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": false,
+  "permissionModeCap": [
+   ["claude","full_access"],
+   ["codex",null],
+   ["dsh",null],
+   ["agy",null],
+   ["other",null]
+  ],
+  "creationModeCap": "approval_required",
+  "agy": false,
+  "billing": false
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "claude",
+  "mode": "read_only",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "claude",
+  "mode": "approval_required",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "claude",
+  "mode": "full_access",
+  "outcome": "Error: Claude Code is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "codex",
+  "mode": "read_only",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "codex",
+  "mode": "approval_required",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "codex",
+  "mode": "full_access",
+  "outcome": "Error: Codex is not installed"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "dsh",
+  "mode": "read_only",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "dsh",
+  "mode": "approval_required",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "dsh",
+  "mode": "full_access",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "agy",
+  "mode": "read_only",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "agy",
+  "mode": "approval_required",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "agy",
+  "mode": "full_access",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "other",
+  "mode": "read_only",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "other",
+  "mode": "approval_required",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "runtime": "other",
+  "mode": "full_access",
+  "outcome": "Error: runtime other has no adapter yet"
+ },
+ {
+  "installed": false,
+  "agyState": true,
+  "permissionModeCap": [
+   ["claude","full_access"],
+   ["codex",null],
+   ["dsh",null],
+   ["agy",null],
+   ["other",null]
+  ],
+  "creationModeCap": "approval_required",
+  "agy": true,
+  "billing": false
+ },
+ {
+  "installed": true,
+  "agyState": false,
+  "runtime": "dsh",
+  "mode": "read_only",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "read_only",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "approval_required",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": false,
+  "runtime": "agy",
+  "mode": "full_access",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": false,
+  "permissionModeCap": [
+   ["claude","full_access"],
+   ["codex",null],
+   ["dsh",null],
+   ["agy",null],
+   ["other",null]
+  ],
+  "creationModeCap": "approval_required",
+  "agy": false,
+  "billing": false
+ },
+ {
+  "installed": true,
+  "agyState": true,
+  "runtime": "dsh",
+  "mode": "read_only",
+  "outcome": "Error: DSH is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": true,
+  "runtime": "agy",
+  "mode": "read_only",
+  "outcome": "Error: Antigravity is unavailable for this permission mode"
+ },
+ {
+  "installed": true,
+  "agyState": true,
+  "permissionModeCap": [
+   ["claude","full_access"],
+   ["codex",null],
+   ["dsh",null],
+   ["agy",null],
+   ["other",null]
+  ],
+  "creationModeCap": "approval_required",
+  "agy": true,
+  "billing": false
+ }
+]

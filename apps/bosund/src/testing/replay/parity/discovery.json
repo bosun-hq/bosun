@@ -1,0 +1,438 @@
+{
+ "empty": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/bin/claude",
+   "version": "2.1.0",
+   "login": {"state":"unknown","method":null,"detail":"no credentials file; keychain not inspected"},
+   "error": null
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/bin/codex",
+   "version": "0.172.0",
+   "login": {"state":"logged_out","method":null,"detail":"no auth.json (keyring storage not inspected)"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/bin/dsh",
+   "version": "1.4.2-beta",
+   "login": {"state":"logged_out","method":null,"detail":"not configured"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": true,
+   "path": "<root>/discovery/bin/agy",
+   "version": "1.5.25",
+   "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  }
+ ],
+ "signedIn": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/bin/claude",
+   "version": "2.1.0",
+   "login": {"state":"logged_in","method":"claude.ai","detail":"Claude Code global config"},
+   "error": null
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/bin/codex",
+   "version": "0.172.0",
+   "login": {"state":"logged_in","method":"auth.json","detail":"auth.json present"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/bin/dsh",
+   "version": "1.4.2-beta",
+   "login": {"state":"logged_in","method":"credentials file","detail":"credentials file present"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": true,
+   "path": "<root>/discovery/bin/agy",
+   "version": "1.5.25",
+   "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  }
+ ],
+ "credentialsFiles": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/bin/claude",
+   "version": "2.1.0",
+   "login": {"state":"logged_in","method":"credentials file","detail":"credentials file present"},
+   "error": null
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/bin/codex",
+   "version": "0.172.0",
+   "login": {"state":"logged_in","method":"auth.json","detail":"auth.json present"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/bin/dsh",
+   "version": "1.4.2-beta",
+   "login": {"state":"logged_out","method":null,"detail":"configured, no credentials file"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": true,
+   "path": "<root>/discovery/bin/agy",
+   "version": "1.5.25",
+   "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  }
+ ],
+ "unreadableConfig": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/bin/claude",
+   "version": "2.1.0",
+   "login": {"state":"unknown","method":null,"detail":"no credentials file; keychain not inspected"},
+   "error": null
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/bin/codex",
+   "version": "0.172.0",
+   "login": {"state":"logged_out","method":null,"detail":"no auth.json (keyring storage not inspected)"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/bin/dsh",
+   "version": "1.4.2-beta",
+   "login": {"state":"logged_in","method":"credentials file","detail":"credentials file present"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": true,
+   "path": "<root>/discovery/bin/agy",
+   "version": "1.5.25",
+   "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  }
+ ],
+ "nativeEnv": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/bin/claude",
+   "version": "2.1.0",
+   "login": {"state":"unknown","method":null,"detail":"no credentials file; keychain not inspected"},
+   "error": null
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/bin/codex",
+   "version": "0.172.0",
+   "login": {"state":"logged_out","method":null,"detail":"no auth.json (keyring storage not inspected)"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/bin/dsh",
+   "version": "1.4.2-beta",
+   "login": {"state":"logged_in","method":"credentials file","detail":"credentials file present"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": true,
+   "path": "<root>/discovery/bin/agy",
+   "version": "1.5.25",
+   "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  }
+ ],
+ "broken": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "installed": true,
+   "path": "<root>/discovery/broken/claude",
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"no credentials file; keychain not inspected"},
+   "error": "--version exited with 3"
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "installed": true,
+   "path": "<root>/discovery/broken/codex",
+   "version": null,
+   "login": {"state":"logged_out","method":null,"detail":"no auth.json (keyring storage not inspected)"},
+   "error": null
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "privacy": {"sessionLogUpload":false,"telemetry":false},
+   "installed": true,
+   "path": "<root>/discovery/broken/dsh",
+   "version": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "login": {"state":"logged_out","method":null,"detail":"not configured"},
+   "error": null
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  }
+ ],
+ "extraDirs": [
+  [
+   "claude",
+   "<root>/discovery/extra/claude"
+  ],
+  [
+   "codex",
+   "<root>/discovery/extra/codex"
+  ],
+  [
+   "dsh",
+   "<root>/discovery/extra/dsh"
+  ],
+  [
+   "agy",
+   "<root>/discovery/extra/agy"
+  ]
+ ],
+ "candidates": [
+  [
+   "claude",
+   "<root>/discovery/extra/claude"
+  ],
+  [
+   "codex",
+   "<root>/discovery/extra/codex"
+  ],
+  [
+   "dsh",
+   "<root>/discovery/extra/dsh"
+  ],
+  [
+   "agy",
+   "<root>/discovery/extra/agy"
+  ]
+ ],
+ "defaultCandidates": {
+  "claude": [
+   "/home/parity/.claude/local/claude"
+  ],
+  "codex": [
+   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+   "/home/parity/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+  ],
+  "dsh": [
+   "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+   "/home/parity/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+  ],
+  "agy": []
+ },
+ "defaultDirs": [
+  "/home/parity/.local/bin",
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  "/home/parity/.local/share/mise/shims",
+  "/home/parity/.bun/bin",
+  "/home/parity/.npm-global/bin",
+  "/usr/bin",
+  "/bin",
+  "/snap/bin"
+ ],
+ "specs": [
+  {
+   "id": "claude",
+   "name": "Claude Code",
+   "command": "claude"
+  },
+  {
+   "id": "codex",
+   "name": "Codex",
+   "command": "codex"
+  },
+  {
+   "id": "dsh",
+   "name": "DeepSeek Harness",
+   "command": "dsh"
+  },
+  {
+   "id": "agy",
+   "name": "Antigravity",
+   "command": "agy"
+  }
+ ],
+ "launches": [
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/empty/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","MARKER":"native","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/signed-in/.config","DSH_HOME":"<root>/discovery/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/credentials-files/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/empty/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","MARKER":"native"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/signed-in/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/discovery/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/unreadable-config/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/credentials-files","USER":"parity","PATH":"<root>/discovery/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/empty","USER":"parity","PATH":"<root>/discovery/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/signed-in","USER":"parity","PATH":"<root>/discovery/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/signed-in/.config","DSH_HOME":"<root>/discovery/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/signed-in","USER":"parity","PATH":"<root>/discovery/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/signed-in/.config","DSH_HOME":"<root>/discovery/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/unreadable-config","USER":"parity","PATH":"<root>/discovery/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/empty/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","MARKER":"native","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/signed-in/.config","DSH_HOME":"<root>/discovery/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/bin","HOME":"<root>/discovery/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  }
+ ],
+ "brokenLaunches": [
+  {
+   "runtime": "claude",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/broken","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/empty/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1"}
+  },
+  {
+   "runtime": "codex",
+   "argv": ["--version"],
+   "env": {"PATH":"<root>/discovery/broken","HOME":"<root>/discovery/homes/empty","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","ANTHROPIC_API_KEY":"a","ANTHROPIC_BASE_URL":"b","CLAUDE_CODE_OAUTH_TOKEN":"c","OPENAI_API_KEY":"d","CODEX_API_KEY":"e","CODEX_ACCESS_TOKEN":"f","DEEPSEEK_API_KEY":"g","DSH_API_KEY":"h","DSH_AUTH_TOKEN":"i","BOSUN_RELAY_TOKEN":"j","CLAUDECODE":"1","CLAUDE_CODE_ENTRYPOINT":"k","CLAUDE_CODE_SESSION_ID":"l","CODEX_THREAD_ID":"m","BOSUN_THREAD_ID":"n","NODE_OPTIONS":"o","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/discovery/homes/empty/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["--version"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/discovery/homes/empty","USER":"parity","PATH":"<root>/discovery/broken","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/discovery/homes/empty/.config","DSH_HOME":"<root>/discovery/homes/empty/dsh-home","DSH_PERMISSION_MODE":"read-only"}
+  }
+ ]
+}

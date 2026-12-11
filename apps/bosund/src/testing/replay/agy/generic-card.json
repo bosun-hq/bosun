@@ -1,0 +1,60 @@
+{
+ "results": [
+  {
+   "approve.approve_once": {"ok":true}
+  },
+  {
+   "run.done": {"run":"run","status":"completed"}
+  }
+ ],
+ "stream": [
+  {
+   "peer": 1,
+   "nativeThread": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+  },
+  {
+   "peer": 1,
+   "record": {"item":"user","kind":"user_message","status":"completed","data":{"text":"script:{\"steps\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"g1\",\"name\":\"invoke_subagent\",\"kind\":\"other\",\"title\":\"Delegate\",\"status\":\"pending\",\"rawInput\":{\"Prompt\":\"Summarize the notes\",\"Role\":\"helper\",\"TypeName\":\"general\"},\"locations\":[{\"path\":\"/var/example/notes\"}]}}},{\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$S\",\"toolCall\":{\"toolCallId\":\"g1\"},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}},{\"wait\":\"p1\",\"expect\":{\"optionId\":\"allow\"}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g1\",\"status\":\"in_progress\"}}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g1\",\"status\":\"completed\",\"rawOutput\":\"done\"}}},{\"end\":{\"stopReason\":\"end_turn\"}}]}","from":"device","origin":"user","delivery":"new","attachments":[],"refs":[]},"run":"run","ts":1700000000001,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run","kind":"run","status":"running","data":{"trigger":"user"},"run":"run","ts":1700000000002,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0001","kind":"tool_call","status":"running","data":{"server":"agy","name":"invoke_subagent","input":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"output":null},"run":"run","ts":1700000000003,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0003","kind":"approval_request","status":"waiting","data":{"request":"apr_0002","type":"tool","choices":["approve_once","decline","cancel"],"scope":["once"],"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1","requestId":"p1"},"runtimeGen":"generation","action":{"server":"agy","name":"Delegate","input":{"toolCallId":"g1","name":"invoke_subagent","kind":"other","title":"Delegate","rawInput":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"locations":[{"path":"/var/example/notes"}]},"cwd":"<root>/peer1/cwd"},"bind":"<bind ok>"},"run":"run","ts":1700000000004,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1","requestId":"p1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0003","kind":"approval_request","status":"completed","data":{"request":"apr_0002","type":"tool","choices":["approve_once","decline","cancel"],"scope":["once"],"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1","requestId":"p1"},"runtimeGen":"generation","action":{"server":"agy","name":"Delegate","input":{"toolCallId":"g1","name":"invoke_subagent","kind":"other","title":"Delegate","rawInput":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"locations":[{"path":"/var/example/notes"}]},"cwd":"<root>/peer1/cwd"},"bind":"<bind ok>","resolution":{"decision":"approve_once","by":"device","at":1700000000005}},"run":"run","ts":1700000000006,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1","requestId":"p1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0001","kind":"tool_call","status":"running","data":{"server":"agy","name":"invoke_subagent","input":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"output":null},"run":"run","ts":1700000000007,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0001","kind":"tool_call","status":"completed","data":{"server":"agy","name":"invoke_subagent","input":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"output":"done"},"run":"run","ts":1700000000008,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"g1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run","kind":"run","status":"completed","data":{"trigger":"user"},"run":"run","ts":1700000000009,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  }
+ ],
+ "logs": [],
+ "processes": {
+  "peer1": {
+   "launches": [{"argv":["acp"],"env":{"PATH":"/usr/bin:/bin","HOME":"<root>/peer1/home","LANG":"C.UTF-8","USER":"replay","XDG_CONFIG_HOME":"<root>/peer1/home/.config","GEMINI_API_KEY":"kept-by-today's-scrubber","AGY_CLI_DISABLE_AUTO_UPDATE":"true","DSH_TELEMETRY_DISABLED":"1"}}],
+   "toAgent": [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"bosun","version":"0.1.0"}}},{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"<root>/peer1/cwd","mcpServers":[]}},{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","prompt":[{"type":"text","text":"script:{\"steps\":[{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"g1\",\"name\":\"invoke_subagent\",\"kind\":\"other\",\"title\":\"Delegate\",\"status\":\"pending\",\"rawInput\":{\"Prompt\":\"Summarize the notes\",\"Role\":\"helper\",\"TypeName\":\"general\"},\"locations\":[{\"path\":\"/var/example/notes\"}]}}},{\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$S\",\"toolCall\":{\"toolCallId\":\"g1\"},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}},{\"wait\":\"p1\",\"expect\":{\"optionId\":\"allow\"}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g1\",\"status\":\"in_progress\"}}},{\"method\":\"session/update\",\"params\":{\"sessionId\":\"$S\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g1\",\"status\":\"completed\",\"rawOutput\":\"done\"}}},{\"end\":{\"stopReason\":\"end_turn\"}}]}"}]}},{"jsonrpc":"2.0","id":"p1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}],
+   "fromAgent": [{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"},"agentCapabilities":{"loadSession":true,"load_session":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"authMethods":[{"id":"oauth-personal","name":"oauth-personal"},{"id":"oauth-business","name":"oauth-business"},{"id":"gemini-api-key","name":"gemini-api-key"},{"id":"agent-platform","name":"agent-platform"}]}},{"jsonrpc":"2.0","id":2,"result":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","models":{"currentModelId":"gemini-4-neon-high","availableModels":[]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"default"},{"id":"accept-edits","name":"accept-edits"},{"id":"auto","name":"auto"},{"id":"plan","name":"plan"}]},"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"gemini 4 neon"},{"value":"gemini-4-hydrogen","name":"gemini 4 hydrogen"},{"value":"gemini-4-carbon","name":"gemini 4 carbon"},{"value":"claude-opus-5-5","name":"claude opus 5 5"},{"value":"claude-sonnet-5-5","name":"claude sonnet 5 5"},{"value":"gemini-pro-orchestrator-neon","name":"gemini pro orchestrator neon"},{"value":"gemini-pro-orchestrator","name":"gemini pro orchestrator"},{"value":"gemini-pro-orchestrator-argon","name":"gemini pro orchestrator argon"}]},{"id":"thought_level","name":"Thought level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"},{"value":"xhigh","name":"xhigh"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"default"},{"value":"accept-edits","name":"accept-edits"},{"value":"auto","name":"auto"},{"value":"plan","name":"plan"}]}],"_meta":{"antigravity":{"tier":{"name":"tier","id":"tier","upgradeUri":"https://example.invalid/upgrade"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"g1","name":"invoke_subagent","kind":"other","title":"Delegate","status":"pending","rawInput":{"Prompt":"Summarize the notes","Role":"helper","TypeName":"general"},"locations":[{"path":"/var/example/notes"}]}}},{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCall":{"toolCallId":"g1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"g1","status":"in_progress"}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"g1","status":"completed","rawOutput":"done"}}},{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}]
+  }
+ },
+ "files": {
+  "agy-quarantine.json": null,
+  "agy-catalog.json": "{\"version\":\"1.5.25\",\"models\":[{\"id\":\"gemini-4-neon\",\"label\":\"gemini 4 neon\"},{\"id\":\"gemini-4-hydrogen\",\"label\":\"gemini 4 hydrogen\"},{\"id\":\"gemini-4-carbon\",\"label\":\"gemini 4 carbon\"},{\"id\":\"claude-opus-5-5\",\"label\":\"claude opus 5 5\"},{\"id\":\"claude-sonnet-5-5\",\"label\":\"claude sonnet 5 5\"},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"gemini pro orchestrator neon\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"gemini pro orchestrator\"},{\"id\":\"gemini-pro-orchestrator-argon\",\"label\":\"gemini pro orchestrator argon\"}],\"efforts\":{\"gemini-4-neon\":[\"low\",\"medium\",\"high\",\"xhigh\"]},\"defaultEffort\":{\"gemini-4-neon\":\"high\"},\"at\":1000,\"default\":\"gemini-4-neon\"}\n"
+ }
+}
