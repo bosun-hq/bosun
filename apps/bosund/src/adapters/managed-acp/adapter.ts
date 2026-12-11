@@ -132,6 +132,8 @@ interface Run {
   id: string;
   trigger: StartRunInput["trigger"];
   interrupted: boolean;
+  /** Set synchronously when the prompt response line is dispatched, before later lines in the same read. */
+  responded: boolean;
   /** Set until the runtime shows it received the prompt. */
   accepted?: (ok: boolean) => void;
   input: StartRunInput;
@@ -462,7 +464,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     if (dispatch) return { ok: false, code: dispatch };
     const ack = Promise.withResolvers<boolean>();
     const run: Run = {
-      id: input.run, trigger: input.trigger, interrupted: false, accepted: ack.resolve, input,
+      id: input.run, trigger: input.trigger, interrupted: false, responded: false, accepted: ack.resolve, input,
       tools: new Map(), rows: new Map(), refused: new Set(), traced: new Set(),
     };
     this.run = run;
@@ -470,7 +472,10 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     // The end-of-window check reads the calls' statuses as they stood at the result line, in stream order: lines after it
     // in the same read are dispatched before the promise settles.
     const result = this.peer.request("session/prompt", { sessionId: this.session, prompt }, () => { written = true; },
-      response => { if (response.error === undefined) this.tripwire.windowResult(); });
+      response => {
+        run.responded = true;
+        if (response.error === undefined) this.tripwire.windowResult();
+      });
     if (!written) {
       // Nothing reached the runtime: the message stays queued.
       void result.catch(() => {});
@@ -742,12 +747,13 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
    * A second request for a call with an outstanding request or a live grant is answered cancelled without a card.
    */
   private permissionRequest(run: Run | null, id: RpcId, params: Json) {
+    const active = run && !run.responded ? run : null;
     const ours = params.sessionId === this.session;
     const tool = ours ? answerableTool(params) : undefined;
     const unavailable = (text: string) => {
-      if (!run || !ours) return;
-      this.confirm(run);
-      this.emit(this.record(run, "notice", "completed", {
+      if (!active || !ours) return;
+      this.confirm(active);
+      this.emit(this.record(active, "notice", "completed", {
         level: "warning", code: this.dialect.notices.permissionUnavailable.notice, text,
       }));
     };
@@ -765,7 +771,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       return;
     }
     const { toolCallId: _tool, ...fields } = object(params.toolCall);
-    const merged = { ...run?.tools.get(tool), ...fields };
+    const merged = { ...active?.tools.get(tool), ...fields };
     if (this.tripwire.request(tool, id, merged) === "duplicate") {
       // The earlier request or grant stands, and so does the row its updates finish.
       unavailable(`${this.name} asked again for an action that already has an open request or approval; it was answered cancelled`);
@@ -775,9 +781,9 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     // The call asks again, admitted: from now on it belongs to the window it asks in.
     this.lateRows.delete(tool);
     this.closedRows.delete(tool);
-    if (run && !run.interrupted && !run.halt) {
-      this.confirm(run);
-      this.permissions.request(run, id, params);
+    if (active && !active.interrupted && !active.halt) {
+      this.confirm(active);
+      this.permissions.request(active, id, params);
       return;
     }
     // A late request, or one after a stop: answered without granting anything.
