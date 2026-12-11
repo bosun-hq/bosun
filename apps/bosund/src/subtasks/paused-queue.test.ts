@@ -135,7 +135,7 @@ const successors: [string, (waiting: ParentAttempt) => void][] = [
   ["a forced dispatch of any row of the task", () => {
     for (const row of f.p.journal.parents()) {
       expect(() => (f.p as unknown as { dispatch(row: ParentAttempt, spawn: Spawn, deps: []): void })
-        .dispatch(row, f.spawn("tsk_1", {}, 3), [])).toThrow(RetryInvariantError);
+        .dispatch(row, { ...f.spawn("tsk_1", {}, 3), notAfter: f.clock.at + 1000 }, [])).toThrow(RetryInvariantError);
     }
   }],
 ];

@@ -55,7 +55,7 @@ export function pausedParent(options: PausedParentOptions = {}) {
     child: false,
     allowChildSpawn: false,
     ready: true,
-    cap: "full_access" as "approval_required" | "auto" | "full_access" | "read_only" | null,
+    cap: "full_access" as ReturnType<UserRetryHost["cap"]> | null,
     seal: undefined as ((spawn: Spawn) => ResultReason | undefined) | undefined,
     withdrawal: (_row: ParentAttempt) => "busy" as "busy" | (() => void),
     fenced: (_thread: string) => false,
@@ -73,7 +73,7 @@ export function pausedParent(options: PausedParentOptions = {}) {
   const targets: TaskTarget[] = [published(machine.device, "Parent"), published(target.device, "Target"),
     published(third.device, "Third")];
   const host: UserRetryHost = {
-    targets: () => targets, cap: () => env.cap, get unknownPolicyAdmitted() { return env.unknownPolicyAdmitted; },
+    targets: () => targets, cap: () => env.cap ?? undefined, get unknownPolicyAdmitted() { return env.unknownPolicyAdmitted; },
     parentMode: () => env.parentMode, childThread: () => env.child, allowChildSpawn: () => env.allowChildSpawn,
     runtimeGen: () => "generation_now",
     sealSpawn: (spawn, id) => {
