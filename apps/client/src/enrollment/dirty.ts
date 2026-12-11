@@ -31,7 +31,7 @@ export const renameDirty = (value: string, original: string): boolean => value !
 export const recoveryTestDirty = (value: string, state: "idle" | "busy" | "ok" | "no"): boolean => state !== "ok" && typed(value);
 
 /** The sponsor's panels in which closing abandons a handshake that cannot be resumed (the request is forgotten). */
-const HANDSHAKE_PANELS = new Set(["sas", "confirm-client", "machine-sas", "confirm-machine"]);
+const HANDSHAKE_PANELS = new Set(["sas", "preview", "confirm-client", "machine-sas", "confirm-machine"]);
 
 /** The panels of the sponsor flow: only a handshake in progress or a typed pairing code holds something. */
 export function sponsorPanelDirty(kind: string | undefined, machineCode = ""): boolean {

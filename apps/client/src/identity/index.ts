@@ -54,6 +54,9 @@ export interface ClientIdentityPort {
   syncDeviceList(fetch: FetchDeviceList): Promise<void>;
   applyDeviceEntry(raw: unknown): Promise<void>;
   acceptGrant(raw: unknown): Promise<void>;
+  grantCursor?(): number;
+  advanceGrantCursor?(next: number): void;
+  hydratedThreads?(): readonly string[];
   verifyThreadDeletion?(marker: ThreadDeleted, journal: boolean, cursor?: ThreadDeletionHead, cachedWriter?: string): Promise<{ marker: ThreadDeleted; digest: string }>;
   retireThreadKeys?(thread: string): void;
   canDeleteThread?(thread: string, writer: string): boolean;
@@ -579,9 +582,28 @@ export class ClientIdentity implements ClientIdentityPort {
     return this.storage.setSetting(null, relayRevocationSlot(this.deviceId), "revoked");
   }
 
-  hydrateEnrollmentKeys(materials: readonly CommittedKey[]): void {
+  private grantCursorValue = 0;
+
+  grantCursor(): number {
+    return this.grantCursorValue;
+  }
+
+  advanceGrantCursor(next: number): void {
+    if (Number.isSafeInteger(next) && next > this.grantCursorValue) this.grantCursorValue = next;
+  }
+
+  hydratedThreads(): readonly string[] {
+    const threads: string[] = [];
+    for (const [scope, ring] of this.keyrings) {
+      if (scope.startsWith("thr_") && ring.writer && !this.deletedThreads.has(scope)) threads.push(scope);
+    }
+    return threads;
+  }
+
+  hydrateEnrollmentKeys(materials: readonly CommittedKey[], grantCursor = 0): void {
     this.requirePairing();
     for (const material of materials) this.retainKey(material);
+    this.advanceGrantCursor(grantCursor);
   }
 
   private retainKey(material: CommittedKey) {
@@ -589,6 +611,11 @@ export class ClientIdentity implements ClientIdentityPort {
     const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
     ring.add(material);
     this.keyrings.set(material.scope, ring);
+  }
+
+  /** Current verified recovery generation from this client's signed device list. */
+  recoveryGeneration(): number {
+    return this.list.recoveryGeneration;
   }
 
   /** Pairing owns an isolated list while the signed live session continues consuming updates. */

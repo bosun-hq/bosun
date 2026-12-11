@@ -12,6 +12,17 @@ type Panel =
   | { kind: "machine-code" }
   | { kind: "linux"; command?: string }
   | { kind: "sas" | "machine-sas"; sas: string; expiresAt: number }
+  | {
+      kind: "preview";
+      device: string;
+      role: "client" | "machine";
+      name: string;
+      platform: string;
+      sas: string;
+      choices: readonly [string, string, string];
+      expiresAt: number;
+      wrongAttempts: number;
+    }
   | { kind: "confirm-client"; device: string; name: string; platform: string }
   | { kind: "confirm-machine"; device: string; name: string; platform: string; detail?: string; idCode?: readonly string[] };
 
@@ -121,18 +132,79 @@ export function sponsor(
   function startComparison() {
     const request = notice;
     if (panel()?.kind !== "approval" || !request) return;
+    const remainingCooldown = mismatchCooldownUntil - Date.now();
+    if (remainingCooldown > 0) {
+      task.retryAfter.set(remainingCooldown);
+      task.error.set("rate_limited");
+      return;
+    }
     void task.run(async (abort) => {
       if (request.expiresAt <= Date.now()) throw new EnrollmentFailure("expired");
       noticeStarted = true;
-      const pending = await adapter.compare(request, abort);
+      const pending = await adapter.compare(request, abort, { singleStep: true });
       if (abort.aborted) {
         pending.close();
         return;
       }
       compare = pending;
       if (!/^\d{6}$/.test(pending.sas)) throw new EnrollmentFailure("failed");
-      setExpiry(Math.min(request.expiresAt, pending.expiresAt), expireNotice);
-      panel.set({ kind: "sas", sas: pending.sas, expiresAt: Math.min(request.expiresAt, pending.expiresAt) });
+      const deadline = Math.min(request.expiresAt, pending.expiresAt);
+      setExpiry(deadline, expireNotice);
+      if (pending.preview) {
+        panel.set({
+          kind: "preview",
+          device: pending.preview.device,
+          role: pending.preview.role,
+          name: pending.preview.name,
+          platform: pending.preview.platform,
+          sas: pending.sas,
+          choices: pending.preview.choices,
+          expiresAt: deadline,
+          wrongAttempts: 0,
+        });
+      } else {
+        panel.set({ kind: "sas", sas: pending.sas, expiresAt: deadline });
+      }
+    }, finishNotice);
+  }
+
+  let mismatchCooldownUntil = 0;
+  const MISMATCH_COOLDOWN_MS = 5 * 60_000;
+
+  /** Opens the pending notice and jumps straight into the handshake without an extra "开始验证" click. */
+  function reviewNotice() {
+    show("approval");
+    if (panel()?.kind === "approval") startComparison();
+  }
+
+  /**
+   * Single-screen pairV1 3-choice SAS button handler.
+   * Any wrong tap immediately aborts and closes the room (no reshuffle intersection leak,
+   * no elevated blind-tap probability) and starts a 5-minute cooldown.
+   */
+  function chooseSas(picked: string) {
+    const current = panel();
+    const handshake = compare;
+    if (current?.kind !== "preview" || !handshake || task.busy()) return;
+    if (picked !== current.sas) {
+      mismatchCooldownUntil = Date.now() + MISMATCH_COOLDOWN_MS;
+      void task.run(async (abort) => {
+        await handshake.confirm(false, abort);
+        if (!abort.aborted) {
+          finishNotice();
+          task.error.set("mismatch");
+        }
+      }, finishNotice);
+      return;
+    }
+    task.error.set(null);
+    void task.run(async (abort) => {
+      if (current.expiresAt <= Date.now()) throw new EnrollmentFailure("expired");
+      await handshake.confirm(true, abort);
+      if (!abort.aborted) {
+        approved?.(current.device, { name: current.name, platform: current.platform });
+        finishNotice();
+      }
     }, finishNotice);
   }
 
@@ -140,7 +212,8 @@ export function sponsor(
     const handshake = compare;
     const request = notice;
     const current = panel();
-    if (!request || (current?.kind !== "approval" && current?.kind !== "sas")) return;
+    if (!request || (current?.kind !== "approval" && current?.kind !== "sas" && current?.kind !== "preview")) return;
+    // Preview screens must confirm through chooseSas(picked), never via decide(true).
     if (matches && (current.kind !== "sas" || !handshake)) return;
     void task.run(async (abort) => {
       if (Math.min(request.expiresAt, handshake?.expiresAt ?? request.expiresAt) <= Date.now()) {
@@ -318,7 +391,7 @@ export function sponsor(
   }
 
   return {
-    panel, inbox, task, pairingCode, show, startComparison, decide, commitClient, canPairLocal,
+    panel, inbox, task, pairingCode, show, startComparison, reviewNotice, chooseSas, decide, commitClient, canPairLocal,
     connectLocal, enterMachineCode, prepareRemoteMachine, inviteLinux, decideMachineSas, commitMachine, declineMachine, canInvite: adapter.inviteMachine !== undefined,
   };
 }

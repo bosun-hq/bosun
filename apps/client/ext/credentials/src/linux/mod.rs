@@ -153,6 +153,9 @@ pub(super) fn backend() -> Result<&'static str, Error> {
 }
 
 pub(super) fn get(key: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
+    if key.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_backend(|backend| match backend {
         Backend::SecretService(service) => secret_service::get(&service, key),
         Backend::EncryptedFile(store) => store.get(key),
@@ -160,6 +163,9 @@ pub(super) fn get(key: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
 }
 
 pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
+    if key.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_backend(|backend| match backend {
         Backend::SecretService(service) => secret_service::set(&service, key, value),
         Backend::EncryptedFile(store) => store.set(key, value),
@@ -167,6 +173,9 @@ pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
 }
 
 pub(super) fn delete(key: Credential<'_>) -> Result<(), Error> {
+    if key.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_backend(|backend| match backend {
         Backend::SecretService(service) => secret_service::delete(&service, key),
         Backend::EncryptedFile(store) => store.delete(key),

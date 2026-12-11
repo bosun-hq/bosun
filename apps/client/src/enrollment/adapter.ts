@@ -29,13 +29,19 @@ export interface VerifiedEnrollment {
 export interface ExistingAccount extends Pending {
   kind: "existing";
   sponsorOnline: boolean;
-  requestApproval(signal: AbortSignal): Promise<PendingApproval<VerifiedEnrollment>>;
+  sponsorReachable?: boolean;
+  pairV1?: boolean;
+  hasPassphraseVault?: boolean;
+  requestApproval(signal: AbortSignal, options?: { singleStep?: boolean }): Promise<PendingApproval<VerifiedEnrollment>>;
   recover(code: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
+  recoverWithPassphrase?(passphrase: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
 }
 
 export interface FirstAccount extends Pending {
   kind: "first";
   prepare(signal: AbortSignal): Promise<PendingFirstDevice>;
+  /** Seamless first-device completion (skips mandatory recovery code exam on clean devices). */
+  completeAutomatically?(signal: AbortSignal): Promise<VerifiedEnrollment>;
 }
 
 interface Pending {
@@ -62,7 +68,10 @@ export interface EnrollmentAdapter {
   // Resolve first/existing from the authenticated relay account, never from local state alone.
   // Closing this attempt releases its session references. A verified result owns its own source.
   signIn(signal: AbortSignal, credentials?: { email: string; otp: string }): Promise<FirstAccount | ExistingAccount | VerifiedEnrollment>;
+  signInWithPasskey?(signal: AbortSignal): Promise<FirstAccount | ExistingAccount | VerifiedEnrollment>;
   sendSignInCode?(email: string, signal: AbortSignal): Promise<void>;
+  /** Recover an existing account directly via its recovery code (32-char or B1) without requiring email/passkey/GitHub login. */
+  recoverDirectly?(code: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
   // Clear a local identity or store this build cannot read, after the person chose to. Local state only.
   discardLocal?(): Promise<void>;
   // Back up this device's local data and reset its credentials after explicit confirmation.
@@ -75,9 +84,23 @@ export interface JoinNotice {
   expiresAt: number;
 }
 
+export interface SponsorPreviewInfo {
+  device: string;
+  role: "client" | "machine";
+  name: string;
+  platform: string;
+  choices: readonly [string, string, string];
+}
+
 export interface PendingApproval<Result> extends Pending {
   sas: string;
   expiresAt: number;
+  /** True on pairV1 joiner: completes automatically once sponsor taps the matching code. */
+  autoCompleting?: boolean;
+  /** Resolves to the verified enrollment on autoCompleting pairV1 joiner flows. */
+  waitForCompletion?: Promise<Result>;
+  /** Present on pairV1 sponsor: single-screen preview with 3-choice SAS buttons. */
+  preview?: SponsorPreviewInfo;
   // The adapter must bind this decision to this handshake and enforce its deadline. For a
   // joining client it waits for sponsor approval and verifies the resulting enrollment.
   confirm(matches: boolean, signal: AbortSignal): Promise<Result | void>;
@@ -120,7 +143,7 @@ export interface SponsorAdapter {
   // Notices are authenticated and account-scoped. Display names come from the encrypted
   // exchange, not the relay announcement.
   subscribe(listener: (notice: JoinNotice) => void): () => void;
-  compare(notice: JoinNotice, signal: AbortSignal): Promise<PendingApproval<JoinCandidate>>;
+  compare(notice: JoinNotice, signal: AbortSignal, options?: { singleStep?: boolean }): Promise<PendingApproval<JoinCandidate>>;
   decline(notice: JoinNotice, signal: AbortSignal): Promise<void>;
   prepareMachine(
     pairing: { transport: "local" } | { transport: "remote"; code: string },
@@ -164,10 +187,13 @@ const errorMessages = {
   expired: "这次请求已过期，请发起新请求。",
   declined: "加入请求已被拒绝。",
   mismatch: "验证码不一致，加入请求已结束。",
+  mismatch_retry: "数字不匹配，请核对新设备屏幕后再选一次。",
   no_sponsor: "当前没有在线的可信设备。你可以使用恢复码。",
   recovery_group: "这组字符不匹配，请检查你保存的恢复码。",
   different_account: "请登录开始创建此设备的账号，然后继续。",
   invalid_recovery: "无法使用此恢复码恢复当前账号。",
+  wrong_passphrase: "恢复口令不正确，请重新输入。",
+  weak_passphrase: "恢复口令至少 10 位，且不能是纯数字短码。",
   recovery_upgrade_required: "此恢复码需要更新 Bosun 应用和账号服务后使用。",
   local_unavailable: "无法连接本机的 Bosun 守护进程。请以当前系统用户启动 bosund 后重试。",
   invalid_machine_code: "机器配对码无效或已过期。请在目标机器上重新运行 bosun join。",

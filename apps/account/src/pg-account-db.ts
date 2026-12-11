@@ -1,7 +1,7 @@
-import { count, eq, getTableColumns, lte, sql } from "drizzle-orm";
+import { and, asc, count, eq, getTableColumns, lt, lte, sql } from "drizzle-orm";
 import type { BunSQLDatabase } from "drizzle-orm/bun-sql";
 import { relayAccounts as relayAccountsTable } from "./pg-store-schema.ts";
-import { relayAdmin, relayAuthPolicy, relayInvites, relayJoinAnnouncements, session, user } from "./pg-accounts-schema.ts";
+import { accountKeyVaults, relayAdmin, relayAuthPolicy, relayInvites, relayJoinAnnouncements, session, user } from "./pg-accounts-schema.ts";
 import type { Registration } from "./accounts.ts";
 
 export const pgRelayAccount = async (db: BunSQLDatabase, accountId: string) =>
@@ -97,6 +97,27 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
           VALUES (${accountId}, 1, ${Buffer.from(hash)}, ${envelope}, ${now})`);
         return "created";
       });
+    },
+    async listVaults(accountId: string) {
+      return db.select().from(accountKeyVaults).where(eq(accountKeyVaults.account, accountId)).orderBy(asc(accountKeyVaults.slot));
+    },
+    async getVault(accountId: string, slot: string) {
+      return (await db.select().from(accountKeyVaults)
+        .where(and(eq(accountKeyVaults.account, accountId), eq(accountKeyVaults.slot, slot))).limit(1))[0] ?? null;
+    },
+    async putVault(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number) {
+      await db.insert(accountKeyVaults).values({ account: accountId, slot, generation, envelope, updatedAt })
+        .onConflictDoUpdate({ target: [accountKeyVaults.account, accountKeyVaults.slot], set: { generation, envelope, updatedAt } });
+    },
+    async deleteVault(accountId: string, slot?: string) {
+      if (slot) {
+        await db.delete(accountKeyVaults).where(and(eq(accountKeyVaults.account, accountId), eq(accountKeyVaults.slot, slot)));
+      } else {
+        await db.delete(accountKeyVaults).where(eq(accountKeyVaults.account, accountId));
+      }
+    },
+    async pruneVaults(accountId: string, minGeneration: number) {
+      await db.delete(accountKeyVaults).where(and(eq(accountKeyVaults.account, accountId), lt(accountKeyVaults.generation, minGeneration)));
     },
   };
 }

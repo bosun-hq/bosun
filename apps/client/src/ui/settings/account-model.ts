@@ -1,5 +1,5 @@
 // Pure mapping from verified account facts to what the account page shows. No signals, no native modules.
-import type { AccountDetails, AccountProfile } from "../../enrollment/account";
+import type { AccountDetails, AccountProfile, SignOutOptions } from "../../enrollment/account";
 import { removalOutcome } from "../../enrollment/removal-outcome";
 import { hasOwnName } from "../../data/machine-name";
 import type { ConnectionState, Machine } from "../../data/types";
@@ -20,7 +20,7 @@ export function maskEmail(email: string): string {
 const thisDevice: Record<string, string> = { macos: "Mac", ios: "iPhone", android: "Android", linux: "Linux 客户端" };
 const thisPlatform: Record<string, string> = { macos: "macOS", ios: "iOS", android: "Android", linux: "Linux" };
 
-export type AccountActions = Pick<SettingsAccount, "testRecovery" | "rename" | "securityCode" | "signOut" | "removeDevice" | "loginMethodsPort" | "changeRelay">;
+export type AccountActions = Pick<SettingsAccount, "testRecovery" | "rename" | "securityCode" | "signOut" | "removeDevice" | "loginMethodsPort" | "changeRelay" | "recoveryBackup">;
 
 /**
  * The account page's actions over the verified account details, for every host (desktop and phone). Each action the details can
@@ -28,10 +28,11 @@ export type AccountActions = Pick<SettingsAccount, "testRecovery" | "rename" | "
  * host passed it until this became the one place that builds the actions. The removal is signed and verified by `DeviceRemoval`
  * (enrollment/device-removal.ts); the roster changes only when the signed list does, never from this call.
  */
-export function accountActions(details: Pick<AccountDetails, "profile" | "roster" | "testRecovery" | "rename" | "securityCode" | "removeDevice">,
-  signOut: () => Promise<void>): AccountActions {
+export function accountActions(details: Pick<AccountDetails, "profile" | "roster" | "testRecovery" | "rename" | "securityCode" | "removeDevice" | "recoveryBackup">,
+  signOut: (options?: SignOutOptions) => Promise<void>): AccountActions {
   return {
     testRecovery: details.testRecovery, rename: details.rename, securityCode: details.securityCode, signOut,
+    ...(details.recoveryBackup && { recoveryBackup: details.recoveryBackup }),
     // The page shows what the removal came to (ui/settings/removal-model.ts): a finished revoke keeps 正在移除… until the verified
     // roster lists the device removed, a refusal says why, and a lost reply is never success. An interrupted removal resumes by itself
     // (desktop.ts `resumeRemoval`).

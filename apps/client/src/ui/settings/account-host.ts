@@ -1,7 +1,7 @@
 // The account settings a verified account gives its host, built in ONE place for the desktop (EnrollmentDesktop.tsx) and the iPhone
 // (ui/mobile/account/MobileVerified.tsx): the account page's actions, the relay change and 管理登录方式 (the port from the native account
 // client and the recovery rotation). No nsh import, so the same function is what tests run over a real account service.
-import type { AccountDetails } from "../../enrollment/account";
+import type { AccountDetails, SignOutOptions } from "../../enrollment/account";
 import { accountLoginMethodsPort, type PasskeyPlatform, type ProductionLoginMethodsPort } from "../../enrollment/login-methods-port";
 import { provisioningRelay } from "../../enrollment/provisioning-relay";
 import { changeRelay } from "../../enrollment/relay-choice";
@@ -25,7 +25,7 @@ export interface HostAccount {
 
 export function hostAccount(details: AccountDetails, host: {
   os: string;
-  signOut(): Promise<void>;
+  signOut(options?: SignOutOptions): Promise<void>;
   relay?: RelaySwitch | undefined;
   /** A plain ws:// relay on loopback (development): not on Android. */
   allowInsecureLoopback?: boolean;
@@ -35,7 +35,7 @@ export function hostAccount(details: AccountDetails, host: {
   passkeys?: PasskeyPlatform;
 }): HostAccount {
   // Built once per account: the settings object below is rebuilt on every change and must not make a new port (and a new session) each time.
-  const loginMethodsPort: ProductionLoginMethodsPort | undefined = accountLoginMethodsPort(details, host.passkeys);
+  const loginMethodsPort: ProductionLoginMethodsPort | undefined = accountLoginMethodsPort(details, host.passkeys ?? details.passkeys);
   const relaySwitch = host.relay;
   return {
     settings: () => ({

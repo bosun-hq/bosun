@@ -1,14 +1,17 @@
 import { cleanup, effect, platform, signal, Text, untracked, View } from "nsh";
+import type { SignOutOptions } from "./src/enrollment/account";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "./src/enrollment/adapter";
 import type { LinuxDaemonInstall } from "./src/enrollment/linuxServer";
 import type { LocalOnlySession } from "./src/enrollment/local-mode";
 import { onboarding } from "./src/enrollment/onboarding";
+import { shouldShowRecoveryBackupBanner } from "./src/enrollment/recovery-sync";
 import { sponsor } from "./src/enrollment/sponsor";
 import { createDesktopStore, Desktop } from "./Desktop";
 import type { DataSource } from "./src/data/source";
 import type { Store } from "./src/store";
 import { AccountPanels } from "./src/ui/enrollment/AccountPanels";
 import { EnrollmentGate, type Onboarding } from "./src/ui/enrollment/Onboarding";
+import type { DesktopSignInMethods } from "./src/ui/enrollment/OnboardingForms";
 import { Button, Spinner } from "./src/ui/kit";
 import { hostAccount, type RelaySwitch } from "./src/ui/settings/account-host";
 import { removalTracker } from "./src/ui/settings/removal-tracker";
@@ -30,7 +33,7 @@ function LocalDesktop(props: { session: LocalOnlySession; store: Store; onSignIn
 }
 
 function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; localStore(): Store | null; onboarding: Onboarding;
-  signOut: () => Promise<void>; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null }) {
+  signOut: (options?: SignOutOptions) => Promise<void>; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null }) {
   const details = props.account.details;
   const flow = sponsor(props.account.pairing, false, (device, label) => { void details?.remember(device, label).catch(() => {}); });
   const localVisible = signal(false);
@@ -73,6 +76,22 @@ function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; loc
     version();
     return account?.settings();
   };
+  const showBackupBanner = () => {
+    version();
+    if (!details) return false;
+    const backup = details.recoveryBackup?.state();
+    if (!backup) return false;
+    const activeMachineCount = details.roster().filter(entry => entry.role === "machine" && entry.revokedAt === undefined).length;
+    return shouldShowRecoveryBackupBanner({
+      readiness: backup.readiness,
+      loaded: backup.loaded,
+      localOnly: backup.localOnly,
+      bannerSnoozed: backup.bannerSnoozed,
+      recoveryConfirmed: details.profile().recoveryConfirmedAt !== undefined,
+      threadCount: props.store.threads().length,
+      activeMachineCount,
+    });
+  };
   const localNavigation = () => {
     const store = props.localStore();
     if (!store) return undefined;
@@ -96,6 +115,13 @@ function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; loc
           <Button testID="local-account-attachment-retry" compact variant="secondary" label="重试" onPress={props.onboarding.attachLocalAccount} />
         </View>
       )}</If>
+      <If when={showBackupBanner()}>
+        <View testID="recovery-backup-banner" class="flex-row items-center gap-2 border-b border-hairline bg-fill-weak px-4 py-2">
+          <Text class="min-w-0 flex-1 text-xs text-subtitle">这台设备是目前唯一的加密钥匙。再登录一台设备或设置恢复口令，换机不丢记录。</Text>
+          <Button testID="recovery-backup-banner-open" compact variant="primary" label="去备份" onPress={() => props.store.openSettingsSection("account")} />
+          <Button testID="recovery-backup-banner-snooze" compact variant="tertiary" label="稍后" onPress={() => void details?.recoveryBackup?.snoozeBanner()} />
+        </View>
+      </If>
       <If when={localWorkspace()} else={
         <Desktop source={props.account.source} store={props.store} settingsAccount={settingsAccount()} localService={service()}
           localThreads={localNavigation()}
@@ -124,7 +150,7 @@ function workspaceStore(source: () => DataSource | undefined) {
 }
 
 /** `linuxInstall` is for tests only: the app itself shows the installer command from `LINUX_DAEMON_INSTALL`. */
-export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: RelaySwitch; linuxInstall?: LinuxDaemonInstall | null }) {
+export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: RelaySwitch; methods?: DesktopSignInMethods; linuxInstall?: LinuxDaemonInstall | null }) {
   const hasLocal = !!props.adapter.openLocalSession;
   const flow = onboarding(props.adapter, { openDialogOnSignedOut: !hasLocal, showCached: true });
   const localStore = workspaceStore(() => flow.localSession()?.source);
@@ -135,6 +161,7 @@ export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: R
   return (
     <EnrollmentGate
       flow={flow}
+      {...(props.methods && { methods: props.methods })}
       renderCached={source => <Desktop source={source} />}
       renderLocal={props.adapter.openLocalSession ? (session, openSignIn) => (
         <If when={session()} else={

@@ -1,18 +1,21 @@
 import { ProtocolError } from "@bosun/protocol";
 import { DeviceRemoval, removalJournalSlot, type DeviceRemovalOptions, type MachineRemovalResult } from "./device-removal";
 import { accountData } from "./account-data";
-import { isAccountId, isDeviceId, type PairInvitationClaim } from "@bosun/identity";
+import { isAccountId, isDeviceId, parseRecoveryCode, recoveryCodeOf, restoreAccount, sealPassphraseRecoveryVault, validateRecoveryPassphrase, type PairInvitationClaim } from "@bosun/identity";
 import type { DataSource } from "../data/source";
 import { CachedDataSource } from "../data/cached";
 import { RecordProjection, type ProjectionStore } from "../data/record-projection";
 import { ClientIdentity, relayRevocationSlot, type IdentitySettings } from "../identity";
 import { checkStoredDeviceKeys } from "../identity/device-keys";
-import { accountDetails, clearProfile, updateProfile } from "./account";
+import { accountDetails, clearProfile, updateProfile, type RecoveryBackupPort, type RecoveryBackupState } from "./account";
 import { enrollmentError, EnrollmentFailure, type EnrollmentAdapter, type SponsorAdapter, type VerifiedEnrollment } from "./adapter";
 import type { StagingLocalServicePort } from "./staging-local-service";
 import { firstDevice } from "./first-device";
-import { eraseMaterials, joinedKeys, joinedSlot, stagedJoiner, type EnrollmentRelay } from "./joined-device";
+import { eraseMaterials, joinedKeysWithCursorFromSocket, joinedSlot, recoverJoinedDevice, stagedJoiner, type EnrollmentRelay } from "./joined-device";
 import { existingAccount, pairingSponsor } from "./pairing";
+import type { PasskeyPlatform } from "./login-methods-port";
+import type { RelayBinding } from "./provisioning-relay";
+import { computeRecoveryReadiness, recoverySyncStore, type RecoverySyncStorage } from "./recovery-sync";
 import { localDeviceRecoveryProblem, localProblem, stage, storeUnreadable } from "./diagnostics";
 import { enrollmentStoreFence } from "./store-fence";
 import { bindRecoveryAuthorization, recoveryRotation } from "./recovery-rotation";
@@ -27,6 +30,24 @@ type Wipe = { account: string; device: string };
 const stageSlot = "first-device-enrollment-v0";
 const projectionAccountSlot = "projection-account-v0";
 const recoveryRotationSlot = (account: string, device: string) => `pending-recovery-rotation-v0:${account}:${device}`;
+const localOnlyRecoveryKey = (account: string) => `recovery-backup-local-only-v1:${account}`;
+const bannerSnoozeKey = (account: string) => `recovery-backup-banner-snoozed-until-v1:${account}`;
+const BANNER_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function canonicalizeRecoveryCode(code: string, expectedAccount?: string): string {
+  const keys = restoreAccount(code, expectedAccount);
+  try {
+    const entropy = parseRecoveryCode(code);
+    try {
+      return recoveryCodeOf(entropy, keys.recoveryVersion === 1 ? keys.account : undefined);
+    } finally {
+      entropy.fill(0);
+    }
+  } finally {
+    keys.root.seed.fill(0);
+    keys.rbox.secretKey.fill(0);
+  }
+}
 
 async function waitForRelayRetry(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
@@ -56,12 +77,16 @@ export function desktopEnrollment(input: {
   mount(identity: ClientIdentity, announce: (raw: Record<string, unknown>) => void, signal: AbortSignal, guard: ReturnType<typeof enrollmentStoreFence>["guard"],
     removeMachine: (machine: string) => Promise<MachineRemovalResult>):
     Promise<{ source: DataSource; close(): void; settled?(): Promise<void>; prepareSignOut?(): Promise<void>;
-      beforeSignOut?(): Promise<void>; cutoff?: DeviceRemovalOptions["cutoff"] }>;
+      beforeSignOut?(options?: { force?: boolean }): Promise<void>; cutoff?: DeviceRemovalOptions["cutoff"] }>;
   local?: Parameters<typeof pairingSponsor>[0]["local"];
   localUpgrade?: boolean;
   stagingLocal?: Parameters<typeof pairingSponsor>[0]["local"];
   stagingService?(identity: ClientIdentity, pairing: SponsorAdapter, signal: AbortSignal, source: DataSource): StagingLocalServicePort;
   presentation?: Parameters<typeof existingAccount>[0]["presentation"];
+  /** Optional synced cloud storage (e.g. iCloud Keychain / Android Block Store), strictly separate from local device keys. */
+  recoverySync?: RecoverySyncStorage;
+  /** Optional platform WebAuthn bridge for native passkey sign-in, reauth, and registration. */
+  passkeys?: PasskeyPlatform;
   resetLocalDevice?(): Promise<void>;
   clearPreviousAccount?(identity: ClientIdentity | null, account: string, signal: AbortSignal): Promise<void>;
   clearDesktopNotifications?(): Promise<void>;
@@ -142,6 +167,8 @@ export function desktopEnrollment(input: {
       await secureStore.delete(stageSlot);
       await secureStore.delete(joinedSlot(wipe.account));
       await clearProfile(localStore);
+      await localStore.setSetting(null, localOnlyRecoveryKey(wipe.account), null);
+      await localStore.setSetting(null, bannerSnoozeKey(wipe.account), null);
       await localStore.purgeAccount(wipe.account);
       await localStore.setSetting(null, relayRevocationSlot(wipe.device), null);
       wipeAllPreviewCaches(wipe.account);
@@ -172,6 +199,16 @@ export function desktopEnrollment(input: {
   // The address typed on the sign-in screen of this attempt. A resumed identity has none.
   let signingIn: { email: string } | null = null;
 
+  function maskEmailHint(email?: string): string | undefined {
+    const trimmed = email?.trim();
+    if (!trimmed) return undefined;
+    const at = trimmed.indexOf("@");
+    if (at <= 0 || at === trimmed.length - 1) return undefined;
+    return `${trimmed[0]}***${trimmed.slice(at)}`;
+  }
+
+  const recoverySync = input.recoverySync ? recoverySyncStore(input.recoverySync) : undefined;
+
   async function open(
     identity: ClientIdentity, offerLocalMachine: boolean, signal: AbortSignal, current: typeof scope, recoveryConfirmed = false,
   ): Promise<VerifiedEnrollment> {
@@ -184,9 +221,171 @@ export function desktopEnrollment(input: {
     const liveFence = enrollmentStoreFence();
     const device = identity.enrollmentDevice();
     const local = input.stagingLocal ?? input.local;
-    const pairing = pairingSponsor({ relay, identity, claim: claimFor(localStore), ...(local && { local }) });
+    const hint = maskEmailHint(signingIn?.email);
+    const pairing = pairingSponsor({ relay, identity, claim: claimFor(localStore), ...(hint && { accountHint: hint }), ...(local && { local }) });
     const stagingLifetime = new AbortController();
     const slot = recoveryRotationSlot(identity.account, device.device);
+    let closed = false;
+    let backupHasSynced = false;
+    let backupHasVault = false;
+    let backupVaultRev = 0;
+    let backupLocalOnly = false;
+    let backupSnoozedUntil = 0;
+    let backupLoaded = false;
+    const backupListeners = new Set<() => void>();
+    const emitBackup = () => {
+      for (const listener of backupListeners) {
+        try { listener(); } catch { /* ignore listener errors */ }
+      }
+    };
+    const backupSnapshot = (): RecoveryBackupState => {
+      const activeClientCount = identity.roster().filter(entry => entry.role === "client" && entry.revokedAt === undefined).length;
+      const effectiveSynced = !backupLocalOnly && backupHasSynced;
+      return {
+        readiness: computeRecoveryReadiness({
+          hasSyncedRecovery: effectiveSynced,
+          hasPassphraseVault: backupHasVault,
+          activeClientCount,
+        }),
+        hasSyncedRecovery: effectiveSynced,
+        hasPassphraseVault: backupHasVault,
+        activeClientCount,
+        localOnly: backupLocalOnly,
+        bannerSnoozed: backupSnoozedUntil > Date.now(),
+        loaded: backupLoaded,
+      };
+    };
+    const refreshBackup = async (): Promise<RecoveryBackupState> => {
+      if (closed) return backupSnapshot();
+      const [rawLocalOnly, rawSnooze] = await Promise.all([
+        localStore.getSetting(null, localOnlyRecoveryKey(identity.account)).catch(() => null),
+        localStore.getSetting(null, bannerSnoozeKey(identity.account)).catch(() => null),
+      ]);
+      backupLocalOnly = rawLocalOnly === true;
+      const parsedSnooze = typeof rawSnooze === "string" ? Number(rawSnooze) : typeof rawSnooze === "number" ? rawSnooze : 0;
+      backupSnoozedUntil = Number.isFinite(parsedSnooze) ? parsedSnooze : 0;
+      if (!backupLocalOnly && recoverySync) {
+        const synced = await recoverySync.read(identity.account).catch(() => null);
+        backupHasSynced = !!synced && identity.checkRecoveryCode(synced);
+      } else {
+        backupHasSynced = false;
+      }
+      if (!closed && relay.listVaultsWithDevice) {
+        try {
+          const vaults = await relay.listVaultsWithDevice(
+            identity.account,
+            device,
+            AbortSignal.any([stagingLifetime.signal, AbortSignal.timeout(10_000)]),
+          );
+          const generation = identity.recoveryGeneration();
+          const passphrase = vaults.find(item => item.slot === "passphrase" && item.generation === generation);
+          backupHasVault = !!passphrase;
+          backupVaultRev = passphrase?.rev ?? (passphrase ? Math.max(1, backupVaultRev) : 0);
+        } catch {
+          // Offline or legacy server without vault listing: keep last known state.
+        }
+      }
+      backupLoaded = true;
+      if (!closed) emitBackup();
+      return backupSnapshot();
+    };
+    const recoveryBackup: RecoveryBackupPort = {
+      state: backupSnapshot,
+      subscribe(listener) {
+        backupListeners.add(listener);
+        return () => { backupListeners.delete(listener); };
+      },
+      refresh: refreshBackup,
+      async setPassphraseVault(currentRecoveryCode, passphrase) {
+        if (closed) throw new EnrollmentFailure("unavailable");
+        const check = validateRecoveryPassphrase(passphrase);
+        if (!check.ok) throw new ProtocolError(`passphrase_${check.reason}`, "Recovery passphrase does not meet strength requirements");
+        let candidate = currentRecoveryCode.trim();
+        if (!candidate && !backupLocalOnly && recoverySync) {
+          candidate = (await recoverySync.read(identity.account).catch(() => null)) ?? "";
+        }
+        if (!candidate || !identity.checkRecoveryCode(candidate)) throw new EnrollmentFailure("invalid_recovery");
+        if (!relay.putVaultWithDevice) throw new EnrollmentFailure("unavailable");
+        const canonical = canonicalizeRecoveryCode(candidate, identity.account);
+        const generation = identity.recoveryGeneration();
+        const upload = async (rev: number) => {
+          const envelope = await sealPassphraseRecoveryVault({
+            account: identity.account, generation, rev, recoveryCode: canonical, passphrase, signer: device,
+          });
+          await relay.putVaultWithDevice(
+            identity.account, device, envelope,
+            AbortSignal.any([stagingLifetime.signal, AbortSignal.timeout(30_000)]),
+          );
+        };
+        let nextRev = backupVaultRev + 1;
+        try {
+          await upload(nextRev);
+        } catch (error) {
+          // If another device incremented the vault rev, refresh once and retry with the higher rev.
+          if (relay.listVaultsWithDevice && !stagingLifetime.signal.aborted) {
+            const vaults = await relay.listVaultsWithDevice(
+              identity.account, device, AbortSignal.any([stagingLifetime.signal, AbortSignal.timeout(10_000)]),
+            ).catch(() => null);
+            const fresh = vaults?.find(item => item.slot === "passphrase" && item.generation === generation);
+            if (fresh && (fresh.rev ?? 0) >= nextRev) {
+              nextRev = (fresh.rev ?? 0) + 1;
+              await upload(nextRev);
+            } else {
+              throw error;
+            }
+          } else {
+            throw error;
+          }
+        }
+        backupHasVault = true;
+        backupVaultRev = nextRev;
+        if (backupLocalOnly) {
+          backupLocalOnly = false;
+          await localStore.setSetting(null, localOnlyRecoveryKey(identity.account), false).catch(() => {});
+        }
+        backupLoaded = true;
+        emitBackup();
+      },
+      async clearPassphraseVault() {
+        if (closed || !relay.deleteVaultWithDevice) throw new EnrollmentFailure("unavailable");
+        await relay.deleteVaultWithDevice(
+          identity.account, device, "passphrase",
+          AbortSignal.any([stagingLifetime.signal, AbortSignal.timeout(15_000)]),
+        );
+        backupHasVault = false;
+        backupVaultRev = 0;
+        backupLoaded = true;
+        emitBackup();
+      },
+      async setLocalOnlyMode(enabled) {
+        if (closed) throw new EnrollmentFailure("unavailable");
+        if (enabled) {
+          if (relay.deleteVaultWithDevice) {
+            await relay.deleteVaultWithDevice(
+              identity.account, device, undefined,
+              AbortSignal.any([stagingLifetime.signal, AbortSignal.timeout(15_000)]),
+            );
+          }
+          await recoverySync?.clear(identity.account);
+          await localStore.setSetting(null, localOnlyRecoveryKey(identity.account), true);
+          backupLocalOnly = true;
+          backupHasSynced = false;
+          backupHasVault = false;
+          backupVaultRev = 0;
+        } else {
+          await localStore.setSetting(null, localOnlyRecoveryKey(identity.account), false);
+          backupLocalOnly = false;
+        }
+        backupLoaded = true;
+        emitBackup();
+      },
+      async snoozeBanner() {
+        const until = Date.now() + BANNER_SNOOZE_MS;
+        backupSnoozedUntil = until;
+        await localStore.setSetting(null, bannerSnoozeKey(identity.account), String(until));
+        emitBackup();
+      },
+    };
     const rotation = recoveryRotation({
       account: identity.account,
       relay: relay.socketUrl,
@@ -198,6 +397,16 @@ export function desktopEnrollment(input: {
       },
       trustedList: () => identity.pairingState().list,
       connect: signal => relay.connect(identity.account, device, signal),
+      abort: (payload, abortSignal) => relay.abortRecoveryRotation(payload, abortSignal),
+      async onCommitted(replacementCode) {
+        if (!backupLocalOnly && recoverySync) {
+          try {
+            const canonical = canonicalizeRecoveryCode(replacementCode, identity.account);
+            await recoverySync.save(identity.account, canonical);
+          } catch { /* best-effort sync update after rotation */ }
+        }
+        await refreshBackup().catch(() => {});
+      },
       reauthenticate: {
         begin: (email, signal) => relay.sendCode(email, signal),
         finish: (email, otp, signal) => bindRecoveryAuthorization(identity.account, relay.signIn(email, otp, signal)),
@@ -208,23 +417,46 @@ export function desktopEnrollment(input: {
       const change = { ...(signingIn && { email: signingIn.email }), ...(recoveryConfirmed && { recoveryConfirmedAt: Date.now() }) };
       if (Object.keys(change).length) await updateProfile(localStore, identity.account, change).catch(() => {});
       let removal: DeviceRemoval | undefined;
-      let closed = false;
       const loginMethods = relay.loginMethods?.(identity.account);
       const details = await accountDetails({
-        identity, relay: relay.socketUrl, storage: localStore, ...(loginMethods && { loginMethods }),
+        identity, relay: relay.socketUrl, storage: localStore,
+        ...(loginMethods && { loginMethods }),
+        ...(input.passkeys && { passkeys: input.passkeys }),
         async removeDevice(target) {
           if (closed || !removal) throw new EnrollmentFailure("unavailable");
           return removal.remove(target);
         },
         recoveryRotation: rotation,
-        async signOut() {
+        recoveryBackup,
+        async signOut(options) {
           if (current !== scope) return;
-          if (!closed && live.beforeSignOut) await live.beforeSignOut();
+          if (!closed && live.beforeSignOut) await live.beforeSignOut(options?.forceOffline ? { force: true } : undefined);
+          if (options?.revokeDevice && !options.forceOffline && !closed && removal && identity.status === "ready") {
+            const hasOtherActiveClient = identity.roster().some(
+              entry => entry.role === "client" && !entry.current && entry.revokedAt === undefined,
+            );
+            if (hasOtherActiveClient) {
+              const pending = removal
+                .remove({ account: identity.account, device: identity.deviceId }, { requireOtherActiveClient: true })
+                .catch(() => {});
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                await Promise.race([
+                  pending,
+                  new Promise<void>(resolve => { timer = setTimeout(resolve, 3_000); }),
+                ]);
+              } finally {
+                if (timer !== undefined) clearTimeout(timer);
+              }
+            }
+          }
           const releaseLocal = closed ? undefined : live.prepareSignOut?.().catch(() => {});
+          const revokeWebSession = loginMethods?.revokeSession(AbortSignal.timeout(3_000)).catch(() => {});
           close();
           void current.fence.drain();
           retiring ??= async () => {
             await releaseLocal;
+            await revokeWebSession;
             await removal?.close();
             await identity.retire();
           };
@@ -289,6 +521,7 @@ export function desktopEnrollment(input: {
         await live.settled?.();
       } };
       if (!input.localUpgrade) void stagingService?.update();
+      void refreshBackup().catch(() => {});
       return {
         kind: "verified", source: live.source, pairing: { ...pairing, canPairLocal: !!input.local }, offerLocalMachine: offerLocalMachine && !!input.local, details,
         ...(stagingService && { stagingLocalService: stagingService }),
@@ -463,17 +696,20 @@ export function desktopEnrollment(input: {
         await ClientIdentity.discardUnlessDevice({ secureStore, localStore }, device);
       },
       connect: relay.connect,
+      ...(recoverySync && { onRecoveryCode: async (account: string, code: string) => {
+        if (await localStore.getSetting(null, localOnlyRecoveryKey(account)).catch(() => null) === true) return;
+        await recoverySync.save(account, code);
+      } }),
       async restore(device, checkpoint, signal) {
         const identity = await ClientIdentity.loadProvisioned(stores, relay.socketUrl, {
           device: device.device, checkpoint,
         });
         return identity ? open(identity, true, signal, current) : null;
       },
-      async finish(device, list, signal) {
+      async finish(device, list, signal, recoveryConfirmed = true) {
         await bindAccount(localStore, list.account);
         const identity = await ClientIdentity.installFirstDevice(stores, device, list, relay.socketUrl);
-        // The recovery code was confirmed on screen before the account was created.
-        return open(identity, true, signal, current, true);
+        return open(identity, true, signal, current, recoveryConfirmed);
       },
     });
   };
@@ -487,15 +723,192 @@ export function desktopEnrollment(input: {
       await identity.syncDeviceList(socket.devices);
       await refreshCache?.();
       const { list } = identity.pairingState();
-      const materials = await joinedKeys(relay, list, device, active);
-      try { identity.hydrateEnrollmentKeys(materials); }
+      const { materials, grantCursor } = await joinedKeysWithCursorFromSocket(socket, list, device);
+      try { identity.hydrateEnrollmentKeys(materials, grantCursor); }
       finally { eraseMaterials(materials); }
     } finally { socket.close(); }
     await current.stores.secureStore.delete(joinedSlot(identity.account));
   }
 
+  async function resolveSignInBinding(
+    binding: RelayBinding, current: typeof scope, signal: AbortSignal,
+  ) {
+    const { stores } = current;
+    const { secureStore, localStore } = stores;
+    const provisioning = provisioningFor(current);
+    try {
+      const resumed = await withLocalRecovery(() => stage("journal.resume", () => provisioning.resumeWith(binding, signal)), true);
+      if (resumed) {
+        await binding.signOut(AbortSignal.timeout(3_000));
+        return resumed;
+      }
+      const account = binding.accountId;
+      if (account !== null) {
+        const installed = await withLocalRecovery(() => stage("identity.load", () => ClientIdentity.loadProvisioned(stores, relay.socketUrl)), true);
+        if (installed) {
+          if (installed.account !== account) throw new EnrollmentFailure("different_account");
+          installed.requireCachedAccess();
+          await bindAccount(localStore, account, installed);
+          await stage("identity.resumeJoined", () => resumeJoined(installed, signal, current));
+          const verified = await stage("session.open", () => open(installed, false, signal, current));
+          await binding.signOut(AbortSignal.timeout(3_000));
+          return verified;
+        }
+        const owner = await localAccount(localStore);
+        if (owner !== null && owner !== account) throw new EnrollmentFailure("different_account");
+        if (resetNative) await stage("identity.credentials", () => checkStoredDeviceKeys(secureStore));
+        // L1 automatic recovery: if synced cloud storage holds this account's recovery key, recover silently with 0 prompts.
+        const syncedCode = recoverySync ? await recoverySync.read(account) : null;
+        if (syncedCode) {
+          const device = await withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account));
+          let installedJoined = false;
+          try {
+            const recovered = await recoverJoinedDevice(relay, account, device, syncedCode, signal);
+            try {
+              await bindAccount(localStore, recovered.list.account);
+              const identity = await ClientIdentity.installJoined(stores, device, recovered.list, relay.socketUrl, recovered.materials);
+              installedJoined = true;
+              await secureStore.delete(joinedSlot(account));
+              const verified = await open(identity, false, signal, current, true);
+              await binding.signOut(AbortSignal.timeout(3_000));
+              return verified;
+            } finally { eraseMaterials(recovered.materials); }
+          } catch (error) {
+            if (signal.aborted || installedJoined) throw error;
+            const code = enrollmentError(error);
+            if (code === "invalid_recovery" || (error instanceof ProtocolError && (error.code === "wrong_account" || error.code === "stale_recovery_generation"))) {
+              // Stale or rotated L1 entry: clear it and seamlessly fall through to L2 approval / L3 recovery.
+              await recoverySync?.clear(account);
+            } else {
+              throw error;
+            }
+          } finally {
+            device.sign.seed.fill(0);
+            device.box.secretKey.fill(0);
+          }
+        }
+        return existingAccount({
+          relay, binding, claim: claimFor(localStore),
+          ...(input.presentation && { presentation: input.presentation }),
+          device: () => withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account)),
+          finish: (device, list, materials, abort, how) => withLocalRecovery(async () => {
+            await bindAccount(localStore, list.account);
+            const identity = await ClientIdentity.installJoined(stores, device, list, relay.socketUrl, materials);
+            await secureStore.delete(joinedSlot(account));
+            const verified = await open(identity, false, abort, current, how?.recovered === true);
+            await binding.signOut(AbortSignal.timeout(3_000));
+            return verified;
+          }),
+        });
+      }
+      const initialOwner = await localAccount(localStore);
+      return {
+        kind: "first" as const,
+        ...(initialOwner === null && {
+          completeAutomatically: (abort: AbortSignal) => withLocalRecovery(async () => {
+            if (await localAccount(localStore) !== null) throw new EnrollmentFailure("different_account");
+            const verified = await provisioning.completeDirectly(binding, abort);
+            await binding.signOut(AbortSignal.timeout(3_000));
+            return verified;
+          }),
+        }),
+        async prepare(abort: AbortSignal) {
+          const owner = await localAccount(localStore);
+          const draft = await withLocalRecovery(() => provisioning.prepare(binding, abort));
+          return { ...draft, replacesLocalData: owner !== null, confirm: (group: string, confirmSignal: AbortSignal) => withLocalRecovery(async () => {
+            if (await localAccount(localStore) !== owner) throw new EnrollmentFailure("different_account");
+            const verified = await draft.confirm(group, confirmSignal);
+            await binding.signOut(AbortSignal.timeout(3_000));
+            return verified;
+          }) };
+        },
+        close() {
+          void binding.signOut(AbortSignal.timeout(3_000));
+        },
+      };
+    } catch (error) {
+      void binding.signOut(AbortSignal.timeout(3_000));
+      throw localFailure(error);
+    }
+  }
+
   return {
     sendSignInCode: (email, signal) => stage("relay.sendCode", () => relay.sendCode(email, signal)),
+    ...(input.passkeys && {
+      async signInWithPasskey(signal: AbortSignal) {
+        const current = await beforeEnrollment();
+        signingIn = null;
+        const binding = await stage("relay.signInPasskey", () => relay.signInWithPasskey(input.passkeys!, signal));
+        return resolveSignInBinding(binding, current, signal);
+      },
+    }),
+    async recoverDirectly(code, signal) {
+      let account: string;
+      let canonicalCode: string;
+      let keys: ReturnType<typeof restoreAccount>;
+      try { keys = restoreAccount(code); }
+      catch (error) {
+        if (error instanceof ProtocolError && error.code === "recovery_upgrade_required") throw new EnrollmentFailure("recovery_upgrade_required");
+        throw new EnrollmentFailure("invalid_recovery");
+      }
+      try {
+        account = keys.account;
+        const entropy = parseRecoveryCode(code);
+        try {
+          canonicalCode = recoveryCodeOf(entropy, keys.recoveryVersion === 1 ? keys.account : undefined);
+        } finally {
+          entropy.fill(0);
+        }
+      } finally {
+        keys.root.seed.fill(0);
+        keys.rbox.secretKey.fill(0);
+      }
+      const current = await beforeEnrollment();
+      const { stores } = current;
+      const { secureStore, localStore } = stores;
+      signingIn = null;
+      return withLocalRecovery(async () => {
+        const provisioning = provisioningFor(current);
+        const resumed = await stage("journal.resume", () => provisioning.resume(signal));
+        if (resumed) {
+          if (resumed.accountLabel !== account) {
+            resumed.close();
+            throw new EnrollmentFailure("different_account");
+          }
+          return resumed;
+        }
+        const installed = await stage("identity.load", () => ClientIdentity.loadProvisioned(stores, relay.socketUrl));
+        if (installed) {
+          if (installed.account !== account) {
+            await installed.retire();
+            throw new EnrollmentFailure("different_account");
+          }
+          installed.requireCachedAccess();
+          await bindAccount(localStore, account, installed);
+          await stage("identity.resumeJoined", () => resumeJoined(installed, signal, current));
+          return await stage("session.open", () => open(installed, false, signal, current, true));
+        }
+        const owner = await localAccount(localStore);
+        if (owner !== null && owner !== account) throw new EnrollmentFailure("different_account");
+        if (resetNative) await stage("identity.credentials", () => checkStoredDeviceKeys(secureStore));
+        const device = await stagedJoiner(secureStore, relay.socketUrl, account);
+        try {
+          const recovered = await recoverJoinedDevice(relay, account, device, canonicalCode, signal);
+          try {
+            await bindAccount(localStore, recovered.list.account);
+            const identity = await ClientIdentity.installJoined(stores, device, recovered.list, relay.socketUrl, recovered.materials);
+            await secureStore.delete(joinedSlot(account));
+            if (await localStore.getSetting(null, localOnlyRecoveryKey(account)).catch(() => null) !== true) {
+              await recoverySync?.save(account, canonicalCode).catch(() => {});
+            }
+            return await open(identity, false, signal, current, true);
+          } finally { eraseMaterials(recovered.materials); }
+        } finally {
+          device.sign.seed.fill(0);
+          device.box.secretKey.fill(0);
+        }
+      }, true);
+    },
     discardLocal,
     ...(resetNative && { resetLocalDevice }),
     async resume(signal, showCached) {
@@ -570,60 +983,9 @@ export function desktopEnrollment(input: {
     async signIn(signal, credentials) {
       if (!credentials) throw new EnrollmentFailure("failed");
       const current = await beforeEnrollment();
-      const { stores } = current;
-      const { secureStore, localStore } = stores;
-      const provisioning = provisioningFor(current);
       signingIn = { email: credentials.email };
       const binding = await stage("relay.signIn", () => relay.signIn(credentials.email, credentials.otp, signal));
-      try {
-        const resumed = await withLocalRecovery(() => stage("journal.resume", () => provisioning.resumeWith(binding, signal)), true);
-        if (resumed) {
-          binding.close();
-          return resumed;
-        }
-        const account = binding.accountId;
-        if (account !== null) {
-          const installed = await withLocalRecovery(() => stage("identity.load", () => ClientIdentity.loadProvisioned(stores, relay.socketUrl)), true);
-          if (installed) {
-            if (installed.account !== account) throw new EnrollmentFailure("different_account");
-            installed.requireCachedAccess();
-            await bindAccount(localStore, account, installed);
-            await stage("identity.resumeJoined", () => resumeJoined(installed, signal, current));
-            const verified = await stage("session.open", () => open(installed, false, signal, current));
-            binding.close();
-            return verified;
-          }
-          const owner = await localAccount(localStore);
-          if (owner !== null && owner !== account) throw new EnrollmentFailure("different_account");
-          if (resetNative) await stage("identity.credentials", () => checkStoredDeviceKeys(secureStore));
-          return existingAccount({
-            relay, binding, claim: claimFor(localStore),
-            ...(input.presentation && { presentation: input.presentation }),
-            device: () => withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account)),
-            finish: (device, list, materials, abort, how) => withLocalRecovery(async () => {
-              await bindAccount(localStore, list.account);
-              const identity = await ClientIdentity.installJoined(stores, device, list, relay.socketUrl, materials);
-              await secureStore.delete(joinedSlot(account));
-              return open(identity, false, abort, current, how?.recovered === true);
-            }),
-          });
-        }
-        return {
-          kind: "first",
-          async prepare(abort) {
-            const owner = await localAccount(localStore);
-            const draft = await withLocalRecovery(() => provisioning.prepare(binding, abort));
-            return { ...draft, replacesLocalData: owner !== null, confirm: (group, signal) => withLocalRecovery(async () => {
-              if (await localAccount(localStore) !== owner) throw new EnrollmentFailure("different_account");
-              return draft.confirm(group, signal);
-            }) };
-          },
-          close: binding.close,
-        };
-      } catch (error) {
-        binding.close();
-        throw localFailure(error);
-      }
+      return resolveSignInBinding(binding, current, signal);
     },
   };
 }

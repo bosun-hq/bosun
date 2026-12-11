@@ -1,8 +1,11 @@
 // 账号与设备: who this account is, its devices (rename, security code, remove) and sign out. Each action is the
 // desktop account page's own, through the same `SettingsAccount` operations; one that the host did not supply is not drawn.
 // Removing a device and signing out are never one press: a sheet names what happens and asks first.
+import { generateRecoveryPassphrase } from "@bosun/identity";
+import { ProtocolError } from "@bosun/protocol";
 import { cleanup, effect, keyboardFrame, safeArea, Scroll, signal, Text, token, View, windowSize, type ViewRef } from "nsh";
 import { Input, Sheet } from "nsh/base";
+import type { RecoveryBackupPort, RecoveryBackupState } from "../../../enrollment/account";
 import type { SettingsAccount, SettingsDevice } from "../../settings/AccountPage";
 import { renameDirty } from "../../../enrollment/dirty";
 import type { RemovalOutcome } from "../../../enrollment/removal-outcome";
@@ -15,13 +18,121 @@ import { guardedSheet } from "../../closePolicy";
 import { decisionGuard } from "../../decisionGuard";
 import { touch } from "../touch";
 import { ActionRow, Block, ConfirmSheet, Consequences, DangerPill, PageFrame, Rule, ValueRow } from "./parts";
+import { enrollmentError } from "../../../enrollment/adapter";
 import { removalLines, REMOVING, type RemovalState, visibleRemoval } from "../../settings/removal-model";
 import { removalTracker } from "../../settings/removal-tracker";
 import { accountInitial, accountTitle, deviceDetail, deviceGroups, deviceStatus } from "./settingsModel";
 import { isPlaceholderName, UNNAMED_MACHINE } from "../../../data/machine-name";
 
 type OnDevice<K extends string> = { kind: K; device: SettingsDevice };
-type OpenSheet = OnDevice<"actions"> | OnDevice<"rename"> | OnDevice<"security"> | OnDevice<"remove"> | { kind: "signout" };
+type OpenSheet = OnDevice<"actions"> | OnDevice<"rename"> | OnDevice<"security"> | OnDevice<"remove"> | { kind: "signout" | "passphrase" | "clear-passphrase" | "local-only" };
+
+function mobileBackupStatus(state: RecoveryBackupState): string {
+  if (state.localOnly) return "仅本地保管";
+  if (state.readiness === "protected_auto") return "系统钥匙串同步";
+  if (state.readiness === "protected_vault") return "已设恢复口令";
+  if (state.readiness === "multi_device") return "多设备保护中";
+  return "未备份";
+}
+
+function mobilePassphraseError(error: unknown): string {
+  if (error instanceof ProtocolError) {
+    if (error.code === "passphrase_too_short") return "恢复口令至少需要 10 个字符。";
+    if (error.code === "passphrase_digits_only") return "恢复口令不能为纯数字，请包含字母或词组。";
+    if (error.code === "passphrase_weak") return "该口令过于简单，请换一个更难猜测的词组。";
+  }
+  if (enrollmentError(error) === "invalid_recovery") return "恢复码不匹配，请检查你保存的那份恢复码。";
+  return "保存恢复口令未完成，请检查网络后重试。";
+}
+
+function PassphraseSheet(props: { backup: RecoveryBackupPort; close: () => void }) {
+  const needsCode = () => !props.backup.state().hasSyncedRecovery;
+  const recoveryCode = signal("");
+  const passphrase = signal("");
+  const confirm = signal("");
+  const reveal = signal(false);
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+  cleanup(() => { recoveryCode.set(""); passphrase.set(""); confirm.set(""); });
+  const layout = () => inputSheetLayout({
+    windowWidth: windowSize().width,
+    windowHeight: windowSize().height,
+    keyboardHeight: keyboardFrame().height,
+    topInset: safeArea().top,
+    bottomInset: safeArea().bottom,
+    minContentHeight: 220,
+    restingBottom: 20,
+  });
+  const generate = () => {
+    const generated = generateRecoveryPassphrase();
+    passphrase.set(generated);
+    confirm.set(generated);
+    reveal.set(true);
+    error.set(null);
+  };
+  const submit = async () => {
+    if (busy()) return;
+    const p = passphrase().trim();
+    if (p !== confirm().trim()) {
+      error.set("两次输入的恢复口令不一致。");
+      return;
+    }
+    if (needsCode() && !recoveryCode().trim()) {
+      error.set("请输入当前账号的恢复码。");
+      return;
+    }
+    busy.set(true);
+    error.set(null);
+    try {
+      await props.backup.setPassphraseVault(recoveryCode(), p);
+      props.close();
+    } catch (failure) {
+      error.set(mobilePassphraseError(failure));
+      busy.set(false);
+    }
+  };
+  return (
+    <Sheet open accessibilityLabel="设置恢复口令" {...guardedSheet}
+      popupClass="rounded-t-[20px] bg-background"
+      popupStyle={{ paddingBottom: layout().paddingBottom, paddingLeft: safeArea().left, paddingRight: safeArea().right, maxHeight: layout().maxHeight }}
+      backdropClass="bg-overlay"
+      onOpenChange={(event) => { if (!event.open && !busy()) props.close(); }}>
+      <View testID="passphrase-sheet" class="min-h-0 shrink">
+        <View class="min-h-[52px] flex-row items-center gap-2 px-5">
+          <Text role="header" class="min-w-0 flex-1 truncate text-xl font-bold text-title">{props.backup.state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"}</Text>
+          <View role="button" testID="passphrase-sheet:close" accessibilityLabel="关闭" onPress={() => { if (!busy()) props.close(); }}
+            class="shrink-0 items-center justify-center" style={{ width: TOUCH, height: TOUCH }}>
+            <View class="h-[30px] w-[30px] items-center justify-center rounded-full bg-fill"><Icon name="x" size={14} color={token("description")} /></View>
+          </View>
+        </View>
+        <Scroll class="min-h-0 shrink" contentClass="gap-3 px-5 pb-2">
+          <Text class="text-[13px] leading-[18px] text-description">恢复口令在本机加密你的恢复密钥后上传密文，服务器无法看到口令或记录内容。</Text>
+          <If when={needsCode()}>
+            <View class="h-11 justify-center rounded-[10px] bg-fill px-3">
+              <Input testID="passphrase-recovery-input" accessibilityLabel="当前恢复码" placeholder="输入当前恢复码" autoCorrect={false}
+                disabled={busy()} class="text-[17px] text-body" value={recoveryCode()} onChange={e => { recoveryCode.set(e.value); error.set(null); }} />
+            </View>
+          </If>
+          <View class="h-11 justify-center rounded-[10px] bg-fill px-3">
+            <Input testID="passphrase-input" accessibilityLabel="恢复口令" placeholder="输入恢复口令（至少 10 个字符）" masked={!reveal()} autoCorrect={false}
+              disabled={busy()} class="text-[17px] text-body" value={passphrase()} onChange={e => { passphrase.set(e.value); error.set(null); }} />
+          </View>
+          <View class="h-11 justify-center rounded-[10px] bg-fill px-3">
+            <Input testID="passphrase-confirm-input" accessibilityLabel="确认恢复口令" placeholder="再次输入恢复口令" masked={!reveal()} autoCorrect={false}
+              disabled={busy()} class="text-[17px] text-body" value={confirm()} onChange={e => { confirm.set(e.value); error.set(null); }} onSubmit={() => void submit()} />
+          </View>
+          <View class="flex-row gap-2">
+            <PillButton label="随机生成 4 词口令" testID="passphrase-generate" disabled={busy()} grow onPress={generate} />
+            <PillButton label={reveal() ? "隐藏" : "显示"} testID="passphrase-reveal" disabled={busy()} onPress={() => reveal.update(v => !v)} />
+          </View>
+          <If when={error()}>{message => <Text testID="passphrase-error" class="text-[14px] text-danger">{message()}</Text>}</If>
+          <PillButton label={busy() ? "正在加密并保存…" : "保存"} variant="primary" testID="passphrase-save"
+            disabled={busy() || !passphrase().trim() || !confirm().trim()} onPress={() => void submit()} />
+        </Scroll>
+      </View>
+    </Sheet>
+  );
+}
 
 function deviceIcon(device: SettingsDevice) {
   if (device.kind === "machine") return "server" as const;
@@ -232,13 +343,19 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
   const close = () => sheet.set(null);
   /** The open sheet when it is of this kind; one `If` per kind keeps each sheet's own state while another is not up. */
   /** The device sheet (actions, and the rename, security code or removal they lead to) is ONE sheet whose step changes. */
-  const deviceStep = (): DeviceStep | undefined => { const current = sheet(); return current && current.kind !== "signout" ? current : undefined; };
+  const deviceStep = (): DeviceStep | undefined => {
+    const current = sheet();
+    return current && "device" in current ? current : undefined;
+  };
+  const backupBusy = signal(false);
+  const backupError = signal<string | null>(null);
   const pick = <K extends OpenSheet["kind"]>(kind: K) => {
     const current = sheet();
     return current?.kind === kind ? current as Extract<OpenSheet, { kind: K }> : undefined;
   };
   const signingOut = signal(false);
-  const signOutFailed = signal(false);
+  const signOutError = signal<string | null>(null);
+  const canForceOffline = signal(false);
   // The host owns the state (it outlives this page); an entry is read only while the verified roster still lists the device.
   const removals = account().removals ?? removalTracker();
   const removeNow = (target: SettingsDevice) => {
@@ -249,12 +366,27 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
   // While a removal runs the device has no actions; after one that did not finish the row keeps its line and its normal actions (移除 asks again).
   const canAct = (device: SettingsDevice) => !device.removed && state(device)?.state !== "pending" && !!(account().rename || account().securityCode?.(device.id) || (account().removeDevice && !device.current));
   const code = (device: SettingsDevice) => account().securityCode?.(device.id);
-  const signOut = async () => {
+  const hasOtherClient = () => (account().devices ?? []).some(device => device.kind === "client" && !device.current && !device.removed);
+  const signOut = async (forceOffline = false) => {
     const run = account().signOut;
-    if (!run) return;
+    if (!run || signingOut()) return;
     signingOut.set(true);
-    signOutFailed.set(false);
-    try { await run(); } catch { signOutFailed.set(true); signingOut.set(false); }
+    signOutError.set(null);
+    try {
+      await run({
+        ...(hasOtherClient() && { revokeDevice: true }),
+        ...(forceOffline && { forceOffline: true }),
+      });
+    } catch (error) {
+      if (!forceOffline && enrollmentError(error) === "push_unregister") {
+        canForceOffline.set(true);
+        signOutError.set("当前离线，无法通知服务器停止推送。再次点击「仍要退出」将清除本机登录信息。");
+      } else {
+        canForceOffline.set(false);
+        signOutError.set("退出未完成，请重试。");
+      }
+      signingOut.set(false);
+    }
   };
   return (
     <PageFrame title="账号与设备" testID="settings-page:account" onBack={props.onBack}>
@@ -274,6 +406,30 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
             <ValueRow label="恢复码" value={`已于 ${saved()}确认保存`} testID="account-recovery" />
           </>}</If>
         </Block>
+        <If when={account().recoveryBackup}>{(backup) => {
+          const state = () => backup().state();
+          return (
+            <Block label="备份与恢复" testID="account-backup-block">
+              <ValueRow label="当前状态" value={mobileBackupStatus(state())} testID="account-backup-status" />
+              <Rule />
+              <ValueRow label={state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"} testID="account-backup-passphrase"
+                onPress={() => sheet.set({ kind: "passphrase" })} />
+              <If when={state().hasPassphraseVault}>
+                <Rule />
+                <ValueRow label="删除恢复口令" tone="danger" testID="account-backup-clear-passphrase"
+                  onPress={() => { backupError.set(null); sheet.set({ kind: "clear-passphrase" }); }} />
+              </If>
+              <Rule />
+              <If when={state().localOnly} else={
+                <ValueRow label="仅本地保管恢复密钥" testID="account-backup-local-only"
+                  onPress={() => { backupError.set(null); sheet.set({ kind: "local-only" }); }} />
+              }>
+                <ValueRow label="关闭仅本地保管" testID="account-backup-local-only-off"
+                  onPress={() => void backup().setLocalOnlyMode(false)} />
+              </If>
+            </Block>
+          );
+        }}</If>
         <Each of={deviceGroups(account().devices)} key={(group) => group.id}>{(group) => (
           <Block label={group().title} testID={`device-group:${group().id}`}>
             <Each of={group().items} key={(device) => device.id}>{(device, index) => <>
@@ -290,13 +446,42 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
         </If>
         <If when={account().signOut}>
           <Block>
-            <ValueRow label="退出登录" tone="danger" testID="account-signout" onPress={() => { signOutFailed.set(false); sheet.set({ kind: "signout" }); }} />
+            <ValueRow label="退出登录" tone="danger" testID="account-signout" onPress={() => { signOutError.set(null); canForceOffline.set(false); sheet.set({ kind: "signout" }); }} />
           </Block>
         </If>
+        <If when={pick("passphrase") && account().recoveryBackup}>
+          <PassphraseSheet backup={account().recoveryBackup!} close={close} />
+        </If>
+        <If when={pick("clear-passphrase") && account().recoveryBackup}>
+          <ConfirmSheet open testID="clear-passphrase-sheet" title="删除恢复口令？" confirmLabel="删除恢复口令" busy={backupBusy()}
+            lines={["服务器上的加密恢复口令备份将被立即删除", "不会影响当前已登录设备，但所有设备离线时只能使用恢复码"]}
+            error={backupError()} onClose={close} onConfirm={() => {
+              if (backupBusy()) return;
+              backupBusy.set(true);
+              backupError.set(null);
+              void account().recoveryBackup!.clearPassphraseVault().then(() => { backupBusy.set(false); close(); }, () => {
+                backupBusy.set(false);
+                backupError.set("删除恢复口令失败，请重试。");
+              });
+            }} />
+        </If>
+        <If when={pick("local-only") && account().recoveryBackup}>
+          <ConfirmSheet open testID="local-only-sheet" title="切换为仅本地保管恢复密钥？" confirmLabel="确认仅本地保管" busy={backupBusy()}
+            lines={["立即删除服务器上的所有恢复口令备份，并清除系统钥匙串同步副本", "此后新设备加入仅能由已登录设备批准，或手动输入离线恢复码", "请确认你已离线保存好恢复码，否则丢失全部设备后记录无法找回"]}
+            error={backupError()} onClose={close} onConfirm={() => {
+              if (backupBusy()) return;
+              backupBusy.set(true);
+              backupError.set(null);
+              void account().recoveryBackup!.setLocalOnlyMode(true).then(() => { backupBusy.set(false); close(); }, () => {
+                backupBusy.set(false);
+                backupError.set("切换仅本地保管失败，请重试。");
+              });
+            }} />
+        </If>
         <If when={pick("signout")}>
-          <ConfirmSheet open testID="signout-sheet" title="退出登录？" confirmLabel="退出登录" busy={signingOut()}
+          <ConfirmSheet open testID="signout-sheet" title="退出登录？" confirmLabel={canForceOffline() ? "仍要退出" : "退出登录"} busy={signingOut()}
             lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "之后需要重新登录，并由可信设备批准或使用恢复码"]}
-            error={signOutFailed() ? "退出未完成，请重试。" : null} onClose={close} onConfirm={() => void signOut()} />
+            error={signOutError()} onClose={close} onConfirm={() => void signOut(canForceOffline())} />
         </If>
         <If when={deviceStep() !== undefined}>
           <DeviceSheet step={deviceStep} set={(next) => sheet.set(next)} close={close} account={account} code={code} removeNow={removeNow} />

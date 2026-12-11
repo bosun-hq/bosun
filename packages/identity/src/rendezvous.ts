@@ -5,6 +5,8 @@ export const PAIR_MAX_BYTES = 65_536;
 export const PAIR_MAX_MESSAGES = 16;
 
 export interface PairLink {
+  /** Negotiated pairing protocol version (0 legacy, 1 single-screen preview). */
+  readonly proto?: number;
   send(data: Uint8Array): void;
   receive(signal: AbortSignal): Promise<Uint8Array>;
   close(): void;
@@ -17,10 +19,14 @@ export interface RendezvousLink extends PairLink {
   waitForPeer(signal: AbortSignal): Promise<void>;
 }
 
+export interface RendezvousOptions {
+  proto?: 0 | 1;
+}
+
 /** rv is the canonical base64url encoding of the QR or word rendezvous bytes. */
 export interface Rendezvous {
-  open(rv: string, signal: AbortSignal): Promise<RendezvousLink>;
-  join(rv: string, signal: AbortSignal): Promise<RendezvousLink>;
+  open(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink>;
+  join(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink>;
 }
 
 export function waitForPair<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -75,6 +81,8 @@ export class PairMailbox<T> {
 
 interface Room {
   expiresAt: number;
+  openerProto: number;
+  proto: number;
   linked: boolean;
   closed: boolean;
   reuseAfter: number;
@@ -91,7 +99,7 @@ export class MemoryRendezvous implements Rendezvous {
 
   constructor(private readonly now = Date.now, private readonly ttlMs = PAIR_TTL_MS) {}
 
-  async open(rv: string, signal: AbortSignal): Promise<RendezvousLink> {
+  async open(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
     signal.throwIfAborted();
     const now = this.now();
     for (const [id, room] of this.rooms) {
@@ -100,8 +108,9 @@ export class MemoryRendezvous implements Rendezvous {
     if (this.rooms.has(rv)) throw new ProtocolError("rv_busy", "rendezvous already used");
     let notifyPeer!: () => void;
     const ready = new Promise<void>(resolve => { notifyPeer = resolve; });
+    const openerProto = options?.proto === 1 ? 1 : 0;
     const room: Room = {
-      expiresAt: now + this.ttlMs, reuseAfter: now + this.ttlMs + 2 * PAIR_TTL_MS,
+      expiresAt: now + this.ttlMs, openerProto, proto: 0, reuseAfter: now + this.ttlMs + 2 * PAIR_TTL_MS,
       linked: false, closed: false, ready, notifyPeer,
       joiner: new PairMailbox(), sponsor: new PairMailbox(),
       timer: setTimeout(() => this.closeRoom(room, new ProtocolError("expired", "pairing code expired")), this.ttlMs),
@@ -113,7 +122,7 @@ export class MemoryRendezvous implements Rendezvous {
     return this.link(room, "joiner");
   }
 
-  async join(rv: string, signal: AbortSignal): Promise<RendezvousLink> {
+  async join(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
     signal.throwIfAborted();
     const room = this.rooms.get(rv);
     if (!room) throw new ProtocolError("rv_busy", "rendezvous is unavailable");
@@ -123,6 +132,8 @@ export class MemoryRendezvous implements Rendezvous {
       throw error;
     }
     if (room.linked || room.closed) throw new ProtocolError("rv_busy", "rendezvous already used");
+    const joinerProto = options?.proto === 1 ? 1 : 0;
+    room.proto = Math.min(room.openerProto, joinerProto);
     room.linked = true;
     room.notifyPeer();
     return this.link(room, "sponsor");
@@ -142,6 +153,7 @@ export class MemoryRendezvous implements Rendezvous {
     const other = role === "joiner" ? room.sponsor : room.joiner;
     let sent = 0;
     return {
+      get proto() { return room.proto; },
       expiresAt: room.expiresAt,
       waitForPeer: async (signal) => {
         await waitForPair(room.ready, signal);

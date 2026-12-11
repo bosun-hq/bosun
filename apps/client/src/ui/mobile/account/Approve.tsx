@@ -13,7 +13,7 @@ import { decisionGuard } from "../../decisionGuard";
 import { Icon, Spinner } from "../../kit";
 import type { MobileEnv } from "../env";
 import { HeaderButton, MobileDiscardConfirm, PillButton, TOUCH } from "../kit";
-import { approvalSheetDirty, approvalStep, type ApprovalStep } from "./model";
+import { approvalSheetDirty, approvalStep, sasGroups, type ApprovalStep } from "./model";
 import { BigDigits, Countdown, DigitsCard, Half, WarningCard } from "./parts";
 import { enrollmentMessage } from "../../../enrollment/adapter";
 
@@ -64,11 +64,18 @@ export function ApproveDeviceSheet(props: { env: MobileEnv; request: string }) {
     return current.kind === kind ? current as Extract<ApprovalStep, { kind: K }> : null;
   });
   const sasStep = only("sas");
+  const previewStep = only("preview");
   const clientStep = only("client");
   const machineStep = only("machine");
   // 拒绝 / 批准 / 添加 add a device or a machine to the account: each step's pair waits out the press delay from the moment that step shows,
   // and a press decides only with its press-down on that button.
-  const decide = decisionGuard({ key: () => { const s = step(); return `${s.kind}|${JSON.stringify("sas" in s ? s.sas : "idCode" in s ? s.idCode : "")}`; } });
+  const decide = decisionGuard({
+    key: () => {
+      const s = step();
+      if (s.kind === "preview") return `preview|${s.device}|${s.sas}|${s.expiresAt}|${s.wrongAttempts}`;
+      return `${s.kind}|${JSON.stringify("sas" in s ? s.sas : "idCode" in s ? s.idCode : "")}`;
+    },
+  });
   const failure = computed(() => { const current = step(); return current.kind === "ended" ? current.error : null; });
   let open = true;
   cleanup(() => { open = false; });
@@ -94,12 +101,14 @@ export function ApproveDeviceSheet(props: { env: MobileEnv; request: string }) {
   const title = machine ? "新机器请求加入" : "新设备请求加入";
   const subtitle = () => {
     const current = step();
+    if (current.kind === "preview") return `${current.name} · ${current.platform}`;
     if (current.kind === "client") return `${current.name} · ${current.platform}`;
     if (current.kind === "machine") return current.detail ?? `${current.name} · ${current.platform}`;
     return undefined;
   };
   const icon = () => {
     const current = step();
+    if (current.kind === "preview") return current.role === "machine" ? "server" : deviceIcon(current.platform);
     return machine ? "server" : current.kind === "client" ? deviceIcon(current.platform) : "laptop";
   };
   return (
@@ -116,12 +125,36 @@ export function ApproveDeviceSheet(props: { env: MobileEnv; request: string }) {
             <Text role="header" class="text-[17px] font-semibold leading-6 text-title">{title}</Text>
             <If when={subtitle()}>{(line) => <Text testID="approve-subtitle" class="text-[13px] leading-[18px] text-description">{line()}</Text>}</If>
             <If when={sasStep()}>{(current) => <Countdown deadline={current().expiresAt} testID="approve-expiry" />}</If>
+            <If when={previewStep()}>{(current) => <Countdown deadline={current().expiresAt} testID="approve-expiry" />}</If>
           </View>
           <HeaderButton icon="x" label="关闭" testID="approve-close" disabled={busy()} onPress={() => guard.request("button")} />
         </View>
         <If when={step().kind === "connecting"}>
           <DigitsCard><View testID="approve-connecting" class="h-[52px] flex-row items-center gap-2.5"><Spinner size={18} /><Text class="text-sm text-subtitle">正在连接…</Text></View></DigitsCard>
         </If>
+        <If when={previewStep()}>{(preview) => <>
+          <DigitsCard>
+            <Text class="text-sm text-subtitle">选择新设备上显示的数字</Text>
+            <View class="w-full flex-row gap-2 pt-1" ref={decide.rowRef} onLayout={decide.onLayout}>
+              <Each of={preview().choices} key="index">
+                {(choice, index) => (
+                  <View class="flex-1">
+                    <PillButton testID={`approve-sas-choice-${index()}`} label={sasGroups(choice())} grow
+                      disabled={busy() || decide.locked()}
+                      press={decide.press(`choice-${index()}`, () => flow.chooseSas(choice()))} />
+                  </View>
+                )}
+              </Each>
+            </View>
+          </DigitsCard>
+          <If when={flow.task.error() === "mismatch_retry"}>
+            <WarningCard testID="approve-retry" role="alert">{enrollmentMessage("mismatch_retry")}</WarningCard>
+          </If>
+          <View class="flex-row">
+            <PillButton testID="approve-reject" label="这不是我" grow disabled={busy() || decide.locked()}
+              press={decide.press("reject", () => flow.decide(false), { narrow: true })} />
+          </View>
+        </>}</If>
         <If when={sasStep()}>{(sas) => <>
           <DigitsCard>
             <Text class="text-sm text-subtitle">请确认新设备上显示的数字一致</Text>

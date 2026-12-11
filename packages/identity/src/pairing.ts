@@ -10,11 +10,13 @@ import { isAccountId, isDeviceId } from "./ids.ts";
 import { buildGrant, type CommittedKey, type GrantEnvelope, keyCommit, verifyKeyAuthority } from "./keys.ts";
 import { PAIR_TTL_MS, type PairCode, pairRelayUrl } from "./pair-code.ts";
 import { type PairLink, type RendezvousLink, waitForPair } from "./rendezvous.ts";
-import { bin, equalBytes, fail, isObj, parseJson, str } from "./wire.ts";
+import { bin, equalBytes, fail, isObj, parseJson, randomBytes, str } from "./wire.ts";
 
+export type PairPreview = { t: "join_preview"; device: string; role: "client" | "machine"; name: string; platform: string };
 export type PairRequest = JoinRequest & { t: "join_request"; account: string; name: string; platform: string };
 type PairMessage =
-  | { t: "pair_offer"; account: string; ckpt: Checkpoint; relay: string }
+  | { t: "pair_offer"; account: string; ckpt: Checkpoint; relay: string; accountHint?: string }
+  | PairPreview
   | PairRequest
   | { t: "pair_done"; account: string; ckpt: Checkpoint }
   | { t: "pair_abort"; reason: string };
@@ -38,6 +40,11 @@ type PairEndpoint = { link: PairLink; signal?: AbortSignal } & (
 
 type DeviceListReader = (account: string, signal: AbortSignal) => Promise<readonly unknown[]>;
 
+export type SponsorPreview = Omit<PairPreview, "t"> & {
+  sas: string;
+  choices: readonly [string, string, string];
+};
+
 export type SponsorOptions = PairEndpoint & {
   list: DeviceList;
   device: DeviceIdentity;
@@ -48,6 +55,10 @@ export type SponsorOptions = PairEndpoint & {
   grant(envelope: GrantEnvelope, signal: AbortSignal): Promise<void>;
   confirm(request: PairRequest, signal: AbortSignal): boolean | Promise<boolean>;
   compareSas?(digits: string, signal: AbortSignal): boolean | Promise<boolean>;
+  /** Single-screen pairV1 approval: receives decrypted preview + 3-choice SAS buttons. */
+  confirmPreview?(preview: SponsorPreview, signal: AbortSignal): boolean | Promise<boolean>;
+  /** Optional masked account label sent encrypted inside pair_offer on pairV1. */
+  accountHint?: string;
   /** Persist list changes, including freeze evidence found when refreshing after a conflict. */
   persistList?(): void;
   now?: () => number;
@@ -61,8 +72,10 @@ export type JoinerOptions = PairEndpoint & {
   platform: string;
   fetchList(account: string, signal: AbortSignal, relay: string, trusted: Checkpoint): Promise<readonly unknown[]>;
   persist(result: PairResult): void | Promise<void>;
-  confirmOffer?(offer: { account: string; relay: string }, signal: AbortSignal): boolean | Promise<boolean>;
+  confirmOffer?(offer: { account: string; relay: string; accountHint?: string }, signal: AbortSignal): boolean | Promise<boolean>;
   compareSas?(digits: string, signal: AbortSignal): boolean | Promise<boolean>;
+  /** Called on pairV1 as soon as the 6-digit SAS is derived, allowing zero-click joiner UX. */
+  onSas?(digits: string): void;
 };
 
 function accountCheckpoint(raw: unknown, account: string): Checkpoint {
@@ -71,16 +84,59 @@ function accountCheckpoint(raw: unknown, account: string): Checkpoint {
   return ckpt;
 }
 
-const displayName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
+const UNSAFE_DISPLAY_CHARS = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const displayName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256 && !UNSAFE_DISPLAY_CHARS.test(value);
+const accountHintValue = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128 && !UNSAFE_DISPLAY_CHARS.test(value);
 const abortCode = (value: unknown) => typeof value === "string" && /^[a-z_]{1,64}$/.test(value);
+
+function uniformSixDigit(): string {
+  for (;;) {
+    const bytes = randomBytes(3);
+    const n = (bytes[0]! << 16) | (bytes[1]! << 8) | bytes[2]!;
+    if (n < 16_000_000) return String(n % 1_000_000).padStart(6, "0");
+  }
+}
+
+/** Returns 3 shuffled 6-digit codes: the real SAS plus 2 distinct random decoys. */
+export function decoySasCodes(realSas: string): [string, string, string] {
+  if (!/^\d{6}$/.test(realSas)) return fail("invalid SAS digits");
+  const picked = new Set<string>([realSas]);
+  while (picked.size < 3) picked.add(uniformSixDigit());
+  const list = [...picked] as [string, string, string];
+  for (let i = list.length - 1; i > 0; i--) {
+    let r: number;
+    do { r = randomBytes(1)[0]!; } while (r >= 252);
+    const j = r % (i + 1);
+    const tmp = list[i]!;
+    list[i] = list[j]!;
+    list[j] = tmp;
+  }
+  return list;
+}
 
 function parsePairMessage(raw: unknown): PairMessage {
   if (!isObj(raw)) return fail("pairing message must be an object");
   switch (raw.t) {
     case "pair_offer": {
-      const o = exactFields(raw, ["t", "account", "ckpt", "relay"], "pair_offer");
+      const fields = Object.hasOwn(raw, "accountHint")
+        ? ["t", "account", "ckpt", "relay", "accountHint"]
+        : ["t", "account", "ckpt", "relay"];
+      const o = exactFields(raw, fields, "pair_offer");
       const account = str(o, "account", isAccountId);
-      return { t: raw.t, account, ckpt: accountCheckpoint(o.ckpt, account), relay: pairRelayUrl(str(o, "relay", (v) => typeof v === "string")) };
+      const hint = Object.hasOwn(o, "accountHint") ? str(o, "accountHint", accountHintValue) : undefined;
+      return {
+        t: raw.t, account, ckpt: accountCheckpoint(o.ckpt, account),
+        relay: pairRelayUrl(str(o, "relay", (v) => typeof v === "string")),
+        ...(hint !== undefined && { accountHint: hint }),
+      };
+    }
+    case "join_preview": {
+      const o = exactFields(raw, ["t", "device", "role", "name", "platform"], "join_preview");
+      if (o.role !== "machine" && o.role !== "client") return fail("invalid pairing role");
+      return {
+        t: raw.t, device: str(o, "device", isDeviceId), role: o.role,
+        name: str(o, "name", displayName), platform: str(o, "platform", displayName),
+      };
     }
     case "pair_done": {
       const o = exactFields(raw, ["t", "account", "ckpt"], "pair_done");
@@ -115,7 +171,7 @@ function relayOrigin(relay: string): string {
   return url.origin;
 }
 
-export function pairingContext(mode: RemotePairMode): Uint8Array {
+export function pairingContext(mode: RemotePairMode, proto: 0 | 1 = 0): Uint8Array {
   const { rv, relay } = mode.kind === "code" ? mode.code : mode;
   if (mode.kind === "sas" && (rv.length !== 16 || !isAccountId(mode.account) || !isDeviceId(mode.joiner))) {
     return fail("invalid sign-in pairing binding");
@@ -125,6 +181,7 @@ export function pairingContext(mode: RemotePairMode): Uint8Array {
     v: 0, t: "pair_ci", mode: mode.kind, relay: relayOrigin(relay), rv: b64u(rv),
     account: mode.kind === "sas" ? mode.account : null,
     joiner: mode.kind === "sas" ? mode.joiner : null,
+    ...(proto === 1 && { proto: 1 }),
   });
 }
 
@@ -141,7 +198,7 @@ async function handshake(
   link: PairLink, mode: RemotePairMode, role: PairRole, signal: AbortSignal,
 ): Promise<{ channel: PairChannel; sas?: string }> {
   const rv = mode.kind === "code" ? mode.code.rv : mode.rv;
-  const ci = pairingContext(mode);
+  const ci = pairingContext(mode, link.proto === 1 ? 1 : 0);
   const cpace = startCPace(role === "joiner" ? "initiator" : "responder",
     mode.kind === "code" ? mode.code.secret : new Uint8Array(), ci, pairingSessionId(rv));
   const reveal = mode.kind !== "code" && role === "joiner";
@@ -176,7 +233,7 @@ async function handshake(
 async function runPair<T>(
   opts: PairEndpoint & { device: DeviceIdentity }, role: PairRole,
   flow: (io: { send(message: PairMessage): void; expect<K extends PairMessage["t"]>(type: K, deadline?: AbortSignal): Promise<Extract<PairMessage, { t: K }>>;
-    signal: AbortSignal; requireLive(): void; closeLink(): void; sas?: string }) => Promise<T>,
+    signal: AbortSignal; requireLive(): void; closeLink(): void; sas?: string; proto: number }) => Promise<T>,
 ): Promise<T> {
   const { link, mode } = opts;
   const rendezvous = "waitForPeer" in link ? link as RendezvousLink : undefined;
@@ -224,7 +281,7 @@ async function runPair<T>(
     const secured = mode.kind === "local" ? undefined : await handshake(link, mode, role, signal);
     channel = secured?.channel;
     return await flow({
-      send, signal, requireLive, closeLink, ...(secured?.sas !== undefined && { sas: secured.sas }),
+      send, signal, requireLive, closeLink, proto: link.proto ?? 0, ...(secured?.sas !== undefined && { sas: secured.sas }),
       async expect(type, deadline = signal) {
         const bytes = await link.receive(deadline);
         let plain: Uint8Array;
@@ -353,12 +410,48 @@ export function enrollLocalMachine(
 }
 
 export function runPairSponsor(opts: SponsorOptions): Promise<Checkpoint> {
-  return runPair(opts, "sponsor", async ({ send, expect, signal, requireLive, sas }) => {
+  return runPair(opts, "sponsor", async ({ send, expect, signal, requireLive, sas, proto }) => {
     const { list, device, mode } = opts;
     list.requireOpen();
     list.requireActive(device.device, "client");
     if (mode.kind === "sas" && mode.account !== list.account) return fail("sign-in belongs to another account", "wrong_account");
-    if (sas !== undefined) {
+    let approvedPreview: PairPreview | undefined;
+    if (sas !== undefined && proto === 1) {
+      const preview = await expect("join_preview");
+      if (mode.kind === "sas" && preview.device !== mode.joiner) return fail("preview is from a different joiner", "wrong_device");
+      if (preview.role !== (mode.kind === "sas" ? mode.role ?? "client" : "machine")) {
+        return fail("role is not allowed for this pairing mode");
+      }
+      if (opts.confirmPreview) {
+        const stopReading = new AbortController();
+        const approval = AbortSignal.any([signal, stopReading.signal]);
+        try {
+          const accepted = await Promise.race([
+            waitForPair(Promise.resolve(opts.confirmPreview({
+              device: preview.device, role: preview.role, name: preview.name, platform: preview.platform,
+              sas, choices: decoySasCodes(sas),
+            }, approval)), approval),
+            expect("pair_abort", approval),
+          ]);
+          if (!accepted) return fail("pairing declined", "declined");
+          approvedPreview = preview;
+        } finally {
+          stopReading.abort();
+        }
+      } else {
+        const stopReading = new AbortController();
+        const approval = AbortSignal.any([signal, stopReading.signal]);
+        try {
+          const accepted = await Promise.race([
+            waitForPair(Promise.resolve(opts.compareSas?.(sas, approval) ?? false), approval),
+            expect("pair_abort", approval),
+          ]);
+          if (!accepted) return fail("pairing declined", "declined");
+        } finally {
+          stopReading.abort();
+        }
+      }
+    } else if (sas !== undefined) {
       const stopReading = new AbortController();
       const approval = AbortSignal.any([signal, stopReading.signal]);
       try {
@@ -374,12 +467,19 @@ export function runPairSponsor(opts: SponsorOptions): Promise<Checkpoint> {
     const relay = pairRelay(mode) ?? fail("the sponsor must specify the relay");
     list.requireOpen();
     list.requireActive(device.device, "client");
-    send({ t: "pair_offer", account: list.account, ckpt: list.checkpoint(), relay });
+    const hint = proto === 1 && opts.accountHint && accountHintValue(opts.accountHint) ? opts.accountHint : undefined;
+    send({ t: "pair_offer", account: list.account, ckpt: list.checkpoint(), relay, ...(hint !== undefined && { accountHint: hint }) });
     const request = await expect("join_request");
     if (request.account !== list.account) return fail("join request is for another account", "wrong_account");
     if (mode.kind === "sas" && request.device !== mode.joiner) return fail("request is from a different joiner", "wrong_device");
     if (mode.kind !== "code" && request.role !== (mode.kind === "sas" ? mode.role ?? "client" : "machine")) {
       return fail("role is not allowed for this pairing mode");
+    }
+    if (approvedPreview && (
+      request.device !== approvedPreview.device || request.role !== approvedPreview.role ||
+      request.name !== approvedPreview.name || request.platform !== approvedPreview.platform
+    )) {
+      return fail("join request did not match approved preview", "preview_mismatch");
     }
     checkJoinRequest(list, request);
     const peer = new AbortController();
@@ -390,7 +490,7 @@ export function runPairSponsor(opts: SponsorOptions): Promise<Checkpoint> {
       if (!approval.aborted) peer.abort(error);
     });
     try {
-      if (!(await waitForPair(Promise.resolve(opts.confirm(request, approval)), approval))) {
+      if (!approvedPreview && !(await waitForPair(Promise.resolve(opts.confirm(request, approval)), approval))) {
         return fail("pairing declined", "declined");
       }
       const ckpt = await publishJoin(opts, request, approval, requireLive);
@@ -403,14 +503,40 @@ export function runPairSponsor(opts: SponsorOptions): Promise<Checkpoint> {
 }
 
 export function runPairJoiner(opts: JoinerOptions): Promise<PairResult> {
-  return runPair(opts, "joiner", async ({ send, expect, signal, requireLive, closeLink, sas }) => {
+  return runPair(opts, "joiner", async ({ send, expect, signal, requireLive, closeLink, sas, proto }) => {
     const { mode } = opts;
     if (mode.kind === "sas" && (opts.device.role !== (mode.role ?? "client") || opts.device.device !== mode.joiner)) {
       return fail("sign-in pairing is bound to a different device", "wrong_device");
     }
     let offer: Extract<PairMessage, { t: "pair_offer" }>;
     if (sas === undefined) offer = await expect("pair_offer");
-    else {
+    else if (proto === 1) {
+      send(parsePairMessage({
+        t: "join_preview", device: opts.device.device, role: opts.device.role, name: opts.name, platform: opts.platform,
+      }));
+      if (opts.onSas) {
+        opts.onSas(sas);
+        offer = await expect("pair_offer");
+      } else {
+        const stopReading = new AbortController();
+        const approval = AbortSignal.any([signal, stopReading.signal]);
+        try {
+          const confirm = (async () => {
+            if (!(await waitForPair(Promise.resolve(opts.compareSas?.(sas, approval) ?? false), approval))) {
+              return fail("pairing declined", "declined");
+            }
+          })();
+          const receive = async () => {
+            const pending = await expect("pair_offer", approval);
+            await Promise.race([confirm, expect("pair_abort", approval)]);
+            return pending;
+          };
+          [offer] = await Promise.all([receive(), confirm]);
+        } finally {
+          stopReading.abort();
+        }
+      }
+    } else {
       const stopReading = new AbortController();
       const approval = AbortSignal.any([signal, stopReading.signal]);
       try {
@@ -436,13 +562,18 @@ export function runPairJoiner(opts: JoinerOptions): Promise<PairResult> {
     if ((mode.kind === "sas" || mode.kind === "local" && mode.account !== undefined) && offer.account !== mode.account) {
       return fail("sponsor offered a different account", "wrong_account");
     }
-    if (mode.kind === "sponsor_invite") {
+    const needOfferConfirmation = mode.kind === "sponsor_invite" ||
+      (proto === 1 && mode.kind === "sas" && opts.device.role === "machine" && !!opts.confirmOffer);
+    if (needOfferConfirmation) {
       if (opts.device.role !== "machine") return fail("sponsor invitations require a machine");
       const abort = new AbortController();
       const decision = AbortSignal.any([signal, abort.signal]);
       try {
         const confirmed = await Promise.race([
-          waitForPair(Promise.resolve(opts.confirmOffer?.({ account: offer.account, relay: relayOrigin(relay) }, decision) ?? false), decision),
+          waitForPair(Promise.resolve(opts.confirmOffer?.({
+            account: offer.account, relay: relayOrigin(relay),
+            ...(offer.accountHint !== undefined && { accountHint: offer.accountHint }),
+          }, decision) ?? false), decision),
           expect("pair_abort", decision),
         ]);
         if (!confirmed) return fail("pairing declined", "declined");

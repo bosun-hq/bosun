@@ -1,7 +1,9 @@
 import type { RecoveryRotationPort } from "./recovery-rotation";
+import type { RecoveryReadiness } from "./recovery-sync";
 import type { RemovalResult, RemovalTarget } from "./device-removal";
 import type { ClientIdentity, DeviceRosterEntry } from "../identity";
 import type { LoginMethodsClient } from "./native-login-methods";
+import type { PasskeyPlatform } from "./login-methods-port";
 
 // What the account page shows and does, from the verified identity and a small local profile. Nothing
 // here reaches the relay: the device list is the signed list this client already verified, and the
@@ -28,6 +30,33 @@ export interface AccountProfile {
   labels: Record<string, DeviceLabel>;
 }
 
+export interface RecoveryBackupState {
+  readiness: RecoveryReadiness;
+  hasSyncedRecovery: boolean;
+  hasPassphraseVault: boolean;
+  activeClientCount: number;
+  localOnly: boolean;
+  bannerSnoozed: boolean;
+  loaded: boolean;
+}
+
+export interface RecoveryBackupPort {
+  state(): RecoveryBackupState;
+  subscribe(listener: () => void): () => void;
+  refresh(): Promise<RecoveryBackupState>;
+  setPassphraseVault(currentRecoveryCode: string, passphrase: string): Promise<void>;
+  clearPassphraseVault(): Promise<void>;
+  setLocalOnlyMode(enabled: boolean): Promise<void>;
+  snoozeBanner(): Promise<void>;
+}
+
+export interface SignOutOptions {
+  /** Also sign and publish a self-revoke entry when online and another active client device exists. */
+  revokeDevice?: boolean;
+  /** Proceed with local sign-out even when offline and server push unregistration cannot be reached. */
+  forceOffline?: boolean;
+}
+
 export interface AccountDetails {
   /** The relay's host name only. */
   readonly relayHost: string;
@@ -35,6 +64,8 @@ export interface AccountDetails {
   readonly relayEndpoint: string;
   /** Native account management (in-app, never a web page). The page owns and clears its short-lived session. */
   readonly loginMethods?: LoginMethodsClient;
+  /** Optional platform WebAuthn bridge supplied by the host for passkey registration and reauth. */
+  readonly passkeys?: PasskeyPlatform;
   profile(): AccountProfile;
   roster(): DeviceRosterEntry[];
   /** Roster or profile changed. Returns the unsubscribe. */
@@ -44,12 +75,14 @@ export interface AccountDetails {
   testRecovery(code: string): Promise<boolean>;
   /** Preparing a rotation requires the account service's live capability and fresh authentication. */
   readonly recoveryRotation?: RecoveryRotationPort;
+  /** Live backup & recovery readiness, passphrase recovery vault, and local-only mode. */
+  readonly recoveryBackup?: RecoveryBackupPort;
   /** A name kept on this client only; account-wide names need a synced account setting. */
   rename(device: string, name: string): Promise<void>;
   remember(device: string, label: { name?: string; platform?: string }): Promise<void>;
   removeDevice(target: RemovalTarget): Promise<RemovalResult>;
   /** Closes the live session and discards this client's identity and local sign-in state. */
-  signOut(): Promise<void>;
+  signOut(options?: SignOutOptions): Promise<void>;
 }
 
 function readProfile(raw: unknown, account: string): AccountProfile {
@@ -96,10 +129,12 @@ export async function accountDetails(input: {
   relay: string;
   storage: ProfileStorage;
   loginMethods?: LoginMethodsClient;
+  passkeys?: PasskeyPlatform;
   now?: () => number;
   removeDevice(target: RemovalTarget): Promise<RemovalResult>;
-  signOut(): Promise<void>;
+  signOut(options?: SignOutOptions): Promise<void>;
   recoveryRotation?: RecoveryRotationPort;
+  recoveryBackup?: RecoveryBackupPort;
 }): Promise<AccountDetails> {
   const { identity, storage } = input;
   const now = input.now ?? Date.now;
@@ -107,6 +142,7 @@ export async function accountDetails(input: {
   const listeners = new Set<() => void>();
   const emit = () => { for (const listener of listeners) { try { listener(); } catch { /* A view must not break the account. */ } } };
   let unsubscribe: (() => void) | undefined;
+  let unsubscribeBackup: (() => void) | undefined;
 
   async function save(next: AccountProfile) {
     profile = next;
@@ -121,18 +157,24 @@ export async function accountDetails(input: {
     relayHost: host,
     relayEndpoint: input.relay,
     ...(input.loginMethods && { loginMethods: input.loginMethods }),
+    ...(input.passkeys && { passkeys: input.passkeys }),
     profile: () => profile,
     roster: () => identity.roster(),
     subscribe(listener) {
       listeners.add(listener);
       unsubscribe ??= identity.onChange(emit);
+      unsubscribeBackup ??= input.recoveryBackup?.subscribe(emit);
       return () => {
         listeners.delete(listener);
-        if (!listeners.size) { unsubscribe?.(); unsubscribe = undefined; }
+        if (!listeners.size) {
+          unsubscribe?.(); unsubscribe = undefined;
+          unsubscribeBackup?.(); unsubscribeBackup = undefined;
+        }
       };
     },
     securityCode: device => identity.securityCode(device),
     ...(input.recoveryRotation && { recoveryRotation: input.recoveryRotation }),
+    ...(input.recoveryBackup && { recoveryBackup: input.recoveryBackup }),
     async testRecovery(code) {
       if (!identity.checkRecoveryCode(code)) return false;
       await save({ ...profile, recoveryConfirmedAt: now() });

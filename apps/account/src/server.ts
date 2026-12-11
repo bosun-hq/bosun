@@ -1193,6 +1193,9 @@ export function serveRelay(
         }
       }
       broadcastAccount(env.account, text, ws, "devs");
+      if (ws.data.mode === "recovery" && env.op === "add" && push) {
+        await push.notifyAccountClients(env.account, list, "account_recovery", env.device).catch(() => { stats.handler_errors_total++; });
+      }
       if (revoked) {
         if (push) await push.revoke(env.account, revoked).catch(() => { stats.handler_errors_total++; });
         if (revokedMachine) await releaseRevokedLiveSubscriptions(env.account, revoked);
@@ -1394,7 +1397,55 @@ export function serveRelay(
   }
 
   const pairLimit = Math.max(2, Math.floor(maxConnections / 4));
-  const pair = new Pairings<WS>(store, now, pairLimit, helloTimeoutMs, send, must, closeSocket);
+  type PendingAnnouncement = {
+    v: 0; t: "join_announce"; rv: string; device: string; role: "client" | "machine"; expiresAt: number;
+  };
+  const pendingAnnouncements = new Map<string, PendingAnnouncement[]>();
+  const pendingRvToAccount = new Map<string, string>();
+  const MAX_PENDING_ANNOUNCEMENTS_PER_ACCOUNT = 3;
+
+  function dropPendingAnnouncementByRv(rv: string) {
+    const account = pendingRvToAccount.get(rv);
+    if (!account) return;
+    pendingRvToAccount.delete(rv);
+    const list = pendingAnnouncements.get(account);
+    if (!list) return;
+    const next = list.filter(item => item.rv !== rv);
+    if (next.length === 0) pendingAnnouncements.delete(account);
+    else if (next.length !== list.length) pendingAnnouncements.set(account, next);
+  }
+
+  function livePendingAnnouncements(account: string): PendingAnnouncement[] {
+    const list = pendingAnnouncements.get(account);
+    if (!list) return [];
+    const at = now();
+    const kept: PendingAnnouncement[] = [];
+    for (const item of list) {
+      if (item.expiresAt > at && pair.announcementStatus(item.rv, item.expiresAt) === undefined) kept.push(item);
+      else pendingRvToAccount.delete(item.rv);
+    }
+    if (kept.length === 0) pendingAnnouncements.delete(account);
+    else if (kept.length !== list.length) pendingAnnouncements.set(account, kept);
+    return kept;
+  }
+
+  function enqueuePendingAnnouncement(account: string, notice: PendingAnnouncement) {
+    if (pair.announcementStatus(notice.rv, notice.expiresAt) !== undefined) return;
+    const kept = livePendingAnnouncements(account).filter(item => item.rv !== notice.rv);
+    kept.push(notice);
+    while (kept.length > MAX_PENDING_ANNOUNCEMENTS_PER_ACCOUNT) {
+      const dropped = kept.shift();
+      if (dropped) pendingRvToAccount.delete(dropped.rv);
+    }
+    pendingAnnouncements.set(account, kept);
+    pendingRvToAccount.set(notice.rv, account);
+  }
+
+  function sweepPendingAnnouncements() {
+    for (const account of [...pendingAnnouncements.keys()]) livePendingAnnouncements(account);
+  }
+
+  const pair = new Pairings<WS>(store, now, pairLimit, helloTimeoutMs, send, must, closeSocket, dropPendingAnnouncementByRv);
   const sponsorSockets = async (account: string, except?: string) => (await listOf(account)).active("client").flatMap(member =>
     member.device === except ? [] : [...socketsFor(account, member.device)]
       .filter(ws => ws.data.mode === "device" && isOpen(ws)));
@@ -1462,6 +1513,7 @@ export function serveRelay(
       }
       if (outcome !== "stored") return recoveryError(outcome, outcome === "disabled" ? 403 : 409);
       cacheList(account, updated);
+      await accounts?.pruneVaults(account, updated.recoveryGeneration).catch(() => { stats.handler_errors_total++; });
       recoverySupport.clearAccount(account);
       for (const peer of socketsFor(account, account)) {
         send(peer, { v: 0, t: "error", code: "stale_recovery_generation" });
@@ -1521,18 +1573,36 @@ export function serveRelay(
       abort: abortRecovery,
     },
     sponsorOnline: async account => (await sponsorSockets(account)).length > 0,
+    sponsorReachable: async account => {
+      if ((await sponsorSockets(account)).length > 0) return true;
+      if (!push) return false;
+      const list = await listOf(account);
+      return push.hasNotificationTargets(account, list);
+    },
     async announce(account, notice, claim) {
       const room = pair.announcementStatus(notice.rv, notice.expiresAt);
       if (room) return room;
       const peers = await sponsorSockets(account, notice.device);
-      if (!peers.length) return "no_sponsor";
+      const list = await listOf(account);
+      const hasPushTargets = push ? await push.hasNotificationTargets(account, list, notice.device) : false;
+      if (!peers.length && !hasPushTargets) return "no_sponsor";
       const rejected = await claim();
       if (rejected) return rejected;
+      if (pair.announcementStatus(notice.rv, notice.expiresAt) !== undefined) return "expired";
+      enqueuePendingAnnouncement(account, notice);
       const text = JSON.stringify(notice);
       for (const ws of peers) must(ws, text);
+      if (push && hasPushTargets) {
+        const activePush = push;
+        await withPushAccount(account, ({ enabled, list: currentList }) => {
+          if (enabled) return activePush.notifyAccountClients(account, currentList, "device_join", notice.device);
+        });
+      }
     },
     online: (account, device) => [...socketsFor(account, device)].some(isOpen),
     disable(account) {
+      for (const item of pendingAnnouncements.get(account) ?? []) pendingRvToAccount.delete(item.rv);
+      pendingAnnouncements.delete(account);
       recoverySupport.clearAccount(account);
       for (const ws of connections) {
         if (ws.data.account === account) closeSocket(ws, 4403, "disabled");
@@ -1592,6 +1662,14 @@ export function serveRelay(
       ...(direct && { relayTransport: true, relayOrigin: direct.origin, minRelayTransportVersion: 1 }),
     }) });
     if (mode !== "recovery") presence(account, device, true);
+    if (mode === "device" && account) {
+      void listOf(account).then(list => {
+        if (!isOpen(ws) || !list.isActive(device) || list.get(device)?.role !== "client") return;
+        for (const notice of livePendingAnnouncements(account)) {
+          if (notice.device !== device) must(ws, JSON.stringify(notice));
+        }
+      }).catch(() => {});
+    }
     return true;
   }
 
@@ -1965,6 +2043,8 @@ export function serveRelay(
         });
       }
       if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" ||
+          url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
+          url.pathname === "/m/pair" ||
           url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||
           url.pathname === "/admin" || url.pathname.startsWith("/admin/") ||
           url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
@@ -2133,6 +2213,7 @@ export function serveRelay(
     try {
       const at = now();
       await pair.prune(at);
+      sweepPendingAnnouncements();
       for (const { id, sender, recipient, account } of await store.expired(at)) {
         for (const ws of socketsFor(account || undefined, sender)) send(ws, { v: 0, t: "expired", id, ...(account ? { to: recipient } : {}) });
       }

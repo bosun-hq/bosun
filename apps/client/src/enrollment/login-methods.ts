@@ -249,12 +249,15 @@ export function loginMethodsErrorText(kind: LoginMethodsFailureKind, action: Log
 export const removableMethods = (methods: readonly LoginMethod[]): LoginMethod[] => methods.filter(method => method.kind !== "email");
 
 /**
- * Whether `id` may be removed. At least one removable method must stay: removing the only one is `last`, and the service refuses it
- * too (`last_method`), so a stale list cannot get past this.
+ * Whether `id` may be removed. At least one usable sign-in method must stay: when the account's primary email is verified
+ * and enabled for sign-in (`canSignIn === true`), removing the only passkey/GitHub is allowed (matching the account service's
+ * `verifiedEmail` rule). When email sign-in is unavailable or unspecified, at least one removable method must stay; the
+ * service's `last_method` refusal remains authoritative.
  */
 export function removalDecision(methods: readonly LoginMethod[], id: string): "ok" | "last" | "missing" {
   const removable = removableMethods(methods);
   if (!removable.some(method => method.id === id)) return "missing";
+  if (methods.some(method => method.kind === "email" && method.canSignIn === true)) return "ok";
   return removable.length <= 1 ? "last" : "ok";
 }
 

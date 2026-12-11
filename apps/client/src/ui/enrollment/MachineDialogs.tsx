@@ -138,7 +138,7 @@ function MachineCodeDialog(props: { flow: Sponsor; close: () => void }) {
       </>
     )}>
       <View class="gap-4">
-        <Text class="text-sm leading-5 text-description">在目标机器上运行 bosun join，然后粘贴配对码。如果终端没有显示识别码，请更新目标机器上的 Bosun 后重试。</Text>
+        <Text class="text-sm leading-5 text-description">在目标机器上运行 bosun login（或 bosun join），然后粘贴配对码或配对链接。</Text>
         <SecretField id="remote-machine-code" label="配对码" autoFocus value={code()} set={code.set} disabled={busy()} submit={submit} />
       </View>
     </LinkDialog>
@@ -165,6 +165,10 @@ export function MachineDialogs(props: { flow: Sponsor; linuxInstall?: LinuxDaemo
   const busy = f.task.busy;
   const close = () => f.show(null);
   const cancel = <Button testID="close-add-machine" label="取消" variant="tertiary" onPress={close} />;
+  const connectLocal = () => {
+    const current = f.panel();
+    return current?.kind === "connect-local" ? current : null;
+  };
   const linux = () => {
     const current = f.panel();
     return current?.kind === "linux" ? current : null;
@@ -193,6 +197,18 @@ export function MachineDialogs(props: { flow: Sponsor; linuxInstall?: LinuxDaemo
             <Button testID="pair-linux-machine" label="继续" compact disabled={busy()} onPress={f.canInvite ? f.inviteLinux : f.enterMachineCode} />
           </ChoiceRow>
         </LinkDialog>
+      </If>
+      <If when={connectLocal()}>
+        {(item) => (
+          <LinkDialog id="connect-local" title="连接这台电脑" height={184} close={close} footer={cancel}>
+            <View class="h-10 flex-row items-center gap-2.5">
+              <Spinner />
+              <Text class="text-sm text-description">
+                {item().stage === "starting" ? "正在连接本机守护进程…" : "正在关联到当前账号…"}
+              </Text>
+            </View>
+          </LinkDialog>
+        )}
       </If>
       <If when={f.panel()?.kind === "other-mac"}>
         <LinkDialog id="add-other-mac" title="添加另一台设备" height={208} close={close}

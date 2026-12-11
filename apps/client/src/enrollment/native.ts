@@ -51,8 +51,16 @@ export function nativeEnrollment(
   if (android && !relay.socketUrl.startsWith("wss:")) return unavailableEnrollment;
   const desktop = platform.os === "macos" || platform.os === "linux" || platform.os === "windows";
   const localUpgrade = platform.os === "macos" || platform.os === "linux";
+  const appleSync = platform.os === "macos" || platform.os === "ios"
+    ? {
+        get: (slot: string) => slot.startsWith("recovery-sync-v1:") ? secureStore.get(slot) : Promise.resolve(null),
+        set: (slot: string, value: string) => slot.startsWith("recovery-sync-v1:") ? secureStore.set(slot, value) : Promise.reject(new Error("invalid recovery sync slot")),
+        delete: (slot: string) => slot.startsWith("recovery-sync-v1:") ? secureStore.delete(slot) : Promise.resolve(),
+      }
+    : undefined;
   const adapter = desktopEnrollment({
     relay, cache: localStore, stores: { secureStore, localStore }, localUpgrade,
+    ...(appleSync && { recoverySync: appleSync }),
     ...(desktop && { clearDesktopNotifications }),
     clearArtifactCache(account) {
       try { nativeArtifactHost.clearCache(account); } catch { /* Best-effort local cache cleanup. */ }
@@ -185,9 +193,9 @@ export function nativeEnrollment(
           projectRegistration?.close();
           await terminal?.prepareSignOut();
         } }),
-        ...(iosActivity && { beforeSignOut: iosActivity.signOut }),
-        ...(stopAndroidActivity && { async beforeSignOut() {
-          await androidFcm?.signOut();
+        ...(iosActivity && { beforeSignOut: (options?: { force?: boolean }) => iosActivity.signOut(options) }),
+        ...(stopAndroidActivity && { async beforeSignOut(options?: { force?: boolean }) {
+          await androidFcm?.signOut(options);
           await stopAndroidActivity();
         } }),
         cutoff: (writer, sign) => live.verifiedRemovalCutoff(writer, sign) };

@@ -1,8 +1,9 @@
-import { ed25519Sign } from "@bosun/crypto";
+import { createDeviceHttpAuthHeader, ed25519Sign } from "@bosun/crypto";
 import {
-  buildRecoveryRotationSupport, buildRecoveryRotationSupportRequest, isAccountId, recoveryAuthV1Digest,
-  verifyRecoveryRotationSupport, verifyRecoveryRotationSupportRequest,
-  type AccountKeys, type DeviceIdentity, type DeviceList, type RecoveryRotateEntry, type RecoveryRotationSupport,
+  buildRecoveryRotationSupport, buildRecoveryRotationSupportRequest, isAccountId, parseRecoveryVaultEnvelope,
+  recoveryAuthV1Digest, verifyRecoveryRotationSupport, verifyRecoveryRotationSupportRequest,
+  type AccountKeys, type DeviceIdentity, type DeviceList, type RecoveryRotateEntry, type RecoveryRotationAbort,
+  type RecoveryRotationSupport, type RecoveryVaultEnvelope, type RecoveryVaultSummary,
 } from "@bosun/identity";
 import { b64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
 import { devicePageEnd, isHash, MAX_PAGE, readMessage, type RelayMessage } from "../net/relay-pages";
@@ -12,6 +13,7 @@ import type { FirstDeviceBinding, ProvisioningSocket } from "./first-device";
 import { readNativeAccountCookie, requestNativeAccount } from "./native-account-http";
 import { grantsEndpoint } from "./network-grant";
 import { loginMethodsClient } from "./native-login-methods";
+import type { PasskeyPlatform } from "./login-methods-port";
 
 const failed = () => new EnrollmentFailure("failed");
 // The socket closed, errored or went quiet: the relay was not reached or stopped answering.
@@ -107,8 +109,14 @@ export interface Announcement {
 
 export interface RelayBinding extends FirstDeviceBinding {
   sponsorOnline: boolean;
+  sponsorReachable: boolean;
+  pairV1: boolean;
+  vaults: readonly RecoveryVaultSummary[];
   recoveryRotation?: RecoveryRotationSession;
   announce(notice: Announcement, signal: AbortSignal): Promise<void>;
+  getVault(slot: string, signal: AbortSignal): Promise<RecoveryVaultEnvelope>;
+  putVault(envelope: RecoveryVaultEnvelope, signal: AbortSignal): Promise<void>;
+  signOut(signal?: AbortSignal): Promise<void>;
   close(): void;
 }
 
@@ -172,26 +180,37 @@ export function provisioningRelay(
     if (!response.ok) throw await httpFailure(response);
   }
 
-  async function signIn(email: string, otp: string, signal: AbortSignal): Promise<RelayBinding> {
-    const signedInAt = Date.now();
-    const response = await post("/api/auth/sign-in/email-otp", JSON.stringify({ email, otp }), signal);
-    if (!response.ok) throw await httpFailure(response);
-    const session = await readJson<{ user?: { id?: unknown } } | null>(response);
-    const userId = session?.user?.id;
-    let cookie = readNativeAccountCookie(response, "better-auth.session_token");
-    if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
+  async function bindingFromSession(
+    userId: string, initialCookie: string, signedInAt: number, signal: AbortSignal,
+  ): Promise<RelayBinding> {
+    let cookie: string | undefined = initialCookie;
     const lookup = await request(origin + "/v0/accounts", { headers: { Cookie: cookie }, signal });
     if (!lookup.ok) throw await httpFailure(lookup);
-    const existing = await readJson<{ accountId?: unknown; userId?: unknown; sponsorOnline?: unknown; recoveryRotationV1?: unknown } | null>(lookup);
+    const existing = await readJson<{
+      accountId?: unknown; userId?: unknown; sponsorOnline?: unknown; sponsorReachable?: unknown;
+      pairV1?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
+    } | null>(lookup);
     let accountId: string | null = null;
     if (existing !== null) {
       if (!isAccountId(existing.accountId) || existing.userId !== userId) throw unexpected(lookup);
       accountId = existing.accountId;
     }
+    const vaults: RecoveryVaultSummary[] = Array.isArray(existing?.vaults)
+      ? (existing.vaults as unknown[]).filter((item): item is RecoveryVaultSummary =>
+          typeof item === "object" && item !== null &&
+          typeof (item as RecoveryVaultSummary).slot === "string" &&
+          typeof (item as RecoveryVaultSummary).generation === "number" &&
+          typeof (item as RecoveryVaultSummary).updatedAt === "number")
+      : [];
+    const sponsorOnline = existing?.sponsorOnline === true;
+    const sponsorReachable = typeof existing?.sponsorReachable === "boolean" ? existing.sponsorReachable : sponsorOnline;
     return {
       userId,
       accountId,
-      sponsorOnline: existing?.sponsorOnline === true,
+      sponsorOnline,
+      sponsorReachable,
+      pairV1: existing?.pairV1 === true,
+      vaults,
       ...(accountId && existing?.recoveryRotationV1 === true && { recoveryRotation: {
         account: accountId,
         signedInAt,
@@ -211,6 +230,30 @@ export function provisioningRelay(
         if (!result.ok) throw await httpFailure(result);
         if (result.status !== 204) throw unexpected(result);
       },
+      async getVault(slot, abort) {
+        if (!cookie || !accountId) throw failed();
+        const result = await request(`${origin}/v0/accounts/vault/${encodeURIComponent(slot)}`, {
+          headers: { Cookie: cookie }, signal: abort,
+        });
+        if (!result.ok) throw await httpFailure(result);
+        const body = await readJson<{ envelope?: unknown } | null>(result);
+        if (!body?.envelope) throw unexpected(result);
+        const envelope = parseRecoveryVaultEnvelope(body.envelope);
+        if (envelope.account !== accountId || envelope.slot !== slot) throw unexpected(result);
+        return envelope;
+      },
+      async putVault(envelope, abort) {
+        if (!cookie || !accountId) throw failed();
+        const result = await request(`${origin}/v0/accounts/vault/${encodeURIComponent(envelope.slot)}`, {
+          method: "PUT",
+          body: JSON.stringify(envelope),
+          signal: abort,
+          headers: { "Content-Type": "application/json", Origin: origin, Cookie: cookie },
+        });
+        if (!result.ok) throw await httpFailure(result);
+        const body = await readJson<{ slot?: unknown; generation?: unknown } | null>(result);
+        if (body?.slot !== envelope.slot || body.generation !== envelope.generation) throw unexpected(result);
+      },
       async bind(genesis, account, abort) {
         if (!cookie) throw failed();
         const result = await post("/v0/accounts", genesis, abort, cookie);
@@ -218,8 +261,140 @@ export function provisioningRelay(
         if (!result.ok) throw await httpFailure(result);
         if ((await readJson<{ accountId?: unknown } | null>(result))?.accountId !== account) throw unexpected(result);
       },
-      close() { cookie = undefined; },
+      async signOut(abort) {
+        const activeCookie = cookie;
+        cookie = undefined;
+        if (!activeCookie) return;
+        try {
+          await request(origin + "/api/auth/sign-out", {
+            method: "POST",
+            ...(abort && { signal: abort }),
+            headers: { "Content-Type": "application/json", Origin: origin, Cookie: activeCookie },
+            body: "{}",
+          });
+        } catch { /* Best-effort session revocation; local cookie is already cleared. */ }
+      },
+      close() {
+        cookie = undefined;
+      },
     };
+  }
+
+  async function signIn(email: string, otp: string, signal: AbortSignal): Promise<RelayBinding> {
+    const signedInAt = Date.now();
+    const response = await post("/api/auth/sign-in/email-otp", JSON.stringify({ email, otp }), signal);
+    if (!response.ok) throw await httpFailure(response);
+    const session = await readJson<{ user?: { id?: unknown } } | null>(response);
+    const userId = session?.user?.id;
+    const cookie = readNativeAccountCookie(response, "better-auth.session_token");
+    if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
+    return bindingFromSession(userId, cookie, signedInAt, signal);
+  }
+
+  async function signInWithPasskey(passkeys: PasskeyPlatform, signal: AbortSignal): Promise<RelayBinding> {
+    const signedInAt = Date.now();
+    const begin = await request(origin + "/api/auth/passkey/generate-authenticate-options", {
+      method: "GET",
+      headers: { Origin: origin },
+      signal,
+    });
+    if (!begin.ok) throw await httpFailure(begin);
+    const challengeCookie = readNativeAccountCookie(begin, "better-auth.better-auth-passkey");
+    const requestOptions = await readJson<PublicKeyCredentialRequestOptionsJSON | null>(begin);
+    if (!challengeCookie || !requestOptions || typeof requestOptions.challenge !== "string" ||
+        !/^[A-Za-z0-9_-]{16,256}$/.test(requestOptions.challenge) ||
+        requestOptions.rpId !== url.hostname) throw unexpected(begin);
+    const assertion = await passkeys.get(requestOptions, signal);
+    signal.throwIfAborted();
+    const finish = await post("/api/auth/passkey/verify-authentication", JSON.stringify({ response: assertion }), signal, challengeCookie);
+    if (!finish.ok) throw await httpFailure(finish);
+    const body = await readJson<{ session?: { userId?: unknown }; user?: { id?: unknown } } | null>(finish);
+    const cookie = readNativeAccountCookie(finish, "better-auth.session_token");
+    let userId = typeof body?.user?.id === "string" ? body.user.id
+      : typeof body?.session?.userId === "string" ? body.session.userId
+      : undefined;
+    if (!cookie) throw unexpected(finish);
+    try {
+      if (!userId) {
+        const sessionResp = await request(origin + "/api/auth/get-session", { headers: { Cookie: cookie, Origin: origin }, signal });
+        if (!sessionResp.ok) throw await httpFailure(sessionResp);
+        const sessionJson = await readJson<{ user?: { id?: unknown } } | null>(sessionResp);
+        if (typeof sessionJson?.user?.id === "string") userId = sessionJson.user.id;
+      }
+      if (!userId) throw unexpected(finish);
+      return await bindingFromSession(userId, cookie, signedInAt, signal);
+    } catch (error) {
+      void request(origin + "/api/auth/sign-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: origin, Cookie: cookie },
+        body: "{}",
+      }).catch(() => {});
+      throw error;
+    }
+  }
+
+  async function abortRecoveryRotation(payload: RecoveryRotationAbort, signal: AbortSignal): Promise<"aborted" | "applied"> {
+    const response = await post("/v0/recovery/rotate/abort", JSON.stringify(payload), signal);
+    if (!response.ok) {
+      const raw = await boundedJson(response, maxErrorBody).catch(() => null) as { code?: unknown } | null;
+      const code = response.status === 404 ? "recovery_upgrade_required"
+        : typeof raw?.code === "string" ? raw.code : "recovery_unavailable";
+      throw new ProtocolError(code, "Recovery rotation abort was refused");
+    }
+    const body = await readJson<{ result?: unknown } | null>(response);
+    if (body?.result === "never_applies") return "aborted";
+    if (body?.result === "applied") return "applied";
+    throw unexpected(response);
+  }
+
+  async function listVaultsWithDevice(account: string, device: DeviceIdentity, signal: AbortSignal): Promise<RecoveryVaultSummary[]> {
+    const path = "/v0/accounts/vault";
+    const authorization = await createDeviceHttpAuthHeader({
+      account, device: device.device, sign: device.sign.seed, method: "GET", path, origin,
+      body: new Uint8Array(),
+    });
+    const response = await request(origin + path, {
+      method: "GET", signal,
+      headers: { Authorization: authorization },
+    });
+    if (response.status === 400 || response.status === 404) return [];
+    if (!response.ok) throw await httpFailure(response);
+    const body = await readJson<{ vaults?: unknown } | null>(response);
+    if (!body || !Array.isArray(body.vaults)) return [];
+    return (body.vaults as unknown[]).filter((item): item is RecoveryVaultSummary =>
+      typeof item === "object" && item !== null &&
+      typeof (item as RecoveryVaultSummary).slot === "string" &&
+      typeof (item as RecoveryVaultSummary).generation === "number" &&
+      typeof (item as RecoveryVaultSummary).updatedAt === "number");
+  }
+
+  async function putVaultWithDevice(account: string, device: DeviceIdentity, envelope: RecoveryVaultEnvelope, signal: AbortSignal): Promise<void> {
+    const path = `/v0/accounts/vault/${encodeURIComponent(envelope.slot)}`;
+    const body = JSON.stringify(envelope);
+    const authorization = await createDeviceHttpAuthHeader({
+      account, device: device.device, sign: device.sign.seed, method: "PUT", path, origin,
+      body: new TextEncoder().encode(body),
+    });
+    const response = await request(origin + path, {
+      method: "PUT", body, signal,
+      headers: { "Content-Type": "application/json", Authorization: authorization },
+    });
+    if (!response.ok) throw await httpFailure(response);
+    const reply = await readJson<{ slot?: unknown; generation?: unknown } | null>(response);
+    if (reply?.slot !== envelope.slot || reply.generation !== envelope.generation) throw unexpected(response);
+  }
+
+  async function deleteVaultWithDevice(account: string, device: DeviceIdentity, slot: string | undefined, signal: AbortSignal): Promise<void> {
+    const path = slot ? `/v0/accounts/vault/${encodeURIComponent(slot)}` : "/v0/accounts/vault";
+    const authorization = await createDeviceHttpAuthHeader({
+      account, device: device.device, sign: device.sign.seed, method: "DELETE", path, origin,
+      body: new Uint8Array(),
+    });
+    const response = await request(origin + path, {
+      method: "DELETE", signal,
+      headers: { Authorization: authorization },
+    });
+    if (!response.ok && response.status !== 404) throw await httpFailure(response);
   }
 
 
@@ -336,6 +511,7 @@ export function provisioningRelay(
           (error.code === "rejected" || error.code === "unauthorized")) throw recoveryUpgrade();
       throw error;
     }
+    let lastGrantsNext = 0;
     return {
       close,
       ...(recoveryGeneration !== undefined && { recoveryGeneration }),
@@ -364,6 +540,7 @@ export function provisioningRelay(
         }
         throw failed();
       },
+      lastGrantCursor() { return lastGrantsNext; },
       async grants() {
         let after = 0;
         let units = 0;
@@ -384,7 +561,10 @@ export function provisioningRelay(
                 (count ? next <= after : next !== after || more)) throw failed();
             return { next, more };
           });
-          if (!end.more) return entries;
+          if (!end.more) {
+            lastGrantsNext = end.next;
+            return entries;
+          }
           after = end.next;
         }
         throw failed();
@@ -451,7 +631,8 @@ export function provisioningRelay(
   }
 
   return {
-    socketUrl, sendCode, signIn, connect, health,
+    socketUrl, sendCode, signIn, signInWithPasskey, connect, health, abortRecoveryRotation,
+    listVaultsWithDevice, putVaultWithDevice, deleteVaultWithDevice,
     loginMethods: (account: string) => loginMethodsClient(socketUrl, account, rawRequest),
   };
 }
@@ -460,6 +641,7 @@ export interface EnrollmentSocket extends ProvisioningSocket {
   clearPush?(provider: "apns" | "fcm"): Promise<void>;
   readonly recoveryGeneration?: number;
   grants(): Promise<readonly unknown[]>;
+  lastGrantCursor?(): number;
   collectRecoverySupport?(list: DeviceList, now?: () => number): Promise<readonly RecoveryRotationSupport[]>;
 }
 

@@ -1,5 +1,6 @@
 import { chacha20poly1305, xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
@@ -62,4 +63,19 @@ export function chacha20poly1305Seal(
   key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array,
 ): Uint8Array {
   return chacha20poly1305(key, nonce, aad).encrypt(plaintext);
+}
+
+/** Memory-hard Argon2id KDF (RFC 9106) for zero-knowledge recovery passphrase wrapping. */
+export function argon2idKey(
+  passphrase: Uint8Array | string,
+  salt: Uint8Array,
+  opts: { m: number; t: number; p: number; dkLen?: number },
+): Promise<Uint8Array> {
+  if (salt.length < 16) throw new RangeError("Argon2id salt must be at least 16 bytes");
+  const { m, t, p, dkLen = 32 } = opts;
+  if (!Number.isSafeInteger(m) || m < 16_384 || m > 262_144) throw new RangeError("Argon2id memory cost out of bounds");
+  if (!Number.isSafeInteger(t) || t < 2 || t > 10) throw new RangeError("Argon2id time cost out of bounds");
+  if (!Number.isSafeInteger(p) || p < 1 || p > 4) throw new RangeError("Argon2id parallelism out of bounds");
+  if (!Number.isSafeInteger(dkLen) || dkLen < 16 || dkLen > 64) throw new RangeError("Argon2id output length out of bounds");
+  return argon2idAsync(passphrase, salt, { m, t, p, dkLen });
 }

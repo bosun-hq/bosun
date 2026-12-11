@@ -36,6 +36,8 @@ pub enum Credential<'a> {
     RemovalJournal(&'a str),
     RecoveryRotationJournal(&'a str),
     PendingEnrollment(&'a str),
+    /// Cross-device synced account recovery code (Apple iCloud Keychain only; strictly separate from local device keys).
+    RecoverySync(&'a str),
     /// Signed-out local-mode client keys, isolated from cloud enrollment credentials.
     LocalModeDevice(&'a str),
     WebsitePublish(&'a str),
@@ -55,6 +57,7 @@ impl Credential<'_> {
             | Self::RemovalJournal(_)
             | Self::RecoveryRotationJournal(_)
             | Self::PendingEnrollment(_) => ("dev.bosun.device-keys", "dev.bosun.dev.device-keys", "dev.bosun.staging.device-keys"),
+            Self::RecoverySync(_) => ("dev.bosun.recovery-sync", "dev.bosun.dev.recovery-sync", "dev.bosun.staging.recovery-sync"),
             Self::LocalModeDevice(_) => ("dev.bosun.local-device-keys", "dev.bosun.dev.local-device-keys", "dev.bosun.staging.local-device-keys"),
             Self::WebsitePublish(_) => ("dev.bosun.website-publish", "dev.bosun.dev.website-publish", "dev.bosun.staging.website-publish"),
             Self::Notification => ("dev.bosun.notifications", "dev.bosun.dev.notifications", "dev.bosun.staging.notifications"),
@@ -74,10 +77,16 @@ impl<'a> Credential<'a> {
             Self::RemovalJournal(key)
             | Self::RecoveryRotationJournal(key)
             | Self::PendingEnrollment(key)
+            | Self::RecoverySync(key)
             | Self::LocalModeDevice(key) | Self::WebsitePublish(key) => key,
             Self::Notification => "notification-key",
             Self::Host(key) => key,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_synchronizable(self) -> bool {
+        matches!(self, Self::RecoverySync(_))
     }
 
     fn validate(self) -> Result<(), Error> {
@@ -232,5 +241,14 @@ mod tests {
             Credential::Host("fixture").service(),
             format!("{expected}.host-only"),
         );
+        assert_eq!(
+            Credential::RecoverySync("recovery-sync-v1:fixture").service(),
+            format!("{expected}.recovery-sync"),
+        );
+        assert!(Credential::RecoverySync("recovery-sync-v1:fixture").is_synchronizable());
+        assert!(!Credential::DeviceSigning.is_synchronizable());
+        assert!(!Credential::DeviceEncryption.is_synchronizable());
+        assert!(!Credential::Notification.is_synchronizable());
+        assert!(!Credential::Host("fixture").is_synchronizable());
     }
 }

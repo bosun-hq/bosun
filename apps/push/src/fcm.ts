@@ -6,7 +6,7 @@ const MAX_DATA_BYTES = 4_096;
 
 export type FcmMessage = {
   token: string;
-  kind: "wake" | "approval" | "task" | "usage_limited" | "usage_resumed" | "usage_stopped";
+  kind: "wake" | "approval" | "task" | "usage_limited" | "usage_resumed" | "usage_stopped" | "device_join" | "account_recovery";
 } | { token: string; kind: "activity"; sealed: string };
 
 export type FcmResult = "accepted" | "invalid_token" | "unavailable" | { retryAfterSeconds: number };
@@ -125,7 +125,7 @@ export async function createFcmTransport(
       : { v: "0", kind: message.kind };
     if (Buffer.byteLength(JSON.stringify(data)) > MAX_DATA_BYTES) return "unavailable";
     const priority = message.kind === "wake" || message.kind === "activity" ? "NORMAL" : "HIGH";
-    const ttl = message.kind === "approval" || message.kind === "task" ? "60s" : "0s";
+    const ttl = message.kind === "approval" || message.kind === "task" || message.kind === "device_join" || message.kind === "account_recovery" ? "60s" : "0s";
     const android = { ttl, priority, ...(message.kind === "activity" && { collapse_key: "bosun-activity" }) };
     try {
       const at = now();

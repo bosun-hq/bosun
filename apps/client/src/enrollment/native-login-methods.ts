@@ -231,6 +231,20 @@ export function loginMethodsClient(
       await begun(await request("/email/begin", signal, signedIn(), { email }));
     },
     finishEmailChange: (email: string, otp: string, signal: AbortSignal) => update("/email/finish", { email, otp }, signal),
+    async revokeSession(signal?: AbortSignal) {
+      const active = session;
+      generation++;
+      session = undefined;
+      if (!active) return;
+      try {
+        await requestNativeAccount(send, origin + "/api/auth/sign-out", {
+          method: "POST",
+          headers: new Headers({ Origin: origin, Cookie: active, "Content-Type": "application/json" }),
+          body: "{}",
+          ...(signal && { signal }),
+        });
+      } catch { /* Best-effort server session revocation; local session is already cleared. */ }
+    },
     clearSession() { generation++; session = undefined; },
     dispose() { disposed = true; generation++; session = undefined; },
   };

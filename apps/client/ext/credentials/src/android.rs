@@ -66,6 +66,9 @@ fn key_name(credential: Credential<'_>) -> String {
 }
 
 pub(super) fn get(credential: Credential<'_>) -> Result<Option<Vec<u8>>, Error> {
+    if credential.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_bridge(true, |env, class| {
         let key = env.new_string(key_name(credential))?;
         let value = env
@@ -93,6 +96,9 @@ pub(super) fn get(credential: Credential<'_>) -> Result<Option<Vec<u8>>, Error> 
 }
 
 pub(super) fn set(credential: Credential<'_>, value: &[u8]) -> Result<(), Error> {
+    if credential.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_bridge(true, |env, class| {
         let key = env.new_string(key_name(credential))?;
         let value = env.byte_array_from_slice(value)?;
@@ -108,6 +114,9 @@ pub(super) fn set(credential: Credential<'_>, value: &[u8]) -> Result<(), Error>
 }
 
 pub(super) fn delete(credential: Credential<'_>) -> Result<(), Error> {
+    if credential.is_synchronizable() {
+        return Err(Error::Unavailable);
+    }
     with_bridge(true, |env, class| {
         let key = env.new_string(key_name(credential))?;
         env.call_static_method(

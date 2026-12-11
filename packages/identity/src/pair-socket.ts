@@ -1,6 +1,6 @@
 import { b64u, fromB64u, isRelayLoopback, ProtocolError } from "@bosun/protocol";
 import { PAIR_TTL_MS, pairRelayUrl } from "./pair-code.ts";
-import { PAIR_MAX_BYTES, PAIR_MAX_MESSAGES, PairMailbox, type Rendezvous, type RendezvousLink } from "./rendezvous.ts";
+import { PAIR_MAX_BYTES, PAIR_MAX_MESSAGES, PairMailbox, type Rendezvous, type RendezvousLink, type RendezvousOptions } from "./rendezvous.ts";
 
 export type PairRelayMessage = Record<string, unknown>;
 
@@ -61,11 +61,17 @@ export class PairSocket {
 export class WebSocketRendezvous implements Rendezvous {
   constructor(private readonly relay: string) {}
 
-  open(rv: string, signal: AbortSignal): Promise<RendezvousLink> { return this.connect("pair_open", rv, signal); }
-  join(rv: string, signal: AbortSignal): Promise<RendezvousLink> { return this.connect("pair_join", rv, signal); }
+  open(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
+    return this.connect("pair_open", rv, signal, options);
+  }
+  join(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
+    return this.connect("pair_join", rv, signal, options);
+  }
 
-  private async connect(t: "pair_open" | "pair_join", rv: string, signal: AbortSignal): Promise<RendezvousLink> {
-    const socket = new PairSocket(pairRelayUrl(this.relay), [{ v: 0, t: "hello", mode: "pair" }, { v: 0, t, rv }]);
+  private async connect(t: "pair_open" | "pair_join", rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
+    const requestedProto = options?.proto === 1 ? 1 : 0;
+    const frame = requestedProto === 1 ? { v: 0, t, rv, proto: 1 } : { v: 0, t, rv };
+    const socket = new PairSocket(pairRelayUrl(this.relay), [{ v: 0, t: "hello", mode: "pair" }, frame]);
     const expected = async (type: string, deadline: AbortSignal): Promise<PairRelayMessage> => {
       for (;;) {
         const msg = await socket.receive(deadline);
@@ -77,8 +83,11 @@ export class WebSocketRendezvous implements Rendezvous {
     try {
       let expiresAt = Date.now() + PAIR_TTL_MS;
       let linked = t === "pair_join";
-      if (linked) await expected("pair_peer", signal);
-      else {
+      let negotiated = 0;
+      if (linked) {
+        const peer = await expected("pair_peer", signal);
+        negotiated = requestedProto === 1 && peer.proto === 1 ? 1 : 0;
+      } else {
         const reply = await expected("pair_opened", signal);
         if (typeof reply.expiresAt !== "number" || !Number.isSafeInteger(reply.expiresAt)) {
           throw new ProtocolError("invalid", "rendezvous expiry is missing");
@@ -87,10 +96,12 @@ export class WebSocketRendezvous implements Rendezvous {
       }
       let sent = 0, received = 0;
       return {
+        get proto() { return negotiated; },
         expiresAt,
         waitForPeer: async (deadline) => {
           if (!linked) {
-            await expected("pair_peer", deadline);
+            const peer = await expected("pair_peer", deadline);
+            negotiated = requestedProto === 1 && peer.proto === 1 ? 1 : 0;
             linked = true;
           }
         },
@@ -116,6 +127,10 @@ export class WebSocketRendezvous implements Rendezvous {
       };
     } catch (error) {
       socket.close();
+      // Backward compatibility: older servers reject unknown `proto: 1` fields with `invalid` before burning `rv`.
+      if (requestedProto === 1 && !signal.aborted && error instanceof ProtocolError && error.code === "invalid") {
+        return this.connect(t, rv, signal, { proto: 0 });
+      }
       throw error;
     }
   }
