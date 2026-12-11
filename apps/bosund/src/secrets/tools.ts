@@ -69,17 +69,20 @@ export function isNativeSecretPrompt(value: unknown, depth = 0): boolean {
 /**
  * Words that mark a question as being about a credential. This is a heuristic, not a detector: it refuses harmless questions
  * that use one of the words (`SECRET_FALSE_POSITIVES`) and misses a credential asked for in other words (`SECRET_MISSES`).
- * Latin terms match whole words after camelCase, snake_case, kebab-case and punctuation are split; CJK terms match as
- * substrings, since CJK text has no spaces. `PIN` alone matches only in upper case.
+ * Latin terms match whole words, singular or plural, after camelCase, snake_case, kebab-case and punctuation are split; CJK
+ * terms match as substrings, since CJK text has no spaces. `PIN` alone matches only in upper case (`PIN`, `PINs`).
  */
 export const SECRET_TERMS = {
   latin: [
-    "password", "passwd", "passphrase", "passcode", "pin code", "secret", "token", "api key", "apikey", "access key",
-    "private key", "signing key", "ssh key", "client secret", "credential", "credentials", "auth code", "authorization code",
-    "bearer", "cookie", "session id", "otp", "totp", "2fa", "mfa", "verification code", "one-time code", "recovery code",
-    "seed phrase", "mnemonic",
+    "password", "passwords", "passwd", "passwds", "passphrase", "passphrases", "passcode", "passcodes", "pin code", "pin codes",
+    "secret", "secrets", "token", "tokens", "api key", "api keys", "apikey", "apikeys", "access key", "access keys",
+    "private key", "private keys", "signing key", "signing keys", "ssh key", "ssh keys", "client secret", "client secrets",
+    "credential", "credentials", "auth code", "auth codes", "authorization code", "authorization codes", "bearer", "bearers",
+    "cookie", "cookies", "session id", "session ids", "otp", "otps", "totp", "totps", "2fa", "mfa", "verification code",
+    "verification codes", "one-time code", "one-time codes", "recovery code", "recovery codes", "seed phrase", "seed phrases",
+    "mnemonic", "mnemonics",
   ],
-  upperCase: ["PIN"],
+  upperCase: ["PIN", "PINs", "PINS"],
   cjk: ["密码", "口令", "密钥", "秘钥", "令牌", "验证码", "私钥", "凭据", "凭证", "助记词", "授权码"],
 } as const;
 
@@ -91,6 +94,18 @@ export const SECRET_FALSE_POSITIVES: readonly string[] = [
   "Name the session cookie of the demo site",
   "Keep the secret santa feature?",
   "密码输入框要放在左边吗？",
+  "How many tokens should the context window hold?",
+  "Merge the two passwords screens?",
+  "Rename the API keys page?",
+  "Which access keys should the menu underline?",
+  "Drop the third-party cookies banner?",
+  "Cluster the map PINs together?",
+];
+
+/** Requests for credentials, which the heuristic refuses. */
+export const SECRET_REQUESTS: readonly string[] = [
+  "Enter your passwords",
+  "Paste your API keys",
 ];
 
 /** Credential requests the heuristic does not catch. A test asserts each one, so a change to the heuristic is seen. */
@@ -99,8 +114,6 @@ export const SECRET_MISSES: readonly string[] = [
   "Paste the value from your authenticator app",
   "Type the long random value the dashboard showed once",
   "Which words did you write down when you set up the wallet?",
-  "Enter your passwords",
-  "Paste your API keys",
   "Enter the pin",
   "那串登录用的东西是什么？",
   "把后台只显示一次的那一长串贴过来",

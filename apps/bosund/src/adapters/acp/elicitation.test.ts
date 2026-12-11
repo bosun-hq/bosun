@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { hasSecretText, isSecretForm, isSecretText, SECRET_FALSE_POSITIVES, SECRET_MISSES, SECRET_TERMS } from "../../secrets/tools.ts";
+import {
+  hasSecretText, isSecretForm, isSecretText, SECRET_FALSE_POSITIVES, SECRET_MISSES, SECRET_REQUESTS, SECRET_TERMS,
+} from "../../secrets/tools.ts";
 import { computeQuestionBind } from "../bind.ts";
 import type { QuestionAnswer, RecordBody, VerifiedAnswer } from "../types.ts";
 import {
@@ -204,18 +206,25 @@ test("every term matches in every position of a form, and refuses it", () => {
 test("Latin terms match across camel, snake and kebab case; CJK terms match without spaces", () => {
   for (const text of ["apiKey", "APIKey", "api_key", "API-KEY", "api.key", "ApiKey", "PassWord", "passWord", "sshKey", "SSHKey",
     "clientSecret", "oauth2Token", "session_id", "sessionId", "one_time_code", "2FA", "TOTP", "ＰＡＳＳＷＯＲＤ", "Your PIN?",
-    "请输入你的密码然后继续", "这是API密钥吗", "把验证码发给我"]) {
+    "请输入你的密码然后继续", "这是API密钥吗", "把验证码发给我",
+    "apiKeys", "API_KEYS", "APIKeys", "sshKeys", "sessionIds", "PassWords", "OTPs", "Your PINs?"]) {
     expect([text, isSecretText(text)]).toEqual([text, true]);
   }
   // Whole words only: a term inside another word, or a lower-case pin, is not one.
   for (const text of ["tokenizer settings", "secretary", "monkey", "opinion", "pin the version", "Pin it", "keyboard access",
-    "the private keynote", "密集的口号"]) {
+    "the private keynote", "密集的口号",
+    // A bare key is no term, so its plural is none either; nor are lower-case pins.
+    "Which arrow keys scroll the list?", "Press any key", "Drop the pins on the map", "two tokenizers"]) {
     expect([text, isSecretText(text)]).toEqual([text, false]);
   }
 });
 
 test("the heuristic refuses these harmless questions", () => {
   for (const text of SECRET_FALSE_POSITIVES) expect([text, isSecretText(text)]).toEqual([text, true]);
+});
+
+test("the heuristic refuses these requests for credentials", () => {
+  for (const text of SECRET_REQUESTS) expect([text, isSecretText(text)]).toEqual([text, true]);
 });
 
 test("the heuristic misses these requests: a change here is a change to what Bosun relays", () => {

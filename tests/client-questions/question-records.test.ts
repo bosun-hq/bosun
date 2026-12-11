@@ -2,7 +2,7 @@
 // tool call written without its input, the two notices and the consent line. Pure TypeScript, no nsh.
 import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
-import { agyStatement } from "../../apps/client/src/data/native-profiles";
+import { adoptionConfirmation, AGY_PROFILE, agyStatement, consentSheet } from "../../apps/client/src/data/native-profiles";
 import { presentNotice } from "../../apps/client/src/data/notice-codes";
 import { timelineItem } from "../../apps/client/src/data/record-view";
 import type { QuestionItem } from "../../apps/client/src/data/types";
@@ -51,6 +51,17 @@ test("the two question notices are cards with fixed copy", () => {
   expect(secret.body).not.toContain("SECRET");
 });
 
-test("the consent statement says how questions arrive", () => {
-  expect(agyStatement("mac-mini")).toContain("Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。");
+test("the consent statement says how questions arrive only for a machine that relays them", () => {
+  const line = "Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。";
+  const sheet = (relays?: boolean) => consentSheet(AGY_PROFILE, "mac-mini", { kind: "scratch" }, relays).lines;
+  const adoption = (relaysQuestions?: boolean) => adoptionConfirmation({
+    thread: "t", machine: "mac-mini", runtime: "Antigravity", recorded: false, queued: 0,
+    ...(relaysQuestions !== undefined && { relaysQuestions }),
+  }).statement;
+  // No writer publishes that it relays, so this is what every consent says today.
+  for (const lines of [agyStatement("mac-mini"), sheet(), sheet(false), adoption()]) expect(lines).not.toContain(line);
+  for (const lines of [agyStatement("mac-mini", true), sheet(true), adoption(true)]) {
+    expect(lines.slice(-2)).toEqual([line, "Antigravity 是实验性的。"]);
+    expect(lines.filter(other => other !== line)).toEqual(agyStatement("mac-mini"));
+  }
 });

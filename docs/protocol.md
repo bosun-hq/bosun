@@ -6511,9 +6511,12 @@ filesystem, command or network confinement for it.
   added only by a release that records a passing run of Bosun's own
   conformance kit for that exact version, which drives the shipping
   adapter with client-signed grants and refusals over the complete case
-  list under both advertisements and finds the same asked and unasked
-  invocations per tool name and kind (§8 of the design record). The
-  operator may set `agyQuestions: false` to relay none. For a listed
+  list under both advertisements and, for every case, finds the same set
+  of run results under both: a run's result is, for each tool name and
+  kind, how many invocations asked for permission and how many did not,
+  and the two sets are compared after three runs under each advertisement
+  and, while they differ, after up to two further rounds of three each.
+  The operator may set `agyQuestions: false` to relay none. For a listed
   version the adapter advertises `elicitation: { form: {} }` and no other
   client capability; it advertises it only when the version discovery
   read is listed, and when the version `initialize` reports is not
