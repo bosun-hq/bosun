@@ -113,7 +113,7 @@ test("a completed question with no recorded answer stays readable and non-intera
     expect(item).not.toHaveProperty("answer");
   }
   expect(timelineItem(withStatus("itm_q", "question", "completed", { questions, answer: null, delivery: "follow_up" })))
-    .toMatchObject({ state: "unanswered", note: "可在输入框回复此提问。" });
+    .toMatchObject({ state: "unanswered", note: "这不是答题卡：在输入框发送的内容会作为一条新消息发给智能体。" });
 });
 
 test("only settled T3 import records recover a stored answer by its exact question text", () => {

@@ -5,7 +5,8 @@ import { Text, token, View } from "nsh";
 import type { Question, QuestionAnswer, QuestionItem } from "../../../data/types";
 import type { Store } from "../../../store";
 import {
-  answered, others, pickOption, picks, questionPreview, questionStatus, questionWhere, submitQuestion, tab,
+  ANSWER_REFUSED, answered, declinableNotes, declineQuestion, others, pickOption, picks, questionCaption, questionPreview,
+  questionStatus, questionWhere, submitQuestion, tab,
 } from "../../cards/QuestionCard";
 import { Icon } from "../../kit";
 import { decisionGuard } from "../../decisionGuard";
@@ -65,7 +66,7 @@ export function MobileWaitingQuestion(props: {
         <View role="tablist" class="flex-row flex-wrap">
           <Each of={props.item().questions} key={(x) => x.id}>
             {(x, k) => (
-              <View ref={touch(`qtab:${id()}:${k() + 1}`)} role="tab" testID={`qtab:${id()}:${k() + 1}`} accessibilityLabel={x().header}
+              <View ref={touch(`qtab:${id()}:${k() + 1}`)} role="tab" testID={`qtab:${id()}:${k() + 1}`} accessibilityLabel={x().header || `问题 ${k() + 1}`}
                 accessibilityState={{ selected: k() === i() }} onPress={() => s.setCard(id(), { tab: k() })}
                 class="justify-center pr-2" style={{ minHeight: 44 }}>
                 <View class="h-[34px] flex-row items-center gap-1 rounded-full px-3.5"
@@ -73,7 +74,7 @@ export function MobileWaitingQuestion(props: {
                   <If when={k() !== i() && answered(s, props.item(), x())}>
                     <Icon name="check" size={13} color={token("success-fg")} />
                   </If>
-                  <Text class={`text-[15px] ${k() === i() ? "text-primary-foreground" : "text-subtitle"}`}>{x().header}</Text>
+                  <Text class={`text-[15px] ${k() === i() ? "text-primary-foreground" : "text-subtitle"}`}>{x().header || `问题 ${k() + 1}`}</Text>
                 </View>
               </View>
             )}
@@ -81,7 +82,12 @@ export function MobileWaitingQuestion(props: {
         </View>
       </If>
       <View class="gap-0.5">
-        <Text class="text-[13px] font-semibold text-description">{q().multiSelect ? `${q().header} · 可多选` : q().header}</Text>
+        <If when={props.item().declinable}>
+          <Text testID={`qorigin:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).origin}</Text>
+        </If>
+        <If when={questionCaption(q())}>
+          {(caption) => <Text class="text-[13px] font-semibold text-description">{caption()}</Text>}
+        </If>
         <Text class="text-[15px] font-semibold leading-[21px] text-title">{q().prompt}</Text>
       </View>
       <View class="gap-2">
@@ -99,6 +105,9 @@ export function MobileWaitingQuestion(props: {
               if (!q().multiSelect && value.trim()) patch.picks = { ...picks(s, id()), [q().id]: [] };
               s.setCard(id(), patch);
             }} />
+          <If when={props.item().declinable}>
+            <Text testID={`qwarning:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).other}</Text>
+          </If>
         </If>
       </View>
       <If when={preview()}>
@@ -108,9 +117,17 @@ export function MobileWaitingQuestion(props: {
           </View>
         )}
       </If>
+      <If when={s.card<boolean>(id(), "refused", false)}>
+        <Text testID={`qrefused:${id()}`} role="alert" class="text-[13px] leading-[18px] text-danger">{ANSWER_REFUSED}</Text>
+      </If>
       <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row flex-wrap gap-2">
         <If when={n() > 1 && i() > 0}>
           <CardButton testID={`qprev:${id()}`} label="上一题" variant="plain" onPress={() => s.setCard(id(), { tab: i() - 1 })} />
+        </If>
+        <If when={!props.onAnswer && props.item().declinable && s.canDeclineQuestion()}>
+          <CardButton testID={`decline:${id()}`} label="不回答" variant="plain"
+            disabled={guard.locked() || s.card<boolean>(id(), "declining", false)}
+            press={guard.press("decline", () => declineQuestion(s, props.item()))} />
         </If>
         <If when={!props.onAnswer && s.canSkipQuestion() && (n() === 1 || last())}>
           <CardButton testID={`skip:${id()}`} label="跳过" variant="plain" disabled={guard.locked()}
@@ -187,7 +204,7 @@ export function MobileQuestionCard(props: { item: () => QuestionItem; store: Sto
         {(note) => <Caption>{note()}</Caption>}
       </If>
       <If when={state() === "answered"}><Answered item={props.item} /></If>
-      <If when={state() === "skipped"}>
+      <If when={state() === "skipped" || state() === "declined"}>
         <Text class="text-[15px] leading-[21px] text-body">{props.item().note ?? "已跳过"}</Text>
       </If>
     </PhoneCard>

@@ -92,6 +92,8 @@ export interface CommandActions {
   promoteQueued(threadId: string, itemId: string): Promise<void>;
   retryQueued(threadId: string, itemId: string): Promise<void>;
   answer(threadId: string, itemId: string, answer: QuestionAnswer): Promise<void>;
+  /** Signs a decline of a waiting question that offers one (`data.declinable`). */
+  declineQuestion?(threadId: string, itemId: string): Promise<void>;
   provideSecret(threadId: string, itemId: string, value: string, delivery: SecretDelivery): Promise<void>;
   declineSecret(threadId: string, itemId: string): Promise<void>;
   canResolveChildSecret?(thread: string, item: string, expected: SecretRequestBinding): boolean;

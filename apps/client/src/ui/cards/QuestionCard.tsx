@@ -64,10 +64,43 @@ export function submitQuestion(s: Store, item: QuestionItem, submit?: (answer: Q
     answer[x.id] = { selected: other && !x.multiSelect ? [] : (picks(s, item.id)[x.id] ?? []), other };
   }
   if (submit) submit(answer);
-  else {
-    s.clearCard(item.id);
-    void s.answerQuestion(item.id, answer);
-  }
+  else sendAnswer(s, item, answer);
+}
+
+function sendAnswer(s: Store, item: QuestionItem, answer: QuestionAnswer): void {
+  const kept = { picks: picks(s, item.id), others: others(s, item.id), tab: tab(s, item.id) };
+  s.clearCard(item.id);
+  const sent = s.answerQuestion(item.id, answer);
+  // A card that may be declined stays open when its writer refuses the answer: give the picks back and say so.
+  if (!item.declinable) void sent;
+  else sent.catch((error: unknown) => {
+    if (refusedAnswer(error)) s.setCard(item.id, { ...kept, refused: true });
+  });
+}
+
+const refusedAnswer = (error: unknown) => (error as { code?: unknown } | null)?.code === "invalid_answer";
+
+/** Signs the decline of a declinable card, once while it is on its way. */
+export function declineQuestion(s: Store, item: QuestionItem): void {
+  if (s.chatSettingsOpen() || s.card<boolean>(item.id, "declining", false)) return;
+  s.setCard(item.id, { declining: true, refused: false });
+  s.declineQuestion(item.id).then((sent) => { if (!sent) s.setCard(item.id, { declining: false }); }, (error: unknown) => {
+    s.setCard(item.id, { declining: false, refused: refusedAnswer(error) });
+  });
+}
+
+/** The line above the prompt: its header and whether several options may be picked. Empty when there is neither. */
+export const questionCaption = (q: Question) => [q.header, q.multiSelect ? "可多选" : ""].filter(Boolean).join(" · ");
+
+export const ANSWER_REFUSED = "回答不符合这张提问卡的要求，没有发送给智能体。请检查后重试。";
+
+/** What a declinable card says: who is asking, and, under its own input, where an answer goes. */
+export function declinableNotes(s: Store, item: QuestionItem) {
+  const runtime = questionWhere(s, item).runtime || "智能体";
+  return {
+    origin: `${runtime} 在本轮提问`,
+    other: `回答会保存在线程记录中并发给 ${runtime}，请不要在这里输入密码或密钥。`,
+  };
 }
 
 /** The preview beside the options: the picked option's, else the recommended one's; null when no option has one. */
@@ -139,6 +172,9 @@ export function WaitingQuestion(props: {
           />
           <Kbd>{String(q().options.length + 1)}</Kbd>
         </View>
+        <If when={props.item().declinable}>
+          <Text testID={`qwarning:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).other}</Text>
+        </If>
       </If>
     </View>
   );
@@ -160,14 +196,19 @@ export function WaitingQuestion(props: {
                 <If when={k() !== i() && answered(s, props.item(), x())}>
                   <Icon name="check" size={12} color={ink.successFg} />
                 </If>
-                <Text class={`text-xs ${k() === i() ? "text-primary-foreground" : "text-subtitle"}`}>{x().header}</Text>
+                <Text class={`text-xs ${k() === i() ? "text-primary-foreground" : "text-subtitle"}`}>{x().header || `问题 ${k() + 1}`}</Text>
               </View>
             )}
           </Each>
         </View>
       </If>
       <View class="gap-0.5">
-        <Text class="text-xs font-semibold text-description">{q().multiSelect ? `${q().header} · 可多选` : q().header}</Text>
+        <If when={props.item().declinable}>
+          <Text testID={`qorigin:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).origin}</Text>
+        </If>
+        <If when={questionCaption(q())}>
+          {(caption) => <Text class="text-xs font-semibold text-description">{caption()}</Text>}
+        </If>
         <Text class="text-sm font-semibold text-title">{q().prompt}</Text>
       </View>
       <If when={preview() !== null} else={options()}>
@@ -178,6 +219,9 @@ export function WaitingQuestion(props: {
           </View>
         </View>
       </If>
+      <If when={s.card<boolean>(id(), "refused", false)}>
+        <Text testID={`qrefused:${id()}`} role="alert" class="text-xs text-danger">{ANSWER_REFUSED}</Text>
+      </If>
       <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row items-center gap-2">
         <If when={n() > 1 && i() > 0}>
           <Button testID={`qprev:${id()}`} label="上一题" variant="tertiary" onPress={() => s.setCard(id(), { tab: i() - 1 })} />
@@ -185,6 +229,11 @@ export function WaitingQuestion(props: {
         <View class="flex-1" />
         <If when={n() === 1 && !props.onAnswer}>
           <Text class="text-xs text-description">数字键选择 · ↵ 提交</Text>
+        </If>
+        <If when={!props.onAnswer && props.item().declinable && s.canDeclineQuestion()}>
+          <Button testID={`decline:${id()}`} label="不回答" variant="tertiary"
+            disabled={guard.locked() || s.card<boolean>(id(), "declining", false)}
+            press={guard.press("decline", () => declineQuestion(s, props.item()))} />
         </If>
         <If when={!props.onAnswer && s.canSkipQuestion() && (n() === 1 || last())}>
           <Button testID={`skip:${id()}`} label="跳过" variant="tertiary" disabled={guard.locked()}
@@ -238,7 +287,7 @@ export function questionStatus(store: Store, item: QuestionItem) {
   // A record that lists no options and no free-text answer is just the question: answered in the composer.
   const textOnly = state === "waiting" && !historical && item.questions.every(q => !q.options.length && !q.allowOther);
   const label = historical ? "历史提问" : textOnly ? "等你回复" : state === "answered" ? "已回答"
-    : state === "unanswered" ? "未记录回答" : state === "skipped" ? "已跳过" : "等你选择";
+    : state === "unanswered" ? "未记录回答" : state === "skipped" ? "已跳过" : state === "declined" ? "不回答" : "等你选择";
   const n = item.questions.length;
   /** The badge: "2 / 3" while several questions wait, else the label. */
   const badge: { text: string; tone: Tone } = historical ? { text: label, tone: "muted" }
@@ -298,7 +347,7 @@ export function QuestionCard(props: { item: () => QuestionItem; store: Store }) 
       <If when={state() === "answered"}>
         <Answered item={props.item} store={props.store} />
       </If>
-      <If when={state() === "skipped"}>
+      <If when={state() === "skipped" || state() === "declined"}>
         <Text class="text-[13px] leading-5 text-body">{props.item().note ?? "已跳过"}</Text>
       </If>
     </TaskCard>

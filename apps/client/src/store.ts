@@ -4257,6 +4257,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           await source.commandActions.answer(id, itemId, payload);
         } else await source.answerQuestion?.(id, itemId, answer);
       }, (i) => i.kind === "question" && i.state === "waiting", questionReadOnly),
+    /** Whether 不回答 can be sent: a decline is a signed command, so only a source with command actions has it. */
+    canDeclineQuestion: () => !!source.commandActions?.declineQuestion,
+    /** False when nothing was signed: the thread is not ready, or the card no longer offers a decline. */
+    declineQuestion: async (itemId: string) => {
+      let sent = false;
+      await withCard(itemId, async (id) => { sent = true; await source.commandActions?.declineQuestion?.(id, itemId); },
+        (i) => i.kind === "question" && i.state === "waiting" && !!i.declinable, questionReadOnly);
+      return sent;
+    },
     reviewPlan: async (itemId: string, decision: { start: true; mode: Mode } | { start: false; feedback: string },
       expectedBinding?: { request: string; bind: string }) => {
       let sent = false;

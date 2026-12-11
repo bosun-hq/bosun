@@ -81,6 +81,9 @@ const table = new Map<string, Entry>([
   ["dependency_failed", card("warning", "前置任务失败", "这个任务不会开始。")],
   ["task_result_delivered", hidden],
   ["peer_message", line("收到协作子任务消息")],
+  // §10.5, Questions: neither carries any of the question.
+  ["agy_question_unavailable", card("warning", "Antigravity 的提问无法在 Bosun 中显示", "已取消这次提问，没有替你回答任何内容。")],
+  ["agy_secret_unsupported", card("warning", "Antigravity 的提问可能涉及密钥，未转发", "这条提问的文字看起来与密码、令牌或密钥有关（按关键词判断，可能误判），Bosun 没有把它显示成提问卡，也没有替你回答。如需提供凭据，请在 Antigravity 自己的设置里配置，不要在消息里发送。")],
   // The runtime asked for something Bosun will not do for it.
   ["native_secret_unsupported", card("warning", "已拒绝直接索要机密", "请让智能体改用 request_secret 工具。")],
   ["mcp_elicitation_unsupported", card("warning", "已取消一个 MCP 输入请求", "Bosun 无法显示它。")],
@@ -120,7 +123,8 @@ export const RAW_TEXT_CODES: ReadonlySet<string> = new Set(["configWarning", "de
 export const RAW_TEXT_PREFIXES: readonly string[] = ["t3_"];
 
 /** Codes the protocol documents but no daemon writes today (they keep their copy for a writer that does). */
-export const DOCUMENTED_ONLY_CODES: ReadonlySet<string> = new Set(["context_recovered", "runtime_updated", "hash_chain_break"]);
+export const DOCUMENTED_ONLY_CODES: ReadonlySet<string> = new Set(["context_recovered", "runtime_updated", "hash_chain_break",
+  "agy_question_unavailable", "agy_secret_unsupported"]);
 
 export const knownNoticeCodes = (): string[] => [...table.keys()];
 export const isKnownNoticeCode = (code: string) => table.has(code);
