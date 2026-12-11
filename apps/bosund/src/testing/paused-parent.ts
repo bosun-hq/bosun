@@ -11,6 +11,7 @@ import { commandDigest, reassignAction, retryActionDigest, type CommandEnvelope,
   type ReassignDestination, type ResultReason } from "@bosun/protocol";
 import { SqliteEventLog } from "../eventlog.ts";
 import { presentFences } from "../local-fences.ts";
+import { TaskRefGrants } from "../refs/task-grants.ts";
 import { DaemonStore } from "../store.ts";
 import type { CarryRead, CarryRecord } from "../subtasks/carry.ts";
 import { type ParentAttempt, type SealedSpawn, type Spawn, Subtasks, SubtaskJournal, type UserRetryHost } from "../subtasks/index.ts";
@@ -46,6 +47,9 @@ export function pausedParent(options: PausedParentOptions = {}) {
   const sealed: SealedSpawn[] = [];
   const cancelled: string[] = [];
   const abandoned: string[] = [];
+  // The sealed outbox and the relay-receipt mark the daemon keeps, which the local fence reads.
+  new TaskRefGrants(store);
+  const grants = () => new TaskRefGrants(store);
   const env = {
     parentMode: "full_access" as string | undefined,
     child: false,
@@ -87,10 +91,14 @@ export function pausedParent(options: PausedParentOptions = {}) {
     activeClient: (device: string) => device === client.device || device === second.device,
     projectDirectory: () => "/fixture", supportedRuntime: () => true };
   const coordinator = () => new Subtasks(machine.device, new SubtaskJournal(store.log.db), () => clock.at, policy, {
-    stage: (spawn, id) => { staged.push({ spawn: structuredClone(spawn), id }); },
+    stage: (spawn, id) => {
+      staged.push({ spawn: structuredClone(spawn), id });
+      store.log.db.query("INSERT OR IGNORE INTO ref_task_outbox (id, task, attempt, envelope, not_after) VALUES (?, ?, ?, '{}', ?)")
+        .run(id, spawn.task, spawn.attempt, spawn.notAfter);
+    },
     cancel: row => { cancelled.push(row.attempt); },
     abandon: row => { abandoned.push(row.attempt); },
-    received: () => {},
+    received: row => { grants().markQueued(row.spawnCommand); },
     revalidate: () => true,
     retry: host,
   }, { account: keys.account, deletionFenced: thread => env.fenced(thread), revokedSeq: device => revoked.get(device),
@@ -205,7 +213,7 @@ export function pausedParent(options: PausedParentOptions = {}) {
     rmSync(dir, { recursive: true, force: true });
   };
 
-  return { dir, store, p, coordinator, keys, list, client, second, machine, target, third, clock, revoked, staged, sealed,
+  return { dir, store, grants, p, coordinator, keys, list, client, second, machine, target, third, clock, revoked, staged, sealed,
     cancelled, abandoned, env, targets, from, spawn, running, paused, limit, command, reassign, reassignBody, actionFor,
     to: second_, giveUp, revoke, history, boundaryOf, state, effects, drain, cleanup };
 }
