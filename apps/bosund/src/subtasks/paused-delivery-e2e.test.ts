@@ -194,6 +194,8 @@ test("a cancel of an attempt whose lost turn history confirms still completes", 
   await until(() => notice() !== null, 8000, "notice from history");
   expect(await t.fx.client.call({ op: "task_cancel", thread: t.thread, task: t.task, attempt: replacement(), origin: "user" }))
     .toMatchObject({ outcome: "accepted" });
+  // The reboot is proof only after the cancel is recorded on the child's machine: before that the attempt just ends.
+  await until(() => target()?.cancellingAt !== undefined, 5000, "cancel recorded");
   t.child.boot = "boot-2";
   await until(() => { t.clock.period(); return row()?.state === "cancelled"; }, 10_000, "cancel settled");
 });
@@ -250,5 +252,25 @@ test("after a restart, a claim that never reached a process ends not started and
   expect(notice()).toBeNull();
   expect(submissions()[0]).toMatchObject({ delivery: "refused" });
   expect(submissions()[0]!.closed_at).not.toBeNull();
+  expect(carriedStarts()).toHaveLength(1);
+});
+
+test("a carried turn the runtime refuses for sign-in ends not started, and nothing says the context arrived", async () => {
+  await carried({ parentStart: input => {
+    if (!input.submission || input.message.text !== "hit limit") return;
+    // What an adapter answers when the prompt was written and the runtime rejected it before running it.
+    const gate = transportGate(input, process.pid);
+    return { ok: false, code: gate ?? "runtime_error", delivery: "refused",
+      failure: { class: "runtime_unavailable", retryable: false, message: "Antigravity requires sign-in" } };
+  } });
+  await until(() => row()?.state === "not_started", 10_000, "refused");
+  expect(row()!.outcome).toMatchObject({ state: "not_started", reason: "runtime_unavailable" });
+  expect(notice()).toBeNull();
+  expect(incoming()!.accepted).toBe(false);
+  expect(submissions()).toMatchObject([{ delivery: "refused" }]);
+  expect(submissions()[0]!.closed_at).not.toBeNull();
+  // The ordinary failed-start successor carries nothing.
+  await until(() => t.parent.bosund.subtasks.parent(t.task)!.attempt !== replacement(), 10_000, "successor");
+  expect(t.parent.bosund.subtasks.parent(t.task)!.carriedFirstTurn).toBeUndefined();
   expect(carriedStarts()).toHaveLength(1);
 });

@@ -314,18 +314,52 @@ test("managed ACP: refused when nothing is written; unknown when it is written a
   }
 });
 
-// For this runtime an RPC error that answers the prompt follows submission, so the adapter counts it as the receipt,
-// whatever the error says (agy/adapter.test.ts "errors answering the prompt follow submission").
-test("managed ACP: an error answering the prompt is its receipt, and a receipt wins over a lost process", async () => {
+const chunkStep = { method: "session/update", params: { sessionId: "$S",
+  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } } } };
+const rejected = (code: number, message: string) => script({ steps: [{ end: { error: { code, message } } }] });
+
+test("managed ACP: refused when the answer proves the turn was rejected before execution", async () => {
+  for (const [code, message] of [[-32000, "Authentication required"], [-32700, "Parse error"], [-32600, "Invalid request"],
+    [-32601, "Method not found"], [-32602, "Invalid params"], [-32002, "Resource not found"]] as const) {
+    const t = await agy();
+    const result = await t.adapter.startRun(first(rejected(code, message)).input);
+    expect([code, result.delivery, result.ok]).toEqual([code, "refused", false]);
+    // No record of the turn: nothing can say the context arrived.
+    expect(t.records.filter(record => record.kind === "user_message" || record.kind === "run")).toEqual([]);
+    await t.adapter.close();
+  }
   const auth = await agy();
-  expect((await auth.adapter.startRun(first("auth").input)).delivery).toBe("accepted");
-  expect(auth.accepted()).toHaveLength(1);
-  const lost = await agy();
-  const result = await lost.adapter.startRun(first(script({ steps: [
-    { method: "session/update", params: { sessionId: "$S",
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } } } },
-    { sleep: 100 }, { exit: 3 },
-  ] })).input);
-  expect(result.delivery).toBe("accepted");
-  expect(lost.accepted()).toHaveLength(1);
+  expect(await auth.adapter.startRun(first("auth").input)).toMatchObject({ ok: false, delivery: "refused",
+    failure: { class: "runtime_unavailable", message: "Antigravity requires sign-in" } });
+  expect(auth.accepted()).toEqual([]);
+});
+
+// Any other error answering the prompt follows submission, so it is this runtime's receipt (agy/adapter.test.ts).
+test("managed ACP: an error that proves nothing is a receipt, and a receipt wins over a later rejection or exit", async () => {
+  const internal = await agy();
+  expect((await internal.adapter.startRun(first(rejected(-32603, "Internal error")).input)).delivery).toBe("accepted");
+  expect(internal.accepted()).toHaveLength(1);
+  for (const steps of [
+    [chunkStep, { end: { error: { code: -32000, message: "Authentication required" } } }],
+    [chunkStep, { sleep: 100 }, { exit: 3 }],
+  ]) {
+    const t = await agy();
+    const result = await t.adapter.startRun(first(script({ steps })).input);
+    expect(result.delivery).toBe("accepted");
+    expect(t.accepted()).toHaveLength(1);
+    await t.adapter.close();
+  }
+});
+
+// The rule is the carried first turn's alone: a start with no stop proof keeps the adapter's ordinary behaviour.
+test("managed ACP: an ordinary send answered with a sign-in error still records its message", async () => {
+  for (const extra of [{ requireNativeReceipt: false }, { requireNativeReceipt: true }]) {
+    const t = await agy();
+    const { submission: _proof, ...ordinary } = first("auth", extra).input;
+    const result = await t.adapter.startRun(ordinary);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(await result.done).toMatchObject({ status: "failed" });
+    expect(t.accepted()).toHaveLength(1);
+    await t.adapter.close();
+  }
 });
