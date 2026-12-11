@@ -10,13 +10,15 @@ import type { DaemonStore } from "../store.ts";
 import type { AdapterFactory } from "../thread.ts";
 import { setThreadForkEnabled, THREAD_FORK_ENABLED } from "../thread-fork-switch.ts";
 import { fixture, until, type Fixture } from "./e2e.ts";
+import type { DiscoveryInventory } from "../inventory/discovery.ts";
+import { RUNTIME_ROWS } from "./profile-harness.ts";
 
 /**
- * What the runtime does with a submission. `accept` delivers it; `silent` accepts it without writing anything (a daemon
- * killed before the receipt); `refuse` and `unknown` fail the start with that delivery; `lost` is a transport loss that
- * still reports a started run.
+ * What the runtime does with a submission. `accept` delivers it; `silent` takes it and never answers (the daemon is then
+ * killed); `record` writes the delivered message but never answers; `refuse` and `unknown` fail the start with that
+ * delivery; `lost` is a transport loss that still reports a started run.
  */
-export type Delivery = "accept" | "silent" | "refuse" | "unknown" | "lost";
+export type Delivery = "accept" | "silent" | "record" | "refuse" | "unknown" | "lost";
 
 export class ForkNative {
   readonly starts: { thread: string; input: StartRunInput; session: string }[] = [];
@@ -28,6 +30,21 @@ export class ForkNative {
   cap: "approval_required" | "auto_edit" | "full_access" = "full_access";
   /** Off to stand in for a runtime whose receipt is only the recorded message. */
   acknowledges = true;
+  private readonly hung: (() => void)[] = [];
+
+  /** End every submission that was left unanswered. A daemon cannot stop while one is in flight. */
+  release(): void {
+    for (const answer of this.hung.splice(0)) answer();
+  }
+
+  /** Leave them unanswered for good, as a killed daemon's runtime calls are. */
+  abandon(): void {
+    this.hung.length = 0;
+  }
+
+  hang(): Promise<StartRunResult> {
+    return new Promise(resolve => this.hung.push(() => resolve({ ok: false, code: "closed", delivery: "unknown" })));
+  }
 
   readonly open: AdapterFactory = Object.assign(async (info: { thread: string; runtime: string }, config: AdapterConfig) => {
     this.opens.push({ thread: info.thread, config });
@@ -42,18 +59,23 @@ export class ForkNative {
         config.sink.nativeThread?.(session);
         this.nativeThreadId = session;
         if (delivery === "unknown") return { ok: false, code: "runtime_error", failure: failure("transport_error"), delivery: "unknown" };
-        if (delivery === "silent") return new Promise<StartRunResult>(() => {});
+        if (delivery === "silent") return native.hang();
         if (delivery === "lost") {
           return { ok: true, delivery: "unknown", done: Promise.resolve({ run: input.run, status: "failed" as const }) };
         }
         const result = await super.startRun(input);
+        if (delivery === "record") {
+          if (result.ok) await result.done;
+          return native.hang();
+        }
         if (native.acknowledges) config.sink.nativeMessageAccepted?.(input.run, input.message.item);
         return result;
       }
     }
     const adapter = new Scripted({ ...config, resume: session });
     Object.defineProperty(adapter, "runtime", { value: info.runtime });
-    return Object.assign(adapter, {
+    // DSH and the Antigravity CLI have no read-only confirmation.
+    return info.runtime === "dsh" ? adapter : Object.assign(adapter, {
       confirmsMessage: async (item: string) => {
         this.confirmations.push({ item, session: config.resume });
         if (this.confirms === "error") throw new Error("scripted confirmation failure");
@@ -72,6 +94,8 @@ export interface ForkFixture {
   daemon: Daemon;
   /** Stop the daemon and start another on the same store and relay. */
   restart(options?: Options): Promise<Daemon>;
+  /** Kill the daemon, so that nothing more reaches its store, and start another. */
+  crash(): Promise<Daemon>;
   /** Send `text` and wait for the turn to end. Returns the item ids of the message and the reply, and the run. */
   turn(thread: string, text: string): Promise<{ message: string; reply: string; run: string }>;
   /** A `thread_fork` command body for a new destination. */
@@ -83,7 +107,12 @@ export async function forkFixture(options: Options = {}): Promise<ForkFixture> {
   setThreadForkEnabled(true);
   const fx = await fixture({ signedRelay: true });
   const native = new ForkNative();
-  const start = (extra: Options = {}) => fx.bosund({ openAdapter: native.open, ...options, ...extra });
+  const discovery: DiscoveryInventory = {
+    refreshRuntimes: async () => RUNTIME_ROWS, inventory: () => RUNTIME_ROWS, rateLimits: () => [],
+    quotaSink: () => () => {}, accountFor: () => "test-account",
+  };
+  const start = (extra: Options = {}) =>
+    fx.bosund({ openAdapter: native.open, discovery: { name: "Fixture", inventory: discovery }, ...options, ...extra });
   let daemon = await start();
   const self: ForkFixture = {
     fx, native,
@@ -94,6 +123,19 @@ export async function forkFixture(options: Options = {}): Promise<ForkFixture> {
       fx.client.disconnect();
       await fx.client.connect();
       daemon = await start(extra);
+      return daemon;
+    },
+    async crash() {
+      // Nothing the old daemon does after this reaches the store or the relay: that is the kill.
+      const killed = daemon.bosund as unknown as { stopping: boolean; relay?: { stop(): void }; stop(): Promise<void> };
+      killed.stopping = true;
+      daemon.store.close();
+      killed.relay?.stop();
+      killed.stop = async () => {};
+      native.abandon();
+      fx.client.disconnect();
+      await fx.client.connect();
+      daemon = await start();
       return daemon;
     },
     async turn(thread, text) {
@@ -110,6 +152,7 @@ export async function forkFixture(options: Options = {}): Promise<ForkFixture> {
         mode: "approval_required", ...extra };
     },
     async cleanup() {
+      native.release();
       await fx.cleanup();
       setThreadForkEnabled(THREAD_FORK_ENABLED);
     },

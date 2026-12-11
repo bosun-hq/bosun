@@ -75,7 +75,7 @@ import {
 } from "@bosun/protocol";
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody, type ThreadForkCommand } from "./commands.ts";
 import {
-  type ForkIntent, forkIntent, forkRoute, forkSeedContent, openForkState, type PreparedFork, resolveForkCut, runtimeEpochOf,
+  type ForkIntent, forkIntent, type ForkSeedContent, forkRoute, forkSeedContent, openForkState, type PreparedFork, resolveForkCut, runtimeEpochOf,
   sameForkIntent, sameForkRoute, sealForkState, threadForkedNotice,
 } from "./thread-fork.ts";
 import { threadForkEnabled } from "./thread-fork-switch.ts";
@@ -5656,6 +5656,7 @@ export class Bosund {
     });
     const rt = new ThreadRuntime(info, writer, {
       store: this.opts.store,
+      openForkSeed: sealed => openForkState<ForkSeedContent>(identity.machine, info.thread, sealed),
       profiles: this.profileMachine,
       agyUnavailable: () => this.agyUnavailable(),
       importContext: () => {

@@ -1,6 +1,6 @@
 import type { CheckoutBinding, CheckoutProgress } from "./prs/checkout.ts";
 import type { PreviewScope } from "./github-preview/service.ts";
-import type { HandoffWorkspace } from "./handoff-workspace.ts";
+import type { HandoffWorkspace, HandoffWorkspaceMatch } from "./handoff-workspace.ts";
 import type { PermissionMode, PermissionResult } from "@bosun/protocol";
 import type { SessionBillingBinding } from "./billing/dispatch.ts";
 import type { SessionFailure } from "./adapters/types.ts";
@@ -83,6 +83,8 @@ export interface RuntimeHandoff {
   imported?: true;
   /** Native injection may have reached this session. Never repeat it without definitive evidence. */
   attempted?: string;
+  /** What to commit when a fork seed's receipt, proven later, also settles this switch. */
+  seedReceipt?: { position: WriterPosition; workspace: HandoffWorkspaceMatch };
 }
 
 export interface SessionReplacement {
@@ -349,6 +351,8 @@ export class DaemonStore {
   /** Sync the WAL before any relay operation that depends on this transaction. */
   durable<T>(fn: () => T): T {
     const db = this.log.db;
+    // Inside a transaction the outermost owner's commit decides durability; SQLite refuses to change it here.
+    if (db.inTransaction) return this.atomic(fn);
     const previous = db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()!.synchronous;
     const fullfsync = db.query<{ fullfsync: number }, []>("PRAGMA fullfsync").get()!.fullfsync;
     db.run("PRAGMA synchronous = FULL");
@@ -369,17 +373,20 @@ export class DaemonStore {
 
   deletionBusy(thread: string, historical = false): boolean {
     const db = this.log.db;
+    // Deletion settles a fork's unprovable seed, so neither that attempt's message nor its session marks hold it back.
+    const seed = this.forkSeed(thread);
+    const uncertainSeed = seed?.state === "uncertain";
     const projected = !historical && db.query(`
-      SELECT 1 FROM items WHERE thread = ? AND (
+      SELECT 1 FROM items WHERE thread = ? AND item IS NOT ? AND (
         (kind IN ('run', 'user_message', 'approval_request', 'question', 'plan_review', 'secret_request')
           AND status IN ('pending', 'running', 'waiting')) OR
         (kind = 'user_message' AND json_extract(body, '$.data.dispatch.state') IN ('dispatching', 'unknown'))
       ) LIMIT 1
-    `).get(thread);
+    `).get(thread, uncertainSeed ? seed.item : null);
     const scratch = this.scratchRemoval(thread);
     return !!(projected || scratch && scratch.phase !== "removed" ||
-      this.preparedThread(thread) || this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
-      db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
+      this.preparedThread(thread) || !uncertainSeed && this.runtimeHandoff(thread) || this.sessionReplacement(thread) ||
+      !uncertainSeed && db.query("SELECT 1 FROM native_sessions WHERE thread = ? AND json_extract(binding, '$.handoffUncertain') = 1 LIMIT 1").get(thread) ||
       db.query("SELECT 1 FROM command_progress WHERE thread = ? AND json_extract(progress, '$.kind') IN ('handoff','pr_checkout','scratch_remove') LIMIT 1").get(thread));
   }
 

@@ -381,7 +381,8 @@ export function sessionContext(
     if (fits(context)) return context;
   }
   const selected = selectLines(lines, chosen => fits(wrap(chosen)));
-  if (selected.length || (handoff && fits(wrap([])))) return wrap(selected);
+  // Behind a fork's seed the switch context is shortened to what fits, but never dropped.
+  if (selected.length || (handoff && (reserved !== "" || fits(wrap([]))))) return wrap(selected);
 }
 
 /**
