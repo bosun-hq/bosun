@@ -8,6 +8,7 @@ import { TASK_CANCEL, TASK_REOPEN, parseTaskCommandReply } from "../data/subtask
 import { TASK_RETRY, TASK_RETRY_REJECTIONS } from "../data/subtask-retry";
 import { CONTINUE_IMPORT } from "./import-continuation";
 import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
+import { readProjectWorkspaces, type ProjectWorkspaces } from "@bosun/protocol";
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -52,7 +53,7 @@ export function resultCommandId({ from, to, id }: Pick<CommandEnvelope, "from" |
   return `res_${base32(hash).slice(0, 26)}`;
 }
 
-type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number };
+type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number; projectWorkspaces?: ProjectWorkspaces };
 
 export type CommandResult = ResultDetails & (
   | { outcome: "accepted"; disposition: "queued" | "dispatched" | "applied" }
@@ -151,6 +152,11 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
     throw new ProtocolError("invalid", "Invalid scratch disposition");
   }
   if (op === "scratch_list" && outcome === "accepted") result.scratchDirectories = parseScratchDirectories(body.scratchDirectories);
+  if (op === "project_workspaces" && outcome === "accepted") {
+    const listing = readProjectWorkspaces(body.projectWorkspaces);
+    if (!listing || disposition !== "applied") throw new ProtocolError("invalid", "Invalid workspace listing");
+    result.projectWorkspaces = listing;
+  }
   if (expectsMcpAuth) {
     const mcpAuth = parseMcpAuthResult(body.mcpAuth);
     if (!mcpAuth) throw new ProtocolError("invalid", "Invalid MCP authorization result");

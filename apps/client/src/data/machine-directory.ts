@@ -11,7 +11,7 @@ import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
 type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" |
-  "machineSettings" | "worktreeWorkspace" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
+  "machineSettings" | "worktreeWorkspace" | "workspaceAttach" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
@@ -195,6 +195,7 @@ export class MachineDirectory implements ProjectSource {
       ...(runtimeBilling && { runtimeBilling }),
       ...(terminalMode !== "disabled" && isTerminalHandle(terminalInstance) && { terminalInstance }),
       ...(inventory.worktreeWorkspace === true && { worktreeWorkspace: true as const }),
+      ...(inventory.worktreeWorkspace === true && inventory.workspaceAttach === true && { workspaceAttach: true as const }),
       ...(workspaceCleanup && { workspaceCleanup }),
       ...(nativeImport && { nativeImport }),
       ...(machineSettings && { machineSettings }),
@@ -342,6 +343,7 @@ export class MachineDirectory implements ProjectSource {
         ...(this.awaitingTerminalInventory.has(id) ? { terminalInventoryPending: true as const }
           : summary?.terminalInstance && { terminalInstance: summary.terminalInstance }),
         ...(summary?.worktreeWorkspace && { worktreeWorkspace: true as const }),
+        ...(summary?.workspaceAttach && { workspaceAttach: true as const }),
         ...(summary?.workspaceCleanup && { workspaceCleanup: summary.workspaceCleanup }),
         ...(summary?.permissionCaps && { permissionCaps: summary.permissionCaps }),
         ...(summary?.nativeImport && { nativeImport: summary.nativeImport }),

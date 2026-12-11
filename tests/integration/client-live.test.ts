@@ -1223,7 +1223,8 @@ test.each(["registered project", "scratch"] as const)(
   const f = await fixture({ signedRelay: true, pageSize: 1 });
   const reader = f.client.keys;
   const list = f.client.list;
-  const target: NewThread = { machineId: f.peer.device, projectId: scratch ? null : f.project.id, runtime: "codex" };
+  const target: NewThread = scratch ? { machineId: f.peer.device, projectId: null, runtime: "codex" }
+    : { machineId: f.peer.device, projectId: f.project.id, runtime: "codex" };
   const text = "private first message after offline creation";
   const secure = new Map([
     ["device-signing-key", b64u(reader.sign.seed)], ["device-encryption-key", b64u(reader.box.secretKey)],

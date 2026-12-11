@@ -927,10 +927,11 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const bodies = ordered(rows);
     const summary = this.summarize(header, rows, bodies);
     if (records.size) {
-      const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, usagePause, writerSettings, resultAt } = summary;
+      const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, attachment, usagePause, writerSettings, resultAt } = summary;
       // The full offline list can be read from encrypted headers without loading timelines.
       header = { ...header, header: { ...object(header.header), cachedIndex: {
-        title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }), ...(resultAt && { resultAt }),
+        title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }), ...(attachment && { attachment }),
+        ...(resultAt && { resultAt }),
         ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2,
         activityLastRun: this.terminalRun(header, rows, bodies),
         status: { badge, waiting, subtasks, ...(usagePause && { usagePause }) },

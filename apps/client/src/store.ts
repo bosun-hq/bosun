@@ -33,7 +33,9 @@ import type { ApprovalOptions, NewThread, PlanApprovalMode, ProjectThreadResult,
 import { CommandNotSubmittedError, CommandOutcomeError } from "./commands/client";
 import { composerSendNotice } from "./commands/send-errors";
 import type { ApprovalScope } from "./data/permissions";
-import { initialChatSettings, manageChatSettings, type ChatSettingsRepository, type SavedModelChoices } from "./data/chatSettings";
+import { initialChatSettings, manageChatSettings, type ChatSettingsRepository, type SavedModelChoices, type UnavailableContinuations } from "./data/chatSettings";
+import { rememberBase, type RememberedBases } from "./data/attach-workspace";
+import { createProjectListings, type ProjectListings } from "./ui/projectListings";
 import { createComposerDrafts } from "./data/composer-drafts";
 import type { AnswerPrepared, MessagePrepared } from "./data/composer-draft-journal";
 import { createSplit } from "./data/split";
@@ -316,6 +318,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const preferences = directory?.preferences ?? createPreferences(repository);
   const modelChoices = directory?.modelChoices ?? createModelChoices(repository);
   const workspaceChoices = directory?.workspaceChoices ?? createWorkspaceChoices(repository);
+  const projectListings = directory?.projectListings ?? createProjectListings(() => source.commandActions);
+  const baseChoices = directory?.baseChoices ?? createBaseChoices(repository);
+  const unavailableContinuations = directory?.unavailableContinuations ?? createContinueUnavailable(repository);
+  const newThreadRequest = directory?.newThreadRequest ?? signal<{ machineId: string; projectId: string; attach: boolean } | null>(null);
   const connection = signal<ConnectionState>(source.connection());
   const metadataRecovery = signal<ReadonlySet<ThreadId>>(new Set());
   const machines = directory?.machines ?? signal<Machine[]>([]);
@@ -2171,7 +2177,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const result = await source.continueImportedThread(id, method);
       if (!result.ok) {
         continueErrors.update((errors) => ({ ...errors, [id]: { method, reason: result.reason, definitive: true } }));
+        // §11.5: unavailable from the context handoff too is a lasting state for this history on this device.
+        const machine = thread.imported.data.machine;
+        if (method === "context" && result.reason === "session-unavailable" && machine) unavailableContinuations.set(id, machine);
       } else {
+        unavailableContinuations.clear(id);
         continueErrors.update(({ [id]: _, ...others }) => others);
         if (view() === "thread" && selectedId() === id) await open(result.threadId);
       }
@@ -3764,6 +3774,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     preferences,
     modelChoices,
     workspaceChoices,
+    projectListings,
+    baseChoices,
     /** Which unarchived threads work in each directory (data/workspace-sharing), once per thread list. */
     workspaceSharing,
     replyCompletion,
@@ -3833,6 +3845,20 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     questionReadOnly,
     resumeBinding,
     continueImported,
+    /** The imported history this device could not continue by either method (§11.5). */
+    continueUnavailable: () => unavailableContinuations.get(selectedId() ?? ""),
+    unavailableContinuations,
+    /** 新建线程 for a given project (a missing worktree, history that cannot continue): the new-thread page picks it. */
+    startThreadIn(machineId: string, projectId: string, attach = false) {
+      newThreadRequest.set({ machineId, projectId, attach });
+      view.set("new");
+    },
+    newThreadRequest,
+    /** 重试: a fresh attempt, native where the header binds a session. The state clears when one is accepted. */
+    retryContinue: () => {
+      const binding = resumeBinding();
+      return continueImported(binding && !("reason" in binding) ? "native" : "context");
+    },
     continueBusy: () => continuing().has(selectedId() ?? ""),
     continueError: () => continueErrors()[selectedId() ?? ""],
     lowLimit,
@@ -4086,6 +4112,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       return reason ? composerSendNotice(new ProtocolError(reason, "Message refused"), false) ?? "机器拒绝了这条消息。" : null;
     },
     unresolvedDraftChips: (receipt: string) => activeDraft()?.chips(receipt) ?? [],
+    /** §3.3: the open attached thread's writer last refused because it cannot reach the worktree; sending again may work. */
+    unreachableWorktree: (thread: string) => thread === selectedId() && summary()?.attachment?.state === "attached" &&
+      (activeDraft()?.recoveryIds() ?? []).some(receipt => ["unavailable", "not_readable"].includes(activeDraft()!.refusal(receipt) ?? "")),
     canRetryUnresolvedDraft: (receipt: string) => !!source.retryComposerSend && !!activeDraft()?.canRetry(receipt) &&
       (!readOnly() || (!!activeDraft()?.nativeAnswer(receipt) && !questionReadOnly())),
     async retryUnresolvedDraft(receipt: string) {
@@ -4757,6 +4786,48 @@ function createWorkspaceChoices(repository?: ChatSettingsRepository) {
   };
 }
 
+/** The base of the last new worktree per project (device setting `newThreadBase`); the default forgets it. */
+function createBaseChoices(repository?: ChatSettingsRepository) {
+  const saved = signal<RememberedBases>({});
+  const loaded = Promise.resolve().then(() => repository?.readBaseChoices()).then(read => {
+    if (read) saved.update(now => ({ ...read, ...now }));
+  }, () => {});
+  let writes = loaded;
+  return {
+    get: (machineId: string, projectId: string): string | undefined => saved()[workspaceMemoryKey(machineId, projectId)],
+    loaded,
+    settled: () => writes,
+    remember(machineId: string, projectId: string, base: string | null) {
+      saved.update(now => rememberBase(now, workspaceMemoryKey(machineId, projectId), base));
+      if (repository) writes = writes.then(() => repository.writeBaseChoices(saved())).catch(() => {});
+    },
+  };
+}
+
+/** Imported histories that neither method could continue, kept on this device until one is accepted (§11.5). */
+function createContinueUnavailable(repository?: ChatSettingsRepository) {
+  const saved = signal<UnavailableContinuations>({});
+  const loaded = Promise.resolve().then(() => repository?.readContinueUnavailable()).then(read => {
+    if (read) saved.update(now => ({ ...read, ...now }));
+  }, () => {});
+  let writes = loaded;
+  const write = () => { if (repository) writes = writes.then(() => repository.writeContinueUnavailable(saved())).catch(() => {}); };
+  return {
+    get: (thread: string) => saved()[thread],
+    loaded,
+    settled: () => writes,
+    set(thread: string, machine: string) {
+      saved.update(now => ({ ...now, [thread]: { machine, at: Date.now() } }));
+      write();
+    },
+    clear(thread: string) {
+      if (!untracked(saved)[thread]) return;
+      saved.update(({ [thread]: _, ...others }) => others);
+      write();
+    },
+  };
+}
+
 type StoreDirectory = {
   attachmentExporter?: AttachmentExporter | undefined;
   machines: Signal<Machine[]>;
@@ -4768,6 +4839,10 @@ type StoreDirectory = {
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
   workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;
+  projectListings?: ProjectListings;
+  baseChoices?: ReturnType<typeof createBaseChoices>;
+  unavailableContinuations?: ReturnType<typeof createContinueUnavailable>;
+  newThreadRequest?: Signal<{ machineId: string; projectId: string; attach: boolean } | null>;
   workspaceSharing?: () => SharingIndex;
   showUsageLimits?: () => void;
 };

@@ -583,6 +583,18 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.setRuntimeBilling(machineId, runtime, mode, ifRevision);
   };
 
+  readonly projectWorkspaces: CommandClient["projectWorkspaces"] = (machineId, projectId) =>
+    this.client.projectWorkspaces(machineId, projectId);
+
+  /** §5.11: `"attach"` is signed only to a writer whose verified inventory advertises it; an older one refuses it anyway. */
+  private async requireAttach(input: NewThread): Promise<void> {
+    if (input.workspace !== "attach") return;
+    const machine = (await this.source.machines()).find(machine => machine.id === input.machineId);
+    if (machine?.workspaceAttach !== true) {
+      throw new ProtocolError("unsupported_op", "The selected machine cannot attach existing worktrees");
+    }
+  }
+
   readonly workspaceAction: CommandClient["workspaceAction"] = async (machineId, action) => {
     if (action.action !== "clean_completed" && await this.writer(action.workspace) !== machineId) {
       throw new ProtocolError("not_target", "Workspace belongs to another machine");
@@ -608,6 +620,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
 
   async createThread(input: NewThread): Promise<string> {
     const request = { ...input };
+    await this.requireAttach(request);
     await this.checkProfile(request.machineId, request.runtime, request.profile);
     return this.client.createThread({ ...request, mode: await this.creationMode(request) });
   }
@@ -643,6 +656,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
         throw new ProtocolError("unknown_project", "The selected project or runtime is no longer available");
       }
     }
+    await this.requireAttach(request);
     await this.checkProfile(machineId, runtime, request.profile);
     return this.client.startProjectThread({ ...request, mode: await this.creationMode(request) }, text, onQueued, onPrepared, attachments, descriptor);
   }

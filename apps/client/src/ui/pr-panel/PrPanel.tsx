@@ -29,6 +29,7 @@ import { ChecksView, LAYOUT as checksLayout } from "./views/ChecksView";
 import { CodeView, LAYOUT as codeLayout } from "./views/CodeView";
 import { IssueView, LAYOUT as issueLayout } from "./views/IssueView";
 import { TimelineView, LAYOUT as timelineLayout } from "./views/TimelineView";
+import { ATTACHED_CHECKOUT_TEXT } from "../../data/attach-workspace";
 
 /** What a view receives. The follow-up PRs depend on exactly this. */
 export type PrViewProps = {
@@ -62,7 +63,11 @@ function StatePill(props: { state: "open" | "closed" | "merged"; draft: boolean;
 }
 
 /** The signed 检出 on the thread's machine (#688): the menu's first item while the panel can offer it. */
-type CheckoutControl = { available: () => boolean; busy: () => boolean; sending: () => boolean; run: () => void };
+type CheckoutControl = {
+  available: () => boolean; busy: () => boolean; sending: () => boolean; run: () => void;
+  /** The thread works in a worktree it does not own, which cannot switch to a PR branch (§5.6.3). */
+  attached: () => boolean;
+};
 
 function CheckoutMenu(props: { target: GitHubTarget; machine: () => string; checkout: CheckoutControl }) {
   const items = () => checkoutMenu(props.target, props.checkout.available() ? props.machine() : undefined);
@@ -152,7 +157,10 @@ function Header(props: PrViewProps & { onBack?: () => void; merging: () => boole
           )}
         </If>
         <StatePill state={summary().state} draft={pr()?.draft === true && summary().state === "open"} kind={ctx.target.kind} />
-        <If when={ctx.target.kind === "pr"}><CheckoutMenu target={ctx.target} machine={props.machine} checkout={props.checkout} /></If>
+        <If when={ctx.target.kind === "pr" && !props.checkout.attached()}><CheckoutMenu target={ctx.target} machine={props.machine} checkout={props.checkout} /></If>
+        <If when={ctx.target.kind === "pr" && props.checkout.attached()}>
+          <Text testID="pr-checkout-attached" class="shrink-0 text-xs text-description">{ATTACHED_CHECKOUT_TEXT}</Text>
+        </If>
         <If when={props.gate().show}>
           <View class="shrink-0">
             <Button testID="pr-merge:tab" label="合并" variant="primary" compact disabled={!props.gate().enabled || props.merging()}
@@ -383,7 +391,8 @@ export function PrPanel(props: { store: Store; target: () => GitHubTarget | null
     },
   });
   const checkoutControl: CheckoutControl = {
-    available: () => offer() !== null,
+    attached: () => !!store.summary()?.attachment,
+    available: () => offer() !== null && !store.summary()?.attachment,
     busy: checkout.pending,
     sending: checkout.sending,
     run: () => {

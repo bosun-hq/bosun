@@ -10,26 +10,32 @@ export const WORKTREE_UNSUPPORTED = "这台机器不支持工作树";
 
 /** `worktree`: a new Bosun-managed worktree (`workspace: "worktree"`). `shared`: the registered checkout (no `workspace`).
  * `scratch`: no project (`project: null`, §5.2.1). */
-export type NewThreadWorkspaceChoice = "worktree" | "shared" | "scratch";
+/** `attach`: an existing worktree of the project (`workspace: "attach"`). It names one worktree, so it is never remembered. */
+export type NewThreadWorkspaceChoice = "worktree" | "shared" | "attach" | "scratch";
 
-export const WORKSPACE_CHOICES: readonly NewThreadWorkspaceChoice[] = ["worktree", "shared", "scratch"];
+export const WORKSPACE_CHOICES: readonly NewThreadWorkspaceChoice[] = ["worktree", "shared", "attach", "scratch"];
 
 export const WORKSPACE_CHOICE_LABEL: Record<NewThreadWorkspaceChoice, string> = {
-  worktree: "新工作树", shared: "主目录", scratch: "临时对话",
+  worktree: "新工作树", shared: "主目录", attach: "已有工作树", scratch: "临时对话",
 };
 
 /** The one line under each row of the phone's 工作区 sheet. */
 export const WORKSPACE_CHOICE_DESCRIPTION: Record<NewThreadWorkspaceChoice, string> = {
   worktree: "在独立分支 bosun/… 上工作，不影响主目录",
   shared: "直接在项目目录工作",
+  attach: "在一个已经存在的工作树里工作",
   scratch: "不关联项目",
 };
 
-/** What the machine lets a new thread choose: a worktree (`worktreeWorkspace: true`), a scratch directory (`scratchThreads: true`). */
-export type WorkspaceCaps = { worktree: boolean; scratch: boolean };
+/** What the machine lets a new thread choose: a worktree (`worktreeWorkspace: true`), an existing one (`workspaceAttach: true`),
+ * a scratch directory (`scratchThreads: true`). */
+export type WorkspaceCaps = { worktree: boolean; attach?: boolean; scratch: boolean };
 
-export function workspaceCaps(machine: Pick<Machine, "worktreeWorkspace" | "scratchThreads"> | null | undefined): WorkspaceCaps {
-  return { worktree: machine?.worktreeWorkspace === true, scratch: machine?.scratchThreads === true };
+export function workspaceCaps(
+  machine: Pick<Machine, "worktreeWorkspace" | "workspaceAttach" | "scratchThreads"> | null | undefined,
+): WorkspaceCaps {
+  return { worktree: machine?.worktreeWorkspace === true, ...(machine?.workspaceAttach === true && { attach: true }),
+    scratch: machine?.scratchThreads === true };
 }
 
 export function projectHasUncommittedChanges(
@@ -48,7 +54,7 @@ export function defaultWorkspaceForProject(
 
 /** Whether the machine can start a thread with this choice. 主目录 always can. */
 export function choiceOffered(choice: NewThreadWorkspaceChoice, caps: WorkspaceCaps): boolean {
-  return choice === "shared" || (choice === "worktree" ? caps.worktree : caps.scratch);
+  return choice === "shared" || (choice === "worktree" ? caps.worktree : choice === "attach" ? !!caps.attach : caps.scratch);
 }
 
 /** The default and why: `remembered` (the last thread created for this project on this device), `dirty` (the dirty-checkout
@@ -71,17 +77,21 @@ export function defaultWorkspaceChoice(
 export type WorkspaceOption = { id: NewThreadWorkspaceChoice; label: string; description: string; disabled: boolean; reason?: string };
 
 export function workspaceOptions(caps: WorkspaceCaps): WorkspaceOption[] {
-  return WORKSPACE_CHOICES.filter(id => id !== "scratch" || caps.scratch).map(id => {
+  return WORKSPACE_CHOICES.filter(id => (id !== "scratch" || caps.scratch) && (id !== "attach" || caps.attach)).map(id => {
     const disabled = !choiceOffered(id, caps);
     return { id, label: WORKSPACE_CHOICE_LABEL[id], description: WORKSPACE_CHOICE_DESCRIPTION[id], disabled,
       ...(disabled && id === "worktree" && { reason: WORKTREE_UNSUPPORTED }) };
   });
 }
 
-/** The thread_create fields of a project-thread choice: `workspace: "worktree"` only when chosen and offered. 主目录 omits it.
- * Scratch is not a project field: it is `projectId: null` and is built by the caller. */
-export function workspaceField(choice: NewThreadWorkspaceChoice, caps: WorkspaceCaps): { workspace?: "worktree" } {
-  return choice === "worktree" && caps.worktree ? { workspace: "worktree" } : {};
+/** The thread_create fields of a project-thread choice: `workspace: "worktree"` (with its `base`) only when chosen and
+ * offered, `"attach"` with the chosen worktree. 主目录 omits it. Scratch is not a project field: it is `projectId: null` and
+ * is built by the caller. Null while 已有工作树 has no worktree chosen. */
+export function workspaceField(choice: NewThreadWorkspaceChoice, caps: WorkspaceCaps, picked: { worktree?: string; base?: string | null } = {}):
+  { workspace?: "worktree"; base?: string } | { workspace: "attach"; worktree: string } | null {
+  if (choice === "attach") return caps.attach && picked.worktree ? { workspace: "attach", worktree: picked.worktree } : null;
+  if (choice !== "worktree" || !caps.worktree) return {};
+  return { workspace: "worktree", ...(picked.base && { base: picked.base }) };
 }
 
 // ---- What is remembered (device setting `newThreadWorkspace`) ----
@@ -93,6 +103,7 @@ export const REMEMBERED_WORKSPACES = 200;
 
 const isChoice = (value: unknown): value is NewThreadWorkspaceChoice =>
   value === "worktree" || value === "shared" || value === "scratch";
+// `attach` is not remembered: it names one worktree, chosen each time.
 
 /** Unreadable entries are dropped one by one; at most the newest `REMEMBERED_WORKSPACES` are kept. */
 export function readRememberedWorkspaces(value: unknown): RememberedWorkspaces {

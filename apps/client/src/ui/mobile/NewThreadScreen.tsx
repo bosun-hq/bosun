@@ -25,12 +25,16 @@ import { newThreadSession } from "./newThreadSession";
 import { presentProjectSheet } from "./ProjectSheet";
 import { touch } from "./touch";
 import { machineName } from "../../data/machine-name";
+import { baseLabel } from "../../data/attach-workspace";
+import { AttachPicker, BaseChoices } from "../AttachWorkspace";
 
 export function NewThreadScreen(props: { env: MobileEnv }) {
   const { env } = props;
   const { store, nav } = env;
   const modeOpen = signal(false);
   const workspaceOpen = signal(false);
+  const worktreeOpen = signal(false);
+  const baseOpen = signal(false);
   const attachOpen = signal(false);
   const photosDenied = signal(false);
   const filesDenied = signal(false);
@@ -109,6 +113,8 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
             covered: () =>
               modeOpen() ||
               workspaceOpen() ||
+              worktreeOpen() ||
+              baseOpen() ||
               attachOpen() ||
               nav.sheet() !== null ||
               nav.stack.routes().at(-1)?.kind !== "new" ||
@@ -214,6 +220,26 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     <If when={session.workspaceChoice() === "shared" ? runningWarning(session.workspace.running().length) : null}>
                       {(warning) => <Text testID="new-thread-shared-warning" class="text-xs leading-4 text-warning-fg">{warning()}</Text>}
                     </If>
+                    {/* 已有工作树 names its worktree; 新工作树 on a machine that lists them names its base. Each opens a sheet. */}
+                    <If when={session.workspaceChoice() === "attach"}>
+                      <View ref={touch("new-thread-target")} role="button" testID="new-thread-target" accessibilityLabel={session.workspace.line() ?? "选择工作树"}
+                        onPress={() => worktreeOpen.set(true)} class="flex-row items-center gap-1 px-1" style={{ minHeight: TOUCH }}>
+                        <Text class="min-w-0 shrink truncate text-[13px] text-subtitle">{session.workspace.line() ?? "选择工作树"}</Text>
+                        <Icon name="chevronRight" size={12} color={token("helper")} />
+                      </View>
+                    </If>
+                    <If when={session.workspaceChoice() === "worktree" ? session.workspace.base() : null}>
+                      {(menu) => (
+                        <View class="gap-0.5">
+                          <View ref={touch("new-thread-base")} role="button" testID="new-thread-base" accessibilityLabel={baseLabel(menu())}
+                            onPress={() => baseOpen.set(true)} class="flex-row items-center gap-1 px-1" style={{ minHeight: TOUCH }}>
+                            <Text class="min-w-0 shrink truncate text-[13px] text-subtitle">{baseLabel(menu())}</Text>
+                            <Icon name="chevronRight" size={12} color={token("helper")} />
+                          </View>
+                          <If when={menu().note}>{(note) => <Text testID="base-note" class="px-1 text-xs leading-4 text-description">{note()}</Text>}</If>
+                        </View>
+                      )}
+                    </If>
                   </View>
                 </If>
                 <View ref={(v) => { pillRef = v; }} onLayout={({ bounds }) => pillWidth.set(bounds.size.width)}
@@ -262,7 +288,21 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                   description: option.description, disabled: option.disabled,
                   note: option.reason ?? (option.id === "shared" ? runningWarning(session.workspace.running().length) ?? undefined : undefined),
                 }))}
-                onSelect={(id) => { if (id) session.setWorkspace(id as NewThreadWorkspaceChoice); }} onClose={() => workspaceOpen.set(false)} />
+                onSelect={(id) => {
+                  if (!id) return;
+                  session.setWorkspace(id as NewThreadWorkspaceChoice);
+                  if (id === "attach") worktreeOpen.set(true);
+                }} onClose={() => workspaceOpen.set(false)} />
+              <ChoiceSheet variant="card" open={worktreeOpen()} title="已有工作树" testID="attach-sheet" selected={null} choices={[]}
+                onSelect={() => {}} onClose={() => worktreeOpen.set(false)}>
+                <If when={worktreeOpen()}><View class="pb-3"><AttachPicker ws={session.workspace} roomy choose={() => worktreeOpen.set(false)} /></View></If>
+              </ChoiceSheet>
+              <ChoiceSheet variant="card" open={baseOpen()} title="基于" testID="base-sheet" selected={null} choices={[]}
+                onSelect={() => {}} onClose={() => baseOpen.set(false)}>
+                <If when={baseOpen() && session.workspace.base()}>
+                  <View class="pb-3"><BaseChoices ws={session.workspace} chosen={() => baseOpen.set(false)} searchable /></View>
+                </If>
+              </ChoiceSheet>
               <ChoiceSheet variant="card" open={attachOpen()} title="添加附件" choices={attachChoices()} selected={null}
                 onSelect={chooseAttach} onClose={() => attachOpen.set(false)} />
               {/* 使用 DSH: shown every time before a DSH thread is created; cancel sends nothing. */}

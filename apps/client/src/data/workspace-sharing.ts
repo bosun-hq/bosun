@@ -11,14 +11,17 @@
 // Pure, so `bun test` covers it.
 import type { ThreadBadge, ThreadSummary } from "./types";
 
-type Shareable = Pick<ThreadSummary, "id" | "location" | "workspace" | "archived" | "imported" | "badge" | "updatedAt">;
+type Shareable = Pick<ThreadSummary, "id" | "location" | "workspace" | "attachment" | "archived" | "imported" | "badge" | "updatedAt">;
 
 /** The directory a thread works in, or null when it is never shared (scratch, imported history, no project) or its binding is
  * unresolved (a project thread whose header does not name the checkout and that has no workspace item here). */
-export function directoryKey(thread: Pick<Shareable, "location" | "workspace" | "imported">): string | null {
+export function directoryKey(thread: Pick<Shareable, "location" | "workspace" | "attachment" | "imported">): string | null {
   if (thread.imported !== undefined || thread.location.scratch) return null;
   const machine = thread.location.machineId;
   if (thread.workspace) return `ws:${machine}/${thread.workspace.id}`;
+  // An attached thread works in the owner's worktree, or in a user-made one.
+  const { attachment } = thread;
+  if (attachment) return `${attachment.source === "managed" ? "ws" : "wl"}:${machine}/${attachment.workspace}`;
   if (thread.location.projectId && thread.location.path) return checkoutKey(machine, thread.location.projectId);
   return null;
 }

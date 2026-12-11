@@ -3,8 +3,8 @@ import { isImplementedProfile, parseWorkspaceSelection, PROFILE_RUNTIMES, Protoc
 import { wireId } from "./result";
 import type { NewThread, ThreadProject } from "./types";
 
-export function parseThreadProject(input: { projectId?: unknown; workspace?: unknown; base?: unknown }): ThreadProject {
-  const { projectId, workspace, base } = input;
+export function parseThreadProject(input: { projectId?: unknown; workspace?: unknown; base?: unknown; worktree?: unknown }): ThreadProject {
+  const { projectId, workspace, base, worktree } = input;
   if (projectId === null) {
     if (["workspace", "base", "worktree", "path"].some(field => field in input)) {
       throw new ProtocolError("invalid", "Scratch threads do not accept a workspace, base, worktree, or path");
@@ -12,7 +12,8 @@ export function parseThreadProject(input: { projectId?: unknown; workspace?: unk
     return { projectId };
   }
   if (!isProjectId(projectId)) throw new ProtocolError("invalid", "Invalid registered project id");
-  return { projectId, ...parseWorkspaceSelection({ workspace, base }, { attach: false }) };
+  // `worktree` is sent only together with `"attach"`: an older writer ignores a bare one (§5.11).
+  return { projectId, ...parseWorkspaceSelection({ workspace, base, worktree }, { attach: true }) };
 }
 
 /** Build the same closed signed creation for a fresh request or a journal replay. */

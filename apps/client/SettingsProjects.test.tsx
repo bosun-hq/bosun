@@ -176,3 +176,18 @@ test("工作区列表: a row's menu sends the chip's actions", async () => {
   await app.press("id:workspace-row:t-berth-unpin");
   await app.waitFor("text:/action mini unpin t-berth/");
 });
+
+test("工作区列表 with the worktree listing: a held row only pins, a retained one only says why it stays", async () => {
+  const app = await start({ workspaces: "1", attach: "1" });
+  await app.press("id:workspace-list-toggle:mini");
+  await app.waitFor("id:workspace-row:t-pay");
+  expect(app.shows("id:workspace-row-held:t-pay")).toBe(true);
+  expect(app.texts()).toContain("已关联 2 个线程 · 不会清理");
+  expect(app.texts()).toContain("有线程关联到这个工作树，在这些线程被删除前不会自动清理，也不能手动清理或丢弃");
+  expect(app.count("id:workspace-row:t-pay-pin")).toBe(1);
+  expect(app.count("id:workspace-row:t-pay-clean_now")).toBe(0);
+  expect(app.count("id:workspace-row:t-pay-discard")).toBe(0);
+  expect(app.shows(`id:workspace-row-blocked:wtl_${"a".repeat(26)}`)).toBe(true);
+  expect(app.shows("id:workspace-retained:t-gone")).toBe(true);
+  expect(app.texts()).toContain("所属线程已删除 · 已关联 1 个线程 · 删除这些线程前会一直保留");
+});

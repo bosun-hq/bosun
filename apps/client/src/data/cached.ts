@@ -9,6 +9,8 @@ import { relationshipHeader } from "./threadRelationships";
 import { deriveRunLabels, storedEvents } from "./run-labels";
 import { isScratchHeader, scratchLabel } from "../projects/scratch";
 import { parseRecordBody, parseWorkspaceRecord, WORKSPACE_ITEM, type RecordBody, type WorkspaceView } from "@bosun/protocol";
+import { parseWorkspaceAttachment, WORKSPACE_ATTACHMENT_ITEM } from "@bosun/protocol";
+import type { ThreadAttachment } from "./types";
 import { messageSnippet, messageText } from "./messageText";
 import type { DataSource } from "./source";
 import { nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
@@ -51,6 +53,13 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
       if (body.data.id === id && body.data.owner === machineId) workspace = body.data as WorkspaceView;
     } catch { /* Old or invalid cached metadata never supplies a workspace action. */ }
   }
+  let attachment: ThreadAttachment | undefined;
+  if (index.attachment !== undefined) {
+    try {
+      attachment = parseWorkspaceAttachment({ item: WORKSPACE_ATTACHMENT_ITEM, kind: "workspace_attachment", status: "completed", ts: 0,
+        data: object(index.attachment) }).data as ThreadAttachment;
+    } catch { /* Invalid cached metadata names no worktree. */ }
+  }
   const data = object(h.data ?? h);
   const location = object(index.location ?? h.location);
   const locationRuntime = runtime(location.runtime ?? data.runtime);
@@ -76,7 +85,8 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   const executionProfile = provenance.imported ? undefined : threadProfileOf(data);
   return {
     ...provenance, ...projectedContinuation(canonicalHeader, id, machineId),
-    ...(workspace && { workspace }), ...(writerSettings && { writerSettings }), ...(runLabels.length && { runLabels }),
+    ...(workspace && { workspace }),
+    ...(attachment && { attachment }), ...(writerSettings && { writerSettings }), ...(runLabels.length && { runLabels }),
     ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),
     ...(typeof data.runtimeEpoch === "number" && Number.isSafeInteger(data.runtimeEpoch) && data.runtimeEpoch >= 0 &&
       { runtimeEpoch: data.runtimeEpoch }),
