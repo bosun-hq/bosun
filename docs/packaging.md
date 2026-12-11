@@ -288,6 +288,8 @@ Name the installed runtimes out of `claude`, `codex`, `dsh` and `agy`, and give 
 - `reassign`: a paused attempt moves to the other daemon with its context, in both directions. The excerpt reaches the runtime, the old attempt retires and the parent card ends `done`.
 - `downgrade`: an older daemon (`BOSUN_PRE_FENCE_BINARY`) takes the spawn and the parent says 上下文：待确认. It runs in a temporary `HOME`, so its runtime (`BOSUN_PARTB_DOWNGRADE_RUNTIME`, default `codex`) must sign in from its own home directory. It is skipped without the binary.
 
+Before a case that needs a working turn, the gate runs one plain turn per runtime (the first delivery case, or one of its own when a later case is run alone). A runtime that cannot complete it (not signed in, an account its model is closed to) stops those cases at once with `unusable` and the failure class, since it says nothing about Bosun; `error:assistant:<kind>` in the first delivery line names the error the Claude CLI reported.
+
 `delivery` takes up to two provider turns per runtime, `race` up to four, `reassign` two and `downgrade` one. `BOSUN_PARTB_FAKE=1` checks the harness against doubles without a provider (the older binary is not run).
 
 To run `reassign` across two machines, start the relay and the parent on one, then the second daemon on the other with the same seed (`openssl rand -hex 16`), a throwaway value from which the test identities derive:
