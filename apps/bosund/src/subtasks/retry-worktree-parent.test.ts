@@ -356,7 +356,8 @@ describe("profiles and spawn versions", () => {
 
   test("both refuse the same way: a read-only parent, any other read-only input, and a target without profiles", () => {
     for (const extra of [{ ...dsh, workspace: "shared", base: undefined }, dsh] as const) {
-      rmSync(join(dir, "parent.db"), { force: true });
+      // The whole store: a sidecar left without its database is not a new store.
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(join(dir, "parent.db" + suffix), { force: true });
       const f = fixture();
       const row = f.ended("tsk_1", extra);
       const action = retryActionDigest(f.p.retryCard(row)!.action);

@@ -92,7 +92,8 @@ test("with the switch off the build creates no fork table, knows no name and ref
   store.close();
   setThreadForkEnabled(false);
   expect(() => open()).toThrow("thread_fork_seed");
-  rmSync(path, { force: true });
+  // The whole store: a sidecar left without its database is not a new store.
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
   store = open();
   expect(store.log.db.query("SELECT name FROM sqlite_schema WHERE name IN ('thread_fork_seed', 'thread_fork_prepare')").all()).toEqual([]);
   expect(store.forkSeed("thr_fork")).toBeNull();
