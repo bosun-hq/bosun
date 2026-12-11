@@ -12,7 +12,7 @@ import { daemonPid, runDaemon } from "./daemon.ts";
 import { WATCHDOG_CHECK_ARG, checkEventLoopWatchdog } from "./event-loop-watchdog.ts";
 import { resumeWipe, signOut, slotLock, wipePending } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
-import { inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
+import { fenceRemedy, inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
 import { readInviteFile, readInviteStdin } from "./join-invite.ts";
@@ -569,7 +569,11 @@ function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
       return 0;
     }
     io.out(`${paths.stateDb}: version ${inspection.found}\n`);
-    for (const { name, release } of inspection.names) io.out(`  ${name} (set by bosun ${release})\n`);
+    for (const { name, release } of inspection.names) {
+      io.out(`  ${name} (set by bosun ${release})\n`);
+      const remedy = fenceRemedy(name);
+      if (remedy) io.out(`    ${remedy}\n`);
+    }
     io.out(inspection.refusal ? `${refusalMessage(inspection.refusal)}\n` : `This bosun (${VERSION}) opens it.\n`);
     return inspection.refusal ? 1 : 0;
   }

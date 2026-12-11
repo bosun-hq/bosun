@@ -103,6 +103,13 @@ When distribution is authorized, host both archives and `SHA256SUMS` at the chos
 
 Names are of two kinds. Most mark work in flight, such as a queued retry, a handoff or an account switch. Run the newer build and let that work settle; the name then clears on its own and the older release can open the store. A permanent name marks data that the older release would misread for as long as the data exists. It clears only when that data is deleted, and the release that introduced it is a rollback floor for this machine.
 
+What releases each name:
+
+| Name | Blocks rollback while | Remedy |
+|---|---|---|
+| `thread_fork_prepared` | a fork is being created | Start a build that knows it, with network access, and let the fork finish or be rejected. |
+| `thread_fork_seed` | a forked thread has not yet received its first-turn excerpt, or its delivery is unknown | Start a build that knows it. Then either send a first message in that thread or delete it. If the thread shows "无法确认第一轮是否已收到摘录", choose 重新发送摘录 or 不带摘录继续 (or delete it). |
+
 To see the names without starting a daemon, run `bosun local-state show` with a build that knows them, or `sqlite3 <data directory>/state.db 'SELECT name, release FROM required_feature'`. The data directory is `$BOSUN_HOME` when it is set. Otherwise it is `~/.bosun` for the production service, `~/.bosun-staging` for the staging service installed with `bosun service install --staging`, `~/.bosun-staging-app` for the staging app's service, and `~/Library/Application Support/Bosun Staging/Local Mode/state` for the staging app's local-only service. When the app finds another account's data in its default directory, it uses `identities/` under the same `Application Support` folder instead. Do not edit `state.db` to remove a name: the state behind it remains, and the older release would misread it.
 
 `bosun local-state repair` repairs names recorded below version 9. Stop the service and use a build that knows every listed name. Repair removes a name only when the build can show the state behind it is gone. If any name still applies, repair raises the version to 9. If all names can be cleared, repair keeps the numbered version. Both `show` and `repair` leave schema migrations and journal-mode conversion to daemon startup. A store at version 9 without names is refused even by the build that wrote it. Restore the data directory from a verified backup. For an unknown name or a malformed name table, use a build that can read and account for the names, or restore a verified backup.

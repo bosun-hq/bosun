@@ -6023,6 +6023,18 @@ absent from the peer protocol and are never sent to the relay or another
 machine, although a local takeover reply on the same machine may list
 them. Cross-machine compatibility is governed only by discovery (§11.5).
 
+Two names belong to [Thread fork](#thread-fork). `thread_fork_prepared` is set
+by the prepare commit of a fork and released by its genesis commit or its
+durable rejection: an earlier release would finish the preparation as a plain
+`thread_create`. `thread_fork_seed` is set by genesis and released when the
+fork's first-turn excerpt is settled by its receipt or by `without`, or when
+the fork is permanently deleted: an earlier release would send the first
+message without the excerpt, or abandon an uncertain delivery without the
+person's choice. `resend` and an uncertain delivery keep the name. After
+release the fork is an ordinary thread to an earlier release, which ignores the
+retained intent; the next fork-aware start removes an intent whose thread no
+longer exists.
+
 **Encrypted task projection.** A version-1 parent writes the
 following optional additions to `task.data` and the corresponding
 `task_status` entry:

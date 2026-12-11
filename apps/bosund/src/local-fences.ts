@@ -4,6 +4,7 @@ import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmdirSync, r
 import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
+import { THREAD_FORK_FENCES } from "./thread-fork-fences.ts";
 import { VERSION } from "./version.ts";
 
 // Named local fences (protocol §8.8). `user_version` 9 means the `required_feature` table is authoritative: a writer
@@ -26,10 +27,12 @@ export interface LocalFence {
   readonly holds: (db: Database) => boolean;
   /** Build switch. When false this build does not know the name, and a store that holds it is refused. */
   readonly enabled?: () => boolean;
+  /** Operator text for `bosun local-state show`: what to do so that this name is released. */
+  readonly remedy?: string;
 }
 
 /** One entry per feature, appended by that feature. Names are never removed (a retired fence keeps `holds`). */
-export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([]);
+export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([...THREAD_FORK_FENCES]);
 
 export const REQUIRED_FEATURE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS required_feature (
@@ -73,6 +76,11 @@ function fencesActive(): boolean {
 /** The newest version this process opens: 9 for a build with named fences, else its numbered ceiling. */
 export function maxLocalStateVersion(): number {
   return namedFences() ? LOCAL_STATE_VERSION : legacyCeiling();
+}
+
+/** The remedy of a name this code has a fence for, whether or not its switch is on. */
+export function fenceRemedy(name: string): string | undefined {
+  return activeFences().find(fence => fence.name === name)?.remedy;
 }
 
 export function knownFences(): Set<string> {

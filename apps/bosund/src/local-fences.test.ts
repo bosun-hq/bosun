@@ -77,8 +77,9 @@ const queuedRetry: ParentAttempt = {
 
 // ── calculation and sync ──────────────────────────────────────────────────────────────────────────────────────────
 
-test("the production registry is empty and adds no SQL, no guard and no name to any commit", () => {
-  expect(LOCAL_FENCES).toEqual([]);
+test("a build with an empty registry adds no SQL, no guard and no name to any commit", () => {
+  expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["thread_fork_prepared", "thread_fork_seed"]);
+  setTestBuild({ fences: [] });
   const store = new DaemonStore(new SqliteEventLog(path));
   const db = store.log.db;
   const journal = new SubtaskJournal(db);

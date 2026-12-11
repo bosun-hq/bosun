@@ -26,6 +26,7 @@ import type { PreparedContinuation } from "./native-history/continuation.ts";
 import type { ScratchPin } from "./scratch/files.ts";
 import { ProfileStore } from "./profiles.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
+import { threadForkEnabled } from "./thread-fork-switch.ts";
 import type { ProfileId } from "@bosun/protocol";
 import { ownedTransaction } from "./local-fences.ts";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
@@ -181,6 +182,12 @@ CREATE TABLE IF NOT EXISTS thread_prepare (
   intent TEXT NOT NULL
 ) STRICT;
 
+-- The normalized signed intent of a fork, for the destination's life (replay). Older releases ignore it.
+CREATE TABLE IF NOT EXISTS thread_fork_intent (
+  thread TEXT PRIMARY KEY,
+  intent TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS scratch_removal (
   thread TEXT PRIMARY KEY,
   intent TEXT NOT NULL
@@ -290,6 +297,20 @@ CREATE TABLE IF NOT EXISTS command_frames (
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export interface ForkSeedRow {
+  /** `{ note, excerpt?, digest? }`, sealed to this machine. */
+  sealed: string;
+  state: "pending" | "attempted" | "uncertain";
+  /** The submission that carried the seed; every field below is empty while `pending`. */
+  attempt: string | null;
+  item: string | null;
+  run: string | null;
+  /** The native session of that submission, once the runtime named it. */
+  session: string | null;
+  /** The submission also carried a runtime switch's handoff context. */
+  combined: boolean;
+}
+
 export class DaemonStore {
   /** Profile state; present only while this writer enforces native execution profiles. */
   readonly profiles: ProfileStore | undefined;
@@ -309,6 +330,9 @@ export class DaemonStore {
     if (this.log.db.query("SELECT 1 FROM thread_prepare LIMIT 1").get()) {
       this.durable(() => this.fencePreparations());
     }
+    // An older release that deleted a fork left its intent behind. It must never answer for that id again.
+    this.log.db.run(`DELETE FROM thread_fork_intent
+      WHERE thread NOT IN (SELECT thread FROM thread_state) AND thread NOT IN (SELECT thread FROM thread_prepare)`);
     this.profiles = profilesEnforced() ? new ProfileStore(this.log.db, Date.now) : undefined;
   }
 
@@ -571,6 +595,44 @@ export class DaemonStore {
     } else {
       this.log.db.query("DELETE FROM session_replacement WHERE thread = ?").run(thread);
     }
+  }
+
+  // ── thread fork ────────────────────────────────────────────────────────────
+
+  /** The fork's unsettled first-turn excerpt. Its table exists only while this build forks threads. */
+  forkSeed(thread: string): ForkSeedRow | null {
+    if (!threadForkEnabled()) return null;
+    const row = this.log.db.query<Omit<ForkSeedRow, "combined"> & { combined: number }, [string]>(
+      "SELECT sealed, state, attempt, item, run, session, combined FROM thread_fork_seed WHERE thread = ?").get(thread);
+    return row ? { ...row, combined: row.combined !== 0 } : null;
+  }
+
+  /** Write or remove the seed row. It is guarded state: only an owned transaction may call this. */
+  setForkSeed(thread: string, seed: ForkSeedRow | null): void {
+    if (!seed) {
+      this.log.db.query("DELETE FROM thread_fork_seed WHERE thread = ?").run(thread);
+      return;
+    }
+    this.log.db.query(`INSERT INTO thread_fork_seed (thread, sealed, state, attempt, item, run, session, combined)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread) DO UPDATE SET sealed = excluded.sealed, state = excluded.state,
+      attempt = excluded.attempt, item = excluded.item, run = excluded.run, session = excluded.session, combined = excluded.combined`)
+      .run(thread, seed.sealed, seed.state, seed.attempt, seed.item, seed.run, seed.session, seed.combined ? 1 : 0);
+  }
+
+  forkIntent(thread: string): string | undefined {
+    return this.log.db.query<{ intent: string }, [string]>("SELECT intent FROM thread_fork_intent WHERE thread = ?")
+      .get(thread)?.intent;
+  }
+
+  saveForkIntent(thread: string, intent: string): void {
+    this.log.db.query("INSERT INTO thread_fork_intent VALUES (?, ?)").run(thread, intent);
+  }
+
+  /** Mark or clear one unresolved prepared fork, the state of the `thread_fork_prepared` fence. */
+  setForkPrepare(thread: string, prepared: boolean): void {
+    this.log.db.query(prepared
+      ? "INSERT OR IGNORE INTO thread_fork_prepare (thread) VALUES (?)"
+      : "DELETE FROM thread_fork_prepare WHERE thread = ?").run(thread);
   }
 
   setRuntimeRoute(thread: string, runtime: string, model: string | null, native: string | null): void {
