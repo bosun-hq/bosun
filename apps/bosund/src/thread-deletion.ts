@@ -30,6 +30,7 @@ type Admission = {
   graph(): readonly DeletionDependency[];
   inspect(thread: string): Candidate;
   reauthorize(): void;
+  recordRetirement?(threads: ReadonlySet<string>): void;
 };
 
 type FenceRow = Omit<FrozenDeletion, "head"> & ThreadDeletionHead & { marker: string | null; service_state: number; local_done: number };
@@ -134,6 +135,7 @@ export class ThreadDeletionWriter {
 
       admission.reauthorize();
       checkThreadDeleteDeadline(command, this.now());
+      admission.recordRetirement?.(new Set(plan));
       db.query("INSERT INTO thread_delete_journal (account, writer, root, request_digest) VALUES (?, ?, ?, ?)")
         .run(account, machine.device, root, requestDigest);
       const insert = db.query(`

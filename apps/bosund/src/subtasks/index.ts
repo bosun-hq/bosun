@@ -337,6 +337,7 @@ export class Subtasks {
   }
 
   private dispatch(row: ParentAttempt, spawn: Spawn, dependencies: StagedSpawn["dependencies"], sealed?: SealedSpawn): void {
+    if (this.retirementPending(row)) throw new RetryInvariantError();
     if (row.userRetry) this.requireRetrySpawn(row, spawn);
     else if (sealed) throw new RetryInvariantError();
     // The sealing boundary: a profile spawn is sealed only with a matching source authorization.
@@ -360,7 +361,8 @@ export class Subtasks {
       const threads = new Set(this.journal.parents().filter(row => row.current && row.queueApproved).map(row => row.parentThread));
       for (const thread of threads) {
         for (const row of this.queued(thread, true)) {
-          if (!this.hasSlot(thread) || this.retirementPending(row)) break;
+          if (this.retirementPending(row)) continue;
+          if (!this.hasSlot(thread)) break;
           if (row.userRetry) {
             // The user approved this exact spawn: it is never renewed, re-resolved or rebuilt.
             const verdict = this.admitQueuedRetry(row);
@@ -398,7 +400,8 @@ export class Subtasks {
             this.failStaged(row.attempt, typeof code === "string" && OUTBOUND_REFUSALS.has(code) ? code : "dispatch_preflight_failed");
           }
         }
-        for (const [i, row] of this.queued(thread, true).entries()) {
+        const eligible = this.queued(thread, true).filter(row => !this.retirementPending(row));
+        for (const [i, row] of eligible.entries()) {
           if (i >= this.queueLimit) break;
           if (row.state === "queued" && row.queue?.position === i + 1 && row.queue.limit === this.maxActiveChildren) continue;
           this.setParentState(row, "queued");
@@ -509,10 +512,36 @@ export class Subtasks {
     });
   }
 
-  retirementPending(row: ParentAttempt): boolean {
-    if (!row.retiring) return false;
-    const old = this.journal.parent(row.retiring);
-    return !old || !attemptEnded(old) || (old.state === "done" && old.orchestrationVersion === 1 && old.outcome?.followupsClosed !== true);
+  retirementPending(row: Pick<ParentAttempt, "task">): boolean {
+    return this.journal.parents().some(link => {
+      if (link.task !== row.task || !link.retiring || link.retirementProven?.attempt === link.retiring) return false;
+      const old = this.journal.parent(link.retiring);
+      return !old || !attemptEnded(old) ||
+        (old.state === "done" && old.orchestrationVersion === 1 && old.outcome?.followupsClosed !== true);
+    });
+  }
+
+  /** Called under the deletion admission transaction, after all thread stop gates pass. */
+  recordDeletionRetirement(threads: ReadonlySet<string>): boolean {
+    for (const link of this.journal.parents()) {
+      if (!link.retiring || threads.has(link.childThread) || threads.has(link.parentThread)) continue;
+      const old = this.journal.parent(link.retiring);
+      if (!old || !threads.has(old.childThread)) continue;
+      const target = this.journal.target(old.attempt);
+      if (old.target !== this.machine || old.proof !== "target_ack" || !attemptEnded(old) ||
+          !isTerminal(old.state) || old.outcome?.reason === "target_revoked" ||
+          !target || target.task !== old.task || target.childThread !== old.childThread ||
+          !isTerminal(target.state) || this.journal.openSubmissions(old.attempt).length) return false;
+      if (old.state === "done" && old.orchestrationVersion === 1 && !old.outcome?.followupsClosed) {
+        if (!old.outcome || target.state !== "done" || !target.outcome) return false;
+        if (!target.outcome.followupsClosed && !this.terminalResources(old, { followupsClosed: true })) return false;
+        old.outcome = { ...old.outcome, followupsClosed: true };
+        this.writeParent(old);
+      }
+      link.retirementProven = { attempt: old.attempt, at: this.now() };
+      this.writeParent(link);
+    }
+    return true;
   }
 
   reassign(input: Omit<Spawn, "notAfter">, commandId: string, reason = "reassigned", dependencies?: Omit<Delegation, "input" | "number">,
@@ -525,7 +554,7 @@ export class Subtasks {
         invalid("invalid reassignment");
       }
       if (this.orchestration.deletionFenced?.(old.childThread)) throw new ProtocolError("busy", "thread deletion fence");
-      if (dependencies?.callerMode && this.retirementPending(old)) throw new ProtocolError("busy", "attempt is retiring");
+      if (this.retirementPending(old)) throw new ProtocolError("busy", "attempt is retiring");
       if (old.breaker?.state === "open") throw new ProtocolError("breaker_open", "start breaker is open");
       if (!isTerminal(old.state) && old.state !== "cancelling") this.cancelParent(old, reason);
       if (old.state === "done") {
@@ -560,6 +589,7 @@ export class Subtasks {
   private createParent(input: Omit<Spawn, "notAfter">, commandId: string, delegation?: Delegation, retiring?: string,
     breaker?: ParentAttempt["breaker"], persistedIntent = false, batchTargets?: ReadonlyMap<string, string>,
     userRetry?: PreparedRetry): ParentAttempt {
+    if (!retiring && this.retirementPending(input)) throw new RetryInvariantError();
     const now = this.now();
     // A user retry keeps the exact spawn it admitted, including its expiry.
     const spawn: Spawn = userRetry ? userRetry.spawn : { ...input, notAfter: now + MAX_AGE };
@@ -625,12 +655,19 @@ export class Subtasks {
       }
       if (immediate) this.dispatch(row, spawn, [], userRetry.sealed);
       else this.enqueue(row);
+    } else if (retiring && !delegation) {
+      row.state = "blocked";
+      row.pendingSpawn = spawn;
+      row.queueSequence = this.journal.nextQueueSequence();
+      row.queueApproved = true;
+      this.writeParent(row);
     } else if (delegation && (delegation.dependencies.length || retiring || persistedIntent)) {
       const ids = delegation?.dependencies ?? [];
       if (ids.length > 32 || new Set(ids).size !== ids.length || ids.includes(row.task) ||
           ids.some(task => this.journal.current(task)?.parentThread !== row.parentThread)) invalid("invalid dependencies");
       row.state = "blocked";
       row.pendingSpawn = spawn;
+      if (retiring) this.journal.putParent(row);
       this.evaluateDependencies(row, true);
     } else if (this.hasSlot(row.parentThread) && !this.queued(row.parentThread).length) {
       this.dispatch(row, spawn, []);
@@ -1125,6 +1162,7 @@ export class Subtasks {
   }
 
   private retryPersisted(row: ParentAttempt, breaker: NonNullable<ParentAttempt["breaker"]>): boolean {
+    if (this.retirementPending(row)) return false;
     const plan = row.delegation;
     const account = this.orchestration.account;
     if (!plan || !account || !plan.callerMode || plan.callerMode === "read_only") return false;

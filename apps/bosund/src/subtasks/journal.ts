@@ -130,6 +130,7 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   staged?: StagedSpawn;
   supersedes?: string;
   retiring?: string;
+  retirementProven?: { attempt: string; at: number };
   pendingSpawn?: Spawn;
   orchestrationVersion?: 1;
   structured?: true;

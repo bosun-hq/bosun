@@ -2256,7 +2256,7 @@ export class Bosund {
       const closingFollowUps = row.state === "done" && row.orchestrationVersion === 1 && row.cancelReason !== undefined &&
         row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true;
       const settled = absent || (isTerminal(row.state) && row.proof !== "revoked" && row.outcome?.reason !== "target_revoked" &&
-        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps && !this.subtasks.retirementPending(row) &&
+        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps && (!row.retiring || !this.subtasks.retirementPending(row)) &&
         (!local || child?.childThread === row.childThread));
       edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled, ...(absent && { absent }) });
       if (settled) continue;
@@ -2734,6 +2734,9 @@ export class Bosund {
           this.deletions.admit(request, digest, {
             graph: () => this.deletionGraph(),
             inspect: id => this.inspectDeletion(id),
+            recordRetirement: threads => {
+              if (!this.subtasks.recordDeletionRetirement(threads)) throw new CommandError("busy");
+            },
             reauthorize: () => {
               if (this.stopping || session !== this.session || !this.devicesSynced ||
                   !this.relay?.supportsThreadDelete) throw new CommandError("unavailable");

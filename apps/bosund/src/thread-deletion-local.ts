@@ -85,8 +85,10 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
   const hasUserRetries = !!hasTable.get("subtask_user_retry");
   const hasProfileState = !!hasTable.get("subtask_profile_authorization") && !!hasTable.get("native_profile_fence");
   if (hasUserRetries) {
-    // Select the counters before their parent rows are gone.
-    db.query(`DELETE FROM subtask_task_counter WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})`).run(thread);
+    // Keep the allowance while any parent attempt of the task survives this purge.
+    db.query(`DELETE FROM subtask_task_counter
+      WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})
+      AND task NOT IN (SELECT task FROM subtask_parent WHERE NOT (${linked}))`).run(thread);
   }
   for (const { attempt } of attempts) {
     if (hasUserRetries) {
