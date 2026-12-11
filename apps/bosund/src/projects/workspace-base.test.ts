@@ -177,14 +177,29 @@ test("a shorter id never resolves by abbreviation in a SHA-256 repository", asyn
   });
 });
 
-test("a Git that fails while checking an object id is a transient failure", async () => {
+test("a Git that fails while checking an object id or ref is a transient failure", async () => {
   const id = "a".repeat(40);
   const reply = (stdout: string, exitCode: number | null = 0) =>
     ({ exitCode, stdout, stderr: "", timedOut: exitCode === null });
-  for (const failing of [`${id}^{object}`, "cat-file"]) {
+  for (const failing of [`${id}^{object}`, "cat-file", `${id}^{commit}`]) {
     expect(await resolveWorkspaceBase("/fixture", id, async argv => {
       if (argv.includes("--is-inside-work-tree")) return reply("true\n");
       if (argv.includes(failing)) return reply("", null);
+      if (argv.includes("cat-file")) return reply("commit\n");
+      return reply(id + "\n");
+    })).toEqual({ error: "unavailable" });
+  }
+  expect(await resolveWorkspaceBase("/fixture", undefined, async argv => {
+    if (argv.includes("--is-inside-work-tree")) return reply("true\n");
+    if (argv.includes("symbolic-ref")) return reply("", null);
+    return reply(id + "\n");
+  })).toEqual({ error: "unavailable" });
+  for (const failing of ["check-ref-format", "--symbolic-full-name", "refs/heads/main^{commit}"]) {
+    expect(await resolveWorkspaceBase("/fixture", "main", async argv => {
+      if (argv.includes("--is-inside-work-tree")) return reply("true\n");
+      if (argv.includes(failing)) return reply("", null);
+      if (argv.includes("--symbolic-full-name")) return reply("refs/heads/main\n");
+      if (argv.includes("check-ref-format")) return reply("");
       return reply(id + "\n");
     })).toEqual({ error: "unavailable" });
   }

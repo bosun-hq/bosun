@@ -123,8 +123,8 @@ function RetryDialog(props: { store: Store }) {
                       onPress={() => baseShown.update((open) => !open)} />
                   </View>
                   <If when={baseShown()}>
-                    <View class="rounded-lg bg-fill-weak px-3 py-2" selectable>
-                      <Text testID="subtask-retry-base" class="text-[13px] leading-[19px] text-body">{base()}</Text>
+                    <View testID="subtask-retry-base" class="rounded-lg bg-fill-weak px-3 py-2" selectable>
+                      <Text class="text-[13px] leading-[19px] text-body">{base()}</Text>
                     </View>
                   </If>
                 </View>

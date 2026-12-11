@@ -923,6 +923,7 @@ export class Subtasks {
           (row.state !== "requested" && row.state !== "not_delivered")) return;
       this.setParentState(row, "not_started");
       row.outcome = { ...idOf(row), state: "not_started", reason: "unsupported_target" };
+      row.proof = "target_ack";
       this.writeParent(row);
       this.emitOutcome(row);
       this.recheckDependencies();

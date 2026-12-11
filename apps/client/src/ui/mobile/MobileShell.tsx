@@ -130,7 +130,7 @@ export function MobileShell(props: {
         }}
       </NavStack>
       <If when={nav.sheet()}>{(current) => sheetScreen(current(), env)}</If>
-      <If when={store.taskRetryRequest()}><MobileSubtaskRetrySheet store={store} /></If>
+      <If when={store.taskRetryRequest()}>{(request) => <Each of={[JSON.stringify(request())]} key={(k) => k}>{() => <MobileSubtaskRetrySheet store={store} />}</Each>}</If>
       <If when={store.profileExplainer()}><MobileProfileSheet store={store} /></If>
       <If when={store.forkSheet()}><MobileForkSheet store={store} /></If>
     </View>

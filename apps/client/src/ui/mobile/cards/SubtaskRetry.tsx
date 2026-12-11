@@ -73,6 +73,7 @@ export function MobileSubtaskApprovalLink(props: {
 export function MobileSubtaskRetrySheet(props: { store: Store }) {
   const s = props.store;
   const expanded = signal(false);
+  const baseShown = signal(false);
   const close = () => s.taskRetryRequest.set(null);
   const confirm = () => { if (!imeComposing()) void s.confirmSubtaskRetry(); };
   const ready = () => { const current = s.taskRetryConfirmation(); return current?.kind === "ready" ? current.confirmation : undefined; };
@@ -89,6 +90,19 @@ export function MobileSubtaskRetrySheet(props: { store: Store }) {
         {(c) => (
           <View class="gap-3">
             <Consequences lines={c().lines} />
+            <If when={c().base}>
+              {(base) => (
+                <View class="gap-1.5">
+                  <CardButton testID="subtask-retry-base-expand" variant="plain" label={baseShown() ? "收起 ID" : "显示完整 ID"}
+                    onPress={() => baseShown.update((open) => !open)} />
+                  <If when={baseShown()}>
+                    <View testID="subtask-retry-base" class="rounded-md bg-fill-weak p-2.5" selectable>
+                      <Text class="text-[13px] leading-[18px] text-body">{base()}</Text>
+                    </View>
+                  </If>
+                </View>
+              )}
+            </If>
             <If when={c().statement}>
               {(statement) => (
                 <View testID="subtask-retry-profile" class="gap-1.5">

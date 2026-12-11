@@ -285,8 +285,9 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
     `这是第 ${retry.used + 1} 次重试，每个任务最多 ${retry.limit} 次（已用 ${retry.used}/${retry.limit}）。机器接受重试时就计数，之后即使目标机器拒绝、新的尝试失败或被取消，也不会退回。`,
     "结果会在父线程可以接收时交给 agent，最多交一次；agent 也可以自己查询任务状态。",
   ];
+  const reason = input.reason ?? retry.reason;
   const warnings = [
-    ...(base !== undefined && (input.reason === "invalid_base" || input.reason === "not_a_repo")
+    ...(base !== undefined && (reason === "invalid_base" || reason === "not_a_repo")
       ? ["上一次尝试在那台机器上无法使用这个 ID 或项目。"] : []),
     retry.turnsSince > 0 ? `上一次尝试结束后，父线程已经运行了 ${retry.turnsSince} 个回合。` : "上一次尝试结束后，父线程还没有运行新的回合。",
     ...(retry.duplicate !== undefined

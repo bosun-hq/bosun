@@ -579,6 +579,7 @@ export class Workspaces {
     const row = this.get(id);
     if (!row) fail("not_found");
     if (this.blocked(id)) fail("unavailable");
+    if (!await present(this.root)) fail("conflict");
     const { tree } = await this.verifyRepository(row);
     if (!await this.verifyRegisteredPath(row, row.checkout) || tree?.branch !== `refs/heads/${row.branch}` || tree.locked) {
       fail("conflict");
