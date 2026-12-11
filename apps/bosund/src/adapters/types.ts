@@ -344,6 +344,11 @@ export interface RuntimeAdapter {
   /** Codex thread id or Claude session id; persist it for `resume`. Null until the runtime assigned one. */
   readonly nativeThreadId: string | null;
   readonly isClosed?: boolean;
+  /**
+   * The work behind the active run can go on after this adapter is closed (a shared server, or a turn read from history),
+   * and closing it would lose the runtime's report of that turn's end. A stop waits for the end instead (§5.7).
+   */
+  readonly activeRunOutlivesClose?: boolean;
   readonly portLaunch?: PortLaunch | undefined;
   /** Fixed stdin login command for this adapter's credential store, when supported. */
   readonly secretLogin?: RuntimeLogin | undefined;

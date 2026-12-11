@@ -1,3 +1,4 @@
+import { Submissions } from "../submissions.ts";
 import type { Database } from "bun:sqlite";
 import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
@@ -209,6 +210,9 @@ export type Effect =
   | { kind: "peer_audit"; messageId: string; parentThread: string; from: AttemptId; to: AttemptId; bodyBytes: number; status: "queued" | "woken" | "delivered" };
 
 export type ChildAnswer = VerifiedAnswer & { childThread: string };
+
+/** The terminal states of the target, as `acks` filters them in SQL. */
+const TERMINAL_ACKS = "'not_started', 'declined', 'done', 'failed', 'cancelled'";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS subtask_parent (
@@ -753,16 +757,41 @@ export class SubtaskJournal {
     `).run(spawnCommand);
   }
 
+  /**
+   * Acknowledgements that may be sent. One is held behind an earlier stop of its attempt, and a terminal one also while
+   * a turn submitted for the attempt is not proven finished (§5.7).
+   */
   acks(): Array<{ id: number; effect: Extract<Effect, { kind: "ack" }> }> {
+    const unproven = this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'runtime_submission'").get()
+      ? `AND NOT (json_extract(a.body, '$.ack.state') IN (${TERMINAL_ACKS}) AND EXISTS (
+          SELECT 1 FROM runtime_submission s
+          WHERE s.closed_at IS NULL AND s.attempt = json_extract(a.body, '$.ack.attempt')
+        ))` : "";
     return this.db.query<BodyRow & { id: number }, []>(`
       SELECT a.id, a.body FROM subtask_effect a
       WHERE json_extract(a.body, '$.kind') = 'ack' AND NOT EXISTS (
         SELECT 1 FROM subtask_effect e
         WHERE e.id < a.id AND json_extract(e.body, '$.kind') = 'cancel_limit'
           AND json_extract(e.body, '$.id.attempt') = json_extract(a.body, '$.ack.attempt')
-      )
+      ) ${unproven}
       ORDER BY a.id LIMIT 100
     `).all().map(row => ({ id: row.id, effect: parse<Extract<Effect, { kind: "ack" }>>(row)! }));
+  }
+
+  /** The cancel of a paused attempt is recorded and its stop is not complete. */
+  stopRequested(attempt: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM subtask_effect
+      WHERE json_extract(body, '$.kind') = 'cancel_limit' AND json_extract(body, '$.id.attempt') = ? LIMIT 1`).get(attempt);
+  }
+
+  finishStop(attempt: string): void {
+    this.db.query(`DELETE FROM subtask_effect
+      WHERE json_extract(body, '$.kind') = 'cancel_limit' AND json_extract(body, '$.id.attempt') = ?`).run(attempt);
+  }
+
+  /** Turns submitted for the attempt that nothing has closed, also after the child thread or target row is gone. */
+  openSubmissions(attempt: string) {
+    return new Submissions(this.db).open({ attempt });
   }
 
   sealAck(id: number, effect: Extract<Effect, { kind: "ack" }>): void {

@@ -192,6 +192,13 @@ export class Submissions {
       `SELECT * FROM runtime_submission WHERE closed_at IS NULL AND ${column} = ? ORDER BY created_at, run`).all(value!).map(fromRow);
   }
 
+  /** Every unclosed row. */
+  all(): Submission[] {
+    if (!this.present) return [];
+    return this.db.query<SubmissionRow, []>("SELECT * FROM runtime_submission WHERE closed_at IS NULL ORDER BY created_at, run")
+      .all().map(fromRow);
+  }
+
   insert(row: Pick<Submission, "run" | "thread" | "attempt" | "purpose" | "runtime" | "boot" | "createdAt">): void {
     this.db.query(`INSERT INTO runtime_submission (run, thread, attempt, purpose, runtime, boot, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)`).run(row.run, row.thread, row.attempt, row.purpose, row.runtime, row.boot, row.createdAt);

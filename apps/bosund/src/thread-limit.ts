@@ -12,6 +12,8 @@ import type { CommandDisposition, DaemonStore, ThreadInfo } from "./store.ts";
 import type { ApplyResult, CommandContext } from "./thread.ts";
 import type { ThreadWriter } from "./writer.ts";
 import { CODEX } from "./runtimes/codex.ts";
+import { evaluate, HOST_PROOF, type ProofSystem } from "./process-proof.ts";
+import type { Submission } from "./submissions.ts";
 
 export interface LimitClock {
   now(): number;
@@ -25,6 +27,8 @@ export interface LimitRuntimeState {
   handoff?: {
     input: StartRunInput;
     pauseId: string;
+    /** The continue's run, recorded with the handoff. A release without the stop proof saves none (§8.8). */
+    submission?: string;
     command?: { from: string; id: string };
     nativeTurn?: string;
     armed?: boolean;
@@ -55,6 +59,32 @@ interface Options {
   open: (saved: LimitRuntimeState) => Promise<RuntimeAdapter>;
   track: (adapter: RuntimeAdapter, result: Extract<Awaited<ReturnType<RuntimeAdapter["startRun"]>>, { ok: true }>, run: string) => void;
   log: (line: string) => void;
+  /** The stop proof of a cancelled paused attempt (§5.7), for the child thread of a subtask attempt. */
+  stop?: TaskStop;
+  proof?: ProofSystem;
+}
+
+/** What the daemon knows about a subtask attempt's stop. Every method is synchronous. */
+export interface TaskStopState {
+  /** Whether a turn of the attempt may still be written to a runtime (durable state only). */
+  dispatchOpen(attempt: string): boolean;
+  /** The cancel is recorded and its stop is not yet complete. */
+  requested(attempt: string): boolean;
+  /** Forget the obligation, inside the owner's completing transaction. */
+  complete(attempt: string): void;
+  /** The thread's startup recovery has finished. */
+  recovered(): boolean;
+  /** A commit may have let a held acknowledgement go. */
+  released(): void;
+}
+
+export interface TaskStop extends TaskStopState {
+  activeRun(): string | null;
+  interrupt(run: string): void;
+  /** Interrupt and release the thread's runtime, as far as that stops anything. */
+  halt(): Promise<void>;
+  /** Finish the attempt's commands and queued follow-ups inside the completing transaction. False: hold. */
+  finalize(attempt: string): boolean;
 }
 
 export function limitPushGroup(state: LimitState): string {
@@ -66,12 +96,22 @@ const MAX_TIMER_DELAY = 60_000;
 const APPLIED = { outcome: "accepted", disposition: "applied" } as const;
 const dispatched = (run: string) => ({ outcome: "accepted", disposition: "dispatched", run } as const);
 const unknown = (run: string) => ({ outcome: "indeterminate", reason: "delivery_unknown", run } as const);
+const LIVE_RUN: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+/** Rolls a transaction back without being a failure. */
+const HOLD = new Error("the owner's transaction holds");
 
 export class ThreadLimit {
   private clearTimer: (() => void) | undefined;
-  private operation: Promise<ApplyResult | undefined> | undefined;
+  private tail: Promise<unknown> = Promise.resolve();
+  private queued = 0;
   private revision = 0;
   private closed = false;
+  /** Continues whose start has not returned and been recorded: their rows may still be bound. */
+  private readonly inFlight = new Set<string>();
+  /** The cancelled attempt whose stop is being driven. */
+  private stopping: string | undefined;
+  private pursuing = false;
+  private checking: "idle" | "running" | "again" = "idle";
 
   constructor(private readonly opts: Options) {}
 
@@ -87,7 +127,9 @@ export class ThreadLimit {
   get held() { return this.waiting || !!this.saved?.handoff; }
   get deliveryUnknown() { return this.record?.data.dispatch?.state === "unknown"; }
   get handoffRun() { return this.saved?.handoff?.input.run; }
-  get resuming() { return this.operation !== undefined; }
+  get resuming() { return this.queued > 0; }
+  private get proof() { return this.opts.proof ?? HOST_PROOF; }
+  private get openRows() { return this.opts.store.submissions.open({ thread: this.thread }); }
 
   private write(run: string, data: LimitState, status: "waiting" | "completed" | "cancelled", commit?: () => void) {
     const taskPaused = status === "waiting" ? this.opts.taskPaused : undefined;
@@ -114,19 +156,27 @@ export class ThreadLimit {
     return resetAt + Math.floor(this.opts.clock.random() * (LIMIT_JITTER_MAX_MS + 1));
   }
 
-  /** Persist the adapter's confirmed run record and any resulting pause or handoff transition together. */
-  recordRun(body: RecordBody, route: RuntimeRoute) {
+  /**
+   * Persist the adapter's confirmed run record and any resulting pause or handoff transition together. `nativeEnd`:
+   * the record is the runtime's own end of the turn.
+   */
+  recordRun(body: RecordBody, route: RuntimeRoute, nativeEnd?: true) {
     const failure = body.data.failure === undefined ? undefined : parseFailure(body.data.failure);
     const saved = this.saved;
     const handoff = saved?.handoff;
     const previous = this.record;
     const continuing = saved && handoff && previous?.data.pauseId === handoff.pauseId && handoff.input.run === body.item;
+    const proof = body.kind === "run" ? this.proofOf(body, nativeEnd) : undefined;
+    const ended = body.kind === "run" && !LIVE_RUN.has(body.status);
     if (!continuing && failure?.class !== "usage_limit") {
-      this.opts.writer.write(body);
+      if (proof) this.opts.writer.atomic(() => { this.opts.writer.write(body); proof(); });
+      else this.opts.writer.write(body);
+      if (ended) this.checkStop();
       return;
     }
     this.opts.writer.atomic(() => {
       this.opts.writer.write(body);
+      proof?.();
       if (continuing && previous.status === "waiting") {
         const { dispatch: _unknown, ...data } = previous.data;
         this.write(previous.run!, { ...data, autoResume: false, resumeAt: null }, "completed");
@@ -159,7 +209,8 @@ export class ThreadLimit {
       } else if (continuing) {
         if (body.status === "running") {
           this.opts.store.setLimitRuntime(this.thread, {
-            ...saved, handoff: { ...handoff, armed: handoff.armed ?? previous.data.autoResume, ...(body.native?.turn && { nativeTurn: body.native.turn }) },
+            ...saved, handoff: { ...handoff, submission: handoff.input.run, armed: handoff.armed ?? previous.data.autoResume,
+              ...(body.native?.turn && { nativeTurn: body.native.turn }) },
           });
         } else {
           this.opts.store.setLimitRuntime(this.thread, null);
@@ -167,6 +218,42 @@ export class ThreadLimit {
       }
     });
     this.arm();
+    if (ended) this.checkStop();
+  }
+
+  /** What a run record says about a submitted turn, to be written with it. */
+  private proofOf(body: RecordBody, nativeEnd?: true): (() => void) | undefined {
+    const { submissions } = this.opts.store;
+    const row = submissions.get(body.item);
+    if (!row) return;
+    // The confirmed run record of a continue is its receipt.
+    const receipt = body.data.trigger === "limit_resume";
+    const terminal = nativeEnd && !LIVE_RUN.has(body.status);
+    if (!receipt && !terminal) return;
+    return () => {
+      if (receipt) submissions.markDelivery(row.run, "accepted", row.run);
+      if (terminal) {
+        submissions.settle(row.run, "native_end", this.opts.clock.now());
+        this.closeUnlessStopped(row);
+      }
+    };
+  }
+
+  /** A settled row closes with its settlement, unless an open stop still depends on it (§5.7). */
+  private closeUnlessStopped(row: Submission): boolean {
+    if (row.attempt && this.opts.stop?.requested(row.attempt)) return false;
+    this.opts.store.submissions.close(row.run, this.opts.clock.now());
+    return true;
+  }
+
+  /** The turn was proven never to have run. */
+  private refuseRow(run: string): void {
+    const { submissions } = this.opts.store;
+    const row = submissions.get(run);
+    if (!row) return;
+    submissions.markDelivery(run, "refused");
+    submissions.settle(run, "refused", this.opts.clock.now());
+    this.closeUnlessStopped(row);
   }
 
   private finishCommand(handoff: NonNullable<LimitRuntimeState["handoff"]>, result: CommandDisposition) {
@@ -186,7 +273,7 @@ export class ThreadLimit {
     if (state.status === "waiting" && state.data.dispatch?.run === run) return;
     this.write(state.run!, { ...state.data, autoResume: false, resumeAt: null, dispatch: { state: "unknown", run } },
       "waiting", () => {
-        this.opts.store.setLimitRuntime(this.thread, { ...saved, handoff: { ...handoff, armed: false } });
+        this.opts.store.setLimitRuntime(this.thread, { ...saved, handoff: { ...handoff, submission: run, armed: false } });
         this.finishCommand(handoff, unknown(run));
       });
   }
@@ -197,8 +284,8 @@ export class ThreadLimit {
       throw new CommandError("not_limited");
     }
     if (command.now) {
-      if (this.operation || !this.opts.canDispatch()) throw new CommandError("busy");
-      return (await this.exclusive(() => this.resume(current, ctx)))!;
+      if (this.queued > 0 || !this.opts.canDispatch()) throw new CommandError("busy");
+      return (await this.serial(() => this.resume(current, ctx)))!;
     }
     if (command.enabled && (current.data.dispatch || this.saved?.handoff)) throw new CommandError("dispatch_unknown");
     if (command.enabled && current.data.resetAt === null) throw new CommandError("no_reset_time");
@@ -210,28 +297,147 @@ export class ThreadLimit {
     return APPLIED;
   }
 
-  private exclusive(work: () => Promise<ApplyResult | undefined>): Promise<ApplyResult | undefined> {
+  /** The one owner's queue: no operation starts before the previous one has settled. */
+  private serial<T>(work: () => T | Promise<T>): Promise<T> {
     this.clearTimer?.();
     this.clearTimer = undefined;
-    const operation = Promise.resolve().then(work);
-    this.operation = operation;
-    return operation.finally(() => {
-      this.operation = undefined;
-      this.arm();
+    this.queued++;
+    const run = this.tail.then(work, work);
+    this.tail = run.catch(() => {});
+    return run.finally(() => {
+      if (--this.queued === 0) this.arm();
     });
   }
 
-  async settled() { await this.operation?.catch(() => {}); }
+  async settled() { await this.tail; }
 
   /** Startup/wake reconciliation uses native history only. */
   async recover() {
-    if (this.operation || this.closed) return;
+    if (this.closed) return;
     if (this.opts.taskPaused) {
       const state = this.record;
       if (state?.status === "waiting") this.opts.taskPaused(state.run!, state.data);
     }
-    if (!this.saved?.handoff) return;
-    await this.exclusive(async () => { await this.reconcile(); return undefined; });
+    if (!this.saved?.handoff && !this.openRows.length) return;
+    await this.serial(async () => {
+      if (this.saved?.handoff) await this.reconcile();
+      this.settle();
+    });
+  }
+
+  /** Settle what this machine itself can prove. Runs in the owner's queue. */
+  private settle(): void {
+    const { store, clock } = this.opts;
+    let released = false;
+    for (const row of this.openRows) {
+      if (row.boot === "") {
+        // Only a change after a readable observation proves a reboot.
+        const boot = this.proof.bootId();
+        if (boot) store.durable(() => store.submissions.stampBoot(row.run, boot));
+        continue;
+      }
+      const evidence = row.settled ?? evaluate(row, this.inFlight.has(row.run), this.proof);
+      if (!evidence || row.settled && row.attempt && this.opts.stop?.requested(row.attempt)) continue;
+      store.atomic(() => {
+        store.submissions.settle(row.run, evidence, clock.now());
+        released = this.closeUnlessStopped(row) || released;
+      });
+    }
+    if (released) this.opts.stop?.released();
+  }
+
+  /** Drive the stop of a cancelled attempt. Never waited on: the effect that asks for it stays until `completeStop`. */
+  requestStop(attempt: string): void {
+    if (this.closed) return;
+    const first = this.stopping !== attempt;
+    this.stopping = attempt;
+    if (first) this.pursueStop();
+    this.checkStop();
+  }
+
+  /** Something the stop may be waiting for happened. */
+  checkStop(): void {
+    const attempt = this.stopping;
+    if (!attempt || this.closed) return;
+    if (this.checking !== "idle") {
+      this.checking = "again";
+      return;
+    }
+    this.checking = "running";
+    void this.completeStop(attempt)
+      .catch(() => this.opts.log(`limit stop check failed thread=${this.thread}`))
+      .finally(() => {
+        const again = this.checking === "again";
+        this.checking = "idle";
+        if (again) this.checkStop();
+      });
+  }
+
+  /**
+   * One round of stopping what an unproven turn may still be doing. It runs outside the queue, so a start that is still
+   * in flight stays reachable.
+   */
+  private pursueStop(): void {
+    const attempt = this.stopping;
+    if (!attempt || this.pursuing || this.closed ||
+        !this.opts.store.submissions.open({ attempt }).some(row => !row.settled)) return;
+    this.pursuing = true;
+    void (async () => {
+      // Native history can name the exact turn: adopt it before stopping, so that its end is observed.
+      if (this.queued === 0 && this.saved?.handoff) await this.serial(async () => { await this.reconcile(); });
+      await this.opts.stop?.halt();
+      this.checkStop();
+    })().catch(() => this.opts.log(`limit stop failed thread=${this.thread}`))
+      .finally(() => { this.pursuing = false; });
+  }
+
+  /**
+   * The settlement gate (§5.7). One synchronous owned transaction decides and writes: the pause, its schedule and saved
+   * state, the pending commands and queued follow-ups, the rows and the obligation.
+   */
+  private completeStop(attempt: string): Promise<boolean> {
+    return this.serial(() => {
+      const stop = this.opts.stop;
+      if (!stop || this.closed) return false;
+      const done = () => {
+        if (this.stopping === attempt) this.stopping = undefined;
+        return true;
+      };
+      if (!stop.requested(attempt)) return done();
+      this.settle();
+      const { store, writer, clock } = this.opts;
+      let active: string | null = null;
+      try {
+        writer.atomic(() => {
+          if (!stop.recovered()) throw HOLD;
+          active = stop.activeRun();
+          if (active) throw HOLD;
+          if (store.submissions.open({ attempt }).some(row => !row.settled) || !stop.requested(attempt) ||
+              !stop.finalize(attempt)) throw HOLD;
+          const state = this.record;
+          if (state && state.data.attempt === attempt) {
+            if (state.status === "waiting") {
+              const { dispatch: _unknown, ...data } = state.data;
+              this.write(state.run!, { ...data, autoResume: false, resumeAt: null }, "cancelled");
+            }
+            store.setLimitRuntime(this.thread, null);
+          }
+          store.submissions.closeAttempt(attempt, clock.now());
+          stop.complete(attempt);
+        });
+      } catch (error) {
+        if (error !== HOLD) throw error;
+        if (active) stop.interrupt(active);
+        return false;
+      }
+      stop.released();
+      return done();
+    });
+  }
+
+  /** The missing-worktree settlement runs in the owner's queue. It stops no process, so it settles and closes no row. */
+  settleMissingWorktree(write: () => void): Promise<void> {
+    return this.serial(write);
   }
 
   private async reconcile(): Promise<string | null> {
@@ -293,7 +499,8 @@ export class ThreadLimit {
     const version = this.revision;
     const saved = this.saved;
     const current = () => !this.closed && this.opts.canDispatch() && this.revision === version &&
-      (!state.data.attempt || this.opts.canResumeTask?.(state.data.attempt, state.data.pauseId) === true);
+      (!state.data.attempt || this.opts.canResumeTask?.(state.data.attempt, state.data.pauseId) === true &&
+        this.opts.stop?.dispatchOpen(state.data.attempt) !== false);
     if (!current()) return this.stale(ctx);
     let adapter: RuntimeAdapter;
     let result;
@@ -339,35 +546,95 @@ export class ThreadLimit {
       run, trigger: "limit_resume", resumes: state.run!, delivery: "new", account: state.data.account,
       message: { item: crypto.randomUUID(), text: LIMIT_RESUME_TEXT, origin: "agent", from: this.thread },
     };
-    const handoff = { input, pauseId: state.data.pauseId, ...(ctx && { command: { from: ctx.from, id: ctx.id } }) };
-    this.opts.store.atomic(() => {
-      this.opts.store.setLimitRuntime(this.thread, { ...saved, handoff });
-      ctx?.persist({ kind: "handoff", accepted: dispatched(run), limit: { pauseId: handoff.pauseId, run } });
-    });
-
-    const guarded = adapter.runtime === CODEX.id ? { ...input, canDispatch: current } : input;
-    const started = await (this.opts.start ? this.opts.start(adapter, guarded) : adapter.startRun(guarded)).catch(() => null);
-    if (this.confirmed(input)) {
-      if (started?.ok) this.opts.track(adapter, started, run);
-      return dispatched(run);
-    }
-    const gated = started && !started.ok ? gateFailure(started.failure) : undefined;
-    if (gated) return this.refuseProfile(state, saved, new ProfileRefusal(gated), ctx, run);
-    if (started && !started.ok && started.failure?.class !== "transport_error") {
-      const scratchUnavailable = this.opts.info.project === null && started.code === "unavailable";
-      const reason = scratchUnavailable ? "unavailable" : started.failure?.class === "runtime_unavailable" ? "runtime_unavailable" : "runtime_error";
-      this.opts.store.atomic(() => {
-        this.opts.store.setLimitRuntime(this.thread, saved);
-        ctx?.persist({ kind: "final", result: { outcome: "rejected", reason } });
-      });
-      if (ctx) throw new CommandError(reason);
+    const handoff = { input, pauseId: state.data.pauseId, submission: run, ...(ctx && { command: { from: ctx.from, id: ctx.id } }) };
+    // A continue of a subtask attempt is recorded until its turn is proven finished, which needs the boot (§5.7).
+    const attempt = state.data.attempt;
+    const boot = attempt ? this.proof.bootId() : null;
+    if (attempt && boot === null) {
+      if (ctx) throw new CommandError("runtime_unavailable");
       this.stop(state, false);
       return;
     }
-    // Some runtimes close during handoff. Leave the queue held and never automatically submit again.
-    const latest = this.record;
-    if (latest?.data.pauseId === handoff.pauseId && this.saved?.handoff?.input.run === run) this.markUnknown({ ...saved, handoff }, latest);
-    return unknown(run);
+    this.inFlight.add(run);
+    try {
+      try {
+        this.opts.store.atomic(() => {
+          // A cancel or a deletion admitted since the probe commits either before this check or after the row exists.
+          if (attempt && (!current() || this.opts.store.deletionFenced(this.thread))) throw HOLD;
+          this.opts.store.setLimitRuntime(this.thread, { ...saved, handoff });
+          if (attempt) this.opts.store.submissions.insert({
+            run, thread: this.thread, attempt, purpose: "limit_resume", runtime: adapter.runtime, boot: boot!,
+            createdAt: this.opts.clock.now(),
+          });
+          ctx?.persist({ kind: "handoff", accepted: dispatched(run), limit: { pauseId: handoff.pauseId, run } });
+        });
+      } catch (error) {
+        if (error !== HOLD) throw error;
+        return this.stale(ctx);
+      }
+
+      let calling = true;
+      const guarded: StartRunInput = {
+        ...input, canDispatch: current,
+        ...(attempt && { submission: { receiving: ({ pid }: { pid: number }) => calling && this.bind(run, boot!, pid) } }),
+      };
+      const started = await (this.opts.start ? this.opts.start(adapter, guarded) : adapter.startRun(guarded)).catch(() => null);
+      calling = false;
+      if (this.confirmed(input)) {
+        if (started?.ok) this.opts.track(adapter, started, run);
+        return dispatched(run);
+      }
+      const gated = started && !started.ok ? gateFailure(started.failure) : undefined;
+      if (gated) return this.refuseProfile(state, saved, new ProfileRefusal(gated), ctx, run);
+      // With a row, the adapter's delivery decides; a start that bound no process wrote nothing.
+      const row = this.opts.store.submissions.get(run);
+      const refused = !!started && !started.ok && (row
+        ? started.delivery === "refused" || !row.process && started.delivery !== "accepted"
+        : started.failure?.class !== "transport_error");
+      if (started && !started.ok && refused) {
+        const scratchUnavailable = this.opts.info.project === null && started.code === "unavailable";
+        const reason = scratchUnavailable ? "unavailable" : started.failure?.class === "runtime_unavailable" ? "runtime_unavailable" : "runtime_error";
+        this.opts.store.atomic(() => {
+          this.refuseRow(run);
+          this.opts.store.setLimitRuntime(this.thread, saved);
+          ctx?.persist({ kind: "final", result: { outcome: "rejected", reason } });
+        });
+        if (ctx) throw new CommandError(reason);
+        this.stop(state, false);
+        return;
+      }
+      // Some runtimes close during handoff. Leave the queue held and never automatically submit again.
+      this.opts.writer.atomic(() => {
+        if (row) this.opts.store.submissions.markDelivery(run, started?.delivery ?? "unknown");
+        const latest = this.record;
+        if (latest?.data.pauseId === handoff.pauseId && this.saved?.handoff?.input.run === run) {
+          this.markUnknown({ ...saved, handoff }, latest);
+        }
+      });
+      return unknown(run);
+    } finally {
+      // The outcome is recorded: an unbound row can now only be unwritten.
+      this.inFlight.delete(run);
+      if (attempt) {
+        this.settle();
+        this.checkStop();
+      }
+    }
+  }
+
+  /** The receiving process of a continue in flight, recorded durably before its first byte (§5.7). */
+  private bind(run: string, boot: string, pid: number): boolean {
+    const { store, clock } = this.opts;
+    const namespace = this.proof.pidNamespace();
+    const identity = this.proof.processKey(pid);
+    if (!this.inFlight.has(run) || identity.kind !== "present" || !namespace || this.proof.bootId() !== boot) return false;
+    try {
+      return store.durable(() => store.submissions.bind(run,
+        { pid, key: identity.key, group: identity.group, ns: namespace, exe: identity.exe, mode: "inherited" }, clock.now()));
+    } catch {
+      this.opts.log(`submission binding failed thread=${this.thread}`);
+      return false;
+    }
   }
 
   /**
@@ -378,6 +645,7 @@ export class ThreadLimit {
     ctx?: CommandContext, run = defaultNewId("run")): undefined {
     this.opts.writer.atomic(() => {
       this.opts.writer.write({ kind: "run", item: run, run, status: "failed", ts: this.opts.clock.now(), data: { failure: refusal.failure } });
+      this.refuseRow(run);
       this.opts.store.setLimitRuntime(this.thread, saved);
       ctx?.persist({ kind: "final", result: { outcome: "rejected", reason: refusal.code as "denied" } });
     });
@@ -424,31 +692,31 @@ export class ThreadLimit {
     });
   }
 
-  cancelTask(run: string, attempt: string, pauseId: string): boolean {
-    const state = this.record;
-    if (!state || state.run !== run || state.data.attempt !== attempt || state.data.pauseId !== pauseId || this.saved?.handoff) return false;
-    if (state.status !== "waiting") return true;
-    this.opts.writer.atomic(() => {
-      this.write(run, { ...state.data, autoResume: false, resumeAt: null }, "cancelled");
-      this.opts.store.setLimitRuntime(this.thread, null);
-    });
-    this.arm();
-    return true;
-  }
-
   arm() {
     this.clearTimer?.();
     this.clearTimer = undefined;
-    if (this.closed || this.operation || !this.opts.canDispatch()) return;
+    if (this.closed || this.queued > 0) return;
     const state = this.record;
-    const recovery = state?.status === "waiting" && state.data.dispatch !== undefined;
-    const resumeAt = state?.status === "waiting" ? state.data.resumeAt : null;
-    if (!recovery && resumeAt === null) return;
-    const delay = recovery ? MAX_TIMER_DELAY : Math.max(0, Math.min(resumeAt! - this.opts.clock.now(), MAX_TIMER_DELAY));
+    const dispatching = this.opts.canDispatch();
+    const recovery = dispatching && state?.status === "waiting" && state.data.dispatch !== undefined;
+    const resumeAt = dispatching && state?.status === "waiting" ? state.data.resumeAt : null;
+    // An unproven turn or an open stop is looked at again every period.
+    const proving = this.stopping !== undefined || this.openRows.length > 0;
+    if (!recovery && resumeAt === null && !proving) return;
+    const delay = recovery || resumeAt === null ? MAX_TIMER_DELAY
+      : Math.max(0, Math.min(resumeAt - this.opts.clock.now(), MAX_TIMER_DELAY));
     this.clearTimer = this.opts.clock.setTimer(delay, () => {
+      const failed = () => this.opts.log(`limit scheduler failed thread=${this.thread}`);
+      if (proving) {
+        void this.serial(() => this.settle()).then(() => {
+          this.pursueStop();
+          this.checkStop();
+        }).catch(failed);
+        if (!recovery && resumeAt === null) return;
+      }
       const work = recovery ? this.recover() : resumeAt! <= this.opts.clock.now()
-        ? this.exclusive(() => this.resume(state!)) : Promise.resolve(this.arm());
-      void work.catch(() => this.opts.log(`limit scheduler failed thread=${this.thread}`));
+        ? this.serial(() => this.resume(state!)) : Promise.resolve(this.arm());
+      void work.catch(failed);
     });
   }
 

@@ -1906,7 +1906,10 @@ export class Subtasks {
     const now = this.now();
     this.journal.tombstone(sender.device, id.attempt, now + MAX_AGE);
     if (!row) {
-      this.journal.emit({ kind: "ack", to: sender.device, ack: { ...idOf(id), state: "cancelled" } });
+      // A turn of an attempt whose records are gone may still run: say nothing, and the parent's resend asks again.
+      if (!this.journal.openSubmissions(id.attempt).length) {
+        this.journal.emit({ kind: "ack", to: sender.device, ack: { ...idOf(id), state: "cancelled" } });
+      }
     } else if (isTerminal(row.state)) {
       if (row.state === "done" && row.cancellingAt === undefined) {
         row.cancellingAt = now;
@@ -1928,6 +1931,21 @@ export class Subtasks {
       }
     }
     return accepted();
+  }
+
+  /**
+   * Whether a turn of the attempt may still be written to a runtime: read from durable state, at the runtime's final
+   * boundary, so a cancel committed before it is always seen (§5.7).
+   */
+  dispatchOpen(attempt: string): boolean {
+    const row = this.journal.target(attempt);
+    return !!row && !isTerminal(row.state) && row.cancellingAt === undefined && !this.stopPending(attempt) &&
+      !this.journal.tombstoned(row.parent, attempt, this.now());
+  }
+
+  /** The attempt's stop is open, or an obligation captured while the boot could not be read is not stamped yet. */
+  stopPending(attempt: string): boolean {
+    return this.journal.stopRequested(attempt) || this.journal.openSubmissions(attempt).some(row => row.boot === "");
   }
 
   private cancelPaused(row: TargetAttempt, pauseId: string): void {

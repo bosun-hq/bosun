@@ -428,6 +428,11 @@ export class ClaudeAdapter implements RuntimeAdapter {
     return this.current && !this.current.finished ? this.current.id : this.adopted?.run ?? null;
   }
 
+  /** An adopted turn belongs to another process; closing this adapter only stops reading its history. */
+  get activeRunOutlivesClose(): boolean {
+    return this.adopted !== undefined;
+  }
+
   /**
    * Claude Code writes a turn's result only once background agents and workflows have finished, so the run
    * stays open after the model's reply ended. A background shell does not hold the result.

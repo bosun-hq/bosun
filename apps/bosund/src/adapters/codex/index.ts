@@ -410,6 +410,9 @@ class CodexAdapter implements RuntimeAdapter {
 
   rolloverReason() { return this.nearLimit ? "session_size" as const : undefined; }
 
+  /** The app server can be shared with other threads, and its turn is only reported while this session holds it. */
+  readonly activeRunOutlivesClose = true;
+
   get nativeThreadId(): string {
     if (!this.thread) throw new CodexAdapterError("runtime_not_ready");
     return this.thread;

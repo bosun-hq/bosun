@@ -55,7 +55,8 @@ import type { TaskDeliverySession } from "./subtasks/journal.ts";
 import { TASK_TOOL_TIMEOUT_SEC, type TaskCaller, type TaskTools, type TaskToolsHost, type TaskResultSchema } from "./subtasks/tools.ts";
 import type { CommandDisposition, CommandProgress, DaemonStore, NativeSession, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
 import type { ThreadWriter } from "./writer.ts";
-import { ThreadLimit, type LimitClock, type LimitRuntimeState } from "./thread-limit.ts";
+import { ThreadLimit, type LimitClock, type LimitRuntimeState, type TaskStopState } from "./thread-limit.ts";
+import type { ProofSystem } from "./process-proof.ts";
 import { evaluatePromptCache, sessionContext, type PromptCacheDiagnostics } from "./session-context.ts";
 import { effectiveMode } from "./adapters/mode.ts";
 import type { PreparedAttachments } from "./attachments.ts";
@@ -119,6 +120,9 @@ export interface ThreadDeps {
   activeAttachmentSender?: (device: string) => boolean;
   canResumeTask?(attempt: string, pauseId: string): boolean;
   taskPaused?(run: string, limit: LimitState): void;
+  /** The stop proof of a cancelled paused attempt (§5.7), for the child thread of a subtask. */
+  taskStop?: TaskStopState;
+  processProof?: ProofSystem;
   taskRun?(run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void;
   taskRecord?(body: RecordBody, runtimeGen: string): void;
   workspaceRun?(): void;
@@ -161,6 +165,8 @@ export interface CommandContext {
 
 const PENDING_KINDS = ["approval_request", "question", "plan_review"] as const;
 const LIVE_RUN: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+/** How long a stop waits for a run it interrupted before it releases the runtime. */
+const STOP_WAIT = 15_000;
 /** Queued task results joined to one parent turn, at most this many and this much text. */
 const RESULT_BATCH_MAX = 8;
 const RESULT_BATCH_BYTES = 512 * 1024;
@@ -199,7 +205,7 @@ export class ThreadRuntime {
   private mcpSession: McpSession | undefined;
   private mcpProxies: ReturnType<typeof startMcpProxy>[] = [];
   private readonly taskApproval: TaskApproval;
-  private readonly taskLimitInterrupts = new Set<string>();
+  private readonly stopInterrupts = new Set<string>();
   private readonly interruptedRecallRuns = new Set<string>();
   private secretSession: { nativeId: string; endpoint: SecretEndpoint } | undefined;
   /** Item in its durable `running` transition / handoff: immutable (`already_dispatched`). */
@@ -235,6 +241,14 @@ export class ThreadRuntime {
     this.taskApproval = new TaskApproval(writer, deps.now, () => this.runtimeEpoch);
     this.limit = new ThreadLimit({
       info, writer, store: deps.store, canDispatch: deps.canDispatch, log: deps.log,
+      ...(deps.processProof && { proof: deps.processProof }),
+      ...(deps.taskStop && { stop: {
+        ...deps.taskStop,
+        activeRun: () => this.adapter?.activeRunId ?? null,
+        interrupt: (run: string) => this.interruptStopped(run),
+        halt: () => this.haltStopped(),
+        finalize: (attempt: string) => this.finalizeStop(attempt),
+      } }),
       ...(deps.defaultAutoResume && { defaultAutoResume: deps.defaultAutoResume }),
       ...(deps.canResumeTask && { canResumeTask: deps.canResumeTask }),
       ...(deps.taskPaused && { taskPaused: deps.taskPaused }),
@@ -294,7 +308,7 @@ export class ThreadRuntime {
       },
       ...(deps.quota && { quota: deps.quota }),
       ...(deps.claudeUsageAccount && { claudeUsageAccount: deps.claudeUsageAccount }),
-      record: (body) => {
+      record: (body, nativeEnd) => {
         if (this.outputRevoked || this.deps.canWrite?.() === false) return;
         if (body.kind === "run") {
           const route = this.adapter?.route ?? { provider: this.info.runtime, model: this.info.model, mode: effectiveMode(this.info.mode, "auto") };
@@ -303,7 +317,7 @@ export class ThreadRuntime {
           const binding = this.binding;
           if (body.status === "completed" && binding && this.acceptedContext.has(body.item) && !this.replacement) {
             this.writer.atomic(() => {
-              this.limit.recordRun(record, route);
+              this.limit.recordRun(record, route, nativeEnd);
               const { rejected: _rejected, ...confirmed } = binding;
               const now = this.deps.now();
               this.binding = {
@@ -313,7 +327,7 @@ export class ThreadRuntime {
               };
               this.saveBinding(this.binding);
             }, true);
-          } else this.limit.recordRun(record, route);
+          } else this.limit.recordRun(record, route, nativeEnd);
           if (!LIVE_RUN.has(body.status)) this.acceptedContext.delete(body.item);
           deps.workspaceRun?.();
         } else {
@@ -458,7 +472,18 @@ export class ThreadRuntime {
     }
   }
 
-  settleMissingWorktree(): void {
+  /**
+   * Cancel what the missing worktree leaves behind, in the limit owner's queue. `also` runs in the same transaction.
+   * This stops no process, so no submitted turn is settled by it.
+   */
+  settleMissingWorktree(also?: () => void): Promise<void> {
+    return this.limit.settleMissingWorktree(() => this.writer.atomic(() => {
+      this.settleMissingWorktreeRecords();
+      also?.();
+    }, true));
+  }
+
+  private settleMissingWorktreeRecords(): void {
     const { store, now } = this.deps;
     if (!store.log.head(this.thread)) {
       store.setSessionReplacement(this.thread, null);
@@ -604,7 +629,7 @@ export class ThreadRuntime {
   /** A subtask uses the same adapter and native acceptance records as client turns. */
   async startTask(
     input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, runtimeGen: string) => void,
-    delivery: "new" | "queue" = "new",
+    delivery: "new" | "queue" = "new", canDispatch?: () => boolean,
   ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true; gated?: true } | null> {
     if (this.deps.store.sessionReplacement(this.thread)) return null;
     let adapter: RuntimeAdapter;
@@ -621,6 +646,7 @@ export class ThreadRuntime {
       const settings = this.runSettings();
       const startedRun = await this.startRun(adapter, {
         run, trigger: delivery === "queue" ? "queue" : "user", delivery, message: input, ...(settings && { settings }),
+        ...(canDispatch && { canDispatch }),
       });
       if (!startedRun.ok) {
         const current = this.deps.store.item(this.thread, input.item);
@@ -666,7 +692,15 @@ export class ThreadRuntime {
         this.writer.write(this.dispatching(body, run));
         return true;
       });
-    }, started, "queue");
+    }, started, "queue", this.followUpGate());
+  }
+
+  /** A follow-up of an attempt is written to the runtime only while no cancel is recorded for it (§5.7). */
+  private followUpGate(): (() => boolean) | undefined {
+    const attempt = this.deps.store.item(this.thread, "itm_thread")?.data.parent as { attempt?: unknown } | undefined;
+    const stop = this.deps.taskStop;
+    const id = attempt?.attempt;
+    return stop && typeof id === "string" ? () => stop.dispatchOpen(id) : undefined;
   }
 
   async startPeerFollowUp(
@@ -681,7 +715,7 @@ export class ThreadRuntime {
         this.writer.write(this.dispatching(body, run));
         return true;
       });
-    }, started, "queue");
+    }, started, "queue", this.followUpGate());
   }
 
   discardTaskFollowUps(): void {
@@ -693,6 +727,12 @@ export class ThreadRuntime {
   }
 
   fenceTaskFollowUps(attempt: string): boolean {
+    const none = this.cancelTaskFollowUps(attempt);
+    return !this.workspaceBusy && none;
+  }
+
+  /** Cancel the attempt's queued follow-ups that no handoff holds. True when none remain. */
+  private cancelTaskFollowUps(attempt: string): boolean {
     const belongs = (body: RecordBody) => body.data.clientTaskAttempt === attempt || body.data.taskFollowUp === true;
     this.writer.atomic(() => {
       for (const body of this.pendingQueue().filter(belongs)) {
@@ -701,19 +741,51 @@ export class ThreadRuntime {
         this.writer.write({ ...body, status: "cancelled", ts: this.deps.now() });
       }
     });
-    return !this.workspaceBusy && !this.pendingQueue().some(belongs);
+    return !this.pendingQueue().some(belongs);
   }
 
-  cancelTaskLimit(run: string, attempt: string, pauseId: string): boolean {
-    const active = this.adapter?.activeRunId;
-    if (active && active !== run) {
-      if (!this.taskLimitInterrupts.has(active)) {
-        this.taskLimitInterrupts.add(active);
-        void this.adapter!.interrupt({ run: active }).catch(() => {}).finally(() => this.taskLimitInterrupts.delete(active));
-      }
+  /** Drive the stop of the attempt's cancel (§5.7). Returns at once. */
+  requestStop(attempt: string): void {
+    this.limit.requestStop(attempt);
+  }
+
+  /** Inside the stop's completing transaction. False: something of the attempt is still being handed over. */
+  private finalizeStop(attempt: string): boolean {
+    const { store, now } = this.deps;
+    if (this.opening || this.locked !== null || this.fetchingQueued || this.closingIdleAdapter || this.doneByRun.size) {
       return false;
     }
-    return this.limit.cancelTask(run, attempt, pauseId);
+    for (const command of store.pendingThreadCommands(this.thread)) {
+      if (command.progress.kind !== "handoff" || !command.progress.limit) continue;
+      store.recordProgress(command.sender, command.id, command.digest, this.thread,
+        { kind: "final", result: this.recoverHandoff(command.progress) }, now());
+    }
+    return this.cancelTaskFollowUps(attempt);
+  }
+
+  private interruptStopped(run: string): void {
+    if (this.stopInterrupts.has(run) || this.adapter?.activeRunId !== run) return;
+    this.stopInterrupts.add(run);
+    void this.adapter.interrupt({ run }).catch(() => {}).finally(() => this.stopInterrupts.delete(run));
+  }
+
+  /**
+   * Stop what a cancelled attempt's runtime may still do, as far as this daemon can: interrupt the exact run, wait for
+   * its own end, then release the adapter. Only the adapter's own process handle is ever signalled, and a shared server
+   * is never stopped under another thread.
+   */
+  private async haltStopped(): Promise<void> {
+    const adapter = this.adapter ?? (this.opening ? await this.opening.catch(() => null) : null);
+    if (!adapter || this.closed) return;
+    const run = adapter.activeRunId;
+    if (run) {
+      this.interruptStopped(run);
+      // Watched on the adapter: a start still in flight has an active run that nothing tracks yet.
+      const giveUp = Date.now() + STOP_WAIT;
+      while (adapter.activeRunId === run && Date.now() < giveUp && !this.closed) await Bun.sleep(20);
+      if (adapter.activeRunId && adapter.activeRunOutlivesClose) return;
+    }
+    if (this.adapter === adapter) await this.closeAdapter();
   }
 
   async interruptTask(run: string, runtimeGen: string): Promise<boolean> {
@@ -1033,6 +1105,7 @@ export class ThreadRuntime {
     if (!adapter) return;
     this.evict(adapter, reason);
     await this.closeNativeAdapter(adapter);
+    this.limit.checkStop();
   }
 
   private closeNativeAdapter(adapter: RuntimeAdapter, terminateEnrollment = false): Promise<void> {
@@ -1653,6 +1726,7 @@ export class ThreadRuntime {
       return await starting;
     } finally {
       if (this.starting === starting) this.starting = undefined;
+      this.limit.checkStop();
     }
   }
 
@@ -2483,6 +2557,9 @@ export class ThreadRuntime {
       return null;
     }
     const clientAttempt = base.data.clientTaskAttempt;
+    // The same check again at the runtime's final boundary, so a cancel recorded meanwhile writes nothing.
+    const taskInputOpen = typeof clientAttempt === "string"
+      ? () => !!this.deps.canDispatchTaskInput?.(clientAttempt) : undefined;
     if (typeof clientAttempt === "string" && !this.deps.canDispatchTaskInput?.(clientAttempt)) {
       if (codexFirstTurn) await releaseUnusedImport();
       this.writer.write({ ...base, status: "cancelled", ts: this.deps.now() });
@@ -2567,7 +2644,8 @@ export class ThreadRuntime {
           ...(batch.length > 0 && { batch: batch.map(toInput) }),
           ...(settings && { settings }), ...(requireNativeReceipt && { requireNativeReceipt }),
           ...(recoveredContext && { recoveredContext }),
-          ...(importAuthority && { canDispatch: canDispatchImport }),
+          ...(importAuthority ? { canDispatch: taskInputOpen ? () => taskInputOpen() && canDispatchImport() : canDispatchImport }
+            : taskInputOpen && { canDispatch: taskInputOpen }),
         }).catch(() => null);
       };
       const replaceAndStart = async (intent: SessionReplacement): Promise<StartRunResult | null> => {
@@ -2810,6 +2888,7 @@ export class ThreadRuntime {
       this.queuedResults.delete(outcome.run);
       for (const item of queued?.items ?? []) this.deps.taskTools?.nativeReceipt(this.thread, queued!.gen, item, "uncertain");
       if (run) this.doneByRun.delete(run);
+      this.limit.checkStop();
       this.interruptedRecallRuns.delete(outcome.run);
       this.mcpSession?.cancel(outcome.run);
       if (this.taskSession?.run === outcome.run) this.taskSession.cancel.abort("turn_ended");

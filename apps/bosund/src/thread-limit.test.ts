@@ -614,7 +614,7 @@ test("a continue the profile gate refuses keeps the gate's failure on a run and 
   }
 });
 
-function childPause(status: "waiting" | "completed" = "waiting", handoff = false) {
+function childPause(status: "waiting" | "completed" = "waiting") {
   const dir = mkdtempSync(join(tmpdir(), "bosun-limit-cancel-"));
   const store = new DaemonStore(new SqliteEventLog(join(dir, "state.db")));
   const threadKey = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
@@ -628,27 +628,36 @@ function childPause(status: "waiting" | "completed" = "waiting", handoff = false
     autoResume: status === "waiting", resumeAt: status === "waiting" ? clock.now() + 60_000 : null, postponed: 0,
   } as const;
   writer.write({ item: LIMIT_ITEM, kind: "limit", run: "run_child", status, ts: clock.now(), data: { ...data } });
-  const saved: LimitRuntimeState = { session: "native-session", route };
-  if (handoff) saved.handoff = { pauseId: data.pauseId, input: { run: "run_continue" } as StartRunInput };
-  store.setLimitRuntime(thread, saved);
+  store.setLimitRuntime(thread, { session: "native-session", route });
   const notices = () => store.items(thread, "notice").length;
   const timers: number[] = [];
+  const stop = { requested: true, completed: 0 };
   const limit = new ThreadLimit({
     info: { thread, runtime: "codex", project: null, cwd: dir, model: null, mode: "read_only", nativeThread: null, createdAt: 1 },
     store, writer, clock: { ...clock, now: clock.now, random: clock.random, setTimer: (delay, tick) => { timers.push(delay); return clock.setTimer(delay, tick); } },
     canDispatch: () => true, attempt: () => data.attempt,
     open: async () => { throw new Error("unexpected open"); }, track: () => {}, log: () => {},
+    stop: {
+      dispatchOpen: () => false, requested: () => stop.requested, recovered: () => true, released: () => {},
+      complete: () => { stop.requested = false; stop.completed++; },
+      activeRun: () => null, interrupt: () => {}, halt: async () => {}, finalize: () => true,
+    },
   });
   const record = () => store.item(thread, LIMIT_ITEM);
+  const completes = async () => {
+    limit.requestStop(data.attempt);
+    await until(() => !stop.requested);
+    await limit.settled();
+  };
   const close = () => { limit.close(); store.close(); rmSync(dir, { recursive: true, force: true }); };
-  return { store, thread, limit, data, record, notices, timers, close };
+  return { store, thread, limit, data, record, notices, timers, stop, completes, close };
 }
 
-test("cancelling a waiting child pause writes it cancelled and drops the schedule and saved runtime", () => {
+test("cancelling a waiting child pause writes it cancelled and drops the schedule and saved runtime", async () => {
   const t = childPause();
   try {
     const before = t.notices();
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    await t.completes();
     const after = parseLimitRecord(t.record());
     expect(after.status).toBe("cancelled");
     expect(after.data).toMatchObject({ pauseId: t.data.pauseId, attempt: t.data.attempt, autoResume: false, resumeAt: null });
@@ -659,40 +668,44 @@ test("cancelling a waiting child pause writes it cancelled and drops the schedul
     expect(t.limit.waiting).toBe(false);
     // A repeated effect after a restart finds nothing waiting and changes nothing.
     const written = JSON.stringify(t.record());
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    t.stop.requested = true;
+    await t.completes();
     expect(JSON.stringify(t.record())).toBe(written);
+    expect(t.stop.completed).toBe(2);
   } finally { t.close(); }
 });
 
-test("cancelling a pause whose continue already completed leaves the record intact", () => {
+test("cancelling a pause whose continue already completed leaves the record intact", async () => {
   const t = childPause("completed");
   try {
     const before = JSON.stringify(t.record());
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(true);
+    await t.completes();
     expect(JSON.stringify(t.record())).toBe(before);
     expect(parseLimitRecord(t.record()).status).toBe("completed");
   } finally { t.close(); }
 });
 
-test("cancelling a pause refuses a saved handoff or a mismatched run, attempt or pause and changes nothing", () => {
-  const t = childPause("waiting", true);
+test("the owner runs its operations one after another and stays busy until the queue drains", async () => {
+  const t = childPause();
   try {
-    const before = JSON.stringify(t.record());
-    const saved = JSON.stringify(t.store.limitRuntime(t.thread));
-    expect(t.limit.cancelTask("run_child", t.data.attempt, t.data.pauseId)).toBe(false);
-    expect(JSON.stringify(t.record())).toBe(before);
-    expect(JSON.stringify(t.store.limitRuntime(t.thread))).toBe(saved);
+    const order: string[] = [];
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const one = t.limit.settleMissingWorktree(async () => { order.push("one starts"); await first.promise; order.push("one ends"); });
+    const two = t.limit.settleMissingWorktree(async () => { order.push("two starts"); await second.promise; order.push("two ends"); });
+    t.limit.requestStop(t.data.attempt);
+    await Bun.sleep(5);
+    expect(order).toEqual(["one starts"]);
+    expect(t.stop.completed).toBe(0);
+    first.resolve();
+    await one;
+    expect(t.limit.resuming).toBe(true);
+    second.resolve();
+    await two;
+    await until(() => t.stop.completed === 1 && !t.limit.resuming);
+    await t.limit.settled();
+    expect(order).toEqual(["one starts", "one ends", "two starts", "two ends"]);
   } finally { t.close(); }
-  const u = childPause();
-  try {
-    const before = JSON.stringify(u.record());
-    for (const [run, attempt, pauseId] of [["run_other", u.data.attempt, u.data.pauseId], ["run_child", "tsk_1.a2", u.data.pauseId],
-      ["run_child", u.data.attempt, "pause_other"]] as const) {
-      expect(u.limit.cancelTask(run, attempt, pauseId)).toBe(false);
-    }
-    expect(JSON.stringify(u.record())).toBe(before);
-    expect(u.store.limitRuntime(u.thread)).not.toBeNull();
-  } finally { u.close(); }
 });
 
 test("a client cancel of a paused child on another machine ends the card cancelled and the pause record cancelled", async () => {
