@@ -105,6 +105,8 @@ export type PreparedThread = Omit<ThreadInfo, "nativeThread"> & {
   profile?: ProfileId;
   creation?: { selection: SettingSelection; settings: RunSettings };
   continuation?: PreparedContinuation;
+  /** A thread fork's sealed prepared state (`PreparedFork`). */
+  fork?: { sealed: string };
 };
 
 export interface Uplink {
