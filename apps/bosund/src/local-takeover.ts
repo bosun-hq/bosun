@@ -564,6 +564,15 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
       return { ok: false as const };
     });
 
+    const refused = (dataDir: string, check: DataDirectoryInspection): LocalTakeoverResult => {
+      const { unknownFeatures, requiredSchemaVersion, inconsistent } = check;
+      const fields = { ...(unknownFeatures && { unknownFeatures }), ...(requiredSchemaVersion !== undefined && { requiredSchemaVersion }),
+        ...(inconsistent && { inconsistent }) };
+      const found = check.schemaVersion ?? MAX_SCHEMA_VERSION + 1;
+      return { state: "schema_too_new", channel: host.channel, dataDir, foundSchemaVersion: found,
+        supportedSchemaVersion: supportedSchemaVersion(found, fields), ...fields };
+    };
+
     // 1. Check whether an already-healthy daemon in THIS channel is newer or identical (P3.B.7).
     const liveProbe = await probe(loc.socketPath, "");
     if (liveProbe.ok && !host.forceRestart && manifest?.phase !== "switching") {
@@ -582,6 +591,7 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
           (!host.stopManagedLaunchd || sha256File(loc.bin) === host.bundled.sha256) &&
           liveProbe.instanceId === manifest.instanceId) {
         const dataCheck = inspectDataDirectory(manifest.active.dataDir, host.identityScope);
+        if (dataCheck.kind === "schema_too_new") return refused(manifest.active.dataDir, dataCheck);
         if (dataCheck.kind === "unreadable") return { state: "failed", channel: host.channel,
           reason: "state_unreadable", otherDataDirs: manifest.otherDataDirs ?? [] };
         if (dataCheck.kind === "same_identity" || dataCheck.kind === "empty") {
@@ -636,14 +646,6 @@ export async function ensureLocalDaemon(host: TakeoverHost): Promise<LocalTakeov
     // Check default data dir.
     if (host.stopManagedLaunchd) validateSlotState(bosunPaths(loc.defaultDataDir));
     const defaultCheck = inspectDataDirectory(loc.defaultDataDir, host.identityScope);
-    const refused = (dataDir: string, check: DataDirectoryInspection): LocalTakeoverResult => {
-      const { unknownFeatures, requiredSchemaVersion, inconsistent } = check;
-      const fields = { ...(unknownFeatures && { unknownFeatures }), ...(requiredSchemaVersion !== undefined && { requiredSchemaVersion }),
-        ...(inconsistent && { inconsistent }) };
-      const found = check.schemaVersion ?? MAX_SCHEMA_VERSION + 1;
-      return { state: "schema_too_new", channel: host.channel, dataDir, foundSchemaVersion: found,
-        supportedSchemaVersion: supportedSchemaVersion(found, fields), ...fields };
-    };
     if (defaultCheck.kind === "schema_too_new") return refused(loc.defaultDataDir, defaultCheck);
     if (defaultCheck.kind === "unreadable") return { state: "failed", channel: host.channel, reason: "state_unreadable", otherDataDirs };
     if (defaultCheck.kind === "other_account" || defaultCheck.kind === "unrecognized") {

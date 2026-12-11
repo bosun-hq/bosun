@@ -6271,7 +6271,8 @@ wrote it. Restore it from a verified backup. A store with a malformed
 name table is also refused. A store with names below version 9 is refused
 as inconsistent until a build that knows every name repairs it. Repair
 raises the version to 9 if any name still applies. If every name can
-be cleared, repair keeps the numbered version.
+be cleared, repair keeps the numbered version, raising it if the
+remaining numbered state requires a higher version up to 8.
 A release
 whose newest version is 8 or below refuses version 9, but it may convert
 the store's journal mode before it refuses. Later features each define

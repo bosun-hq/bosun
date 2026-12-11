@@ -4,7 +4,7 @@ import { createInterface } from "node:readline/promises";
 import { basename, join } from "node:path";
 import { isDeviceId, isProjectId } from "@bosun/identity";
 // accessSync checks whether the service executable can be launched by this user.
-import { accessSync, constants, existsSync, openSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, openSync, statSync } from "node:fs";
 import { ReadStream } from "node:tty";
 import { type ParsedArgs, UsageError, flagString, parseArgs, rejectUnknown } from "./args.ts";
 import { type BosunPaths, type Env, bosunHome, bosunPaths, loadOrCreateConfig, readConfig, userHome } from "./config.ts";
@@ -598,6 +598,9 @@ function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
     }
     io.out(inspection.refusal ? `${refusalMessage(inspection.refusal)}\n` : `This bosun (${VERSION}) opens it.\n`);
     return inspection.refusal ? 1 : 0;
+  }
+  if (!lstatSync(paths.home, { throwIfNoEntry: false })) {
+    throw new Error(action === "recover" ? "no local state to recover" : "no local state to repair");
   }
   const release = slotLock(paths, "operator");
   if (!release) throw new Error("another Bosun operation is using this enrollment");
