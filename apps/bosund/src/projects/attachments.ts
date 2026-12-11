@@ -1,10 +1,15 @@
 // Attachment rows: the threads bound to a worktree they do not own. Every change to a row goes through this module, so
 // that the row, the managed target's `roster` and discard binding, and `attach_seq` commit together.
 import type { Database } from "bun:sqlite";
+import { WORKSPACE_ATTACHMENT_ITEM, type RecordBody } from "@bosun/protocol";
 import { ownedTransaction } from "../local-fences.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
+import type { LinkedBinding } from "./linked-verify.ts";
 
 export type AttachmentState = "prepared" | "attached" | "missing";
+/** What a row binds: a user-made worktree's location and identities, or a managed workspace and its directory. */
+export type LinkedData = LinkedBinding & { branch: string | null };
+export type ManagedData = { workspace: string; path: string; branch: string | null };
 export interface Attachment {
   thread: string;
   source: "managed" | "linked";
@@ -16,6 +21,16 @@ export interface Attachment {
   data: Record<string, unknown>;
   /** The identity of the attached directory. A managed one may have no birth time ("0"). */
   root: DirectoryIdentity;
+}
+
+/** The thread's `workspace_attachment` item. It names no location. */
+export function attachmentItem(
+  { source, target }: Pick<Attachment, "source" | "target">, branch: string | null, state: "attached" | "missing", ts: number,
+): RecordBody {
+  return {
+    item: WORKSPACE_ATTACHMENT_ITEM, kind: "workspace_attachment", status: "completed", ts,
+    data: { workspace: target, source, ...(source === "managed" && { owner: target }), branch, state },
+  };
 }
 
 /** Whether the target has a row in any state. A managed target with one takes no part in cleanup. */

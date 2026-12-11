@@ -28,16 +28,15 @@ const AUDIT: Record<string, [number, string]> = {
   "adapters/factory.ts projectGit(": [1, "P at launch: the runtime's root, checked before its first input"],
   "adapters/tool-images.ts openProjectRoot(": [1, "D"],
   "artifacts/pack.ts openProjectRoot(": [2, "D; packDirectoryAsSite takes a caller's own directory"],
-  "bosund.ts accessRoot(": [1, "read admission, followed by D or P"],
   "bosund.ts blocked(": [7, "pre-check"],
   "bosund.ts importRoots(": [2, "none: native history grouping, managed rows only"],
-  "bosund.ts info.cwd": [29, "verified through verifiedRoot, readRoot or verifyRuntimeFolder"],
+  "bosund.ts info.cwd": [31, "verified through verifiedRoot, readRoot or verifyRuntimeFolder"],
   "bosund.ts openEditor(": [1, "accepted"],
-  "bosund.ts owns(": [13, "binding checks"],
-  "bosund.ts projectGit(": [1, "P: subtask base lookup"],
+  "bosund.ts owns(": [6, "binding checks"],
+  "bosund.ts projectGit(": [2, "P: subtask base lookup and the attached branch observation"],
   "bosund.ts recordedRoot(": [2, "wire comparison, no disk access"],
   "bosund.ts registeredRoot(": [3, "readRoot and its two existence checks"],
-  "bosund.ts verifiedRoot(": [6, "the resolver"],
+  "bosund.ts verifiedRoot(": [11, "the resolver"],
   "files/descriptor.ts openProjectRoot(": [1, "D: the opener"],
   "files/worker.ts openProjectRoot(": [1, "D"],
   "handoff-workspace.ts workspaceGit(": [1, "P: a handoff summary of the thread's own directory"],
@@ -92,7 +91,7 @@ test("every site that takes a thread's directory is classed", () => {
 // Every purpose the resolver is asked for, with the case below that covers it. A new purpose does not type-check here.
 const PURPOSES: Record<RootPurpose, string> = {
   artifact: "artifacts", read: "file reads and tree", recall: "file reads and tree", watch: "pull request watcher",
-  runtime: "runtime launch", subtask: "subtask base lookup", editor: "editor",
+  runtime: "runtime launch", subtask: "subtask base lookup", editor: "editor", terminal: "attached-threads.test.ts",
 };
 
 /** Move the worktree away and put a lookalike at its path: same registration marker, different content. */
@@ -145,7 +144,7 @@ test("the resolver gives a bound thread's directory with the identities just ver
     const restore = replace(h.cwd);
     expect(h.workspaces.unchanged(root)).toBe(false);
     restore();
-    expect(Object.keys(PURPOSES).length).toBe(7);
+    expect(Object.keys(PURPOSES).length).toBe(8);
   } finally {
     await h.cleanup();
   }

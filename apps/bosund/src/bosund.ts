@@ -69,11 +69,12 @@ import {
   MAX_RUNTIME_BILLING_TTL_MS, parseRuntimeBillingSet, RUNTIME_BILLING_SET,
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
-  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand, parseProjectWorkspacesCommand,
+  type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_ATTACHMENT_ITEM, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand, parseProjectWorkspacesCommand,
 } from "@bosun/protocol";
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
 import { ProjectFileError } from "./files/index.ts";
+import { setAttachmentState } from "./projects/attachments.ts";
 import { listProjectWorkspaces, type ListingHost } from "./projects/listing.ts";
 import { fileSpoolBudget, FRAME_TTL_MS, isFileOperation, parseFileRequest, prepareFileResult } from "./files/results.ts";
 import { type GitHubOptions } from "./prs/index.ts";
@@ -577,12 +578,15 @@ export class Bosund {
       changed: () => { this.publishInventory(); this.wakeTasks(); },
       error: () => this.log("workspace refresh deferred"),
       log: message => this.log(message),
+      // Settled outside the read that noticed it.
+      proven: thread => queueMicrotask(() => void this.settleAttachment(thread).catch(error =>
+        this.log(`missing worktree settlement failed thread=${thread} error=${errorName(error)}`))),
       threadRoots: () => opts.store.threads().filter(info => !opts.store.isImportedThread(info.thread))
         .map(info => ({ thread: info.thread, cwd: info.cwd, recovered: this.recovered.has(info.thread) })),
     });
     this.recallHistory = new RecallHistory({
       identity: opts.identity, store: opts.store, ...(opts.relay && { relay: opts.relay }),
-      isolated: thread => this.workspaces.owns(thread),
+      isolated: thread => this.workspaces.bound(thread),
       hidden: thread => thread === this.subtasks?.journal.incomingThread(),
     });
     this.mcp = new McpManagement(
@@ -706,8 +710,12 @@ export class Bosund {
       profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
     this.taskGrants = new TaskRefGrants(opts.store);
-    this.reads = new ReadAccess(opts.store, opts.identity, opts.projects, this.taskGrants, this.now, (thread, checkout, signedPath) =>
-      signedPath === (this.workspaces.owns(thread) ? undefined : checkout) ? this.workspaces.accessRoot(thread, checkout) : undefined);
+    this.reads = new ReadAccess(opts.store, opts.identity, opts.projects, this.taskGrants, this.now, (thread, checkout, signedPath) => {
+      // A bound thread's signed header names no path, and its directory is given only once verified.
+      const bound = this.workspaces.bound(thread);
+      if (signedPath !== (bound ? undefined : checkout)) return;
+      return bound ? this.workspaces.verifiedRoot(thread, "read")?.path : checkout;
+    });
     const directory = opts.taskMcp ?? (this.inventory && opts.relay?.token === undefined ? {
       targets: () => this.inventory!.taskTargets(), cap: (target: string) => target === this.deviceId
         ? this.subtasks.taskPolicy(target).rule.maxMode : undefined,
@@ -922,6 +930,11 @@ export class Bosund {
     const registration = this.opts.projects.resolve(project);
     if (!registration) return;
 
+    if (this.workspaces.attached(thread)) {
+      if (verifyHeader && signed?.path !== undefined) return;
+      const root = this.workspaces.verifiedRoot(thread, "terminal");
+      return root?.path === info.cwd ? { path: root.path, ...root.identity } : null;
+    }
     const isolated = this.workspaces.owns(thread);
     const checkout = isolated ? this.workspaces.terminalCheckout(thread, project) : info.cwd;
     if (registration.path !== checkout) return;
@@ -1894,12 +1907,20 @@ export class Bosund {
       this.recovered.add(rt.thread);
       return;
     }
+    // A missing worktree is settled history: the thread recovers closed.
+    if (this.workspaces.attached(rt.thread) &&
+        (this.workspaces.missingAttachment(rt.thread) || await this.settleAttachment(rt.thread))) {
+      this.recoveryFailed.delete(rt.thread);
+      this.recovered.add(rt.thread);
+      return;
+    }
+    if (this.recovered.has(rt.thread) || this.recovering.has(rt.thread)) return;
     let complete = false;
     try {
       using reservation = this.reserveRuntimeProject(rt.info, true);
       this.recovering.add(rt.thread);
       const repairGenesis = !store.log.head(rt.thread);
-      if (repairGenesis || this.workspaces.owns(rt.thread)) {
+      if (repairGenesis || this.workspaces.bound(rt.thread)) {
         await this.verifyRuntimeFolder(rt.info);
         if (this.stopping || this.threads.get(rt.thread) !== rt || !identity.canWriteThread(rt.thread)) return;
         if (!this.runtimeProjectMatches(rt.info, repairGenesis)) throw new CommandError("unavailable");
@@ -4616,6 +4637,8 @@ export class Bosund {
     if (!project || info.project !== project || !registration ||
         !links || links.length !== 1 || links[0]?.path !== registration.path ||
         links[0].remote?.toLowerCase() !== "github.com/" + repo) throw new CommandError("not_found");
+    // Every checkout from an attached thread would switch the branch of a worktree it does not own (§5.6.3).
+    if (this.workspaces.attached(thread) && signed?.path === undefined) throw new CommandError("conflict");
     try {
       const pin = projects.terminalDirectory?.(project);
       if (projects.terminalDirectory && (!pin || pin.path !== registration.path || !verifyDirectoryName(pin))) {
@@ -4640,7 +4663,8 @@ export class Bosund {
       if (this.opts.store.isImportedThread(info.thread)) continue;
       // Runtime folder admission requires the recorded cwd to be canonical before dispatch.
       // Do not resolve unrelated stored checkout paths while holding this checkout's lock.
-      if (info.cwd === root && (!this.recovered.has(info.thread) || this.workspaceRuntime(info.thread).active)) {
+      if ((info.cwd === root || this.workspaces.rootIs(info.thread, root)) &&
+          (!this.recovered.has(info.thread) || this.workspaceRuntime(info.thread).active)) {
         throw new CommandError("busy");
       }
     }
@@ -5021,7 +5045,7 @@ export class Bosund {
       }
       const signed = this.reads.ownedProject(info.thread);
       const checkout = signed && this.opts.projects.resolve(signed.id)?.path;
-      return !!signed && !!checkout && signed.path === (this.workspaces.owns(info.thread) ? undefined : checkout) &&
+      return !!signed && !!checkout && signed.path === (this.workspaces.bound(info.thread) ? undefined : checkout) &&
         this.workspaces.recordedRoot(info.thread, checkout) === info.cwd;
     } catch {
       return false;
@@ -5054,17 +5078,19 @@ export class Bosund {
 
   /** The directory a thread's file reads use. A bound thread's is verified now and carries its identity. */
   private readRoot(thread: string): { path: string; identity?: DirectoryIdentity } | undefined {
+    // Verified before anything else looks: the registration check verifies again, and must not supply the identity.
+    const bound = this.workspaces.bound(thread);
+    const verified = bound ? this.workspaces.verifiedRoot(thread, "read") : undefined;
     const path = this.reads.registeredRoot(thread);
     if (!path) return;
-    if (!this.workspaces.bound(thread)) return { path };
-    const verified = this.workspaces.verifiedRoot(thread, "read");
+    if (!bound) return { path };
     return verified?.path === path ? { path, identity: verified.identity } : undefined;
   }
 
   private prWatcherRoot(thread: string): string | undefined {
     const binding = this.reads.ownedProject(thread);
     const checkout = binding && this.opts.projects.resolve(binding.id)?.path;
-    if (checkout && binding.path === (this.workspaces.owns(thread) ? undefined : checkout)) {
+    if (checkout && binding.path === (this.workspaces.bound(thread) ? undefined : checkout)) {
       return this.workspaces.bound(thread) ? this.workspaces.verifiedRoot(thread, "watch")?.path : checkout;
     }
   }
@@ -5076,6 +5102,7 @@ export class Bosund {
     }
     const checkout = this.opts.projects.resolve(info.project)?.path;
     if (!checkout) throw new CommandError("unknown_project");
+    if (this.workspaces.attached(info.thread)) return this.verifyAttachedFolder(info, info.project, checkout);
     const probes = await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
     const verified = await this.workspaces.verifyRuntimeRoot(info.thread, checkout).catch(error => {
       if (error instanceof ProtocolError && (error.code === "not_readable" || error.code === "busy")) {
@@ -5087,6 +5114,46 @@ export class Bosund {
         this.opts.projects.resolve(info.project)?.path !== checkout) throw new CommandError("unavailable");
     const root = probes.find(probe => probe.status === "ready" && probe.directory.path === info.cwd);
     if (root?.status === "ready") this.workspaces.recordRoot(info.thread, root.directory);
+  }
+
+  private async verifyAttachedFolder(info: ThreadInfo, project: string, checkout: string): Promise<void> {
+    await this.verifyProjectFolders(project, [checkout]);
+    const check = await this.workspaces.probeAttachment(info.thread);
+    if (check === "replaced" || check === "absent") await this.settleAttachment(info.thread);
+    if (check === "denied") throw new CommandError("not_readable");
+    if (check !== "verified") throw new CommandError("unavailable");
+    const root = this.workspaces.verifiedRoot(info.thread, "runtime");
+    if (root?.path !== info.cwd) throw new CommandError("unavailable");
+    this.workspaces.recordRoot(info.thread, root.identity);
+  }
+
+  /** §5.11 "Missing worktree": end unsent work, record the state and close the thread, once. */
+  private async settleAttachment(thread: string): Promise<boolean> {
+    const rt = this.threads.get(thread);
+    if (!rt || this.stopping || !this.opts.identity.canWriteThread(thread)) return false;
+    return await this.workspaces.settleMissing(thread, attachment => {
+      rt.writer.atomic(() => {
+        setAttachmentState(this.opts.store.log.db, thread, "missing");
+        rt.settleMissingWorktree();
+        const item = this.opts.store.item(thread, WORKSPACE_ATTACHMENT_ITEM);
+        if (item) {
+          rt.writer.write({ ...item, ts: this.now(), data: { ...item.data, state: "missing" } });
+        }
+      }, true);
+    });
+  }
+
+  /** §5.11: the branch of an attached worktree may move under the thread; its item follows it. */
+  private async observeAttachment(thread: string): Promise<void> {
+    const rt = this.threads.get(thread);
+    const root = this.workspaces.attached(thread) ? this.workspaces.verifiedRoot(thread, "runtime") : undefined;
+    if (!rt || !root || !this.opts.identity.canWriteThread(thread)) return;
+    const head = await runArgv(projectGit(root.path, ["symbolic-ref", "--quiet", "HEAD"]), { cwd: "/", timeoutMs: 2_000 });
+    const branch = head.exitCode === 0 ? head.stdout.trim() : head.exitCode === 1 ? null : undefined;
+    // Read by path: discarded if the directory changed meanwhile.
+    const item = this.opts.store.item(thread, WORKSPACE_ATTACHMENT_ITEM);
+    if (branch === undefined || !item || item.data.branch === branch || !this.workspaces.unchanged(root)) return;
+    rt.writer.write({ ...item, ts: this.now(), data: { ...item.data, branch } });
   }
 
   private probeProjectFolder(path: string) {
@@ -5415,7 +5482,7 @@ export class Bosund {
       data: {
         machine: this.deviceId, runtime: info.runtime,
         ...(info.creation?.settings ?? (info.model ? { model: info.model } : {})), mode: info.mode,
-        project: info.project === null ? null : { id: info.project, ...(!this.workspaces.owns(info.thread) && { path: info.cwd }) },
+        project: info.project === null ? null : { id: info.project, ...(!this.workspaces.bound(info.thread) && { path: info.cwd }) },
         ...(info.continuation && { runtimeEpoch: 0,
           continuedFrom: { sourceThread: info.continuation.sourceThread, method: info.continuation.method },
           ...(info.continuation.method === "context" && { continuationContext: info.continuation.context }) }),
@@ -5707,8 +5774,11 @@ export class Bosund {
             }
           },
         } : {}),
-      ...(this.workspaces.owns(info.thread) && {
-        workspaceRun: () => this.workspaces.observe(info.thread),
+      ...(this.workspaces.bound(info.thread) && {
+        workspaceRun: () => {
+          this.workspaces.observeBound(info.thread);
+          void this.observeAttachment(info.thread).catch(error => this.log(`worktree observation failed error=${errorName(error)}`));
+        },
         workspaceBlocked: () => this.workspaces.blocked(info.thread),
       }),
       defaultAutoResume: child => {
@@ -5736,6 +5806,7 @@ export class Bosund {
       canWrite: () => this.opts.identity.canWriteThread(info.thread),
       canDispatch: () => this.drained && !this.stopping && this.recovered.has(info.thread) &&
         !this.workspaces.blocked(info.thread) && !this.workspaces.checkoutLocked(info.cwd) && (!info.scratch || !this.opts.store.scratchRemoval(info.thread)) &&
+        (!this.workspaces.bound(info.thread) || !!this.workspaces.verifiedRoot(info.thread, "runtime")) &&
         (project === null || !this.retirement ||
           this.retirement.available(project, "runtime") && this.runtimeProjectMatches(info)) &&
         this.opts.identity.canWriteThread(info.thread),

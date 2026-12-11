@@ -10,10 +10,12 @@ import type { ProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
-import { attachmentOf, attachmentsOf, countAttached, insertAttachment, isAttached, type Attachment } from "./attachments.ts";
+import { attachmentOf, attachmentsOf, countAttached, insertAttachment, isAttached, type Attachment, type LinkedData } from "./attachments.ts";
+import { linkedScope } from "./attach-targets.ts";
 import { ContinuationPins } from "./continuation-pins.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
 import { chainContains, directoryIdentityAt, type AncestorChain } from "./linked-identity.ts";
+import { checkLinked, probeLinked, type LinkedCheck } from "./linked-verify.ts";
 import { resolveWorkspaceBase, workspacePrTarget, type WorkspacePrTarget } from "./workspace-base.ts";
 import {
   canonical, gitCommit, gitCommon, gitWorktrees, protectedWorkspaceBlockers, visibleWorkspaceIndex,
@@ -78,6 +80,8 @@ type WorkspaceOptions = {
   changed: () => void;
   error: () => void;
   log?: (message: string) => void;
+  /** An attached worktree was just proven absent or replaced: settle its thread. */
+  proven?: (thread: string) => void;
   /** The writer's threads that have a working directory of their own, for activity inside a worktree. */
   threadRoots?: () => Iterable<{ thread: string; cwd: string; recovered: boolean }>;
 };
@@ -89,7 +93,7 @@ export type ManagedTarget = {
 
 /** The places that take a bound thread's directory (§5.11); each is audited in root-consumers.test.ts. */
 export type RootPurpose =
-  "artifact" | "read" | "recall" | "watch" | "runtime" | "subtask" | "editor";
+  "artifact" | "read" | "recall" | "watch" | "runtime" | "subtask" | "editor" | "terminal";
 type Directory = { path: string; identity: DirectoryIdentity };
 /** A bound directory just verified, with the identities a consumer checks what it opens against. */
 export type VerifiedRoot = Directory & { gitDir: Directory; common: Directory };
@@ -305,7 +309,18 @@ export class Workspaces {
 
   blocked(id: string): boolean {
     const row = this.get(id);
-    return this.removing.has(id) || !!(row?.removal || row?.cleaned);
+    return this.removing.has(id) || !!(row?.removal || row?.cleaned) || !row && this.missingAttachment(id);
+  }
+
+  /** A thread bound to a worktree it does not own. */
+  attached(thread: string): boolean {
+    const kind = this.binding(thread)?.kind;
+    return kind === "managed" || kind === "linked";
+  }
+
+  /** Its worktree was proven absent or replaced. The state never reverts. */
+  missingAttachment(thread: string): boolean {
+    return attachmentOf(this.options.store.log.db, thread)?.state === "missing";
   }
 
   removalPending(id: string): boolean {
@@ -323,7 +338,14 @@ export class Workspaces {
   /** Runtime wires use recorded registration here. Disk access is verified separately before use. */
   recordedRoot(id: string, checkout: string): string | undefined {
     const row = this.get(id);
-    if (!row) return checkout;
+    if (!row) {
+      const attachment = attachmentOf(this.options.store.log.db, id);
+      if (!attachment) return checkout;
+      if (attachment.state === "attached" && this.options.projects.resolve(attachment.project)?.path === checkout) {
+        return String(attachment.data.path);
+      }
+      return;
+    }
     if (!this.blocked(id) && row.gitDir && row.checkout === checkout) return row.path;
   }
 
@@ -576,18 +598,108 @@ export class Workspaces {
    */
   verifiedRoot(thread: string, purpose: RootPurpose): VerifiedRoot | undefined {
     const binding = this.binding(thread);
-    if (binding?.kind !== "owned" || this.blocked(thread)) return;
-    const { row } = binding;
+    if (!binding || this.blocked(thread)) return;
+    let verified: VerifiedRoot | undefined;
+    if (binding.kind === "owned") verified = this.rowRoot(binding.row);
+    else {
+      // A preparation is not yet a thread, and a missing worktree never comes back.
+      if (binding.attachment.state !== "attached") return;
+      const checked = this.checkAttachment(binding.attachment);
+      if (checked.check === "replaced" || checked.check === "absent") this.options.proven?.(thread);
+      verified = checked.root;
+    }
+    if (verified) this.afterVerify?.(thread, purpose);
+    return verified;
+  }
+
+  /** The directory of a provisioned workspace, verified between two reads of the same identities. */
+  private rowRoot(row: Workspace): VerifiedRoot | undefined {
     const checkout = this.options.projects.resolve(row.project)?.path;
     const root = directoryAt(row.path);
     const gitDir = row.gitDir ? directoryAt(row.gitDir) : undefined;
     const common = directoryAt(row.common);
     if (!checkout || !root || !gitDir || !common) return;
     const verified = { ...root, gitDir, common };
-    // Verified between two reads of the same identities, so what is returned is what was checked.
-    if (!this.hasRegisteredPath(row, checkout) || !this.unchanged(verified)) return;
-    this.afterVerify?.(thread, purpose);
-    return verified;
+    if (this.hasRegisteredPath(row, checkout) && this.unchanged(verified)) return verified;
+  }
+
+  /** Check an attached directory against the identities recorded at admission. */
+  private checkAttachment(attachment: Attachment): { check: LinkedCheck; root?: VerifiedRoot } {
+    if (attachment.source === "linked") {
+      const data = attachment.data as unknown as LinkedData;
+      const check = checkLinked(data, linkedScope({ projects: this.options.projects, workspaces: this }, attachment.project));
+      if (check !== "verified") return { check };
+      return { check, root: {
+        path: data.path, identity: data.identities.path,
+        gitDir: { path: data.gitDir, identity: data.identities.gitDir },
+        common: { path: data.common, identity: data.identities.common },
+      } };
+    }
+    const row = this.get(attachment.target);
+    if (!row?.gitDir || row.cleaned || row.removal) return { check: "unavailable" };
+    const found = directoryAt(row.path)?.identity;
+    if (!found) {
+      // Absent while Bosun's own worktree root is there: removed outside Bosun.
+      try { lstatSync(row.path); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && directoryAt(this.root)) return { check: "absent" };
+      }
+      return { check: "unavailable" };
+    }
+    const bound = attachment.root;
+    if (found.device !== bound.device) return { check: "unavailable" };
+    if (found.inode !== bound.inode || bound.birthtimeNs !== "0" && found.birthtimeNs !== bound.birthtimeNs) {
+      return { check: "replaced" };
+    }
+    const root = this.rowRoot(row);
+    return root ? { check: "verified", root } : { check: "unavailable" };
+  }
+
+  /** The probed form, for recovery, dispatch and settlement: a folder the user has not granted holds only its probe. */
+  async probeAttachment(thread: string): Promise<LinkedCheck> {
+    const attachment = attachmentOf(this.options.store.log.db, thread);
+    if (!attachment || attachment.state === "prepared") return "unavailable";
+    if (attachment.source === "linked") {
+      const scope = linkedScope({ projects: this.options.projects, workspaces: this }, attachment.project);
+      return probeLinked(attachment.data as unknown as LinkedData, scope, this.options.home);
+    }
+    const row = this.get(attachment.target);
+    if (!row) return "unavailable";
+    try { await this.verifyRuntimeRoot(row.id, row.checkout); } catch (error) {
+      return error instanceof ProtocolError && error.code === "not_readable" ? "denied" : "unavailable";
+    }
+    return this.checkAttachment(attachment).check;
+  }
+
+  /**
+   * Prove again, under the thread's lock, that an attached worktree is gone, and let `settle` record it in one durable
+   * transaction with the state change. True when this call settled it.
+   */
+  settleMissing(thread: string, settle: (attachment: Attachment) => void): Promise<boolean> {
+    return this.serial(`link:${thread}`, async () => {
+      if (attachmentOf(this.options.store.log.db, thread)?.state !== "attached") return false;
+      const check = await this.probeAttachment(thread);
+      const attachment = attachmentOf(this.options.store.log.db, thread);
+      if (attachment?.state !== "attached" || check !== "replaced" && check !== "absent" || !this.options.activeOwner()) {
+        return false;
+      }
+      settle(attachment);
+      if (attachment.source === "managed") this.observe(attachment.target);
+      return true;
+    });
+  }
+
+  /** After a run: refresh what the thread's worktree is, for the workspace it owns or attached. */
+  observeBound(thread: string): void {
+    const binding = this.binding(thread);
+    if (binding?.kind === "managed") this.observe(binding.attachment.target);
+    else this.observe(thread);
+  }
+
+  /** Whether a thread's recorded root identity is this directory, however its path spells it. */
+  rootIs(thread: string, path: string): boolean {
+    const recorded = this.rootIdentities.get(thread);
+    const found = directoryAt(path)?.identity;
+    return !!recorded && !!found && Bun.deepEquals(recorded, found);
   }
 
   /** Whether the directories of a verified root are still the ones found there. */
