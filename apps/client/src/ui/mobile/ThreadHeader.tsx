@@ -37,6 +37,7 @@ export function ThreadHeader(props: {
               <Text ref={measured("header:presence-text")} class="min-w-0 shrink truncate text-xs leading-4 text-description">
                 <Text>{line().machine}</Text>
                 <Text>{line().project ? ` · ${line().project}` : ""}</Text>
+                <Text>{line().workspace ? ` · ${line().workspace}` : ""}</Text>
               </Text>
             </View>
           )}

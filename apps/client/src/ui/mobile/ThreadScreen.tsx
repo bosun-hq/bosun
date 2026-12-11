@@ -23,6 +23,8 @@ import { ThreadHeader } from "./ThreadHeader";
 import { PullRequestSheet } from "./PullRequestSheet";
 import { headerEdgeOffset, presence, threadBanner } from "./threadHeaderModel";
 import { FilesSheet, RelationshipsSheet, relationshipRows } from "./ThreadSheets";
+import { WorkspaceSheet } from "./WorkspaceSheet";
+import { chipOf } from "../WorkspaceChip";
 import { ThreadTimeline, TimelineNotices } from "./ThreadTimeline";
 
 export function ThreadScreen(props: { env: MobileEnv; id: string }) {
@@ -34,7 +36,7 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   let list: ListRef | undefined;
   // How far the timeline is scrolled: the header's bottom edge shows once content passes under it.
   const scrolled = signal(0);
-  const sheet = signal<"relationships" | "files" | "pull-requests" | null>(null);
+  const sheet = signal<"relationships" | "files" | "pull-requests" | "workspace" | null>(null);
   // The page's own sheets cover the composer: its shortcuts must not send a draft nobody can see.
   coverWhile(nav, () => sheet() !== null);
 
@@ -47,7 +49,9 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
   };
   const line = () => {
     const location = summary()?.location;
-    return location ? presence(machine(), location.machineId, projectLabel(location, s.registeredProjects()) || "无项目") : null;
+    const chip = chipOf(s, summary());
+    return location ? presence(machine(), location.machineId, projectLabel(location, s.registeredProjects()) || "无项目",
+      chip && { branch: chip.branch, sharers: chip.sharers }) : null;
   };
   const banner = () => threadBanner({ connection: s.connection(), machine: machine(), readOnly: s.readOnly() });
   const reconnectPhase = createLoadPhase(() => banner()?.kind === "connecting");
@@ -147,7 +151,10 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
         path={() => s.mobileFilesRequest()?.path}
         line={() => s.mobileFilesRequest()?.line}
         onClose={() => { sheet.set(null); s.clearMobileFilesRequest(); }}
+        onWorkspace={() => { s.clearMobileFilesRequest(); sheet.set("workspace"); }}
       />
+      <WorkspaceSheet store={s} open={sheet() === "workspace"} onClose={closeSheet}
+        onOpenThread={(tid) => { closeSheet(); cards.openThread(tid); }} />
       <MediaLayer store={s} />
     </View>
   );

@@ -83,6 +83,8 @@ import { progressView, subtaskItem, type RunProgress } from "./data/progress";
 import { lastProgressAt } from "./data/quiet-run";
 import { withPullRequests } from "./data/pull-requests";
 import { createTerminalRateLimiter, createTerminalTabs, machineSupportsTerminal, type TerminalRateLimiter, type TerminalTabs } from "./data/terminal";
+import { rememberWorkspace, workspaceMemoryKey, type NewThreadWorkspaceChoice, type RememberedWorkspaces } from "./data/new-thread-workspace";
+import { sharingIndex, type SharingIndex } from "./data/workspace-sharing";
 import { importedAt, isImported, resolveImportedResume, type ContinueMethod, type ContinueResult } from "./data/t3";
 import type {
   ApprovalDecision,
@@ -312,6 +314,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   repository = source.chatSettings, attachmentExporter = directory?.attachmentExporter) {
   const preferences = directory?.preferences ?? createPreferences(repository);
   const modelChoices = directory?.modelChoices ?? createModelChoices(repository);
+  const workspaceChoices = directory?.workspaceChoices ?? createWorkspaceChoices(repository);
   const connection = signal<ConnectionState>(source.connection());
   const metadataRecovery = signal<ReadonlySet<ThreadId>>(new Set());
   const machines = directory?.machines ?? signal<Machine[]>([]);
@@ -1163,6 +1166,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return topLevelThreads(q ? rows.filter((t) => (includeArchived() || !t.archived) && t.title.toLowerCase().includes(q)) : rows.filter((t) => !t.archived));
   });
   /** Archived threads leave the project tree and wait in the sidebar's 已归档 section, newest first. */
+  const workspaceSharing = directory?.workspaceSharing ?? computed(() => sharingIndex(threads()));
   const archivedThreads = computed(() => threads().filter((t) => t.archived && !t.relationshipHeader?.codexChild)
     .sort((a, b) => sortTime(b) - sortTime(a)));
   const archivedOpen = signal(false);
@@ -3758,6 +3762,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     chatSettingsOpen,
     preferences,
     modelChoices,
+    workspaceChoices,
+    /** Which unarchived threads work in each directory (data/workspace-sharing), once per thread list. */
+    workspaceSharing,
     replyCompletion,
     lastSendAt: () => sentAt,
     status,
@@ -4717,6 +4724,27 @@ function createModelChoices(repository?: ChatSettingsRepository) {
   };
 }
 
+/** The workspace of the last thread created per project (device setting `newThreadWorkspace`). Written when a thread is
+ * created, never on a toggle; read for the new-thread default. */
+function createWorkspaceChoices(repository?: ChatSettingsRepository) {
+  const saved = signal<RememberedWorkspaces>({});
+  const loaded = Promise.resolve().then(() => repository?.readWorkspaceChoices()).then(read => {
+    // A choice made before the read finished is newer than the stored one.
+    if (read) saved.update(now => Object.entries(now).reduce((all, [key, choice]) => rememberWorkspace(all, key, choice), read));
+  }, () => {});
+  let writes = loaded;
+  return {
+    get: (machineId: string, projectId: string): NewThreadWorkspaceChoice | undefined => saved()[workspaceMemoryKey(machineId, projectId)],
+    all: () => saved(),
+    loaded,
+    settled: () => writes,
+    remember(machineId: string, projectId: string, choice: NewThreadWorkspaceChoice) {
+      saved.update(now => rememberWorkspace(now, workspaceMemoryKey(machineId, projectId), choice));
+      if (repository) writes = writes.then(() => repository.writeWorkspaceChoices(saved())).catch(() => {});
+    },
+  };
+}
+
 type StoreDirectory = {
   attachmentExporter?: AttachmentExporter | undefined;
   machines: Signal<Machine[]>;
@@ -4727,6 +4755,8 @@ type StoreDirectory = {
   chatSettingsOpen: Signal<boolean>;
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
+  workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;
+  workspaceSharing?: () => SharingIndex;
   showUsageLimits?: () => void;
 };
 

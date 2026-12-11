@@ -80,6 +80,9 @@ nsh test Notifications.test.tsx
 nsh test Picker.test.tsx
 nsh test NewThreadScratch.test.tsx # 无项目 / 临时目录 on the live-shaped new-thread page: offered only for scratchThreads machines, project-less send, unsupported_op
 nsh test NewThreadPalette.test.tsx # new-thread icon, project palette, breadcrumb and default model list (no native modules)
+nsh test NewThreadWorkspace.test.tsx # 工作区 on the desktop new-thread page: 新工作树 · 主目录 · 临时对话, the disabled 新工作树 without worktrees, 临时对话 as 无项目 on the same machine, the exact creation bodies
+nsh test WorkspaceChip.test.tsx # the thread's workspace chip (testing/WorkspaceChipApp.tsx): owned, subtask, checkout (+N synced sharers) and scratch, popover and details block, pin/unpin/立即清理/丢弃 sent as exact workspace_action, accepted-but-kept read as 已检查，未清理, discard disabled at expiry
+nsh test MobileWorkspace.test.tsx # iPhone: presence suffix ⎇ branch · +N, the 工作区 strip in 文件, the 工作区 sheet and its actions, the new-thread 工作区 pill and sheet
 nsh test Models.test.ts         # catalog validity, runtime health and option reconciliation
 nsh test ModelPicker.test.tsx   # keyboard, disabled capability, next turn and handoff confirmation
 nsh test ModelPicker.test.tsx --filter 'six board states' --target macos # six model-picker captures
@@ -213,7 +216,8 @@ See the [iOS packaging guide](../../docs/packaging.md).
 | `src/ui/kit.tsx` | The design's shared parts: `Button` (`.btn`), `IconButton` (`.icon-btn`), `Badge`, `Chip`, `TaskCard` (`.task` + `.task-foot`) |
 | `src/notify/` | Desktop notifications (BOS-408): `policy.ts` (when and what), `signals.ts` (data events → signals), `deeplink.ts`, `sink.ts` (NSH `Notifications` or a test sink), `notifier.ts` (wiring, settings, in-app fallback) |
 | `src/projects/picker.ts`, `src/data/projects.ts` | Project picker model and the fake project source (BOS-210) |
-| `src/ui/NewThread.tsx`, `ProjectPicker.tsx`, `Notifications.tsx` | 新线程 with the picker; notification settings and in-app banners |
+| `src/ui/NewThread.tsx`, `ProjectPicker.tsx`, `Notifications.tsx` | 新线程 with the picker and the 工作区 choice (新工作树 · 主目录 · 临时对话, `src/ui/newThreadWorkspace.ts`); notification settings and in-app banners |
+| `src/ui/WorkspaceChip.tsx`, `src/ui/mobile/WorkspaceSheet.tsx`, `src/ui/workspaceActions.ts` | The thread's workspace: composer chip and details block (desktop), header suffix, 文件 strip and 工作区 sheet (phone), actions through `workspace_action`; models in `src/data/workspace-chip.ts` and `src/data/workspace-sharing.ts` (counts cover only threads this device has synced) |
 | `assets/icons/` | Single-colour SVG icons, tinted with `tintColor` |
 | `assets/brand/` | Copies of `bosun-mark-small.svg` and `app-icon-macos.svg` from the repo's `assets/brand/` (NSH only bundles files inside the app directory; `scripts/client-brand.test.ts` checks they stay identical). `app-icon-macos.png` is the SVG rasterized with `sips` (`nsh.json` `icon` takes a PNG) |
 | `screenshots/` | Not committed (git-ignored): the `*Screenshots.test.tsx` / `*Shots.test.tsx` tests write their PNGs here when run with `--target macos` |

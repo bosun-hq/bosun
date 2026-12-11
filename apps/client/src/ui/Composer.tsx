@@ -24,6 +24,7 @@ import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
 import { AdoptionNotice, ProfileChip } from "./ProfileChip";
+import { chipOf, WorkspaceChip } from "./WorkspaceChip";
 import { compositionTracker } from "./ime";
 
 /** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
@@ -565,11 +566,17 @@ export function Composer(props: {
                 <View class="shrink-0"><Icon name="folder" size={13} color={ink.description} /></View>
                 <Text class="min-w-0 shrink truncate text-xs text-description">{l().project}</Text>
               </View>
-              <If when={l().branch}>
-                <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
-                  <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
-                  <Text class="min-w-0 shrink text-xs text-description">{l().branch}</Text>
-                </View>
+              {/* Where the thread works: its worktree, the checkout or a scratch directory, with state and actions. A thread
+                  whose directory is not known keeps the plain branch label. */}
+              <If when={!!chipOf(s, s.summary())} else={
+                <If when={l().branch}>
+                  <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
+                    <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
+                    <Text class="min-w-0 shrink text-xs text-description">{l().branch}</Text>
+                  </View>
+                </If>
+              }>
+                <WorkspaceChip store={s} />
               </If>
             </>
           )}

@@ -260,7 +260,8 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "import"}><ImportPage store={props.store} /></If>
           <If when={page() === "general"}><GeneralPage store={props.store} /></If>
           <If when={page() === "appearance"}><AppearancePage appearance={appearance} /></If>
-          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject} /></If>
+          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject}
+            openThread={(id) => { props.close(); void props.store.select(id); }} /></If>
           <If when={page() === "runtimes"}><RuntimesPage store={props.store} /></If>
           <If when={page() === "permissions" && permissionsAvailable() && !props.pages?.permissions}>
             <PermissionsPage store={props.store} source={props.store.source.permissions!} machines={props.store.machines()} devices={props.account?.devices} projects={props.store.source.projectSource} />

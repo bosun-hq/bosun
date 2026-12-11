@@ -10,6 +10,7 @@ import { FilePanel } from "../FilePanel";
 import { subtaskLook } from "../SubtaskCard";
 import { StatePill, TOUCH } from "./kit";
 import { touch } from "./touch";
+import { WorkspaceStrip } from "./WorkspaceSheet";
 
 /** The rows of the open thread's 会话关系, once its snapshot is the one loaded. */
 export function relationshipRows(store: Store): RelationshipRow[] {
@@ -80,6 +81,8 @@ export function FilesSheet(props: {
   path?: () => string | undefined;
   line?: () => number | undefined;
   onClose: () => void;
+  /** The strip at the top opens the 工作区 sheet. */
+  onWorkspace?: () => void;
 }) {
   const s = props.store;
   return (
@@ -88,6 +91,7 @@ export function FilesSheet(props: {
       onOpenChange={(event) => { if (!event.open) props.onClose(); }}>
       <View testID="files-sheet" class="min-h-0 flex-1">
         <SheetHeader title="文件" closeID="files-close" onClose={props.onClose} />
+        <If when={props.onWorkspace}>{(open) => <WorkspaceStrip store={s} onOpen={open()} />}</If>
         <If when={props.open ? s.selectedId() : null}>
           {(thread) => (
             <Each of={[thread()]} key={(id) => id}>
