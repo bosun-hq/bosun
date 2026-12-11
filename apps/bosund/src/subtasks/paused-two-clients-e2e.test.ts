@@ -443,3 +443,13 @@ test("a reconnect resends nothing for a waiting reservation, and later only the 
   }
   expect(t.parentStarts.filter(input => input.message.text === "hit limit")).toHaveLength(1);
 });
+
+test("a subtask child's pause is its parent's to end: neither ending nor switching applies on the child", async () => {
+  await paused();
+  const { data, run } = t.limit();
+  expect(await t.call({ op: "limit_resume", thread: t.childThread, pauseId: data.pauseId, run, enabled: false, end: true,
+    origin: "user" })).toMatchObject({ outcome: "rejected", reason: "closed" });
+  expect(await t.call({ op: "thread_runtime_switch", thread: t.childThread, expectedRuntimeEpoch: 0, runtime: "claude",
+    pauseId: data.pauseId })).toMatchObject({ outcome: "rejected", reason: "closed" });
+  expect(t.limit().status).toBe("waiting");
+});

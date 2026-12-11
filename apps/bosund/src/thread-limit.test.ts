@@ -838,3 +838,193 @@ test("换个运行时 at a pause switches, ends the pause and drains the queue o
     item.data.code === "limit_ended" && item.data.reason === "runtime_switched" && item.data.runtime === "claude")).toBe(true);
   await until(() => t.native.starts.some(input => input.message.item === queued.item), 3000, "queued message drained");
 });
+
+const inventoryOf = (ids: readonly ("codex" | "claude")[]) => {
+  const runtimes = ids.map(id => ({
+    id, installed: true, login: "logged_in" as const, health: { ok: true }, version: "1.0.0", accountCount: 1, models: [],
+  }));
+  return { name: "Fixture", inventory: {
+    refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [], quotaSink: () => () => {},
+    accountFor: () => account,
+  } } as never;
+};
+
+/** A paused thread that can switch to Claude, with its switch held at the workspace read. */
+async function switching() {
+  const t = await setup("codex", true, false, {}, inventoryOf(["codex", "claude"]));
+  // Auto-continue on, so that the pause has a schedule and an armed timer.
+  await t.resume();
+  const pauseId = t.state().data.pauseId;
+  const switchTo = (fields: Record<string, unknown> = {}) => t.fx.client.call({
+    op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0, runtime: "claude", pauseId, ...fields,
+  });
+  const runtime = t.first.bosund.threads.get(t.thread)! as unknown as {
+    describeWorkspace(target: unknown): Promise<unknown>; limit: ThreadLimit;
+  };
+  const describe = runtime.describeWorkspace.bind(runtime);
+  const hold = { entered: 0, gate: undefined as Promise<void> | undefined, fault: undefined as Error | undefined };
+  runtime.describeWorkspace = async target => {
+    hold.entered++;
+    await hold.gate;
+    if (hold.fault) throw hold.fault;
+    return describe(target);
+  };
+  // The daemon applies client commands one at a time, so what a held operation refuses is asked of the owner directly.
+  const edit = async (fields: Record<string, unknown>) => {
+    try {
+      await runtime.limit.apply({ ...t.req, ...fields } as never, { persist: () => {} } as never);
+      return "applied";
+    } catch (error) {
+      return (error as { code?: string }).code;
+    }
+  };
+  return { ...t, pauseId, switchTo, hold, edit };
+}
+
+test("while a switch is prepared, the timer, a continue, ending and every schedule edit are held off", async () => {
+  const t = await switching();
+  const gate = Promise.withResolvers<void>();
+  t.hold.gate = gate.promise;
+  const starts = t.native.starts.length;
+  const switched = t.switchTo();
+  await until(() => t.hold.entered === 1, 3000, "switch preparing");
+  const before = t.state().data;
+  for (const fields of [{ now: true }, { enabled: false, end: true }, { enabled: false }, { enabled: true }]) {
+    expect([fields, await t.edit(fields)]).toEqual([fields, "busy"]);
+  }
+  // The due time passes while the switch holds the pause.
+  t.clock.jumpTo(before.resumeAt! + 60_000);
+  await Bun.sleep(50);
+  expect(t.state().data).toEqual(before);
+  expect(t.native.starts).toHaveLength(starts);
+  gate.resolve();
+  expect(await switched).toMatchObject({ disposition: "applied" });
+  expect(t.state().status).toBe("cancelled");
+  // Nothing is armed for the ended pause.
+  t.clock.jumpTo(before.resumeAt! + 3_600_000);
+  await Bun.sleep(50);
+  expect(t.native.starts).toHaveLength(starts);
+});
+
+for (const refusal of ["a message that started being handed over", "a failed workspace read"] as const) {
+  test(`after ${refusal} during the read, the pause still waits and its timer runs again`, async () => {
+    const t = await switching();
+    const gate = Promise.withResolvers<void>();
+    t.hold.gate = gate.promise;
+    const switched = t.switchTo();
+    await until(() => t.hold.entered === 1, 3000, "switch preparing");
+    const { writer } = t.first.bosund.threads.get(t.thread)!;
+    const message = { item: "itm_running", kind: "user_message" as const, ts: t.clock.now(),
+      data: { text: "in flight", delivery: "new", origin: "user" } };
+    if (refusal === "a failed workspace read") t.hold.fault = new Error("read failed");
+    else writer.write({ ...message, status: "running" });
+    gate.resolve();
+    expect(await switched).toMatchObject(refusal === "a failed workspace read"
+      ? { outcome: "rejected", reason: "internal_error" } : { outcome: "indeterminate", reason: "delivery_unknown" });
+    expect(t.state().status).toBe("waiting");
+    expect(t.first.store.thread(t.thread)?.runtime).toBe("codex");
+    if (refusal !== "a failed workspace read") writer.write({ ...message, status: "completed" });
+    t.clock.jumpTo(t.state().data.resumeAt!);
+    await until(() => t.native.starts.some(input => input.resumes), 3000, "timer re-armed");
+  });
+}
+
+test("a message still being handed over makes a switch at the pause unknown", async () => {
+  const t = await switching();
+  const runtime = t.first.bosund.threads.get(t.thread)!;
+  runtime.writer.write({ item: "itm_running", kind: "user_message", status: "running", ts: t.clock.now(),
+    data: { text: "in flight", delivery: "new", origin: "user" } });
+  const before = t.state().data;
+  expect(await t.switchTo()).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  expect(t.state().data).toEqual(before);
+});
+
+test("an unknown delivery refuses ending and switching, and its reconciliation holds off schedule edits", async () => {
+  const t = await switching();
+  t.native.next = "lost";
+  expect(await t.resume({ now: true })).toMatchObject({ outcome: "indeterminate" });
+  const before = t.state().data;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "dispatch_unknown" });
+  expect(await t.switchTo()).toMatchObject({ outcome: "indeterminate", reason: "delivery_unknown" });
+  expect(await t.resume({ enabled: true })).toMatchObject({ reason: "dispatch_unknown" });
+  expect(t.state().data).toEqual(before);
+
+  const history = Promise.withResolvers<void>();
+  let reading = 0;
+  const adapter = t.first.bosund.threads.get(t.thread)!.currentAdapter!;
+  const adopt = adapter.adoptContinue!.bind(adapter);
+  adapter.adoptContinue = async (input, turn) => {
+    reading++;
+    await history.promise;
+    return adopt(input, turn);
+  };
+  const manual = t.resume({ now: true });
+  await until(() => reading === 1, 3000, "reconciling");
+  const saved = t.first.store.limitRuntime(t.thread);
+  expect(await t.edit({ enabled: false })).toBe("busy");
+  expect(await t.edit({ enabled: true })).toBe("busy");
+  expect(t.state().data).toEqual(before);
+  expect(t.first.store.limitRuntime(t.thread)).toEqual(saved);
+  history.resolve();
+  await manual;
+});
+
+test("a schedule edit during a timer's continue is busy, and its replay says so again", async () => {
+  const t = await setup();
+  await t.resume();
+  const probe = Promise.withResolvers<QuotaProbe>();
+  t.native.probeGate = probe.promise;
+  t.clock.jumpTo(t.state().data.resumeAt!);
+  await until(() => t.native.probes === 1, 3000, "continue in progress");
+  const before = t.state().data;
+  const saved = t.first.store.limitRuntime(t.thread);
+  const disable = { ...t.req, enabled: false };
+  const busy = await t.fx.client.call(disable);
+  expect(busy).toMatchObject({ reason: "busy" });
+  // A reschedule and an enable are the same edit.
+  expect(await t.resume({ enabled: true })).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  expect(t.first.store.limitRuntime(t.thread)).toEqual(saved);
+  probe.resolve(t.native.probe);
+  await t.first.bosund.threads.get(t.thread)!.settleLimit();
+  await t.fx.client.command(disable, { id: busy.id });
+  expect(t.first.store.ledger(t.fx.client.keys.device, busy.id)?.outcome).toBe("rejected:busy");
+});
+
+test("ending a pause needs no native session and opens no runtime", async () => {
+  const t = await setup();
+  const restarted = await t.restart();
+  t.native.missing = true;
+  const opens = t.native.opens.length;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ disposition: "applied" });
+  expect(restarted.store.item(t.thread, LIMIT_ITEM)).toMatchObject({ status: "cancelled" });
+  expect(t.native.opens).toHaveLength(opens);
+});
+
+test("ending a pause is busy while the thread runs something else", async () => {
+  const t = await switching();
+  const runtime = t.first.bosund.threads.get(t.thread)! as unknown as { locked: string | null };
+  runtime.locked = "itm_other";
+  const before = t.state().data;
+  expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "busy" });
+  expect(await t.switchTo()).toMatchObject({ reason: "busy" });
+  expect(t.state().data).toEqual(before);
+  runtime.locked = null;
+});
+
+test("with the switch off, ending and switching at a pause are unsupported and nothing changes", async () => {
+  setProfileEnforcement(false);
+  try {
+    const t = await setup("codex", true, false, {}, inventoryOf(["codex", "claude"]));
+    const before = t.state().data;
+    expect(await t.resume({ enabled: false, end: true })).toMatchObject({ reason: "unsupported_op" });
+    expect(await t.fx.client.call({ op: "thread_runtime_switch", thread: t.thread, expectedRuntimeEpoch: 0,
+      runtime: "claude", pauseId: before.pauseId })).toMatchObject({ reason: "unsupported_op" });
+    expect(t.state().data).toEqual(before);
+    expect(t.state().status).toBe("waiting");
+  } finally {
+    await f?.cleanup();
+    f = undefined;
+    setProfileEnforcement(NATIVE_PROFILE_ENFORCEMENT);
+  }
+});

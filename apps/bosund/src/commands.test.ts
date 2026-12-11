@@ -85,3 +85,10 @@ describe("thread fork commands", () => {
     expect(CLIENT_OPS.has("thread_fork_seed_settle")).toBe(false);
   });
 });
+
+test("a runtime switch names a pause only by an id", () => {
+  const body = { op: "thread_runtime_switch", thread: "thr_1", expectedRuntimeEpoch: 0, runtime: "claude" };
+  expect(parseCommandBody({ ...body, pauseId: "pause_1" })).toMatchObject({ pauseId: "pause_1" });
+  expect(parseCommandBody(body)).not.toHaveProperty("pauseId");
+  for (const pauseId of ["", 1, null, { id: "pause_1" }]) expect(() => parseCommandBody({ ...body, pauseId })).toThrow("pauseId must be an id");
+});
