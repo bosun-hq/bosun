@@ -27,6 +27,7 @@ import { contextFromTask, subtaskPlanReview } from "./subtask-records";
 import { retryContextOf, subtaskRetryOf } from "./subtask-retry";
 import { MODE_LABEL } from "./permissions";
 import { isKnownRuntime, runtimeLabel } from "./runtime-identity";
+import { recordTraits, runtimeById, type ClientRuntime } from "./runtime-registry";
 import { approvalProfileOf, AWAITING_APPROVAL_TEXT, awaitingSourceApproval, profileTaskReasonText, taskProfileOf, threadProfileOf } from "./native-profiles";
 import { isScratchHeader, scratchLabel } from "../projects/scratch";
 import { importProjectChange, nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
@@ -177,15 +178,15 @@ function toolTarget(server: string, name: string, input: Record<string, unknown>
   return undefined;
 }
 
-/** Antigravity's server name on its approval records (§10.5), and the name the card gives it. */
-const AGY_SERVER = "agy";
-const AGY_NAME = "Antigravity";
-/** Runtimes whose own permission requests Bosun mediates under a signed execution profile (§10.5): each card shows its bound
- * call exactly (data/exact-display.ts) and is decided on its own. */
-const MEDIATED = new Set([AGY_SERVER, "dsh"]);
-
-/** The runtime name a typed mediated card is titled with. */
-const MEDIATED_NAME: Readonly<Record<string, string>> = { [AGY_SERVER]: AGY_NAME, dsh: "DSH" };
+/** The runtimes an approval record names, as its provider and then as its tool server, whose own permission requests Bosun
+ * mediates under a signed execution profile (§10.5): each card shows its bound call exactly (data/exact-display.ts) and is
+ * decided on its own. */
+function mediatorsOf(body: RecordBody): ClientRuntime[] {
+  return [body.native?.provider, object(body.data.action).server].flatMap(value => {
+    const named = runtimeById(value);
+    return named?.approvals ? [named] : [];
+  });
+}
 
 /**
  * An `approval_request` as its card. A mediated runtime's command or file change (Antigravity, DSH) is shown exactly instead of
@@ -195,24 +196,21 @@ function approvalItem(body: RecordBody): TimelineItem {
   const item = approvalCard(body);
   const type = item.recordType ?? item.type ?? "command";
   if (!item.mediated || item.exact || (type !== "command" && type !== "file_change")) return item;
-  const runtime = MEDIATED_NAME[text(body.native?.provider)] ?? MEDIATED_NAME[text(object(body.data.action).server)] ?? "";
-  const title = `${runtime} · ${type === "command" ? "命令" : "文件改动"}`;
-  const note = item.onceOnly ? `${runtime} 的请求 · 只能批准这一次` : `${runtime} 的请求`;
-  // Antigravity binds the directory into the action itself: that is the one shown, never the record's display copy.
-  const agy = body.native?.provider === AGY_SERVER || object(body.data.action).server === AGY_SERVER;
-  const notes = agy ? editNotes(body.data) : [];
-  return { ...item, exact: { title, note, ...(notes.length && { notes }), sections: exactTypedSections(body.data, agy) } };
+  const mediators = mediatorsOf(body);
+  const named = mediators[0]?.label ?? "";
+  const title = `${named} · ${type === "command" ? "命令" : "文件改动"}`;
+  const note = item.onceOnly ? `${named} 的请求 · 只能批准这一次` : `${named} 的请求`;
+  // Where the runtime binds the directory into the action itself, that is the one shown, never the record's display copy.
+  const boundCwd = mediators.some(mediator => mediator.approvals!.boundCwd);
+  const notes = editNotes(body.data, mediators.find(mediator => mediator.approvals!.editNotes)?.approvals!.editNotes);
+  return { ...item, exact: { title, note, ...(notes.length && { notes }), sections: exactTypedSections(body.data, boundCwd) } };
 }
 
-/** What an Antigravity edit approval covers, one plain sentence per kind of change it makes. */
-const EDIT_NOTES: Readonly<Record<string, string>> = {
-  update: "批准后会把文件里的一处旧文本换成新文本；换的是哪一处、文件其余内容是什么，不在这次批准之内。",
-  edit: "批准后会写入整个文件；文件原来的内容不在这次批准之内。",
-};
-function editNotes(data: Record<string, unknown>): string[] {
-  if (data.actionKind !== "edit" || !Array.isArray(data.changes)) return [];
+/** What an edit approval covers, one plain sentence per kind of change it makes, where the runtime says (`sentences`). */
+function editNotes(data: Record<string, unknown>, sentences: Readonly<Record<string, string>> | undefined): string[] {
+  if (!sentences || data.actionKind !== "edit" || !Array.isArray(data.changes)) return [];
   const kinds = new Set(data.changes.map(change => text(object(change).kind)));
-  return ["update", "edit"].filter(kind => kinds.has(kind)).map(kind => EDIT_NOTES[kind]!);
+  return Object.keys(sentences).filter(kind => kinds.has(kind)).map(kind => sentences[kind]!);
 }
 
 /** An `approval_request` as its card. The runtime names no machine; the card takes it from the thread. */
@@ -238,11 +236,12 @@ function approvalCard(body: RecordBody): ApprovalItem {
   const rule = text(decision.rule ?? decision.ruleId);
   const managed = isMcpId(action.registration) && isMcpRisk(action.risk)
     ? { registration: action.registration, risk: action.risk } : undefined;
-  // Antigravity's requests are allowed once or not at all (§10.5): nothing wider is offered, whatever the record lists.
-  const agy = body.native?.provider === AGY_SERVER || action.server === AGY_SERVER;
-  const mediated = MEDIATED.has(text(body.native?.provider)) || MEDIATED.has(text(action.server));
+  // Some runtimes' requests are allowed once or not at all (§10.5): nothing wider is offered, whatever the record lists.
+  const mediators = mediatorsOf(body);
+  const onceOnly = mediators.some(mediator => mediator.approvals!.onceOnly);
+  const mediated = mediators.length > 0;
   // A remembered scope is only offered for an action the writer can derive an exact rule from.
-  const offered = offeredScopes(data, managed).filter(scope => agy ? scope === "once"
+  const offered = offeredScopes(data, managed).filter(scope => onceOnly ? scope === "once"
     : scope === "once" || scope === "server_readonly" || rememberable(data));
   const scopes = offered.filter((scope): scope is AllowScope => scope === "session" ||
     (managed !== undefined && (scope === "machine" || scope === "server_readonly")));
@@ -262,7 +261,7 @@ function approvalCard(body: RecordBody): ApprovalItem {
   const approvalBind = text(data.bind);
   const profile = approvalProfileOf(data);
   const base = { kind: "approval" as const, id, state, who: "", ...(request && { request }), ...(profile && { profile }),
-    ...(agy && { onceOnly: true as const }), ...(mediated && { mediated: true as const }),
+    ...(onceOnly && { onceOnly: true as const }), ...(mediated && { mediated: true as const }),
     ...(approvalBind && { approvalBind }),
     ...(recordType === "tool" && typeof body.native?.item === "string" && body.native.item && { toolUse: body.native.item }),
     ...(cancellation && { cancellation }),
@@ -275,18 +274,19 @@ function approvalCard(body: RecordBody): ApprovalItem {
     ...(rule && { rule }), ...(path && { path }), ...(fileChanges.length && { fileChanges }),
     scopes, offeredScopes: offered, rejectDecision, ...(choices.includes("cancel") && { canStopTurn: true }) };
   const reason = localizedReason(text(data.reason));
-  if (data.type === "tool" && action.server === AGY_SERVER) {
-    // An Antigravity call: what it is, and the whole bound action (its name, directory and input), never an MCP tool line or a
+  const caller = runtimeById(action.server);
+  if (data.type === "tool" && caller?.approvals?.ownCallCard) {
+    // A call of such a runtime: what it is, and the whole bound action (its name, directory and input), never an MCP tool line or a
     // clipped row. The directory is the action's own `cwd`, the one the signature covers.
     const call = object(action.input);
     const title = plainValue(text(call.title) || text(call.name) || text(action.name) || "工具调用");
-    const label = `${AGY_NAME} · ${clipText(title, 200)}`;
-    const scopeNote = `${AGY_NAME} 的请求 · 只能批准这一次`;
-    const notes = editNotes(data);
+    const label = `${caller.label} · ${clipText(title, 200)}`;
+    const scopeNote = `${caller.label} 的请求 · 只能批准这一次`;
+    const notes = editNotes(data, caller.approvals.editNotes);
     const exact: ExactView = { title: label, note: scopeNote, ...(notes.length && { notes }), sections: exactToolSections(action) };
     return {
       ...base, type: "tool", cwd: text(action.cwd), reason, command: label, exact,
-      tool: { server: AGY_SERVER, name: text(action.name), label, writes: true, scopeNote, args: exactArgs(exact) },
+      tool: { server: caller.id, name: text(action.name), label, writes: true, scopeNote, args: exactArgs(exact) },
       raw: JSON.stringify(action.input ?? null, null, 2), toolInput: call,
     };
   }
@@ -314,7 +314,7 @@ function approvalCard(body: RecordBody): ApprovalItem {
       ...(toolTarget(action.server, name, input) && { target: toolTarget(action.server, name, input)! }),
     };
     if (!mediated) return generic;
-    // A mediated runtime's call (DSH) is shown whole and exactly, as an Antigravity call is; its title line stays as it was.
+    // A mediated runtime's call with no card of its own is shown whole and exactly too; its title line stays as it was.
     const exact: ExactView = { title: generic.tool.label ?? generic.command, note: generic.tool.scopeNote, sections: exactToolSections(action) };
     return { ...generic, exact, tool: { ...generic.tool, args: exactArgs(exact) } };
   }
@@ -346,7 +346,7 @@ function approvalCard(body: RecordBody): ApprovalItem {
       : !actionKind && changes[0]?.kind === "delete" ? "删除" : "编辑";
     const changeHash = digestText(JSON.stringify(changes.map((change) =>
       [text(change.path), text(change.kind), change.additions ?? null, change.deletions ?? null, text(change.diff)])));
-    const codexSessionFiles = body.native?.provider === "codex" && action.grantRoot == null && offered.includes("session")
+    const codexSessionFiles = recordTraits(body.native?.provider).sessionPatchText && action.grantRoot == null && offered.includes("session")
       ? [...new Set(changes.flatMap(change => [text(change.path), text(change.movePath)]).filter(Boolean))]
       : [];
     return { ...base, type: "file_change", cwd: text(data.cwd), reason, counts, changeCount: changes.length, changeHash,
@@ -480,7 +480,7 @@ function projectedItem(body: RecordBody, context?: RecordWriterContext): Timelin
     case "task": return taskItem(body);
     case "subagent":
       // Old Codex writers projected receiverless parent waits as cards. Keep this in sync with VISIBLE_RECORDS.
-      if (body.native?.provider === "codex" && data.origin === "native" && data.tool === "wait" &&
+      if (recordTraits(body.native?.provider).namesNativeChildren && data.origin === "native" && data.tool === "wait" &&
           data.nativeChild === null && Array.isArray(data.nativeChildren) && data.nativeChildren.length === 0) return;
       return subagentItem(body);
     case "file_change": return fileChangeRow(body);

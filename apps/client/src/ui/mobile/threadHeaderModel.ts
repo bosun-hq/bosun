@@ -2,13 +2,26 @@
 import type { ConnectionState, Machine } from "../../data/types";
 import { machineName } from "../../data/machine-name";
 
-/** `machine` and `project` are the two parts of `text`: the header draws them as two texts, so the project gives way first. */
-export type Presence = { text: string; machine: string; project: string; online: boolean };
+/** `machine`, `project` and `workspace` are the parts of `text`: the header draws them as texts in one line, so the end gives
+ * way first (the workspace, then the project). */
+export type Presence = { text: string; machine: string; project: string; workspace: string; online: boolean };
 
-/** "Mac mini · pay-gateway" with the machine's dot; a machine the account has not heard of is called 另一台机器 and counts as offline. */
-export function presence(machine: Pick<Machine, "name" | "online"> | null | undefined, machineId: string, project: string): Presence {
+/** Where the thread works, for the presence line: its branch and how many other synced threads use the same directory. */
+export type PresenceWorkspace = { branch: string; sharers: number };
+
+/** `⎇ bosun/thr_…`, plus `+N` when shared; "" without a branch. */
+export function workspaceSuffix(workspace: PresenceWorkspace | null | undefined): string {
+  if (!workspace?.branch) return "";
+  return [`⎇ ${workspace.branch}`, workspace.sharers > 0 ? `+${workspace.sharers} 本机已同步` : ""].filter(Boolean).join(" · ");
+}
+
+/** "Mac mini · pay-gateway · ⎇ main · +2 本机已同步" with the machine's dot; a machine the account has not heard of is called 另一台机器 and
+ * counts as offline. */
+export function presence(machine: Pick<Machine, "name" | "online"> | null | undefined, machineId: string, project: string,
+  workspace?: PresenceWorkspace | null): Presence {
   const name = machineName(machine, machineId);
-  return { text: [name, project].filter(Boolean).join(" · "), machine: name, project, online: !!machine?.online };
+  const suffix = workspaceSuffix(workspace);
+  return { text: [name, project, suffix].filter(Boolean).join(" · "), machine: name, project, workspace: suffix, online: !!machine?.online };
 }
 
 export type Banner = { kind: "recovery" | "connecting" | "relay-offline" | "machine-offline"; text: string };

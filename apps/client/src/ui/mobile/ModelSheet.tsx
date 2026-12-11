@@ -5,6 +5,7 @@
 import { effect, type JSX, safeArea, Scroll, type Signal, signal, Text, token, untracked, View } from "nsh";
 import { Sheet, Slider } from "nsh/base";
 import { asGroup } from "../a11y";
+import { runtimeMark } from "../../data/runtime-registry";
 import type { ModelChoice } from "../../models";
 import {
   CHANGE_FAILED, confirmationValid, decideSelection, levelOne, levelTwo, runtimeShort, withEffort, withFast,
@@ -32,9 +33,7 @@ type Level = { kind: "one" } | { kind: "two" } | { kind: "three"; confirmation: 
 
 /** The runtime's mark in its series colour (the desktop's `RuntimeMark` at the sheet's size). */
 export function RuntimeGlyph(props: { runtime: string; size?: number }) {
-  const color = () => props.runtime === "Codex" ? token("series-codex") : props.runtime === "DSH" ? token("series-dsh")
-    : props.runtime === "Antigravity" ? token("description") : token("series-claude");
-  return <Icon name={props.runtime === "Codex" ? "hexagonDot" : props.runtime === "Antigravity" ? "prompt" : "asterisk"} size={props.size ?? 20} color={color()} />;
+  return <Icon name={runtimeMark(props.runtime).icon} size={props.size ?? 20} color={token(runtimeMark(props.runtime).color)} />;
 }
 
 /** The effort as a discrete slider: exactly one stop per effort the catalog lists, drag snaps, a press on the track picks the stop under

@@ -156,7 +156,8 @@ test("a scratch thread loaded from its real project: null header is 临时目录
   await app.type("id:new-thread-input", "scratch task");
   await app.press("id:start-project-thread");
   await app.waitFor("id:new-thread-view", { state: "gone" });
-  await app.waitFor("id:composer-project >> text:临时目录");
+  await app.waitFor("id:workspace-chip >> text:临时目录");
+  expect(app.count("id:composer-project")).toBe(0);
   expect(app.shows("id:topbar >> text:临时目录")).toBe(true);
   expect(app.shows("id:topbar >> text:无项目")).toBe(false);
 });

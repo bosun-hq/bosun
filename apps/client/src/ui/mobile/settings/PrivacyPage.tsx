@@ -9,6 +9,7 @@ import { formatBytes } from "../../media/model";
 import { GroupRow, PillButton } from "../kit";
 import { Block, LabelValue, PageFrame, Rule, ValueText } from "./parts";
 import { privacyText } from "./settingsModel";
+import { PRIVACY_RUNTIMES, type ClientRuntime } from "../../../data/runtime-registry";
 
 const connectionText: Record<ConnectionState, string> = {
   connected: "在线", connecting: "正在连接", reconnecting: "重新连接中", offline: "离线", needs_recovery: "需要恢复同步",
@@ -29,11 +30,25 @@ function Fact(props: { label: string; value?: string; status?: string; dot?: str
   );
 }
 
-export function PrivacyPage(props: { store: Store; relay?: string; onBack: () => void }) {
-  const dsh = () => props.store.machines().flatMap((machine) => {
-    const text = privacyText(machine.runtimes?.find((runtime) => runtime.id === "dsh")?.privacy);
+/** What the machines report about one runtime's session logs and telemetry; nothing while none reports either. */
+function RuntimePrivacy(props: { store: Store; runtime: ClientRuntime }) {
+  const reports = () => props.store.machines().flatMap((machine) => {
+    const text = privacyText(machine.runtimes?.find((runtime) => runtime.id === props.runtime.id)?.privacy);
     return text ? [{ machine, text }] : [];
   });
+  return (
+    <If when={reports().length > 0}>
+      <Block label={props.runtime.label}>
+        <Each of={reports()} key={(item) => item.machine.id}>{(item, index) => <>
+          <If when={index() > 0}><Rule /></If>
+          <Fact label={item().machine.name} value={item().text} testID={`privacy-${props.runtime.id}:${item().machine.id}`} />
+        </>}</Each>
+      </Block>
+    </If>
+  );
+}
+
+export function PrivacyPage(props: { store: Store; relay?: string; onBack: () => void }) {
   return (
     <PageFrame title="隐私与加密" testID="settings-page:privacy" onBack={props.onBack}>
       <>
@@ -67,14 +82,7 @@ export function PrivacyPage(props: { store: Store; relay?: string; onBack: () =>
             </LabelValue>
           </GroupRow>
         </Block>
-        <If when={dsh().length > 0}>
-          <Block label="DSH">
-            <Each of={dsh()} key={(item) => item.machine.id}>{(item, index) => <>
-              <If when={index() > 0}><Rule /></If>
-              <Fact label={item().machine.name} value={item().text} testID={`privacy-dsh:${item().machine.id}`} />
-            </>}</Each>
-          </Block>
-        </If>
+        <Each of={PRIVACY_RUNTIMES}>{(runtime) => <RuntimePrivacy store={props.store} runtime={runtime()} />}</Each>
       </>
     </PageFrame>
   );

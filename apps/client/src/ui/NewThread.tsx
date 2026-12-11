@@ -5,8 +5,10 @@ import { Dialog, Input, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
 import { pendingFromPickedFiles } from "../data/attachment-storage";
 import { buildLocalCommands, composerPlaceholder } from "../data/composer-menu";
-import { defaultWorkspaceForProject, DIRTY_WORKTREE_REASON, projectHasUncommittedChanges, type NewThreadWorkspaceChoice } from "../data/new-thread-workspace";
-import { projectKey, type Project } from "../data/projects";
+import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL } from "../data/new-thread-workspace";
+import type { Project } from "../data/projects";
+import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-sharing";
+import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
 import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
@@ -78,25 +80,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const c = p.choice();
     return c?.kind === "project" ? c.project : null;
   };
-  const workspaceOverrides = signal<Record<string, NewThreadWorkspaceChoice>>({});
-  const supportsWorktree = () => machine()?.worktreeWorkspace === true;
-  const workspaceChoice = (): NewThreadWorkspaceChoice => {
-    const project = chosen();
-    if (!project || !supportsWorktree()) return "shared";
-    const key = projectKey(project);
-    return workspaceOverrides()[key] ?? defaultWorkspaceForProject(project, supportsWorktree());
-  };
-  const toggleWorkspace = () => {
-    const project = chosen();
-    if (!project || !supportsWorktree()) return;
-    const key = projectKey(project);
-    const next: NewThreadWorkspaceChoice = workspaceChoice() === "worktree" ? "shared" : "worktree";
-    workspaceOverrides.update((cur) => ({ ...cur, [key]: next }));
-  };
-  const showWorktreeToggle = () => {
-    const project = chosen();
-    return !!project && supportsWorktree();
-  };
+  /** 新工作树 · 主目录 · 临时对话 over the picker's choice (ui/newThreadWorkspace). */
+  const ws = createWorkspaceChoice(s, () => p);
+  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
+  const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   // The machine a thread would run on. Before a project is chosen the composer already shows that
   // machine's runtimes: the palette's machine filter, else the first reachable machine that has one.
   // That automatic pick is kept while the machine still has a runtime, so it never changes under the
@@ -118,9 +105,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (none?.machineId) return s.machine(none.machineId);
     return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto());
   };
-  /** The choice can be sent: a project, or 无项目 on a machine that still advertises scratch threads. */
-  const placed = () => !!chosen() || (!!scratch()?.machineId && advertisesScratch(machine()));
-  const available = (): Runtime[] => chosen()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
+  /** The choice can be sent: a project, or 临时对话 on a machine that still advertises scratch threads. */
+  const placed = () => !!placedProject() || (ws.scratch() && !!(scratch()?.machineId ?? chosen()?.machineId) && advertisesScratch(machine()));
+  const available = (): Runtime[] => placedProject()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
   // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
   const catalogs = () => withProfileOffers(props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()), machine())
     .map(c => ({ ...c, disabled: c.disabled || !available().includes(c.runtime) }));
@@ -163,13 +150,14 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
 
   /** The DSH consent this page shows before it signs a creation with the profile: what it was opened for, so a change closes it. */
   const consent = signal<{ text: string; attached: PendingAttachment[]; key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
-  const consentKey = () => JSON.stringify([machine()?.id ?? "", p.choice() ? threadTarget(p.choice()!) : null, selection()?.runtime ?? ""]);
+  const consentKey = () => JSON.stringify([machine()?.id ?? "", p.choice() ? threadTarget(p.choice()!) : null, ws.current(), selection()?.runtime ?? ""]);
   // The project, machine or runtime changed while the sheet was open: it closes and nothing is sent.
   effect(() => { const open = consent(); if (open && open.key !== consentKey()) untracked(() => consent.set(null)); });
 
   const dispatchMessage = async (text: string, attached: PendingAttachment[] = s.newThreadAttachments(), profile?: ProfileId) => {
-    const project = chosen();
-    const target = threadTarget(p.choice()!);
+    const project = placedProject();
+    const scratchNow = ws.scratch();
+    const target = scratchNow ? { machine: machine()?.id ?? null, project: null } : threadTarget(p.choice()!);
     const selected = selection()!;
     const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
     if (!target.machine || !runtimeId) return;
@@ -178,18 +166,19 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (offer && (!offer.offered || profile !== offer.profile)) {
       if (!offer.offered || !machine()) return;
       consent.set({ text, attached, key: consentKey(), profile: offer.profile,
-        sheet: consentSheet(offer.profile, machine()!.name, target.project !== null && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
+        sheet: consentSheet(offer.profile, machine()!.name, !scratchNow && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" }) });
       return;
     }
-    const projectPart = target.project !== null
-      ? { projectId: target.project, ...(supportsWorktree() && workspaceChoice() === "worktree" && { workspace: "worktree" as const }) }
-      : { projectId: null };
+    const projectPart = scratchNow ? { projectId: null } : ws.projectFields();
+    if (!projectPart) return;
     const input: NewThread = {
       machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
       ...(selected.model && { model: selected.model }),
       ...(selected.effort !== undefined && { effort: selected.effort }),
       ...(selected.fast !== undefined && { fast: selected.fast }) };
     remember(target.machine, selected);
+    // What was created is remembered for its project; a toggle never is.
+    ws.remember(ws.current() ?? "shared");
     const snapshot = attached.length > 0 ? [...attached] : undefined;
     const started = s.startProjectThread(input, text, { machineId: target.machine, runtime: selected.runtime,
       project: project ? p.displayName(project) : SCRATCH_LABEL, ...(!project && { scratch: true as const }),
@@ -252,7 +241,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const locationLabel = () => {
     const c = p.choice();
     if (!c) return "选择项目";
-    if (c.kind === "none") return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
+    if (c.kind === "none" || ws.scratch()) return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
     return `${p.displayName(c.project)}，${machine()?.name ?? ""}`;
   };
   let input: InputRef | undefined;
@@ -293,7 +282,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       onTouchStartCapture={() => { pointerDown = true; }} onTouchEndCapture={releasePointer} onTouchCancelCapture={releasePointer}>
       <View class="w-full max-w-[600px] gap-5">
         <View class="items-center pb-1">
-          <Text class="text-center text-2xl font-medium leading-8 text-title">{chosen() ? `要在 ${p.displayName(chosen()!)} 里做什么？` : "想做什么？"}</Text>
+          <Text class="text-center text-2xl font-medium leading-8 text-title">{placedProject() ? `要在 ${p.displayName(placedProject()!)} 里做什么？` : "想做什么？"}</Text>
         </View>
         <View class="gap-2">
           <View ref={(v) => { cardRef = v; }} onLayout={({ bounds }) => cardWidth.set(bounds.size.width)} class="rounded-2xl border border-border bg-surface">
@@ -400,31 +389,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               <Text class="shrink-0 text-xs text-description">/</Text>
               <View class="min-w-0 max-w-full shrink flex-row items-center gap-1.5">
                 <View class="shrink-0"><Icon name="folder" size={13} color={token("description")} /></View>
-                <Text class="min-w-0 shrink truncate text-xs text-description">{chosen() ? p.displayName(chosen()!) : p.choice()?.kind === "none" ? SCRATCH_LABEL : "选择项目"}</Text>
+                <Text class="min-w-0 shrink truncate text-xs text-description">{placedProject() ? p.displayName(placedProject()!) : ws.scratch() ? SCRATCH_LABEL : "选择项目"}</Text>
               </View>
             </View>
             <View ref={measured("desk:newthread-mode")} accessible testID="new-thread-mode" accessibilityLabel={`运行模式：${modeLabel()}`} class="h-8 shrink-0 flex-row items-center gap-1 px-2">
               <View class="shrink-0"><Icon name={startMode() ? MODE_ICON[startMode()!] : "shield"} size={13} color={token("description")} /></View><Text class="text-xs text-description">{modeLabel()}</Text>
             </View>
           </View>
-          <If when={showWorktreeToggle()}>
-            <View class="flex-row flex-wrap items-center gap-2 px-3">
-              <View
-                role="button"
-                testID="new-thread-workspace-toggle"
-                accessibilityLabel={`工作区：${workspaceChoice() === "worktree" ? "新工作树" : "当前目录"}`}
-                onPress={toggleWorkspace}
-                class="h-7 flex-row items-center gap-1.5 rounded-full bg-fill-weak px-2.5 hover:bg-fill active:bg-fill-medium"
-              >
-                <Icon name="branch" size={12} color={token("subtitle")} />
-                <Text class="text-xs font-medium text-subtitle">
-                  {workspaceChoice() === "worktree" ? "新工作树" : "当前目录"}
-                </Text>
-              </View>
-              <If when={workspaceChoice() === "worktree" && projectHasUncommittedChanges(chosen())}>
-                <Text testID="new-thread-worktree-reason" class="text-xs text-warning-fg">{DIRTY_WORKTREE_REASON}</Text>
-              </If>
-            </View>
+          <If when={ws.shown()}>
+            <WorkspaceSegments ws={ws} />
           </If>
           <If when={placed() && !machine()?.online}>
             <Text testID="queued-note" class="px-3 text-sm text-description">{s.canStartThread() && s.connection() !== "connected" ? "连接中继后可发送任务" : `${machine()?.name ?? ""} 离线，任务会在它上线后发送`}</Text>
@@ -436,7 +409,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
             </Text>}
           </If>
           {/* The machine stopped advertising scratch threads after it was chosen: nothing is sent to it. */}
-          <If when={scratch()?.machineId && !placed()}><Text testID="scratch-unsupported" class="px-3 text-sm text-description">{scratchUnsupportedText}</Text></If>
+          <If when={ws.scratch() && !!machine() && !placed()}><Text testID="scratch-unsupported" class="px-3 text-sm text-description">{scratchUnsupportedText}</Text></If>
         </View>
       </View>
       <If when={consent()}>
@@ -475,6 +448,50 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
             <If when={p.open()}>{() => <ProjectPicker picker={p} machines={s.machines()} sheet />}</If>
           </View>
         </Sheet>
+      </If>
+    </View>
+  );
+}
+
+/** 新工作树 · 主目录 · 临时对话 under the composer. 新工作树 is disabled with its reason on a machine without worktrees; 临时对话
+ * is there only where the machine advertises scratch threads. 主目录 says how many synced threads already work in the
+ * checkout and warns when some run: information only, sending is never blocked. */
+function WorkspaceSegments(props: { ws: WorkspaceChoiceModel }) {
+  const ws = props.ws;
+  const others = () => ws.sharers().length;
+  const running = () => ws.running().length;
+  const label = (id: string) => id === "shared" ? sharedLabel(others()) : WORKSPACE_CHOICE_LABEL[id as keyof typeof WORKSPACE_CHOICE_LABEL];
+  return (
+    <View class="gap-1.5 px-3">
+      <View testID="new-thread-workspace" role="radiogroup" accessibilityLabel="工作区" class="flex-row flex-wrap items-center gap-2">
+        <View class="flex-row items-center rounded-full bg-fill-weak p-0.5">
+          <Each of={ws.options()} key={(option) => option.id}>
+            {(option) => {
+              const selected = () => ws.current() === option().id;
+              return (
+                <View role="radio" testID={`new-thread-workspace:${option().id}`} accessibilityLabel={`工作区：${label(option().id)}`}
+                  accessibilityState={{ selected: selected(), disabled: option().disabled }} disabled={option().disabled}
+                  tooltip={option().reason ?? (option().id === "shared" && others() > 0 ? SHARING_LIMITS : undefined)}
+                  onPress={() => { if (!option().disabled) ws.set(option().id); }}
+                  focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}
+                  class="h-7 flex-row items-center gap-1.5 rounded-full px-2.5"
+                  classList={{ "bg-surface shadow-sm": selected(), "hover:bg-fill": !selected() && !option().disabled, "opacity-40": option().disabled }}>
+                  <If when={option().id === "worktree"}><Icon name="branch" size={12} color={token(selected() ? "title" : "subtitle")} /></If>
+                  <Text class="text-xs" classList={{ "font-medium text-title": selected(), "text-subtitle": !selected() }}>{label(option().id)}</Text>
+                  <If when={option().id === "shared" && running() > 0}>
+                    <View testID="new-thread-workspace-running" accessibilityLabel="有线程正在主目录运行" class="h-1.5 w-1.5 rounded-full bg-warning" />
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+        <If when={ws.dirtyDefault()}>
+          <Text testID="new-thread-worktree-reason" class="text-xs text-warning-fg">{DIRTY_WORKTREE_REASON}</Text>
+        </If>
+      </View>
+      <If when={ws.current() === "shared" ? runningWarning(running()) : null}>
+        {(warning) => <Text testID="new-thread-shared-warning" class="text-xs text-warning-fg" tooltip={SHARING_LIMITS}>{warning()}</Text>}
       </If>
     </View>
   );

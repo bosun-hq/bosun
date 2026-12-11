@@ -31,6 +31,7 @@ import { PublishPage } from "./PublishPage";
 import { ImportPage } from "./ImportPage";
 import { ProjectsPage } from "./ProjectsPage";
 import { RuntimesPage } from "./RuntimesPage";
+import { SignInDialog } from "../SignInSheet";
 import { createAppearance, type Appearance } from "../../appearance";
 import { compositionTracker } from "../ime";
 import { bindShortcut, shortcutHint } from "../shortcuts";
@@ -260,7 +261,8 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "import"}><ImportPage store={props.store} /></If>
           <If when={page() === "general"}><GeneralPage store={props.store} /></If>
           <If when={page() === "appearance"}><AppearancePage appearance={appearance} /></If>
-          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject} /></If>
+          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject}
+            openThread={(id) => { props.close(); void props.store.select(id); }} /></If>
           <If when={page() === "runtimes"}><RuntimesPage store={props.store} /></If>
           <If when={page() === "permissions" && permissionsAvailable() && !props.pages?.permissions}>
             <PermissionsPage store={props.store} source={props.store.source.permissions!} machines={props.store.machines()} devices={props.account?.devices} projects={props.store.source.projectSource} />
@@ -274,6 +276,7 @@ export function SettingsPage(props: SettingsPageProps) {
       </Scroll>
       </View>
     </View>
+    <SignInDialog store={props.store} leave={props.close} />
     <If when={removal()}>{current =>
       <RemoveDialog target={current().target} last={current().last}
         enabled={() => props.store.connection() === "connected" && !!props.store.source.commandActions?.removeMachine}

@@ -10,7 +10,8 @@
 // "accepted" or "rejected".
 import type { RuntimeSummary } from "@bosun/identity";
 import { peerDecision } from "./machine-settings";
-import { DSH_PROFILE, DSH_RUNTIME, dispatchProfileBlock, dispatchProfileNotes, targetProfileExpectation } from "./native-profiles";
+import { dispatchProfileBlock, dispatchProfileNotes, targetProfileExpectation } from "./native-profiles";
+import { runtimeById, SUBTASK_RUNTIMES } from "./runtime-registry";
 import type { Project } from "./projects";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine, MachineId, Runtime } from "./types";
@@ -92,9 +93,6 @@ export const dispatchNotes = {
   asks: "接单前需要在这台机器上批准",
 } as const;
 
-/** Runtimes in a fixed order, so two clients list them the same way. */
-const RUNTIME_ORDER: readonly RuntimeId[] = ["claude", "codex", "dsh"];
-
 /**
  * The target's published rule toward `source` (§8.6, §5.13): a peer rule carries only its decision, so the default rule's project
  * and runtime allowlists are known to apply only when the source has no peer rule of its own. Without a published policy
@@ -115,21 +113,23 @@ const allows = (list: "all" | readonly string[] | undefined, id: string) => list
 
 function runtimesOf(machine: Machine, allowed: "all" | readonly string[] | undefined, input: DispatchTargetsInput): DispatchRuntime[] {
   const reported = machine.runtimes ?? [];
-  return RUNTIME_ORDER.flatMap((id) => {
+  // In list order, so two clients list them the same way.
+  return SUBTASK_RUNTIMES.flatMap(({ id, label, profile: executionProfile }) => {
     const runtime = reported.find((entry) => entry.id === id);
     if (!runtime) return [];
-    // DSH runs a subtask only under its execution profile: both writers must advertise profile subtasks and the target's DSH
-    // row must list the profile (§8.4). Without a profile entry in its rule the target asks its own user for each attempt.
-    const profile = id === DSH_RUNTIME ? dispatchProfileBlock(input.writer, machine) : undefined;
+    // A profiled runtime (DSH) runs a subtask only under its execution profile: both writers must advertise profile subtasks and
+    // the target's row must list the profile (§8.4). Without a profile entry in its rule the target asks its own user for each
+    // attempt.
+    const profile = executionProfile ? dispatchProfileBlock(input.writer, machine) : undefined;
     const reason = runtime.login === "logged_out" ? dispatchReasons.loggedOut
       : runtime.login === "unknown" ? dispatchReasons.loginUnknown
       : runtime.healthy === false ? dispatchReasons.unhealthy
       : !allows(allowed, id) ? dispatchReasons.runtimeNotAllowed
       : profile;
-    const asks = id === DSH_RUNTIME && !reason && targetProfileExpectation(machine, input.source, DSH_PROFILE) === "ask";
-    const note = id === DSH_RUNTIME && !reason
+    const asks = executionProfile && !reason && targetProfileExpectation(machine, input.source, executionProfile.id) === "ask";
+    const note = executionProfile && !reason
       ? [dispatchProfileNotes.eachTime, ...(asks ? [dispatchProfileNotes.targetAsks] : [])].join("；") : undefined;
-    return [{ id, name: runtimeNames[id], ...(reason && { disabledReason: reason }), ...(note && { note }) }];
+    return [{ id, name: label, ...(reason && { disabledReason: reason }), ...(note && { note }) }];
   });
 }
 
@@ -186,7 +186,7 @@ export function dispatchInstruction(choice: DispatchChoice, about: "below" | "ab
     `执行机：${choice.machine.name}（target: ${choice.machine.id}）`,
     `运行器：${choice.runtime.name}（runtime: ${choice.runtime.id}）`,
     `项目：${choice.project.name}（project: ${choice.project.id}）`,
-    ...(choice.runtime.id === DSH_RUNTIME ? ["（DSH 子任务需要我在本线程批准执行配置）"] : []),
+    ...(runtimeById(choice.runtime.id)?.profile?.subtasks ? [`（${runtimeNames[choice.runtime.id]} 子任务需要我在本线程批准执行配置）`] : []),
   ].join("\n");
 }
 

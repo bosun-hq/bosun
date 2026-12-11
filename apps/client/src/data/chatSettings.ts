@@ -1,5 +1,7 @@
 import type { ModelChoice } from "../models";
 import { isPermissionMode, type PermissionMode } from "./permissions";
+import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
+import { runtimeByLabel } from "./runtime-registry";
 
 /** Device presentation and input behavior can differ with the current hardware. */
 export type DeviceChatSettings = {
@@ -92,13 +94,15 @@ const deviceKey = "chat.v1.device";
 const draftSyncKey = "chat.v1.draftSync";
 const deviceScope = { kind: "device" } as const;
 const modelChoicesKey = "chat.v1.models";
+const workspaceChoicesKey = "chat.v1.newThreadWorkspace";
 
 export type SavedModelChoices = { machines: Record<string, ModelChoice>; threads: Record<string, ModelChoice> };
 
 function readSavedChoice(value: unknown): ModelChoice | null {
   const v = record(value);
-  if (v.runtime !== "Claude Code" && v.runtime !== "Codex" && v.runtime !== "DSH" && v.runtime !== "Antigravity") return null;
-  return { runtime: v.runtime,
+  const known = runtimeByLabel(v.runtime);
+  if (!known) return null;
+  return { runtime: known.label,
     ...(typeof v.model === "string" && { model: v.model }), ...(typeof v.effort === "string" && { effort: v.effort }),
     ...(typeof v.fast === "boolean" && { fast: v.fast }) };
 }
@@ -149,6 +153,13 @@ export function chatSettingsRepository(storage: ChatSettingsStorage, accountId: 
     },
     async writeModelChoices(choices: SavedModelChoices) {
       await storage.write(deviceScope, modelChoicesKey, choices);
+    },
+    /** Device setting `newThreadWorkspace`: the workspace of the last thread created per `machineId/projectId`. */
+    async readWorkspaceChoices(): Promise<RememberedWorkspaces> {
+      return readRememberedWorkspaces(await storage.read(deviceScope, workspaceChoicesKey));
+    },
+    async writeWorkspaceChoices(choices: RememberedWorkspaces) {
+      await storage.write(deviceScope, workspaceChoicesKey, choices);
     },
     async writeDevice(device: DeviceChatSettings) {
       await storage.write(deviceScope, deviceKey, device);

@@ -2,6 +2,7 @@
 // can sign the command, the cleanup of its isolated workspaces. The board's 接单权限, 自动接受来自 and 移除这台机器 groups have no
 // client operation on main (no policy read or write, no removal command), so they are not drawn, not even disabled.
 import { Scroll, signal, Text, token, View } from "nsh";
+import { runtimeById } from "../../data/runtime-registry";
 import { cleanupOptions } from "../settings/machine-model";
 import { privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
 import { Dot, Icon, seriesColor } from "../kit";
@@ -10,11 +11,14 @@ import type { MobileEnv } from "./env";
 import { machineIcon } from "./format";
 import { NavHeader } from "./kit";
 import { Block, PickerRow, Rule, SwitchRow } from "./settings/parts";
+import { RUNTIME_CREDENTIAL_STATEMENT, signInCommands } from "../../data/sign-in-commands";
+import { SignInChoiceSheet } from "./SignInChoiceSheet";
+import { touch } from "./touch";
 import { machineIsOnline, machinePresenceText, presenceKnown, runtimeSection, type RuntimeFacts } from "./settings/settingsModel";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
 
-function RuntimeRow(props: { facts: RuntimeFacts }) {
+function RuntimeRow(props: { facts: RuntimeFacts; signIn: () => void }) {
   const f = () => props.facts;
   const clamped = (value: number) => Math.max(0, Math.min(1, value));
   return (
@@ -22,7 +26,7 @@ function RuntimeRow(props: { facts: RuntimeFacts }) {
       <View class="flex-row items-center gap-2">
         <View class="min-w-0 flex-1 gap-0.5">
           <View class="min-w-0 flex-row items-center gap-1.5">
-            <If when={f().installed}><Dot color={f().id === "dsh" ? "bg-helper" : seriesColor(f().name)} size={8} /></If>
+            <If when={f().installed}><Dot color={runtimeById(f().id)?.settings.dot ?? seriesColor(f().name)} size={8} /></If>
             <Text class="shrink-0 text-[17px] leading-[22px]" classList={{ "text-body": f().installed, "text-description": !f().installed }}>{f().name}</Text>
             <If when={f().version}><Text ref={measured(`row:runtime:${f().id}:version`)} class="min-w-0 shrink truncate font-mono text-[13px] text-description">{f().version}</Text></If>
           </View>
@@ -39,6 +43,12 @@ function RuntimeRow(props: { facts: RuntimeFacts }) {
         </View>
         <Text testID={`runtime-quota:${f().id}`} class="text-[13px] leading-[18px] text-description">{quota().text}</Text>
       </>}</If>
+      <If when={f().installed && signInCommands(f().id).length > 0}>
+        <View ref={touch(`sign-in:${f().id}`)} role="button" testID={`sign-in:${f().id}`} accessibilityLabel={`${f().name} 登录方式`}
+          onPress={props.signIn} class="-my-1 self-start justify-center active:opacity-70" style={{ minHeight: 44, minWidth: 44 }}>
+          <Text class="text-[13px] font-semibold text-title">登录方式</Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -71,6 +81,7 @@ function PrivateNetworkGroup(props: { machine: () => Machine; store: Store }) {
 export function MachineScreen(props: { env: MobileEnv; id: string }) {
   const { store, nav } = props.env;
   const machine = () => store.machine(props.id);
+  const signingIn = signal<RuntimeFacts["id"] | undefined>(undefined);
   return (
     <View testID="machine-screen" class="min-h-0 flex-1">
       <NavHeader title={machine()?.name ?? ""} backLabel="设置" onBack={nav.pop} />
@@ -90,10 +101,10 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
               </If>
             </View>
             <If when={runtimeSection(current(), props.env.now()).length > 0}>
-              <Block label="运行时" testID="machine-runtimes">
+              <Block label="运行时" testID="machine-runtimes" footnote={RUNTIME_CREDENTIAL_STATEMENT}>
                 <Each of={runtimeSection(current(), props.env.now())} key={(facts) => facts.id}>{(facts, index) => <>
                   <If when={index() > 0}><Rule /></If>
-                  <RuntimeRow facts={facts()} />
+                  <RuntimeRow facts={facts()} signIn={() => signingIn.set(facts().id)} />
                 </>}</Each>
               </Block>
             </If>
@@ -102,6 +113,7 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
           </>}
         </If>
       </Scroll>
+      <If when={signingIn()}>{(runtime) => <SignInChoiceSheet machineName={machine()?.name ?? ""} runtime={runtime()} onClose={() => signingIn.set(undefined)} />}</If>
     </View>
   );
 }

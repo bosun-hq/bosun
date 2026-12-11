@@ -194,33 +194,36 @@ test("mode selector shows 1-sentence descriptions and Codex pending waiting noti
   expect(app.texts()).toContain("这一轮结束后生效，已在等待的 1 条仍需处理");
 });
 
-test("NewThread defaults dirty git project to 新工作树 with inline reason and allows manual switch back", async () => {
+test("NewThread defaults dirty git project to 新工作树 with inline reason and allows manual switch to 主目录", async () => {
   const app = await start({ scene: "dirty-worktree" });
-  await app.waitFor("id:new-thread-workspace-toggle");
-  expect(app.shows("id:new-thread-workspace-toggle >> text:新工作树")).toBe(true);
+  await app.waitFor("id:new-thread-workspace");
+  expect(app.shows("id:new-thread-workspace:worktree")).toBe(true);
+  expect(app.shows("id:new-thread-workspace:shared >> text:主目录")).toBe(true);
+  // The machine does not advertise scratch threads: no 临时对话 segment.
+  expect(app.count("id:new-thread-workspace:scratch")).toBe(0);
   expect(app.texts()).toContain("当前目录有未提交改动，已默认使用新工作树以避免冲突");
 
   await app.type("id:new-thread-input", "fix auth");
   await app.press("id:start-project-thread");
   await app.waitFor('text:/"workspace":"worktree"/');
 
-  // Switch back manually to 当前目录 and submit again.
-  await app.press("id:new-thread-workspace-toggle");
-  expect(app.shows("id:new-thread-workspace-toggle >> text:当前目录")).toBe(true);
+  // Switch to 主目录 and submit again: the creation carries no workspace field.
+  await app.press("id:new-thread-workspace:shared");
   expect(app.count("id:new-thread-worktree-reason")).toBe(0);
   await app.type("id:new-thread-input", "run local");
   await app.press("id:start-project-thread");
   await app.waitFor('text:/"workspace":"shared"/');
 
-  // Clean project defaults to 当前目录 (not worktree).
+  // Clean project defaults to 主目录 (not worktree).
   await app.press("id:pick-clean");
   expect(app.count("id:new-thread-worktree-reason")).toBe(0);
 });
 
-test("R2-H10: dirty project on a machine without worktreeWorkspace hides toggle and submits shared workspace", async () => {
+test("R2-H10: dirty project on a machine without worktreeWorkspace disables 新工作树 and submits shared workspace", async () => {
   const app = await start({ scene: "dirty-worktree", worktree: "0" });
-  await app.waitFor("id:new-thread-input");
-  expect(app.count("id:new-thread-workspace-toggle")).toBe(0);
+  await app.waitFor("id:new-thread-workspace");
+  expect(app.enabled("id:new-thread-workspace:worktree")).toBe(false);
+  expect(app.shows("label:工作区：新工作树")).toBe(true);
   expect(app.count("id:new-thread-worktree-reason")).toBe(0);
 
   await app.type("id:new-thread-input", "run without worktree");

@@ -1,3 +1,4 @@
+import type { Runtime } from "./runtime-registry";
 import type { ArtifactKind, ArtifactMessageVia, MachineSettings, ProfileId, TaskProfilePolicy } from "@bosun/protocol";
 import type { ApprovalProfile, ThreadProfile } from "./native-profiles";
 import type { McpRisk, McpServerSummary } from "./mcp-inventory";
@@ -27,7 +28,7 @@ import type { ContinueMethod, ImportedThreadHeader } from "./t3";
 export type MachineId = string;
 export type ThreadId = string;
 
-export type Runtime = "Claude Code" | "Codex" | "DSH" | "Antigravity";
+export type { Runtime };
 
 export type Machine = {
   id: MachineId;

@@ -9,6 +9,7 @@
 // shown, and a decision counts as done only when its record shows `approve_once` for that request.
 import type { ApprovalItem } from "./types";
 import { formatNetworkEndpoint } from "./network-approval";
+import { BUILTIN_SERVER } from "./runtime-registry";
 
 export type BatchKind = "command" | "file_change" | "network" | "tool";
 
@@ -89,7 +90,7 @@ export function batchKey(item: ApprovalItem): BatchKey | null {
   if (item.networkHost || item.toolSearch) return null;
   const name = `${item.tool.server}.${item.tool.name}`;
   const args = item.tool.args.map(([k, v]) => [k, v]);
-  const shown = item.tool.server === "claude" ? item.command
+  const shown = item.tool.server === BUILTIN_SERVER ? item.command
     : `${name}${args.length ? `（${args.map(([k, v]) => `${k}=${clip(oneLine(v ?? ""), 24)}`).join(", ")}）` : ""}`;
   return { key: JSON.stringify([kind, name, args]), kind, scope: clip(oneLine(shown), 80) };
 }

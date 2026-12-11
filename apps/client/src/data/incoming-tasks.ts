@@ -1,6 +1,7 @@
 import { isDeviceId } from "@bosun/identity";
 import { isChildProfile, isImplementedProfile, parseTaskRequest, PROFILE_RUNTIMES, ProtocolError, type ProfileId, type RecordBody, type TaskDecisionBinding } from "@bosun/protocol";
 import type { RuntimeMode } from "../commands/types";
+import { isSubtaskRuntime, type SubtaskRuntimeId } from "./runtime-registry";
 
 export const TASK_MODE_LABELS: Record<RuntimeMode, string> = {
   read_only: "只读",
@@ -15,7 +16,7 @@ export type TaskDecision = "accept" | "decline";
 type TaskRequestData = Omit<TaskDecisionBinding, "target"> & {
   source: string;
   project: string;
-  runtime: "claude" | "codex" | "dsh";
+  runtime: SubtaskRuntimeId;
   mode: RuntimeMode;
   textPreview: string;
   expiresAt: number;
@@ -80,7 +81,7 @@ export function incomingTaskRecord(
     const record = parseTaskRequest(unsupportedProfile ? { ...body, data: withoutProfile } : body, { profiles: true });
     const { request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision, profile } = record.data;
     if (!isDeviceId(source) || !taskAttempt(task, attempt) ||
-        (runtime !== "claude" && runtime !== "codex" && runtime !== "dsh")) return;
+        !isSubtaskRuntime(runtime)) return;
     const subject: IncomingTask = { ...owner, request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision,
       ...(profile !== undefined && { profile }), ...(unsupportedProfile && { unsupportedProfile: true }) };
     switch (record.status) {

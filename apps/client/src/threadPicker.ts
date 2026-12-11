@@ -6,9 +6,10 @@ import type { Machine, Runtime } from "./data/types";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, withProfileOffers, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
 import { switchProfile, type SwitchProfile } from "./data/native-profiles";
 import { runtimeTitle } from "./data/runtime-labels";
+import { runtimeShort } from "./data/runtime-registry";
 
 /** "Claude Code" → "Claude": the boards name a runtime by its product, not by its binary. */
-export const runtimeShort = (runtime: string): string => runtime === "Claude Code" ? "Claude" : runtime;
+export { runtimeShort };
 
 /** THE ONE CONDITION that decides whether a runtime change is offered at all, on the desktop's composer and the phone's sheet alike: both read
  * `ThreadPicker.runtimeSwitch`, which is false whenever this is. Set `enabled: false` (or change this line) to take 换 agent out of both. */
