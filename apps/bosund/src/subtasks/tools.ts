@@ -1110,7 +1110,7 @@ export class TaskTools {
     if (input.delivery === "steer" && (!["running", "stalled"].includes(previous.state) || run !== input.expectedRun)) {
       return { task: previous.task, attempt: previous.attempt, outcome: "stale_run" };
     }
-    if (!SEND_STATES.has(previous.state)) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
+    if (!SEND_STATES.has(previous.state) || previous.abandoned) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
     let delivery: ReturnType<TaskToolsHost["send"]> | undefined;
     await this.authorize(caller, "send_to_task", {
       ...input, target: previous.target, attempt: previous.attempt, run: run ?? null,
@@ -1118,7 +1118,7 @@ export class TaskTools {
       mode: previous.effectiveMode ?? "approval_required", model: previous.delegation.input.model ?? null,
     }, () => {
       const row = stableAttempt(this.tasks, caller, previous);
-      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) ||
+      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) || row.abandoned ||
           (input.delivery === "steer" && !["running", "stalled"].includes(row.state))) throw new TaskToolError("declined");
       delivery = this.host.send(row, input, caller.signal);
     });

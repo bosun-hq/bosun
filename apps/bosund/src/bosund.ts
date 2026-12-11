@@ -796,6 +796,7 @@ export class Bosund {
             !opts.store.deletionFenced(row.childThread),
         },
         cancel: row => this.taskGrants.beginCancel(row.task, row.attempt, row.parentThread, row.target),
+        abandon: row => this.taskGrants.abandon(row.task, row.attempt),
         revalidate: row => {
           const runtime = this.threads.get(row.parentThread);
           const adapter = runtime?.currentAdapter;
@@ -811,6 +812,7 @@ export class Bosund {
       ...opts.taskOrchestration,
       validateSchema: checkResultSchema,
       deletionFenced: thread => opts.store.deletionFenced(thread),
+      revokedSeq: device => opts.identity.list.get(device)?.revokedSeq,
       acceptsStructured: runtime => !!directory && can(runtime, "structuredResults"),
     });
     this.subtasks.journal.syncLocalPolicyCap(opts.taskApprovalCap ?? null);
@@ -2264,8 +2266,11 @@ export class Bosund {
         row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps &&
         (!row.retiring || !this.subtasks.taskRetirementPending(row.task)) &&
         (!local || child?.childThread === row.childThread));
-      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled, ...(absent && { absent }) });
-      if (settled) continue;
+      // A given-up attempt blocks no deletion of its parent, and its child is no part of the cascade (§5.2.4).
+      const detached = row.abandoned !== undefined && (!row.retiring || !this.subtasks.taskRetirementPending(row.task));
+      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled: settled || detached,
+        ...(absent && { absent }), ...(detached && { detached }) });
+      if (settled || detached) continue;
       const dependencies = new Set([
         ...(row.delegation?.dependencies ?? []).map(task => current.get(task)),
         ...(row.staged?.dependencies ?? row.dependencyAttempts ?? []).map(({ attempt }) => parentAttempts.get(attempt)),
@@ -3012,6 +3017,11 @@ export class Bosund {
           }
           result = applied;
         } else if (TASK_POLICY_CLIENT_OPS.has(op) || op === "task_spawn" || op === "task_cancel" || op === "task_reopen") {
+          // Give-up (§8.1b) refuses a malformed body before any thread lookup, and needs a ready writer and the task service.
+          const abandoning = op === "task_cancel" && isClientTaskCancellation(operation) && Object.hasOwn(operation, "abandon");
+          if (abandoning) {
+            try { parseTaskClientCommand(operation); } catch { throw new CommandError("invalid"); }
+          }
           if (op === "task_reopen" || isClientTaskCancellation(operation)) {
             if (typeof operation.thread !== "string") throw new CommandError("invalid");
             thread = operation.thread;
@@ -3020,6 +3030,10 @@ export class Bosund {
               throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
             }
             if (!this.opts.identity.canWriteThread(thread)) throw new CommandError("not_target");
+          }
+          if (abandoning) {
+            if (!this.taskWriterReady(thread)) throw new CommandError("busy");
+            if (!this.taskTools) throw new CommandError("unsupported_op");
           }
           const applied = store.atomic(() => {
             const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody);
@@ -4268,10 +4282,20 @@ export class Bosund {
             break;
           }
           case "spawn": break; // Committed to the sealed outbox with the attempt.
+          case "notice": {
+            const { parentThread, parentRun, item, data } = effect;
+            if (!this.taskThreadKept(parentThread)) break;
+            const runtime = this.threads.get(parentThread);
+            if (!runtime || !this.taskWriterReady(parentThread)) continue;
+            if (!this.opts.store.item(parentThread, item)) {
+              runtime.writer.write({ kind: "notice", item, run: parentRun, status: "completed", ts: this.now(), data });
+            }
+            break;
+          }
           case "cancel": {
             const row = tasks.journal.parent(effect.id.attempt);
             tasks.journal.atomic(() => {
-              if (row && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
+              if (row && !row.abandoned && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
                 ...effect.id, op: "task_cancel", reason: effect.reason,
               }, { id: "cmd_task_cancel_" + id, defer: true });
               tasks.journal.finishEffect(id);

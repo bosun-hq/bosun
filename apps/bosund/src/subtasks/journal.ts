@@ -212,6 +212,8 @@ export type SubmissionReply = { accepted: true }
  */
 export type Effect =
   | { kind: "card"; card: ParentAttempt }
+  /** A parent-thread notice committed with the decision it reports. */
+  | { kind: "notice"; parentThread: string; parentRun: string; item: string; data: Record<string, unknown> }
   | { kind: "spawn"; to: string; commandId: string; spawn: Spawn }
   | { kind: "revoke"; commandId: string; id: AttemptId }
   | { kind: "cancel"; to: string; id: AttemptId; reason: string }
@@ -831,6 +833,15 @@ export class SubtaskJournal {
         json_extract(body, '$.kind') IN ('revoke', 'cancel') AND json_extract(body, '$.id.attempt') = ?1
       ) OR (json_extract(body, '$.kind') = 'card' AND json_extract(body, '$.card.attempt') = ?1
       ) OR (json_extract(body, '$.kind') = 'spawn' AND json_extract(body, '$.spawn.attempt') = ?1)
+    `).run(attempt);
+  }
+
+  /** Nothing more is sent to a given-up attempt: its queued cancels and peer messages are dropped, undelivered. */
+  dropAbandonedEffects(attempt: string): void {
+    this.db.query(`
+      DELETE FROM subtask_effect WHERE (
+        json_extract(body, '$.kind') = 'cancel' AND json_extract(body, '$.id.attempt') = ?1
+      ) OR (json_extract(body, '$.kind') = 'peer_message' AND json_extract(body, '$.to.attempt') = ?1)
     `).run(attempt);
   }
 

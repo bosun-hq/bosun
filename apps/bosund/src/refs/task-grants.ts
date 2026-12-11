@@ -120,6 +120,11 @@ export class TaskRefGrants {
     if (entry?.attempt === attempt && entry.target === target && entry.state === "cancelling") this.setState(task, "cancelled");
   }
 
+  /** A given-up attempt's sealed commands are never sent (§8.1b). */
+  abandon(task: string, attempt: string): void {
+    this.store.log.db.query("DELETE FROM ref_task_outbox WHERE task = ? AND attempt = ?").run(task, attempt);
+  }
+
   /** Verified device removal terminates the current attempt independently of a target ACK. */
   applyRevocations(list: DeviceList): void {
     const db = this.store.log.db;

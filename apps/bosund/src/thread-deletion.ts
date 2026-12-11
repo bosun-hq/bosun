@@ -16,6 +16,8 @@ export type DeletionDependency = {
   settled: boolean;
   /** A proved unsent or unstarted reservation has no published child. */
   absent?: boolean;
+  /** The person gave up on this attempt (§8.1b): its child is not part of the cascade. */
+  detached?: boolean;
 };
 
 export type FrozenDeletion = {
@@ -82,7 +84,7 @@ export function deletionPlan(root: string, writer: string, edges: readonly Delet
     const outgoing = (children.get(thread) ?? []).toSorted((a, b) => a.child < b.child ? 1 : a.child > b.child ? -1 : 0);
     for (const edge of outgoing) {
       if (!edge.settled || !edge.writer) throw new CommandError("busy");
-      if (edge.absent) continue;
+      if (edge.absent || edge.detached) continue;
       foreign ||= edge.writer !== writer;
       stack.push({ thread: edge.child, leave: false });
     }

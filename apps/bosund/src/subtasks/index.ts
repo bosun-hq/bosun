@@ -7,7 +7,8 @@ import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest
   retryActionDigest, TASK_USER_RETRY_LIMIT,
   type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary,
   type RetryAction, type RetryActionV2, type TaskRetry, type TaskRetryCommand,
-  isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId } from "@bosun/protocol";
+  isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId,
+  type TaskAbandoned, type TaskGiveUp, type TaskRetirement } from "@bosun/protocol";
 import { RefError } from "../refs/index.ts";
 import { parseTaskReferences } from "../refs/task-references.ts";
 import { cutUtf8 } from "../writer.ts";
@@ -297,6 +298,8 @@ export class Subtasks {
       /** `sealed` is the outbox entry a user retry checked before its first mutation; it is persisted unchanged. */
       stage(spawn: Spawn, commandId: string, sealed?: SealedSpawn): void;
       cancel(row: ParentAttempt): void;
+      /** The attempt was given up: nothing sealed for it is sent any more (§8.1b). */
+      abandon?(row: ParentAttempt): void;
       revalidate?(row: ParentAttempt): boolean | "renew";
       retry?: UserRetryHost;
     },
@@ -307,6 +310,8 @@ export class Subtasks {
       validateSchema?(schema: NonNullable<Spawn["returns"]>): void;
       acceptsStructured?(runtime: string): boolean;
       deletionFenced?(thread: string): boolean;
+      /** The device-list sequence that revoked a machine, in this writer's verified list. */
+      revokedSeq?(device: string): number | undefined;
     } = {},
   ) {}
 
@@ -579,13 +584,12 @@ export class Subtasks {
       if (this.taskRetirementPending(old.task)) throw new ProtocolError("busy", "attempt is retiring");
       if (old.breaker?.state === "open") throw new ProtocolError("breaker_open", "start breaker is open");
       if (!isTerminal(old.state) && old.state !== "cancelling") this.cancelParent(old, reason);
-      if (old.state === "done") {
+      if (old.state === "done" && !old.abandoned) {
         old.cancelReason = reason;
         this.sendCancel(old);
       }
-      const retiring = old.state === "cancelling" || !attemptEnded(old) ||
-        (old.state === "done" && old.orchestrationVersion === 1 && old.outcome?.followupsClosed !== true)
-        ? old.attempt : undefined;
+      // A given-up attempt keeps no retirement pending, so no link names it.
+      const retiring = !old.abandoned && (old.state === "cancelling" || retirementOpen(old)) ? old.attempt : undefined;
       old.current = false;
       this.journal.putParent(old);
       if (consent) this.authorizeProfile(input, consent);
@@ -895,7 +899,7 @@ export class Subtasks {
       (ack.state === "not_started" && !ack.reason)) return false;
     return this.journal.atomic(() => {
       const row = this.journal.parent(ack.attempt);
-      if (!row || row.task !== ack.task || row.target !== sender.device || unsent(row.state)) return false;
+      if (!row || row.task !== ack.task || row.target !== sender.device || row.abandoned || unsent(row.state)) return false;
       try {
         parseTaskAckOrchestration({ ...ack }, { ...(row.orchestrationVersion && { orchestrationVersion: row.orchestrationVersion }),
           ...(row.structured && { structured: true }) });
@@ -1011,7 +1015,7 @@ export class Subtasks {
   }
 
   peerFollowupsOpen(row: ParentAttempt): boolean {
-    return row.state === "done" && row.cancelReason === undefined &&
+    return row.state === "done" && row.cancelReason === undefined && !row.abandoned &&
       row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true;
   }
 
@@ -1242,6 +1246,10 @@ export class Subtasks {
         if (row.current && row.orchestrationVersion === 1) this.emitOutcome(row);
         changed = true;
       }
+      // A removed machine changes what a card offers, also for a row that was already terminal.
+      const affected = new Set(this.journal.parents().filter(row => retirementOpen(row) && isTerminal(row.state) &&
+        list.get(row.target)?.revokedSeq !== undefined).map(row => row.task));
+      for (const task of affected) this.republishCurrent(task);
       if (changed) this.recheckDependencies();
     });
   }
@@ -1252,7 +1260,7 @@ export class Subtasks {
     if (!online || previous === true) return;
     this.journal.atomic(() => {
       for (const row of this.journal.parents()) {
-        if (row.target === device && row.state === "cancelling") this.sendCancel(row);
+        if (row.target === device && row.state === "cancelling" && !row.abandoned) this.sendCancel(row);
       }
     });
   }
@@ -1296,7 +1304,7 @@ export class Subtasks {
         } else if (isActive(row.state) && heartbeatNow - (row.lastHeartbeat ?? row.since) >= STALL_WAIT) {
           this.setParentState(row, "stalled");
           this.writeParent(row);
-        } else if ((row.state === "cancelling" || !row.current && row.state === "done" &&
+        } else if (!row.abandoned && (row.state === "cancelling" || !row.current && row.state === "done" &&
           row.orchestrationVersion === 1 && row.cancelReason && row.outcome?.followupsClosed !== true) &&
           now - (row.cancelSentAt ?? row.since) >= DAY) {
           this.sendCancel(row);
@@ -1386,14 +1394,16 @@ export class Subtasks {
       const at = this.now();
       const result: CommandResultBody = {
         op: "command_result", replyTo: id, at,
-        ...(rejection ? rejected(rejection) : this.applyCommand(sender, operation, id)),
+        ...(rejection ? rejected(rejection) : this.applyCommand(sender, operation, id,
+          isObject(_checkpoint) && typeof _checkpoint.seq === "number" ? _checkpoint.seq : undefined)),
       };
       this.journal.putCommand(sender.device, id, digest, result);
       return { kind: "final", result };
     });
   }
 
-  private applyCommand(sender: VerifiedSender, operation: Record<string, unknown>, signedId: string): Disposition {
+  private applyCommand(sender: VerifiedSender, operation: Record<string, unknown>, signedId: string,
+    checkpoint?: number): Disposition {
     const { op, ...body } = operation;
     if (op === "task_retry") {
       let command: ReturnType<typeof parseTaskClientCommand>;
@@ -1405,7 +1415,7 @@ export class Subtasks {
     }
     if (op === "task_reopen" || op === "task_cancel" && (sender.role === "client" || Object.hasOwn(body, "origin"))) {
       if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return rejected("not_client");
-      return this.clientTaskCommand(operation);
+      return this.clientTaskCommand(operation, sender, signedId, checkpoint);
     }
     if (typeof op === "string" && TASK_POLICY_CLIENT_OPS.has(op)) {
       if (sender.role !== "client") return rejected("not_client");
@@ -1441,10 +1451,15 @@ export class Subtasks {
     }
   }
 
-  private clientTaskCommand(operation: Record<string, unknown>): Disposition {
+  private clientTaskCommand(operation: Record<string, unknown>, sender: VerifiedSender, signedId: string,
+    checkpoint?: number): Disposition {
     let command: ReturnType<typeof parseTaskClientCommand>;
     try { command = parseTaskClientCommand(operation); }
     catch { return rejected("invalid"); }
+    // Handled before the current-attempt binding: the attempt given up may be behind its replacement.
+    if (command.op === "task_cancel" && command.abandon) {
+      return this.giveUp({ ...command, abandon: command.abandon }, sender, signedId, checkpoint);
+    }
     const row = this.journal.current(command.task);
     if (!row || row.attempt !== command.attempt || row.parentThread !== command.thread) return rejected("stale_attempt");
     if (command.op === "task_cancel") {
@@ -1455,11 +1470,65 @@ export class Subtasks {
     if (command.op !== "task_reopen") return rejected("invalid");
     if (row.breaker && row.breaker.chain !== command.chain) return rejected("stale_attempt");
     if (row.breaker?.state !== "open") return rejected("breaker_not_open");
+    // Its machine is gone.
+    if (row.abandoned) return rejected("unknown_target");
     if (!attemptEnded(row) || this.taskRetirementPending(row.task)) return rejected("busy");
     if (!this.retryPersisted(row, { chain: crypto.randomUUID(), failedStarts: 0, state: "closed" }))
       return rejected("invalid");
     this.recheckDependencies();
     return { ...accepted(), thread: row.parentThread };
+  }
+
+  /**
+   * §8.1b: stop waiting for an attempt whose machine was removed. The person's decision releases its slot, the task's
+   * pending retirement and its block on deleting the parent thread; it is not end proof and changes no state, outcome
+   * or proof.
+   */
+  private giveUp(command: { thread: string; task: string; attempt: string; abandon: { target: string } },
+    sender: VerifiedSender, signedId: string, checkpoint?: number): Disposition {
+    if (this.orchestration.deletionFenced?.(command.thread)) return rejected("busy");
+    const row = this.journal.parent(command.attempt);
+    if (!row || row.task !== command.task || row.parentThread !== command.thread || row.target !== command.abandon.target ||
+        !retirementOpen(row)) return rejected("stale_attempt");
+    const revokedSeq = this.orchestration.revokedSeq?.(row.target);
+    // A command signed before the client had seen the revocation decides nothing.
+    if (revokedSeq === undefined || checkpoint === undefined || revokedSeq > checkpoint) return rejected("target_not_revoked");
+    if (!isTerminal(row.state)) return rejected("busy");
+    row.abandoned = { at: this.now(), client: sender.device, command: signedId, revokedSeq };
+    this.journal.dropAbandonedEffects(row.attempt);
+    this.outbound?.abandon?.(row);
+    this.writeParent(row);
+    this.journal.emit({
+      kind: "notice", parentThread: row.parentThread, parentRun: row.parentRun, item: `ntc_task_abandoned_${row.attempt}`,
+      data: { level: "warning", code: "task_abandoned",
+        text: "Gave up on an attempt whose machine was removed. It was not confirmed stopped; anything it sends later is refused.",
+        task: row.task, attempt: row.attempt, target: row.target, revokedSeq },
+    });
+    if (!row.current) this.republishCurrent(row.task);
+    this.recheckDependencies();
+    return { ...accepted(), thread: row.parentThread };
+  }
+
+  /** What the current attempt's card says about retirement and give-up (§8.8). */
+  retirementCard(row: ParentAttempt): { retirement?: TaskRetirement; giveUp?: TaskGiveUp; abandoned?: TaskAbandoned } {
+    if (!row.current) return {};
+    const revoked = (target: string) => this.orchestration.revokedSeq?.(target) !== undefined;
+    const attempts = this.journal.parents().filter(other => other.task === row.task);
+    const open = this.openRetirements(row.task);
+    const unobtainable = open.findIndex(old => !old || revoked(old.target));
+    const pending = open.length ? open[Math.max(0, unobtainable)] : undefined;
+    // A missing row is named by the link that still points at it.
+    const missing = open.length && !pending ? attempts.find(link => link.retiring &&
+      link.retirementProven?.attempt !== link.retiring && !this.journal.parent(link.retiring))?.retiring : undefined;
+    const attempt = pending?.attempt ?? missing;
+    const offer = attempts.find(old => retirementOpen(old) && isTerminal(old.state) && revoked(old.target));
+    const given = attempts.filter(old => old.abandoned).sort((a, b) => b.abandoned!.at - a.abandoned!.at)[0];
+    return {
+      ...(attempt && { retirement: { attempt, ...(pending && { target: pending.target }),
+        proof: unobtainable >= 0 ? "unobtainable" as const : "awaited" as const } }),
+      ...(offer && { giveUp: { attempt: offer.attempt, target: offer.target } }),
+      ...(given && { abandoned: { attempt: given.attempt, target: given.target, at: given.abandoned!.at } }),
+    };
   }
 
   /** Apply a signed user retry: every check reads first, then one transaction spends, supersedes and dispatches. */
@@ -1491,6 +1560,7 @@ export class Subtasks {
     const plan = old?.delegation;
     if (!old || !plan || old.attempt !== command.attempt || old.parentThread !== command.thread ||
         old.orchestrationVersion !== 1) return { reason: "stale_attempt" };
+    if (old.abandoned) return { reason: "unknown_target" };
     if (!attemptEnded(old) || this.taskRetirementPending(old.task)) return { reason: "busy" };
     if (!RETRYABLE_STATES.has(old.state)) return { reason: "closed" };
     if (old.breaker?.state === "open") return { reason: "breaker_open" };
@@ -1693,7 +1763,8 @@ export class Subtasks {
     const live = this.journal.current(row.task);
     const plan = live?.delegation;
     if (!host || !live || !plan || live.attempt !== row.attempt || live.orchestrationVersion !== 1 || !attemptEnded(live) ||
-        this.taskRetirementPending(live.task) || !RETRYABLE_STATES.has(live.state) || live.breaker?.state === "open") return;
+        this.taskRetirementPending(live.task) || !RETRYABLE_STATES.has(live.state) || live.breaker?.state === "open" ||
+        this.orchestration.revokedSeq?.(live.target) !== undefined) return;
     const used = this.journal.userRetriesUsed(live.task);
     if (used >= TASK_USER_RETRY_LIMIT) return;
     const partial = rowAction(live, this.profiles);
