@@ -27,6 +27,9 @@ test("an ordinary spawn with an uppercase full base starts at that commit and of
   const adapters = scriptedAdapters();
   try {
     const { bosund, store, thread, parentTurn, commit } = await worktreeTasks(f, adapters);
+    const { machines } = decodeReply(await parentTurn.taskMcp!.call("list_targets", {}, 9, new AbortController().signal));
+    expect(machines[0]).toMatchObject({ worktreeWorkspace: true });
+    expect(machines[0]).not.toHaveProperty("worktreeBaseExact");
     const { task, attempt } = await spawnWorktreeChild(f, parentTurn, { workspace: "worktree", base: commit.toUpperCase() });
     const running = await taskCard(f, thread, task, card => card.data.state === "running", "running child");
     const turn = await childTurn(adapters, running);

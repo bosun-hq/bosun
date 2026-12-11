@@ -3886,7 +3886,7 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
           id: name, name, risk: "read", setting: "always_allow",
         })),
       }],
-      worktreeWorkspace: true, workspaceCleanup: { after: "2h", bytes: 0 }, policy: [
+      worktreeWorkspace: true, worktreeBaseExact: true, workspaceCleanup: { after: "2h", bytes: 0 }, policy: [
       { source: "default", decision: "ask" }, { source: f.machine.device, decision: "accept" },
     ], runtimes: [
       { id: "codex", version: "0.169.0-alpha.11.1", login: "logged_in", accountCount: 1, healthy: false, limits: [
