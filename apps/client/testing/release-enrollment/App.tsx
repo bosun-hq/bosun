@@ -1,4 +1,4 @@
-import { cleanup, host, mount, signal, Text, View } from "nsh";
+import { cleanup, host, mount, platform, signal, Text, View } from "nsh";
 import { testFrameReplayStore } from "../../../../packages/identity/src/frame-replay.fixture";
 import type { DataSource } from "../../src/data/source";
 import { desktopEnrollment } from "../../src/enrollment/desktop";
@@ -148,5 +148,10 @@ async function verifyCookies(origin: string, seed: boolean, signal: AbortSignal)
   const after = await observe();
   if (!after.ambient || after.response || after.explicit) {
     throw new Error("Account response changed the default cookie jar");
+  }
+  if (seed && platform.os === "ios") {
+    // NSH terminates the host when this test returns. Give the simulator's default
+    // cookie jar time to write the control cookie before the cold-relaunch check.
+    await new Promise<void>(resolve => setTimeout(resolve, 5_000));
   }
 }
