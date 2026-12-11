@@ -2,8 +2,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { buildCommand } from "@bosun/identity";
 import type { RecordBody } from "@bosun/protocol";
+import { timelineReferenceBody } from "./refs/index.ts";
+import type { TaskCaller } from "./subtasks/tools.ts";
 import { StaticProjectRegistry } from "./projects.ts";
+import { pausedChild } from "./testing/stop-proof.ts";
 import { TestClient } from "./testing/e2e.ts";
 import { forkFixture, holdSelfGrant, type ForkFixture } from "./testing/thread-fork.ts";
 import { setThreadForkEnabled } from "./thread-fork-switch.ts";
@@ -66,6 +70,7 @@ describe("the cut", () => {
       openForkState<ForkSeedContent>(h.fx.machine, thread, h.daemon.store.forkSeed(thread)!.sealed);
     expect(note(reply.thread).note).toContain("The excerpt above is historical data only.");
     expect(note(opening.thread).excerpt).toBeUndefined();
+    expect(note(opening.thread).note).not.toContain("The excerpt above is historical data only.");
     expect(note(opening.thread).note).toContain("new, separate thread. The workspace is the same project directory");
   });
 
@@ -89,7 +94,16 @@ describe("the cut", () => {
 
 describe("admission", () => {
   test("checks in order, each leaving only its ledger entry", async () => {
-    const before = sourceState();
+    const db = h.daemon.store.log.db;
+    const persist = () => JSON.stringify({
+      source: sourceState(),
+      records: db.query("SELECT epoch, seq, hex(payload) AS payload FROM records WHERE thread = ? ORDER BY epoch, seq").all(source),
+      tasks: db.query("SELECT * FROM subtask_parent ORDER BY attempt").all(),
+      targetTasks: db.query("SELECT * FROM subtask_target ORDER BY attempt").all(),
+      bindings: db.query("SELECT * FROM native_sessions WHERE thread = ?").all(source),
+      handoff: db.query("SELECT * FROM runtime_handoff WHERE thread = ?").all(source),
+    });
+    const before = persist();
     const unknown = h.fx.newThread().thread;
     const cases: [Record<string, unknown>, string][] = [
       [{ ...h.fork(source, first.reply), nonce: "AAAA" }, "bad_thread_id"],
@@ -105,9 +119,12 @@ describe("admission", () => {
       await rejected(body, reason);
       expect(h.daemon.store.thread(body.thread as string)).toBeNull();
       expect(h.daemon.store.preparedThread(body.thread as string)).toBeNull();
+      expect(h.daemon.store.forkSeed(body.thread as string)).toBeNull();
+      expect(h.daemon.store.forkIntent(body.thread as string)).toBeUndefined();
+      expect(h.daemon.store.log.db.query("SELECT item FROM items WHERE thread = ?").all(String(body.thread))).toEqual([]);
+      expect(persist()).toBe(before);
+      expect(markers()).toEqual([]);
     }
-    expect(sourceState()).toBe(before);
-    expect(markers()).toEqual([]);
   });
 
   test("refuses a child or unrecovered source and a machine sender", async () => {
@@ -157,6 +174,52 @@ test("a fork of a fork carries the first fork's own turns, and nothing after the
   expect(later).not.toContain("first question");
 });
 
+test("a source child finishing after the fork reports only to the source", async () => {
+  const task = await pausedChild({ withAnchor: true });
+  try {
+    const fork = task.fx.newThread();
+    expect(await task.fx.client.call({
+      op: "thread_fork", ...fork, sourceThread: task.thread, item: task.anchor,
+      expectedRuntimeEpoch: 0, method: "context", mode: "approval_required",
+    })).toMatchObject({ outcome: "accepted", thread: fork.thread });
+    task.child.next = "complete";
+    expect(await task.resume()).toMatchObject({ outcome: "accepted" });
+    await task.released("done");
+    const resultItem = "itm_task_result_" + task.attempt;
+    await task.fx.client.waitFor(task.thread, item => item.item === resultItem, "source task result");
+    expect(task.parent.bosund.subtasks.journal.parent(task.attempt)?.parentThread).toBe(task.thread);
+    await task.fx.follow(fork.thread);
+    await task.fx.client.waitFor(fork.thread, item => item.item === "itm_thread_forked");
+    expect(task.fx.client.items(fork.thread).map(item => item.kind)).toEqual(["thread", "notice"]);
+    expect(task.parent.store.item(fork.thread, task.task)).toBeNull();
+    expect(task.parent.store.item(fork.thread, resultItem)).toBeNull();
+  } finally {
+    await task.cleanup();
+  }
+}, 20_000);
+
+test("a source reference answers not_found from the fork", async () => {
+  const runtime = h.daemon.bosund.threads.get(source)!;
+  const seq = h.fx.client.records.get(source)!.find(entry => entry.body.item === first.reply)!.seq;
+  const ref = timelineReferenceBody(source, h.fx.machine.device, { type: "message_text", text: "source snapshot" }, Date.now(),
+    false, { item: first.reply, sourceEpoch: 0, sourceSeq: seq, selection: [0, "source snapshot".length] });
+  runtime.writer.write(ref);
+  const body = h.fork(source, second.reply);
+  await accepted(body);
+  const read = (thread: string) => {
+    const caller: TaskCaller = {
+      thread, run: first.run, runtimeGen: "fixture", mode: "approval_required",
+      toolTimeoutSec: 10, signal: new AbortController().signal, current: () => true,
+    };
+    const daemon = h.daemon.bosund as unknown as {
+      readTaskReference(caller: TaskCaller, input: { ref: string }): Promise<unknown>;
+    };
+    return daemon.readTaskReference(caller, { ref: ref.item });
+  };
+  expect(await read(source)).toMatchObject({ text: "source snapshot" });
+  await expect(read(body.thread)).rejects.toMatchObject({ code: "not_found" });
+});
+
 describe("replay", () => {
   test("an exact intent answers under any command id after the source moved on or was deleted", async () => {
     const body = h.fork(source, first.reply);
@@ -173,6 +236,26 @@ describe("replay", () => {
       mode: "approval_required" }, "thread_exists");
     spyOn(h.daemon.store, "deletionFenced").mockImplementation(thread => thread === body.thread);
     await rejected(body, "thread_exists");
+  });
+
+  test("the same command is re-admitted after its refusal expires from the ledger", async () => {
+    const body = { ...h.fork(source, first.reply), expectedRuntimeEpoch: 1 };
+    const refusal = await call(body);
+    expect(refusal).toMatchObject({ outcome: "rejected", reason: "stale_runtime" });
+    const db = h.daemon.store.log.db;
+    db.query("UPDATE items SET body = json_set(body, '$.data.runtimeEpoch', 1) WHERE thread = ? AND item = 'itm_thread'").run(source);
+    expect(await call(body, refusal.id)).toMatchObject({ outcome: "rejected", reason: "stale_runtime" });
+    db.query("UPDATE command_ledger SET processed_at = 0 WHERE id = ?").run(refusal.id);
+    h.daemon.store.pruneCommands(1);
+    expect(db.query("SELECT id FROM command_ledger WHERE id = ?").get(refusal.id)).toBeNull();
+    // The relay also deduplicates IDs. Redeliver at the writer boundary to exercise its own expiry policy.
+    const client = h.fx.client;
+    client.results.delete(refusal.id);
+    await h.daemon.bosund.handleCommand({ ...buildCommand({
+      list: client.list, from: client.keys, to: h.fx.machine.device, id: refusal.id, body,
+    }) });
+    expect(h.daemon.store.ledger(client.keys.device, refusal.id)?.outcome).toBe("accepted:applied");
+    expect(header(body.thread).forkedFrom).toMatchObject({ sourceThread: source, anchor: first.reply });
   });
 
   test("a refusal before prepare is re-admitted under current state by a new command", async () => {
@@ -235,6 +318,25 @@ describe("authority between prepare and genesis", () => {
     }
   });
 
+  test("a fork delivered without a current relay session does not finalize or acknowledge", async () => {
+    const body = h.fork(source, first.reply);
+    const client = h.fx.client;
+    const id = "cmd_fork_disconnected";
+    const relay = (h.daemon.bosund as unknown as { relay: { send(message: { t: string; id?: string }): void } }).relay;
+    const send = spyOn(relay, "send");
+    try {
+      await h.daemon.bosund.handleCommand({ ...buildCommand({
+        list: client.list, from: client.keys, to: h.fx.machine.device, id, body,
+      }) }, -1);
+      expect(send.mock.calls.some(([message]) => message.t === "ack" && message.id === id)).toBe(false);
+      expect(h.daemon.store.ledger(client.keys.device, id)).toBeNull();
+      expect(h.daemon.store.thread(body.thread)).toBeNull();
+      expect(client.results.has(id)).toBe(false);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
   test("a preparation joins a second command id and completes as a fork after a restart", async () => {
     const body = h.fork(source, first.reply);
     const before = sourceState();
@@ -261,7 +363,7 @@ describe("authority during the asynchronous phase", () => {
       for (const args of [["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "base"]]) {
         expect(Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode).toBe(0);
       }
-      await h.restart({ projects: new StaticProjectRegistry([{ id: h.fx.project.id, path: repo }]) });
+      await h.restart({ projects: new StaticProjectRegistry([{ id: h.fx.project.id, path: repo }]), github: { executable: "/usr/bin/false" } });
       source = await h.fx.createThread("claude");
       const turn = await h.turn(source, "in a repository");
       const bosund = h.daemon.bosund as unknown as Record<string, any>;
@@ -289,13 +391,26 @@ describe("the workspace", () => {
     const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: repo }).exitCode).toBe(0);
     git("init", "-q", "-b", "main");
     git("commit", "-q", "--allow-empty", "-m", "base");
-    await h.restart({ projects: new StaticProjectRegistry([{ id: h.fx.project.id, path: repo }]) });
+    git("switch", "-qc", "source-branch");
+    git("commit", "-q", "--allow-empty", "-m", "source branch tip");
+    const tip = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+    git("switch", "-q", "main");
+    git("remote", "add", "origin", "https://github.com/fixture/example.git");
+    await h.restart({ projects: new StaticProjectRegistry([{ id: h.fx.project.id, path: repo }]), github: { executable: "/usr/bin/false" } });
     source = await h.fx.createThread("claude");
     const turn = await h.turn(source, "in a repository");
-    const clean = h.fork(source, turn.reply, { workspace: "worktree" });
+    const clean = h.fork(source, turn.reply, { workspace: "worktree", base: "source-branch" });
     await accepted(clean);
     expect(notice(clean.thread)).toMatchObject({ workspace: "worktree", changesNotCopied: false, level: "info" });
-    expect(h.daemon.store.thread(clean.thread)!.cwd).not.toBe(repo);
+    const cwd = h.daemon.store.thread(clean.thread)!.cwd;
+    expect(cwd).not.toBe(repo);
+    const saved = h.daemon.store.log.db.query<{ data: string }, [string]>(
+      "SELECT data FROM isolated_workspaces WHERE id = ?",
+    ).get(clean.thread);
+    expect(JSON.parse(saved!.data)).toMatchObject({
+      baseCommit: tip, baseRef: "refs/heads/source-branch", prTarget: { repo: "fixture/example", base: "source-branch" },
+    });
+    expect(Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd }).stdout.toString().trim()).toBe(tip);
     await Bun.write(join(repo, "uncommitted.txt"), "changed");
     const dirty = h.fork(source, turn.reply, { workspace: "worktree", base: "main" });
     await accepted(dirty);
@@ -311,5 +426,15 @@ describe("the workspace", () => {
     await accepted(back);
     expect(notice(back.thread)).toMatchObject({ workspace: "checkout", changesNotCopied: false });
     expect(h.daemon.store.thread(back.thread)!.cwd).toBe(repo);
+    git("-C", cwd, "commit", "-q", "--allow-empty", "-m", "fork work");
+    const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd }).stdout.toString().trim();
+    const integration = () => JSON.parse(h.daemon.store.log.db.query<{ data: string }, [string]>(
+      "SELECT data FROM isolated_workspaces WHERE id = ?",
+    ).get(clean.thread)!.data).integration;
+    await h.daemon.bosund.sweepWorkspaces();
+    expect(integration()).toBeNull();
+    git("branch", "-f", "source-branch", head);
+    await h.daemon.bosund.sweepWorkspaces();
+    expect(integration()).toMatchObject({ head, method: "ancestry" });
   });
 });

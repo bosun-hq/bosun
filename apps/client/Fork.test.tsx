@@ -43,3 +43,24 @@ test("iPhone: the message menu offers both actions on a first message", async ()
   await app.waitFor("id:fork-confirm");
   app.dispose();
 });
+
+for (const [archive, expected] of [["pending", "true"], ["fail", FORK_COPY.archiveFailed]]) {
+  test(`the fork opens with its prefilled draft while the source archive is ${archive}`, async () => {
+    const app = await desktop({ archive });
+    try {
+      await app.waitFor("id:msg-restart:msg-u2");
+      await app.press("id:msg-restart:msg-u2");
+      await app.waitFor("id:fork-kept");
+      await app.press("id:fork-archive");
+      await app.press("id:fork-confirm");
+      await app.waitFor("text:第二个问题");
+      await app.waitFor(`text:${expected}`);
+      expect(app.texts()).toContain("t-sync");
+      await app.press("id:send-fork-draft");
+      const sent = JSON.stringify({ thread: "t-sync", text: "第二个问题", attachments: [], refs: [] });
+      await app.waitFor(`text:${sent}`);
+    } finally {
+      app.dispose();
+    }
+  });
+}

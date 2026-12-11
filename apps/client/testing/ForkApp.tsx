@@ -24,9 +24,19 @@ mount(() => {
   source.machines = async () => (await machines()).map((machine) =>
     ({ ...machine, worktreeWorkspace: true as const, ...(host.params.old !== "1" && { threadFork: true as const }) }));
   const asked = signal("");
+  const archive = host.params.archive;
+  const sent = signal("");
+  if (archive) Object.assign(source, {
+    sendMessage: async (thread: string, text: string, attachments: unknown[], refs?: unknown[]) => {
+      sent.set(JSON.stringify({ thread, text, attachments, refs: refs ?? [] }));
+    },
+    setThreadArchived: async () => {
+      if (archive === "fail") throw new Error("archive fixture failure");
+    },
+  });
   Object.assign(source, { threadFork: {
     preview: async () => ({ kept: 1, excerpt: "第二个问题", draft: "第二个问题", reattach: ["sign.py"] }),
-    fork: async (_thread: string, request: unknown) => { asked.set(JSON.stringify(request)); return { ok: false, reason: "busy" }; },
+    fork: async (_thread: string, request: unknown) => { asked.set(JSON.stringify(request)); return archive ? { ok: true, threadId: "t-sync" } : { ok: false, reason: "busy" }; },
     settle: async (_thread: string, item: string, attempt: string, choice: string) => {
       asked.set(JSON.stringify({ item, attempt, choice }));
       return { ok: true };
@@ -36,6 +46,15 @@ mount(() => {
   void store.load().then(() => store.select("t-pay"));
   return (
     <View class="h-full w-full">
+      <If when={!!archive}>
+        <View testID="send-fork-draft" role="button" onPress={() => void store.sendWhenUploaded(store.draft(), false)}>
+          <Text>发送分叉草稿</Text>
+        </View>
+        <Text testID="fork-send-result">{sent()}</Text>
+        <Text testID="fork-selected">{store.selectedId()}</Text>
+        <Text testID="fork-draft">{store.draft()}</Text>
+        <Text testID="fork-archive-state">{store.threadFailure().get("t-pay") ?? String(store.archiveWaitingFor("t-pay"))}</Text>
+      </If>
       <If when={phone} else={
         <View class="gap-3 px-6">
           <Each of={store.items()} key={(item) => item.id}>{(item) => <TimelineRow item={item} store={store} />}</Each>
