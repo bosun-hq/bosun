@@ -770,3 +770,88 @@ test("rejects an existing binary of unknown ownership and a mismatched bundle co
     expect(f.mutations).toEqual([]);
   } finally { f.close(); }
 });
+
+/** A store holding a local fence name this build does not know (protocol §8.8). */
+function fenceUnknown(stateDb: string) {
+  const db = new Database(stateDb, { create: true });
+  try {
+    db.run("CREATE TABLE IF NOT EXISTS required_feature (name TEXT NOT NULL PRIMARY KEY, release TEXT NOT NULL, since INTEGER NOT NULL)");
+    db.run("INSERT INTO required_feature VALUES ('test_gamma', '9.9.0', 1)");
+    db.run("PRAGMA user_version = 9");
+  } finally { db.close(); }
+}
+
+test("adoption refuses a legacy store this build cannot open before stopping the running job", async () => {
+  const f = fixture("signed");
+  try {
+    fenceUnknown(f.locations.state.stateDb);
+    const data = readFileSync(f.locations.state.stateDb);
+    await expect(f.request("install", { ...next, restart: true })).rejects.toMatchObject({ code: "schema_too_new",
+      detail: { foundSchemaVersion: 9, supportedSchemaVersion: 9, unknownFeatures: [{ name: "test_gamma", release: "9.9.0" }] } });
+    expect(f.mutations).toEqual([]);
+    expect(existsSync(f.locations.manifest)).toBeFalse();
+    expect(readFileSync(f.locations.state.stateDb)).toEqual(data);
+  } finally { f.close(); }
+});
+
+test("activation refuses a store the new build cannot open before stopping the installed daemon", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    fenceUnknown(f.locations.state.stateDb);
+    await expect(f.request("update", { ...next, restart: true })).rejects.toMatchObject({ code: "schema_too_new" });
+    expect(f.mutations).toEqual(["bootstrap"]);
+    expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+  } finally { f.close(); }
+});
+
+test("activation fails closed when the target store cannot be inspected without changing it", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    fenceUnknown(f.locations.state.stateDb);
+    writeFileSync(`${f.locations.state.stateDb}-wal`, ""); // a detached -wal without its -shm
+    await expect(f.request("update", { ...next, restart: true })).rejects.toMatchObject({ code: "state_unreadable" });
+    expect(f.mutations).toEqual(["bootstrap"]);
+    expect(existsSync(`${f.locations.state.stateDb}-shm`)).toBeFalse();
+    expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+  } finally { f.close(); }
+});
+
+test("a resumed activation returns the store refusal before any rollback", async () => {
+  const f = fixture();
+  try {
+    await f.request("install");
+    await f.request("install", next);
+    f.interrupt("bootout");
+    const manifest = readFileSync(f.locations.manifest, "utf8");
+    const mutations = [...f.mutations];
+    fenceUnknown(f.locations.state.stateDb);
+    for (const options of [next, { ...next, commit: "d".repeat(40), build: 16 }]) {
+      await expect(f.request("update", { ...options, restart: true })).rejects.toMatchObject({ code: "schema_too_new" });
+      expect(f.mutations).toEqual(mutations);
+      expect(readFileSync(f.locations.manifest, "utf8")).toBe(manifest);
+      expect(await Bun.file(f.locations.bin).text()).toBe(base.commit);
+    }
+  } finally { f.close(); }
+});
+
+test("staging status and update read pinned account from a cleanly closed WAL store without sidecars", async () => {
+  const f = fixture();
+  try {
+    expect(await f.request("install")).toEqual({ state: "ready", device, paired: false });
+    const db = new Database(f.locations.state.stateDb, { create: true });
+    try {
+      db.run("PRAGMA journal_mode = WAL");
+      db.run("CREATE TABLE identity_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+      db.run("INSERT INTO identity_state VALUES ('account', ?), ('pair_relay', ?)", [account, base.relay]);
+      db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally { db.close(); }
+    rmSync(`${f.locations.state.stateDb}-wal`, { force: true });
+    rmSync(`${f.locations.state.stateDb}-shm`, { force: true });
+    expect(await f.request("status")).toEqual({ state: "ready", device, paired: true });
+    expect(existsSync(`${f.locations.state.stateDb}-wal`)).toBeFalse();
+    expect(existsSync(`${f.locations.state.stateDb}-shm`)).toBeFalse();
+    expect(await f.request("update", next)).toEqual({ state: "ready", device, paired: true });
+  } finally { f.close(); }
+});

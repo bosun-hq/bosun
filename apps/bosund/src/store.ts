@@ -27,6 +27,7 @@ import type { ScratchPin } from "./scratch/files.ts";
 import { ProfileStore } from "./profiles.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
 import type { ProfileId } from "@bosun/protocol";
+import { ownedTransaction } from "./local-fences.ts";
 import { PREPARED_THREAD_SCHEMA_VERSION, SCRATCH_REMOVAL_SCHEMA_VERSION, SCRATCH_THREAD_SCHEMA_VERSION, syncSchemaVersion, type SqliteEventLog } from "./eventlog.ts";
 
 export type ScratchRemoval = {
@@ -311,9 +312,12 @@ export class DaemonStore {
     this.profiles = profilesEnforced() ? new ProfileStore(this.log.db, Date.now) : undefined;
   }
 
-  /** Run `fn` in one IMMEDIATE transaction (nested appends become savepoints). */
+  /**
+   * Run `fn` in one IMMEDIATE transaction (nested appends become savepoints). The outermost call owns the commit: it
+   * syncs the local fence names and version immediately before commit (local-fences.ts).
+   */
   atomic<T>(fn: () => T): T {
-    return this.log.db.transaction(fn).immediate();
+    return ownedTransaction(this.log.db, fn);
   }
 
   /** Sync the WAL before any relay operation that depends on this transaction. */

@@ -3,6 +3,7 @@ import { commandDigest, type CommandResultBody, type LimitState, type IncomingTa
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
 import { normalizePermissionMode, type ProfileId } from "@bosun/protocol";
 import { syncSchemaVersion } from "../eventlog.ts";
+import { ownedTransaction } from "../local-fences.ts";
 import { profilesEnforced } from "../profile-enforcement.ts";
 import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
@@ -452,7 +453,8 @@ export class SubtaskJournal {
     });
   }
 
-  atomic<T>(work: () => T): T { return this.db.transaction(work).immediate(); }
+  /** The outermost call owns the commit and syncs the local fences before it (local-fences.ts). */
+  atomic<T>(work: () => T): T { return ownedTransaction(this.db, work); }
 
   parent(attempt: string): ParentAttempt | null {
     return parse(this.db.query<BodyRow, [string]>("SELECT body FROM subtask_parent WHERE attempt = ?").get(attempt));

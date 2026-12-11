@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 // Bun has no exclusive copy, atomic rename, or no-follow stat primitives.
 import { chmodSync, constants, copyFileSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,6 +5,7 @@ import { isAccountId, isDeviceId, stagingRelayEndpoints } from "@bosun/identity"
 import { bosunPaths, prepareSlot, validateSlotState, type BosunPaths } from "./config.ts";
 import { existingFileLockHeld, slotLock, wipePending } from "./enrollment.ts";
 import { runArgv, type Runner } from "./exec.ts";
+import { freshStore, inspectLocalStateFile, refusalFields, supportedSchemaVersion, withLocalStateInspection } from "./local-fences.ts";
 import { stagingBundleVerifier } from "./local-takeover.ts";
 import { parsePidRecord, processIdentity, type PidRecord } from "./pidfile.ts";
 import {
@@ -28,7 +28,7 @@ export type StagingServiceStatus =
   | { state: "ready"; device: string; paired: boolean };
 
 export class StagingServiceError extends Error {
-  constructor(readonly code: string) { super(code); }
+  constructor(readonly code: string, readonly detail?: Record<string, unknown>) { super(code); }
 }
 
 function fail(code: string): never { throw new StagingServiceError(code); }
@@ -91,17 +91,43 @@ export function markStagingAppReady(paths: BosunPaths, nonce: string, device: st
   if (buildCommit) writePrivate(join(paths.home, "app-ready.json"), { commit: buildCommit, nonce, device });
 }
 
+/** Failures of the target-store check: never a reason to roll back or touch the service. */
+const STORE_REFUSALS = new Set(["schema_too_new", "state_unreadable"]);
+
+/**
+ * The full local state check on the store a new binary would open (protocol §8.8), in one snapshot and without changing
+ * any file. It runs before an incumbent is stopped, replaced or rolled back. This process is the candidate build, so its
+ * registry is the one that would open the store. It fails closed: a store it cannot inspect safely is refused too.
+ */
+function refuseUnopenableStore(paths: BosunPaths): void {
+  let inspection;
+  try { inspection = inspectLocalStateFile(paths.stateDb); } catch (error) {
+    throw new StagingServiceError("state_unreadable", { detail: error instanceof Error ? error.message : String(error) });
+  }
+  const refusal = inspection?.refusal;
+  if (refusal?.kind === "unreadable") throw new StagingServiceError("state_unreadable", { detail: refusal.detail });
+  if (refusal) {
+    const fields = refusalFields(refusal);
+    throw new StagingServiceError("schema_too_new", { foundSchemaVersion: refusal.found,
+      supportedSchemaVersion: supportedSchemaVersion(refusal.found, fields), ...fields });
+  }
+}
+
+/**
+ * Reads only the pinned identity, for the account check and status. It does not check local fences: a refused store
+ * still reports its account. Adoption and activation also call `refuseUnopenableStore`.
+ */
 function pinned(paths: BosunPaths): { account?: string; relay?: string } {
   if (!lstatSync(paths.stateDb, { throwIfNoEntry: false })) return {};
   validateSlotState(paths);
-  const db = new Database(paths.stateDb, { readonly: true });
-  try {
+  if (freshStore(paths.stateDb)) return {};
+  return withLocalStateInspection(paths.stateDb, db => {
     if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'identity_state' AND type = 'table'").get()) return {};
     const read = db.query<{ v: string }, [string]>("SELECT v FROM identity_state WHERE k = ?");
     const account = read.get("account")?.v;
     const relay = read.get("pair_relay")?.v;
     return { ...(account && { account }), ...(relay && { relay }) };
-  } finally { db.close(); }
+  });
 }
 
 async function sha256(path: string): Promise<string> {
@@ -237,6 +263,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       const legacy = await legacyStagingLaunchd(legacyContext, verify);
       if (!legacy) return;
       if ((isThere(where.bin) && legacy.bin !== where.bin) || isThere(where.state.home)) fail("foreign_installation");
+      if (action === "install") refuseUnopenableStore(legacyPaths);
       checkAccount(legacyPaths);
       await verifyLegacyStagingOwner(legacyPaths, legacy.bin, legacy.pid, identity);
       if (legacy.disabled) fail("background_items_disabled");
@@ -323,6 +350,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
     };
     try {
       if (wipePending(where.state)) fail("operation_in_progress");
+      if (request.action === "install" || request.action === "update") refuseUnopenableStore(where.state);
       checkAccount();
       return await operation(slot);
     } finally { slot.release(); }
@@ -377,6 +405,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       if (host.localUnit && await host.localUnit("status")) {
         // The same channel operator lock spans retirement and the cloud install. Check the
         // separate cloud slot before asking the native launcher to release its local-only job.
+        refuseUnopenableStore(where.state);
         checkAccount();
         if (wipePending(where.state)) fail("operation_in_progress");
         if (!saved && (isThere(where.bin) || isThere(where.state.home))) fail("foreign_installation");
@@ -392,6 +421,8 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
       }
     }
     return await withStagingAppUnit(ctx, async unit => {
+      // A store the candidate would refuse is reported before any removal, rollback, unload or replacement below.
+      if (request.action !== "uninstall") refuseUnopenableStore(where.state);
       let currentUnit = await inspect();
       let saved: Manifest = readBinding(currentUnit) ?? binding;
       const save = (value: Manifest) => { writePrivate(where.manifest, value); saved = value; };
@@ -573,6 +604,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
           const needsRelease = candidate.sha256 !== actual?.sha256;
           if (resumeActivation) {
             if (service.loaded) fail("foreign_installation");
+            refuseUnopenableStore(where.state);
             await unload(service, slot);
             if (needsRelease) await copyRelease(releasePath(candidate), where.bin, where.root, candidate.sha256);
             await unit.start(slot.release).catch(error => {
@@ -596,6 +628,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
             deferred = needsRelease || saved.pending ? { state: "restart_pending" } : await status(actual);
             return;
           }
+          refuseUnopenableStore(where.state);
           if (actual) await keep(actual, where.bin);
           save({ ...saved, pending: candidate, activation: { loaded: service.loaded, installed: service.installed, hadBinary: actual !== undefined } });
           await unload(service, slot);
@@ -609,7 +642,7 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
         await awaitReady(candidate);
         return await completeActivation(candidate);
       } catch (error) {
-        if (error instanceof StagingServiceError && error.code === "operation_in_progress") throw error;
+        if (error instanceof StagingServiceError && (error.code === "operation_in_progress" || STORE_REFUSALS.has(error.code))) throw error;
         if (saved.activation) {
           try {
             const broken = await rollback();

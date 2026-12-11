@@ -4,7 +4,7 @@ import { createInterface } from "node:readline/promises";
 import { basename, join } from "node:path";
 import { isDeviceId, isProjectId } from "@bosun/identity";
 // accessSync checks whether the service executable can be launched by this user.
-import { accessSync, constants, existsSync, openSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, openSync, statSync } from "node:fs";
 import { ReadStream } from "node:tty";
 import { type ParsedArgs, UsageError, flagString, parseArgs, rejectUnknown } from "./args.ts";
 import { type BosunPaths, type Env, bosunHome, bosunPaths, loadOrCreateConfig, readConfig, userHome } from "./config.ts";
@@ -12,6 +12,7 @@ import { daemonPid, runDaemon } from "./daemon.ts";
 import { WATCHDOG_CHECK_ARG, checkEventLoopWatchdog } from "./event-loop-watchdog.ts";
 import { resumeWipe, signOut, slotLock, wipePending } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
+import { inspectLocalStateFile, refusalMessage, recoverLocalState, repairLocalState } from "./local-fences.ts";
 import { loadMachineKey, machineJoinRequest, machineKeyPath, pairedRelay, pinAccount, pinnedAccount, readStoredDeviceList } from "./identity.ts";
 import { joinMachine } from "./join.ts";
 import { readInviteFile, readInviteStdin } from "./join-invite.ts";
@@ -114,6 +115,10 @@ Usage:
                                         --publish queues sealed sync through the paired daemon.
   bosun daemon                          Run the daemon in the foreground (used by the service)
   bosun sign-out                        Sign out this daemon and erase its local enrollment
+  bosun local-state recover --into DIR  Recover a stopped SQLite store into a new directory
+  bosun local-state show                Print the local state version and fence names, and whether this build opens them
+  bosun local-state repair              Raise local state names recorded below version 9, with a build that knows
+                                        them (daemon stopped); anything else stays refused
   ${JOIN_USAGE}
                                        Pair this machine with an existing Bosun client
                                        --invite-stdin prompts without echo on a terminal
@@ -549,6 +554,48 @@ export function formatImportReport(r: ImportReport): string {
   ].join("\n");
 }
 
+/** Read-only inspection, or repair of an inconsistent version under the operator and daemon slots (protocol §8.8). */
+function cmdLocalState(args: ParsedArgs, io: CliIO, paths: BosunPaths): number {
+  const [, action, ...rest] = args.positionals;
+  rejectUnknown(args, action === "recover" ? ["into"] : []);
+  const into = flagString(args, "into");
+  if (rest.length || (action !== "show" && action !== "repair" && !(action === "recover" && into))) {
+    throw new UsageError("usage: bosun local-state show|repair|recover --into DIR");
+  }
+  if (action === "show") {
+    const inspection = inspectLocalStateFile(paths.stateDb);
+    if (!inspection) {
+      io.out(`${paths.stateDb}: no local state\n`);
+      return 0;
+    }
+    io.out(`${paths.stateDb}: version ${inspection.found}\n`);
+    for (const { name, release } of inspection.names) io.out(`  ${name} (set by bosun ${release})\n`);
+    io.out(inspection.refusal ? `${refusalMessage(inspection.refusal)}\n` : `This bosun (${VERSION}) opens it.\n`);
+    return inspection.refusal ? 1 : 0;
+  }
+  if (!lstatSync(paths.home, { throwIfNoEntry: false })) {
+    throw new Error(action === "recover" ? "no local state to recover" : "no local state to repair");
+  }
+  const release = slotLock(paths, "operator");
+  if (!release) throw new Error("another Bosun operation is using this enrollment");
+  try {
+    const releaseDaemon = slotLock(paths, "daemon");
+    if (!releaseDaemon) throw new Error("stop the daemon before repairing or recovering its local state");
+    try {
+      if (action === "recover" && into) {
+        const result = recoverLocalState(paths.stateDb, into);
+        io.out(`Recovered version ${result.found} into ${into}.\n`);
+        return 0;
+      }
+      const result = repairLocalState(paths.stateDb);
+      io.out(result.repaired
+        ? `Repaired: version ${result.version}${result.names.length ? `, names ${result.names.join(", ")}` : ""}.\n`
+        : "Nothing to repair: this bosun opens the local state.\n");
+      return 0;
+    } finally { releaseDaemon(); }
+  } finally { release(); }
+}
+
 async function lockOperator(paths: BosunPaths, waitMs = 0): Promise<() => void> {
   const deadline = performance.now() + waitMs;
   let release = slotLock(paths, "operator");
@@ -651,7 +698,7 @@ async function cmdImport(args: ParsedArgs, io: CliIO): Promise<number> {
 export async function main(argv: readonly string[], io: CliIO = defaultIO): Promise<number> {
   let release: (() => void) | null = null;
   try {
-    const args = parseArgs(argv, { valued: ["invite", "invite-file", "relay", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
+    const args = parseArgs(argv, { valued: ["into", "invite", "invite-file", "relay", "n", "bin", "id", "account", "db", "attachments", "device", "home", "title", "type", "thread"], aliases: { f: "follow", h: "help" } });
     const [command] = args.positionals;
     if (args.flags.has("version") || command === "version") {
       io.out(`bosun ${VERSION}\n`);
@@ -677,6 +724,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
         return 0;
       case "status":
         return await cmdStatus(args, io);
+      case "local-state":
+        return cmdLocalState(args, io, paths);
       case "logs":
         return await cmdLogs(args, io, () => {
           release?.();
@@ -720,7 +769,9 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO): Prom
             return await manageStagingAppService(request, { home, bundled: process.execPath, run: io.run,
               ...(typeof teamId === "string" && { teamId, localUnit: (action: "status" | "install") =>
                 stagingLocalUnitForCloud(action, { home, executable: process.execPath, teamId, run: io.run }) }) });
-          } catch (error) { return { error: error instanceof StagingServiceError ? error.code : "unavailable" }; }
+          } catch (error) {
+            return error instanceof StagingServiceError ? { error: error.code, ...error.detail } : { error: "unavailable" };
+          }
         })();
         io.out(`${JSON.stringify(result)}\n`);
         return 0;
