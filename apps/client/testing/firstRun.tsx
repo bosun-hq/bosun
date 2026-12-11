@@ -80,7 +80,12 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
     },
   };
   const commandActions: CommandActions = {
-    createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,
+    /** A saved to-do creates its thread with this: recorded, and never answered. */
+    createThread(input) {
+      route.set(JSON.stringify({ ...input, todo: true }));
+      return new Promise<never>(() => {});
+    },
+    promoteQueued: unavailable, retryQueued: unavailable,
     answer: unavailable, provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
     async startProjectThread(input, text) {
       route.set(JSON.stringify({ ...input, text }));

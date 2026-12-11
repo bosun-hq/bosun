@@ -69,3 +69,14 @@ test("a machine that does not advertise scratch threads has no 临时对话 segm
   await pickProject(app);
   expect(app.count("id:new-thread-workspace:scratch")).toBe(0);
 });
+
+test("a to-do saved with 新工作树 chosen creates its thread in a worktree, as starting it would", async () => {
+  const app = await start({ projects: "1", worktree: "1" });
+  await pickProject(app);
+  await app.press("id:new-thread-workspace:worktree");
+  await app.type("id:new-thread-title", "later");
+  await app.waitFor("id:save-todo-thread");
+  await app.press("id:save-todo-thread");
+  await app.waitFor('text:/"todo":true/');
+  expect(app.texts().join("\n")).toMatch(/"projectId":"prj_pay".*"workspace":"worktree"/);
+});
