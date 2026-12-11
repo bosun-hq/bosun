@@ -481,3 +481,37 @@ test("a child that has handled a secret is never carried, and is still reassigne
   expect(journal().userRetriesUsed(t.task)).toBe(0);
   expect(await call(body())).toMatchObject({ outcome: "accepted" });
 });
+
+test("history that does not verify against the paused machine and its key is unavailable", async () => {
+  const { call, preview } = await paused();
+  expect((await call(preview)).outcome).toBe("accepted");
+  const key = journal().childKeyOf(t.attempt)!;
+  const source = { childThread: t.childThread, writer: t.fx.peer.device, key: key.key, secret: key.secret };
+  const read = (change: Partial<typeof source>) => (t.parent.bosund as unknown as {
+    readCarry(source: unknown): Promise<{ failed?: true; records?: unknown[] }>;
+  }).readCarry({ ...source, ...change });
+  expect((await read({})).records!.length).toBeGreaterThan(0);
+  // A writer other than the one the parent's own row names, and a key the child has rotated away from.
+  expect(await read({ writer: t.fx.client.keys.device })).toEqual({ failed: true });
+  expect(await read({ secret: Buffer.alloc(32, 7).toString("base64url") })).toEqual({ failed: true });
+  expect(await read({ childThread: t.thread })).toEqual({ failed: true });
+});
+
+test("the parent agent cannot send to a given-up attempt that had succeeded, and its result stands", async () => {
+  const { call } = await paused();
+  t.child.next = "complete";
+  await t.autoResume();
+  await until(() => old().state === "done", 10_000, "paused attempt finished");
+  const { list } = t.fx.client;
+  const entry = revokeEntry(list, deviceSigner(t.fx.client.keys), t.fx.peer.device, 20, []);
+  list.append(entry);
+  await t.fx.client.publish(entry);
+  await until(() => t.parent.bosund.subtasks.retirementCard(old()).giveUp !== undefined, 10_000, "give-up offered");
+  const preserved = JSON.stringify([old().state, old().outcome, old().proof]);
+  expect(await call({ op: "task_cancel", thread: t.thread, task: t.task, attempt: t.attempt, origin: "user",
+    abandon: { target: t.fx.peer.device } })).toMatchObject({ outcome: "accepted" });
+  expect(JSON.stringify([old().state, old().outcome, old().proof])).toBe(preserved);
+  expect(await t.tool("send_to_task", { task: t.task, text: "more", delivery: "queue" })).toMatchObject({ outcome: "closed" });
+  expect(t.parent.bosund.subtasks.reassignCard(old())).toBeUndefined();
+  expect(t.parent.bosund.subtasks.retryCard(old())).toBeUndefined();
+});
