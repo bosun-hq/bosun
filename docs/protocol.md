@@ -5578,6 +5578,8 @@ harness. Policy, permission, workspace and validation errors,
 expiry, cancellation, usage limits, a started run that fails, and an
 ambiguous native receipt never set this field.
 
+A target never sends `startFailure` for an attempt it received as `orchestrationVersion: 3`. A parent removes `startFailure` from a validated acknowledgement of an attempt it sealed as version 3 before it applies any state or storage rule to the acknowledgement, which then follows the ordinary transitions. No failed start is counted and no successor is scheduled, because a successor would not carry the exact-start requirement that the user approved. A profile-gated refusal records `runtime_not_allowed`. A submission whose result is unknown records nothing, and the start handoff stays recorded. Any other definitive refusal ends the attempt `not_started` with `runtime_unavailable`, and the retry stays spent. Attempts of versions 1 and 2 are unchanged.
+
 The parent counts distinct, authenticated failed-start attempts in
 the same durable retry chain of a stable task. Record the counter,
 end proof and retry or final disposition together. After failures
@@ -5801,23 +5803,13 @@ following optional additions to `task.data` and the corresponding
   Older records can omit all additions; absent fields establish
   neither cleanup nor end proof.
 
-**Negotiation and conformance.** Send new spawn and ack fields only
-for an attempt with `orchestrationVersion: 1` in its sealed spawn,
+**Negotiation and conformance.** Send new spawn and ack fields only for an attempt with `orchestrationVersion: 1`, `2` or `3` in its sealed spawn (versions 2 and 3 are version 1 plus a profile or an exact start; `startFailure` is never sent for version 3),
 addressed to a verified target that advertises
 `taskOrchestrationV1: true`. Legacy peers can still exchange legacy
 tasks, and a new parent still applies local fan-out. A legacy ack
 does not classify a failed start or attest teardown.
 
-Send `orchestrationVersion: 2`, which is version 1 plus `profile`, only
-for a profile attempt to a verified target that advertises
-`taskProfileChildren: true` (§11.5). The parent writer keeps such an
-attempt as a version-1 attempt with its profile and signs the version-2
-form for every dispatch kind: ordinary, same-machine and the sealed
-outbox entry of a user retry. Lifecycle, acknowledgement and breaker
-handling are version 1's. A target that knows only version 1 records
-`not_started` with `invalid_schema` and acknowledges it; the parent
-records that outcome as it is, so a stale advertisement never runs DSH
-without the profile. The supported rollback floor is in §11.5.
+Send `orchestrationVersion: 2`, which is version 1 plus `profile`, only for a profile attempt without an exact start, to a verified target that advertises `taskProfileChildren: true` (§11.5). Send `orchestrationVersion: 3` only for a worktree user retry, to a verified target that advertises `worktreeWorkspace: true` and `worktreeBaseExact: true` and, when the spawn names a profile, `taskProfileChildren: true` and that profile. The parent writer keeps a profile attempt as a version-1 attempt with its profile, and an exact attempt as a version-1 attempt marked exact, and signs the version-2 or version-3 form on every dispatch: ordinary, same-machine and the sealed outbox entry of a user retry. Lifecycle, acknowledgement and breaker handling are version 1's, except that a version-3 attempt has no failed-start handling. A target that does not accept the version of a profile spawn records `not_started` with `invalid_schema` and acknowledges it; the parent records that outcome as it is, so a stale advertisement never runs DSH without the profile. The supported rollback floor is in §11.5.
 
 - Pin the guidance bytes and exercise Claude and Codex fresh and resumed
   sessions. Verify that schema text reaches neither instruction block and

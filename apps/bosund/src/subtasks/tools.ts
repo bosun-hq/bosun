@@ -1061,7 +1061,8 @@ export class TaskTools {
     const profile = this.profileFor(runtime);
     const mode = profile ? this.profileMode(caller, target, original.mode)
       : spawnMode(effectiveMode(effectiveMode(original.mode, caller.mode), this.host.cap(target) ?? "approval_required"), machine);
-    const { model: _oldModel, orchestrationVersion: _oldVersion, profile: _oldProfile, ...rest } = original;
+    // A reassignment is a new request under the agent's rules, never the exact start a user approved.
+    const { model: _oldModel, orchestrationVersion: _oldVersion, profile: _oldProfile, exactStart: _oldExact, ...rest } = original;
     const spawn: Omit<Spawn, "notAfter"> = {
       ...rest, task: previous.task, attempt: previous.task + ".a" + (delegate.number + 1),
       parentThread: caller.thread, parentRun: previous.parentRun, target, project, runtime, mode,

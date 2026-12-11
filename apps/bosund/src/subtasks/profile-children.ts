@@ -7,15 +7,18 @@ import type { Spawn } from "./journal.ts";
 export const PROFILE_APPROVAL_WAIT = 24 * 60 * 60 * 1_000;
 
 /**
- * The body sent for a spawn. The journal keeps a profile spawn at orchestration version 1 with `profile`; on the wire it
- * is orchestration version 2, which is version 1 plus `profile`. A target that knows only version 1 refuses it with an
- * acknowledged `not_started` (`invalid_schema`), so it never runs the runtime without the profile. Every dispatch kind
+ * The body sent for a spawn. The journal keeps a profile spawn at orchestration version 1 with `profile`, and an exact
+ * one at version 1 with `exactStart`. On the wire a profile spawn is version 2, which is version 1 plus `profile`, and an
+ * exact spawn is version 3, which is version 1 plus the exact-start requirement and may name `profile`. A target that
+ * does not know the version refuses it, so it never runs without the profile or the check. Every dispatch kind
  * (ordinary, same-machine, and the sealed outbox entry of a user retry) signs this form.
  */
-export function wireSpawn(spawn: Spawn): Spawn | (Omit<Spawn, "orchestrationVersion"> & { orchestrationVersion: 2 }) {
-  if (spawn.profile === undefined) return spawn;
-  if (spawn.orchestrationVersion !== 1) throw new Error("a profile spawn needs orchestration version 1");
-  return { ...spawn, orchestrationVersion: 2 };
+export function wireSpawn(spawn: Spawn):
+  Spawn | (Omit<Spawn, "orchestrationVersion" | "exactStart"> & { orchestrationVersion: 2 | 3 }) {
+  if (spawn.profile === undefined && !spawn.exactStart) return spawn;
+  if (spawn.orchestrationVersion !== 1) throw new Error("a profile or exact spawn needs orchestration version 1");
+  const { exactStart, ...body } = spawn;
+  return { ...body, orchestrationVersion: exactStart ? 3 : 2 };
 }
 
 /**

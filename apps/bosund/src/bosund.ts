@@ -70,6 +70,7 @@ import {
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
   type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
+  type CommandResultBody,
 } from "@bosun/protocol";
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
@@ -716,6 +717,8 @@ export class Bosund {
       if (!opts.taskMcp && machine.policy === "unknown") return "runtime_unavailable";
       // A profile attempt goes only to a target that advertises profile subtasks and that runtime's profile now.
       if (spawn.profile !== undefined && !profileChildTarget(machine, spawn.runtime, spawn.profile)) return "unsupported_target";
+      // An exact spawn goes only to a target that advertises worktrees and exact starts now.
+      if (spawn.exactStart && !(machine.worktreeWorkspace && machine.worktreeBaseExact)) return "unsupported_target";
       if (effectiveMode(spawn.mode, cap) !== spawn.mode) return "invalid";
       if (!machine.projects.some(project => project.id === spawn.project)) return "unknown_project";
       if (!machine.runtimes.some(runtime => runtime.id === spawn.runtime &&
@@ -2441,9 +2444,11 @@ export class Bosund {
     }
     if (signedBody.op === "command_result" || signedBody.op === "result_frame") {
       if (signedBody.op === "command_result" && sender.role === "machine") {
+        let rejection: CommandResultBody | undefined;
         try {
           this.authorizeCommand(opened);
           const receipt = parseCommandResult(signedBody);
+          if (receipt.outcome === "rejected") rejection = receipt;
           const waiting = this.taskSendReceipts.get(receipt.replyTo);
           if (waiting?.target === sender.device && envelope.id === resultCommandId({ from: this.deviceId, to: sender.device, id: receipt.replyTo })) {
             const outcome = receipt.outcome === "accepted"
@@ -2452,6 +2457,16 @@ export class Bosund {
             waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }) });
           }
         } catch { /* unauthenticated and malformed results cannot resolve a handoff */ }
+        // A target without exact starts can refuse a version-3 spawn this way. Outside the catch: a failure to record
+        // it leaves the result unacknowledged.
+        if (rejection && this.subtasks) {
+          const refused = rejection;
+          this.opts.store.atomic(() => {
+            const ended = this.subtasks.spawnRejected({ device: sender.device, role: "machine" }, envelope.id, refused);
+            if (ended) this.taskGrants.acknowledge(sender.device, { ...ended, state: "not_started" });
+          });
+          this.wakeTasks();
+        }
       }
       ack();
       return;

@@ -3,7 +3,8 @@ import type { MachineTaskPolicy, MachineTaskPolicyPatch, TaskProfilePolicy } fro
 import { type DeviceList, isKeyId, subtaskKey } from "@bosun/identity";
 import { canonicalize } from "@bosun/crypto";
 import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest, normalizePermissionMode, parseLimit, ProtocolError, TASK_POLICY_CLIENT_OPS,
-  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskSpawnOrchestration, makeTaskOutputData, retryActionDigest, TASK_USER_RETRY_LIMIT,
+  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskSpawnOrchestration, makeTaskOutputData, resultCommandId,
+  retryActionDigest, TASK_USER_RETRY_LIMIT,
   type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary,
   type RetryAction, type RetryActionV2, type TaskRetry, type TaskRetryCommand,
   isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId } from "@bosun/protocol";
@@ -547,7 +548,9 @@ export class Subtasks {
   private delegation(
     input: Omit<Spawn, "notAfter">, number: number, options: Omit<Delegation, "input" | "number">,
   ): Delegation {
-    const { childKey: _key, task: _task, attempt: _attempt, parentThread: _thread, parentRun: _run, ...original } = input;
+    // The exact-start requirement belongs to one signed approval: it never travels into saved input.
+    const { childKey: _key, task: _task, attempt: _attempt, parentThread: _thread, parentRun: _run, exactStart: _exact,
+      ...original } = input;
     return { input: original, number, runtimeGen: options.runtimeGen, deliveryRun: options.deliveryRun,
       ...(options.deliverySession && { deliverySession: options.deliverySession }), dependencies: [...options.dependencies], includeResults: options.includeResults,
       ...(options.callerMode && { callerMode: options.callerMode }),
@@ -565,6 +568,8 @@ export class Subtasks {
       throw new RetryInvariantError();
     }
     requireSpawn(spawn);
+    // Only a signed user retry makes an attempt exact: saved input never carries the requirement.
+    if (spawn.exactStart && !userRetry) invalid("an exact start needs a signed user retry");
     if (spawn.profile !== undefined && (!this.profiles || spawn.orchestrationVersion !== 1 || !isChildProfile(spawn.profile) ||
         PROFILE_RUNTIMES[spawn.profile] !== spawn.runtime || spawn.mode !== "approval_required")) {
       invalid("a profile spawn needs a subtask profile of its runtime, orchestration version 1 and approval_required");
@@ -816,8 +821,9 @@ export class Subtasks {
   observeAck(sender: VerifiedSender, incoming: TaskAck): boolean {
     requirePair(incoming);
     if (sender.role !== "machine" || !ACK_STATE.has(incoming.state)) return false;
-    const ack = normalizePause(incoming);
-    if (!ack) return false;
+    const normalized = normalizePause(incoming);
+    if (!normalized) return false;
+    const ack: TaskAck = { ...normalized };
     if ((ack.state === "waiting_input" && (!ack.pending || !("question" in ack.pending))) ||
       (ack.state === "waiting_approval" && (!ack.pending || !("approval" in ack.pending))) ||
       (ack.state === "failed" && !ack.failure) ||
@@ -831,6 +837,9 @@ export class Subtasks {
       } catch {
         return false;
       }
+      // An exact attempt gets no failed-start successor, which would not carry its requirement: the field is removed
+      // before any state or storage rule applies to the acknowledgement.
+      if (this.exactAttempt(row.attempt)) delete ack.startFailure;
       const previous = row.outcome;
       if (ack.followupsClosed || ack.destroyed) {
         if (!attemptEnded(row) || !previous || !isTerminal(ack.state) ||
@@ -892,6 +901,32 @@ export class Subtasks {
       }
       if (row.current || wasCancelling) this.recheckDependencies();
       return true;
+    });
+  }
+
+  /** Whether this attempt was sealed as spawn version 3: its write-once user retry carries the requirement. */
+  private exactAttempt(attempt: string): boolean {
+    return this.journal.userRetry(attempt)?.spawn.exactStart === true;
+  }
+
+  /**
+   * A target without exact starts can reject a version-3 spawn at outer validation, with no acknowledgement (§8.8). The
+   * caller authenticated the `command_result` as the target's. Only the derived result of the current attempt's sealed
+   * version-3 spawn, `rejected` and `invalid`, ends an attempt that was never acknowledged. Returns the attempt ended.
+   */
+  spawnRejected(sender: VerifiedSender, envelopeId: string, receipt: CommandResultBody): AttemptId | undefined {
+    if (sender.role !== "machine" || receipt.outcome !== "rejected" || receipt.reason !== "invalid" ||
+        envelopeId !== resultCommandId({ from: this.machine, to: sender.device, id: receipt.replyTo })) return;
+    return this.journal.atomic(() => {
+      const row = this.journal.parents().find(row => row.spawnCommand === receipt.replyTo);
+      if (!row?.current || row.target !== sender.device || !this.exactAttempt(row.attempt) ||
+          (row.state !== "requested" && row.state !== "not_delivered")) return;
+      this.setParentState(row, "not_started");
+      row.outcome = { ...idOf(row), state: "not_started", reason: "unsupported_target" };
+      this.writeParent(row);
+      this.emitOutcome(row);
+      this.recheckDependencies();
+      return idOf(row);
     });
   }
 
@@ -1086,7 +1121,7 @@ export class Subtasks {
     const plan = row.delegation;
     const account = this.orchestration.account;
     if (!plan || !account || !plan.callerMode || plan.callerMode === "read_only") return false;
-    const { input: { profile: _inherited, ...input }, number } = plan;
+    const { input: { profile: _inherited, exactStart: _approved, ...input }, number } = plan;
     // The new attempt's profile is resolved again from its runtime; it never inherits the retried attempt's consent.
     const profile = this.profiles ? runtimeProfile(input.runtime) : undefined;
     if (profile !== undefined && (!isChildProfile(profile) || input.mode !== "approval_required")) return false;
@@ -1410,7 +1445,7 @@ export class Subtasks {
       if (mode === "read_only") return { reason: "unsupported_target" };
       mode = "approval_required";
     }
-    const { mode: _mode, model: _model, profile: _profile, ...input } = plan.input;
+    const { mode: _mode, model: _model, profile: _profile, exactStart: _approved, ...input } = plan.input;
     // The stored form is JSON, so the admitted spawn is built in that form.
     const spawn: Spawn = JSON.parse(JSON.stringify({
       ...input, model: action.model, mode, task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun,
@@ -1437,7 +1472,7 @@ export class Subtasks {
       withdraw = withdrawal;
     }
     const { childKey: _key, task: _task, attempt: _attempt, parentThread: _thread, parentRun: _run, notAfter: _expiry,
-      ...original } = spawn;
+      exactStart: _exact, ...original } = spawn;
     const delegation: Delegation = {
       input: original, number: plan.number + 1, runtimeGen: host.runtimeGen(old.parentThread), deliveryRun: plan.deliveryRun,
       dependencies: [], includeResults: false, ...(plan.callerMode && { callerMode: plan.callerMode }),
