@@ -158,6 +158,9 @@ export interface PausedChild {
   child: ChildRuntime;
   target: { bosund: Bosund; store: DaemonStore; identity: MachineIdentity };
   parent: { bosund: Bosund; store: DaemonStore };
+  /** Takes the child's machine offline, and brings it back on the same database. */
+  stopTarget(): Promise<void>;
+  startTargetAgain(): Promise<void>;
   /** Stops the parent machine's daemon, and starts it again on the same database. */
   stopParent(): Promise<void>;
   startParent(): Promise<void>;
@@ -202,10 +205,14 @@ export interface PausedChildOptions {
   parentConfirms?: (item: string) => boolean;
   /** Each runtime the parent machine opens, with the sink it records through. */
   parentOpened?: (config: AdapterConfig) => void;
+  /** The child's machine also publishes a second runtime, for a carry that stays on it. */
+  secondTargetRuntime?: true;
+  /** Every frame the relay receives and sends. */
+  observeFrame?: (direction: "received" | "sent", text: string) => void;
 }
 
 export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
-  const fx = await fixture({ signedRelay: true });
+  const fx = await fixture({ signedRelay: true, ...(options.observeFrame && { observeFrame: options.observeFrame }) });
   const clock = new Clock();
   const child = new ChildRuntime(clock);
   const startTarget = () => fx.bosund({
@@ -222,8 +229,10 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       targets: () => [{
         device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
         projects: [{ id: fx.project.id, name: "fixture" }],
-        runtimes: [{ id: "codex", loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false }],
-        policy: "accept", ...(options.pauseActions && { pauseActions: true as const, defaultModels: { codex: "test-model" } }),
+        runtimes: [{ id: "codex", loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false },
+          ...(options.secondTargetRuntime ? [{ id: "claude", loggedIn: true, models: ["test-model"], limited: false }] : [])],
+        policy: "accept", ...(options.pauseActions && { pauseActions: true as const,
+          defaultModels: { codex: "test-model", ...(options.secondTargetRuntime && { claude: "test-model" }) } }),
       }, ...(options.pauseActions ? [{
         device: fx.machine.device, name: "parent", online: true, lastSeen: 1, taskOrchestrationV1: true as const,
         pauseActions: true as const, projects: [{ id: fx.project.id, name: "fixture" }],
@@ -303,6 +312,11 @@ export async function pausedChild(options: PausedChildOptions = {}): Promise<Pau
       await until(() => parent.bosund.subtasks.journal.parent(attempt)?.state === state, 3000, "parent has the terminal ack");
     },
     stopped: () => until(() => !journal().stopRequested(attempt) && journal().openSubmissions(attempt).length === 0, 3000, "stop complete"),
+    stopTarget: async () => {
+      await target.bosund.stop();
+      target.store.close();
+    },
+    startTargetAgain: async () => { target = await startTarget(); },
     stopParent: async () => {
       await parent.bosund.stop();
       parent.store.close();
