@@ -53,6 +53,8 @@ export interface UserRetryHost {
   withdrawal(row: ParentAttempt, claim: ResultClaim): "busy" | (() => void);
   /** A queued retry keeps its place while the parent writer, identity or deletion fences are not ready. */
   dequeueReady(row: ParentAttempt): boolean;
+  /** This writer implements the actions on paused work (§11.5 `pauseActions`). */
+  pauseActions?(): boolean;
 }
 
 /** The part of the action fixed by the ended attempt alone. */

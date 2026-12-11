@@ -2,7 +2,7 @@ import { Submissions } from "../submissions.ts";
 import type { Database } from "bun:sqlite";
 import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
-import { normalizePermissionMode, type ProfileId } from "@bosun/protocol";
+import { normalizePermissionMode, type HandoffBoundary, type ProfileId, type ReassignDestination } from "@bosun/protocol";
 import { syncSchemaVersion } from "../eventlog.ts";
 import { ownedTransaction } from "../local-fences.ts";
 import { profilesEnforced } from "../profile-enforcement.ts";
@@ -233,7 +233,39 @@ export type ChildAnswer = VerifiedAnswer & { childThread: string };
 /** The terminal states of the target, as `acks` filters them in SQL. */
 const TERMINAL_ACKS = "'not_started', 'declined', 'done', 'failed', 'cancelled'";
 
-const SCHEMA = `${RETRY_FENCE_TABLES}
+/**
+ * One row per reassign on the parent, and one per accepted carried attempt on its destination (§8.8). The local fence
+ * `subtask_reassign` is derived from these rows, so they are written only in owned transactions.
+ */
+export const REASSIGN_TABLES = `
+CREATE TABLE IF NOT EXISTS subtask_reassign (
+  attempt TEXT PRIMARY KEY, from_attempt TEXT NOT NULL, task TEXT NOT NULL, intent TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS subtask_reassign_incoming (
+  attempt TEXT PRIMARY KEY, accepted INTEGER NOT NULL DEFAULT 0, submission TEXT
+) STRICT;
+`;
+
+/** What a signed reassign approved. Written once and never changed. */
+export interface ReassignIntent {
+  to: ReassignDestination;
+  carry?: { kind: "same_machine" | "reviewed"; pauseId: string; boundary: HandoffBoundary; excerpt: string };
+}
+
+/** The claim of a carried first turn and exactly what it submits (§8.1). */
+export interface CarriedSelection {
+  claim: string;
+  run: string;
+  fromAttempt: string;
+  excerpt: string;
+  /** The block handed to the runtime; empty when nothing fits its budget. */
+  delivered: string;
+  entries: number;
+  dropped: number;
+  bytes: number;
+}
+
+const SCHEMA = `${RETRY_FENCE_TABLES}${REASSIGN_TABLES}
 CREATE TABLE IF NOT EXISTS subtask_heartbeat_key (
   attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL,
   list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0
@@ -437,6 +469,9 @@ export class SubtaskJournal {
       db.run("DELETE FROM subtask_user_retry WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_user_retry_fence WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_task_counter WHERE task NOT IN (SELECT task FROM subtask_parent)");
+      // A row is removed only with its own attempt, never with the one it replaced.
+      db.run("DELETE FROM subtask_reassign WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+      db.run("DELETE FROM subtask_reassign_incoming WHERE attempt NOT IN (SELECT attempt FROM subtask_target)");
       if (this.profiles) {
         db.run("DELETE FROM native_profile_fence WHERE kind = 'parent' AND key NOT IN (SELECT attempt FROM subtask_parent)");
         db.run("DELETE FROM native_profile_fence WHERE kind = 'target' AND key NOT IN (SELECT attempt FROM subtask_target)");
@@ -727,6 +762,46 @@ export class SubtaskJournal {
     try { spawn = JSON.parse(row.spawn) as Spawn; } catch { return null; }
     return { attempt: row.attempt, task: row.task, from: row.from_attempt, command: row.command, ceiling, action: row.action,
       modelSource: row.model_source, spawn, digest: row.digest, sender: row.sender, signedId: row.signed_id, at: row.at };
+  }
+
+  putReassign(attempt: string, from: string, task: string, intent: ReassignIntent): void {
+    this.atomic(() => {
+      this.db.query("INSERT INTO subtask_reassign VALUES (?, ?, ?, ?)").run(attempt, from, task, JSON.stringify(intent));
+    });
+  }
+
+  reassignIntent(attempt: string): { from: string; task: string; intent: ReassignIntent } | null {
+    const row = this.db.query<{ from_attempt: string; task: string; intent: string }, [string]>(
+      "SELECT from_attempt, task, intent FROM subtask_reassign WHERE attempt = ?").get(attempt);
+    return row && { from: row.from_attempt, task: row.task, intent: JSON.parse(row.intent) as ReassignIntent };
+  }
+
+  /** The key the parent minted for an attempt's child thread, kept whether or not its heartbeat use is retired. */
+  childKeyOf(attempt: string): { thread: string; key: string; secret: string } | null {
+    return this.db.query<{ thread: string; key: string; secret: string }, [string]>(
+      "SELECT thread, key, secret FROM subtask_heartbeat_key WHERE attempt = ?").get(attempt);
+  }
+
+  putIncoming(attempt: string): void {
+    this.atomic(() => { this.db.query("INSERT OR IGNORE INTO subtask_reassign_incoming (attempt) VALUES (?)").run(attempt); });
+  }
+
+  incoming(attempt: string): { accepted: boolean; selection: CarriedSelection | null } | null {
+    const row = this.db.query<{ accepted: number; submission: string | null }, [string]>(
+      "SELECT accepted, submission FROM subtask_reassign_incoming WHERE attempt = ?").get(attempt);
+    return row && { accepted: row.accepted === 1,
+      selection: row.submission === null ? null : JSON.parse(row.submission) as CarriedSelection };
+  }
+
+  claimIncoming(attempt: string, selection: CarriedSelection): void {
+    this.atomic(() => {
+      this.db.query("UPDATE subtask_reassign_incoming SET submission = ? WHERE attempt = ?")
+        .run(JSON.stringify(selection), attempt);
+    });
+  }
+
+  acceptIncoming(attempt: string): void {
+    this.atomic(() => { this.db.query("UPDATE subtask_reassign_incoming SET accepted = 1 WHERE attempt = ?").run(attempt); });
   }
 
   userRetryFrom(from: string): string | undefined {

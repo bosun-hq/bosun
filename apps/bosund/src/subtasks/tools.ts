@@ -200,6 +200,8 @@ export interface TaskTarget {
   taskOrchestrationV1?: true;
   /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
   taskProfileChildren?: true;
+  /** §11.5: the machine implements the actions on paused work and takes carried context. */
+  pauseActions?: true;
   /** The single default model each runtime publishes in a structured catalog, by runtime id. */
   defaultModels?: Record<string, string>;
 }
@@ -494,7 +496,7 @@ export class TaskTools {
    */
   private listedTarget(target: TaskTarget) {
     const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
-      worktreeBaseExact: _exact, ...listed } = target;
+      worktreeBaseExact: _exact, pauseActions: _pause, ...listed } = target;
     const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
       if (!this.tasks.journal.profiles) return [runtime];
       const profile = runtimeProfile(runtime.id);

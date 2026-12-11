@@ -8,7 +8,10 @@ import { canTransition, commandDigest, fromB64u, isPolicyRevision, isSpawnDigest
   type CommandResultBody, type IncomingTaskRequest, type TaskPolicyResultFields, type ResultDisposition, type ResultReason, type TaskPolicySummary,
   type RetryAction, type RetryActionV2, type TaskRetry, type TaskRetryCommand,
   isChildProfile, isProfileRuntime, parseTaskPolicyProfiles, PROFILE_RUNTIMES, runtimeProfile, type ProfileId,
-  type TaskAbandoned, type TaskGiveUp, type TaskRetirement } from "@bosun/protocol";
+  type TaskAbandoned, type TaskGiveUp, type TaskRetirement, type TaskReassign, type HandoffPreview, parseAnyRetryAction,
+  reassignAction } from "@bosun/protocol";
+import { askedForSecret, belongsToAttempt, boundarySnapshot, buildExcerpt, headSnapshot, type CarryRead,
+  type CarrySource } from "./carry.ts";
 import { RefError } from "../refs/index.ts";
 import { parseTaskReferences } from "../refs/task-references.ts";
 import { cutUtf8 } from "../writer.ts";
@@ -29,6 +32,7 @@ import {
   type ParentAttempt,
   type ParentState,
   type PeerMessage,
+  type ReassignIntent,
   type Spawn,
   type StagedSpawn,
   type SubmissionReply,
@@ -184,9 +188,18 @@ interface PreparedRetry {
   sealed: SealedSpawn | undefined;
   dispatchNow: boolean;
   withdraw: (() => void) | undefined;
-  /** A reassign whose signed command carries context: the only source of `spawn.handoff`. */
-  carry?: boolean;
+  /** A signed reassign: always a reservation behind the attempt it replaces, and the only source of `spawn.handoff`. */
+  reassign?: ReassignIntent;
 }
+
+type RetryCommand = TaskRetryCommand;
+/** What the parent writer needs to read a paused child thread for carried context. */
+export type CarryFetch = CarrySource & { key: string; secret: string };
+type Refusal = { reason: ResultReason; refresh?: ParentAttempt };
+
+/** The fields of a paused attempt's input a reassign knows how to treat; any other makes it ineligible. */
+const REASSIGNABLE_INPUT: ReadonlySet<string> = new Set(["target", "project", "runtime", "model", "mode", "workspace", "base",
+  "text", "refs", "attachments", "returns", "orchestrationVersion", "profile"]);
 
 type Disposition =
   | { outcome: "accepted"; disposition: ResultDisposition; thread?: string } & Partial<TaskPolicyResultFields>
@@ -620,13 +633,14 @@ export class Subtasks {
     const now = this.now();
     // A user retry keeps the exact spawn it admitted, including its expiry.
     const spawn: Spawn = userRetry ? userRetry.spawn : { ...input, notAfter: now + MAX_AGE };
-    if (userRetry && (retiring || persistedIntent || !delegation || delegation.dependencies.length || delegation.peers?.length ||
+    if (userRetry && (retiring !== (userRetry.reassign && userRetry.old.attempt) || persistedIntent || !delegation ||
+        delegation.dependencies.length || delegation.peers?.length ||
         !Bun.deepEquals({ ...input, notAfter: spawn.notAfter }, spawn) || commandId !== userRetry.commandId)) {
       throw new RetryInvariantError();
     }
     requireSpawn(spawn);
     // Carried context is sent only by the signed reassign that approved exactly it (§8.8).
-    if (spawn.handoff && !(userRetry?.carry && Bun.deepEquals(userRetry.spawn.handoff, spawn.handoff))) {
+    if (spawn.handoff && !(userRetry?.reassign?.carry && Bun.deepEquals(userRetry.spawn.handoff, spawn.handoff))) {
       throw new RetryInvariantError();
     }
     // Only a signed user retry makes an attempt exact: saved input never carries the requirement.
@@ -678,7 +692,14 @@ export class Subtasks {
       isolation: spawn.workspace ?? "shared",
       ...(spawn.orchestrationVersion === 1 && { breaker: breaker ?? { chain: crypto.randomUUID(), failedStarts: 0, state: "closed" } }),
     };
-    if (userRetry) {
+    if (userRetry?.reassign) {
+      // A reservation: it never dispatches here, even with a free slot, and has no outbox entry.
+      if (row.profile !== undefined) this.requireProfileAuthorization(row, spawn);
+      row.state = "blocked";
+      row.queueSequence = this.journal.nextQueueSequence();
+      row.queueApproved = true;
+      this.writeParent(row);
+    } else if (userRetry) {
       // The dispatch decision is the one checked before the first mutation.
       const immediate = this.hasSlot(row.parentThread) && !this.queued(row.parentThread).length;
       if (immediate !== userRetry.dispatchNow || (!immediate && this.queued(row.parentThread).length >= this.queueLimit)) {
@@ -1382,6 +1403,7 @@ export class Subtasks {
     id: string,
     signedBody: Record<string, unknown>,
     rejection?: Exclude<ResultReason, "list_behind">,
+    carried?: CarryRead,
   ): TaskCommandResult {
     if (!validId(id)) return { kind: "drop" };
     const { ckpt: _checkpoint, ...operation } = signedBody;
@@ -1395,7 +1417,7 @@ export class Subtasks {
       const result: CommandResultBody = {
         op: "command_result", replyTo: id, at,
         ...(rejection ? rejected(rejection) : this.applyCommand(sender, operation, id,
-          isObject(_checkpoint) && typeof _checkpoint.seq === "number" ? _checkpoint.seq : undefined)),
+          isObject(_checkpoint) && typeof _checkpoint.seq === "number" ? _checkpoint.seq : undefined, carried)),
       };
       this.journal.putCommand(sender.device, id, digest, result);
       return { kind: "final", result };
@@ -1403,7 +1425,7 @@ export class Subtasks {
   }
 
   private applyCommand(sender: VerifiedSender, operation: Record<string, unknown>, signedId: string,
-    checkpoint?: number): Disposition {
+    checkpoint?: number, carried?: CarryRead): Disposition {
     const { op, ...body } = operation;
     if (op === "task_retry") {
       let command: ReturnType<typeof parseTaskClientCommand>;
@@ -1411,7 +1433,7 @@ export class Subtasks {
       catch { return rejected("invalid"); }
       if (command.op !== "task_retry") return rejected("invalid");
       if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return rejected("not_client");
-      return this.userRetry(command, sender, signedId);
+      return this.userRetry(command, sender, signedId, carried);
     }
     if (op === "task_reopen" || op === "task_cancel" && (sender.role === "client" || Object.hasOwn(body, "origin"))) {
       if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return rejected("not_client");
@@ -1532,14 +1554,20 @@ export class Subtasks {
   }
 
   /** Apply a signed user retry: every check reads first, then one transaction spends, supersedes and dispatches. */
-  private userRetry(command: TaskRetryCommand, sender: VerifiedSender, signedId: string): Disposition {
-    const prepared = this.prepareUserRetry(command);
+  private userRetry(command: TaskRetryCommand, sender: VerifiedSender, signedId: string, carried?: CarryRead): Disposition {
+    // A reassign, and any retry of a paused attempt, follows the reassign refusal order (§8.8).
+    const paused = this.journal.parent(command.attempt)?.state === "paused";
+    const reassigning = command.to !== undefined || command.carry !== undefined || paused;
+    const prepared = reassigning ? this.prepareReassign(command, carried) : this.prepareUserRetry(command);
+    // A command that carries context is applied only with what was read for it.
+    if ("fetch" in prepared) return rejected("unavailable");
     if ("reason" in prepared) {
       if (prepared.refresh) this.journal.emit({ kind: "card", card: prepared.refresh });
       return rejected(prepared.reason);
     }
     try {
-      this.applyUserRetry(prepared, command, sender, signedId);
+      if (prepared.reassign) this.applyReassign(prepared, prepared.reassign, command, sender, signedId);
+      else this.applyUserRetry(prepared, command, sender, signedId);
     } catch (error) {
       // A throw here is a bug or an I/O failure, never a routine refusal: the caller rolls back and saves internal_error.
       throw error instanceof RetryInvariantError ? error : new RetryInvariantError(error);
@@ -1652,6 +1680,250 @@ export class Subtasks {
     this.recheckDependencies();
   }
 
+  /**
+   * The checks of a signed reassign before the fetch of its carried context: the first refusal, or what to read. It only
+   * reads; the same checks run again in the transaction that applies the command.
+   */
+  carryFetch(sender: VerifiedSender, command: TaskRetryCommand): CarryFetch | null {
+    if (sender.role !== "client" || !this.policyContext.activeClient(sender.device)) return null;
+    const prepared = this.prepareReassign(command, undefined);
+    return "fetch" in prepared ? prepared.fetch : null;
+  }
+
+  private rowTargets(): { host: UserRetryHost; account: string } | null {
+    const host = this.outbound?.retry;
+    const account = this.orchestration.account;
+    return host && account ? { host, account } : null;
+  }
+
+  /** The base action of a paused or given-up attempt, before a destination is chosen (§8.8). */
+  private reassignBase(row: ParentAttempt, host: UserRetryHost): RetryAction | RetryActionV2 | undefined {
+    const input = row.delegation?.input;
+    const partial = rowAction(row, true);
+    if (!input || !partial || Object.keys(input).some(key => !REASSIGNABLE_INPUT.has(key))) return;
+    const { model, ...rest } = partial;
+    // A model that was not sent is replaced by the destination's default, so the paused target's may be unknown.
+    const shown = model ?? host.targets().find(target => target.device === row.target)?.defaultModels?.[partial.runtime];
+    try {
+      return parseAnyRetryAction({ ...rest, model: shown ?? "default", modelSource: model === undefined ? "default" : "sent" });
+    } catch {
+      return;
+    }
+  }
+
+  private prepareReassign(command: TaskRetryCommand, carried: CarryRead | undefined): Refusal | { fetch: CarryFetch } | PreparedRetry {
+    const { to, carry } = command;
+    const fenced = this.orchestration.deletionFenced;
+    const bound = this.journal.parent(command.attempt);
+    if (fenced?.(command.thread) || (bound?.parentThread === command.thread && fenced?.(bound.childThread))) {
+      return { reason: "busy" };
+    }
+    const wiring = this.rowTargets();
+    if (!wiring || !this.profiles && (to || carry)) return { reason: "unsupported_op" };
+    const { host, account } = wiring;
+    const old = this.journal.current(command.task);
+    const plan = old?.delegation;
+    if (!old || !plan || old.attempt !== command.attempt || old.parentThread !== command.thread ||
+        old.orchestrationVersion !== 1 || carry && old.state === "paused" && carry.pauseId !== old.outcome?.limit?.pauseId) {
+      return { reason: "stale_attempt" };
+    }
+    if (this.taskRetirementPending(old.task)) return { reason: "busy" };
+    const givenUp = old.abandoned !== undefined;
+    const paused = old.state === "paused" && !givenUp;
+    // Its machine is gone, so it is not retried where it was.
+    if (givenUp && !to) return { reason: "unknown_target" };
+    if (!to || !paused && !(givenUp && old.state === "failed") || carry && !paused) return { reason: "closed" };
+    if (paused && old.outcome?.limit?.dispatch) return { reason: "dispatch_unknown" };
+    if (carry && old.outcome?.limit?.noCarry) return { reason: "carry_secret" };
+    if (carry && carry.excerpt === undefined && to.target !== old.target) return { reason: "bind_mismatch" };
+    if (old.breaker?.state === "open") return { reason: "breaker_open" };
+    if (this.journal.userRetriesUsed(old.task) >= TASK_USER_RETRY_LIMIT) return { reason: "retry_limit" };
+    const base = this.reassignBase(old, host);
+    if (!base) return { reason: "bind_mismatch" };
+    if (to.target === old.target && to.runtime === base.runtime) return { reason: "same_runtime" };
+    const parentMode = host.parentMode(old.parentThread);
+    if (parentMode === undefined) return { reason: "busy" };
+    const parentCeiling = normalizePermissionMode(parentMode);
+    if (!parentCeiling || parentCeiling === "read_only") return { reason: "read_only" };
+    if (host.childThread(old.parentThread) && !host.allowChildSpawn()) return { reason: "child_spawn_denied" };
+
+    const targets = host.targets();
+    const destination = targets.find(target => target.device === to.target);
+    const profile = runtimeProfile(to.runtime);
+    const refusal = admitTarget({ ...to, ...(profile !== undefined && isChildProfile(profile) && { profile }) }, host);
+    // Missing support is judged before the project and runtime, and an unknown policy before both.
+    if (refusal && (refusal !== "unknown_project" && refusal !== "runtime_unavailable" || destination?.policy === "unknown" &&
+        !host.unknownPolicyAdmitted)) return { reason: refusal };
+    if (carry && !(destination?.pauseActions && targets.find(target => target.device === old.target)?.pauseActions)) {
+      return { reason: "unsupported_target" };
+    }
+    if (refusal) return { reason: refusal };
+    const action = reassignAction(base, to, destination?.defaultModels?.[to.runtime]);
+    if (!action || !modelPublished(action, targets)) return { reason: "runtime_unavailable" };
+
+    const ceiling = normalizePermissionMode(command.mode)!;
+    let mode = strictestMode(ceiling, old.effectiveMode ?? plan.input.mode, parentMode, host.cap(to.target) ?? "approval_required");
+    if (action.v === 2) {
+      if (mode === "read_only") return { reason: "unsupported_target" };
+      mode = "approval_required";
+    }
+    // The only refusal that republishes the card: what was signed no longer matches what the writer would send.
+    if (retryActionDigest(action) !== command.action) return { reason: "bind_mismatch", refresh: old };
+
+    const attempt = `${old.task}.a${plan.number + 1}`;
+    const childKey = subtaskKey({ account, target: action.target }).spawn;
+    const commandId = "cmd_" + crypto.randomUUID();
+    if (!validId(attempt) || !validId(commandId) || this.journal.parent(attempt) || this.journal.userRetryFrom(old.attempt) ||
+        this.journal.userRetry(attempt) || this.journal.parents().some(row => row.childThread === childKey.thread ||
+          row.spawnCommand === commandId)) return { reason: "stale_attempt" };
+    if (fenced?.(childKey.thread)) return { reason: "busy" };
+    if (this.queued(old.parentThread).length >= this.queueLimit) return { reason: "queue_full" };
+
+    // Built only from the listed sources: nothing is spread from the paused attempt's input.
+    const spawn: Spawn = JSON.parse(JSON.stringify({
+      task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun, target: action.target,
+      project: action.project, runtime: action.runtime, model: action.model, mode, workspace: "shared", text: old.sentText!,
+      ...(action.returns !== null && { returns: plan.input.returns }), refs: [], attachments: [], childKey,
+      notAfter: this.now() + MAX_AGE, orchestrationVersion: 1, ...(action.v === 2 && { profile: action.profile }),
+    }));
+    const sealable = (candidate: Spawn): ResultReason | undefined => {
+      try {
+        requireSpawn(candidate);
+      } catch (error) {
+        return error instanceof ProtocolError && error.code === "too_large" ? "too_large" : "invalid";
+      }
+      if (candidate.returns !== undefined && commandDigest(candidate.returns) !== action.returns) return "invalid";
+      const checked = host.sealSpawn(candidate, commandId);
+      return "reason" in checked ? checked.reason : undefined;
+    };
+    const unsealable = sealable(spawn);
+    if (unsealable) return { reason: unsealable };
+    const claim = this.journal.resultClaim(old.attempt);
+    let withdraw: (() => void) | undefined;
+    if (claim?.state === "claimed") {
+      if (claim.source !== "native") return { reason: "busy" };
+      const withdrawal = host.withdrawal(old, claim);
+      if (withdrawal === "busy") return { reason: "busy" };
+      withdraw = withdrawal;
+    }
+
+    const intent: ReassignIntent = { to };
+    if (carry) {
+      const key = this.journal.childKeyOf(old.attempt);
+      const source: CarrySource = {
+        attempt: old.attempt, task: old.task, parentThread: old.parentThread, childThread: old.childThread, writer: old.target,
+        runtime: base.runtime, pauseId: carry.pauseId,
+      };
+      if (carried === undefined) {
+        return key?.thread === old.childThread ? { fetch: { ...source, key: key.key, secret: key.secret } }
+          : { reason: "unavailable" };
+      }
+      if ("failed" in carried || !belongsToAttempt(carried.records, source)) return { reason: "unavailable" };
+      const snapshot = boundarySnapshot(carried.records, carry.pauseId, carry.boundary);
+      if ("reason" in snapshot) return { reason: snapshot.reason };
+      if (askedForSecret(carried.records)) return { reason: "carry_secret" };
+      const built = buildExcerpt(carried.records, snapshot.index, source);
+      if ("reason" in built) return { reason: built.reason };
+      if (carry.excerpt !== undefined && built.excerpt !== carry.excerpt) return { reason: "bind_mismatch" };
+      spawn.handoff = { fromAttempt: old.attempt, excerpt: built.excerpt, text: built.text };
+      intent.carry = { kind: to.target === old.target ? "same_machine" : "reviewed", pauseId: carry.pauseId,
+        boundary: carry.boundary, excerpt: built.excerpt };
+      const oversize = sealable(spawn);
+      if (oversize) return { reason: oversize };
+    }
+
+    const { childKey: _key, task: _task, attempt: _attempt, parentThread: _thread, parentRun: _run, notAfter: _expiry,
+      handoff: _handoff, ...original } = spawn;
+    const delegation: Delegation = {
+      input: original, number: plan.number + 1, runtimeGen: host.runtimeGen(old.parentThread), deliveryRun: plan.deliveryRun,
+      dependencies: [], includeResults: false, ...(plan.callerMode && { callerMode: plan.callerMode }),
+    };
+    return { old, action, spawn, commandId, delegation, ceiling, sealed: undefined, dispatchNow: false, withdraw, reassign: intent };
+  }
+
+  private applyReassign(prepared: PreparedRetry, intent: ReassignIntent, command: TaskRetryCommand, sender: VerifiedSender,
+    signedId: string): void {
+    const { spawn, commandId } = prepared;
+    this.journal.spendUserRetry(spawn.task, TASK_USER_RETRY_LIMIT);
+    const old = this.journal.parent(prepared.old.attempt)!;
+    // A given-up attempt is already terminal, and nothing is sent to its removed machine.
+    if (!old.abandoned) this.cancelParent(old, "reassigned");
+    old.current = false;
+    this.journal.putParent(old);
+    prepared.withdraw?.();
+    this.journal.putUserRetry({
+      attempt: spawn.attempt, task: spawn.task, from: old.attempt, command: commandId, ceiling: prepared.ceiling,
+      action: command.action, modelSource: prepared.action.modelSource, spawn, digest: commandDigest(spawn),
+      sender: sender.device, signedId, at: this.now(),
+    });
+    this.journal.putReassign(spawn.attempt, old.attempt, spawn.task, intent);
+    if (spawn.profile !== undefined) {
+      this.authorizeProfile(spawn, { client: sender.device, digest: profileSpawnDigest(spawn) }, "user_retry");
+    }
+    const { notAfter: _expiry, ...input } = spawn;
+    this.createParent(input, commandId, prepared.delegation, old.attempt, old.breaker && { ...old.breaker }, false, undefined,
+      prepared);
+    this.recheckDependencies();
+  }
+
+  /**
+   * One `task_handoff_preview` (§8.8): a refusal, what to read, or the excerpt of the verified head once read. It
+   * writes nothing.
+   */
+  handoffPreview(command: { thread: string; task: string; attempt: string }, carried?: CarryRead):
+    { reason: ResultReason } | { fetch: CarryFetch } | { handoff: HandoffPreview } {
+    const fenced = this.orchestration.deletionFenced;
+    const bound = this.journal.parent(command.attempt);
+    if (fenced?.(command.thread) || (bound?.parentThread === command.thread && fenced?.(bound.childThread))) {
+      return { reason: "busy" };
+    }
+    const old = this.journal.current(command.task);
+    const input = old?.delegation?.input;
+    if (!old || !input || old.attempt !== command.attempt || old.parentThread !== command.thread ||
+        old.orchestrationVersion !== 1) return { reason: "stale_attempt" };
+    const limit = old.outcome?.limit;
+    if (old.state !== "paused" || old.abandoned || !limit) return { reason: "closed" };
+    if (!this.outbound?.retry?.targets().find(target => target.device === old.target)?.pauseActions) {
+      return { reason: "unsupported_target" };
+    }
+    if (limit.noCarry) return { reason: "carry_secret" };
+    const source: CarrySource = {
+      attempt: old.attempt, task: old.task, parentThread: old.parentThread, childThread: old.childThread, writer: old.target,
+      runtime: input.runtime, pauseId: limit.pauseId,
+    };
+    const key = this.journal.childKeyOf(old.attempt);
+    if (carried === undefined) {
+      return key?.thread === old.childThread ? { fetch: { ...source, key: key.key, secret: key.secret } } : { reason: "unavailable" };
+    }
+    if ("failed" in carried || !belongsToAttempt(carried.records, source)) return { reason: "unavailable" };
+    const snapshot = headSnapshot(carried.records, limit.pauseId);
+    if ("reason" in snapshot) return { reason: snapshot.reason as ResultReason };
+    if (askedForSecret(carried.records)) return { reason: "carry_secret" };
+    const built = buildExcerpt(carried.records, snapshot.index, source);
+    if ("reason" in built) return { reason: built.reason as ResultReason };
+    const { epoch, seq, hash } = carried.records[snapshot.index]!;
+    return { handoff: { fromAttempt: old.attempt, pauseId: limit.pauseId, boundary: { epoch, seq, hash }, ...built } };
+  }
+
+  /** The card's `reassign` field when the paused or given-up current attempt can be moved to another runtime (§8.8). */
+  reassignCard(row: ParentAttempt): TaskReassign | undefined {
+    const host = this.outbound?.retry;
+    const live = this.journal.current(row.task);
+    const plan = live?.delegation;
+    if (!host || !live || !plan || live.attempt !== row.attempt || live.orchestrationVersion !== 1 || !this.profiles ||
+        !host.pauseActions?.()) return;
+    const paused = live.state === "paused" && !live.abandoned;
+    if (!paused && !(live.abandoned && live.state === "failed")) return;
+    if (this.taskRetirementPending(live.task) || live.outcome?.limit?.dispatch || live.breaker?.state === "open") return;
+    const used = this.journal.userRetriesUsed(live.task);
+    if (used >= TASK_USER_RETRY_LIMIT) return;
+    const action = this.reassignBase(live, host);
+    const mode = normalizePermissionMode(live.effectiveMode ?? plan.input.mode);
+    if (!action || !mode) return;
+    const noCarry = live.abandoned ? undefined : live.outcome?.limit?.noCarry;
+    return { used, limit: TASK_USER_RETRY_LIMIT, mode, action, ...(noCarry && { noCarry }) };
+  }
+
   /** The approved spawn is the only source: a different spawn, command or wider mode is refused. */
   private requireRetrySpawn(row: ParentAttempt, spawn: Spawn): void {
     const snapshot = this.journal.userRetry(row.attempt);
@@ -1683,6 +1955,10 @@ export class Subtasks {
     if (host.childThread(row.parentThread) && !host.allowChildSpawn()) return { fail: "child_spawn_denied" };
     const refusal = admitTarget(stored, host);
     if (refusal) return { fail: refusal };
+    // A destination that stopped supporting carried context would drop it.
+    if (stored.handoff && !host.targets().find(target => target.device === stored.target)?.pauseActions) {
+      return { fail: "unsupported_target" };
+    }
     if (!modelPublished({ ...stored, model: stored.model ?? "", modelSource: snapshot.modelSource }, host.targets())) {
       return { fail: "runtime_unavailable" };
     }
@@ -1781,7 +2057,7 @@ export class Subtasks {
       for (const row of this.journal.parents()) {
         if (row.current && row.target === device && row.orchestrationVersion === 1 && row.delegation &&
             (row.delegation.input.model === undefined || row.delegation.input.workspace === "worktree") &&
-            attemptEnded(row) && RETRYABLE_STATES.has(row.state)) {
+            (attemptEnded(row) && RETRYABLE_STATES.has(row.state) || row.state === "paused")) {
           this.journal.emit({ kind: "card", card: row });
         }
       }

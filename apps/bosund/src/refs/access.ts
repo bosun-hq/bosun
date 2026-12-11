@@ -84,7 +84,7 @@ export class ReadAccess {
       this.identity.list.requireOpen();
       const device = this.identity.list.requireActive(sender);
       if (this.store.isScratchThread(scope.thread) || !this.ownsThread(scope.thread)) return false;
-      if (scope.kind === "pr_checkout") return false; // Checked by the checkout writer.
+      if (scope.kind === "pr_checkout" || scope.kind === "handoff") return false; // Checked by the daemon.
       if (scope.kind !== "ref") {
         return device.role === "client" && this.identity.threadKeyEpoch(scope.thread) === scope.epoch &&
           this.registeredRoot(scope.thread) === scope.root && (scope.kind === "file" || realpathSync(scope.root) === scope.root);
