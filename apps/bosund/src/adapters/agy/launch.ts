@@ -1,21 +1,13 @@
 import type { Env } from "../../config.ts";
-import { runtimeEnv } from "../../runtimes.ts";
-import { scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
+import { agyLaunchEnv } from "../../runtimes/agy.ts";
 import { openAcpPeer, type AcpLaunch } from "../acp/peer.ts";
+
+export { agyLaunchEnv };
 
 type PeerOptions = Parameters<typeof openAcpPeer>[1];
 
 /** Closing ends stdin first; the CLI was observed to exit within about 1.2 s, even with a permission request open. */
 export const AGY_CLOSE = { termAfterMs: 2_000, killAfterMs: 2_000 } as const;
-
-/**
- * The environment of every `agy` process, discovery's included: the writer's login environment without inherited
- * credentials of other runtimes or wrapper variables, with the CLI's self-update turned off so the version checked at
- * open is the one that keeps running.
- */
-export function agyLaunchEnv(env: Env): Record<string, string> {
-  return { ...runtimeEnv(scrubRuntimeLaunchEnv(env)) as Record<string, string>, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-}
 
 /**
  * Launches `agy acp` with no other argument: one process serves one thread adapter, never with

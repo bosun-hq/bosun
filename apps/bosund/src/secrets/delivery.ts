@@ -6,6 +6,7 @@ import { spawnProject } from "../project-spawn.ts";
 import { publicHttps, type BrokerFetch } from "./public-https.ts";
 import { containsCredential } from "./response-screen.ts";
 import { hasOnly, secretTools } from "./tools.ts";
+import { CODEX } from "../runtimes/codex.ts";
 
 export interface HttpConsumer {
   kind: "http";
@@ -172,7 +173,7 @@ export async function memoryProtected(): Promise<boolean> {
 
 export function codexLogin(executable: string, env?: Env, cwd?: string): RuntimeLogin {
   return {
-    runtime: "codex",
+    runtime: CODEX.id,
     argv: [executable, "-c", "analytics.enabled=false", "-c", "feedback.enabled=false",
       "-c", 'otel.exporter="none"', "-c", 'otel.trace_exporter="none"', "-c", 'otel.metrics_exporter="none"',
       "login", "--with-api-key"],

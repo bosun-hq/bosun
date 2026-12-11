@@ -17,7 +17,8 @@ import { currentAgyRow, probeRuntimes } from "../../inventory/runtimes-probe.ts"
 import type { RuntimeInventory } from "../../inventory/types.ts";
 import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "../../profiles.ts";
 import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
-import { defaultExtraCandidates, defaultExtraDirs, discoverRuntimes, RUNTIMES, runtimeEnv } from "../../runtimes.ts";
+import { defaultExtraCandidates, defaultExtraDirs, discoverRuntimes, runtimeEnv } from "../../runtimes.ts";
+import { descriptors } from "../../runtimes/registry.ts";
 import { fixture, type Fixture } from "../e2e.ts";
 import { RUNTIME_ROWS, ScriptedNative } from "../profile-harness.ts";
 import { matchRecording, scrub } from "./record.ts";
@@ -127,7 +128,7 @@ test("parity: discovery, binary lookup and login probes", async () => {
   })).map(status => [status.id, status.path]);
   results.defaultCandidates = defaultExtraCandidates({ HOME: "/home/parity" });
   results.defaultDirs = defaultExtraDirs({ HOME: "/home/parity", XDG_CONFIG_HOME: "/nonexistent" });
-  results.specs = RUNTIMES.map(spec => ({ id: spec.id, name: spec.name, command: spec.command }));
+  results.specs = descriptors().map(spec => ({ id: spec.id, name: spec.name, command: spec.binary.command }));
   results.launches = launches();
   results.brokenLaunches = brokenLaunches();
   save("discovery", results);

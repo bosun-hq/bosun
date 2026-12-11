@@ -9,6 +9,7 @@ import { effectiveMode } from "./adapters/mode.ts";
 import type { Failure } from "./adapters/types.ts";
 import { CommandError } from "./commands.ts";
 import { profilesEnforced } from "./profile-enforcement.ts";
+import { can, runtimeIds } from "./runtimes/registry.ts";
 
 export { NATIVE_PROFILE_ENFORCEMENT, profilesEnforced, setProfileEnforcement } from "./profile-enforcement.ts";
 
@@ -105,9 +106,11 @@ export class ProfileStore {
     db.transaction(() => {
       if (db.query("SELECT 1 FROM native_profile_migration").get()) return;
       const insert = db.query("INSERT OR IGNORE INTO dsh_legacy_exception (thread, runtime_epoch, source) VALUES (?, ?, ?)");
-      for (const { thread } of db.query<{ thread: string }, []>("SELECT thread FROM thread_state WHERE runtime = 'dsh'").all()) {
+      const legacy = runtimeIds(entry => entry.capabilities.legacyProfileException);
+      for (const { thread, runtime } of legacy.flatMap(runtime =>
+        db.query<{ thread: string }, [string]>("SELECT thread FROM thread_state WHERE runtime = ?").all(runtime).map(row => ({ ...row, runtime })))) {
         const header = headerOf(db, thread);
-        if (!header || header.data.runtime !== "dsh" || headerProfileState(header.data).state !== "absent") continue;
+        if (!header || header.data.runtime !== runtime || headerProfileState(header.data).state !== "absent") continue;
         const epoch = header.data.runtimeEpoch ?? 0;
         if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
         insert.run(thread, epoch, "thread");
@@ -116,7 +119,7 @@ export class ProfileStore {
         for (const { thread, intent } of db.query<{ thread: string; intent: string }, []>("SELECT thread, intent FROM thread_prepare").all()) {
           let parsed: { runtime?: unknown; profile?: unknown; rejected?: unknown };
           try { parsed = JSON.parse(intent); } catch { continue; }
-          if (parsed.runtime !== "dsh" || parsed.profile !== undefined || parsed.rejected !== undefined) continue;
+          if (!can(parsed.runtime, "legacyProfileException") || parsed.profile !== undefined || parsed.rejected !== undefined) continue;
           insert.run(thread, 0, "prepare");
         }
       }
@@ -126,7 +129,7 @@ export class ProfileStore {
 
   /** A thread's exception holds only for a profile-absent DSH header in exactly the recorded epoch. */
   exceptionHolds(thread: string, header: { runtime?: unknown; runtimeEpoch?: unknown; profile?: unknown }): boolean {
-    if (header.runtime !== "dsh" || headerProfileState(header).state !== "absent") return false;
+    if (!can(header.runtime, "legacyProfileException") || headerProfileState(header).state !== "absent") return false;
     const row = this.db.query<{ runtime_epoch: number }, [string]>(
       "SELECT runtime_epoch FROM dsh_legacy_exception WHERE thread = ? AND source = 'thread'").get(thread);
     return !!row && row.runtime_epoch === (header.runtimeEpoch ?? 0);
@@ -225,7 +228,7 @@ export function profileGate(input: GateInput, machine: ProfileMachine, store: Pr
   const profile = runtimeProfile(input.runtime)!;
   const state = header && header.runtime === input.runtime ? headerProfileState(header) : { state: "invalid" as const };
   const authorized = state.state === "valid" && state.profile.id === profile ||
-    !!header && !!store && input.runtime === "dsh" && store.exceptionHolds(input.thread, header);
+    !!header && !!store && can(input.runtime, "legacyProfileException") && store.exceptionHolds(input.thread, header);
   if (!authorized) return new ProfileRefusal(UNAUTHORIZED);
   if (!IMPLEMENTED_PROFILES.includes(profile) || !machine.enabled(profile)) return new ProfileRefusal(DISABLED);
   const build = checks.build?.();
