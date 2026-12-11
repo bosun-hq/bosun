@@ -44,7 +44,7 @@ const fresh = (name: string) => {
   return directory;
 };
 const save = (name: string, value: unknown) =>
-  matchRecording(join(RECORDINGS, `${name}.json`), scrub(value, { [ROOT]: "<root>", [tmpdir()]: "<tmp>", [process.execPath]: "<bun>" }));
+  matchRecording(join(RECORDINGS, `${name}.json`), scrub(value, { [ROOT]: "<root>", [process.execPath]: "<bun>" }));
 
 /** The inherited environment: kept, scrubbed and wrapper variables of every runtime. */
 const inherited = (home: string, path: string): Record<string, string> => ({

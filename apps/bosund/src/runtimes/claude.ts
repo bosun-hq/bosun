@@ -29,7 +29,7 @@ export const CLAUDE = {
   },
   version: "parsed",
   async login(ctx): Promise<LoginInfo> {
-    // Read-only: Bosun never runs `claude auth status` or any other login command (T3 Code / Orca, #126).
+    // Read-only: Bosun never runs `claude auth status` or any other login command (#126).
     // Claude Code records its claude.ai sign-in as `oauthAccount` in its global config; only presence is read.
     // Exactly one home is read, the one the launch uses: another home's account says nothing about this launch.
     const launch = claudeLaunchEnv(ctx.env, ctx.claudeLaunchPolicy);
