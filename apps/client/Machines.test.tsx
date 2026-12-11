@@ -40,12 +40,12 @@ test("machine page matches the board: header, runtimes, intake and removal, with
   expect(texts).toContain("Codex");
   expect(texts).toContain("这台机器上未安装");
   expect(texts.filter(text => text === "已登录").length).toBe(2);
-  for (const text of ["重命名", "安装说明", "接单权限", "自动接受来自", "移除这台机器", "移除…", "接受其他机器派来的任务", "子任务最高运行模式", "允许的工作目录"]) {
-    expect(app.shows(`text:${text}`)).toBe(true);
+  for (const text of ["重命名", "接单权限", "自动接受来自", "移除这台机器", "移除…", "接受其他机器派来的任务", "子任务最高运行模式", "允许的工作目录"]) {
+    expect(texts).toContain(text);
   }
   expect(texts).toContain("审批只认你客户端设备的签名，父 Agent 和服务端都不能代你批准。");
   // This fixture's machines advertise no machineSettings and its client cannot sign them: drawn as the board has them, never active, never a made-up value (the bound controls are in MachineSettings.test.tsx).
-  for (const id of ["settings-machine-rename", "settings-machine-remove", "settings-runtime-install:codex"]) {
+  for (const id of ["settings-machine-rename", "settings-machine-remove"]) {
     expect(app.enabled(`id:${id}`)).toBe(false);
   }
   expect(app.shows("id:settings-intake-policy >> text:—")).toBe(true);

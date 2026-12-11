@@ -172,7 +172,8 @@ test("a failed send keeps the row, marks it failed, ends the indicator and gives
   try {
     const { store, source } = f;
     let failure: unknown;
-    void store.submit("这条会失败").catch((error) => { failure = error; });
+    store.draft.set("这条会失败");
+    void store.submit(store.draft()).catch((error) => { failure = error; });
     expect(f.mentions("这条会失败")).toHaveLength(1);
     expect(store.working()).toBe(true);
     source.sends[0]!.reject(new Error("relay refused"));

@@ -22,8 +22,11 @@ class PreviewFixture extends FakeDataSource {
   }
 }
 
-mount(() => (
-  <View class="flex-1 flex-row">
-    <FilePanel store={createStore(new PreviewFixture())} thread="fixture" />
-  </View>
-));
+mount(() => {
+  const source = new PreviewFixture();
+  source.setConnection("connected");
+  const store = createStore(source);
+  return <View class="flex-1 flex-row">
+    <FilePanel store={store} thread="fixture" />
+  </View>;
+});

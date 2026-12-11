@@ -50,7 +50,8 @@ for (const scenario of scenarios) {
     await capture(app, "05-confirm", scenario);
     await app.type("id:recovery-group-6", "WC");
     await app.press("id:enrollment-confirm-secret");
-    await app.waitFor("id:timeline");
+    await app.waitFor("id:new-thread-view");
+    expect(app.shows("id:sign-in-dialog")).toBe(false);
     expect(app.shows("id:onboarding-ready")).toBe(false);
   });
 }

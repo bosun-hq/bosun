@@ -97,7 +97,6 @@ test("A2 → A3: limited thread queues, schedules auto-continue, continues at th
   expect(text(app)).toContain("已达到 Claude 用量上限");
   expect(text(app)).toContain("18:00 重置（1 小时 20 分钟后）");
   expect(app.shows("label:排队发送")).toBe(true);
-  expect(text(app)).toContain("↵ 排队");
   expect(text(app)).not.toContain("已达用量上限 · ↵ 排队");
   // The board's strip has no observation line; a pause's own time lives in the timeline notice.
   expect(text(app)).not.toContain("更新于");

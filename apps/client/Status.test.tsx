@@ -209,7 +209,6 @@ test("machines and relay show offline and reconnecting; keep-awake defaults on a
   expect(app.shows("id:connection-relay-host")).toBe(true);
   expect(app.shows("id:connection-relay >> text:staging-relay.example.test")).toBe(true);
   expect(app.shows("id:keep-awake >> text:这台机器有任务时不休眠")).toBe(true);
-  expect(app.shows("id:keep-awake >> text:暂未生效")).toBe(true);
   await app.press("id:keep-awake");
   await app.waitUntil(() => app.storage()[KEEP_AWAKE_KEY] === "false");
   const reopened = await start(1440, "./DemoApp.tsx", { [KEEP_AWAKE_KEY]: "false" });

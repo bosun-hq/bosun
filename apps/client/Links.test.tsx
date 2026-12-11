@@ -10,8 +10,8 @@ import { externalLinkUrl, openMessageLink } from "./src/ui/links";
 import { FakeDataSource } from "./testing/fixtures/fake";
 import { LINKS } from "./testing/LinksApp";
 
-test("the app is granted exactly the schemes the handler may pass on (without it every link press is refused by the platform)", () => {
-  expect(manifest.capabilities.openUrl).toEqual({ schemes: ["http", "https", "mailto"] });
+test("the manifest grants the schemes used by message links and remote editor launchers", () => {
+  expect(manifest.capabilities.openUrl).toEqual({ schemes: ["http", "https", "mailto", "vscode", "cursor", "zed", "jetbrains-gateway"] });
 });
 
 // label -> what the system gets (undefined: nothing).

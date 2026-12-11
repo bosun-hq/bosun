@@ -10,7 +10,7 @@ gated on verified enrollment. With a configured relay that supports email OTP, t
 can enroll a first device. The explicit `DemoApp.tsx` entry runs
 scripted demo data. `CachedApp.tsx` opens the local development cache. `LiveApp.tsx` is the separate relay development entry.
 
-Screenshots are not committed. The `screenshots/` directory is git-ignored; the `*Screenshots.test.tsx` and `*Shots.test.tsx` tests below write their PNGs there on a real window (`--target macos`) and only smoke-test headless.
+Screenshots are not committed. The `screenshots/` directory is git-ignored; the `*Screenshots.test.tsx` and `*Shots.test.tsx` tests below write their PNGs there on a real window (`--target macos`). Most also smoke-test headless. The onboarding and artifact publishing captures require AppKit, and the desktop artifact reply test uses a real WebView.
 
 NSH 0.6.1 sends the debug bundle in one WebSocket frame, so desktop development needs the wrapper to raise the host's 16 MiB frame limit. Packaged apps are unaffected.
 
@@ -25,7 +25,10 @@ nsh test RecoveryExports.test.tsx # headless save/print cancellation and failure
 nsh test LoginMethods.test.tsx    # 设置 / 账号与设备 / 登录方式 on the scripted port: probe (unsupported / origin refused), verification, change email, passkeys, the recovery code and its staged rotation
 nsh test LoginMethodsPhone.test.tsx # the same page in its phone presentation (bottom sheets, 44pt pills) on a desktop target; the iPhone shell around it is MobileSettings.test.tsx (needs an iOS target)
 nsh test LoginMethodsHost.test.tsx # the real EnrollmentDesktop building the page from the account details over a scripted transport (the real service runs under bun: tests/integration/client-login-methods-wiring.test.ts)
-nsh test OnboardingScreenshots.test.tsx --target macos # six mandatory AppKit captures; not a headless test
+nsh test OnboardingScreenshots.test.tsx --target macos # mandatory AppKit captures
+mkdir -p screenshots/artifact-publish screenshots/artifacts
+../../scripts/nsh-dev-frame-limit.sh nsh test ArtifactPublishScreenshots.test.tsx --target macos
+../../scripts/nsh-dev-frame-limit.sh nsh test ArtifactsScreenshots.test.tsx --target macos
 nsh test Store.test.ts         # store-level routing, drafts, secret handling
 nsh test ImportedHistory.test.tsx # imported T3, Claude Code and Codex threads: project-group marks, read-only bar, continue only when possible, no import entry outside Settings
 nsh test T3Import.test.ts       # imported header validation (T3, Claude Code, Codex), resume binding and marks (no UI)

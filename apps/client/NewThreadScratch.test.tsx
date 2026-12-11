@@ -3,6 +3,7 @@
 //   nsh test NewThreadScratch.test.tsx
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { fixtureProjectRoute } from "./testing/project-route";
 
 const start = async (params: Record<string, string> = {}, width = 1440): Promise<App> => {
   const app = await open("./testing/NewThreadScratchApp.tsx", { platform: "macos", width, height: 900, clock: {}, host: { params } });
@@ -31,7 +32,7 @@ test("an advertising machine offers 无项目 and the first send is a project-le
   await app.press("id:start-project-thread");
   await app.waitFor("id:new-thread-view", { state: "gone" });
   await app.waitFor("text:scratch task");
-  await app.waitFor('text:{"machineId":"mini","projectId":null,"runtime":"claude","model":"claude-opus-5-5","effort":"medium","text":"scratch task"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", projectId: null, runtime: "claude", model: "claude-opus-5-5", effort: "medium", text: "scratch task" });
   // The local first-message row (this fixture never resolves the creation) is named 临时目录, never a path or an id; the
   // names of a loaded thread are covered below from a real header.
   expect(app.shows("id:topbar >> text:临时目录")).toBe(true);
@@ -59,7 +60,7 @@ for (const shortcut of ["enter", "mod+enter", "command_enter"] as const) {
       await app.keyboard.press("mod+enter");
     }
     await app.waitFor("id:new-thread-view", { state: "gone" });
-    await app.waitFor('text:{"machineId":"mini","runtime":"claude","projectId":null,"model":"claude-opus-5-5","effort":"medium","text":"scratch task"}');
+    expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", runtime: "claude", projectId: null, model: "claude-opus-5-5", effort: "medium", text: "scratch task" });
   });
 }
 

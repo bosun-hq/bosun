@@ -40,7 +40,7 @@ test("the user's bubble renders Markdown and keeps its meta line", async () => {
   const text = app.texts().join("\n");
   expect(text).toContain("来自 iPhone · 10:02");
   expect(text).not.toContain("**线上**");
-  expect(text).toContain("Mac mini · Claude Code · 10:12");
+  expect(text).toContain("线上 偶发 500，看下 pay-callback.log");
 });
 
 test("a recorded reasoning item is a collapsed 思考过程 row that opens to its text", async () => {

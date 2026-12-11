@@ -2,6 +2,7 @@
 // from the palette without a terminal, and the first send opening the thread page.
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import { fixtureProjectRoute } from "./testing/project-route";
 
 const start = async (): Promise<App> => {
   const app = await open("./testing/NewThreadFirstRunApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
@@ -48,7 +49,7 @@ test("a discovered project is added from the palette and the first send opens it
   await app.waitFor("id:new-thread-view", { state: "gone" });
   await app.waitFor("text:first task");
   expect(app.shows("id:queued-note")).toBe(false);
-  await app.waitFor('text:{"machineId":"mini","projectId":"prj_fish","runtime":"claude","model":"claude-opus-5-5","effort":"medium","text":"first task"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", projectId: "prj_fish", runtime: "claude", model: "claude-opus-5-5", effort: "medium", text: "first task" });
 });
 
 test("the empty palette says nothing until the inventory is read, and a failed read is not 'no projects'", async () => {

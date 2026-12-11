@@ -42,7 +42,7 @@ test("picked files become uploading attachments; one too large or unreadable is 
   expect(list.map((a) => [a.id, a.kind, a.status])).toEqual([
     ["pa-7-0", "file", "uploading"], ["pa-7-1", "file", "failed"], ["pa-7-2", "image", "failed"], ["pa-7-3", "file", "failed"],
   ]);
-  expect(list[1]!.error).toBe("附件太大或无法读取");
+  expect(list[1]!.error).toBe("文件太大（文件上限 50 MB）");
 });
 
 test("a denied picker is told from any other failure", () => {

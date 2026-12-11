@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { fixtureProjectRoute } from "./testing/project-route";
 
 test("model-to-project handoff with a held click while the popover closes", async () => {
   const app = await open("./testing/LiveProjectPickerApp.tsx", { platform: "macos", width: 1440, height: 900 });
@@ -23,7 +24,7 @@ test("a held Send click still submits while the model popover closes", async () 
   expect(app.enabled("id:start-project-thread")).toBe(true);
   await app.drag("id:start-project-thread", { x: 0, y: 0 });
   expect(app.shows("id:model-picker")).toBe(false);
-  await app.waitFor('text:{"machineId":"mini","projectId":"prj_mini","runtime":"codex","model":"gpt-6.2-sol","effort":"medium","fast":false,"text":"held send fixture"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", projectId: "prj_mini", runtime: "codex", model: "gpt-6.2-sol", effort: "medium", fast: false, text: "held send fixture" });
   expect(app.shows("id:new-thread-view")).toBe(false);
 });
 
@@ -46,7 +47,7 @@ test("desktop uses live choices and submits the selected machine's project id an
   await app.press("id:model-option:gpt-6.2-sol");
   await app.type("id:new-thread-input", "desktop task");
   await app.press("id:start-project-thread");
-  await app.waitFor('text:{"machineId":"mini","projectId":"prj_mini_alt","runtime":"codex","model":"gpt-6.2-sol","effort":"medium","fast":false,"text":"desktop task"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", projectId: "prj_mini_alt", runtime: "codex", model: "gpt-6.2-sol", effort: "medium", fast: false, text: "desktop task" });
   // The thread page opens at once with the message; nothing about the send stays on the new-thread page.
   expect(app.shows("id:new-thread-view")).toBe(false);
   expect(app.shows("id:project-task:1")).toBe(false);
@@ -71,7 +72,7 @@ test("mobile sheet filters projects and selects an offline machine without losin
   expect(app.shows("id:queued-note")).toBe(true);
   await app.type("id:new-thread-input", "offline task");
   await app.press("id:start-project-thread");
-  await app.waitFor('text:{"machineId":"book","projectId":"prj_book","runtime":"codex","model":"gpt-6.2-sol","effort":"medium","fast":false,"text":"offline task"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "book", projectId: "prj_book", runtime: "codex", model: "gpt-6.2-sol", effort: "medium", fast: false, text: "offline task" });
   // The offline machine's task is pending on its thread page, with no queue notice left behind.
   await app.waitFor("id:new-thread-view", { state: "gone" });
   await app.waitFor("text:offline task");
@@ -93,5 +94,5 @@ test("the reasoning effort selected in the new-thread picker is submitted with t
   await app.press("id:model-effort:low");
   await app.type("id:new-thread-input", "low effort task");
   await app.press("id:start-project-thread");
-  await app.waitFor('text:{"machineId":"mini","projectId":"prj_mini","runtime":"codex","model":"gpt-6.2-sol","effort":"low","fast":false,"text":"low effort task"}');
+  expect(await fixtureProjectRoute(app)).toEqual({ machineId: "mini", projectId: "prj_mini", runtime: "codex", model: "gpt-6.2-sol", effort: "low", fast: false, text: "low effort task" });
 });
