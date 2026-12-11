@@ -1236,14 +1236,15 @@ export class Bosund {
     this.refreshRetryCards();
   }
 
-  /** A retry action pins a target's default model, so its cards follow a change in what that target publishes. */
+  /** A retry action pins a target's default model, and a worktree one needs its flags: cards follow a change in either. */
   private refreshRetryCards(): void {
     if (!this.taskTools || this.stopping) return;
     try {
       const seen = new Set<string>();
       for (const target of this.targets()) {
         seen.add(target.device);
-        const defaults = JSON.stringify(target.defaultModels ?? {});
+        const defaults = JSON.stringify({ defaultModels: target.defaultModels ?? {},
+          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact });
         if (this.retryDefaults.get(target.device) === defaults) continue;
         this.retryDefaults.set(target.device, defaults);
         this.subtasks.refreshRetryCards(target.device);

@@ -16,8 +16,8 @@ import { allows, DEFAULT_TASK_POLICY, parsePolicyRule, type PolicyContext } from
 import { computeQuestionBind, sameBind } from "../adapters/bind.ts";
 import type { BosunMode, CommandResult, UserInput } from "../adapters/types.ts";
 import { taskResultDepth, validateTaskResult } from "./result-schema.ts";
-import { admitTarget, modeAtMost, modelPublished, resolveAction, RETRYABLE_STATES, RetryInvariantError, rowAction, strictestMode,
-  type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
+import { admitTarget, exactStartTarget, modeAtMost, modelPublished, resolveAction, RETRYABLE_STATES, RetryInvariantError, rowAction,
+  strictestMode, type SealedSpawn, type UserRetryHost } from "./user-retry.ts";
 import {
   type ActiveState,
   type AttemptId,
@@ -1451,6 +1451,7 @@ export class Subtasks {
       ...input, model: action.model, mode, task: old.task, attempt, parentThread: old.parentThread, parentRun: old.parentRun,
       target: old.target, text: old.sentText!, refs: [], attachments: [], childKey, notAfter: this.now() + MAX_AGE,
       orchestrationVersion: 1, ...(action.v === 2 && { profile: action.profile }),
+      ...(action.workspace === "worktree" && { exactStart: true }),
     }));
     try {
       requireSpawn(spawn);
@@ -1618,6 +1619,7 @@ export class Subtasks {
     const action = partial && resolveAction(partial, host.targets());
     const mode = normalizePermissionMode(live.effectiveMode ?? plan.input.mode);
     if (!action || !mode) return;
+    if (action.workspace === "worktree" && !exactStartTarget(host.targets().find(target => target.device === action.target))) return;
     return { used, limit: TASK_USER_RETRY_LIMIT, mode, action };
   }
 
@@ -1626,7 +1628,8 @@ export class Subtasks {
     this.journal.atomic(() => {
       for (const row of this.journal.parents()) {
         if (row.current && row.target === device && row.orchestrationVersion === 1 && row.delegation &&
-            row.delegation.input.model === undefined && attemptEnded(row) && RETRYABLE_STATES.has(row.state)) {
+            (row.delegation.input.model === undefined || row.delegation.input.workspace === "worktree") &&
+            attemptEnded(row) && RETRYABLE_STATES.has(row.state)) {
           this.journal.emit({ kind: "card", card: row });
         }
       }

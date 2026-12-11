@@ -5629,18 +5629,17 @@ the single `default: true` model the target publishes for that runtime in
 a structured catalog of the inventory the parent writer accepted
 (`modelSource: "default"`); a remote target's inventory is the
 authenticated discovery the writer accepted under the active account key,
-and the writer's own target uses its current inventory. In this version
-`workspace` is `"shared"` and `base` is `null`; `returns` is
+and the writer's own target uses its current inventory. `workspace` and `base` are the values the ended attempt was sent: `"shared"` with `base: null`, or `"worktree"` with `base` the full lowercase object ID it was sent, unchanged; `returns` is
 `commandDigest` of the result schema or `null`; `text` is `commandDigest`
 of the exact text sent to the ended attempt; `attachments`, `refs`,
-`dependencies` and `peers` are `[]` and `includeResults` is `false`. A
-writer forms `R` only for an attempt that was sent its text unchanged, in
-an absent or `shared` workspace, with none of those inputs. Declined,
+`dependencies` and `peers` are `[]` and `includeResults` is `false`. A writer forms `R` only for an attempt that was sent its text unchanged and none of those inputs, and only in one of two workspaces: absent or `shared` with no `base`; or `worktree` with `base` a full lowercase object ID, to a target that advertises both `worktreeWorkspace: true` and `worktreeBaseExact: true` (§11.5) in the inventory the writer accepted. A worktree attempt sent an omitted, symbolic, abbreviated or uppercase `base` has no `R`. Declined,
 done and never-sent attempts have no `R`. The writer publishes `R` on the
 task card, recomputes it when applying the command, and rejects with
 the ordered reasons in §5.5. An ineligible attempt shape or digest
 mismatch returns `bind_mismatch`. An unresolved default returns
-`runtime_unavailable`. A changed digest triggers a card refresh.
+`runtime_unavailable`. A changed digest triggers a card refresh. A refusal spends no retry, changes no attempt state and touches no workspace resource. A digest mismatch may re-emit the card, and the refusal is saved as the command's disposition, so the same command id returns it again.
+
+The `v` and `orchestrationVersion` of `R` are the version of the action, not of the spawn it leads to. A worktree retry is sent as spawn version 3 under either action version.
 
 For an ended attempt whose runtime runs only under a profile (§5.3), a
 writer that implements profile subtasks forms `R` version 2 instead: the
@@ -5651,16 +5650,10 @@ and a version-2 `R` names the exact runtime and profile pair. Such an
 attempt has no version-1 `R`, so a command signed over a version-1
 digest for it returns `bind_mismatch` before a retry is spent or a
 result superseded. The signed command is the source consent for the
-attempt it creates (§8.4); nothing is raised in the parent thread. The
-new attempt is sent as `orchestrationVersion: 2` with the profile and
-mode `approval_required`: a `read_only` parent rejects with `read_only`,
-any other `read_only` input with `unsupported_target`, and a target that
-does not advertise `taskProfileChildren` and the profile with
-`unsupported_target`. A reader that cannot parse version 2 ignores
+attempt it creates (§8.4); nothing is raised in the parent thread. The new attempt carries the profile and mode `approval_required`. With `workspace: "shared"` it is sent as `orchestrationVersion: 2`; with `workspace: "worktree"` it is sent as `orchestrationVersion: 3` (§8.4.1). Both follow the same profile and mode checks: a `read_only` parent rejects with `read_only`, any other `read_only` input with `unsupported_target`, and a target that does not advertise `taskProfileChildren` and the profile with `unsupported_target`. A worktree retry also needs the target capabilities of §11.5. A reader that cannot parse version 2 ignores
 `retry` and keeps the card, so it offers no retry.
 
-The approval covers the exact spawn fields: the new attempt is sent the
-same text, target, project id, runtime and schema, and the model in `R`,
+The approval covers the exact spawn fields: the new attempt is sent the same text, target, project id, runtime, workspace, base and schema, and the model in `R`,
 sent explicitly. A resolved default must still be in the target's
 published catalog; a sent model follows the ordinary spawn rule, where an
 empty catalog accepts an explicit id. A model that fails this check is
@@ -5671,12 +5664,20 @@ reroutes) and rebuilds its native context (task guidance, developer
 instructions, tool negotiation) for every attempt; neither the resolved
 model nor the native prompt is part of the approval. The project is
 identified by its id; the target uses whatever directory it has
-registered under that id. Attempt id, child key, child thread, `notAfter`
+registered under that id. For a worktree the new attempt is sent as `orchestrationVersion: 3` (§8.4.1). The target provisions a new worktree for it and records the start handoff only after the successive observations of the final check in §8.4.1 succeed, among them that `HEAD` is the commit `base` names (§5.11). Otherwise the attempt does not start. The observations do not freeze the worktree: a change that another process makes during or after them can go unnoticed, so the runtime may see content other than that commit's. The exact-start requirement belongs to this signed action alone. A writer never carries it into saved delegation input, an agent reassignment or a failed-start successor. The ended attempt's worktree is not reused, reset or removed by the retry. It keeps its own cleanup state, and its changes are not carried into the new worktree. The base ref and pull-request target derived for the new worktree are integration metadata outside the approval. Attempt id, child key, child thread, `notAfter`
 (7 days) and delivery bookkeeping are fresh. The mode is the strictest of
 the signed `mode`, the ended attempt's mode, the parent thread's current
 mode and the target cap; a parent in `read_only` rejects with `read_only`.
 Target admission (§8.6) and native approvals still apply and may refuse
 or narrow, never substitute.
+
+A target at or above the rollback floor of §11.5 that does not accept version 3 never starts the attempt. Its answer to a **first admission** depends on the mode. A first admission is a spawn whose command and attempt the target has not recorded, for which it holds no cancellation, and whose `notAfter` has not passed. In `read_only` or `approval_required` the target answers with an acknowledged `not_started` (`invalid_schema`), which the parent records as acknowledged. In `auto_edit` or `full_access` it answers with a signed `command_result` whose outcome is `rejected` and reason `invalid`.
+
+Other deliveries whose command the target has not recorded answer differently. In `read_only` or `approval_required`, a spawn whose `notAfter` has passed gets an acknowledged `not_started` (`expired`); an attempt the target holds a cancellation for gets a `cancelled` acknowledgement and `rejected` (`cancelled`); and an attempt the target already stores gets its saved outcome, or `rejected` with `thread_exists` or `stale_task` when the spawn differs. In `auto_edit` or `full_access` each of these is `rejected` (`invalid`) instead, and a stored attempt is left as it is.
+
+A target that has already recorded the command answers from that record, in every mode and without checking the spawn again: it creates no new task acknowledgement and launches nothing. It sends the saved command result again only if that result is not already queued for delivery; otherwise the redelivery receives only the transport acknowledgement.
+
+The parent records a `rejected` (`invalid`) result as `not_started` with `unsupported_target` only if all of the following hold, checking the last two on the attempt in the same transaction as that change. The result is authenticated as sent by the attempt's target. Its ID is the derived result ID for the spawn's command ID. Its `replyTo` is the command ID of the current attempt's sealed version-3 spawn. The attempt is `requested` or `not_delivered` when the result is applied. Any other result changes nothing. This is a compatibility rule: it does not establish which release the target runs, and `invalid` also covers a malformed spawn. A target that does not answer has not refused. The attempt stays `requested`, or `not_delivered` while the target is offline, and the user can cancel it.
 
 In one transaction with the §5.5 disposition the writer rechecks every
 condition, including the sealed spawn and its outbox entry under the new
@@ -5699,7 +5700,7 @@ without being sent with reason `expired` when its `notAfter` passes (also
 while waiting), `read_only` when the parent thread's mode is `read_only`,
 `child_spawn_denied`, `unknown_target` when the target is absent, revoked
 or inactive, `policy_rejected`, `unsupported_target` when the target no
-longer advertises `taskOrchestrationV1`, or for a profile attempt
+longer advertises `taskOrchestrationV1`, for a worktree `worktreeWorkspace` and `worktreeBaseExact`, or for a profile attempt
 `taskProfileChildren` and the profile, or when a narrower mode would
 drop a profile attempt below `approval_required`, `unknown_project`,
 `runtime_unavailable` when the runtime or the model in `R` is no longer
@@ -5720,7 +5721,7 @@ while its operator has disabled a profile at startup (§11.5). It lowers
 it when no such state remains: the attempt is sent, settles or begins
 its handoff, or a start with the profile enabled. Each change is
 committed in the same transaction as the state change. A writer whose
-newest version is below 8 refuses to open that state. When a writer
+newest version is below 8 refuses to open that state. While a user retry with an exact start is queued or blocked and not yet sealed, and while a target attempt from a version-3 spawn awaits policy, is requested, or is accepted and its start handoff is not recorded, the writer holds the local fence `retry_exact_base` (see "Local state version and named fences" below). Let queued worktree retries dispatch and let accepted ones start, or cancel them, before a downgrade. A downgraded parent relies on the target to send no `startFailure` for such an attempt. A target that does not conform and sends it can make the older parent schedule an ordinary retry, without the exact-start requirement, on that same target. When a writer
 first enforces profiles, it settles child state written before, once and
 in one transaction: a queued or blocked version-1 user retry of DSH ends
 `not_started` with `unsupported_target` without being sent (the spent
@@ -6740,7 +6741,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   `not_started` and `invalid_schema` (§8.8). A target below that floor
   ignores `orchestrationVersion` and could run DSH from a version-2 spawn
   without any profile check, so it is not a supported rollback target
-  while a version-2 spawn can still reach it. The local state version
+  while a version-2 spawn can still reach it. The same floor applies to version 3. A release at or above it that does not accept version 3 refuses a version-3 spawn (§8.8). A release below it could start the attempt without the exact-start check, so it is not a supported rollback target while a version-3 spawn can still reach it. A cached advertisement can outlive a rollback, so a writer cannot detect this. The floor covers a profiled version-3 spawn too: below it a target could also run it without the profile. The local state version
   (§8.8) fences state on one machine only. A permanent local fence (§8.8)
   is a further rollback floor for a machine that holds it.
 - **Already sealed version-1 entries.** A version-1 DSH spawn that an
@@ -6780,6 +6781,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   Older readers that do not recognize a new open error may time out
   waiting for that reply under §5.8.
 - Machines that support isolated workspaces publish `worktreeWorkspace: true` and their `workspaceCleanup: { after, bytes }` in encrypted inventory (§5.11). Only literal boolean `true` advertises support.
+- Machines that accept `orchestrationVersion: 3` (§8.4.1) publish `worktreeBaseExact: true` in encrypted discovery, only together with `worktreeWorkspace: true`. Only literal boolean `true` advertises support. A writer offers and sends a worktree user retry only to a target advertising both. The flag is not enforcement: a version-3 spawn is refused by a target that does not accept it (§8.8).
 - Readers check that `author` is an active device, `key` is committed in the list (`unknown_key`) and the held key matches it, `sig`, decryption, and that `seq` is above the last one they accepted from that device (`rollback`).
 - **Relay.** Before storing it checks `author` = the socket's device, an active device of the stored list, a committed `key` and `sig`; only then may `seq` replace the stored one (it must be higher, else `stale`). Answers `{ "t": "disc_stored", account, author, seq }`. `{ "v": 0, "t": "discs", "account", "after"? }` (`after` = last author seen) returns one page of stored records, then `{ "t": "discs_end", account, count, next, more }`, paged like `devs`. Records are updated in place, so the socket is subscribed to the account **from the first page on** (in the same step as the page, so no update falls between) and receives updates to authors already paged live; readers keep the highest `seq` per author.
 - Reachability per peer: relay presence (§9) plus the last verified inbound message and the last confirmed outbound delivery.
