@@ -75,7 +75,8 @@ export interface AdapterSink {
   /** A native child verified by the parent adapter and the provider's thread metadata. */
   nativeChild?(binding: NativeChildBinding): NativeChildSink | undefined;
   /** Persist one item version. Called synchronously and in order; bosund assigns seq and seals it. */
-  record(body: RecordBody): void;
+  /** `nativeEnd` marks a terminal `run` record that reports the runtime's own end of the turn (`RunOutcome.native`). */
+  record(body: RecordBody, nativeEnd?: true): void;
   /** A publication can be refused by the writer if its complete signed approval does not fit. */
   approvalWaiting?(item: string, bind: string): boolean;
   /** Forward one ephemeral frame to online subscribers. Never persisted. */
@@ -151,6 +152,7 @@ export interface StartRunInput {
   /** A local transcript excerpt for recovery after a definitively missing ordinary session. */
   recoveredContext?: string;
   requireNativeReceipt?: boolean;
+  submission?: TurnSubmission;
   delivery: Extract<Delivery, "new" | "queue">;
   message: UserInput;
   /**
@@ -159,6 +161,51 @@ export interface StartRunInput {
    * `batchInput`.
    */
   batch?: readonly UserInput[];
+}
+
+/**
+ * The stop proof of a cancelled subtask attempt (protocol §5.7). A start that carries it names the process that
+ * receives the turn before the turn's first byte is written, and answers with a `TurnDelivery`.
+ */
+export interface TurnSubmission {
+  /**
+   * Record the receiving process. Synchronous and durable. `false`: write nothing. Refused once the start call has
+   * returned, so a turn can never be written to a process the daemon did not record.
+   */
+  receiving(proc: { pid: number }): boolean;
+}
+
+/**
+ * What became of the turn of a start that carries `submission`. `accepted`: a receipt for this turn exists, whatever
+ * happens later. `refused`: proven never to have run (nothing was written, or the runtime rejected it before
+ * execution). `unknown`: everything else.
+ */
+export type TurnDelivery = "accepted" | "refused" | "unknown";
+
+/** What a start observed about its turn: handed to the transport, receipted, or rejected by the runtime. */
+export interface DeliveryEvidence { written: boolean; receipt: boolean; rejected: boolean }
+
+export function turnDelivery(evidence: DeliveryEvidence): TurnDelivery {
+  return evidence.receipt ? "accepted" : !evidence.written || evidence.rejected ? "refused" : "unknown";
+}
+
+/** Run one start, and answer a start that carries `submission` with its delivery. */
+export async function withDelivery(input: StartRunInput,
+  start: (evidence?: DeliveryEvidence) => Promise<StartRunResult>): Promise<StartRunResult> {
+  if (!input.submission) return start();
+  const evidence: DeliveryEvidence = { written: false, receipt: false, rejected: false };
+  const result = await start(evidence);
+  return { ...result, delivery: turnDelivery(evidence) };
+}
+
+/**
+ * The final transport gate, run in the block that writes the turn: bind the receiving process, then recheck that the
+ * dispatch is still allowed. Undefined when the turn may be written.
+ */
+export function transportGate(input: Pick<StartRunInput, "submission" | "canDispatch">, pid: number | undefined):
+  "closed" | "unavailable" | undefined {
+  if (input.submission && !(pid !== undefined && input.submission.receiving({ pid }))) return "closed";
+  return dispatchRefusal(input.canDispatch);
 }
 
 export interface SteerInput {
@@ -253,6 +300,11 @@ export interface RunOutcome {
   run: string;
   status: "completed" | "failed" | "interrupted" | "cancelled";
   failure?: Failure;
+  /**
+   * The runtime itself reported this exact turn terminal. Absent when the adapter ended the run on its own: a lost
+   * transport, a timeout, a forced stop.
+   */
+  native?: boolean;
 }
 
 /**
@@ -262,8 +314,8 @@ export interface RunOutcome {
 export type SessionFailure = "resume_failed" | "session_size" | "model_changed";
 
 export type StartRunResult =
-  | { ok: true; done: Promise<RunOutcome> }
-  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true };
+  | { ok: true; done: Promise<RunOutcome>; delivery?: TurnDelivery }
+  | { ok: false; code: CommandErrorCode; message?: string; failure?: Failure; sessionFailure?: SessionFailure; ambiguousResumeRejection?: true; delivery?: TurnDelivery };
 
 export interface RuntimeRoute {
   provider: string;

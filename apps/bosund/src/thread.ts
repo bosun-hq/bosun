@@ -793,10 +793,11 @@ export class ThreadRuntime {
         runtimeGen: defaultNewId("gen"),
         sink: {
           ...this.sink,
-          record: body => {
+          record: (body, nativeEnd) => {
             if (this.runtimeEpoch !== epoch) return;
             const pending = PENDING_KINDS.some(kind => kind === body.kind);
-            this.sink.record(epoch && pending ? { ...body, data: { ...body.data, runtimeEpoch: epoch } } : body);
+            this.sink.record(epoch && pending ? { ...body, data: { ...body.data, runtimeEpoch: epoch } } : body,
+              ...(nativeEnd ? [nativeEnd] as const : []));
           },
           frame: frame => { if (this.runtimeEpoch === epoch) this.sink.frame(frame); },
           nativeMessageAccepted: (run, item) => {

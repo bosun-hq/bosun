@@ -8,9 +8,9 @@
 import { lstatSync } from "node:fs";
 import { nearContextLimit } from "../session-failure.ts";
 import {
-  attachmentPaths, cancelPreviousPending, defaultNewId, dispatchRefusal, NativeSessionMissing,
+  attachmentPaths, cancelPreviousPending, defaultNewId, NativeSessionMissing,
   type AdapterConfig, type ApprovalChoice, type CommandResult, type Failure, type InterruptInput, type RecordBody,
-  type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedApproval,
+  type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedApproval, transportGate, withDelivery, type DeliveryEvidence,
 } from "../types.ts";
 import { approvalCommand, approvalPath } from "../approval-display.ts";
 import { CLIENT_NOTIFICATIONS, CLIENT_REQUESTS, MESSAGE_CONTENT, logName, tier } from "../acp/acp.ts";
@@ -144,6 +144,7 @@ interface Run {
   halt?: { reason: Halt; failure?: Failure };
   safeStop?: ReturnType<typeof setTimeout>;
   traced: Set<string>;
+  evidence?: DeliveryEvidence;
 }
 
 class ManagedAcpAdapter implements RuntimeAdapter {
@@ -409,7 +410,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
 
   private now() { return (this.config.now ?? Date.now)(); }
   private id(prefix: string) { return (this.config.newId ?? defaultNewId)(prefix); }
-  private emit(record: RecordBody) { this.config.sink.record(record); }
+  private emit(record: RecordBody, nativeEnd?: true) { this.config.sink.record(record, ...(nativeEnd ? [nativeEnd] as const : [])); }
 
   /** Why no permission may be granted now: rules, a stop, or a quarantine. */
   private grantRefusal(): Failure | undefined {
@@ -436,7 +437,11 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     if (profile) return { ok: false, code: "runtime_error", failure: profile };
   }
 
-  async startRun(input: StartRunInput): Promise<StartRunResult> {
+  startRun(input: StartRunInput): Promise<StartRunResult> {
+    return withDelivery(input, evidence => this.dispatchRun(input, evidence));
+  }
+
+  private async dispatchRun(input: StartRunInput, evidence?: DeliveryEvidence): Promise<StartRunResult> {
     const refused = this.startRefusal(input);
     if (refused) return refused;
     const { message } = input;
@@ -458,12 +463,14 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     }
     const again = this.startRefusal(input);
     if (again) return again;
-    const dispatch = dispatchRefusal(input.canDispatch);
+    // The final gate: only synchronous code lies between it and the request's write.
+    const dispatch = transportGate(input, this.peer.pid);
     if (dispatch) return { ok: false, code: dispatch };
     const ack = Promise.withResolvers<boolean>();
     const run: Run = {
       id: input.run, trigger: input.trigger, interrupted: false, accepted: ack.resolve, input,
       tools: new Map(), rows: new Map(), refused: new Set(), traced: new Set(),
+      ...(evidence && { evidence }),
     };
     this.run = run;
     let written = false;
@@ -471,6 +478,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     // in the same read are dispatched before the promise settles.
     const result = this.peer.request("session/prompt", { sessionId: this.session, prompt }, () => { written = true; },
       response => { if (response.error === undefined) this.tripwire.windowResult(); });
+    if (evidence) evidence.written = written;
     if (!written) {
       // Nothing reached the runtime: the message stays queued.
       void result.catch(() => {});
@@ -497,6 +505,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     const accepted = run.accepted;
     if (!accepted) return;
     delete run.accepted;
+    if (run.evidence) run.evidence.receipt = true;
     const { message, delivery } = run.input;
     this.emit(this.record(run, "user_message", "completed", {
       text: message.text, from: message.from, origin: message.origin, delivery,
@@ -516,8 +525,11 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     let failure: Failure | undefined;
     // The window ended with the prompt's result, not an error, a cancel or the end of the process.
     let resulted = false;
+    // The response to this exact request, a result or an error, is the runtime's own end of the turn.
+    let native: true | undefined;
     try {
       const result = object(await request);
+      native = run.evidence && true;
       if (typeof result.stopReason !== "string") throw new Error("Missing ACP stop reason");
       resulted = true;
       this.confirm(run);
@@ -529,7 +541,10 @@ class ManagedAcpAdapter implements RuntimeAdapter {
       if (counted) run.tokens = counted;
     } catch (error) {
       // An error answering the prompt follows submission: the runtime received the message.
-      if (error instanceof AcpRpcError) this.confirm(run);
+      if (error instanceof AcpRpcError) {
+        native = run.evidence && true;
+        this.confirm(run);
+      }
       const mapped = promptError(this.dialect.outcomes, error, { unconfirmed: false });
       status = run.interrupted ? "interrupted" : "failed";
       if (mapped.kind === "cancelled") {
@@ -562,7 +577,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     if (run.accepted) {
       run.accepted(false);
       this.run = null;
-      return { run: run.id, status, ...(failure && { failure }) };
+      return { run: run.id, status, ...(failure && { failure }), ...(native && { native }) };
     }
     if (status === "failed" && failure) this.emit(this.record(run, "error", "failed", { ...failure }));
     if (run.contextUsage || run.tokens) {
@@ -570,7 +585,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
         model: this.model ?? null, ...run.tokens, ...(run.contextUsage && { context: run.contextUsage }),
       }));
     }
-    this.emit(this.runRecord(run, status, { ...(failure ? { failure } : {}) }));
+    this.emit(this.runRecord(run, status, { ...(failure ? { failure } : {}) }), native);
     for (const [tool, row] of run.rows) {
       if (row.done) {
         // Finished in its run: a repeated completion must not become a row of a later run.
@@ -587,7 +602,7 @@ class ManagedAcpAdapter implements RuntimeAdapter {
     }
     this.run = null;
     if (this.halted === "drift" || this.halted === "quarantine") void this.close();
-    return { run: run.id, status, ...(failure ? { failure } : {}) };
+    return { run: run.id, status, ...(failure ? { failure } : {}), ...(native && { native }) };
   }
 
   async steer(): Promise<CommandResult> {
