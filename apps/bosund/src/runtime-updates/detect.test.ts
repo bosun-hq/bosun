@@ -12,6 +12,9 @@ const fields = RUNTIME_UPDATE_FIELDS;
 let m: Machine;
 beforeEach(() => { m = machine(); });
 afterEach(() => m.cleanup());
+/** macOS's `admin` group. */
+const ADMIN = 80;
+const on = (platform: NodeJS.Platform) => ({ ...m.fs, platform });
 
 function npmClaude(version = "2.1.0"): InstalledCli {
   m.nodeInstall(m.prefix);
@@ -233,10 +236,88 @@ describe("bounded reads", () => {
     expect(classify(fields.claude, npm, m.host()).kind).toBe("unknown");
   });
 
-  test("a group-writable Caskroom makes every receipt beneath it unreadable", () => {
+  test("a standard Homebrew Caskroom, writable by the admin group, has a readable receipt on macOS", () => {
     const brew = brewCodex();
-    chmodSync(join(m.brew, "Caskroom"), 0o775);
-    expect(sourceEligible(classify(fields.codex, brew, m.host()), m.host())).toBe(false);
+    const caskroom = join(m.brew, "Caskroom");
+    chmodSync(caskroom, 0o775);
+    m.overrides.set(caskroom, { gid: ADMIN });
+    const darwin = m.host({ fs: on("darwin") });
+    expect(sourceEligible(classify(fields.codex, brew, darwin), darwin)).toBe(true);
+    const linux = m.host({ fs: on("linux") });
+    expect(sourceEligible(classify(fields.codex, brew, linux), linux)).toBe(false);
+  });
+});
+
+describe("a group-writable directory above a manifest or receipt", () => {
+  const receipt = '{"source":{"tap":"homebrew/cask"}}';
+  const relative = [".metadata", "INSTALL_RECEIPT.json"] as const;
+  const root = () => join(m.root, "Caskroom", "codex");
+  /** The installation directory, an ancestor of it and a directory below it. */
+  const places = () => [root(), join(m.root, "Caskroom"), join(root(), ".metadata")];
+  const arrange = () => file(join(root(), ...relative), receipt);
+  const widen = (path: string, mode: number, change: { gid?: number; uid?: number }) => {
+    chmodSync(path, mode);
+    m.overrides.set(path, change);
+  };
+  const read = (platform: NodeJS.Platform) => readReceiptTap(on(platform), root(), relative);
+
+  test.each([0, 1, 2])("on macOS the admin group may write it (place %d)", place => {
+    arrange();
+    widen(places()[place]!, 0o775, { gid: ADMIN });
+    expect(read("darwin")).toBe("homebrew/cask");
+  });
+
+  test.each([0, 1, 2])("on macOS another group may not (place %d)", place => {
+    arrange();
+    for (const gid of [0, 20, 81, 800]) {
+      widen(places()[place]!, 0o775, { gid });
+      expect(read("darwin")).toBeUndefined();
+    }
+  });
+
+  test.each([0, 1, 2])("world-writable is refused, the admin group or not (place %d)", place => {
+    arrange();
+    for (const mode of [0o777, 0o757]) {
+      widen(places()[place]!, mode, { gid: ADMIN });
+      expect(read("darwin")).toBeUndefined();
+    }
+  });
+
+  test.each([0, 1, 2])("ownership still counts (place %d)", place => {
+    arrange();
+    widen(places()[place]!, 0o775, { gid: ADMIN, uid: 4321 });
+    expect(read("darwin")).toBeUndefined();
+  });
+
+  test.each(["linux", "freebsd", "win32"] as const)("%s has no exception", platform => {
+    arrange();
+    expect(read(platform)).toBe("homebrew/cask");
+    for (const place of places()) {
+      widen(place, 0o775, { gid: ADMIN });
+      expect(read(platform)).toBeUndefined();
+      chmodSync(place, 0o755);
+    }
+  });
+
+  test("the same holds for an npm manifest", () => {
+    const npm = npmClaude();
+    const lib = join(m.prefix, "lib");
+    widen(lib, 0o775, { gid: ADMIN });
+    expect(classify(fields.claude, npm, m.host({ fs: on("darwin") })).kind).toBe("npm_global");
+    expect(classify(fields.claude, npm, m.host({ fs: on("linux") })).kind).toBe("unknown");
+  });
+
+  test("an npm install under Homebrew's Node is recognised but still has no known source", () => {
+    // Homebrew links `node` into its Cellar, so the manager cannot be verified whatever the directory rule says.
+    m.nodeInstall(m.brew);
+    rmSync(join(m.brew, "bin", "node"));
+    link(join(m.brew, "bin", "node"), executable(join(m.brew, "Cellar", "node", "26.0.0", "bin", "node")));
+    const cli = { command: "claude", path: m.npmInstall(CLAUDE_PACKAGE, "claude", "2.1.0", m.brew), version: "2.1.0" };
+    widen(join(m.brew, "lib"), 0o775, { gid: ADMIN });
+    const host = m.host({ fs: on("darwin") });
+    const detected = classify(fields.claude, cli, host);
+    expect(detected).toMatchObject({ kind: "npm_global", prefix: m.brew });
+    expect(sourceEligible(detected, host)).toBe(false);
   });
 });
 

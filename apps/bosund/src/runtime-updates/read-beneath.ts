@@ -1,17 +1,16 @@
 // The only file contents the update checks read (protocol §5.16): an npm package's manifest and a Homebrew receipt,
-// beneath an installation directory no other user can write. Contents never leave this module; only named fields do.
+// beneath directories `trustedDirectory` accepts. Contents never leave this module; only named fields do.
 import { dirname, join, sep } from "node:path";
 import { hasUniqueJsonMembers } from "@bosun/identity";
-import { trusted, type UpdateFs } from "./host-fs.ts";
+import { trustedDirectory, type UpdateFs } from "./host-fs.ts";
 
 export const MAX_METADATA_BYTES = 64 * 1024;
 
-/** `root` and every directory above it, resolved and writable by nobody but the daemon and root. */
+/** `root`, already resolved, and every directory above it. */
 function trustedRoot(fs: UpdateFs, root: string): boolean {
   if (fs.realpath(root) !== root) return false;
   for (let directory = root; ; directory = dirname(directory)) {
-    const stat = fs.lstat(directory);
-    if (!stat.isDirectory() || !trusted(fs, stat)) return false;
+    if (!trustedDirectory(fs, fs.lstat(directory))) return false;
     if (directory === dirname(directory)) return true;
   }
 }
@@ -29,8 +28,7 @@ export function readBoundedBeneath(
     let path = root;
     for (const part of relative.slice(0, -1)) {
       path = join(path, part);
-      const stat = fs.lstat(path);
-      if (!stat.isDirectory() || !trusted(fs, stat)) return;
+      if (!trustedDirectory(fs, fs.lstat(path))) return;
     }
     path = join(path, relative.at(-1)!);
     const named = fs.lstat(path);

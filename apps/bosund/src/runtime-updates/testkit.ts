@@ -33,9 +33,9 @@ export function link(path: string, target: string): string {
 }
 
 /** `real` as the host reports it, with `change` replacing parts of one path's metadata. */
-export function statAs(stat: FsStat, change: Partial<Pick<FsStat, "uid" | "mode" | "dev" | "ino">>): FsStat {
+export function statAs(stat: FsStat, change: Partial<Pick<FsStat, "uid" | "gid" | "mode" | "dev" | "ino">>): FsStat {
   return {
-    uid: change.uid ?? stat.uid, mode: change.mode ?? stat.mode, dev: change.dev ?? stat.dev, ino: change.ino ?? stat.ino,
+    uid: change.uid ?? stat.uid, gid: change.gid ?? stat.gid, mode: change.mode ?? stat.mode, dev: change.dev ?? stat.dev, ino: change.ino ?? stat.ino,
     isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(), isSymbolicLink: () => stat.isSymbolicLink(),
   };
 }
@@ -49,8 +49,8 @@ export interface Machine {
   env: Env;
   /** Every path opened through the seam, in order. */
   opened: string[];
-  /** Metadata replaced per path, for another owner or mode. */
-  overrides: Map<string, Partial<Pick<FsStat, "uid" | "mode">>>;
+  /** Metadata replaced per path, for another owner, group or mode. */
+  overrides: Map<string, Partial<Pick<FsStat, "uid" | "gid" | "mode">>>;
   fs: UpdateFs;
   host(patch?: Partial<DetectHost>): DetectHost;
   /** A global npm install of `name` at `version`, linked as `<prefix>/bin/<command>`. */
@@ -69,8 +69,9 @@ export function machine(): Machine {
   const opened: string[] = [];
   const overrides: Machine["overrides"] = new Map();
   const above = (path: string) => root.startsWith(path.endsWith("/") ? path : `${path}/`);
+  // Everything reads as group `staff` unless a test says otherwise, whatever group the temporary directory hands down.
   const seen = (path: string, stat: FsStat) =>
-    above(path) ? statAs(stat, { uid: 0, mode: 0o40755 }) : statAs(stat, overrides.get(path) ?? {});
+    above(path) ? statAs(stat, { uid: 0, gid: 0, mode: 0o40755 }) : statAs(stat, { gid: 20, ...overrides.get(path) });
   const fs: UpdateFs = {
     ...hostFs,
     lstat: path => seen(path, hostFs.lstat(path)),

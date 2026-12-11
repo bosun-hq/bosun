@@ -36,6 +36,11 @@ export type TerminalOpenRequest = {
 export type TerminalLinkState = "attaching" | "probing" | "live" | "lost";
 
 export type TerminalErrorCode = TerminalError | "relay_upgrade_required" | "relay_origin_mismatch";
+
+/** The writer's refusals that another try cannot change: it answers `busy` when it wants one (§5.12). */
+const REFUSALS: ReadonlySet<TerminalErrorCode> = new Set([
+  "denied", "stale", "terminal_denied", "terminal_disabled", "terminal_unpinned", "unknown_project", "project_removed",
+]);
 export type { TerminalExit };
 export type TerminalExitReason = TerminalExit["reason"];
 
@@ -646,7 +651,7 @@ export function createTerminalTabs(options: TerminalTabsOptions): TerminalTabs {
           // A reconnect may first see the relay's previous signed inventory.
           // Only a new verified instance can replace a handle that never opened.
           waitForReplacement(tab, handle, instance, until);
-        } else if (code === "denied" || code === "stale" || (code === "busy" && !tab.everLive)) {
+        } else if (REFUSALS.has(code) || (code === "busy" && !tab.everLive)) {
           finish(tab, code);
         } else if (code === "invalid_cursor") {
           if (tab.cursor === 0) {

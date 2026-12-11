@@ -6,6 +6,7 @@ import {
 
 export interface FsStat {
   uid: number;
+  gid: number;
   mode: number;
   dev: number;
   ino: number;
@@ -55,4 +56,19 @@ export const hostFs: UpdateFs = {
 /** Owned by the daemon or root, and not writable by a group or by others. */
 export function trusted(fs: UpdateFs, stat: FsStat): boolean {
   return (stat.uid === 0 || stat.uid === fs.uid) && (stat.mode & 0o022) === 0;
+}
+
+/** macOS's `admin` group, compared by number: a lookup by name could be answered by something else. */
+const DARWIN_ADMIN_GID = 80;
+
+/**
+ * Whether a directory above a manifest or receipt is acceptable (§5.16.2). On macOS alone it may also be writable by the
+ * `admin` group: a standard Homebrew prefix is, together with the programs the daemon launches from it, so a file there
+ * is no less trustworthy than the program it describes.
+ */
+export function trustedDirectory(fs: UpdateFs, stat: FsStat): boolean {
+  if (!stat.isDirectory()) return false;
+  if (trusted(fs, stat)) return true;
+  return fs.platform === "darwin" && stat.gid === DARWIN_ADMIN_GID &&
+    (stat.uid === 0 || stat.uid === fs.uid) && (stat.mode & 0o022) === 0o020;
 }

@@ -369,6 +369,30 @@ describe("lifecycle", () => {
     expect(cursor.tabs.getSnapshot().tabs[0]!.state).toBe("live");
   });
 
+  test.each(["terminal_denied", "terminal_disabled", "terminal_unpinned", "unknown_project", "project_removed"] as const)(
+    "a %s refusal is shown at once and never retried", code => {
+      for (const reached of ["on the first open", "on a live terminal"]) {
+        const { tabs, transport, advance } = setup();
+        tabs.add();
+        const handle = transport.handles[0]!;
+        if (reached === "on a live terminal") handle.emitState("live");
+        handle.emitError(code);
+        advance(60_000);
+        expect(tabs.getSnapshot().tabs[0]).toMatchObject({ state: "closed", error: code });
+        expect(handle.attaches).toEqual([]);
+        expect(transport.handles).toHaveLength(1);
+      }
+    });
+
+  test("an unavailable writer is still retried", () => {
+    const { tabs, transport, advance } = setup();
+    tabs.add();
+    transport.handles[0]!.emitError("unavailable");
+    advance(1_000);
+    expect(tabs.getSnapshot().tabs[0]).toMatchObject({ state: "reconnecting" });
+    expect(transport.handles[0]!.attaches).toEqual([0]);
+  });
+
   test("dispose detaches terminals without closing them", () => {
     const { tabs, live } = setup();
     tabs.add();

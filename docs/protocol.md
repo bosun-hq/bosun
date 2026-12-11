@@ -4459,19 +4459,29 @@ The kind is `native`, `npm_global`, `homebrew`, `app_bundle`,
 manifest `<P>/lib/node_modules/<pkg>/package.json` (`name`, `version`) and
 the Homebrew receipt `.metadata/INSTALL_RECEIPT.json` of a cask or
 `<version>/INSTALL_RECEIPT.json` of a formula (`source.tap`,
-`source.versions`). The installation directory and every directory above it
-MUST be resolved, owned by the daemon or root and not group- or
-world-writable; each component below it is checked without following links;
-the file is opened with `O_NOFOLLOW | O_NONBLOCK`, MUST be the regular file
-that was checked (`dev`, `ino`), and is read up to 64 KiB. More, invalid
+`source.versions`). The installation directory is resolved, and no component
+below it is followed as a link. Every directory above the file, up to `/`,
+MUST be owned by the daemon or root and not group- or world-writable, with
+one exception on macOS only: it may be group-writable when its group is
+`admin` (gid 80, compared by number, never looked up by name). The file is
+opened with `O_NOFOLLOW | O_NONBLOCK`, MUST be the regular file that was
+checked (`dev`, `ino`), and is read up to 64 KiB. More, invalid
 UTF-8, a repeated key on the way to a named field, a missing field or a
 wrong type make the metadata ambiguous: a manifest leaves the copy
 `unknown`, a receipt leaves it `homebrew` with no known source. Contents are
 never logged, stored or published.
 
-A consequence of the directory rule: where a Homebrew `Caskroom` is
-group-writable, no receipt beneath it is read and casks there are not
-checked.
+The exception is there because a standard Homebrew installation leaves its
+prefix writable by the `admin` group, and the program the daemon launches
+lives under that same prefix with the same permissions, so a receipt or
+manifest there is no less trustworthy than the program it describes. What
+is read only decides whether a listed cask or package counts: names,
+addresses and commands come from the fixed table. A planted receipt can at
+worst suppress the check, or have a listed cask counted as coming from
+`homebrew/cask` when it does not, so that the writer asks about that token
+and may show the official cask's version and fixed upgrade command. A
+planted manifest can likewise only decide whether the copy counts as the
+listed npm package at the discovered version.
 
 #### 5.16.3 Source, evidence and offer
 
