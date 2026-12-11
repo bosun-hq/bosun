@@ -64,6 +64,8 @@ export interface EnrollmentAdapter {
   // Reopen a previously verified enrollment. A missing identity returns null.
   resume(signal: AbortSignal, showCached?: (source: DataSource) => void): Promise<VerifiedEnrollment | null>;
   // P3 zero-click offline local session when signed out on desktop (zero network, zero login required).
+  /** This build was packaged without a local service: sign-in leads, and nothing waits on this machine. */
+  withoutLocalService?: boolean;
   openLocalSession?(signal: AbortSignal, options?: { existingOnly?: boolean }): Promise<LocalOnlySession | null>;
   // Resolve first/existing from the authenticated relay account, never from local state alone.
   // Closing this attempt releases its session references. A verified result owns its own source.

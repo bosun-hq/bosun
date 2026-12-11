@@ -26,7 +26,7 @@ import type { DeletionCommit, ProjectionStore } from "../data/record-projection"
 import type { ChatSettingsBridge } from "../data/chatSettings";
 import type { Position } from "../data/types";
 import { localProjectRegistration } from "./local-project-registration";
-import { humanLocalFailure, localAttachmentProblem, type LocalAccountAttachment, type LocalChannel, type LocalMachinePort, type LocalMachineState, type LocalOnlySession, type OtherDataDirectory } from "./local-mode";
+import { absentLocalMachine, humanLocalFailure, localAttachmentProblem, type LocalAccountAttachment, type LocalChannel, type LocalMachinePort, type LocalMachineState, type LocalOnlySession, type OtherDataDirectory } from "./local-mode";
 
 const FRAME_MAX_AGE_MS = 5 * 60_000;
 const FRAME_MAX_FUTURE_MS = 60_000;
@@ -456,6 +456,8 @@ export interface NativeLocalSessionDeps {
     bindAccount?(account: string, legacy?: unknown): Promise<boolean>;
   };
   channel?: LocalChannel;
+  /** False for a build packaged without a helper: the local daemon is never started or contacted. */
+  bundledService?: boolean;
   /** Optional explicit `local-relay.sock` path (used in tests and channel-specific setups). */
   socketPath?: string | null;
   /** Overrides the native launch deadline in deterministic startup fixtures. */
@@ -902,7 +904,7 @@ export async function openNativeLocalSession(
     },
   };
 
-  return {
+  const session: LocalOnlySession = {
     kind: "local",
     source: live.source,
     localMachine,
@@ -919,4 +921,8 @@ export async function openNativeLocalSession(
       listeners.clear();
     },
   };
+  if (deps.bundledService !== false) return session;
+  // Without a helper there is no daemon to attach to the account.
+  const { attachSignedInAccount: _attach, detachSignedInAccount: _detach, ...unserved } = session;
+  return { ...unserved, localMachine: absentLocalMachine() };
 }

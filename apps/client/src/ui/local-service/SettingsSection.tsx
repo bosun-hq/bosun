@@ -27,6 +27,7 @@ function statusSummary(state: LocalMachineState): {
     case "restarting":
       return { dot: "busy", title: "正在重新启动…", detail: "正在重新加载本机服务，请稍候", version: state.version };
     case "disabled":
+      if (state.reason) return { dot: "muted", title: "未内置本机服务", detail: state.reason };
       return { dot: "muted", title: "已停用", detail: "停用后打开 Bosun 不会自动启动本机服务，直到你再次点击「启用」", version: state.version };
     case "newer_version_running":
       return {
@@ -114,6 +115,7 @@ export function LocalServiceSection(props: { service: LocalService }) {
   const { service } = props;
   const info = () => statusSummary(service.state());
   const status = () => service.state().status;
+  const turnedOff = () => { const state = service.state(); return state.status === "disabled" && !state.reason; };
   const busy = () => service.busy() || status() === "starting" || status() === "restarting";
   const otherDirs = () => service.state().otherDataDirs;
 
@@ -135,7 +137,7 @@ export function LocalServiceSection(props: { service: LocalService }) {
           </If>
         </View>
         <View class="flex-row items-center gap-2">
-          <If when={status() === "disabled"}>
+          <If when={turnedOff()}>
             <Button
               testID="settings-local-service:enable"
               label="启用"
