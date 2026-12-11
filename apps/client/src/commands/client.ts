@@ -21,6 +21,8 @@ import { threadDeleteBody, threadDeleteFailure, THREAD_DELETE } from "../data/th
 import type { ForkOutcome, ForkRequest } from "../data/source";
 import { TASK_CANCEL, TASK_REOPEN, taskCancelBody, taskCommandFailure, taskReopenBody, type TaskCommandOutcome } from "../data/subtask-actions";
 import { TASK_RETRY, taskRetryBody, taskRetryFailure, type TaskRetryOutcome } from "../data/subtask-retry";
+import { pausedFailure, previewBody, type PausedOutcome } from "../data/paused-actions";
+import type { HandoffPreview } from "@bosun/protocol";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
 import type { AnswerPrepared, ComposerDraftJournal, DraftCommand, MessagePrepared, SteerReplay } from "../data/composer-draft-journal";
 import type { ApprovalDecision } from "../data/types";
@@ -304,6 +306,47 @@ export class CommandClient {
    */
   async taskCancel(target: string, thread: string, task: string, attempt: string): Promise<TaskCommandOutcome> {
     return this.taskCommand(target, thread, () => taskCancelBody(thread, task, attempt));
+  }
+
+  /** §8.8 `task_retry` with `to`: one new attempt on another machine or runtime, as the person confirmed it. */
+  async taskReassign(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    return this.pausedCommand(target, body);
+  }
+
+  /** §8.1b: give up on the attempt of a removed machine. The signed body names the attempt and that machine. */
+  async taskAbandon(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    return this.pausedCommand(target, body);
+  }
+
+  private async pausedCommand(target: string, body: OutgoingBody & { thread: string }): Promise<PausedOutcome> {
+    let sealed = false;
+    try {
+      const result = await this.sendTo(target, body, Math.min(TASK_COMMAND_WAIT_MS, this.resultTimeoutMs), undefined, undefined,
+        undefined, () => { sealed = true; });
+      return result.outcome === "accepted" && result.disposition === "applied" && result.thread === body.thread
+        ? { kind: "applied" } : { kind: "unknown" };
+    } catch (error) {
+      return pausedFailure(error, sealed);
+    }
+  }
+
+  /** §8.8 `task_handoff_preview`: the writer's own excerpt of the paused child, to read before carrying it. */
+  async taskHandoffPreview(target: string, thread: string, task: string, attempt: string):
+    Promise<{ preview: HandoffPreview } | PausedOutcome> {
+    let sealed = false;
+    try {
+      const result = await this.sendTo(target, previewBody(thread, task, attempt), undefined, undefined, undefined, undefined,
+        () => { sealed = true; });
+      return result.handoff && result.handoff.fromAttempt === attempt ? { preview: result.handoff } : { kind: "unknown" };
+    } catch (error) {
+      return pausedFailure(error, sealed);
+    }
+  }
+
+  /** §5.7 `limit_resume { end: true }`: this pause is not continued; the queue then runs. */
+  endPause(target: string, thread: string, pauseId: string, run: string): Promise<CommandResult> {
+    return this.sendTo(target, { op: "limit_resume", thread, pauseId: wireId(pauseId, "pauseId"), run: wireId(run, "run"),
+      enabled: false, end: true, origin: "user" });
   }
 
   /** §8.8 `task_reopen`: the same rules, for the exact tripped attempt and the breaker chain the card showed. */
@@ -770,7 +813,7 @@ export class CommandClient {
 
   /** §10.3 `thread_runtime_switch`. A switch to a runtime that runs only under a profile carries the profile the person consented to. */
   threadRuntimeSwitch(target: string, thread: string, expectedRuntimeEpoch: number, runtime: string,
-    { model, effort, fast }: ThreadSettings = {}, profile?: ProfileId): Promise<CommandResult> {
+    { model, effort, fast }: ThreadSettings = {}, profile?: ProfileId, pauseId?: string): Promise<CommandResult> {
     if (!Number.isSafeInteger(expectedRuntimeEpoch) || expectedRuntimeEpoch < 0) {
       throw new ProtocolError("invalid", "Invalid runtime epoch");
     }
@@ -779,6 +822,7 @@ export class CommandClient {
     }
     return this.sendTo(target, { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: wireId(runtime, "runtime"),
       ...(profile !== undefined && { profile }),
+      ...(pauseId !== undefined && { pauseId: wireId(pauseId, "pauseId") }),
       ...(model !== undefined && { model }), ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }) });
   }
 

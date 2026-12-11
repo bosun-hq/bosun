@@ -103,7 +103,8 @@ export function SettingsPageScreen(props: { env: MobileEnv; page: MobileSettings
   return (
     <>
       <If when={props.page === "account" ? account() : undefined}>{(value) => (
-        <AccountPage account={value()} onBack={back} openLoginMethods={() => props.env.nav.push({ kind: "settings", page: "login-methods" })} />
+        <AccountPage account={value()} onBack={back} openLoginMethods={() => props.env.nav.push({ kind: "settings", page: "login-methods" })}
+          removalNote={(id) => props.env.store.paused.removalNote(id)} />
       )}</If>
       <If when={props.page === "login-methods" ? account()?.loginMethodsPort : undefined}>{(port) => <LoginMethodsScreen port={port()} onBack={back} />}</If>
       <If when={props.page === "alerts" ? notifier : undefined}>{(n) => <AlertsPage store={store} notifier={n()} onBack={back} />}</If>

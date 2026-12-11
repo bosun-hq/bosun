@@ -2,7 +2,7 @@ import { Submissions } from "../submissions.ts";
 import type { Database } from "bun:sqlite";
 import { commandDigest, type CommandResultBody, type LimitState, type IncomingTaskRequest, type PermissionMode, type TaskPolicyRule, type CommandEnvelope, type TaskState } from "@bosun/protocol";
 import type { TaskJson, TaskOrchestrationAck, TaskOrchestrationSpawn, TaskOrchestrationView, TaskReturnSchema } from "@bosun/protocol";
-import { normalizePermissionMode, type ProfileId } from "@bosun/protocol";
+import { normalizePermissionMode, type HandoffBoundary, type ProfileId, type ReassignDestination } from "@bosun/protocol";
 import { syncSchemaVersion } from "../eventlog.ts";
 import { ownedTransaction } from "../local-fences.ts";
 import { profilesEnforced } from "../profile-enforcement.ts";
@@ -10,6 +10,7 @@ import type { ReferenceRecord } from "../refs/index.ts";
 import type { TaskReference } from "../refs/task-references.ts";
 import type { AttachmentMeta, BosunMode, Failure, UserInput, VerifiedAnswer } from "../adapters/types.ts";
 import { RETRY_FENCE_TABLES } from "./retry-fence.ts";
+import { REASSIGN_TABLES } from "./reassign-fence.ts";
 
 export type StoredTaskPolicyRule = Omit<TaskPolicyRule, "maxMode"> & { maxMode: BosunMode };
 export type StoredTaskPolicy = { rule: StoredTaskPolicyRule; revision: number };
@@ -45,6 +46,7 @@ export interface Spawn extends AttemptId, TaskOrchestrationSpawn {
   attachments: readonly AttachmentMeta[];
   childKey: { thread: string; nonce: string; key: string; secret: string };
   notAfter: number;
+  handoff?: { fromAttempt: string; excerpt: string; text: string };
   /**
    * The subtask profile the child runs under (§§8.4, 8.6). A journal spawn with a profile keeps orchestration version 1;
    * only its wire form says version 2.
@@ -117,6 +119,7 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   target: string;
   childThread: string;
   spawnCommand: string;
+  carriedFirstTurn?: true;
   state: ParentState;
   delegation?: Delegation;
   peers?: string[];
@@ -128,6 +131,7 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   staged?: StagedSpawn;
   supersedes?: string;
   retiring?: string;
+  retirementProven?: { attempt: string; at: number };
   pendingSpawn?: Spawn;
   orchestrationVersion?: 1;
   structured?: true;
@@ -152,6 +156,11 @@ export interface ParentAttempt extends AttemptId, TaskOrchestrationView {
   activeState?: ActiveState;
   proof?: "revoked" | "target_ack" | "unsent";
   outcome?: TaskAck;
+  /**
+   * The person stopped waiting for this attempt of a revoked machine (§8.1b). It is a decision, not end proof: state,
+   * outcome and proof stay as they were.
+   */
+  abandoned?: { at: number; client: string; command: string; revokedSeq: number };
 }
 
 export interface TargetAttempt extends AttemptId {
@@ -162,6 +171,7 @@ export interface TargetAttempt extends AttemptId {
   /** The spawn required an exact start (version 3); kept after the spawn is dropped at settlement. */
   exactStart?: true;
   spawn?: Spawn;
+  firstTurnRun?: string;
   spawnDigest?: string;
   isolated?: { base?: string };
   orchestrationVersion?: 1;
@@ -203,6 +213,8 @@ export type SubmissionReply = { accepted: true }
  */
 export type Effect =
   | { kind: "card"; card: ParentAttempt }
+  /** A parent-thread notice committed with the decision it reports. */
+  | { kind: "notice"; parentThread: string; parentRun: string; item: string; data: Record<string, unknown> }
   | { kind: "spawn"; to: string; commandId: string; spawn: Spawn }
   | { kind: "revoke"; commandId: string; id: AttemptId }
   | { kind: "cancel"; to: string; id: AttemptId; reason: string }
@@ -221,6 +233,25 @@ export type ChildAnswer = VerifiedAnswer & { childThread: string };
 
 /** The terminal states of the target, as `acks` filters them in SQL. */
 const TERMINAL_ACKS = "'not_started', 'declined', 'done', 'failed', 'cancelled'";
+
+/** What a signed reassign approved. Written once and never changed. */
+export interface ReassignIntent {
+  to: ReassignDestination;
+  carry?: { kind: "same_machine" | "reviewed"; pauseId: string; boundary: HandoffBoundary; excerpt: string };
+}
+
+/** The claim of a carried first turn and exactly what it submits (§8.1). */
+export interface CarriedSelection {
+  claim: string;
+  run: string;
+  fromAttempt: string;
+  excerpt: string;
+  /** The block handed to the runtime; empty when nothing fits its budget. */
+  delivered: string;
+  entries: number;
+  dropped: number;
+  bytes: number;
+}
 
 const SCHEMA = `${RETRY_FENCE_TABLES}
 CREATE TABLE IF NOT EXISTS subtask_heartbeat_key (
@@ -407,7 +438,8 @@ export class SubtaskJournal {
     db.run(SCHEMA);
     this.profiles = profilesEnforced() &&
       !!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_profile_fence'").get();
-    if (this.profiles) db.run(PROFILE_SCHEMA);
+    // Reassign and carried context are actions on paused work, which only a profile-enforcing writer implements.
+    if (this.profiles) db.run(PROFILE_SCHEMA + REASSIGN_TABLES);
     this.atomic(() => {
       const columns = db.query<{ name: string }, []>("PRAGMA table_info(subtask_result_claim)").all();
       if (!columns.some(column => column.name === "state")) {
@@ -427,6 +459,9 @@ export class SubtaskJournal {
       db.run("DELETE FROM subtask_user_retry_fence WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_task_counter WHERE task NOT IN (SELECT task FROM subtask_parent)");
       if (this.profiles) {
+        // A row is removed only with its own attempt, never with the one it replaced.
+        db.run("DELETE FROM subtask_reassign WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+        db.run("DELETE FROM subtask_reassign_incoming WHERE attempt NOT IN (SELECT attempt FROM subtask_target)");
         db.run("DELETE FROM native_profile_fence WHERE kind = 'parent' AND key NOT IN (SELECT attempt FROM subtask_parent)");
         db.run("DELETE FROM native_profile_fence WHERE kind = 'target' AND key NOT IN (SELECT attempt FROM subtask_target)");
         db.run("DELETE FROM subtask_profile_authorization WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
@@ -454,6 +489,8 @@ export class SubtaskJournal {
   }
 
   /** The outermost call owns the commit and syncs the local fences before it (local-fences.ts). */
+  get runtimeSubmissions(): Submissions { return new Submissions(this.db); }
+
   atomic<T>(work: () => T): T { return ownedTransaction(this.db, work); }
 
   parent(attempt: string): ParentAttempt | null {
@@ -716,6 +753,48 @@ export class SubtaskJournal {
       modelSource: row.model_source, spawn, digest: row.digest, sender: row.sender, signedId: row.signed_id, at: row.at };
   }
 
+  putReassign(attempt: string, from: string, task: string, intent: ReassignIntent): void {
+    this.atomic(() => {
+      this.db.query("INSERT INTO subtask_reassign VALUES (?, ?, ?, ?)").run(attempt, from, task, JSON.stringify(intent));
+    });
+  }
+
+  reassignIntent(attempt: string): { from: string; task: string; intent: ReassignIntent } | null {
+    if (!this.profiles) return null;
+    const row = this.db.query<{ from_attempt: string; task: string; intent: string }, [string]>(
+      "SELECT from_attempt, task, intent FROM subtask_reassign WHERE attempt = ?").get(attempt);
+    return row && { from: row.from_attempt, task: row.task, intent: JSON.parse(row.intent) as ReassignIntent };
+  }
+
+  /** The key the parent minted for an attempt's child thread, kept whether or not its heartbeat use is retired. */
+  childKeyOf(attempt: string): { thread: string; key: string; secret: string } | null {
+    return this.db.query<{ thread: string; key: string; secret: string }, [string]>(
+      "SELECT thread, key, secret FROM subtask_heartbeat_key WHERE attempt = ?").get(attempt);
+  }
+
+  putIncoming(attempt: string): void {
+    this.atomic(() => { this.db.query("INSERT OR IGNORE INTO subtask_reassign_incoming (attempt) VALUES (?)").run(attempt); });
+  }
+
+  incoming(attempt: string): { accepted: boolean; selection: CarriedSelection | null } | null {
+    if (!this.profiles) return null;
+    const row = this.db.query<{ accepted: number; submission: string | null }, [string]>(
+      "SELECT accepted, submission FROM subtask_reassign_incoming WHERE attempt = ?").get(attempt);
+    return row && { accepted: row.accepted === 1,
+      selection: row.submission === null ? null : JSON.parse(row.submission) as CarriedSelection };
+  }
+
+  claimIncoming(attempt: string, selection: CarriedSelection): void {
+    this.atomic(() => {
+      this.db.query("UPDATE subtask_reassign_incoming SET submission = ? WHERE attempt = ?")
+        .run(JSON.stringify(selection), attempt);
+    });
+  }
+
+  acceptIncoming(attempt: string): void {
+    this.atomic(() => { this.db.query("UPDATE subtask_reassign_incoming SET accepted = 1 WHERE attempt = ?").run(attempt); });
+  }
+
   userRetryFrom(from: string): string | undefined {
     return this.db.query<{ attempt: string }, [string]>("SELECT attempt FROM subtask_user_retry WHERE from_attempt = ?")
       .get(from)?.attempt;
@@ -820,6 +899,15 @@ export class SubtaskJournal {
         json_extract(body, '$.kind') IN ('revoke', 'cancel') AND json_extract(body, '$.id.attempt') = ?1
       ) OR (json_extract(body, '$.kind') = 'card' AND json_extract(body, '$.card.attempt') = ?1
       ) OR (json_extract(body, '$.kind') = 'spawn' AND json_extract(body, '$.spawn.attempt') = ?1)
+    `).run(attempt);
+  }
+
+  /** Nothing more is sent to a given-up attempt: its queued cancels and peer messages are dropped, undelivered. */
+  dropAbandonedEffects(attempt: string): void {
+    this.db.query(`
+      DELETE FROM subtask_effect WHERE (
+        json_extract(body, '$.kind') = 'cancel' AND json_extract(body, '$.id.attempt') = ?1
+      ) OR (json_extract(body, '$.kind') = 'peer_message' AND json_extract(body, '$.to.attempt') = ?1)
     `).run(attempt);
   }
 

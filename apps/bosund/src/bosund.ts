@@ -16,6 +16,8 @@ import { realpathSync, statSync } from "node:fs";
 import { PERMISSION_CLIENT_OPS, parsePermissionCommand, readPermissionResult } from "@bosun/protocol";
 import { ApprovalPolicyStore } from "./approval-policy-store.ts";
 import { RemoteRecall } from "./recall/remote.ts";
+import { readThreadChain, threadLive } from "./recall/chain.ts";
+import type { CarryRead } from "./subtasks/carry.ts";
 import { RecallHistory } from "./recall/history.ts";
 import { parseRecallGrant, RECALL_GRANT, RECALL_REGISTRATION, recallTools } from "./recall/tools.ts";
 import { AccountSettingsSubscription, usageLimitDefaults } from "@bosun/identity/account-settings";
@@ -60,7 +62,7 @@ import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode, modeRank } from "./adapters/mode.ts";
 import { withinContextBudget } from "./session-context.ts";
 import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
-import { formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
+import { type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
 import { DirectQueueBudget, newThread, isDeviceId, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
@@ -348,6 +350,9 @@ export class Bosund {
   private readonly workspaces: Workspaces;
   private readonly prCheckout: PrCheckout;
   private readonly inFlightCommands = new Map<string, { digest: string; done: Promise<void> }>();
+  /** Commands reading a child's history off the serial command chain (§8.8), and what cancels their reads. */
+  private readonly carryCommands = new Set<Promise<void>>();
+  private readonly carryAbort = new AbortController();
   private codexDetailInFlight = false;
   private readonly retiringChildRuns = new Map<string, string>();
   private readonly childResourceClosures = new Set<string>();
@@ -789,13 +794,16 @@ export class Bosund {
           childThread: thread => !!opts.store.item(thread, "itm_thread")?.data.parent,
           allowChildSpawn: () => opts.taskOrchestration?.allowChildSpawn === true,
           runtimeGen: thread => this.threads.get(thread)?.currentAdapter?.runtimeGen ?? "",
-          sealSpawn: (spawn, id) => this.sealRetrySpawn(spawn, id, stageRefusal),
+          sealSpawn: (spawn, id, replaces) => this.sealRetrySpawn(spawn, id, stageRefusal, replaces),
           withdrawal: (row, claim) => this.retryWithdrawal(row, claim),
+          pauseActions: () => profilesEnforced(),
           dequeueReady: row => this.drained && this.identityReady && !opts.identity.list.frozen &&
             this.taskWriterReady(row.parentThread) && !opts.store.deletionFenced(row.parentThread) &&
             !opts.store.deletionFenced(row.childThread),
         },
         cancel: row => this.taskGrants.beginCancel(row.task, row.attempt, row.parentThread, row.target),
+        abandon: row => this.taskGrants.abandon(row.task, row.attempt),
+        received: row => this.taskGrants.markQueued(row.spawnCommand),
         revalidate: row => {
           const runtime = this.threads.get(row.parentThread);
           const adapter = runtime?.currentAdapter;
@@ -811,6 +819,7 @@ export class Bosund {
       ...opts.taskOrchestration,
       validateSchema: checkResultSchema,
       deletionFenced: thread => opts.store.deletionFenced(thread),
+      revokedSeq: device => opts.identity.list.get(device)?.revokedSeq,
       acceptsStructured: runtime => !!directory && can(runtime, "structuredResults"),
     });
     this.subtasks.journal.syncLocalPolicyCap(opts.taskApprovalCap ?? null);
@@ -1155,6 +1164,7 @@ export class Bosund {
     this.taskReferenceReads.disconnect();
     this.ports?.stop();
     this.runtimeUpdates?.stop();
+    this.carryAbort.abort();
     const terminalShutdown = this.terminals?.stop();
     const runtimeShutdown = revoked ? Promise.allSettled([...this.threads.values()].map(rt =>
       rt.close({ revokeOutput: true, terminateEnrollment: true }))) : undefined;
@@ -1173,6 +1183,7 @@ export class Bosund {
     clearInterval(this.workspaceTimer);
     this.clearPrivateSend();
     await this.chain.catch(() => {});
+    await Promise.all(this.carryCommands);
     await Promise.all(this.deletionWork.values());
     await this.t3Publication;
     await this.workspaces.stop();
@@ -1307,7 +1318,8 @@ export class Bosund {
       for (const target of this.targets()) {
         seen.add(target.device);
         const defaults = JSON.stringify({ defaultModels: target.defaultModels ?? {},
-          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact });
+          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact,
+          pauseActions: target.pauseActions });
         if (this.retryDefaults.get(target.device) === defaults) continue;
         this.retryDefaults.set(target.device, defaults);
         this.subtasks.refreshRetryCards(target.device);
@@ -2002,9 +2014,21 @@ export class Bosund {
       if (boot || evaluate(row, false, proof) !== "rebooted") continue;
       store.durable(() => {
         store.submissions.settle(row.run, "rebooted", this.now());
+        // A carried attempt whose thread is gone still ends, as unconfirmed.
+        if (row.purpose === "first_turn" && row.attempt) {
+          store.submissions.markDelivery(row.run, "unknown");
+          this.unconfirmedAttempt(row.attempt, row.run);
+        }
         store.submissions.close(row.run, this.now());
       });
     }
+  }
+
+  /** A carried first turn whose receiving process is proven gone ends `delivery_unconfirmed` or `cancelled` (§8.1). */
+  private unconfirmedAttempt(attempt: string, run: string): void {
+    const row = this.subtasks.journal.target(attempt);
+    if (row?.childThread && row.startClaim && this.subtasks.settleUnconfirmedFirstTurn(
+      { id: { task: row.task, attempt }, childThread: row.childThread, claim: row.startClaim }, run)) this.wakeTasks();
   }
 
   private async settleMissingChildWorktrees(): Promise<void> {
@@ -2236,7 +2260,8 @@ export class Bosund {
     });
   }
 
-  private deletionGraph(): DeletionDependency[] {
+  /** `root`: the thread a deletion request names; absent when only a thread's dependants are asked for. */
+  private deletionGraph(root?: string): DeletionDependency[] {
     const { store } = this.opts;
     const journal = this.subtasks.journal;
     const parents = journal.parents();
@@ -2253,13 +2278,21 @@ export class Bosund {
         local && row.proof === "target_ack" && child?.startHandoff === false && isTerminal(child.state) && isTerminal(row.state);
       const absent = notStarted && !store.thread(row.childThread) && !store.lastEnvelope(row.childThread);
       if (absent) absentAttempts.add(row.attempt);
+      // Deleting a replaced attempt's own child here closes its follow-ups in the admission transaction, with its
+      // retirement proof (§5.2.4).
+      const closedAtAdmission = local && row.childThread === root && child?.state === "done" &&
+        parents.some(link => link.retiring === row.attempt && link.parentThread !== root);
       const closingFollowUps = row.state === "done" && row.orchestrationVersion === 1 && row.cancelReason !== undefined &&
-        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true;
+        row.outcome?.followupsClosed !== true && row.outcome?.destroyed !== true && !closedAtAdmission;
       const settled = absent || (isTerminal(row.state) && row.proof !== "revoked" && row.outcome?.reason !== "target_revoked" &&
-        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps && !this.subtasks.retirementPending(row) &&
+        row.proof === "target_ack" && row.outcome?.state === row.state && !closingFollowUps &&
+        (!row.retiring || !this.subtasks.taskRetirementPending(row.task)) &&
         (!local || child?.childThread === row.childThread));
-      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled, ...(absent && { absent }) });
-      if (settled) continue;
+      // A given-up attempt blocks no deletion of its parent, and its child is no part of the cascade (§5.2.4).
+      const detached = row.abandoned !== undefined && (!row.retiring || !this.subtasks.taskRetirementPending(row.task));
+      edges.push({ parent: row.parentThread, child: row.childThread, writer: row.target, settled: settled || detached,
+        ...(absent && { absent }), ...(detached && { detached }) });
+      if (settled || detached) continue;
       const dependencies = new Set([
         ...(row.delegation?.dependencies ?? []).map(task => current.get(task)),
         ...(row.staged?.dependencies ?? row.dependencyAttempts ?? []).map(({ attempt }) => parentAttempts.get(attempt)),
@@ -2613,25 +2646,41 @@ export class Bosund {
         }
       }
     };
-    if (operation.op !== PR_CHECKOUT && operation.op !== CODEX_RESET_CREDIT_DETAILS) return apply(this.now());
+    // A history read can take seconds: it must not hold approvals and interrupts behind it.
+    const reading = operation.op === "task_handoff_preview" || operation.op === "task_retry" && Object.hasOwn(operation, "carry");
+    if (!reading && operation.op !== PR_CHECKOUT && operation.op !== CODEX_RESET_CREDIT_DETAILS) return apply(this.now());
 
     const key = JSON.stringify([sender.device, envelope.id]);
     const digest = commandDigest(operation.op === PR_CHECKOUT ? signedBody : operation);
     const running = this.inFlightCommands.get(key);
     if (running) {
       if (running.digest !== digest) { ack(); return; }
-      await running.done;
-      if (this.opts.store.ledger(sender.device, envelope.id)) ack();
+      // A second delivery waits for the first and then only acknowledges: no second read, build or refresh.
+      const settled = running.done.then(() => { if (this.opts.store.ledger(sender.device, envelope.id)) ack(); });
+      if (!reading || !detachQuota) await settled;
       return;
     }
     const done = Promise.withResolvers<void>();
     this.inFlightCommands.set(key, { digest, done: done.promise });
-    try {
-      await apply(operation.op === PR_CHECKOUT ? receivedAt : this.now());
-    } finally {
-      this.inFlightCommands.delete(key);
-      done.resolve();
-    }
+    const run = (async () => {
+      try {
+        await apply(operation.op === PR_CHECKOUT ? receivedAt : this.now());
+      } finally {
+        this.inFlightCommands.delete(key);
+        done.resolve();
+      }
+    })();
+    if (!reading || !detachQuota) return run;
+    const tracked: Promise<void> = run.catch(error => this.log(`command read error=${errorName(error)}`))
+      .finally(() => { this.carryCommands.delete(tracked); });
+    this.carryCommands.add(tracked);
+  }
+
+  private readCarry(source: CarryFetch): Promise<CarryRead> {
+    return readThreadChain(source, {
+      store: this.opts.store, identity: this.opts.identity, signal: this.carryAbort.signal,
+      ...(this.opts.relay && { relay: this.opts.relay }),
+    });
   }
 
   private deletionCommandScopes(operation: Record<string, unknown> & { op: string }): Set<string> {
@@ -2761,8 +2810,11 @@ export class Bosund {
           if (!this.canReconcileDeletion()) throw new CommandError("unsupported_op");
           thread = request.thread;
           this.deletions.admit(request, digest, {
-            graph: () => this.deletionGraph(),
+            graph: () => this.deletionGraph(request.thread),
             inspect: id => this.inspectDeletion(id),
+            recordRetirement: threads => {
+              if (!this.subtasks.recordDeletionRetirement(threads)) throw new CommandError("busy");
+            },
             reauthorize: () => {
               if (this.stopping || session !== this.session || !this.devicesSynced ||
                   !this.relay?.supportsThreadDelete) throw new CommandError("unavailable");
@@ -2934,11 +2986,13 @@ export class Bosund {
              typeof operation.thread === "string" && this.ownsScratch(operation.thread)))) {
           throw new CommandError("scope_not_offered");
         }
-        if (!isGitHubPreviewOp(op) && op !== "task_retry" && typeof operation.thread === "string" && store.isNativeChildThread(operation.thread)) {
+        if (!isGitHubPreviewOp(op) && op !== "task_retry" && op !== "task_handoff_preview" && typeof operation.thread === "string" &&
+            store.isNativeChildThread(operation.thread)) {
           thread = operation.thread;
           throw new CommandError("read_only_thread");
         }
         if (op !== "thread_runtime_switch" && op !== "thread_continue_import" && op !== RECALL_GRANT && !isGitHubPreviewOp(op) && op !== "task_retry" &&
+            op !== "task_handoff_preview" &&
             typeof operation.thread === "string" && store.isImportedThread(operation.thread)) {
           thread = operation.thread;
           throw new CommandError(
@@ -3004,7 +3058,7 @@ export class Bosund {
               return disposition;
             });
           }
-        } else if (op === "task_retry") {
+        } else if (op === "task_retry" || op === "task_handoff_preview") {
           // A malformed body is refused before any thread lookup.
           let command: ReturnType<typeof parseTaskClientCommand>;
           try { command = parseTaskClientCommand(operation); } catch { throw new CommandError("invalid"); }
@@ -3015,23 +3069,64 @@ export class Bosund {
           }
           if (!this.opts.identity.canWriteThread(thread)) throw new CommandError("not_target");
           if (store.isImportedThread(thread) || store.isNativeChildThread(thread)) throw new CommandError("read_only_thread");
-          const rt = this.threads.get(thread);
+          let rt = this.threads.get(thread);
           if (!rt || !this.taskWriterReady(thread)) throw new CommandError("busy");
           if (!this.taskTools) throw new CommandError("unsupported_op");
-          // One durable transaction: the journal savepoint, the result withdrawal and the command ledger.
-          const applied = rt.writer.atomic(() => {
-            const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody);
-            if (receipt.kind === "drop") return null;
-            const { op: _kind, replyTo: _replyTo, at: _at, ...disposition } = receipt.result;
-            persist({ kind: "final", result: disposition });
-            return disposition;
-          }, true);
-          if (!applied) {
-            ack();
-            return;
+          // What was read for the command, off the transaction that applies it.
+          const read = async (source: CarryFetch): Promise<CarryRead | null> => {
+            const records = await this.readCarry(source);
+            if (this.stopping || session !== this.session) return null;
+            this.authorizeCommand(opened);
+            rt = this.threads.get(thread);
+            if (!rt || !this.taskWriterReady(thread)) throw new CommandError("busy");
+            return records;
+          };
+          if (command.op === "task_handoff_preview") {
+            if (!profilesEnforced()) throw new CommandError("unsupported_op");
+            if (sender.role !== "client" || !this.opts.identity.list.isActive(sender.device)) throw new CommandError("not_client");
+            const first = this.subtasks.handoffPreview(command);
+            if ("reason" in first) throw new CommandError(first.reason);
+            if (!("fetch" in first)) throw new CommandError("internal_error");
+            const records = await read(first.fetch);
+            if (!records) return;
+            const built = this.subtasks.handoffPreview(command, records);
+            if (!("handoff" in built)) throw new CommandError("reason" in built ? built.reason : "internal_error");
+            result = { outcome: "accepted", disposition: "applied", handoff: built.handoff };
+            // The excerpt goes only to the requester, and only while both threads are still readable (§5.5.1).
+            payload = {
+              scope: { kind: "handoff", thread, child: first.fetch.childThread, writer: first.fetch.writer },
+              frames: [], expiresAt: this.now() + SEVEN_DAYS,
+            };
+          } else {
+            let carried: CarryRead | undefined;
+            if (command.op === "task_retry" && command.carry) {
+              const source = this.subtasks.carryFetch(sender, command);
+              if (source) {
+                const records = await read(source);
+                if (!records) return;
+                carried = records;
+              }
+            }
+            // One durable transaction: the journal savepoint, the result withdrawal and the command ledger.
+            const applied = rt.writer.atomic(() => {
+              const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody, undefined, carried);
+              if (receipt.kind === "drop") return null;
+              const { op: _kind, replyTo: _replyTo, at: _at, ...disposition } = receipt.result;
+              persist({ kind: "final", result: disposition });
+              return disposition;
+            }, true);
+            if (!applied) {
+              ack();
+              return;
+            }
+            result = applied;
           }
-          result = applied;
         } else if (TASK_POLICY_CLIENT_OPS.has(op) || op === "task_spawn" || op === "task_cancel" || op === "task_reopen") {
+          // Give-up (§8.1b) refuses a malformed body before any thread lookup, and needs a ready writer and the task service.
+          const abandoning = op === "task_cancel" && isClientTaskCancellation(operation) && Object.hasOwn(operation, "abandon");
+          if (abandoning) {
+            try { parseTaskClientCommand(operation); } catch { throw new CommandError("invalid"); }
+          }
           if (op === "task_reopen" || isClientTaskCancellation(operation)) {
             if (typeof operation.thread !== "string") throw new CommandError("invalid");
             thread = operation.thread;
@@ -3040,6 +3135,10 @@ export class Bosund {
               throw new CommandError(author && author !== this.deviceId ? "not_target" : "unknown_thread");
             }
             if (!this.opts.identity.canWriteThread(thread)) throw new CommandError("not_target");
+          }
+          if (abandoning) {
+            if (!this.taskWriterReady(thread)) throw new CommandError("busy");
+            if (!this.taskTools) throw new CommandError("unsupported_op");
           }
           const applied = store.atomic(() => {
             const receipt = this.subtasks.receiveCommand(sender, envelope.id, signedBody);
@@ -3779,7 +3878,7 @@ export class Bosund {
   /** Everything `sendTaskCommand` checks before it writes, with the envelope signed and sealed. Writes nothing. */
   private checkTaskCommand(thread: string, target: string, body: Record<string, unknown> & {
     op: "task_spawn" | "task_send" | "task_cancel";
-  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean }, at = this.now()) {
+  }, options?: { id?: string; localOnly?: boolean; idempotent?: boolean; replaces?: string | undefined }, at = this.now()) {
     if (!this.reads.ownsThread(thread)) throw new CommandError("not_found");
     this.opts.identity.list.requireOpen();
     if (this.opts.identity.list.get(target)?.revokedSeq !== undefined) throw new CommandError("target_revoked");
@@ -3798,7 +3897,8 @@ export class Bosund {
     const wire = options?.localOnly && body.op !== "task_cancel"
       ? { ...body, refs: this.wireTaskReferences(thread, target, sources) } : body;
     const { envelope, text } = this.taskEnvelope(target, options?.id ?? "cmd_" + crypto.randomUUID(), wire);
-    this.taskGrants.admit(thread, envelope, body, at, { ...(options?.idempotent && { idempotent: true }) });
+    this.taskGrants.admit(thread, envelope, body, at,
+      { ...(options?.idempotent && { idempotent: true }), ...(options?.replaces && { replaces: options.replaces }) });
     return { envelope, text, sources };
   }
 
@@ -3806,8 +3906,8 @@ export class Bosund {
    * A user retry's spawn checked in full, read-only: staging, content, ownership, identity, writer readiness, the
    * sealed envelope under its real command id, and the outbox admission at this time. The result is persisted as is.
    */
-  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined):
-    SealedSpawn | { reason: ResultReason } {
+  private sealRetrySpawn(spawn: Spawn, id: string, stageRefusal: (spawn: Spawn) => ResultReason | undefined,
+    replaces?: string): SealedSpawn | { reason: ResultReason } {
     const stage = stageRefusal(spawn);
     if (stage) return { reason: stage };
     const thread = spawn.parentThread;
@@ -3825,7 +3925,8 @@ export class Bosund {
     if (!this.taskWriterReady(thread)) return { reason: "busy" };
     const at = this.now();
     try {
-      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" }, { id, localOnly: true }, at);
+      const { envelope } = this.checkTaskCommand(thread, spawn.target, { ...wireSpawn(spawn), op: "task_spawn" },
+        { id, localOnly: true, replaces }, at);
       return { spawn: structuredClone(spawn), envelope, at };
     } catch (error) {
       const code = error instanceof CommandError || error instanceof ProtocolError ? error.code : undefined;
@@ -3963,20 +4064,21 @@ export class Bosund {
       if (!header || !Bun.deepEquals(header, { thread: spawn.parentThread, task: spawn.task, attempt: spawn.attempt, run: spawn.parentRun }) ||
           runtime!.info.mode !== start.mode || runtime!.info.cwd !== cwd) throw new CommandError("invalid");
       if (profilesEnforced() && !childRuntimeMatches(childHeader!, runtime!.info.runtime, spawn)) throw new CommandError("invalid");
-      const result = await runtime!.startTask(start.input, () => {
-        return this.identityReady && tasks.beginStart(token, start);
+      const result = await runtime!.startTask(start.input, (_run, _gen, first) => {
+        return this.identityReady && tasks.beginStart(token, start, first);
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
       }, "new", undefined, workspaceRequest ? {
         ...(spawn.exactStart && { prepare: () => this.workspaces.verifyInitial(start.childThread, { exact: true }) }),
-      } : undefined);
+      } : undefined, spawn.handoff !== undefined);
       if (result && "deferred" in result) {
         // The runtime session changed during preparation: the claim is released below and taken again.
         deferred = true;
       } else if (result && "refused" in result && result.gated) {
         // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
+        result.settle?.();
       } else if (result && "refused" in result) {
         const inventory = this.opts.discovery?.inventory.inventory().find(entry => entry.id === spawn.runtime);
         const startFailure = inventory?.installed === false ? "runtime_missing"
@@ -3985,6 +4087,7 @@ export class Bosund {
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_unavailable",
           // An exact start has no failed-start successor: it would not carry the requirement the user approved.
           ...(spawn.orchestrationVersion === 1 && !spawn.exactStart && startFailure && { startFailure }) });
+        result.settle?.();
       }
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
@@ -4027,8 +4130,11 @@ export class Bosund {
     const row = limit.attempt ? tasks.journal.target(limit.attempt) : null;
     if (!row?.startClaim || !row.runtimeGen || row.childThread !== thread || row.run !== run) return;
     const id = { task: row.task, attempt: row.attempt };
+    // A child that asked for a secret is never carried (§8.8); no run is active at a pause, so none appears later.
+    const secret = this.opts.store.items(thread, "secret_request").length > 0;
     if (tasks.runtimeState({ id, childThread: thread, claim: row.startClaim, run, runtimeGen: row.runtimeGen },
-      { ...id, state: "paused", reason: "usage_limit", limit })) this.wakeTasks();
+      { ...id, state: "paused", reason: "usage_limit",
+        limit: { ...limit, ...(secret && profilesEnforced() && { noCarry: "secret_request" as const }) } })) this.wakeTasks();
   }
 
   private observeChildRun(thread: string, run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void {
@@ -4288,10 +4394,20 @@ export class Bosund {
             break;
           }
           case "spawn": break; // Committed to the sealed outbox with the attempt.
+          case "notice": {
+            const { parentThread, parentRun, item, data } = effect;
+            if (!this.taskThreadKept(parentThread)) break;
+            const runtime = this.threads.get(parentThread);
+            if (!runtime || !this.taskWriterReady(parentThread)) continue;
+            if (!this.opts.store.item(parentThread, item)) {
+              runtime.writer.write({ kind: "notice", item, run: parentRun, status: "completed", ts: this.now(), data });
+            }
+            break;
+          }
           case "cancel": {
             const row = tasks.journal.parent(effect.id.attempt);
             tasks.journal.atomic(() => {
-              if (row && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
+              if (row && !row.abandoned && (row.state === "cancelling" || (row.state === "done" && !row.current))) this.sendTaskCommand(row.parentThread, effect.to, {
                 ...effect.id, op: "task_cancel", reason: effect.reason,
               }, { id: "cmd_task_cancel_" + id, defer: true });
               tasks.journal.finishEffect(id);
@@ -4622,6 +4738,7 @@ export class Bosund {
       : isTerminal(row.state) ? "failed" : "waiting";
     const outcome = row.outcome?.state === row.state ? row.outcome : undefined;
     const run = row.state === "stalled" ? row.outcome?.run : outcome?.run;
+    const retirement = this.subtasks.retirementCard(row);
     let card: RecordBody = { item: row.task, kind: "task", run: row.parentRun, ts: row.since, status, data: {
       task: row.task, attempt: row.attempt, state: row.state, since: row.since,
       ...(row.state !== "queued" && { childThread: row.childThread }),
@@ -4635,7 +4752,8 @@ export class Bosund {
       ...(row.delegation?.dependencies.length && { dependsOn: row.delegation.dependencies }),
       ...(run && { run }), ...(outcome?.reason && { reason: outcome.reason }),
       ...(row.breaker?.state === "open" && { reason: "start_breaker_open" }),
-      ...(row.queueApproved && row.state === "blocked" && { reason: "queue_full" }),
+      ...(row.queueApproved && row.state === "blocked" && !this.subtasks.taskRetirementPending(row.task) && { reason: "queue_full" }),
+      ...retirement,
       ...(outcome?.pending && { pending: outcome.pending }), ...(outcome?.limit && { limit: outcome.limit }),
       ...(outcome?.resultFormat === "json" ? { resultFormat: "json",
         ...(outcome.result !== undefined && { result: outcome.result }),
@@ -4651,8 +4769,11 @@ export class Bosund {
         parentHistory: false,
       } } };
       // A reader checks the retry action against the exact text sent, so the action needs the context beside it.
+      // The reassign action binds that text too.
       const retry = this.subtasks.retryCard(row);
-      const withRetry = retry && { ...withContext, data: { ...withContext.data, retry } };
+      const reassign = this.subtasks.reassignCard(row);
+      const withRetry = (retry || reassign) &&
+        { ...withContext, data: { ...withContext.data, ...(retry && { retry }), ...(reassign && { reassign }) } };
       // Keep the state and prompt bindings intact when the child record is needed for the full context.
       if (withRetry && rt.writer.measure(withRetry, true) <= rt.writer.maxBytes) card = withRetry;
       else if (rt.writer.measure(withContext, true) <= rt.writer.maxBytes) card = withContext;
@@ -4850,6 +4971,13 @@ export class Bosund {
         return Bun.deepEquals(this.checkoutBinding(scope.thread, scope.repo), scope.binding);
       } catch { return false; }
     }
+    if (scope.kind === "handoff") {
+      const { store, identity } = this.opts;
+      const local = scope.writer === this.deviceId;
+      return !identity.list.frozen && identity.list.isActive(sender) && identity.list.get(sender)?.role === "client" &&
+        identity.list.isActive(scope.writer) && !!store.thread(scope.thread) && identity.canWriteThread(scope.thread) &&
+        !store.deletionFenced(scope.child) && (!local || !!store.thread(scope.child));
+    }
     if (scope.kind !== "github_preview") return this.reads.allows(sender, scope);
     return this.now() < scope.expiresAt && this.now() < scope.until &&
       this.githubPreviewProjectMatches(sender, scope, scope.target);
@@ -4870,16 +4998,24 @@ export class Bosund {
     const store = this.opts.store;
     store.expireFrames(this.now());
     const entries = store.pendingPrivateReplies();
-    const preview = entries.find(({ sender, id, scope }) => scope.kind === "github_preview" && !skipped.has(id) && this.allowsPrivateReply(sender, scope));
+    // A reply that depends on state held elsewhere is checked there before every enqueue and replay.
+    const remote = (scope: ReadScope) => scope.kind === "github_preview" || scope.kind === "handoff" && scope.writer !== this.deviceId;
+    const preview = entries.find(({ sender, id, scope }) => remote(scope) && !skipped.has(id) && this.allowsPrivateReply(sender, scope));
     for (const { sender, id, scope } of entries) {
-      if (scope.kind !== "github_preview" && this.allowsPrivateReply(sender, scope) && this.queuePrivateReply(sender, id)) return;
+      if (!remote(scope) && this.allowsPrivateReply(sender, scope) && this.queuePrivateReply(sender, id)) return;
     }
-    if (this.checkingPreviewReply || preview?.scope.kind !== "github_preview") return;
+    if (this.checkingPreviewReply || !preview || preview.scope.kind !== "github_preview" && preview.scope.kind !== "handoff") return;
     this.checkingPreviewReply = true;
     const { sender, id, scope } = preview;
     const session = this.session;
     const allowed = () => session === this.session && !this.stopping && this.allowsPrivateReply(sender, scope);
-    void this.githubPreviews.canDeliver(scope, allowed).then(valid => {
+    // The account service confirms the child's history was not deleted, as remote recall does.
+    const checked = scope.kind === "handoff"
+      ? threadLive(scope.child, scope.writer, {
+        identity: this.opts.identity, signal: this.carryAbort.signal, ...(this.opts.relay && { relay: this.opts.relay }),
+      })
+      : this.githubPreviews.canDeliver(scope as Extract<ReadScope, { kind: "github_preview" }>, allowed);
+    void checked.then(valid => {
       this.checkingPreviewReply = false;
       if (valid && allowed() && this.queuePrivateReply(sender, id)) return;
       skipped.add(id);
@@ -4921,10 +5057,12 @@ export class Bosund {
       outcome: result.outcome === "accepted" ? `accepted:${result.disposition}` : `${result.outcome}:${result.reason}`,
       resultId: reply.id, result: sealed,
     }, this.now(), payload);
-    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS;
+    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS ||
+      // The sealed excerpt and its two-thread read scope are one disposition, durable before the acknowledgement (§5.5.1).
+      op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;
@@ -6107,6 +6245,12 @@ export class Bosund {
             released: () => this.wakeTasks(),
           },
           taskRecord: (body, gen) => this.observeChildRecord(info.thread, gen, body),
+          carried: {
+            pending: () => this.subtasks.pendingFirstTurn(info.thread),
+            accept: attempt => this.subtasks.journal.acceptIncoming(attempt),
+            refuse: (attempt, run) => { if (this.subtasks.refuseFirstTurn(attempt, run)) this.wakeTasks(); },
+            unconfirmed: (attempt, run) => this.unconfirmedAttempt(attempt, run),
+          },
           taskAnswered: (run, gen, request, item) => {
             const ref = this.childRun(info.thread, gen, run);
             if (ref && this.subtasks?.resolveQuestion(ref, request, item)) {

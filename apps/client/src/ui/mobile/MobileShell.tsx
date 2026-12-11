@@ -1,5 +1,6 @@
 // The iPhone window: four tabs (线程, 子任务, 用量, 设置) at the root, pages pushed over them, one sheet at a time.
 // It is the iOS counterpart of `AppShell` over the same `Store`; every screen reads and changes data through it.
+import { PausedDialogs } from "../PausedActions";
 import { cleanup, computed, effect, safeArea, Text, untracked, View } from "nsh";
 import { NavPage, NavStack } from "nsh/base";
 import { pointerWatch } from "../decisionGuard";
@@ -164,6 +165,7 @@ export function MobileShell(props: {
       </NavStack>
       <If when={nav.sheet()}>{(current) => sheetScreen(current(), env)}</If>
       <If when={store.taskRetryRequest()}>{(request) => <Each of={[JSON.stringify(request())]} key={(k) => k}>{() => <MobileSubtaskRetrySheet store={store} />}</Each>}</If>
+      <PausedDialogs store={store} />
       <If when={store.profileExplainer()}><MobileProfileSheet store={store} /></If>
       <If when={store.forkSheet()}><MobileForkSheet store={store} /></If>
     </View>

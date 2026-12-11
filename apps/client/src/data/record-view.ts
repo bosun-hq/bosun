@@ -25,6 +25,7 @@ import { taskResultDeliveries } from "./task-result-delivery";
 import { subtaskTitle } from "./subtask-title";
 import { contextFromTask, subtaskPlanReview } from "./subtask-records";
 import { retryContextOf, subtaskRetryOf } from "./subtask-retry";
+import { pausedFieldsOf } from "./paused-actions";
 import { MODE_LABEL } from "./permissions";
 import { isKnownRuntime, runtimeLabel } from "./runtime-identity";
 import { recordTraits, runtimeById, type ClientRuntime } from "./runtime-registry";
@@ -601,6 +602,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
     // §8.8: the writer's retry offer, only when it validates against this card and this parent thread.
     const offer = subtaskRetryOf(body, id);
     const retry = offer && { ...offer, ...retryContextOf(items, body, other => taskItem(other).title) };
+    const paused = pausedFieldsOf(body, id);
     return {
       id: itemId, title, machine: machineId, runtime: runtime(object(body.data.target).runtime), state, updatedAt: body.ts,
       ...(task && { task }), ...(attempt && { attempt }), ...(canLinkChild && { childThreadId }),
@@ -609,6 +611,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
       ...(dependsOn && { dependsOn }), ...(blockedBy && { blockedBy }), ...(supersedes && { supersedes }),
       ...(breaker && { breaker }), ...(latest && { latest }), ...(delivery && { resultDelivery: delivery }),
       ...(retry && { retry }),
+      ...(Object.keys(paused).length && { paused }),
       ...(taskProfileOf(body.data) && { profile: taskProfileOf(body.data)! }),
       ...(state === "blocked" && awaitingSourceApproval(body.data) && { awaitingApproval: true as const }),
     };

@@ -145,6 +145,8 @@ export type ReadScope =
   | PreviewScope
   | { kind: "pr_checkout"; thread: string; repo: string; binding: CheckoutBinding }
   | { kind: "file" | "pr"; thread: string; epoch: number; root: string }
+  /** A `task_handoff_preview` reply: the parent thread and the paused child thread, at the child's writer (§5.5.1). */
+  | { kind: "handoff"; thread: string; child: string; writer: string }
   | { kind: "ref"; thread: string; epoch: number; ref: string };
 export type PrivateReply = { scope: ReadScope; frames: readonly SealedFrame[]; expiresAt: number };
 type TaskReferenceHandoff = { taskReferences?: { attempt: string; entries: readonly TaskReference[] } };

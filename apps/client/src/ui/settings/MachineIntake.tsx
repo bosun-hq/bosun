@@ -70,6 +70,8 @@ export type RemovalTarget = { id: string; name: string };
 
 export function RemoveDialog(props: {
   target: RemovalTarget; last: boolean; enabled: () => boolean; remove: () => Promise<MachineRemovalResult>; close: () => void;
+  /** More to say before removing this machine. */
+  note?: () => string | undefined;
 }) {
   const busy = signal(false);
   const failure = signal<RemoveFailure | null>(null);
@@ -91,6 +93,7 @@ export function RemoveDialog(props: {
     height={done() ? 200 : props.last ? 600 : 540} dismissable={!busy()}>
     <If when={done()} else={<>
       <Bullets lines={removeLines(props.target.name, props.last)} />
+      <If when={props.note?.()}>{text => <Text testID="settings-machine-remove-note" class="text-sm text-warning-fg">{text()}</Text>}</If>
       <If when={failure()}>{miss =>
         <Text testID="settings-machine-remove-error" class="text-sm text-danger">{removeFailureMessages[miss().kind]}</Text>}</If>
       <View class="mt-1.5 flex-row items-center justify-end gap-2">

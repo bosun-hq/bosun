@@ -3880,7 +3880,7 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
     expect(() => openDiscovery(first, { list: f.client.list, accountKeys: new Keyring(f.account) })).toThrow("no account key k1");
     expect(opened).toEqual({
       name: "Hermetic Mini", at: now, taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, sshHost, homeDirectory,
-      prCheckoutRefusalDetails: true, sendNotAfter: true, taskUserRetry: true, threadFork: true,
+      prCheckoutRefusalDetails: true, sendNotAfter: true, taskUserRetry: true, pauseActions: true, threadFork: true,
       // Profile subtasks and each rule's profile permission, outside the closed settings projection.
       taskProfileChildren: true, taskProfilePolicy: { revision: 0, default: [], peers: [] },
       ...(scratchThreads && { scratchThreads }),

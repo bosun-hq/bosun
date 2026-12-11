@@ -9,7 +9,7 @@
 // (Desktop-Interactions, 状态与错误). A record the timeline has another row for, or that only carries machine state, is hidden.
 // A code this table does not know keeps the record's own text as a card, as plain text and cut to a bounded length.
 import { FORK_NOTICE_CODES } from "@bosun/protocol";
-import { RUNTIMES } from "./runtime-registry";
+import { runtimeById, RUNTIMES } from "./runtime-registry";
 import type { NoticeItem } from "./types";
 
 export type NoticeForm = "line" | "card" | "hidden";
@@ -82,7 +82,24 @@ const table = new Map<string, Entry>([
   ["hash_chain_break", card("danger", "记录链校验失败")],
   ["snapshot_too_large", line("快照超过大小限制，完整历史仍可查看", "warning", "alert")],
   ["runtime_unavailable", card("danger", "原会话已不可用", "无法接着暂停的会话继续。")],
+  // A paused thread ended or switched (§5.7, §10.3): quiet, nothing for the person to do.
+  ["limit_ended", data => {
+    const runtime = runtimeById(data.runtime)?.label;
+    return { form: "line", tone: "neutral", icon: "stop", body: "",
+      title: data.reason === "runtime_switched" ? `已换${runtime ? `到 ${runtime}` : "运行时"}，这一轮不会再续跑` : "这一轮不再续跑" };
+  }],
   // Subtasks.
+  // Carried context, said only from this record (§8.8). Counts are structured fields; the delivered text is not shown here.
+  ["task_handoff", data => {
+    const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    const entries = count(data.entries);
+    const dropped = count(data.dropped);
+    const title = data.delivered === "" ? "上下文未送入：超出该运行时的预算"
+      : entries !== undefined && dropped !== undefined && dropped <= entries
+        ? `上下文已送入（${entries - dropped} 段，略去 ${dropped} 段）` : "上下文已送入";
+    return { form: "line", tone: "neutral", icon: "stop", title, body: "" };
+  }],
+  ["task_abandoned", card("warning", "已放弃一个子任务的原尝试", "没有确认它已停止，它之后的结果会被拒收。")],
   ["task_dispatched", line("前置任务已完成，任务已派发")],
   ["dependency_failed", card("warning", "前置任务失败", "这个任务不会开始。")],
   ["task_result_delivered", hidden],

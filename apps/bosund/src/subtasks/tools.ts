@@ -200,6 +200,8 @@ export interface TaskTarget {
   taskOrchestrationV1?: true;
   /** The target admits subtasks under the profiles its runtime rows list (§§8.4, 8.6). */
   taskProfileChildren?: true;
+  /** §11.5: the machine implements the actions on paused work and takes carried context. */
+  pauseActions?: true;
   /** The single default model each runtime publishes in a structured catalog, by runtime id. */
   defaultModels?: Record<string, string>;
 }
@@ -494,7 +496,7 @@ export class TaskTools {
    */
   private listedTarget(target: TaskTarget) {
     const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
-      worktreeBaseExact: _exact, ...listed } = target;
+      worktreeBaseExact: _exact, pauseActions: _pause, ...listed } = target;
     const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
       if (!this.tasks.journal.profiles) return [runtime];
       const profile = runtimeProfile(runtime.id);
@@ -1047,7 +1049,7 @@ export class TaskTools {
     if (caller.mode === "read_only") throw new TaskToolError("read_only");
     const previous = owned(this.tasks, caller, input.task);
     if (previous.breaker?.state === "open") throw new TaskToolError("breaker_open");
-    if (this.tasks.retirementPending(previous)) throw new TaskToolError("busy");
+    if (this.tasks.taskRetirementPending(previous.task)) throw new TaskToolError("busy");
     const delegate = previous.delegation;
     if (!delegate || previous.outcome?.reason === "too_large") invalid();
     const original = delegate.input;
@@ -1110,7 +1112,7 @@ export class TaskTools {
     if (input.delivery === "steer" && (!["running", "stalled"].includes(previous.state) || run !== input.expectedRun)) {
       return { task: previous.task, attempt: previous.attempt, outcome: "stale_run" };
     }
-    if (!SEND_STATES.has(previous.state)) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
+    if (!SEND_STATES.has(previous.state) || previous.abandoned) return { task: previous.task, attempt: previous.attempt, outcome: "closed" };
     let delivery: ReturnType<TaskToolsHost["send"]> | undefined;
     await this.authorize(caller, "send_to_task", {
       ...input, target: previous.target, attempt: previous.attempt, run: run ?? null,
@@ -1118,7 +1120,7 @@ export class TaskTools {
       mode: previous.effectiveMode ?? "approval_required", model: previous.delegation.input.model ?? null,
     }, () => {
       const row = stableAttempt(this.tasks, caller, previous);
-      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) ||
+      if (row.outcome?.run !== run || !SEND_STATES.has(row.state) || row.abandoned ||
           (input.delivery === "steer" && !["running", "stalled"].includes(row.state))) throw new TaskToolError("declined");
       delivery = this.host.send(row, input, caller.signal);
     });

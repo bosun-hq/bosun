@@ -287,6 +287,8 @@ export function retryConfirmation(input: RetryConfirmationInput): RetryConfirmat
   ];
   const reason = input.reason ?? retry.reason;
   const warnings = [
+    // A carried first turn of unknown delivery may have run in part (§8.8).
+    ...(reason === "delivery_unconfirmed" ? ["上一次尝试可能已经执行过。"] : []),
     ...(base !== undefined && (reason === "invalid_base" || reason === "not_a_repo")
       ? ["上一次尝试在那台机器上无法使用这个 ID 或项目。"] : []),
     retry.turnsSince > 0 ? `上一次尝试结束后，父线程已经运行了 ${retry.turnsSince} 个回合。` : "上一次尝试结束后，父线程还没有运行新的回合。",
@@ -321,6 +323,8 @@ export const TASK_RETRY_REJECTIONS: ReadonlySet<string> = new Set([
   "breaker_open", "retry_limit", "bind_mismatch", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
   "runtime_unavailable", "unsupported_target", "unknown_project", "queue_full", "too_large", "fork", "unavailable",
   "internal_error", "missing_checkpoint", "wrong_account", "list_behind",
+  // A reassign (§8.8).
+  "dispatch_unknown", "carry_secret", "same_runtime",
 ]);
 
 /** Reasons only a retry has, each said in its own words. */

@@ -148,7 +148,7 @@ export function taskCommandFailure(error: unknown, sealed = true): TaskCommandOu
 
 const REJECTIONS: ReadonlySet<string> = new Set([
   "invalid", "not_client", "unknown_thread", "not_target", "stale_attempt", "closed", "breaker_not_open", "busy", "unsupported_op",
-  "unavailable", "internal_error", "missing_checkpoint", "wrong_account", "fork",
+  "unavailable", "internal_error", "missing_checkpoint", "wrong_account", "fork", "target_not_revoked",
 ]);
 const ACCEPTED_FIELDS = ["op", "replyTo", "outcome", "disposition", "thread", "at", "ckpt"];
 const REJECTED_FIELDS = ["op", "replyTo", "outcome", "reason", "at", "ckpt"];

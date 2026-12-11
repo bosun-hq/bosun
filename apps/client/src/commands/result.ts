@@ -8,7 +8,7 @@ import { TASK_CANCEL, TASK_REOPEN, parseTaskCommandReply } from "../data/subtask
 import { TASK_RETRY, TASK_RETRY_REJECTIONS } from "../data/subtask-retry";
 import { CONTINUE_IMPORT } from "./import-continuation";
 import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
-import { readProjectWorkspaces, type ProjectWorkspaces } from "@bosun/protocol";
+import { readProjectWorkspaces, type HandoffPreview, type ProjectWorkspaces } from "@bosun/protocol";
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -22,7 +22,7 @@ const REASONS = new Set([
   "not_limited", "no_reset_time", "dispatch_unknown", "probe_unknown", "limited",
   "invalid_path", "invalid_ref", "invalid_range", "denied", "not_found", "unavailable", "unsupported_content",
   "unsupported_setting", "read_only_thread", "unknown_rule", "stale_rule", "unknown_candidate", "duplicate", "not_readable",
-  "artifact_deleted", "thread_archived",
+  "artifact_deleted", "thread_archived", "same_runtime", "carry_secret", "target_not_revoked",
 ]);
 const FORK_REASONS = new Set(["stale_runtime", "unsupported_target", "project_removed", "invalid_base", "not_a_repo"]);
 const MCP_REASONS = new Set([
@@ -54,7 +54,7 @@ export function resultCommandId({ from, to, id }: Pick<CommandEnvelope, "from" |
   return `res_${base32(hash).slice(0, 26)}`;
 }
 
-type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number; projectWorkspaces?: ProjectWorkspaces };
+type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number; projectWorkspaces?: ProjectWorkspaces; handoff?: HandoffPreview };
 
 export type CommandResult = ResultDetails & (
   | { outcome: "accepted"; disposition: "queued" | "dispatched" | "applied" }
@@ -72,6 +72,17 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
   // §5.5, §8.1a, §8.8: closed replies naming the parent thread of the signed request (a retry has reasons of its own).
   if (op === TASK_CANCEL || op === TASK_REOPEN) return parseTaskCommandReply(body, thread);
   if (op === TASK_RETRY) return parseTaskCommandReply(body, thread, TASK_RETRY_REJECTIONS);
+  // §8.8: a private reply; the excerpt is checked against its own digest by the shared parser.
+  if (op === "task_handoff_preview") {
+    const reply = parseCommandResult(body);
+    const common = { replyTo: reply.replyTo, at: reply.at };
+    if (reply.outcome === "accepted" && reply.disposition === "applied" && reply.handoff) {
+      return { ...common, outcome: reply.outcome, disposition: reply.disposition, handoff: reply.handoff };
+    }
+    if (reply.outcome !== "accepted" && reply.reason) return { ...common, outcome: reply.outcome, reason: reply.reason };
+    throw new ProtocolError("invalid", "Unexpected handoff preview reply");
+  }
+  if (Object.hasOwn(body, "handoff")) throw new ProtocolError("invalid", "Unexpected handoff result");
   if (op === PR_CHECKOUT) return parsePrCheckoutReply(body, thread, checkoutRefusalDetails);
   if (Object.hasOwn(body, "prCheckout")) throw new ProtocolError("invalid", "Unexpected PR checkout result");
   if (op === CONTINUE_IMPORT) {

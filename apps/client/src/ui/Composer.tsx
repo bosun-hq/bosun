@@ -1,6 +1,7 @@
 // The composer (Desktop-Thread.dc.html, canvas v25): a bordered box with optional chips (reply
 // target, quoted snapshots), the input and a toolbar; a quiet meta row below it.
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
+import { CarryOnChip } from "./PausedActions";
 import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
@@ -414,6 +415,7 @@ export function Composer(props: {
       {/* The usage strip (#116 A1–A4) sits on the box's top edge, one per thread. */}
       <View>
       <LimitStrip store={s} />
+      <CarryOnChip store={s} />
       <View ref={(v) => { cardRef = v; measured(props.secondary ? "split-composer-card" : "composer-card")(v); }}
         onLayout={({ bounds }) => cardWidth.set(bounds.size.width)}
         testID="composer-card" class="rounded-2xl border border-border bg-surface shadow-xs" classList={{ "rounded-t-none": !!s.limits.strip() }}>

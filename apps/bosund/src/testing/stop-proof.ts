@@ -158,12 +158,16 @@ export interface PausedChild {
   child: ChildRuntime;
   target: { bosund: Bosund; store: DaemonStore; identity: MachineIdentity };
   parent: { bosund: Bosund; store: DaemonStore };
+  /** Stops the parent machine's daemon, and starts it again on the same database. */
+  stopParent(): Promise<void>;
+  startParent(): Promise<void>;
   thread: string;
   childThread: string;
   task: string;
   attempt: string;
   pauseRun: string;
   anchor?: string;
+  parentStarts: StartRunInput[];
   /** The parent agent's own tool call. */
   tool(name: string, input: Record<string, unknown>): Promise<unknown>;
   /** A client command to the machine that runs the child. */
@@ -190,11 +194,19 @@ export interface PausedChild {
   cleanup(): Promise<void>;
 }
 
-export async function pausedChild({
-  withAnchor = false,
-  runtime = "codex",
-  openAdapter,
-}: { withAnchor?: boolean; runtime?: RuntimeAdapter["runtime"]; openAdapter?: AdapterFactory } = {}): Promise<PausedChild> {
+export interface PausedChildOptions {
+  /** Hold one finished parent turn before the task, and give its reply as `anchor`. */
+  withAnchor?: boolean;
+  runtime?: RuntimeAdapter["runtime"];
+  openAdapter?: AdapterFactory;
+  /** For the tests of reassign (§8.8): both machines take carried context, and the parent machine is a destination. */
+  pauseActions?: boolean;
+  /** What the parent machine's runtime does with a start; the default fake accepts it. */
+  parentStart?: (input: StartRunInput) => StartRunResult | Promise<StartRunResult> | undefined;
+}
+
+export async function pausedChild(options: PausedChildOptions = {}): Promise<PausedChild> {
+  const { withAnchor = false, runtime = "codex", openAdapter } = options;
   const fx = await fixture({ signedRelay: true });
   const clock = new Clock();
   const child = new ChildRuntime(clock);
@@ -205,22 +217,39 @@ export async function pausedChild({
   });
   let target = await startTarget();
   let binding: NonNullable<AdapterConfig["taskMcp"]> | undefined;
-  const parent = await fx.bosund({
+  /** The turns the parent machine's runtimes were asked to start. */
+  const parentStarts: StartRunInput[] = [];
+  const startParent = () => fx.bosund({
+    ...(options.pauseActions && { limitClock: clock, processProof: child.proof }),
     taskMcp: {
       targets: () => [{
         device: fx.peer.device, name: "target", online: true, lastSeen: 1, taskOrchestrationV1: true,
         projects: [{ id: fx.project.id, name: "fixture" }],
-        runtimes: [{ id: runtime, loggedIn: true, models: [], limited: false }], policy: "accept",
-      }],
+        runtimes: [{ id: runtime, loggedIn: true, models: options.pauseActions ? ["test-model"] : [], limited: false }],
+        policy: "accept", ...(options.pauseActions && { pauseActions: true as const, defaultModels: { [runtime]: "test-model" } }),
+      }, ...(options.pauseActions ? [{
+        device: fx.machine.device, name: "parent", online: true, lastSeen: 1, taskOrchestrationV1: true as const,
+        pauseActions: true as const, projects: [{ id: fx.project.id, name: "fixture" }],
+        runtimes: [{ id: "claude", loggedIn: true, models: ["test-model"], limited: false }], policy: "accept" as const,
+        defaultModels: { claude: "test-model" },
+      }] : [])],
       cap: () => "auto",
+      ...(options.pauseActions && { admit: () => ({ state: "accepted" as const, cap: "auto" as const }) }),
     },
     openAdapter: async (_info, config) => {
-      binding = config.taskMcp;
-      return Object.assign(await FakeRuntimeAdapter.open(config), {
+      binding ??= config.taskMcp;
+      const adapter = await FakeRuntimeAdapter.open(config);
+      const start = adapter.startRun.bind(adapter);
+      return Object.assign(adapter, {
         route: { provider: "claude", model: null, mode: "full_access" as const },
+        startRun: async (input: StartRunInput) => {
+          parentStarts.push(input);
+          return options.parentStart?.(input) ?? start(input);
+        },
       });
     },
   });
+  let parent = await startParent();
   const thread = await fx.createThread("claude", { mode: "auto" });
   let anchor: string | undefined;
   if (withAnchor) {
@@ -254,9 +283,9 @@ export async function pausedChild({
     ["cancelled", "done", "failed"].includes(effect.ack.state));
   const context: PausedChild = {
     ...(anchor && { anchor }),
-    fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!,
+    fx, clock, child, thread, childThread, task, attempt, pauseRun: limit().run!, parentStarts,
     get target() { return target; },
-    parent,
+    get parent() { return parent; },
     tool,
     call: command => client.call(command) as unknown as Promise<Record<string, unknown>>,
     resume: () => client.call({
@@ -283,6 +312,11 @@ export async function pausedChild({
       await until(() => parent.bosund.subtasks.journal.parent(attempt)?.state === state, 3000, "parent has the terminal ack");
     },
     stopped: () => until(() => !journal().stopRequested(attempt) && journal().openSubmissions(attempt).length === 0, 3000, "stop complete"),
+    stopParent: async () => {
+      await parent.bosund.stop();
+      parent.store.close();
+    },
+    startParent: async () => { parent = await startParent(); },
     restart: async () => {
       await target.bosund.stop();
       target.store.close();

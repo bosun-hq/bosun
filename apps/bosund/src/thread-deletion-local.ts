@@ -84,9 +84,12 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
   const hasPeerMessages = !!hasTable.get("subtask_peer_messages");
   const hasUserRetries = !!hasTable.get("subtask_user_retry");
   const hasProfileState = !!hasTable.get("subtask_profile_authorization") && !!hasTable.get("native_profile_fence");
+  const reassignTables = ["subtask_reassign", "subtask_reassign_incoming"].filter(table => hasTable.get(table));
   if (hasUserRetries) {
-    // Select the counters before their parent rows are gone.
-    db.query(`DELETE FROM subtask_task_counter WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})`).run(thread);
+    // Keep the allowance while any parent attempt of the task survives this purge.
+    db.query(`DELETE FROM subtask_task_counter
+      WHERE task IN (SELECT task FROM subtask_parent WHERE ${linked})
+      AND task NOT IN (SELECT task FROM subtask_parent WHERE NOT (${linked}))`).run(thread);
   }
   for (const { attempt } of attempts) {
     if (hasUserRetries) {
@@ -96,8 +99,9 @@ function purgeTaskRows({ log: { db } }: DaemonStore, thread: string): void {
       db.query("DELETE FROM native_profile_fence WHERE kind IN ('parent', 'target') AND key = ?").run(attempt);
       db.query("DELETE FROM subtask_profile_authorization WHERE attempt = ?").run(attempt);
     }
+    // A reassign row goes only with its own attempt: the replaced one's purge leaves the replacement's obligation.
     for (const table of ["subtask_parent", "subtask_target", "subtask_heartbeat_key", "subtask_reference", "subtask_result_claim",
-      "ref_task_attempts", "ref_task_grants", "ref_task_outbox"]) {
+      "ref_task_attempts", "ref_task_grants", "ref_task_outbox", ...reassignTables]) {
       db.query(`DELETE FROM ${table} WHERE attempt = ?`).run(attempt);
     }
     if (hasPeerMessages) {

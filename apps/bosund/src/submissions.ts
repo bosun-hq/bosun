@@ -16,7 +16,7 @@ export interface Submission {
   thread: string;
   /** The subtask attempt of the thread. */
   attempt: string | null;
-  purpose: "limit_resume" | "legacy";
+  purpose: "limit_resume" | "legacy" | "first_turn";
   runtime: string;
   boot: string;
   process: BoundProcess | null;

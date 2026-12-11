@@ -83,6 +83,7 @@ import { serverDiscovery as classifyServers, type DevelopmentPortTarget, type Ve
 import type { Editors } from "./editors";
 import { type DataSource, StaleRunError } from "./data/source";
 import { createLimitStore } from "./limitStore";
+import { createPausedStore } from "./store-paused";
 import { createIncomingTaskStore } from "./incomingTaskStore";
 import { canMergePullRequest, samePullRequest } from "./data/types";
 import type { Project } from "./data/projects";
@@ -1068,6 +1069,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   });
   const readOnlyChild = computed(() => readOnlyChildOf(source, summary()));
   const readOnly = computed(() => threadReadOnly(source, summary()));
+  /** Reassign, give-up and the two actions at a pause (§8.8, §8.1b, §5.7). */
+  const paused = createPausedStore({
+    source, threads, summary, selectedId, machines, connection, readOnly, imported: thread => isImported(thread),
+    projects: () => registeredProjects(),
+    pause: thread => limits.snapshot().threads[thread] ?? null,
+    queuedCount: () => queued().length,
+    working: () => working(),
+    send: async (_thread, text) => send(text, false),
+  });
   /** Approval and plan decisions in a delegated child use the child's own signed, once-only request. */
   const approvalReadOnly = computed(() => approvalReadOnlyOf(source, summary()));
   /** §8.3 also allows a signed answer to the child's exact question. The composer stays read-only. */
@@ -2838,8 +2848,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     // A runtime that runs only under a profile is switched to only with the profile the person consented to on the switch
     // confirmation; the source checks it against the writer's inventory again before signing.
     const profileArgs: [ProfileId?] = profile === undefined ? [] : [profile];
-    await source.switchThreadRuntime(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime),
-      { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) }, ...profileArgs);
+    const pause = paused.openPause();
+    const settings = { ...(model && { model }), ...(effort && { effort }), ...(fast !== undefined && { fast }) };
+    // At a usage pause the switch names it, and ends it (§10.3).
+    if (pause?.thread === id) {
+      await source.pausedActions!.switchAtPause(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime), pause.pauseId,
+        settings, ...profileArgs);
+    } else {
+      await source.switchThreadRuntime(id, summary()?.runtimeEpoch ?? 0, runtimeId(choice.runtime), settings, ...profileArgs);
+    }
     if (ledger.metadata(id, "summary")?.writerSettings?.record !== writerRecord) return;
     legacySettings.update(all => {
       if (!(id in all)) return all;
@@ -4197,6 +4214,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     runSubtaskControl,
     limitCancel,
     limitCancelRefusal,
+    paused,
     subtaskRetry: subtaskRetryFor,
     subtaskRetryPress,
     taskRetryRequest,

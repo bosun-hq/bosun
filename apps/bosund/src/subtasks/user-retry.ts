@@ -44,8 +44,11 @@ export interface UserRetryHost {
   allowChildSpawn(): boolean;
   /** The parent's current adapter generation, or "" when none is loaded. */
   runtimeGen(thread: string): string;
-  /** Everything staging and the sealed outbox would check, with the real command id; nothing is written. */
-  sealSpawn(spawn: Spawn, commandId: string): SealedSpawn | { reason: ResultReason };
+  /**
+   * Everything staging and the sealed outbox would check, with the real command id; nothing is written. `replaces`: the
+   * attempt a reassign cancels as it creates this one.
+   */
+  sealSpawn(spawn: Spawn, commandId: string, replaces?: string): SealedSpawn | { reason: ResultReason };
   /**
    * How a `claimed` result of the ended attempt is withdrawn: `busy` when a handoff is in progress or its message
    * cannot be matched, otherwise a function that cancels the still pending, never dispatched message.
@@ -53,6 +56,8 @@ export interface UserRetryHost {
   withdrawal(row: ParentAttempt, claim: ResultClaim): "busy" | (() => void);
   /** A queued retry keeps its place while the parent writer, identity or deletion fences are not ready. */
   dequeueReady(row: ParentAttempt): boolean;
+  /** This writer implements the actions on paused work (§11.5 `pauseActions`). */
+  pauseActions?(): boolean;
 }
 
 /** The part of the action fixed by the ended attempt alone. */
@@ -70,7 +75,7 @@ export function rowAction(row: ParentAttempt, profiles = false): RowAction | und
   const input = plan?.input;
   if (row.orchestrationVersion !== 1 || !plan || !input || row.sentText === undefined || row.sentText !== input.text ||
       plan.dependencies.length || plan.includeResults !== false || row.dependencyAttempts?.length ||
-      input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
+      input.handoff !== undefined || input.refs.length || input.attachments.length || plan.peers?.length || row.peers?.length ||
       (input.model !== undefined && (typeof input.model !== "string" || !input.model.length))) return;
   const worktree = input.workspace === "worktree";
   if (worktree

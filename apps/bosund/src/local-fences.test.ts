@@ -79,7 +79,7 @@ const queuedRetry: ParentAttempt = {
 
 test("the production registry holds one name per feature", () => {
   expect(LOCAL_FENCES.map(fence => fence.name)).toEqual(["runtime_submission_open", "retry_exact_base", "thread_fork_prepared", "thread_fork_seed",
-    "worktree_attach"]);
+    "worktree_attach", "subtask_reassign"]);
 });
 
 test("an empty registry adds no SQL, no guard and no name to any commit", () => {
@@ -103,8 +103,9 @@ test("the production registry adds its guards but no name and no version while n
   journal.putParent(queuedRetry);
   store.atomic(() => db.run("INSERT INTO threads VALUES ('thr_1', 1)"));
   expect(db.query("SELECT DISTINCT tbl_name AS name FROM temp.sqlite_schema WHERE type = 'trigger' ORDER BY name").all())
-    .toEqual(["required_feature", "runtime_submission", "subtask_parent", "subtask_target", "subtask_user_retry", "thread_fork_prepare",
-      "thread_fork_seed", "workspace_attachments"]
+    .toEqual(["ref_task_outbox", "required_feature", "runtime_submission", "subtask_parent", "subtask_reassign",
+      "subtask_reassign_incoming", "subtask_target", "subtask_user_retry", "thread_fork_prepare", "thread_fork_seed",
+      "workspace_attachments"]
       .map(name => ({ name })));
   expect(names(db)).toEqual([]);
   expect(version(db)).toBe(USER_RETRY_SCHEMA_VERSION);

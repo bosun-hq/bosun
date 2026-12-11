@@ -239,6 +239,7 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "account" && !loginMethods()}>
             <If when={!props.account && props.onSignIn} else={
               <AccountPage account={props.account && withLiveState(props.account, props.store.machines(), props.store.connection())} addDevice={props.addDevice}
+                removalNote={(id) => props.store.paused.removalNote(id)}
                 openLoginMethods={props.account?.loginMethodsPort ? () => loginMethods.set(true) : undefined} />
             }>
               <View testID="settings-account-local-mode" class="gap-4 rounded-2xl border border-hairline bg-fill-weak p-6">
@@ -278,7 +279,7 @@ export function SettingsPage(props: SettingsPageProps) {
     </View>
     <SignInDialog store={props.store} leave={props.close} />
     <If when={removal()}>{current =>
-      <RemoveDialog target={current().target} last={current().last}
+      <RemoveDialog target={current().target} last={current().last} note={() => props.store.paused.removalNote(current().target.id)}
         enabled={() => props.store.connection() === "connected" && !!props.store.source.commandActions?.removeMachine}
         remove={() => props.store.source.commandActions!.removeMachine!(current().target.id)} close={() => removal.set(null)} />}</If>
   </View>;

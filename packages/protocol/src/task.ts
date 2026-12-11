@@ -26,6 +26,10 @@ export interface TransitionOpts {
   revoked?: boolean;
   /** Parent only: the target's terminal ack for this attempt. */
   terminalAck?: boolean;
+  /** Set only after binding this update to a carried first turn for the attempt. */
+  carriedFirstTurn?: boolean;
+  /** Reason of the proposed state update. */
+  reason?: string;
 }
 
 /**
@@ -34,6 +38,10 @@ export interface TransitionOpts {
  * the other direct "-> cancelled" edges are the target's own terminal state.
  */
 export function canTransition(from: TaskState, to: TaskState, opts: TransitionOpts = {}): boolean {
+  if (from === "accepted" && to === "failed") {
+    return opts.carriedFirstTurn === true && opts.reason === "delivery_unconfirmed" &&
+      (opts.by !== "parent" || opts.terminalAck === true);
+  }
   if (!T[from].includes(to)) return false;
   if ((opts.by ?? "target") === "parent") {
     if (to === "cancelled" && from !== "cancelling") return false;

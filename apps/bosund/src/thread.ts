@@ -53,7 +53,10 @@ import { RecallSession, type RecallAccess, type RecallCallBinding, type RecallSe
 import { isRecallTool, recallTools, type RecallGrant } from "./recall/tools.ts";
 import { TaskApproval } from "./subtasks/approval.ts";
 import { serveTaskMcp, type TaskMcp } from "./subtasks/mcp.ts";
-import type { TaskDeliverySession } from "./subtasks/journal.ts";
+import type { CarriedSelection, TaskDeliverySession } from "./subtasks/journal.ts";
+import type { FirstTurn } from "./subtasks/index.ts";
+import { carriedContext } from "./subtasks/carry.ts";
+import type { SettledEvidence, Submission } from "./submissions.ts";
 import { TASK_TOOL_TIMEOUT_SEC, type TaskCaller, type TaskTools, type TaskToolsHost, type TaskResultSchema } from "./subtasks/tools.ts";
 import type { CommandDisposition, CommandProgress, DaemonStore, ForkSeedRow, NativeSession, RuntimeHandoff, SessionReplacement, ThreadInfo, WriterPosition } from "./store.ts";
 import { RootChangedError } from "./files/descriptor.ts";
@@ -61,7 +64,7 @@ import type { DirectoryIdentity } from "./terminal/cwd.ts";
 import type { ThreadWriter } from "./writer.ts";
 import { ThreadLimit, type LimitClock, type LimitRuntimeState, type TaskStopState } from "./thread-limit.ts";
 import type { ProofSystem } from "./process-proof.ts";
-import { evaluatePromptCache, sessionContext, type PromptCacheDiagnostics } from "./session-context.ts";
+import { evaluatePromptCache, sessionContext, type PromptCacheDiagnostics, withinContextBudget } from "./session-context.ts";
 import { effectiveMode } from "./adapters/mode.ts";
 import type { PreparedAttachments } from "./attachments.ts";
 import type { ClaudeNativeFork } from "./adapters/claude/native-fork.ts";
@@ -130,6 +133,8 @@ export interface ThreadDeps {
   taskPaused?(run: string, limit: LimitState): void;
   /** The stop proof of a cancelled paused attempt (§5.7), for the child thread of a subtask. */
   taskStop?: TaskStopState;
+  /** The carried first turn of a subtask child thread (§8.1). */
+  carried?: CarriedTurns;
   processProof?: ProofSystem;
   taskRun?(run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void;
   taskRecord?(body: RecordBody, runtimeGen: string): void;
@@ -192,6 +197,19 @@ type HandoffReceipt = {
 type DispatchState = "dispatching" | "refused" | "unknown";
 const dispatchState = (b: RecordBody): DispatchState | undefined =>
   (b.data.dispatch as { state?: DispatchState } | undefined)?.state;
+
+/** What a subtask's launch or follow-up start came to. `unconfirmed`: a carried turn whose delivery is unknown. */
+export type TaskStart = { run: string; runtimeGen: string; outcome: RunOutcome } |
+  { refused: true; failedStart?: true; gated?: true; settle?: () => void } | { deferred: true } | { unconfirmed: true } | null;
+
+/** The journal's side of a carried first turn (§8.1). Every method is synchronous. */
+export interface CarriedTurns {
+  pending(): (CarriedSelection & { attempt: string }) | null;
+  /** The acceptance record is being committed. */
+  accept(attempt: string): void;
+  refuse(attempt: string, run: string): void;
+  unconfirmed(attempt: string, run: string): void;
+}
 
 export class ThreadRuntime {
   private adapter: RuntimeAdapter | null = null;
@@ -266,6 +284,9 @@ export class ThreadRuntime {
         halt: () => this.haltStopped(),
         finalize: (attempt: string) => this.finalizeStop(attempt),
       } }),
+      busy: () => this.locked !== null || !!this.opening || !!this.starting || this.activeRun !== null,
+      ended: () => queueMicrotask(() => this.wake()),
+      firstTurn: (row, evidence) => this.reconcileFirstTurn(row, evidence),
       ...(deps.defaultAutoResume && { defaultAutoResume: deps.defaultAutoResume }),
       ...(deps.canResumeTask && { canResumeTask: deps.canResumeTask }),
       ...(deps.taskPaused && { taskPaused: deps.taskPaused }),
@@ -379,7 +400,7 @@ export class ThreadRuntime {
                 this.recordTaskResultReceipt(gen, body.item, run);
               });
             } else this.writer.write(body);
-          } else this.writer.write(body);
+          } else if (!this.acceptFirstTurn(body)) this.writer.write(body);
         }
         if (this.adapter) this.deps.taskRecord?.(body, this.adapter.runtimeGen);
       },
@@ -446,6 +467,10 @@ export class ThreadRuntime {
   async recover(interrupted = false): Promise<void> {
     const { store, now } = this.deps;
     await this.limit.recover();
+    // An acceptance record without its notice is completed from the stored claim.
+    const carried = this.deps.carried?.pending();
+    const accepted = carried && store.item(this.thread, `itm:${carried.claim}`);
+    if (accepted) this.acceptFirstTurn(accepted);
     const live = store.items(this.thread, "run").filter((r) => LIVE_RUN.has(r.status) && r.item !== this.limit.handoffRun);
     for (const run of live) {
       this.writer.write({ ...run, ts: now(), status: "cancelled", data: { ...run.data, endedAt: now(), reason: "server_restarted" } });
@@ -659,10 +684,11 @@ export class ThreadRuntime {
    * was replaced meanwhile, with nothing handed off.
    */
   async startTask(
-    input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, runtimeGen: string) => void,
+    input: UserInput, begin: (run: string, gen: string, first?: FirstTurn) => boolean,
+    started: (run: string, runtimeGen: string) => void,
     delivery: "new" | "queue" = "new", canDispatch?: () => boolean, launch?: { prepare?: () => Promise<void> },
-  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true; gated?: true } |
-    { deferred: true } | null> {
+    carries?: boolean,
+  ): Promise<TaskStart> {
     if (this.deps.store.sessionReplacement(this.thread)) return null;
     let adapter: RuntimeAdapter;
     try { adapter = await this.ensureAdapter(); } catch (error) {
@@ -681,15 +707,26 @@ export class ThreadRuntime {
       }
     }
     const run = defaultNewId("run");
+    const first = carries ? this.firstTurnClaim(adapter, run) : undefined;
     if (this.closed || this.locked !== null || adapter.activeRunId !== null || !this.deps.canDispatch() ||
-        !begin(run, adapter.runtimeGen)) return null;
+        !begin(run, adapter.runtimeGen, first)) return null;
     this.locked = input.item;
+    const carried = first && this.deps.carried?.pending();
+    const turn = carried && this.limit.trackFirstTurn(run, first.boot!);
     try {
       const settings = this.runSettings();
+      const open = this.followUpGate();
       const startedRun = await this.startRun(adapter, {
         run, trigger: delivery === "queue" ? "queue" : "user", delivery, message: input, ...(settings && { settings }),
         ...(canDispatch && { canDispatch }),
+        // The stored block is submitted as data before the task text, and only a native receipt proves delivery.
+        ...(carried && turn && {
+          requireNativeReceipt: true, submission: { receiving: turn.receiving }, ...(open && { canDispatch: open }),
+          ...(carried.delivered && { recoveredContext: carriedContext(carried.delivered) }),
+        }),
       });
+      turn?.returned();
+      if (carried && turn) return await this.finishFirstTurn(adapter, input, run, carried, startedRun, turn, started);
       if (!startedRun.ok) {
         const current = this.deps.store.item(this.thread, input.item);
         if (startedRun.failure?.class === "transport_error") {
@@ -712,11 +749,124 @@ export class ThreadRuntime {
     } catch {
       const current = this.deps.store.item(this.thread, input.item);
       if (current?.status === "running") this.markUnknown(current, run);
+      // A carried turn is judged by its own row once nothing is in flight.
+      if (turn) await this.unconfirmedFirstTurn(adapter, input, run, turn).catch(() => {});
       return null; // Native handoff may have started. The claim stays fenced.
     } finally {
       if (this.locked === input.item) this.locked = null;
       this.wake();
     }
+  }
+
+  private firstTurnNotice(selection: Omit<CarriedSelection, "claim">, attempt: string): RecordBody {
+    const { run, fromAttempt, excerpt, bytes, entries, dropped, delivered } = selection;
+    return {
+      item: `ntc_task_handoff_${attempt}`, kind: "notice", run, ts: this.deps.now(), status: "completed",
+      data: { code: "task_handoff", level: "info", text: "Context from an earlier attempt of this task was handed to this one.",
+        fromAttempt, excerpt, bytes, entries, dropped, delivered },
+    };
+  }
+
+  /** The budget and record-size checks of a carried block, for the runtime that is about to receive it. */
+  private firstTurnClaim(adapter: RuntimeAdapter, run: string): FirstTurn {
+    // The longest values the stored fields can hold stand in for the ones the claim reads.
+    const longest = "x".repeat(128);
+    return {
+      run, boot: this.limit.bootId(),
+      fits: (delivered, dropped, entries) => withinContextBudget(adapter, carriedContext(delivered)) &&
+        this.writer.measure(this.firstTurnNotice({ run, fromAttempt: longest, excerpt: longest, bytes: delivered.length * 3,
+          entries, dropped, delivered }, longest), true) <= this.writer.maxBytes,
+    };
+  }
+
+  /**
+   * The acceptance record of a carried first turn commits with its notice and settles what the row was kept for
+   * (§8.1). False for any other record.
+   */
+  private acceptFirstTurn(body: RecordBody): boolean {
+    if (body.kind !== "user_message" || body.status !== "completed") return false;
+    const carried = this.deps.carried?.pending();
+    if (!carried || body.item !== `itm:${carried.claim}` || body.run !== carried.run) return false;
+    const { submissions } = this.deps.store;
+    this.writer.atomic(() => {
+      this.writer.write(body);
+      this.writer.write(this.firstTurnNotice(carried, carried.attempt));
+      this.deps.carried!.accept(carried.attempt);
+      submissions.markDelivery(carried.run, "accepted", carried.run);
+      submissions.close(carried.run, this.deps.now());
+    });
+    return true;
+  }
+
+  /** Inside the owner's transaction: a carried first turn whose start is no longer in flight. */
+  private reconcileFirstTurn(row: Submission, evidence: SettledEvidence | null): void {
+    const { submissions } = this.deps.store;
+    const carried = this.deps.carried?.pending();
+    // Already accepted, or recorded under another claim: nothing depends on the row.
+    if (!carried || carried.run !== row.run) {
+      if (row.closedAt === null) submissions.close(row.run, this.deps.now());
+      return;
+    }
+    const record = this.deps.store.item(this.thread, `itm:${carried.claim}`);
+    if (record && this.acceptFirstTurn(record)) return;
+    if (evidence === "never_written" || evidence === "refused") {
+      submissions.markDelivery(row.run, "refused");
+      this.deps.carried!.refuse(carried.attempt, row.run);
+      return;
+    }
+    submissions.markDelivery(row.run, "unknown");
+    // Only once the receiving process is proven gone does the attempt end unconfirmed.
+    if (evidence) this.deps.carried!.unconfirmed(carried.attempt, row.run);
+  }
+
+  /** What the start answered for a carried first turn. Delivery decides, never the run's outcome. */
+  private async finishFirstTurn(
+    adapter: RuntimeAdapter, input: UserInput, run: string, carried: CarriedSelection, result: StartRunResult,
+    turn: ReturnType<ThreadLimit["trackFirstTurn"]>, started: (run: string, runtimeGen: string) => void,
+  ): Promise<TaskStart> {
+    const { submissions } = this.deps.store;
+    const accepted = result.delivery === "accepted" || this.deps.carried?.pending()?.run !== carried.run;
+    if (accepted) {
+      void turn.done();
+      started(run, adapter.runtimeGen);
+      if (!result.ok) return { run, runtimeGen: adapter.runtimeGen, outcome: { run, status: "failed", ...(result.failure && { failure: result.failure }) } };
+      this.track(adapter, result.done, [input.item]);
+      this.locked = null;
+      return { run, runtimeGen: adapter.runtimeGen, outcome: await result.done };
+    }
+    const row = submissions.get(run);
+    // As for a continue: a start that bound no process wrote nothing.
+    if (!result.ok && (result.delivery === "refused" || !row?.process)) {
+      this.writer.atomic(() => {
+        submissions.markDelivery(run, "refused");
+        submissions.settle(run, "refused", this.deps.now());
+        const current = this.deps.store.item(this.thread, input.item);
+        if (current?.status === "running") this.writer.write({ ...current, ts: this.deps.now(), status: "cancelled" });
+      });
+      // The host records the refusal, which closes the row; only then is it looked at again.
+      const settle = () => void turn.done();
+      if (gateFailure(result.failure)) return { refused: true, gated: true, settle };
+      const failure = result.failure?.class;
+      return { refused: true, settle, ...((failure === "provider_error" || failure === "runtime_unavailable") && { failedStart: true }) };
+    }
+    return this.unconfirmedFirstTurn(adapter, input, run, turn);
+  }
+
+  /** Delivery is unknown: stop the receiving process and leave the attempt until that stop is proven (§8.1). */
+  private async unconfirmedFirstTurn(adapter: RuntimeAdapter, input: UserInput, run: string,
+    turn: ReturnType<ThreadLimit["trackFirstTurn"]>): Promise<TaskStart> {
+    turn.returned();
+    const { submissions } = this.deps.store;
+    this.writer.atomic(() => submissions.markDelivery(run, "unknown"));
+    // Native history correlated to this exact submission supersedes the delivery statement, not the attempt.
+    if (!adapter.isClosed && await adapter.confirmsMessage?.(input.item).catch(() => false)) {
+      this.acceptFirstTurn({ item: input.item, kind: "user_message", run, ts: this.deps.now(), status: "completed",
+        data: { text: input.text, from: input.from, origin: input.origin, delivery: "new", attachments: input.attachments ?? [],
+          refs: input.refs ?? [] } });
+    }
+    await this.haltStopped();
+    await turn.done();
+    return { unconfirmed: true };
   }
 
   nextTaskFollowUp(): RecordBody | undefined {
@@ -726,7 +876,7 @@ export class ThreadRuntime {
 
   startTaskFollowUp(
     body: RecordBody, begin: (run: string, gen: string) => boolean, started: (run: string, gen: string) => void,
-  ): ReturnType<ThreadRuntime["startTask"]> {
+  ): Promise<TaskStart> {
     return this.startTask(toInput(body), (run, gen) => {
       if (this.nextTaskFollowUp()?.item !== body.item) return false;
       return this.writer.atomic(() => {
@@ -747,7 +897,7 @@ export class ThreadRuntime {
 
   async startPeerFollowUp(
     input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, gen: string) => void,
-  ): ReturnType<ThreadRuntime["startTask"]> {
+  ): Promise<TaskStart> {
     const body = this.pendingBody(input, "queue", this.nextPosition());
     body.data.taskFollowUp = true;
     this.checkMessageSize(body);
@@ -817,6 +967,7 @@ export class ThreadRuntime {
    * is never stopped under another thread.
    */
   private async haltStopped(): Promise<void> {
+    // Used by the stop of a cancelled attempt and for a first turn of unknown delivery.
     const adapter = this.adapter ?? (this.opening ? await this.opening.catch(() => null) : null);
     if (!adapter || this.closed) return;
     const run = adapter.activeRunId;
@@ -1259,20 +1410,31 @@ export class ThreadRuntime {
     cmd: Extract<CommandBody, { op: "thread_runtime_switch" }>, ctx: CommandContext,
   ): Promise<ApplyResult> {
     const { store } = this.deps;
+    if (cmd.pauseId !== undefined && !profilesEnforced()) throw new CommandError("unsupported_op");
     if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
     if (store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
     if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
     // An unsettled fork seed is the person's to settle, never abandoned by a switch.
     if (this.locked || this.opening || this.starting || this.activeRun || this.forkSeed.unsettled) throw new CommandError("busy");
+    const { pauseId } = cmd;
+    // A continue or another switch holds the pause while it runs.
+    if (pauseId !== undefined && this.limit.resuming) throw new CommandError("busy");
     const epoch = this.runtimeEpoch;
     if (cmd.expectedRuntimeEpoch !== epoch || !Number.isSafeInteger(epoch + 1)) throw new CommandError("stale_runtime");
+    if (pauseId !== undefined) {
+      const pause = this.limit.pause(pauseId);
+      if (!pause) throw new CommandError("not_limited");
+      if (pause.attempt) throw new CommandError("closed");
+    }
     const profile = profilesEnforced() ? this.admitSwitchProfile(cmd) : undefined;
     if (cmd.runtime === this.info.runtime) throw new CommandError("same_runtime");
     if (store.runtimeHandoff(this.thread)?.imported || this.nativeImportFirstTurn()) throw new CommandError("busy");
     if (this.hasUnresolvedDelivery() || this.limit.deliveryUnknown || store.items(this.thread, "user_message", "running").length) {
       return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
     }
-    if (this.limit.held || store.sessionReplacement(this.thread)) throw new CommandError("busy");
+    // At a named pause only that waiting pause is waived: a saved handoff or an unresolved dispatch still holds.
+    if ((pauseId === undefined ? this.limit.held : this.limit.handedOff || !!this.limit.pause(pauseId)?.dispatch) ||
+        store.sessionReplacement(this.thread)) throw new CommandError("busy");
     if (!isRuntimeId(cmd.runtime) ||
         (isProfileRuntime(cmd.runtime) && effectiveMode(this.info.mode, "auto") === "read_only")) {
       throw new CommandError("unsupported_target");
@@ -1304,11 +1466,22 @@ export class ThreadRuntime {
     if (header?.kind !== "thread") throw new CommandError("unknown_thread");
     const result = { outcome: "accepted", disposition: "applied", thread: this.thread } as const;
     this.locked = "runtime_switch";
+    // No timer, continue, "end" or schedule edit acts on the pause while the switch is prepared.
+    const release = pauseId === undefined ? undefined : this.limit.reserve();
     try {
       const source = await this.describeWorkspace(ctx.to);
       if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
       if (this.deps.canWrite?.() === false) throw new CommandError("not_target");
       ctx.reauthorize?.();
+      if (pauseId !== undefined) {
+        if (this.runtimeEpoch !== epoch) throw new CommandError("stale_runtime");
+        const pause = this.limit.pause(pauseId);
+        if (!pause) throw new CommandError("not_limited");
+        if (pause.dispatch || this.limit.handedOff) throw new CommandError("busy");
+        if (this.hasUnresolvedDelivery() || store.items(this.thread, "user_message", "running").length) {
+          return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
+        }
+      }
       const native = store.nativeSession(this.thread, cmd.runtime)?.native ?? null;
       this.writer.atomic(() => {
         if (profilesEnforced()) {
@@ -1329,6 +1502,9 @@ export class ThreadRuntime {
         store.setRuntimeRoute(this.thread, cmd.runtime, settings.model, native);
         store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, settings);
         store.setRuntimeHandoff(this.thread, { epoch: epoch + 1, source });
+        if (pauseId !== undefined) {
+          this.limit.endPause("runtime_switched", `Switched to ${cmd.runtime}. This run will not be continued.`, cmd.runtime);
+        }
         ctx.persist({ kind: "final", result });
       }, true);
       // Eviction drops the endpoint before any await and therefore before the next dispatch.
@@ -1340,6 +1516,8 @@ export class ThreadRuntime {
       await closing.catch(() => { this.deps.log(`retired adapter close failed thread=${this.thread}`); });
       return result;
     } finally {
+      // After a refusal the pause still waits, and releasing restores its timer.
+      release?.();
       this.locked = null;
       this.wake();
     }

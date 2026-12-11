@@ -22,6 +22,9 @@ import type { ScratchSource } from "../data/scratch";
 import type { ThreadDeleteOutcome } from "../data/thread-actions";
 import { cancelAction, taskCommandMessage, type TaskCommandOutcome } from "../data/subtask-actions";
 import { RETRYABLE_STATES, subtaskRetryOf, type TaskRetryOutcome } from "../data/subtask-retry";
+import { abandonBody, pausedFieldsOf, reassignBody, type PausedOutcome } from "../data/paused-actions";
+import type { AttemptBinding, PausedActionPort, ReassignBinding } from "../data/paused-port";
+import { parseTaskHandoffNotice, reassignAction, retryActionDigest, type HandoffPreview } from "@bosun/protocol";
 import { CommandClient, CommandNotSubmittedError, CommandOutcomeError } from "./client";
 import { logSendFailure } from "./send-errors";
 import { wireId } from "./result";
@@ -29,11 +32,12 @@ import { parseThreadProject } from "./thread-creation";
 import { isMcpId, isMcpRisk, type McpRisk, type McpToolSetting } from "../data/mcp-inventory";
 import type { ApprovalOptions, CommandActions, MessageInput, NewThread, NewThreadDescriptor, ProfileAdoption, ProjectThreadPrepared, QuestionAnswer, SecretDelivery, ThreadSettings } from "./types";
 import { approvalProfileOf, profileOffer, threadProfileOf } from "../data/native-profiles";
+import type { Machine } from "../data/types";
 import { isProfileRuntime, type ProfileId } from "@bosun/protocol";
 
 type SourceServices = Omit<DataSource, "commandActions" | "canApproveSubtask" |
   "readPullRequest" | "readPullRequestDiff" | "checkoutPullRequest" | "mergePullRequest" | "canMergeLivePullRequests" |
-  "switchThreadRuntime" | "adoptThreadProfile" | "sendMessage" | "steer" | "queue" | "editQueued" | "removeQueued" | "interrupt" | "setThreadSettings" | "approve" | "replyToSubtask" | "readRef" | "limits" |
+  "switchThreadRuntime" | "adoptThreadProfile" | "sendMessage" | "steer" | "queue" | "editQueued" | "removeQueued" | "interrupt" | "setThreadSettings" | "approve" | "replyToSubtask" | "readRef" | "limits" | "pausedActions" |
   keyof FilePreviewSource> & FilePreviewSource & {
     readonly limits: LimitSource;
     removeMachine?: NonNullable<CommandActions["removeMachine"]>;
@@ -354,6 +358,98 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       throw new ProtocolError("not_found", "Timeline source is no longer available");
     }
     return version;
+  }
+
+  /** §8.8, §8.1b, §5.7: the signed actions on paused work. Each reads the verified record again before it signs. */
+  readonly pausedActions: PausedActionPort = {
+    reassign: (parent, binding) => this.reassignAttempt(parent, binding),
+    preview: (parent, binding) => this.previewHandoff(parent, binding),
+    giveUp: (parent, binding) => this.giveUpAttempt(parent, binding),
+    endPause: (thread, pauseId) => this.endThreadPause(thread, pauseId),
+    switchAtPause: async (thread, expectedRuntimeEpoch, runtime, pauseId, settings, profile) => {
+      const { target } = await this.verifiedHeader(thread, expectedRuntimeEpoch);
+      await this.requirePauseActions(target);
+      await this.checkProfile(target, runtime, profile);
+      await this.client.threadRuntimeSwitch(target, thread, expectedRuntimeEpoch, runtime, settings, profile, pauseId);
+    },
+    handoffNotice: async (childThread, attempt) => {
+      let record: RecordBody | undefined;
+      try { record = await this.records.record(childThread, `ntc_task_handoff_${attempt}`); } catch { return; }
+      if (record?.kind !== "notice") return;
+      try { return parseTaskHandoffNotice(record.data); } catch { return; }
+    },
+  };
+
+  private async requirePauseActions(target: string): Promise<void> {
+    const machine = (await this.source.machines()).find(row => row.id === target);
+    if (machine?.pauseActions !== true) throw new ProtocolError("unsupported_op", "The machine does not support this yet");
+  }
+
+  private async endThreadPause(thread: string, pauseId: string): Promise<void> {
+    const target = await this.writer(thread);
+    await this.requirePauseActions(target);
+    const record = await this.records.record(thread, "itm_limit");
+    if (record?.kind !== "limit" || record.status !== "waiting" || record.data.pauseId !== pauseId ||
+        record.data.attempt !== undefined || typeof record.run !== "string") {
+      throw new ProtocolError("not_limited", "The thread is not paused at that limit");
+    }
+    await this.client.endPause(target, thread, pauseId, record.run);
+  }
+
+  /** The parent writer and the verified card of the exact current attempt, or why nothing is signed. */
+  private async pausedCard(parent: string, binding: AttemptBinding):
+    Promise<{ target: string; record: RecordBody; machines: readonly Machine[] } | PausedOutcome> {
+    let target: string;
+    try { target = await this.writer(parent); } catch { return { kind: "failed" }; }
+    const machines = await this.source.machines();
+    const machine = machines.find(row => row.id === target);
+    if (this.source.connection() !== "connected") return { kind: "not_sent" };
+    if (!machine || !machine.online && !machine.presenceUnknown) return { kind: "offline" };
+    let record: RecordBody | undefined;
+    let header: RecordBody | undefined;
+    try {
+      [record, header] = await Promise.all([this.records.record(parent, binding.item), this.records.record(parent, "itm_thread")]);
+    } catch { return { kind: "failed" }; }
+    if (header?.kind !== "thread") return { kind: "failed" };
+    if (Object.hasOwn(header.data, "importedFrom")) return { kind: "read_only_thread" };
+    if (record?.kind !== "task" || record.data.task !== binding.task || record.data.attempt !== binding.attempt) return { kind: "stale" };
+    return { target, record, machines };
+  }
+
+  private async reassignAttempt(parent: string, binding: ReassignBinding): Promise<PausedOutcome> {
+    // The attempt reassigned is the card's current one.
+    const card = await this.pausedCard(parent, binding);
+    if ("kind" in card) return card;
+    const writer = card.machines.find(row => row.id === card.target);
+    if (writer?.pauseActions !== true || writer.taskUserRetry !== true) return { kind: "unsupported" };
+    const offer = pausedFieldsOf(card.record, parent).reassign;
+    const destination = card.machines.find(row => row.id === binding.to.target);
+    const action = offer && reassignAction(offer.action, binding.to,
+      destination?.runtimes?.find(runtime => runtime.id === binding.to.runtime)?.models?.find(model => model.default)?.id);
+    if (!offer || !action || retryActionDigest(action) !== binding.digest || offer.mode !== binding.mode) return { kind: "changed" };
+    if (binding.carry && (offer.noCarry || destination?.pauseActions !== true ||
+        card.machines.find(row => row.id === offer.action.target)?.pauseActions !== true)) return { kind: "changed" };
+    return this.client.taskReassign(card.target, reassignBody(parent, action, binding.mode, binding.to, binding.carry));
+  }
+
+  private async previewHandoff(parent: string, binding: AttemptBinding): Promise<{ preview: HandoffPreview } | PausedOutcome> {
+    const card = await this.pausedCard(parent, binding);
+    if ("kind" in card) return card;
+    if (card.machines.find(row => row.id === card.target)?.pauseActions !== true) return { kind: "unsupported" };
+    return this.client.taskHandoffPreview(card.target, parent, binding.task, binding.attempt);
+  }
+
+  private async giveUpAttempt(parent: string, binding: AttemptBinding & { target: string }): Promise<PausedOutcome> {
+    let target: string;
+    try { target = await this.writer(parent); } catch { return { kind: "failed" }; }
+    if (this.source.connection() !== "connected") return { kind: "not_sent" };
+    let record: RecordBody | undefined;
+    try { record = await this.records.record(parent, binding.item); } catch { return { kind: "failed" }; }
+    // The offer is on the current attempt's card and may name an attempt behind it.
+    const offer = record && pausedFieldsOf(record, parent).giveUp;
+    if (record?.kind !== "task" || record.data.task !== binding.task || offer?.attempt !== binding.attempt ||
+        offer.target !== binding.target) return { kind: "stale" };
+    return this.client.taskAbandon(target, abandonBody(parent, binding.task, binding.attempt, binding.target));
   }
 
   /** Reads and the limit snapshot come from the projection. `limit_resume` and the cancel of a paused attempt are signed here. */
