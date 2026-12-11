@@ -1,4 +1,5 @@
 import { syncSchemaVersion } from "./eventlog.ts";
+import { deleteAttachment } from "./projects/attachments.ts";
 import type { DaemonStore } from "./store.ts";
 import type { IdentityProvider } from "./identity.ts";
 
@@ -55,6 +56,9 @@ export function purgeThreadLocal(store: DaemonStore, identity: IdentityProvider,
       identity.forgetThreadKeys(thread);
       beforeTimelineDelete?.();
       removeTimeline(thread);
+
+      // An attached thread releases its worktree here, with the roster of a managed one.
+      if (hasTable.get("workspace_attachments")) deleteAttachment(db, thread);
 
       // Workspace and scratch ownership are separate. Keep allocation coordinates and removal proof.
       db.query("DELETE FROM thread_state WHERE thread = ? AND scratch IS NULL").run(thread);

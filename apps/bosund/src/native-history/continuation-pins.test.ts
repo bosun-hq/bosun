@@ -7,6 +7,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Bosund } from "../bosund.ts";
 import type { Attachment } from "../projects/attachments.ts";
+import { attachWorktree } from "../projects/attach-targets.ts";
 import { deleteAttachment } from "../projects/attachments.ts";
 import { ancestorChain, directoryIdentityAt, systemReaders } from "../projects/linked-identity.ts";
 import { workspaceGit } from "../projects/workspace-git.ts";
@@ -349,6 +350,41 @@ test("a continuation inside a subdirectory of an unattached managed worktree cou
     recovered.add(request.thread);
     expect(await f.client.call(clean)).toMatchObject({ outcome: "accepted" });
     expect(existsSync(worktree)).toBe(false);
+  } finally {
+    await f.cleanup();
+  }
+}, 60_000);
+
+// Through `thread_create` itself, starting with no attachment row anywhere.
+test("a real attach and a continuation into the same worktree exclude each other in either order", async () => {
+  const w = await world();
+  const { f } = w;
+  try {
+    const daemon = await w.start();
+    const listing = await daemon.bosund["listWorkspaces"](w.project);
+    const worktree = listing.worktrees.find(row => row.branch === "refs/heads/user")!.worktree;
+    const admission = { thread: "thr_attacher", project: w.project, checkout: w.checkout, worktree, request: "intent" };
+    const attach = async () => attachWorktree(daemon.bosund["attachHost"](), () => true, admission);
+
+    // The continuation first: while it is pending, admission finds its directory inside the target.
+    let first = "";
+    w.gate.wait = async () => {
+      await attach().then(() => { first = "recorded"; }, error => { first = (error as { code: string }).code; });
+    };
+    expect(await f.client.call(w.request(w.userTree, "native"))).toMatchObject(accepted);
+    w.gate.wait = undefined;
+    expect(first).toBe("busy");
+
+    const request = { op: "thread_create", ...f.newThread(), project: w.project, runtime: "fake", mode: "approval_required",
+      workspace: "attach", worktree };
+    expect(await f.client.call(request)).toMatchObject(accepted);
+
+    // The attachment first.
+    for (const method of ["context", "native"] as const) {
+      const continuation = w.request(w.userTree, method);
+      expect(await f.client.call(continuation)).toMatchObject(refused);
+      absent(daemon, continuation.thread);
+    }
   } finally {
     await f.cleanup();
   }

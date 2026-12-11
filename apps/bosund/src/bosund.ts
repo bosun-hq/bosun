@@ -74,7 +74,8 @@ import {
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
 import { ProjectFileError } from "./files/index.ts";
-import { setAttachmentState } from "./projects/attachments.ts";
+import { attachWorktree } from "./projects/attach-targets.ts";
+import { attachmentItem, setAttachmentState } from "./projects/attachments.ts";
 import { listProjectWorkspaces, type ListingHost } from "./projects/listing.ts";
 import { fileSpoolBudget, FRAME_TTL_MS, isFileOperation, parseFileRequest, prepareFileResult } from "./files/results.ts";
 import { type GitHubOptions } from "./prs/index.ts";
@@ -979,6 +980,7 @@ export class Bosund {
     if (this.stopping) return;
     this.prunePrivateState();
     this.workspaces.continuations.reconcile();
+    this.workspaces.reconcileAttachments();
     const { store, identity, home } = this.opts;
     if (this.retirement && this.opts.projects instanceof FileProjectRegistry) {
       try {
@@ -2321,11 +2323,13 @@ export class Bosund {
     const workspace = runtime && {
       terminalAt: runtime.terminalAt, attemptEndedAt: runtime.attemptEndedAt, generation: runtime.generation,
     };
+    const deletedBinding = this.workspaces.binding(thread);
     purgeThreadLocal(store, identity, thread, workspace, () => {
       this.mcp.rules.pruneRetiredSessions(candidate => candidate === thread);
     }, () => {
       enqueueThreadS3Deletes(store.log.db, thread, storageId => this.userS3.prefixForStorageId(storageId), this.now());
     });
+    if (deletedBinding && "attachment" in deletedBinding) this.workspaces.republish(deletedBinding.attachment);
     this.ephemeralFrames.removeThread(thread);
     this.purgeGitHubPreviews();
     if (!checkpointThreadPurge(store)) return false;
@@ -4865,6 +4869,12 @@ export class Bosund {
           ...selection, model: body.model ?? null, base: body.base ?? null, ...(body.profile !== undefined && { profile: body.profile }),
         })
       : null;
+    const attachRequest = body.workspace === "attach"
+      ? commandDigest({
+          source: "client", project: body.project, runtime: body.runtime, mode: body.mode,
+          ...selection, model: body.model ?? null, attach: body.worktree, ...(body.profile !== undefined && { profile: body.profile }),
+        })
+      : null;
     const existing = store.preparedThread(body.thread) ?? store.thread(body.thread);
     if (existing) {
       if (("nonce" in existing && existing.continuation) || store.importContinuation(body.thread)) throw new CommandError("thread_exists");
@@ -4884,7 +4894,11 @@ export class Bosund {
       const same = sameProfile && existing.project === body.project && creationRuntime === body.runtime &&
         creation.model === selection.model && creation.effort === selection.effort && creation.fast === selection.fast &&
         ("nonce" in existing ? existing.mode : store.creationPermissionMode(existing)) === body.mode && (!("nonce" in existing) || existing.nonce === body.nonce);
-      if (!same || !this.workspaces.matches(body.thread, workspaceRequest)) throw new CommandError("thread_exists");
+      // A rejected attach keeps its intent in the preparation; its row is gone.
+      const intent = workspaceRequest ?? attachRequest;
+      const sameIntent = "nonce" in existing && existing.attach ? existing.attach.request === intent
+        : this.workspaces.matches(body.thread, intent);
+      if (!same || !sameIntent) throw new CommandError("thread_exists");
       if (body.project === null && store.scratchRemoval(body.thread)) throw new CommandError("unavailable");
       if (!("nonce" in existing)) {
         if (existing.project === null && !this.scratchValid(existing)) throw new CommandError("unavailable");
@@ -4919,15 +4933,29 @@ export class Bosund {
       await this.verifyProjectFolders(project.id, [project.path]);
       if (this.opts.projects.resolve(project.id)?.path !== project.path) throw new CommandError("unavailable");
     }
-    const cwd = workspaceRequest
-      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path;
+    const attached = attachRequest !== null && body.workspace === "attach"
+      ? await attachWorktree(this.attachHost(), () => this.workspaces.activeOwner, {
+          thread: body.thread, project: project.id, checkout: project.path, worktree: body.worktree, request: attachRequest,
+        }) : undefined;
+    const cwd = attached?.path ?? (workspaceRequest
+      ? await this.workspaces.reserve(body.thread, project.id, project.path, body.base, workspaceRequest) : project.path);
     const info: PreparedThread = {
       thread: body.thread, nonce: body.nonce, runtime: body.runtime, project: project.id,
       cwd, model: settings.model, mode: body.mode, createdAt: this.now(),
       ...(body.profile !== undefined && { profile: body.profile as ProfileId }),
       creation: { selection, settings },
+      ...(attached && body.workspace === "attach" && attachRequest !== null &&
+        { attach: { worktree: body.worktree, request: attachRequest } }),
     };
-    return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+    if (!attached) return await this.prepareGenesis(info, persist, session, workspaceRequest !== null);
+    // The owner's item says the workspace is held while the thread is still being created.
+    this.workspaces.republish(attached);
+    try {
+      return await this.prepareGenesis(info, persist, session, false);
+    } finally {
+      // Without a thread or a preparation nothing can complete this attachment.
+      if (!store.thread(body.thread) && !store.preparedThread(body.thread)) this.workspaces.releaseAttachment(body.thread);
+    }
   }
 
   /**
@@ -5409,6 +5437,7 @@ export class Bosund {
         // Keep the original key fenced even when this grant was refused.
         store.rejectThreadPrepare(store.preparedThread(info.thread) ?? info, grant);
         this.workspaces.continuations.remove(info.thread);
+        if (info.attach) this.workspaces.releaseAttachment(info.thread);
       }
       for (const { sender, id, digest } of finalized) {
         const client = identity.list.isActive(sender) ? identity.list.get(sender) : undefined;
@@ -5433,6 +5462,10 @@ export class Bosund {
     const { store } = this.opts;
     store.createThread(info, info.createdAt);
     if (info.continuation) this.workspaces.continuations.remove(info.thread);
+    const binding = info.attach ? this.workspaces.binding(info.thread) : undefined;
+    // The row admitted this thread; without it the thread would read as one in the registered checkout.
+    const attachment = binding && "attachment" in binding ? binding.attachment : undefined;
+    if (info.attach && !attachment) throw new CommandError("unavailable");
     if (store.profiles) {
       store.profiles.recordCreation(info.thread, { runtime: info.scratch?.creationRuntime ?? info.runtime, profile: info.profile ?? null });
       // A preparation recorded before profiles existed completes as the thread it was admitted as.
@@ -5449,11 +5482,17 @@ export class Bosund {
     const writer = this.writer(info.thread);
     writer.write(this.header(info));
     this.workspaces.publishInitial(info.thread, writer);
+    if (attachment) {
+      setAttachmentState(store.log.db, info.thread, "attached");
+      writer.write(attachmentItem(attachment, (attachment.data.branch as string | null) ?? null, "attached", info.createdAt));
+    }
   }
 
   private threadCreated(info: PreparedThread): void {
     this.runtime(this.opts.store.thread(info.thread)!);
     this.recovered.add(info.thread);
+    const binding = info.attach ? this.workspaces.binding(info.thread) : undefined;
+    if (binding && "attachment" in binding) this.workspaces.republish(binding.attachment);
     this.flushGrants();
     this.prs.wake();
     this.log(`thread created thread=${info.thread} runtime=${info.runtime}`);

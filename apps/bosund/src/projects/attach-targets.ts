@@ -81,7 +81,8 @@ export async function attachCandidates(host: AttachHost, project: string, checko
   const git = workspaceGit(checkout);
   const common = await gitCommon(git);
   const registration = host.projects.terminalDirectory?.(project) ?? terminalDirectory(checkout);
-  if (!common || !registration || registration.path !== checkout) throw unavailable();
+  if (!common) throw new ProtocolError("not_a_repo", "not_a_repo");
+  if (!registration || registration.path !== checkout) throw unavailable();
   const trees = await gitWorktrees(git);
   const byPath = new Map<string, GitWorktree>(trees.map(tree => [tree.path, tree]));
   const candidates: Candidate[] = [];
@@ -119,6 +120,57 @@ export async function attachCandidates(host: AttachHost, project: string, checko
     });
   }
   return { checkout: registration, common, candidates, unidentified, retained };
+}
+
+export interface AttachAdmission {
+  thread: string;
+  project: string;
+  checkout: string;
+  worktree: string;
+  /** The creation intent, recorded with the row so that a replay is compared and the id never resolved again. */
+  request: string;
+}
+
+/**
+ * §5.11 "Attaching": resolve the id against the same candidates as the listing, judge the match under its lock, and
+ * record the `prepared` row in the transaction that checks the local conditions again. A refusal writes nothing.
+ */
+export function attachWorktree(host: AttachHost, activeOwner: () => boolean, admission: AttachAdmission):
+  Promise<{ path: string; source: "managed" | "linked"; target: string }> {
+  const { workspaces } = host;
+  const { thread, project, checkout, worktree, request } = admission;
+  const refuse = (code: string): never => { throw new ProtocolError(code, code); };
+  const managed = worktree.startsWith("thr_");
+  return workspaces.locked(managed ? worktree : `link:${project}`, async () => {
+    const set = await attachCandidates(host, project, checkout);
+    const matches = set.candidates.filter(candidate => candidate.id === worktree);
+    const judge = async (candidate: Candidate) => ({ candidate, verdict: await attachVerdict(host, project, candidate) });
+    const record = async (candidate: Candidate) => {
+      const { verdict } = await judge(candidate);
+      if (verdict.kind === "hidden") return refuse("not_found");
+      if (verdict.kind === "blocked") return refuse(verdict.reason);
+      if (!activeOwner()) refuse("denied");
+      const data = candidate.source === "managed"
+        ? { workspace: candidate.id, path: candidate.path, branch: candidate.branch }
+        : { ...candidate.binding, branch: candidate.branch };
+      workspaces.recordAttachment({
+        thread, source: candidate.source, target: candidate.id, project, state: "prepared", root: verdict.root,
+        data: { ...data, worktree, request },
+      });
+      return { path: candidate.path, source: candidate.source, target: candidate.id };
+    };
+    if (matches.length > 1) {
+      const standing = (await Promise.all(matches.map(judge))).filter(row => row.verdict.kind !== "hidden");
+      if (standing.length > 1) refuse("conflict");
+      if (!standing.length) refuse("not_found");
+      return record(standing[0]!.candidate);
+    }
+    const match = matches[0];
+    if (!match) return refuse(set.unidentified ? "unavailable" : "not_found");
+    if (match.source === "managed") return record(match);
+    const { device, inode } = match.binding.identities.path;
+    return workspaces.locked(`root:${device}:${inode}`, () => record(match));
+  });
 }
 
 /**

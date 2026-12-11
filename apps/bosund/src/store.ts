@@ -104,6 +104,8 @@ export type PreparedThread = Omit<ThreadInfo, "nativeThread"> & {
   profile?: ProfileId;
   creation?: { selection: SettingSelection; settings: RunSettings };
   continuation?: PreparedContinuation;
+  /** The thread attaches this worktree: the id as sent, and the creation intent a replay must repeat (§5.11). */
+  attach?: { worktree: string; request: string };
 };
 
 export interface Uplink {

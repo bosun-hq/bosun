@@ -10,7 +10,7 @@ import type { ProjectRegistry } from "../projects.ts";
 import type { DaemonStore } from "../store.ts";
 import type { DirectoryIdentity } from "../terminal/cwd.ts";
 import type { ThreadWriter } from "../writer.ts";
-import { attachmentOf, attachmentsOf, countAttached, insertAttachment, isAttached, type Attachment, type LinkedData } from "./attachments.ts";
+import { attachmentOf, attachmentsOf, countAttached, deleteAttachment, insertAttachment, isAttached, type Attachment, type LinkedData } from "./attachments.ts";
 import { linkedScope } from "./attach-targets.ts";
 import { ContinuationPins } from "./continuation-pins.ts";
 import { folderProbeRoot, protectedFolderRoot, runFolderProbeWorker, scheduleFolderProbe, type FolderProbeDelay } from "./folder-probe.ts";
@@ -208,6 +208,11 @@ export class Workspaces {
     this.options.store.log.db.run("INSERT OR REPLACE INTO isolated_workspaces VALUES (?, ?)", [workspace.id, JSON.stringify(workspace)]);
   }
 
+  /** Run `work` under the lock that cleanup and attach admission share for a target. */
+  locked<T>(key: string, work: () => Promise<T>): Promise<T> {
+    return this.serial(key, work);
+  }
+
   private serial<T>(id: string, work: () => Promise<T>): Promise<T> {
     const path = this.get(id)?.path;
     if (path && this.checkoutLocked(path)) return Promise.reject(new ProtocolError("busy", "busy"));
@@ -304,7 +309,8 @@ export class Workspaces {
   }
 
   matches(id: string, request: string | null): boolean {
-    return (this.get(id)?.request ?? null) === request;
+    const attached = this.get(id) ? undefined : attachmentOf(this.options.store.log.db, id)?.data.request;
+    return (this.get(id)?.request ?? attached ?? null) === request;
   }
 
   blocked(id: string): boolean {
@@ -688,6 +694,30 @@ export class Workspaces {
     });
   }
 
+  /** The release of a preparation that never became a thread. The managed owner's item follows. */
+  releaseAttachment(thread: string): void {
+    const attachment = attachmentOf(this.options.store.log.db, thread);
+    if (!attachment) return;
+    deleteAttachment(this.options.store.log.db, thread);
+    this.republish(attachment);
+  }
+
+  /** The managed owner's item says who holds its workspace. */
+  republish({ source, target }: Pick<Attachment, "source" | "target">): void {
+    if (source === "managed") this.observe(target);
+  }
+
+  /** At startup, after preparations are settled: drop every `prepared` row that no preparation can complete. */
+  reconcileAttachments(): void {
+    const { store } = this.options;
+    store.durable(() => {
+      const rows = store.log.db.query<{ thread: string }, []>("SELECT thread FROM workspace_attachments WHERE state = 'prepared'").all();
+      for (const { thread } of rows) {
+        if (!store.thread(thread) && !store.preparedThread(thread)) deleteAttachment(store.log.db, thread);
+      }
+    });
+  }
+
   /** After a run: refresh what the thread's worktree is, for the workspace it owns or attached. */
   observeBound(thread: string): void {
     const binding = this.binding(thread);
@@ -828,6 +858,8 @@ export class Workspaces {
   }
 
   get worktreesRoot(): string { return this.root; }
+
+  get activeOwner(): boolean { return this.options.activeOwner(); }
 
   /** The writer's key for user-made worktree ids; a new device, or a lost row, starts a new one. */
   linkKey(): Uint8Array {
