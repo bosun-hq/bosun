@@ -3529,6 +3529,8 @@ Its version-1 worktrees also follow that section's cleanup rules. Existing admis
 and permission caps apply. Advertise support as `worktreeWorkspace: true` in
 encrypted discovery (§11.5).
 
+**Full object ID base.** A `base` of 40 or 64 hexadecimal digits, in either letter case, is an object ID, never a ref name or an abbreviation. The target compares it with `A`–`F` lowercased: it accepts it only if Git, with replacement objects disabled, resolves it to an object whose ID equals the lowercased string. Its width must therefore be the width of the target repository's object IDs: 40 for SHA-1 and 64 for SHA-256. If that object is a commit, the worktree starts at that commit. If it is an annotated tag object, the worktree starts at the commit reached by peeling that tag object, through any chain of tag objects. Anything else returns `invalid_base`. A worktree that exists but does not match the recorded registration, branch or base returns `conflict`. A worktree whose registration was never recorded is not inspected, published or removed by cleanup.
+
 Scratch `thread_create` always uses its private directory with shared-workspace
 semantics and forbids workspace fields. Workspace operations on a verified
 scratch thread return `unknown_project` (§5.2.1).
