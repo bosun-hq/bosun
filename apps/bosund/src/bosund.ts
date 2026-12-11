@@ -5028,10 +5028,12 @@ export class Bosund {
       outcome: result.outcome === "accepted" ? `accepted:${result.disposition}` : `${result.outcome}:${result.reason}`,
       resultId: reply.id, result: sealed,
     }, this.now(), payload);
-    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS;
+    const durable = op === PR_CHECKOUT || op === PROJECT_REMOVE || op === THREAD_DELETE || op === CODEX_RESET_CREDIT_DETAILS ||
+      // The sealed excerpt and its two-thread read scope are one disposition, durable before the acknowledgement (§5.5.1).
+      op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;

@@ -1265,8 +1265,16 @@ export class Subtasks {
   applyRevocations(list: DeviceList): void {
     this.journal.atomic(() => {
       let changed = false;
+      // Tasks whose current card changes through another attempt: its own row's write already publishes it.
+      const affected = new Set<string>();
       for (const row of this.journal.parents()) {
-        if (isTerminal(row.state) || list.get(row.target)?.revokedSeq === undefined) continue;
+        if (list.get(row.target)?.revokedSeq === undefined) continue;
+        if (isTerminal(row.state)) {
+          // Already terminal, with follow-ups still open: nothing is rewritten, but the card now offers give-up.
+          if (retirementOpen(row) && row.outcome?.reason !== "target_revoked") affected.add(row.task);
+          continue;
+        }
+        if (!row.current) affected.add(row.task);
         this.journal.dropRevokedParentEffects(row.attempt);
         const wasUnsent = unsent(row.state);
         this.setParentState(row, "failed");
@@ -1281,9 +1289,6 @@ export class Subtasks {
         if (row.current && row.orchestrationVersion === 1) this.emitOutcome(row);
         changed = true;
       }
-      // A removed machine changes what a card offers, also for a row that was already terminal.
-      const affected = new Set(this.journal.parents().filter(row => retirementOpen(row) && isTerminal(row.state) &&
-        list.get(row.target)?.revokedSeq !== undefined).map(row => row.task));
       for (const task of affected) this.republishCurrent(task);
       if (changed) this.recheckDependencies();
     });
@@ -1557,7 +1562,7 @@ export class Subtasks {
     const missing = open.length && !pending ? attempts.find(link => link.retiring &&
       link.retirementProven?.attempt !== link.retiring && !this.journal.parent(link.retiring))?.retiring : undefined;
     const attempt = pending?.attempt ?? missing;
-    const offer = attempts.find(old => retirementOpen(old) && isTerminal(old.state) && revoked(old.target));
+    const offer = attempts.find(old => retirementOpen(old) && revoked(old.target));
     const given = attempts.filter(old => old.abandoned).sort((a, b) => b.abandoned!.at - a.abandoned!.at)[0];
     return {
       ...(attempt && { retirement: { attempt, ...(pending && { target: pending.target }),

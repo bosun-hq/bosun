@@ -253,7 +253,7 @@ export interface CarriedSelection {
   bytes: number;
 }
 
-const SCHEMA = `${RETRY_FENCE_TABLES}${REASSIGN_TABLES}
+const SCHEMA = `${RETRY_FENCE_TABLES}
 CREATE TABLE IF NOT EXISTS subtask_heartbeat_key (
   attempt TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, key TEXT NOT NULL, secret TEXT NOT NULL,
   list_seq INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0
@@ -438,7 +438,8 @@ export class SubtaskJournal {
     db.run(SCHEMA);
     this.profiles = profilesEnforced() &&
       !!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_profile_fence'").get();
-    if (this.profiles) db.run(PROFILE_SCHEMA);
+    // Reassign and carried context are actions on paused work, which only a profile-enforcing writer implements.
+    if (this.profiles) db.run(PROFILE_SCHEMA + REASSIGN_TABLES);
     this.atomic(() => {
       const columns = db.query<{ name: string }, []>("PRAGMA table_info(subtask_result_claim)").all();
       if (!columns.some(column => column.name === "state")) {
@@ -457,10 +458,10 @@ export class SubtaskJournal {
       db.run("DELETE FROM subtask_user_retry WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_user_retry_fence WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
       db.run("DELETE FROM subtask_task_counter WHERE task NOT IN (SELECT task FROM subtask_parent)");
-      // A row is removed only with its own attempt, never with the one it replaced.
-      db.run("DELETE FROM subtask_reassign WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
-      db.run("DELETE FROM subtask_reassign_incoming WHERE attempt NOT IN (SELECT attempt FROM subtask_target)");
       if (this.profiles) {
+        // A row is removed only with its own attempt, never with the one it replaced.
+        db.run("DELETE FROM subtask_reassign WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
+        db.run("DELETE FROM subtask_reassign_incoming WHERE attempt NOT IN (SELECT attempt FROM subtask_target)");
         db.run("DELETE FROM native_profile_fence WHERE kind = 'parent' AND key NOT IN (SELECT attempt FROM subtask_parent)");
         db.run("DELETE FROM native_profile_fence WHERE kind = 'target' AND key NOT IN (SELECT attempt FROM subtask_target)");
         db.run("DELETE FROM subtask_profile_authorization WHERE attempt NOT IN (SELECT attempt FROM subtask_parent)");
@@ -759,6 +760,7 @@ export class SubtaskJournal {
   }
 
   reassignIntent(attempt: string): { from: string; task: string; intent: ReassignIntent } | null {
+    if (!this.profiles) return null;
     const row = this.db.query<{ from_attempt: string; task: string; intent: string }, [string]>(
       "SELECT from_attempt, task, intent FROM subtask_reassign WHERE attempt = ?").get(attempt);
     return row && { from: row.from_attempt, task: row.task, intent: JSON.parse(row.intent) as ReassignIntent };
@@ -775,6 +777,7 @@ export class SubtaskJournal {
   }
 
   incoming(attempt: string): { accepted: boolean; selection: CarriedSelection | null } | null {
+    if (!this.profiles) return null;
     const row = this.db.query<{ accepted: number; submission: string | null }, [string]>(
       "SELECT accepted, submission FROM subtask_reassign_incoming WHERE attempt = ?").get(attempt);
     return row && { accepted: row.accepted === 1,

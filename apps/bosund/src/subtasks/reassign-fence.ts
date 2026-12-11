@@ -85,8 +85,10 @@ export const SUBTASK_REASSIGN_FENCE: LocalFence = {
   name: "subtask_reassign",
   tables: ["subtask_reassign", "subtask_reassign_incoming", "subtask_parent", "subtask_target", "ref_task_outbox"],
   schema: db => db.run(`${RETRY_FENCE_TABLES}${REASSIGN_TABLES}${TASK_OUTBOX_TABLE}`),
-  holds: db => [REASSIGN_RETIRING, UNANSWERED, ...(tableExists(db, "ref_task_outbox") ? [UNQUEUED] : []), UNACCEPTED, OUTSTANDING]
-    .some(query => !!db.query(query).get()),
+  // A writer that never enforced profiles has the journal tables and none of the reassign ones.
+  holds: db => tableExists(db, "subtask_reassign") &&
+    [REASSIGN_RETIRING, UNANSWERED, ...(tableExists(db, "ref_task_outbox") ? [UNQUEUED] : []), UNACCEPTED, OUTSTANDING]
+      .some(query => !!db.query(query).get()),
   enabled: () => profilesEnforced(),
   remedy: "Let reassigned attempts be sent and acknowledged, or cancel them and let the replaced attempts stop. Give up " +
     "on attempts of removed machines. An attempt that cannot be proven stopped keeps this until it is given up.",
