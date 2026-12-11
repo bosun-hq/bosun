@@ -10,6 +10,7 @@ import type { ChatSettingsRepository } from "./chatSettings";
 import type { ThreadDeleteOutcome } from "./thread-actions";
 import type { TaskCommandOutcome } from "./subtask-actions";
 import type { TaskRetryOutcome } from "./subtask-retry";
+import type { PausedActionPort } from "./paused-port";
 import type { ApprovalOptions, CommandActions } from "../commands/types";
 import type { FileMatch, FileNode, FilePreview, FileSearchMode } from "./files";
 import type { PermissionSource } from "./permissions";
@@ -257,6 +258,8 @@ export interface DataSource extends ServerDiscoverySource {
      * whose offer changed is `changed` and nothing is signed. Absent: no card draws 重试. */
     retry?(parent: ThreadId, binding: { item: string; task: string; attempt: string; action: string; mode: PermissionMode }): Promise<TaskRetryOutcome>;
   } | undefined;
+  /** The signed actions on paused work. Absent: no card or strip draws them. */
+  pausedActions?: PausedActionPort | undefined;
   setThreadSettings?(threadId: ThreadId, settings: { model?: string; effort?: string; fast?: boolean }): Promise<void>;
   /** Stops the running turn; queued messages stay queued. */
   interrupt(threadId: ThreadId, force?: boolean): Promise<void>;

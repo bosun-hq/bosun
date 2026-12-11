@@ -320,6 +320,8 @@ export const TASK_RETRY_REJECTIONS: ReadonlySet<string> = new Set([
   "breaker_open", "retry_limit", "bind_mismatch", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
   "runtime_unavailable", "unsupported_target", "unknown_project", "queue_full", "too_large", "fork", "unavailable",
   "internal_error", "missing_checkpoint", "wrong_account", "list_behind",
+  // A reassign (§8.8).
+  "dispatch_unknown", "carry_secret", "same_runtime",
 ]);
 
 /** Reasons only a retry has, each said in its own words. */

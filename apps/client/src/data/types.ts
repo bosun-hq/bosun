@@ -26,6 +26,7 @@ import type { ChildRelationship, RelationshipHeader } from "./threadRelationship
 import type { ContinueMethod, ImportedThreadHeader } from "./t3";
 import type { ForkedFrom } from "@bosun/protocol";
 import type { ForkNotice } from "./thread-fork";
+import type { SubtaskPausedFields } from "./paused-actions";
 
 export type MachineId = string;
 export type ThreadId = string;
@@ -66,6 +67,9 @@ export type Machine = {
   /** §11.5 `taskUserRetry: true` in the signed inventory of this machine: as a thread's writer it applies `task_retry` and
    * publishes `retry` on ended task cards (§8.8). Literal `true` only. */
   taskUserRetry?: true;
+  /** §11.5 `pauseActions: true`: the machine ends or switches a paused thread, reassigns paused subtasks and takes carried
+   * context. Literal `true` only. */
+  pauseActions?: true;
   /** §11.5 `threadFork: true` in the signed inventory: as a thread's writer it forks the thread. Literal `true` only. */
   threadFork?: true;
   /** §§8.4, 8.6 `taskProfileChildren: true` in the signed inventory: the machine admits subtasks under the subtask profiles its
@@ -149,6 +153,8 @@ export type SubtaskSummary = {
   /** The writer's validated offer to retry this ended attempt (§8.8), with what the parent's records add for the confirmation.
    * Absent when the card has none or it does not validate against the card. */
   retry?: SubtaskRetryView;
+  /** §8.8: what the verified card says about the actions on a paused or unretired attempt. */
+  paused?: SubtaskPausedFields;
   /** The subtask profile the attempt runs under (§8.4), when the card names one this client knows. */
   profile?: ProfileId;
   /** A profile attempt waiting for the person's approval in this thread before it is sent. */
