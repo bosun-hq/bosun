@@ -1,7 +1,9 @@
 import { canonicalize } from "@bosun/crypto";
 import {
-  createRecoveryReplacement, entryHash, parseCheckpoint, parseDeviceEntry, recoveryRotateEntry, restoreAccount, verifyRecoveryKeys,
-  type AccountKeys, type Checkpoint, type DeviceEntry, type DeviceIdentity, type DeviceList, type RecoveryRotateEntry, type RecoveryRotationSupport,
+  buildRecoveryRotationAbort, createRecoveryReplacement, entryHash, parseCheckpoint, parseDeviceEntry,
+  recoveryRotateEntry, restoreAccount, verifyRecoveryKeys,
+  type AccountKeys, type Checkpoint, type DeviceEntry, type DeviceIdentity, type DeviceList, type RecoveryRotateEntry,
+  type RecoveryRotationAbort, type RecoveryRotationSupport,
 } from "@bosun/identity";
 import { b64u, ProtocolError } from "@bosun/protocol";
 import type { EnrollmentJournal } from "./first-device";
@@ -60,10 +62,10 @@ function refusal(code: string): never {
 export async function bindRecoveryAuthorization(account: string, signedIn: Promise<RelayBinding>) {
   const binding = await signedIn;
   if (binding.accountId !== account || !binding.recoveryRotation) {
-    binding.close();
+    void binding.signOut(AbortSignal.timeout(3_000));
     refusal(binding.accountId !== account ? "wrong_account" : "recovery_upgrade_required");
   }
-  return { session: binding.recoveryRotation, close: () => binding.close() };
+  return { session: binding.recoveryRotation, close: () => { void binding.signOut(AbortSignal.timeout(3_000)); } };
 }
 
 function sameHead(a: Checkpoint, b: Checkpoint): boolean {
@@ -97,6 +99,10 @@ export function recoveryRotation(input: {
     finish(email: string, otp: string, signal: AbortSignal): Promise<{ session: RecoveryRotationSession; close(): void }>;
   };
   observeFork?(entry: DeviceEntry): Promise<void>;
+  /** Optional server-side abort fence (POST /v0/recovery/rotate/abort). */
+  abort?(payload: RecoveryRotationAbort, signal: AbortSignal): Promise<"aborted" | "applied">;
+  /** Called after a replacement recovery code has been durably committed on the server. */
+  onCommitted?(replacementCode: string): Promise<void> | void;
   now?: () => number;
 }): RecoveryRotationPort & { close(): void } {
   const { account, device, journal } = input;
@@ -267,7 +273,9 @@ export function recoveryRotation(input: {
                   erase(current);
                   clearTimeout(expiry);
                   preparation = undefined;
-                  return await commit(staged, replacement, authorization, support, confirming);
+                  const result = await commit(staged, replacement, authorization, support, confirming);
+                  if (result === "committed") await input.onCommitted?.(reentered);
+                  return result;
                 } finally { erase(replacement); }
               });
             },
@@ -297,9 +305,24 @@ export function recoveryRotation(input: {
         const staged = await readStage();
         if (!staged) return "none";
         // Read the signed list first: a rotation the service already applied is not abandoned (a reply may only have been lost), and one it
-        // has not applied YET is not either: only the list can say it will never apply.
-        const status = statusOf(await observe(active, staged.checkpoint), staged);
-        if (status === "pending") return "unresolved";
+        // has not applied YET is not either unless the account service fences it via /v0/recovery/rotate/abort.
+        const observed = await observe(active, staged.checkpoint);
+        const status = statusOf(observed, staged);
+        if (status === "pending") {
+          if (!input.abort) return "unresolved";
+          try {
+            const payload = buildRecoveryRotationAbort(staged.entry, device);
+            const outcome = await input.abort(payload, active);
+            if (outcome === "aborted") {
+              await journal.clear();
+              return "superseded";
+            }
+            if (outcome === "applied") return "committed";
+          } catch {
+            // Fall back to unresolved if the abort fence is unsupported or unreachable.
+          }
+          return "unresolved";
+        }
         if (status === "superseded" || status === "conflict") await journal.clear();
         return status;
       });
@@ -321,6 +344,7 @@ export function recoveryRotation(input: {
           if (status === "committed") {
             verifyRecoveryKeys(list, replacement, staged.entry.generation);
             await journal.clear();
+            await input.onCommitted?.(replacementCode);
             return status;
           }
           if (!currentCode) return refusal("bad_recovery_code");
@@ -332,7 +356,9 @@ export function recoveryRotation(input: {
           // predecessor before sending the staged entry to the service.
           list.append(staged.entry);
           const support = await collect(staged.checkpoint, active);
-          return await commit(staged, replacement, authorized, support, active);
+          const result = await commit(staged, replacement, authorized, support, active);
+          if (result === "committed") await input.onCommitted?.(replacementCode);
+          return result;
         } finally { erase(replacement); }
       });
     },

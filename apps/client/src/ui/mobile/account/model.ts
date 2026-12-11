@@ -29,9 +29,9 @@ export function expiryText(deadline: number, now: number): string {
   return `请求将在 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} 后过期`;
 }
 
-/** The iPhone approval sheet (#302): the step shown. Digits, a client or a machine to decide on are in progress; the rest hold nothing. */
+/** The iPhone approval sheet (#302): the step shown. Digits, a preview, a client or a machine to decide on are in progress; the rest hold nothing. */
 export function approvalSheetDirty(step: ApprovalStep["kind"]): boolean {
-  return step === "sas" || step === "client" || step === "machine";
+  return step === "sas" || step === "preview" || step === "client" || step === "machine";
 }
 
 /** The recovery-group field takes four letters or digits: full-width ones become ASCII, separators go, and the whole
@@ -42,12 +42,27 @@ export const cleanGroup = (value: string, group = 1): string => recoveryGroupInp
 export type ApprovalStep =
   | { kind: "connecting" }
   | { kind: "sas"; sas: string; expiresAt: number }
+  | {
+      kind: "preview";
+      device: string;
+      role: "client" | "machine";
+      name: string;
+      platform: string;
+      sas: string;
+      choices: readonly [string, string, string];
+      expiresAt: number;
+      wrongAttempts: number;
+    }
   | { kind: "client"; name: string; platform: string; device: string }
   | { kind: "machine"; name: string; platform: string; detail?: string; idCode?: readonly string[] }
   | { kind: "ended"; error: EnrollmentError | null };
 
 type PanelLike =
-  | { kind: string; sas?: string; expiresAt?: number; name?: string; platform?: string; device?: string; detail?: string; idCode?: readonly string[] }
+  | {
+      kind: string; sas?: string; expiresAt?: number; name?: string; platform?: string; device?: string;
+      role?: "client" | "machine"; choices?: readonly [string, string, string]; wrongAttempts?: number;
+      detail?: string; idCode?: readonly string[];
+    }
   | null;
 
 /** The sheet's step for the sponsor panel. A missing panel is an ended request: finished (no error) or failed (with it). */
@@ -55,6 +70,17 @@ export function approvalStep(panel: PanelLike, error: EnrollmentError | null): A
   if (!panel) return { kind: "ended", error };
   switch (panel.kind) {
     case "sas": return { kind: "sas", sas: panel.sas ?? "", expiresAt: panel.expiresAt ?? 0 };
+    case "preview": return {
+      kind: "preview",
+      device: panel.device ?? "",
+      role: panel.role ?? "client",
+      name: panel.name ?? "",
+      platform: panel.platform ?? "",
+      sas: panel.sas ?? "",
+      choices: panel.choices ?? [panel.sas ?? "", "", ""],
+      expiresAt: panel.expiresAt ?? 0,
+      wrongAttempts: panel.wrongAttempts ?? 0,
+    };
     case "confirm-client": return { kind: "client", name: panel.name ?? "", platform: panel.platform ?? "", device: panel.device ?? "" };
     case "confirm-machine": return {
       kind: "machine", name: panel.name ?? "", platform: panel.platform ?? "",

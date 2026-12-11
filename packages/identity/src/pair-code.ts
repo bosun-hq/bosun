@@ -1,5 +1,5 @@
 import { sha256 } from "@bosun/crypto";
-import { b64u, fromB64u } from "@bosun/protocol";
+import { b64u, fromB64u, isRelayLoopback } from "@bosun/protocol";
 import words from "./bip39-english.json" with { type: "json" }; // BIP-39 English list (bitcoin/bips, MIT).
 import { base32 } from "./ids.ts";
 import { fail, randomBytes } from "./wire.ts";
@@ -42,6 +42,70 @@ export function parsePairQr(text: string, now = Date.now()): PairCode & { expire
     return fail("invalid pairing URI");
   }
   const relay = pairRelayUrl(params.get("r")!);
+  const rv = fromB64u(params.get("p")!);
+  const secret = fromB64u(params.get("s")!);
+  const expiry = params.get("x")!;
+  const expiresAt = Number(expiry) * 1000;
+  if (rv.length !== 16 || secret.length !== 32 || !/^\d+$/.test(expiry) || !Number.isSafeInteger(expiresAt)) {
+    return fail("invalid QR pairing code");
+  }
+  if (expiresAt <= now) return fail("pairing code expired", "expired");
+  return { relay, rv, secret, expiresAt };
+}
+
+function defaultRelayForOrigin(origin: URL): string {
+  const protocol = origin.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${origin.host}/ws`;
+}
+
+function validateMachinePairOrigin(origin: string): URL {
+  let url: URL;
+  try { url = new URL(origin); } catch { return fail("invalid machine pairing origin"); }
+  const allowedProtocol = url.protocol === "https:" || (url.protocol === "http:" && isRelayLoopback(url.hostname));
+  if (!allowedProtocol || url.username || url.password || url.search || url.hash ||
+      (url.pathname !== "/" && url.pathname !== "") || origin.trim() !== origin) {
+    return fail("invalid machine pairing origin");
+  }
+  return url;
+}
+
+/**
+ * Formats a Universal Link QR URL for `bosun login`.
+ * The 256-bit pairing secret stays exclusively in `#fragment` so HTTP servers never observe it.
+ */
+export function formatMachinePairUrl(origin: string, code: PairCode & { expiresAt: number }): string {
+  if (code.rv.length !== 16 || code.secret.length !== 32 || !Number.isSafeInteger(code.expiresAt)) {
+    fail("invalid QR pairing code");
+  }
+  const originUrl = validateMachinePairOrigin(origin);
+  const relay = pairRelayUrl(code.relay);
+  const defaultRelay = defaultRelayForOrigin(originUrl);
+  const fragment = new URLSearchParams({
+    v: "1",
+    p: b64u(code.rv),
+    s: b64u(code.secret),
+    x: String(Math.floor(code.expiresAt / 1000)),
+  });
+  if (relay !== defaultRelay) fragment.set("r", relay);
+  return `${originUrl.origin}/m/pair#${fragment.toString()}`;
+}
+
+export function parseMachinePairUrl(text: string, now = Date.now()): PairCode & { expiresAt: number } {
+  let uri: URL;
+  try { uri = new URL(text); } catch { return fail("invalid pairing URI"); }
+  const allowedProtocol = uri.protocol === "https:" || (uri.protocol === "http:" && isRelayLoopback(uri.hostname));
+  if (!allowedProtocol || uri.pathname !== "/m/pair" || uri.username || uri.password || uri.search || !uri.hash.startsWith("#")) {
+    return fail("invalid pairing URI");
+  }
+  const params = new URLSearchParams(uri.hash.slice(1));
+  const required = ["v", "p", "s", "x"];
+  const allowed = new Set(["v", "p", "s", "x", "r"]);
+  const keys = [...params.keys()];
+  if (keys.some((key) => !allowed.has(key) || params.getAll(key).length !== 1) ||
+      required.some((field) => !params.has(field)) || params.get("v") !== "1") {
+    return fail("invalid pairing URI");
+  }
+  const relay = params.has("r") ? pairRelayUrl(params.get("r")!) : defaultRelayForOrigin(uri);
   const rv = fromB64u(params.get("p")!);
   const secret = fromB64u(params.get("s")!);
   const expiry = params.get("x")!;

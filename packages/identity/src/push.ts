@@ -13,11 +13,15 @@ export const ACTIVITY_BUNDLE_BUCKETS = [768, 1536, 2688] as const;
 export const MAX_PUSH_TARGETS = 32;
 export const PUSH_KINDS = ["wake", "approval", "task", "usage_limited", "usage_resumed", "usage_stopped"] as const;
 export type PushKind = typeof PUSH_KINDS[number];
+/** Account-originated push notices (never accepted from machine `push_notify`). */
+export const ACCOUNT_PUSH_KINDS = ["device_join", "account_recovery"] as const;
+export type AccountPushKind = typeof ACCOUNT_PUSH_KINDS[number];
+export type AnyPushKind = PushKind | AccountPushKind;
 export type ActivityEvent = "start" | "update" | "end";
 export type PushDelivery =
-  | { provider?: never; token: string; kind: PushKind }
+  | { provider?: never; token: string; kind: AnyPushKind }
   | { provider?: never; token: string; kind: "activity"; event: ActivityEvent; sealed: string }
-  | { provider: "fcm"; token: string; kind: PushKind }
+  | { provider: "fcm"; token: string; kind: AnyPushKind }
   | { provider: "fcm"; token: string; kind: "activity"; event?: never; sealed: string };
 
 export interface ActivityKey {

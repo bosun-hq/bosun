@@ -4,6 +4,7 @@
 // on the phone the account is the way in.
 import { View, type JSX } from "nsh";
 import type { DataSource } from "../../data/source";
+import type { SignOutOptions } from "../../enrollment/account";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "../../enrollment/adapter";
 import { onboarding } from "../../enrollment/onboarding";
 import { Spinner } from "../kit";
@@ -39,14 +40,14 @@ function MobileAccountPages(props: { flow: ReturnType<typeof onboarding>; relay?
       <If when={choose()}>{(s) => <ChoosePage form={flow} sponsorOnline={s().sponsorOnline} />}</If>
       <If when={kind() === "recovery"}><RecoveryInputPage form={flow} /></If>
       <If when={kind() === "waiting"}><WaitingPage form={flow} /></If>
-      <If when={compare()}>{(s) => <ComparePage form={flow} sas={s().sas} expiresAt={s().expiresAt} />}</If>
+      <If when={compare()}>{(s) => <ComparePage form={flow} sas={s().sas} expiresAt={s().expiresAt} autoCompleting={s().autoCompleting} />}</If>
     </View>
   );
 }
 
 export function MobileAccountGate(props: {
   adapter: EnrollmentAdapter;
-  render: (account: VerifiedEnrollment, offerLocalMachine: boolean, signOut: () => Promise<void>) => JSX.Element;
+  render: (account: VerifiedEnrollment, offerLocalMachine: boolean, signOut: (options?: SignOutOptions) => Promise<void>) => JSX.Element;
   renderCached?: (source: DataSource) => JSX.Element;
   relay?: MobileRelay;
   methods?: SignInMethods;

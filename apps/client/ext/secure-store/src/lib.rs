@@ -129,6 +129,12 @@ fn device_credential(key: &str) -> Result<Credential<'_>, String> {
         {
             Ok(Credential::RecoveryRotationJournal(key))
         }
+        _ if key
+            .strip_prefix("recovery-sync-v1:")
+            .is_some_and(|id| credential_id(id, "acc_")) =>
+        {
+            Ok(Credential::RecoverySync(key))
+        }
         _ if key.strip_prefix("website-publish:here.now:")
             .and_then(|value| value.split_once(':'))
             .is_some_and(|(scope, suffix)| {
@@ -207,7 +213,14 @@ mod tests {
         assert!(matches!(
             device_credential(rotation), Ok(Credential::RecoveryRotationJournal(key)) if key == rotation
         ));
+        let recovery_sync = "recovery-sync-v1:acc_abcdefghijklmnopqrstuvwxyz";
+        assert!(matches!(
+            device_credential(recovery_sync), Ok(Credential::RecoverySync(key)) if key == recovery_sync
+        ));
         for denied in [
+            "recovery-sync-v1:acc_invalid",
+            "recovery-sync-v1:dev_abcdefghijklmnopqrstuvwxyz",
+            "recovery-sync-v1:acc_abcdefghijklmnopqrstuvwxyz:extra",
             "device-removal-v0-acc_invalid-dev_invalid",
             "pending-recovery-rotation-v0:acc_invalid:dev_abcdefghijklmnopqrstuvwxyz",
             "pending-recovery-rotation-v0:acc_abcdefghijklmnopqrstuvwxyz:dev_abcdefghijklmnopqrstuvwxyz:extra",

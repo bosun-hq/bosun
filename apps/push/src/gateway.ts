@@ -21,6 +21,8 @@ const BANNERS = {
   usage_limited: "A thread paused at its usage limit",
   usage_resumed: "Usage reset, paused work continued",
   usage_stopped: "Auto-continue stopped",
+  device_join: "A new device wants to join your account",
+  account_recovery: "A device was added to your account using a recovery key",
 } as const;
 
 type ApnsRequest =

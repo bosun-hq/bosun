@@ -20,12 +20,17 @@ function Body(props: { children: JSX.Element; top: number }) {
   return <Text class="text-sm leading-[22px] text-subtitle" style={below(props.top)}>{props.children}</Text>;
 }
 
-export function SignInForm(props: { form: Onboarding }) {
+export type DesktopSignInMethods = { github?: () => void; passkey?: () => void };
+
+export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMethods }) {
   // The address lives in the flow, so it is still here after the code step, an error or a resend.
   const email = () => props.form.drafts().email;
   const busy = props.form.task.busy;
   const valid = () => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email().trim());
   const submit = () => { if (!busy() && valid()) props.form.sendSignInCode(email().trim()); };
+  const passkeyAction = () => props.methods?.passkey ?? (props.form.canSignInWithPasskey ? props.form.signInWithPasskey : undefined);
+  const githubAction = () => props.methods?.github;
+  const hasOtherMethods = () => !!(passkeyAction() || githubAction());
   return (
     <View>
       <View class="flex-row items-center gap-2.5">
@@ -45,6 +50,27 @@ export function SignInForm(props: { form: Onboarding }) {
         <Button testID="enrollment-submit-sign-in" label={busy() ? "正在发送…" : "发送验证码"}
           variant="primary" wide disabled={busy() || !valid()} onPress={submit} />
       </View>
+      <If when={hasOtherMethods()}>
+        <View class="flex-row items-center gap-3" style={below(12)}>
+          <View class="h-px flex-1 bg-hairline" />
+          <Text class="text-xs text-description">或</Text>
+          <View class="h-px flex-1 bg-hairline" />
+        </View>
+        <View class="gap-2" style={below(10)}>
+          <If when={passkeyAction()}>{(action) => (
+            <Button testID="enrollment-passkey" label="使用通行密钥登录" variant="secondary" wide disabled={busy()} onPress={action()} />
+          )}</If>
+          <If when={githubAction()}>{(action) => (
+            <Button testID="enrollment-github" label="使用 GitHub 登录" variant="secondary" wide disabled={busy()} onPress={action()} />
+          )}</If>
+        </View>
+      </If>
+      <If when={props.form.canRecoverDirectly}>
+        <View class="items-center" style={below(10)}>
+          <Button testID="enrollment-direct-recovery" label="无法登录？使用恢复码找回" variant="tertiary" compact
+            disabled={busy()} onPress={props.form.openDirectRecovery} />
+        </View>
+      </If>
     </View>
   );
 }
@@ -194,15 +220,17 @@ export function RecoveryCodePanel(props: {
 
 export function ConfirmRecovery(props: { form: Onboarding }) {
   // The groups live in the flow, so "返回查看" and coming back keeps them; the flow clears them with the code they belong to.
+  const groups = () => props.form.challengeGroups();
   const third = () => props.form.drafts().third;
   const sixth = () => props.form.drafts().sixth;
-  const fieldOf = (group: number) => group === 3 ? "third" as const : "sixth" as const;
+  const fieldOf = (index: number) => index === 0 ? "third" as const : "sixth" as const;
+  const groupNumberOf = (field: "third" | "sixth") => field === "third" ? groups()[0] : groups()[1];
   // While an input method composes, the field keeps what it committed as it is: cleaning it then would rewrite the
   // text under the composition and lose characters. It is cleaned when the composition ends, and again on submit.
   const composing = signal<"third" | "sixth" | null>(null);
   const clean = (field: "third" | "sixth") => {
     const value = props.form.drafts()[field];
-    const next = recoveryGroupInput(value, field === "third" ? 3 : 6);
+    const next = recoveryGroupInput(value, groupNumberOf(field));
     if (next !== value) props.form.setDraft(field, next);
     return next;
   };
@@ -212,7 +240,7 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
     props.form.confirmGroups(clean("third"), clean("sixth"));
   };
   const edit = (field: "third" | "sixth", value: string) => {
-    props.form.setDraft(field, composing() === field ? value : recoveryGroupInput(value, field === "third" ? 3 : 6));
+    props.form.setDraft(field, composing() === field ? value : recoveryGroupInput(value, groupNumberOf(field)));
     if (props.form.task.error()) props.form.task.error.set(null);
   };
   const compose = (field: "third" | "sixth", active: boolean) => {
@@ -229,13 +257,13 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
         </Text>
       </If>
       <View class="flex-row gap-3" style={below(21)}>
-        <Each of={[3, 6]} key="index">{(group) => (
+        <Each of={[0, 1]} key="index">{(slot) => (
           <View class="flex-1" style={{ gap: 7 }}>
-            <Text class="text-xs font-semibold text-subtitle">第 {group()} 组</Text>
-            <FieldFrame><Input testID={`recovery-group-${group()}`} accessibilityLabel={`第 ${group()} 组`}
-              value={group() === 3 ? third() : sixth()} autoFocus={group() === 3}
-              onChange={({ value }) => edit(fieldOf(group()), value)}
-              onCompositionChange={({ composing: active }) => compose(fieldOf(group()), active)}
+            <Text class="text-xs font-semibold text-subtitle">第 {groups()[slot()]} 组</Text>
+            <FieldFrame><Input testID={`recovery-group-${groups()[slot()]}`} accessibilityLabel={`第 ${groups()[slot()]} 组`}
+              value={slot() === 0 ? third() : sixth()} autoFocus={slot() === 0}
+              onChange={({ value }) => edit(fieldOf(slot()), value)}
+              onCompositionChange={({ composing: active }) => compose(fieldOf(slot()), active)}
               onSubmit={submit} keyboardType="url" autoCorrect={false} autoCapitalize="none" autoComplete="off"
               disabled={props.form.task.busy()}
               focusStyle={fieldFocus()}
@@ -253,16 +281,37 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
 
 export function RecoveryForm(props: { form: Onboarding }) {
   // Kept by the flow until the account opens, so a wrong code can be corrected instead of typed again.
+  const usePassphrase = signal(props.form.hasPassphraseVault());
+  const passphrase = signal("");
   const value = () => props.form.drafts().recovery;
   const submit = () => {
-    if (props.form.task.busy() || !value().trim()) return;
+    if (props.form.task.busy()) return;
+    if (usePassphrase() && props.form.hasPassphraseVault()) {
+      if (!passphrase().trim()) return;
+      props.form.recoverWithPassphrase(passphrase().trim());
+      return;
+    }
+    if (!value().trim()) return;
     props.form.recover(value().trim());
   };
   return <>
-    <SecretField id="recovery-input" label="恢复码" autoFocus value={value()} set={(next) => props.form.setDraft("recovery", next)} submit={submit} disabled={props.form.task.busy()} />
+    <If when={usePassphrase() && props.form.hasPassphraseVault()} else={
+      <SecretField id="recovery-input" label="恢复码" autoFocus value={value()} set={(next) => props.form.setDraft("recovery", next)} submit={submit} disabled={props.form.task.busy()} />
+    }>
+      <SecretField id="recovery-passphrase-input" label="恢复口令" autoFocus value={passphrase()} set={passphrase.set} submit={submit} disabled={props.form.task.busy()} />
+    </If>
+    <If when={props.form.hasPassphraseVault()}>
+      <View class="items-start">
+        <Button testID="recovery-mode-toggle" variant="tertiary" compact
+          label={usePassphrase() ? "改用 32 位恢复码" : "改用恢复口令"}
+          disabled={props.form.task.busy()}
+          onPress={() => { props.form.task.error.set(null); usePassphrase.set(!usePassphrase()); }} />
+      </View>
+    </If>
     <Actions>
       <Button testID="enrollment-back" label="返回" onPress={props.form.back} disabled={props.form.task.busy()} />
-      <Button testID="enrollment-confirm-secret" label="恢复账号" onPress={submit} variant="primary" disabled={props.form.task.busy() || !value().trim()} />
+      <Button testID="enrollment-confirm-secret" label={usePassphrase() && props.form.hasPassphraseVault() ? "解锁账号" : "恢复账号"} onPress={submit} variant="primary"
+        disabled={props.form.task.busy() || (usePassphrase() && props.form.hasPassphraseVault() ? !passphrase().trim() : !value().trim())} />
     </Actions>
   </>;
 }

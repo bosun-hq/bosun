@@ -35,7 +35,8 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
   const busy = props.form.task.busy;
   const valid = () => isEmail(email());
   const submit = () => { if (!busy() && valid()) props.form.sendSignInCode(email().trim()); };
-  const methods = () => props.methods?.github || props.methods?.passkey;
+  const passkeyAction = () => props.methods?.passkey ?? (props.form.canSignInWithPasskey ? props.form.signInWithPasskey : undefined);
+  const methods = () => props.methods?.github || passkeyAction();
   const relayOpen = signal(false);
   return (
     <AccountPage testID="account-signin" center>
@@ -57,6 +58,9 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
           <If when={props.form.task.error() === "local_unreadable"}>
             <Wide testID="enrollment-discard-local" label="清除并继续" onPress={props.form.discardLocal} />
           </If>
+          <If when={props.form.canRecoverDirectly}>
+            <TextButton testID="enrollment-direct-recovery" label="无法登录？使用恢复码找回" disabled={busy()} onPress={props.form.openDirectRecovery} />
+          </If>
           <If when={methods()}>
             <View class="flex-row items-center gap-3">
               <View class="h-px flex-1 bg-hairline" />
@@ -66,7 +70,7 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
             <If when={props.methods?.github}>{(open) => (
               <Wide testID="enrollment-github" label="使用 GitHub 登录" disabled={busy()} onPress={open()} leading={<Glyph src={githubGlyph} />} />
             )}</If>
-            <If when={props.methods?.passkey}>{(open) => (
+            <If when={passkeyAction()}>{(open) => (
               <Wide testID="enrollment-passkey" label="使用通行密钥登录" disabled={busy()} onPress={open()}
                 leading={<Icon name="key" size={20} color={token("title")} />} />
             )}</If>

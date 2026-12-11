@@ -1,5 +1,6 @@
 // The pure parts of the iPhone account pages: input checks, the digits' text, the countdown, the sheet's step. No UI.
 import { expect, test } from "nsh/test";
+import { sponsor } from "./src/enrollment/sponsor";
 import {
   approvalStep, cleanGroup, expiryText, isEmail, recoveryText, relayHost, sasGroups, sasSpoken, secondsUntil,
 } from "./src/ui/mobile/account/model";
@@ -46,4 +47,41 @@ test("the sheet's step follows the sponsor panel; no panel is an ended request, 
     .toEqual({ kind: "machine", name: "dev-vm", platform: "linux", idCode: ["K7Q2"] });
   expect(approvalStep(null, null)).toEqual({ kind: "ended", error: null });
   expect(approvalStep(null, "expired")).toEqual({ kind: "ended", error: "expired" });
+});
+
+test("sponsor single-screen 3-choice SAS immediately aborts on first wrong tap and enters 5-minute cooldown", async () => {
+  const confirmCalls: boolean[] = [];
+  let closed = false;
+  let notify: ((n: { id: string; expiresAt: number }) => void) | undefined;
+  const flow = sponsor({
+    subscribe(cb) { notify = cb; return () => {}; },
+    async compare() {
+      return {
+        sas: "123456",
+        expiresAt: Date.now() + 60_000,
+        preview: { device: "dev_x", role: "client", name: "Test", platform: "linux", choices: ["123456", "234567", "345678"] },
+        async confirm(match: boolean) { confirmCalls.push(match); },
+        close() { closed = true; },
+      };
+    },
+    async decline() {},
+    async prepareMachine() { throw new Error("unused"); },
+  }, false);
+  notify!({ id: "req-1", expiresAt: Date.now() + 60_000 });
+  flow.show("approval");
+  flow.startComparison();
+  for (let i = 0; i < 10 && flow.task.busy(); i++) await Promise.resolve();
+  expect(flow.panel()?.kind).toBe("preview");
+  flow.chooseSas("234567");
+  for (let i = 0; i < 10 && flow.task.busy(); i++) await Promise.resolve();
+  expect(closed).toBe(true);
+  expect(confirmCalls).toEqual([false]);
+  expect(flow.panel()).toBeNull();
+  expect(flow.task.error()).toBe("mismatch");
+
+  notify!({ id: "req-2", expiresAt: Date.now() + 60_000 });
+  flow.show("approval");
+  flow.startComparison();
+  expect(flow.task.error()).toBe("rate_limited");
+  flow.show(null);
 });

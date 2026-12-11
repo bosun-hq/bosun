@@ -1,8 +1,10 @@
 import { cleanup, signal } from "nsh";
+import { normalizeRecoveryGroup } from "@bosun/identity";
 import {
   enrollmentProblem, EnrollmentFailure, type EnrollmentAdapter, type EnrollmentError, type ExistingAccount, type FirstAccount, type PendingApproval,
   type PendingFirstDevice, type VerifiedEnrollment,
 } from "./adapter";
+import type { SignOutOptions } from "./account";
 import { afterEvent, emptyDrafts, type DraftEvent, type Drafts } from "./drafts";
 import { enrollmentTask } from "./task";
 import { signInDirty } from "./dirty";
@@ -19,7 +21,7 @@ type Screen =
   | { kind: "choose"; sponsorOnline: boolean }
   | { kind: "recovery" }
   | { kind: "waiting" }
-  | { kind: "compare"; sas: string; expiresAt: number }
+  | { kind: "compare"; sas: string; expiresAt: number; autoCompleting?: boolean }
   | { kind: "cached"; source: DataSource }
   | { kind: "verified"; account: VerifiedEnrollment; offerLocalMachine: boolean };
 
@@ -60,6 +62,8 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   let draft: PendingFirstDevice | undefined;
   let signedIn: FirstAccount | ExistingAccount | undefined;
   let sponsorOnline = false;
+  let pairV1Account = false;
+  let passphraseVaultAvailable = signal(false);
   let approval: PendingApproval<VerifiedEnrollment> | undefined;
   let verified: VerifiedEnrollment | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -67,6 +71,8 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   function releaseSignIn() {
     signedIn?.close();
     signedIn = undefined;
+    pairV1Account = false;
+    passphraseVaultAvailable.set(false);
     settle("session-released");
   }
 
@@ -253,6 +259,56 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     screen.set({ kind: "email" });
   }
 
+  async function handleSignedInAccount(
+    account: FirstAccount | ExistingAccount | VerifiedEnrollment, abort: AbortSignal,
+  ): Promise<{ autoRequestApproval?: boolean }> {
+    if (abort.aborted) {
+      account.close();
+      return {};
+    }
+    if (account.kind === "verified") {
+      enter(account, account.offerLocalMachine ?? false, abort);
+      return {};
+    }
+    signedIn = account;
+    settle("code-accepted");
+    if (account.kind === "existing") {
+      sponsorOnline = account.sponsorReachable ?? account.sponsorOnline;
+      pairV1Account = account.pairV1 === true;
+      passphraseVaultAvailable.set(account.hasPassphraseVault === true);
+      if (pairV1Account) {
+        if (sponsorOnline) {
+          screen.set({ kind: "choose", sponsorOnline });
+          return { autoRequestApproval: true };
+        }
+        screen.set({ kind: "recovery" });
+        return {};
+      }
+      screen.set({ kind: "choose", sponsorOnline });
+      return {};
+    }
+    if (account.completeAutomatically) {
+      const verifiedFirst = await account.completeAutomatically(abort);
+      enter(verifiedFirst, verifiedFirst.offerLocalMachine ?? true, abort);
+      return {};
+    }
+    const next = await account.prepare(abort);
+    if (abort.aborted) {
+      next.close();
+      return {};
+    }
+    draft = next;
+    const groups = [...next.revealRecoveryCode()];
+    if (groups.length !== 8 || !Number.isInteger(next.challengeGroup) || !groups[next.challengeGroup - 1]
+      || groups.some((group) => !/^[A-Z0-9]{4}$/.test(group))) {
+      throw new EnrollmentFailure("failed");
+    }
+    recoveryGroups = groups;
+    saved.set(false);
+    screen.set({ kind: "save", groups });
+    return {};
+  }
+
   function signIn(otp?: string) {
     if (recoveryRequired()) return;
     const current = screen();
@@ -261,40 +317,33 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       return;
     }
     if (current.kind !== "welcome" && (current.kind !== "otp" || !otp)) return;
+    let autoApprove = false;
     void run(async (abort) => {
       const account = await adapter.signIn(abort, current.kind === "otp" && otp ? { email: current.email, otp } : undefined);
-      if (abort.aborted) {
-        account.close();
-        return;
-      }
-      if (account.kind === "verified") {
-        enter(account, account.offerLocalMachine ?? false, abort);
-        return;
-      }
-      signedIn = account;
-      settle("code-accepted");
-      if (account.kind === "existing") {
-        sponsorOnline = account.sponsorOnline;
-        screen.set({ kind: "choose", sponsorOnline });
-        return;
-      }
-      const next = await account.prepare(abort);
-      if (abort.aborted) {
-        next.close();
-        return;
-      }
-      draft = next;
-      const groups = [...next.revealRecoveryCode()];
-      if (groups.length !== 8 || !Number.isInteger(next.challengeGroup) || !groups[next.challengeGroup - 1]
-        || groups.some((group) => !/^[A-Z0-9]{4}$/.test(group))) {
-        throw new EnrollmentFailure("failed");
-      }
-      recoveryGroups = groups;
-      saved.set(false);
-      screen.set({ kind: "save", groups });
+      const outcome = await handleSignedInAccount(account, abort);
+      autoApprove = outcome.autoRequestApproval === true;
     }, () => {
       releaseDraft();
       releaseSignIn();
+    }).then(() => {
+      if (autoApprove) requestApproval();
+    });
+  }
+
+  function signInWithPasskey() {
+    if (recoveryRequired() || !adapter.signInWithPasskey) return;
+    const current = screen();
+    if (current.kind !== "welcome" && current.kind !== "email") return;
+    let autoApprove = false;
+    void run(async (abort) => {
+      const account = await adapter.signInWithPasskey!(abort);
+      const outcome = await handleSignedInAccount(account, abort);
+      autoApprove = outcome.autoRequestApproval === true;
+    }, () => {
+      releaseDraft();
+      releaseSignIn();
+    }).then(() => {
+      if (autoApprove) requestApproval();
     });
   }
 
@@ -308,22 +357,32 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     screen.set({ kind: "save", groups: recoveryGroups });
   }
 
-  function confirmGroups(third: string, sixth: string) {
+  function challengeGroups(): readonly [number, number] {
+    const first = draft && Number.isInteger(draft.challengeGroup) && draft.challengeGroup >= 1 && draft.challengeGroup <= 8
+      ? draft.challengeGroup
+      : 3;
+    const second = ((first + 2) % 8) + 1;
+    return [first, second];
+  }
+
+  function confirmGroups(first: string, second: string) {
     const current = draft;
     if (screen().kind !== "confirm" || !current || task.busy()) return;
+    const [firstGroup, secondGroup] = challengeGroups();
     // An incomplete group is reported in place, like a wrong one, and nothing is cleared.
-    if (!/^[A-Za-z0-9]{4}$/.test(third) || !/^[A-Za-z0-9]{4}$/.test(sixth)) {
+    const firstNorm = normalizeRecoveryGroup(first);
+    const secondNorm = normalizeRecoveryGroup(second);
+    if (!/^[A-Z0-9]{4}$/.test(firstNorm) || !/^[A-Z0-9]{4}$/.test(secondNorm)) {
       task.error.set("recovery_group");
       return;
     }
-    if (third.toUpperCase() !== recoveryGroups[2] || sixth.toUpperCase() !== recoveryGroups[5]) {
+    if (firstNorm !== recoveryGroups[firstGroup - 1] || secondNorm !== recoveryGroups[secondGroup - 1]) {
       task.error.set("recovery_group");
       return;
     }
-    // Both board challenges are checked locally. Preserve the adapter's existing commit gate.
-    const challenge = recoveryGroups[current.challengeGroup - 1]!;
+    // Pass the user-entered normalized challenge group directly to the adapter (never bypass from memory).
     void run(async (abort) => {
-      const account = await current.confirm(challenge, abort);
+      const account = await current.confirm(firstNorm, abort);
       enter(account, account.offerLocalMachine ?? true, abort);
     }, (code) => {
       if (code === "recovery_group") return;
@@ -347,7 +406,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   function reopen() { dialogOpen.set(true); }
 
   /** Closes the live session, discards this client's identity and returns to the sign-in screen. */
-  async function signOut() {
+  async function signOut(options?: SignOutOptions) {
     const account = verified;
     const details = account?.details;
     if (screen().kind !== "verified" || !account || !details) return;
@@ -368,11 +427,11 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       throw new LocalAccountDetachError(error);
     }
     let retain = false;
-    // An iOS device with a push registration retains its identity until the signed clear is acknowledged.
-    try { await details.signOut(); }
+    // An iOS/Android device with a push registration retains its identity until the signed clear is acknowledged unless forced offline.
+    try { await details.signOut(options); }
     catch (error) {
       const { code, afterMs, host } = enrollmentProblem(error);
-      retain = code === "push_unregister";
+      retain = code === "push_unregister" && !options?.forceOffline;
       if (retain) verified = account;
       task.retryAfter.set(afterMs);
       task.host.set(host);
@@ -397,7 +456,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     task.cancel();
     releaseDraft();
     releaseApproval();
-    if (signedIn?.kind === "existing" && screen().kind !== "choose") {
+    if (signedIn?.kind === "existing" && screen().kind !== "choose" && !(pairV1Account && !sponsorOnline && screen().kind === "recovery")) {
       screen.set({ kind: "choose", sponsorOnline });
     } else {
       releaseSignIn();
@@ -407,10 +466,12 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   function requestApproval() {
     const account = signedIn;
-    if (screen().kind !== "choose" || account?.kind !== "existing" || task.busy()) return;
+    const kind = screen().kind;
+    if ((kind !== "choose" && kind !== "recovery") || account?.kind !== "existing" || task.busy()) return;
     screen.set({ kind: "waiting" });
+    let pendingAuto: PendingApproval<VerifiedEnrollment> | undefined;
     void run(async (abort) => {
-      const next = await account.requestApproval(abort);
+      const next = await account.requestApproval(abort, pairV1Account ? { singleStep: true } : undefined);
       if (abort.aborted) {
         next.close();
         return;
@@ -422,11 +483,37 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         back();
         task.error.set("expired");
       }, next.expiresAt - Date.now());
-      screen.set({ kind: "compare", sas: next.sas, expiresAt: next.expiresAt });
+      screen.set({ kind: "compare", sas: next.sas, expiresAt: next.expiresAt, ...(next.autoCompleting && { autoCompleting: true }) });
+      if (next.autoCompleting && next.waitForCompletion) {
+        pendingAuto = next;
+      }
     }, (code) => {
       releaseApproval();
       if (code === "no_sponsor") sponsorOnline = false;
-      screen.set({ kind: "choose", sponsorOnline });
+      screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+    }).then(() => {
+      // Await pairV1 auto-completion outside task.run so task.busy() is false on compare (dismiss/back/openRecovery stay responsive).
+      const active = pendingAuto;
+      if (!active?.waitForCompletion || approval !== active) return;
+      void active.waitForCompletion.then(
+        (result) => {
+          if (approval !== active || screen().kind !== "compare") {
+            result.close();
+            return;
+          }
+          enter(result, false, new AbortController().signal);
+        },
+        (error) => {
+          if (approval !== active) return;
+          const { code, afterMs, host } = enrollmentProblem(error);
+          releaseApproval();
+          if (code === "no_sponsor") sponsorOnline = false;
+          task.retryAfter.set(afterMs);
+          task.host.set(host);
+          task.error.set(code);
+          screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+        },
+      );
     });
   }
 
@@ -449,21 +536,51 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   }
 
   function openRecovery() {
-    if (screen().kind !== "choose") return;
+    const kind = screen().kind;
+    if (kind !== "choose" && kind !== "waiting" && kind !== "compare") return;
+    if (kind !== "choose") {
+      task.cancel();
+      releaseApproval();
+    }
+    task.error.set(null);
+    screen.set({ kind: "recovery" });
+  }
+
+  function openDirectRecovery() {
+    if (!adapter.recoverDirectly || task.busy()) return;
+    const kind = screen().kind;
+    if (kind !== "welcome" && kind !== "email") return;
+    passphraseVaultAvailable.set(false);
     task.error.set(null);
     screen.set({ kind: "recovery" });
   }
 
   function recover(code: string) {
+    if (screen().kind !== "recovery" || !code) return;
     const account = signedIn;
-    if (screen().kind !== "recovery" || account?.kind !== "existing" || !code) return;
-    void run(async (abort) => enter(await account.recover(code, abort), false, abort));
+    if (account?.kind === "existing") {
+      void run(async (abort) => enter(await account.recover(code, abort), false, abort));
+      return;
+    }
+    if (adapter.recoverDirectly) {
+      void run(async (abort) => enter(await adapter.recoverDirectly!(code, abort), false, abort));
+    }
+  }
+
+  function recoverWithPassphrase(passphrase: string) {
+    const account = signedIn;
+    if (screen().kind !== "recovery" || account?.kind !== "existing" || !account.recoverWithPassphrase || !passphrase) return;
+    void run(async (abort) => enter(await account.recoverWithPassphrase!(passphrase, abort), false, abort));
   }
 
   return {
     replacesLocalData: () => draft?.replacesLocalData === true,
+    hasPassphraseVault: () => passphraseVaultAvailable(),
+    canRecoverDirectly: adapter.recoverDirectly !== undefined,
+    canSignInWithPasskey: adapter.signInWithPasskey !== undefined,
+    challengeGroups,
     screen, localSession, localSessionAbsent, localAttachmentError, attachLocalAccount, task, dialogOpen, saved, drafts, setDraft, dirty, signOut, dismiss, reopen, reviewRecovery, discardLocal,
     localRecovery, retryLocalDevice, requestLocalDeviceReset, cancelLocalDeviceReset, confirmLocalDeviceReset,
-    signIn, sendSignInCode, resendSignInCode, changeEmail, confirmSaved, confirmGroups, back, requestApproval, compare, openRecovery, recover,
+    signIn, signInWithPasskey, sendSignInCode, resendSignInCode, changeEmail, confirmSaved, confirmGroups, back, requestApproval, compare, openRecovery, openDirectRecovery, recover, recoverWithPassphrase,
   };
 }

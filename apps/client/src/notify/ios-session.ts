@@ -139,19 +139,24 @@ export function bindIosActivity(
         timer = undefined;
       } else schedule();
     },
-    async signOut() {
+    async signOut(options?: { force?: boolean }) {
       closed = true;
       clearTimeout(timer);
       await busy;
       if (mayBeRegistered) {
-        const outcome = revoked() ? "registered" : await live.registerPush(CLEAR);
-        if (outcome !== "registered") {
-          closed = false;
-          schedule();
-          throw new EnrollmentFailure("push_unregister");
+        if (options?.force) {
+          await storage.setRegistered(false).catch(() => {});
+          mayBeRegistered = false;
+        } else {
+          const outcome = revoked() ? "registered" : await live.registerPush(CLEAR);
+          if (outcome !== "registered") {
+            closed = false;
+            schedule();
+            throw new EnrollmentFailure("push_unregister");
+          }
+          await storage.setRegistered(false).catch(() => {});
+          mayBeRegistered = false;
         }
-        await storage.setRegistered(false).catch(() => {});
-        mayBeRegistered = false;
       }
       await rosterWrite;
       await activity.reset().catch(() => {});

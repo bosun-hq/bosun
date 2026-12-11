@@ -35,6 +35,7 @@ function validData(data: unknown): boolean {
 interface Rendezvous<Socket> {
   rv: string;
   expiresAt: number;
+  openerProto: number;
   opener: Socket;
   joiner?: Socket;
   openedMessages: number;
@@ -59,6 +60,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     private readonly send: (socket: Socket, message: unknown) => void,
     private readonly forward: (socket: Socket, raw: string) => void,
     private readonly close: (socket: Socket, code: number, reason: string) => void,
+    private readonly onRoomEnd?: (rv: string) => void,
   ) {}
 
   announcementStatus(rv: string, expiresAt: number): "expired" | "rv_busy" | undefined {
@@ -105,10 +107,15 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     const current = this.sockets.get(socket);
     if (this.expire(socket)) return;
     if (t !== "pair_open" && t !== "pair_join" && t !== "pair_msg" && t !== "pair_close") return reject("pair_only");
-    const keys = t === "pair_msg" ? ["v", "t", "rv", "data"] : ["v", "t", "rv"];
+    const hasProto = (t === "pair_open" || t === "pair_join") && Object.hasOwn(message, "proto");
+    const keys = t === "pair_msg"
+      ? ["v", "t", "rv", "data"]
+      : hasProto ? ["v", "t", "rv", "proto"] : ["v", "t", "rv"];
     if (!validRv(rv) || Object.keys(message).length !== keys.length || !Object.keys(message).every(key => keys.includes(key))) {
       return reject("invalid");
     }
+    if (hasProto && message.proto !== 1) return reject("invalid");
+    const requestedProto = hasProto ? 1 : 0;
     if (t === "pair_open" || t === "pair_join") {
       if (!this.takeAttempt(socket.data.ip, at)) return reject("rate_limit");
       if (current) return reject("rv_busy");
@@ -117,7 +124,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
       const target = this.entries.get(rv);
       if (t === "pair_open") {
         if (target || await this.store.pairBurned(rv, at)) return reject("rv_busy");
-        const pair = { rv, expiresAt: at + TTL, opener: socket, openedMessages: 0, joinedMessages: 0 };
+        const pair = { rv, expiresAt: at + TTL, openerProto: requestedProto, opener: socket, openedMessages: 0, joinedMessages: 0 };
         await this.store.burnPair(rv, pair.expiresAt + BURN);
         if (!this.admissions.has(socket)) return;
         this.entries.set(rv, pair);
@@ -128,7 +135,8 @@ export class Pairings<Socket extends { data: { ip: string } }> {
       if (target.joiner) return reject("rv_busy");
       target.joiner = socket;
       this.sockets.set(socket, target);
-      const peer = { v: 0, t: "pair_peer", rv };
+      const negotiated = Math.min(target.openerProto, requestedProto);
+      const peer = negotiated === 1 ? { v: 0, t: "pair_peer", rv, proto: 1 } : { v: 0, t: "pair_peer", rv };
       this.send(target.opener, peer);
       return this.send(socket, peer);
     }
@@ -185,6 +193,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     this.entries.delete(pair.rv);
     this.sockets.delete(pair.opener);
     if (pair.joiner) this.sockets.delete(pair.joiner);
+    this.onRoomEnd?.(pair.rv);
     try {
       void Promise.resolve(this.store.burnPair(pair.rv, Math.min(this.now(), pair.expiresAt) + BURN)).catch(() => {});
     } catch {

@@ -70,9 +70,9 @@ export class DeviceRemoval {
     this.now = options.now ?? Date.now;
   }
 
-  remove(target: RemovalTarget): Promise<RemovalResult> {
+  remove(target: RemovalTarget, options?: { requireOtherActiveClient?: boolean }): Promise<RemovalResult> {
     return this.enqueue(async () => {
-      const result = await this.runWithRetry(target);
+      const result = await this.runWithRetry(target, undefined, options?.requireOtherActiveClient === true);
       if (!result) throw new ProtocolError("list_behind", "The removal has yet to be verified");
       return result;
     });
@@ -139,9 +139,9 @@ export class DeviceRemoval {
     return task;
   }
 
-  private async runWithRetry(confirmed?: RemovalTarget, intent?: MachineIntent): Promise<RemovalResult | undefined> {
+  private async runWithRetry(confirmed?: RemovalTarget, intent?: MachineIntent, requireOtherActiveClient = false): Promise<RemovalResult | undefined> {
     try {
-      const result = await this.run(confirmed, intent);
+      const result = await this.run(confirmed, intent, requireOtherActiveClient);
       this.retryCount = 0;
       return result;
     } catch (error) {
@@ -162,7 +162,7 @@ export class DeviceRemoval {
     this.retryTimer = setTimeout(() => { void this.resume().catch(() => {}); }, delay);
   }
 
-  private async run(confirmed?: RemovalTarget, intent?: MachineIntent): Promise<RemovalResult | undefined> {
+  private async run(confirmed?: RemovalTarget, intent?: MachineIntent, requireOtherActiveClient = false): Promise<RemovalResult | undefined> {
     const { account, device, vault } = this.options;
     if (confirmed && confirmed.account !== account) throw new ProtocolError("wrong_account", "Removal confirmation belongs to another account");
     const raw = await vault.get(this.slot);
@@ -220,6 +220,10 @@ export class DeviceRemoval {
           let revokedSeq = target ? list.requireKnown(target).revokedSeq : undefined;
           if (target && revokedSeq === undefined) {
             list.requireActive(device.device, "client");
+            if (requireOtherActiveClient && target === device.device &&
+                !list.active("client").some(member => member.device !== device.device)) {
+              throw new ProtocolError("last_active_client", "Cannot self-revoke the last active client device");
+            }
             const command = journal.machineIntent && this.machineIntent(journal.machineIntent, list, target);
             const checkDeadline = () => {
               if (command) checkMachineSettingsDeadline(command.expiresAt, this.now());

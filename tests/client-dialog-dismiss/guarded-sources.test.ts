@@ -67,9 +67,9 @@ describe("each dialog that holds input wires its dirtiness and its busy state", 
     });
   }
 
-  test("the relay and sign-out dialogs block Escape while their request is in flight", async () => {
+  test("the relay, sign-out and recovery backup dialogs block Escape while their request is in flight", async () => {
     const source = await read("src/ui/settings/AccountPage.tsx");
-    expect(count(source, "dismissable={!busy()}")).toBe(2);
+    expect(count(source, "dismissable={!busy()}")).toBe(5);
   });
 
   test("the sign-in flow's dirtiness reads the flow's own drafts and step, and its Escape is bound only while the dialog shows", async () => {

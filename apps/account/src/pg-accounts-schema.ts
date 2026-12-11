@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, index, integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, index, integer, pgTable, primaryKey, text, timestamp } from "drizzle-orm/pg-core";
 
 const authTime = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
 
@@ -92,4 +92,15 @@ export const relayAuthPolicy = pgTable("relay_auth_policy", {
 }, table => [
   check("relay_auth_policy_singleton", sql`${table.singleton} = 1`),
   check("relay_auth_policy_registration", sql`${table.registration} IN ('open', 'closed', 'invite')`),
+]);
+
+export const accountKeyVaults = pgTable("account_key_vaults", {
+  account: text("account").notNull(),
+  slot: text("slot").notNull(),
+  generation: integer("generation").notNull(),
+  envelope: text("envelope").notNull(),
+  updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+}, table => [
+  primaryKey({ columns: [table.account, table.slot] }),
+  index("account_key_vaults_account").on(table.account),
 ]);

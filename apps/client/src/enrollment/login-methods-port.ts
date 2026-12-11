@@ -266,12 +266,13 @@ export function buildLoginMethodsPort(host: LoginMethodsHost): ProductionLoginMe
  * account; `undefined` when the details have no native client (a host that did not wire one shows no 管理登录方式).
  */
 export function accountLoginMethodsPort(
-  details: Pick<AccountDetails, "loginMethods" | "recoveryRotation" | "profile">, passkeys?: PasskeyPlatform,
+  details: Pick<AccountDetails, "loginMethods" | "recoveryRotation" | "profile" | "passkeys">, passkeys?: PasskeyPlatform,
 ): ProductionLoginMethodsPort | undefined {
   const { loginMethods } = details;
   if (!loginMethods) return undefined;
+  const effectivePasskeys = passkeys ?? details.passkeys;
   return buildLoginMethodsPort({
     client: loginMethods, ...(details.recoveryRotation && { rotation: details.recoveryRotation }),
-    email: () => details.profile().email, ...(passkeys && { passkeys }),
+    email: () => details.profile().email, ...(effectivePasskeys && { passkeys: effectivePasskeys }),
   });
 }

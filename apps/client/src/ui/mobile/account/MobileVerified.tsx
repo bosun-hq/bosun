@@ -3,6 +3,7 @@
 // `VerifiedDesktop` in EnrollmentDesktop.tsx and builds the same `SettingsAccount` through the same composition (`hostAccount`); the desktop's account dialogs are not drawn.
 import { cleanup, platform, signal, type JSX } from "nsh";
 import type { DataSource } from "../../../data/source";
+import type { SignOutOptions } from "../../../enrollment/account";
 import type { VerifiedEnrollment } from "../../../enrollment/adapter";
 import { sponsor } from "../../../enrollment/sponsor";
 import type { SettingsAccount } from "../../settings/AccountPage";
@@ -14,7 +15,7 @@ export type { RelaySwitch };
 
 export function MobileVerified(props: {
   account: VerifiedEnrollment;
-  signOut: () => Promise<void>;
+  signOut: (options?: SignOutOptions) => Promise<void>;
   relay?: RelaySwitch;
   /** The signed-in app over the account's data: `Desktop` in the app (it mounts the iPhone shell on iOS), the shell itself in tests. */
   shell: (props: { source: DataSource; settingsAccount?: SettingsAccount }) => JSX.Element;

@@ -19,6 +19,10 @@ export function AccountPanels(props: { account: VerifiedEnrollment; flow: Sponso
     const current = f.panel();
     return current?.kind === "sas" ? current : null;
   };
+  const preview = () => {
+    const current = f.panel();
+    return current?.kind === "preview" ? current : null;
+  };
   const client = () => {
     const current = f.panel();
     return current?.kind === "confirm-client" ? current : null;
@@ -27,7 +31,9 @@ export function AccountPanels(props: { account: VerifiedEnrollment; flow: Sponso
   // its press-down on that button (the device is added to the account: a higher stake than a command).
   const approvalGuard = decisionGuard({ key: () => `join-approval|${f.panel()?.kind ?? ""}` });
   const sasGuard = decisionGuard({ key: () => `join-sas|${sas()?.sas ?? ""}|${sas()?.expiresAt ?? ""}` });
+  const previewGuard = decisionGuard({ key: () => `join-preview|${preview()?.device ?? ""}|${preview()?.sas ?? ""}|${preview()?.expiresAt ?? ""}|${preview()?.wrongAttempts ?? 0}` });
   const clientGuard = decisionGuard({ key: () => `confirm-client|${client()?.name ?? ""}|${client()?.device ?? ""}` });
+  const formatDigits = (digits: string) => /^\d{6}$/.test(digits) ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
   return (
     <>
       <If when={!f.panel() && (f.inbox().length > 0 || f.task.error())}>
@@ -67,6 +73,42 @@ export function AccountPanels(props: { account: VerifiedEnrollment; flow: Sponso
               onPress={f.startComparison} disabled={busy()} />
           </Actions>
         </EnrollmentDialog>
+      </If>
+      <If when={preview()}>
+        {(item) => (
+          <EnrollmentDialog id="join-preview" title={item().role === "machine" ? "允许这台机器加入？" : "允许这台设备加入？"} busy={busy()} close={close} hideClose
+            dirty={() => sponsorPanelDirty("preview")} discardTitle="放弃验证?" keepLabel="继续核对">
+            {(request) => <>
+              <View class="flex-row items-center gap-3 rounded-xl border border-hairline bg-fill-weak px-3.5 py-3">
+                <Icon name={item().role === "machine" || /linux/i.test(item().platform) ? "server" : "laptop"} size={18} color={ink.description} />
+                <View class="min-w-0 flex-1">
+                  <Text testID="preview-device-name" class="text-sm font-medium text-title">{item().name}</Text>
+                  <Text class="text-xs leading-4 text-description">{item().platform}</Text>
+                </View>
+              </View>
+              <Text class="text-xs font-medium text-subtitle">选择新设备上显示的数字</Text>
+              {/* All three choices use neutral styling (no primary highlight) to prevent blind-tap approvals. */}
+              <View class="flex-row gap-2" ref={previewGuard.rowRef} onLayout={previewGuard.onLayout}>
+                <Each of={item().choices} key="index">
+                  {(choice, index) => (
+                    <View class="flex-1">
+                      <Button testID={`sponsor-sas-choice-${index()}`} label={formatDigits(choice())} wide
+                        disabled={busy() || previewGuard.locked()}
+                        press={previewGuard.press(`choice-${index()}`, () => f.chooseSas(choice()))} />
+                    </View>
+                  )}
+                </Each>
+              </View>
+              <If when={f.task.error() === "mismatch_retry"}>{error()}</If>
+              <SasExpiry expiresAt={item().expiresAt} />
+              <Actions>
+                <Button testID="sponsor-preview-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
+                <Button testID="sponsor-preview-decline" label="这不是我" disabled={busy() || previewGuard.locked()}
+                  press={previewGuard.press("decline", () => f.decide(false), { narrow: true })} />
+              </Actions>
+            </>}
+          </EnrollmentDialog>
+        )}
       </If>
       <If when={sas()}>
         {(item) => (

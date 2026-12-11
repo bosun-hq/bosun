@@ -158,12 +158,19 @@ export function bindAndroidFcm(
 
   return {
     nativeChanged: changed,
-    async signOut() {
+    async signOut(options?: { force?: boolean }) {
       paused = true;
       changed();
       try {
-        await clearNative();
+        await clearNative().catch(() => {});
         await work;
+        if (options?.force) {
+          if (mayBeRegistered) {
+            await storage.setRegistered(false).catch(() => {});
+            mayBeRegistered = false;
+          }
+          return;
+        }
         if (!await clearServer()) throw new EnrollmentFailure("push_unregister");
       } catch (error) {
         paused = false;

@@ -5,7 +5,7 @@ import {
   activityRowContext, activityRowSigningBytes, ACTIVITY_BUNDLE_BUCKETS, isDeviceId, isPushKind, isPushTime,
   isFcmToken, isPushToken, MAX_ACTIVITY_ROW_BYTES, MAX_PUSH_TARGETS,
   PUSH_CLOCK_SKEW_MS, PUSH_ROW_LEASE_MS, pushBytes, verifyActivityKey,
-  type ActivityKey, type ActivityTarget, type DeviceList, type PushDelivery,
+  type AccountPushKind, type ActivityKey, type ActivityTarget, type DeviceList, type PushDelivery,
 } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
 import { PgStore } from "./pg-store.ts";
@@ -54,7 +54,8 @@ type ActivityDelivery = Extract<PushDelivery, { kind: "activity" }>;
 type WakeDelivery = Exclude<PushDelivery, ActivityDelivery>;
 type Retry = { attempts: number; expires: number; next: number };
 type Wake = {
-  writer: string;
+  /** Machine device ID for machine-originated notices; null for account-service notices (e.g. device_join). */
+  writer: string | null;
   recipient: string;
   delivery: WakeDelivery;
   retry: Retry;
@@ -128,6 +129,7 @@ export class RelayPush {
   private readonly activityInFlight = new Set<string>();
   private readonly wakes = new Map<string, Set<Wake>>();
   private readonly budgets = new Map<string, { start: number; count: number }>();
+  private readonly accountPushCooldown = new Map<string, number>();
   private time = 0;
   private delivering = 0;
 
@@ -217,6 +219,57 @@ export class RelayPush {
     }
   }
 
+  async hasNotificationTargets(account: string, list: DeviceList, excludeDevice?: string): Promise<boolean> {
+    const registered = await this.registrations(account);
+    for (const [device, state] of registered) {
+      if (device === excludeDevice) continue;
+      if (state.notification && (this.fcmEnabled || !state.provider) && activeRole(list, device, "client")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Account-service push (e.g. device_join wake, account_recovery alert) with per-account 15s cooldown and zero plaintext payload. */
+  async notifyAccountClients(
+    account: string, list: DeviceList, kind: AccountPushKind, excludeDevice?: string,
+  ): Promise<number> {
+    const now = this.now();
+    const cooldownKey = `${account}/${kind}`;
+    const last = this.accountPushCooldown.get(cooldownKey);
+    const inCooldown = last !== undefined && now - last < 15_000;
+    // Reserve cooldown synchronously before awaiting registrations to prevent concurrent burst bypass.
+    if (!inCooldown) this.accountPushCooldown.set(cooldownKey, now);
+    const registered = await this.registrations(account);
+    let reachable = 0;
+    const targets: Array<[string, Registration]> = [];
+    for (const [recipient, state] of registered) {
+      if (recipient === excludeDevice) continue;
+      if (!state.notification || (!this.fcmEnabled && state.provider) || !activeRole(list, recipient, "client")) continue;
+      reachable++;
+      targets.push([recipient, state]);
+    }
+    if (!reachable) {
+      if (!inCooldown) {
+        if (last === undefined) this.accountPushCooldown.delete(cooldownKey);
+        else this.accountPushCooldown.set(cooldownKey, last);
+      }
+      return 0;
+    }
+    if (inCooldown) return reachable;
+    for (const [recipient, state] of targets) {
+      const wake: Wake = {
+        writer: null, recipient,
+        delivery: { token: state.notification!, kind, ...(state.provider && { provider: state.provider }) },
+        retry: retryUntil(now + RETRY_WINDOW_MS), sending: false,
+      };
+      if (!this.wakes.has(account)) this.wakes.set(account, new Set());
+      this.wakes.get(account)!.add(wake);
+      this.deliverWake(account, wake, list, state);
+    }
+    return reachable;
+  }
+
   async revoke(account: string, device: string): Promise<void> {
     this.activities.delete(`${account}/${device}`);
     this.dropWakes(account, wake => wake.writer === device || wake.recipient === device);
@@ -296,6 +349,7 @@ export class RelayPush {
     const now = this.now();
     if (now < this.time) return;
     for (const [key, budget] of this.budgets) if (budget.start + WAKE_WINDOW_MS <= now) this.budgets.delete(key);
+    for (const [key, at] of this.accountPushCooldown) if (at + WAKE_WINDOW_MS <= now) this.accountPushCooldown.delete(key);
     if (this.store instanceof PgStore) await this.store.db.execute(sql`DELETE FROM push_wake_dedupe WHERE at <= ${now - WAKE_DEDUPE_MS}`);
     else this.store.db.query("DELETE FROM push_wake_dedupe WHERE at <= ?").run(now - WAKE_DEDUPE_MS);
   }
@@ -426,7 +480,8 @@ export class RelayPush {
 
   private deliverWake(account: string, wake: Wake, list: DeviceList, state?: Registration) {
     const now = this.now();
-    if (!activeRole(list, wake.writer, "machine") || !activeRole(list, wake.recipient, "client") ||
+    const writerValid = wake.writer === null || activeRole(list, wake.writer, "machine");
+    if (!writerValid || !activeRole(list, wake.recipient, "client") ||
         state?.notification !== wake.delivery.token || state.provider !== wake.delivery.provider || now >= wake.retry.expires) {
       this.removeWake(account, wake);
       return;
@@ -449,7 +504,8 @@ export class RelayPush {
           }
         } else if (result === "retry" || typeof result === "object") {
           backOff(wake.retry, result, this.now(), 0, wake.delivery.provider === "fcm");
-          if (activeRole(list, wake.writer, "machine") && wake.retry.attempts < MAX_ATTEMPTS &&
+          const writerStillValid = wake.writer === null || activeRole(list, wake.writer, "machine");
+          if (writerStillValid && wake.retry.attempts < MAX_ATTEMPTS &&
               wake.retry.next < wake.retry.expires) return;
         }
       }
