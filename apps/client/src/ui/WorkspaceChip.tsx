@@ -60,15 +60,41 @@ export function WorkspaceChip(props: { store: Store }) {
                 class="min-w-0 max-w-full shrink flex-row items-center gap-1.5 rounded-full px-1 hover:bg-fill-weak active:bg-fill">
                 <View class="shrink-0"><Icon name="branch" size={13} color={ink.description} /></View>
                 <Text class="min-w-0 shrink truncate text-xs text-description">{c().text}</Text>
-                <Each of={chipBadges(c())}>{(badge) => <Text class="shrink-0 text-xs text-helper">{badge()}</Text>}</Each>
+                <Each of={chipBadges(c())}>{(badge) => (
+                  <Text class={badge() === c().stateLabel && c().stateTone === "warning"
+                    ? "shrink-0 text-xs text-warning-fg" : "shrink-0 text-xs text-helper"}>{badge()}</Text>
+                )}</Each>
               </View>
             }
             popupClass="w-[320px] gap-2 rounded-2xl border border-hairline bg-popover p-3 shadow-lg">
             <WorkspaceDetails store={s} summary={summary} actions={actions} onOpenThread={() => open.set(false)} />
           </Popover>
+          <WorkspaceAccessRetry store={s} />
           <WorkspaceConfirmDialogs actions={actions} />
         </>
       )}
+    </If>
+  );
+}
+
+/** Retry the root read without resending a message or opening a terminal. */
+export function WorkspaceAccessRetry(props: { store: Store }) {
+  const checking = signal(false);
+  const retry = async () => {
+    const thread = props.store.selectedId();
+    if (!thread || checking()) return;
+    checking.set(true);
+    try {
+      await props.store.source.listFiles(thread);
+    } catch {
+      // The access observer keeps the warning visible when the writer refuses again.
+    } finally {
+      checking.set(false);
+    }
+  };
+  return (
+    <If when={props.store.unreachableWorktree(props.store.selectedId() ?? "")}>
+      <Button testID="workspace-retry" label="重试" compact variant="tertiary" disabled={checking()} onPress={retry} />
     </If>
   );
 }

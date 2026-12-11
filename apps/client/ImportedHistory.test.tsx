@@ -146,3 +146,25 @@ test("a failed native continuation says so and then offers an explicit context h
   await app.waitFor("text:已从 T3 交接上下文");
   expect(app.shows("id:composer")).toBe(true);
 });
+
+test("both continuation refusals persist through reload until retry succeeds", async () => {
+  const app = await open("./probe/ContinueUnavailableProbe.tsx", { platform: "macos", width: 1440, height: 900 });
+  await app.waitFor("id:resume-import");
+  await app.press("id:resume-import");
+  await app.waitFor("id:handoff-import");
+  expect(app.shows("id:continue-unavailable")).toBe(false);
+  await app.press("id:handoff-import");
+  await app.waitFor("id:continue-unavailable");
+  for (const action of ["continue-new-thread", "continue-attach", "continue-retry"]) {
+    expect(app.enabled(`id:${action}`)).toBe(true);
+  }
+
+  await app.press("id:reload-fixture");
+  await app.waitFor("id:continue-unavailable");
+  await app.press("id:restore-session");
+  await app.press("id:continue-retry");
+  await app.waitFor("id:composer");
+  await app.press("id:thread:t-imp-retry");
+  await app.waitFor("id:resume-import");
+  expect(app.shows("id:continue-unavailable")).toBe(false);
+});

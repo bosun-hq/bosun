@@ -3,7 +3,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { THREAD_DELETE } from "@bosun/identity";
+import { addEntry, buildCommand, createDevice, deviceSigner, joinRequest, THREAD_DELETE } from "@bosun/identity";
 import { LOCAL_STATE_VERSION } from "../eventlog.ts";
 import { presentFences } from "../local-fences.ts";
 import { Bosund } from "../bosund.ts";
@@ -210,7 +210,7 @@ test("each refusal writes nothing, and the listing gave the same verdict for the
 
     // full: 32 attached through any project, counted by the directory's identity.
     for (let n = 0; n < 32; n++) {
-      insertAttachment(w.db(), { thread: `thr_full_${n}`, source: "linked", target: `wtl_other`, project: "prj_other",
+      insertAttachment(w.db(), { thread: `thr_full_${n}`, source: "linked", target: "wtl_other", project: n < 16 ? f.project.id : "prj_other",
         state: "attached", data: {}, root: directoryIdentityAt(mine)! });
     }
     await refused(id, "full", "workspace_ineligible");
@@ -363,13 +363,24 @@ test("clean now is refused while a thread is attached, archiving it changes noth
   const archived = new Set<string>();
   const w = await world({ signedRelay: true, deletionFixture: true }, { isThreadArchived: thread => archived.has(thread) });
   const { f } = w;
+  const device = createDevice("client");
+  const attacherClient = new TestClient(device, () => f.relay.port!, f.machine, f.client.list, true);
   try {
+    const added = addEntry(f.client.list, deviceSigner(f.client.keys), joinRequest(device, f.account), Date.now());
+    f.client.list.append(added);
+    await f.client.publish(added);
+    await until(() => w.daemon().identity.list.isActive(device.device), 5_000, "second client enrolled");
+    await attacherClient.connect();
     const owner = await w.owner();
     expect(await f.client.call({ op: "send", thread: owner.thread, text: "work", delivery: "new" })).toMatchObject({ outcome: "accepted" });
     await f.client.waitFor(owner.thread, body => body.kind === "run" && body.status === "completed", "owner run");
     const attacher = w.create(owner.thread);
-    expect(await f.client.call(attacher)).toMatchObject({ outcome: "accepted" });
-    await f.follow(attacher.thread);
+    expect(await attacherClient.call(attacher)).toMatchObject({ outcome: "accepted" });
+    await attacherClient.fetchGrants();
+    await until(() => attacherClient.keyrings.has(attacher.thread), 5_000, "second client attachment grant");
+    attacherClient.sub(attacher.thread);
+    expect(await attacherClient.waitFor(attacher.thread, body => body.kind === "workspace_attachment"))
+      .toMatchObject({ data: { workspace: owner.thread, owner: owner.thread, state: "attached" } });
     const clean = () => f.client.call({ op: "workspace_action", action: "clean_now", workspace: owner.thread });
     expect(await clean()).toMatchObject({ outcome: "rejected", reason: "workspace_ineligible" });
     archived.add(attacher.thread);
@@ -378,12 +389,98 @@ test("clean now is refused while a thread is attached, archiving it changes noth
     expect(w.item(owner.thread)).toMatchObject({ state: "kept", held: true, attached: [attacher.thread] });
     expect(existsSync(owner.path)).toBe(true);
 
-    expect(await f.client.call({ op: THREAD_DELETE, thread: attacher.thread, expiresAt: Date.now() + 30_000 }))
+    expect(await attacherClient.call({ op: THREAD_DELETE, thread: attacher.thread, expiresAt: Date.now() + 30_000 }))
       .toMatchObject({ outcome: "accepted" });
     await until(() => !w.item(owner.thread)?.held, 5_000, "owner released");
     expect(await clean()).toMatchObject({ outcome: "accepted" });
     await until(() => !existsSync(owner.path), 5_000, "worktree removed");
   } finally {
+    attacherClient.disconnect();
     await f.cleanup();
   }
 }, 60_000);
+
+test("listing refuses a machine and replays the saved client answer", async () => {
+  const w = await world();
+  const { f } = w;
+  const peer = new TestClient(f.peer, () => f.relay.port!, f.machine, f.client.list);
+  try {
+    const request = { op: "project_workspaces", project: f.project.id };
+    const before = w.snapshot();
+    await peer.connect();
+    expect(await peer.result(await peer.command(request))).toMatchObject({ outcome: "rejected", reason: "not_client" });
+    expect(w.snapshot()).toEqual(before);
+
+    const id = "cmd_workspace_listing_replay";
+    const envelope = buildCommand({ list: f.client.list, from: f.client.keys, to: f.machine.device, id, body: request });
+    await f.client.command(request, { id });
+    const initial = await f.client.result(id);
+    expect(initial).toMatchObject({ outcome: "accepted" });
+    await w.linked("added-after-listing");
+    expect((await w.listing()).worktrees).toHaveLength(1);
+    const { bosund, store } = w.daemon();
+    const saved = store.ledger(f.client.keys.device, id)!;
+    expect(saved.resultQueued).toBe(true);
+    const send = spyOn(bosund as unknown as { sendMailbox(message: unknown): void }, "sendMailbox");
+    try {
+      await bosund.handleCommand(envelope);
+      expect(send).toHaveBeenCalledWith(saved.result);
+      expect(store.ledger(f.client.keys.device, id)).toEqual(saved);
+    } finally {
+      send.mockRestore();
+    }
+  } finally {
+    peer.disconnect();
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("missing and forged client signatures cannot execute either attach command", async () => {
+  const w = await world();
+  const { f } = w;
+  try {
+    await w.linked("mine");
+    const requests = [{ op: "project_workspaces", project: f.project.id }, w.create(await w.idOf("mine"))];
+    const { bosund, store } = w.daemon();
+    const forged = { ...createDevice("client"), device: f.client.keys.device };
+    for (const body of requests) {
+      const id = `cmd_unsigned_${body.op}`;
+      const build = (from: typeof f.client.keys) =>
+        buildCommand({ list: f.client.list, from, to: f.machine.device, id, body });
+      const { sig: _signature, ...unsigned } = build(f.client.keys);
+      const before = w.snapshot();
+      for (const envelope of [unsigned, build(forged)]) {
+        await bosund.handleCommand(envelope);
+        expect(store.ledger(f.client.keys.device, id)).toBeNull();
+        expect(w.snapshot()).toEqual(before);
+      }
+      expect(await f.client.call(body, { id })).toMatchObject({ outcome: "accepted" });
+    }
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("two standing matches for a listed id refuse attachment without writing state", async () => {
+  const w = await world();
+  try {
+    const owner = await w.owner();
+    const workspaces = w.workspaces();
+    const original = workspaces.managedTargets.bind(workspaces);
+    const seam = spyOn(workspaces, "managedTargets").mockImplementation(project => {
+      const targets = original(project);
+      const match = targets.find(target => target.id === owner.thread);
+      return match ? [...targets, match] : targets;
+    });
+    try {
+      const before = w.snapshot();
+      expect((await w.listing()).worktrees.filter(row => row.worktree === owner.thread)).toHaveLength(2);
+      expect(await w.f.client.call(w.create(owner.thread))).toMatchObject({ outcome: "rejected", reason: "conflict" });
+      expect(w.snapshot()).toEqual(before);
+    } finally {
+      seam.mockRestore();
+    }
+  } finally {
+    await w.f.cleanup();
+  }
+}, 30_000);

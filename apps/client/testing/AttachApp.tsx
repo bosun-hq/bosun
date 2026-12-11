@@ -81,7 +81,13 @@ mount(() => {
     listeners.add(listener);
     return () => { listeners.delete(listener); };
   };
+  let fileUnavailable = false;
   const access = (refused: boolean) => { for (const listener of listeners) listener("t-pay", refused); };
+  if (params.access) fake.listFiles = async () => {
+    access(fileUnavailable);
+    if (fileUnavailable) throw new Error("fixture worktree unavailable");
+    return [];
+  };
   const source: DataSource = Object.assign(fake, { commandActions, watchWorktreeAccess });
   const store = createStore(source);
   cleanup(() => store.dispose());
@@ -91,8 +97,9 @@ mount(() => {
       <Text testID="created-input" class="absolute opacity-0">{created()}</Text>
       <If when={params.access}>
         <View class="flex-row gap-2">
-          <View testID="refuse-file" role="button" accessibilityLabel="refuse-file" onPress={() => access(true)}><Text>refuse-file</Text></View>
+          <View testID="refuse-file" role="button" accessibilityLabel="refuse-file" onPress={() => { fileUnavailable = true; access(true); }}><Text>refuse-file</Text></View>
           <View testID="reach-file" role="button" accessibilityLabel="reach-file" onPress={() => access(false)}><Text>reach-file</Text></View>
+          <View testID="restore-worktree" role="button" onPress={() => { fileUnavailable = false; }}><Text>Restore worktree</Text></View>
         </View>
       </If>
       {params.phone === "1"

@@ -6,8 +6,8 @@ import type { App } from "nsh/test";
 
 const start = async (params: Record<string, string> = {}): Promise<App> => {
   const phone = params.phone === "1";
-  const app = await open("./testing/AttachApp.tsx", { platform: phone ? "ios" : "macos", width: phone ? 390 : 1440,
-    height: phone ? 844 : 900, host: { params } });
+  const frame = phone ? { platform: "ios" as const } : { platform: "macos" as const, width: 1440, height: 900 };
+  const app = await open("./testing/AttachApp.tsx", { ...frame, host: { params } });
   return app;
 };
 const pickProject = async (app: App) => {
@@ -107,6 +107,38 @@ test("on the phone the 工作区 sheet leads to the worktrees and the base", asy
   await app.waitFor("id:choice:attach");
   await app.press("id:choice:attach");
   await app.waitFor("id:attach-picker");
-  await app.press(`id:attach-row:${ROW}`);
-  await app.waitFor("id:new-thread-target");
+  const row = `id:attach-sheet >> id:attach-row:${ROW}`;
+  await app.waitFor(row);
+  await app.press(row);
+  await app.waitFor("id:new-thread-target >> text:/feature/");
+});
+
+test("the phone base sheet submits the chosen remote ref", async () => {
+  const app = await start({ phone: "1" });
+  await app.waitFor("id:new-thread");
+  await app.press("id:new-thread");
+  await app.waitFor("id:new-thread-workspace");
+  await app.press("id:new-thread-workspace");
+  await app.press("id:choice:worktree");
+  await app.waitFor("id:new-thread-base");
+  await app.press("id:new-thread-base");
+  await app.waitFor("id:base-sheet");
+  await app.press("id:base-sheet >> id:base-entry:refs/remotes/origin/main");
+  await app.waitFor("id:base-note");
+  await app.type("id:new-thread-input", "from the remote on the phone");
+  await app.press("id:send");
+  await app.waitFor('text:/"base":"refs/remotes/origin/main"/');
+});
+
+test("retrying a refused file read keeps the warning until the worktree is reachable", async () => {
+  const app = await start({ thread: "manual", access: "1" });
+  await app.waitFor("id:workspace-chip");
+  await app.press("id:refuse-file");
+  await app.waitFor("id:workspace-chip >> text:暂时无法访问工作树");
+  await app.press("id:workspace-retry");
+  await app.waitFor("id:workspace-chip >> text:暂时无法访问工作树");
+  expect(app.shows("id:missing-worktree")).toBe(false);
+  await app.press("id:restore-worktree");
+  await app.press("id:workspace-retry");
+  await app.waitUntil(() => !app.shows("text:暂时无法访问工作树"));
 });

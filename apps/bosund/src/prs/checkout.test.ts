@@ -599,3 +599,46 @@ test("a non-recursive checkout can leave a clean initialized submodule at its or
     expect(git(sub, "status", "--porcelain")).toBe("");
   } finally { await f.cleanup(); }
 }, 20_000);
+
+test("checkout from either kind of attacher refuses before fetching or changing refs", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    const { store } = await f.bosund(s.options);
+    const owner = await f.createThread("fake", { workspace: "worktree" });
+    const linked = join(f.dir, "user-worktree");
+    git(s.root, "worktree", "add", "-b", "user-worktree", linked);
+    const listing = await f.client.call({ op: "project_workspaces", project: f.project.id });
+    const listed = listing.projectWorkspaces!.worktrees;
+    const linkedId = listed.find(row => row.branch === "refs/heads/user-worktree")!.worktree;
+    const managed = store.thread(owner)!.cwd;
+    const refs = git(s.root, "for-each-ref");
+    for (const [worktree, path] of [[owner, managed], [linkedId, linked]] as const) {
+      const thread = await f.createThread("fake", { workspace: "attach", worktree });
+      const head = git(path, "symbolic-ref", "HEAD");
+      expect((await reply(f.client, s.request(thread))).result).toMatchObject({ outcome: "rejected", reason: "conflict" });
+      expect(git(path, "symbolic-ref", "HEAD")).toBe(head);
+      expect(git(s.root, "for-each-ref")).toBe(refs);
+      expect([s.fetches, s.switches]).toEqual([0, 0]);
+    }
+  } finally {
+    await f.cleanup();
+  }
+}, 30_000);
+
+test("a running attacher makes its owner's checkout busy before fetch", async () => {
+  const f = await fixture({ signedRelay: true });
+  try {
+    const s = await setup(f);
+    const { store } = await f.bosund(s.options);
+    const owner = await f.createThread("fake", { workspace: "worktree" });
+    const attacher = await f.createThread("fake", { workspace: "attach", worktree: owner });
+    expect(await f.client.call({ op: "send", thread: attacher, text: "hold", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => store.items(attacher, "run").some(item => item.status === "running"), 3_000, "attacher running");
+    expect((await reply(f.client, s.request(owner))).result).toMatchObject({ outcome: "rejected", reason: "busy" });
+    expect([s.fetches, s.switches]).toEqual([0, 0]);
+  } finally {
+    await f.cleanup();
+  }
+}, 20_000);

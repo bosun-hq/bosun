@@ -8,7 +8,7 @@ import { indexedSharers, SHARING_LIMITS, sharersLine } from "../../data/workspac
 import { SHOW_ATTACHED_LABEL } from "../../data/attach-workspace";
 import type { Store } from "../../store";
 import { Icon } from "../kit";
-import { chipOf, threadWorkspaceActions } from "../WorkspaceChip";
+import { WorkspaceAccessRetry, chipOf, threadWorkspaceActions } from "../WorkspaceChip";
 import { FilePanel } from "../FilePanel";
 import { ChoiceRows, type Choice } from "./ChoiceSheet";
 import { SheetHeader } from "./ThreadSheets";
@@ -102,6 +102,7 @@ export function ThreadFilesSheet(props: {
                         c().pinned && "已固定"].filter(Boolean).join(" · ")}
                     </Text>
                   </View>
+                  <WorkspaceAccessRetry store={s} />
                   <If when={c().ownerTitle}>{(title) => <Text testID="workspace-sheet-owner" class="text-[13px] leading-[18px] text-description">{`来自「${title()}」`}</Text>}</If>
                   <If when={c().note}>{(note) => <Text testID="workspace-sheet-note" class="text-[15px] leading-[22px] text-subtitle">{note()}</Text>}</If>
                   <If when={c().attachedThreads}>

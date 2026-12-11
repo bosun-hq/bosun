@@ -282,8 +282,10 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
               <ChoiceSheet open={modeOpen()} title="运行模式" testID="mode-sheet" selected={session.mode()}
                 choices={session.modes().map((mode) => ({ id: mode, label: MODE_LABEL[mode] }))}
                 onSelect={(id) => session.requestedMode.set(id as PermissionMode | null)} onClose={() => modeOpen.set(false)} />
-              <ChoiceSheet variant="card" open={workspaceOpen()} title="工作区" testID="workspace-choice-sheet" selected={session.workspaceChoice()}
-                choices={session.workspace.options().map((option) => ({
+              <ChoiceSheet variant="card" open={workspaceOpen() || worktreeOpen()}
+                title={worktreeOpen() ? "已有工作树" : "工作区"}
+                testID={worktreeOpen() ? "attach-sheet" : "workspace-choice-sheet"} selected={session.workspaceChoice()}
+                choices={worktreeOpen() ? [] : session.workspace.options().map((option) => ({
                   id: option.id, label: option.id === "shared" ? sharedLabel(session.workspace.sharers().length) : option.label,
                   description: option.description, disabled: option.disabled,
                   note: option.reason ?? (option.id === "shared" ? runningWarning(session.workspace.running().length) ?? undefined : undefined),
@@ -292,10 +294,14 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                   if (!id) return;
                   session.setWorkspace(id as NewThreadWorkspaceChoice);
                   if (id === "attach") worktreeOpen.set(true);
-                }} onClose={() => workspaceOpen.set(false)} />
-              <ChoiceSheet variant="card" open={worktreeOpen()} title="已有工作树" testID="attach-sheet" selected={null} choices={[]}
-                onSelect={() => {}} onClose={() => worktreeOpen.set(false)}>
-                <If when={worktreeOpen()}><View class="pb-3"><AttachPicker ws={session.workspace} roomy choose={() => worktreeOpen.set(false)} /></View></If>
+                }}
+                onClose={() => {
+                  if (workspaceOpen()) workspaceOpen.set(false);
+                  else worktreeOpen.set(false);
+                }}>
+                <If when={worktreeOpen()}>
+                  <View class="pb-3"><AttachPicker ws={session.workspace} roomy choose={() => worktreeOpen.set(false)} /></View>
+                </If>
               </ChoiceSheet>
               <ChoiceSheet variant="card" open={baseOpen()} title="基于" testID="base-sheet" selected={null} choices={[]}
                 onSelect={() => {}} onClose={() => baseOpen.set(false)}>
