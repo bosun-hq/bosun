@@ -2948,6 +2948,8 @@ export class Bosund {
             if (cmd.op !== "permission_rule_list") this.approvalRulesChanged();
           }
         } else if (WORKSPACE_CLIENT_OPS.has(op)) {
+          // §5.11 "Listing" is refused until this writer advertises and serves it.
+          if (op === "project_workspaces") throw new CommandError("unsupported_op");
           const body = parseWorkspaceCommand(operation);
           if (body.op === "workspace_action" && "workspace" in body && this.ownsScratch(body.workspace)) {
             throw new CommandError("unknown_project");

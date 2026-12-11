@@ -190,7 +190,7 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
       return {
         op: "thread_create", thread, nonce: nonce(body, "nonce"), project: scratch ? null : id(body, "project"), runtime: id(body, "runtime"),
         mode: optional(body, "mode", mode) ?? "approval_required", ...(profile !== undefined && { profile }), ...(model !== undefined && { model }),
-        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body),
+        ...(effort !== undefined && { effort }), ...(fast !== undefined && { fast }), ...parseWorkspaceSelection(body, { attach: false }),
       };
     }
     case "thread_runtime_switch": {

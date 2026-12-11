@@ -12,7 +12,7 @@ export function parseThreadProject(input: { projectId?: unknown; workspace?: unk
     return { projectId };
   }
   if (!isProjectId(projectId)) throw new ProtocolError("invalid", "Invalid registered project id");
-  return { projectId, ...parseWorkspaceSelection({ workspace, base }) };
+  return { projectId, ...parseWorkspaceSelection({ workspace, base }, { attach: false }) };
 }
 
 /** Build the same closed signed creation for a fresh request or a journal replay. */

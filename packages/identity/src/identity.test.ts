@@ -331,6 +331,24 @@ describe("records, approvals and commands use the list", () => {
     }
   });
 
+  test("attaching a worktree and listing a project's worktrees require a signed client and a verified checkpoint", () => {
+    const list = activeList();
+    const behind = activeList();
+    list.append(addEntry(list, deviceSigner(mac), joinRequest(createDevice("client"), account.account), AT + 1));
+    const attach = { op: "thread_create", thread: "thr_1", project: "prj_1", workspace: "attach", worktree: "thr_owner" };
+    for (const body of [attach, { op: "project_workspaces", project: "prj_1" }]) {
+      const build = (from: DeviceIdentity) => buildCommand({ list, from, to: mini.device, id: "cmd_1", body });
+      expect(openCommand(build(mac), { list, me: mini }).body).toMatchObject(body);
+      expect(code(() => openCommand(build(vm), { list, me: mini }))).toBe("not_client");
+      expect(code(() => openCommand(build(mac), { list: behind, me: mini }))).toBe("list_behind");
+      const byClient = build(mac);
+      expect(code(() => openCommand({ ...byClient, sig: b64u(new Uint8Array(64)) }, { list, me: mini }))).toBe("bad_signature");
+    }
+    // Any other creation keeps its rules.
+    const shared = buildCommand({ list, from: vm, to: mini.device, id: "cmd_2", body: { ...attach, workspace: "worktree" } });
+    expect(openCommand(shared, { list, me: mini }).body.workspace).toBe("worktree");
+  });
+
   test("runtime billing changes require a signed client and a checkpoint", () => {
     const list = activeList();
     const body = { op: RUNTIME_BILLING_SET, runtime: "claude", mode: "api_key", ifRevision: 0, expiresAt: AT + 60_000 };
@@ -732,6 +750,22 @@ describe("discovery and reachability", () => {
     expect(open(mini, true)).toBe(true);
     expect(open(mini, "true")).toBeUndefined();
     expect(open(mac, true)).toBeUndefined();
+  });
+
+  test("attaching a worktree is advertised only as a literal true beside worktree creation", () => {
+    const list = activeList();
+    const ring = ringOf(account.account, ACCOUNT_KEY);
+    const open = (capability: unknown, worktrees: unknown) => {
+      const envelope = buildDiscovery({ account: account.account, author: mini, seq: 1, accountKey: ACCOUNT_KEY,
+        inventory: { name: "fixture", at: AT, ...(worktrees === undefined ? {} : { worktreeWorkspace: worktrees }),
+          ...(capability === undefined ? {} : { workspaceAttach: capability as true }) } });
+      expect(envelope).not.toHaveProperty("workspaceAttach");
+      return openDiscovery(envelope, { list, accountKeys: ring }).inventory.workspaceAttach;
+    };
+    expect(open(true, true)).toBe(true);
+    for (const [capability, worktrees] of [[true, undefined], [true, false], [true, "true"], ["true", true], [1, true], [false, true], [undefined, true]]) {
+      expect(open(capability, worktrees)).toBeUndefined();
+    }
   });
 
   test("only a machine's signed and encrypted literal true advertises user task retry", () => {

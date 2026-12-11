@@ -78,6 +78,18 @@ test("thread_create is idempotent, needs a registered project and a thread id th
   expect(f.client.alerts).toEqual([]);
 });
 
+test("a writer that does not advertise worktree attachment refuses its listing and its form of thread_create", async () => {
+  f = await fixture();
+  const { store } = await f.bosund();
+  expect(await f.client.call({ op: "project_workspaces", project: f.project.id })).toMatchObject({ outcome: "rejected", reason: "unsupported_op" });
+  const { thread, nonce } = f.newThread();
+  const create = { op: "thread_create", thread, nonce, project: f.project.id, runtime: "fake", mode: "approval_required" };
+  expect(await f.client.call({ ...create, workspace: "attach", worktree: "thr_owner" })).toMatchObject({ outcome: "rejected", reason: "invalid" });
+  expect(await f.client.call({ ...create, worktree: "thr_owner" })).toMatchObject({ outcome: "rejected", reason: "invalid" });
+  expect(store.thread(thread)).toBeFalsy();
+  expect(store.preparedThread(thread)).toBeFalsy();
+});
+
 test("signed permission mode changes update the header and preserve creation replay", async () => {
   f = await fixture();
   const factory = runtimeAdapterFactory({ modeCap: "auto_edit" });

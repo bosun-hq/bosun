@@ -221,7 +221,7 @@ function hasBytes(value: unknown, bytes: number): boolean {
 function validSpawn(body: Record<string, unknown>, profiles = false): body is Record<string, unknown> & Spawn {
   const key = body.childKey;
   return validPair(body) && validId(body.parentThread) && validId(body.parentRun) && validId(body.target) &&
-    (body.workspace === undefined || body.workspace === "shared" || body.workspace === "worktree") &&
+    (body.workspace === undefined || body.workspace === "shared" || body.workspace === "worktree") && body.worktree === undefined &&
     (body.base === undefined || (body.workspace === "worktree" && typeof body.base === "string" &&
       body.base.length > 0 && body.base.length <= 1024 && !body.base.includes("\0"))) &&
     validId(body.runtime) && validId(body.project) && (body.orchestrationVersion === 1 || profiles && body.orchestrationVersion === 2

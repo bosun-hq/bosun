@@ -517,7 +517,7 @@ function projectedItem(body: RecordBody, context?: RecordWriterContext): Timelin
     // Progress is projected separately for the composer.
     case "run_progress": return;
     // Token counts feed the usage pages (BOS-701); they are not conversation.
-    case "usage": case "ref": case "thread": case "snapshot": case "task_request": return;
+    case "usage": case "ref": case "thread": case "snapshot": case "task_request": case "workspace_attachment": return;
     default: return generic(body);
   }
 }

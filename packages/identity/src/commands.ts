@@ -23,7 +23,7 @@ export function parseCommandEnvelope(value: unknown): CommandEnvelope {
  * verified device-list checkpoint (§11.2). While the list is frozen (fork seen), sensitive ops are refused.
  */
 export function buildCommand(input: { list: DeviceList; from: DeviceIdentity; to: string; id: string; body: { op: string; [k: string]: unknown } }): CommandEnvelope {
-  if (SENSITIVE_OPS.has(input.body.op) || createsScratch(input.body) || isClientTaskCancellation(input.body) ||
+  if (SENSITIVE_OPS.has(input.body.op) || createsScratch(input.body) || attachesWorkspace(input.body) || isClientTaskCancellation(input.body) ||
       isCodexResetCreditReply(input.body) || recordsProfile(input.body)) input.list.requireOpen();
   const recipient = input.list.requireActive(input.to);
   const header = { v: 0 as const, t: "cmd" as const, to: input.to, from: input.from.device, id: input.id, nonce: b64u(randomBytes(24)) };
@@ -45,6 +45,11 @@ export const SENSITIVE_OPS: ReadonlySet<string> = new Set([...CLIENT_ONLY_OPS, "
 
 function createsScratch(body: { op: string; [field: string]: unknown }): boolean {
   return body.op === "thread_create" && body.project === null;
+}
+
+/** A `thread_create` that attaches an existing worktree: only the person may ask, as a sensitive operation (§11.2). */
+function attachesWorkspace(body: { op: string; [field: string]: unknown }): boolean {
+  return body.op === "thread_create" && body.workspace === "attach";
 }
 
 /** A `thread_settings` that carries `profile` records an execution profile (§5.9), a sensitive operation (§11.2). */
@@ -92,16 +97,17 @@ export function openHistoricalClientCommand(raw: unknown, ctx: { list: DeviceLis
 export function authorizeCommand(opened: ReturnType<typeof authenticateCommand>, list: DeviceList): void {
   const { body, sender } = opened;
   const scratch = createsScratch(body);
+  const attach = attachesWorkspace(body);
   const profile = recordsProfile(body);
   const clientCancel = isClientTaskCancellation(body);
   const resetCreditReply = isCodexResetCreditReply(body);
   if (body.op === "task_cancel" && sender.role === "client" && !clientCancel) {
     throw new ProtocolError("invalid", "client task cancellation needs the client command form");
   }
-  if (scratch || clientCancel || CLIENT_ONLY_OPS.has(body.op)) list.approver(sender.device);
+  if (scratch || attach || clientCancel || CLIENT_ONLY_OPS.has(body.op)) list.approver(sender.device);
   if (resetCreditReply) list.requireActive(sender.device, "machine");
   // A fork or an unverifiable checkpoint pauses the op: `fork` (guard frozen) or `list_behind` (fetch, extend, retry).
-  if (scratch || clientCancel || resetCreditReply || profile || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
+  if (scratch || attach || clientCancel || resetCreditReply || profile || SENSITIVE_OPS.has(body.op)) list.acceptCheckpoint(body.ckpt);
 }
 
 export function openCommand(raw: unknown, ctx: { list: DeviceList; me: DeviceIdentity }) {
