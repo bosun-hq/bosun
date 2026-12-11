@@ -43,7 +43,7 @@ export interface FormKeys {
 
 /** A call of the runtime's question tool, as its dialect reads the merged tool call. */
 export interface QuestionToolCall {
-  /** `exact`: exactly the shape the runtime documents, the only one shown as a follow-up. */
+  /** `exact`: exactly the shape the runtime documents with every string displayable, the only one shown as a follow-up. */
   shape: "exact" | "other";
   /** The `data` of one read-only `question` record per question; empty unless `exact`. */
   followUps(runtimeGen: string): Record<string, unknown>[];
@@ -66,6 +66,11 @@ export interface QuestionHooks {
   readonly versions: readonly string[];
   /** The `config.json` key whose `false` turns the relay off. */
   readonly switchKey: string;
+  /**
+   * Whether a conformance run showed that an ordinary message runs a normal turn after an unanswered question. Until it
+   * did, no follow-up record is written: the call is shown without its input instead.
+   */
+  readonly followUps: boolean;
   readonly formKeys: FormKeys;
   /** Undefined for a call of any other tool. Presentation only: it never loosens a grant rule. */
   questionTool(call: Readonly<Record<string, unknown>>): QuestionToolCall | undefined;

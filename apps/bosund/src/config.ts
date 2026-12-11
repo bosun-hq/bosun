@@ -71,6 +71,11 @@ export interface BosunConfig {
    * implemented profile. Read at startup only; an unreadable value disables every profile.
    */
   nativeProfiles?: boolean | string[];
+  /**
+   * Whether the Antigravity CLI's questions are relayed on the versions this release lists (§10.5, Questions). Absent
+   * means `true`; any other value turns the relay off. Read at startup only.
+   */
+  agyQuestions?: boolean;
 }
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";

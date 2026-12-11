@@ -34,6 +34,7 @@ export const AGY = {
     localRoute: false, switchEffort: true, liveSettings: true, taskTools: false, mcpTransport: "endpoint", taskToolTimeout: false,
     subtaskTarget: false, structuredResults: false, bosunMcp: false, projectMcp: false, permissionModes: false,
     nativeHistory: false, runtimeGate: true, legacyProfileException: false,
+    elicitation: "form",
   },
   open: async ctx => (await import("./agy-open.ts")).openAgy(ctx),
 } as const satisfies RuntimeDescriptor;

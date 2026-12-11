@@ -7,6 +7,7 @@ import type { ProfileId } from "@bosun/protocol";
 import type { Env } from "../config.ts";
 import type { Runner } from "../exec.ts";
 import type { AdapterConfig, BosunMode, RuntimeAdapter } from "../adapters/types.ts";
+import type { ElicitationCapability } from "../adapters/acp/acp.ts";
 import type { FactoryOptions } from "../adapters/factory.ts";
 import type { AdapterFactory } from "../thread.ts";
 import type { ProbeContext, ProbeRow } from "../inventory/runtimes-probe.ts";
@@ -111,6 +112,8 @@ export interface RuntimeDescriptor {
     readonly runtimeGate: boolean;
     /** A profile-absent thread recorded before profiles existed keeps its behaviour. */
     readonly legacyProfileException: boolean;
+    /** What its ACP `elicitation/create` requests get: question cards (`form`) or a refusal. Compared, never tested as a flag. */
+    readonly elicitation: ElicitationCapability;
   };
   /** Opens its adapter for one thread. */
   open(ctx: OpenContext): Promise<RuntimeAdapter>;
@@ -145,7 +148,11 @@ export function runtimeIds(where: (entry: RuntimeDescriptor) => boolean = () => 
   return descriptors().filter(where).map(entry => entry.id);
 }
 
+type Capabilities = RuntimeDescriptor["capabilities"];
+/** The capabilities that are yes or no; the others are compared by value. */
+type CapabilityFlag = { [K in keyof Capabilities]: Capabilities[K] extends boolean ? K : never }[keyof Capabilities];
+
 /** Whether `id` is a known runtime whose capability `key` holds. */
-export function can(id: unknown, key: keyof RuntimeDescriptor["capabilities"]): boolean {
+export function can(id: unknown, key: CapabilityFlag): boolean {
   return !!descriptor(id)?.capabilities[key];
 }

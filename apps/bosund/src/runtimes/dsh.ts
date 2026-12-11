@@ -36,6 +36,7 @@ export const DSH = {
     localRoute: true, switchEffort: false, liveSettings: false, taskTools: true, mcpTransport: "endpoint", taskToolTimeout: false,
     subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: false, permissionModes: false,
     nativeHistory: false, runtimeGate: false, legacyProfileException: true,
+    elicitation: "reject",
   },
   open: async ctx => (await import("./dsh-open.ts")).openDsh(ctx),
 } as const satisfies RuntimeDescriptor;

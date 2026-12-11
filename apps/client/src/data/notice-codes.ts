@@ -123,8 +123,7 @@ export const RAW_TEXT_CODES: ReadonlySet<string> = new Set(["configWarning", "de
 export const RAW_TEXT_PREFIXES: readonly string[] = ["t3_"];
 
 /** Codes the protocol documents but no daemon writes today (they keep their copy for a writer that does). */
-export const DOCUMENTED_ONLY_CODES: ReadonlySet<string> = new Set(["context_recovered", "runtime_updated", "hash_chain_break",
-  "agy_question_unavailable", "agy_secret_unsupported"]);
+export const DOCUMENTED_ONLY_CODES: ReadonlySet<string> = new Set(["context_recovered", "runtime_updated", "hash_chain_break"]);
 
 export const knownNoticeCodes = (): string[] => [...table.keys()];
 export const isKnownNoticeCode = (code: string) => table.has(code);

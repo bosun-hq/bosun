@@ -1,0 +1,154 @@
+{
+ "results": [
+  {
+   "refused.done": {"run":"run","status":"completed"}
+  },
+  {
+   "tooMany.done": {"run":"run2","status":"completed"}
+  }
+ ],
+ "stream": [
+  {
+   "peer": 1,
+   "nativeThread": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+  },
+  {
+   "peer": 1,
+   "record": {"item":"user","kind":"user_message","status":"completed","data":{"text":"<7389 chars sha256:2200787505dee90c64eecfea17f6edeb319efccaec585ec66eae46a8c1764f18>","from":"device","origin":"user","delivery":"new","attachments":[],"refs":[]},"run":"run","ts":1700000000001,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run","kind":"run","status":"running","data":{"trigger":"user"},"run":"run","ts":1700000000002,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0001","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000003,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0002","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_secret_unsupported","text":"A question from Antigravity reads as asking for a credential, so Bosun did not show or answer it"},"run":"run","ts":1700000000004,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0003","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000005,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0004","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000006,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0005","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000007,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0006","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000008,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run","kind":"run","status":"completed","data":{"trigger":"user"},"run":"run","ts":1700000000009,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0007","kind":"tool_call","status":"completed","data":{"server":"agy","name":"ask_question","input":{"withheld":"question not shown"},"output":null},"run":"run","ts":1700000000010,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0008","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run","ts":1700000000011,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0009","kind":"tool_call","status":"completed","data":{"server":"agy","name":"ask_question","input":{"withheld":"question not shown"},"output":null},"run":"run","ts":1700000000012,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c2"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0010","kind":"tool_call","status":"completed","data":{"server":"agy","name":"ask_question","input":{"withheld":"question not shown"},"output":null},"run":"run","ts":1700000000013,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c4"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0011","kind":"question","status":"completed","data":{"request":"qft_0L8-buHWaN4YycogCk8VIGLzRS_0","questions":[{"id":"q1","header":"","prompt":"Question 1","multiSelect":false,"allowOther":true,"options":[{"label":"a"},{"label":"b"}]}],"answer":null,"delivery":"follow_up","runtimeGen":"generation"},"run":"run","ts":1700000000014,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c5"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0012","kind":"question","status":"completed","data":{"request":"qft_0L8-buHWaN4YycogCk8VIGLzRS_1","questions":[{"id":"q1","header":"","prompt":"Question 2","multiSelect":false,"allowOther":true,"options":[{"label":"a"},{"label":"b"}]}],"answer":null,"delivery":"follow_up","runtimeGen":"generation"},"run":"run","ts":1700000000015,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c5"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0013","kind":"question","status":"completed","data":{"request":"qft_0L8-buHWaN4YycogCk8VIGLzRS_2","questions":[{"id":"q1","header":"","prompt":"Question 3","multiSelect":false,"allowOther":true,"options":[{"label":"a"},{"label":"b"}]}],"answer":null,"delivery":"follow_up","runtimeGen":"generation"},"run":"run","ts":1700000000016,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c5"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0014","kind":"question","status":"completed","data":{"request":"qft_0L8-buHWaN4YycogCk8VIGLzRS_3","questions":[{"id":"q1","header":"","prompt":"Question 4","multiSelect":false,"allowOther":true,"options":[{"label":"a"},{"label":"b"}]}],"answer":null,"delivery":"follow_up","runtimeGen":"generation"},"run":"run","ts":1700000000017,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c5"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0015","kind":"question","status":"completed","data":{"request":"qft_0L8-buHWaN4YycogCk8VIGLzRS_4","questions":[{"id":"q1","header":"","prompt":"Question 5","multiSelect":false,"allowOther":true,"options":[{"label":"a"},{"label":"b"}]}],"answer":null,"delivery":"follow_up","runtimeGen":"generation"},"run":"run","ts":1700000000018,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"c5"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"user","kind":"user_message","status":"completed","data":{"text":"<4411 chars sha256:4905c55652476f9e7bc69bb2ea65ecebccad4ec989d34c08eea394776765da8b>","from":"device","origin":"user","delivery":"new","attachments":[],"refs":[]},"run":"run2","ts":1700000000019,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run2","kind":"run","status":"running","data":{"trigger":"user"},"run":"run2","ts":1700000000020,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0017","kind":"question","status":"waiting","data":{"request":"qst_0016","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"BMz3S7WcmcnbA-63WQWZ2oLOQ1jcll5K8quLUBitKCc","runtimeGen":"generation"},"run":"run2","ts":1700000000021,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d1","requestId":"f-d1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0019","kind":"question","status":"waiting","data":{"request":"qst_0018","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"kykbPgc7FmyL7-oM1-FPVSJAXftsN7e-o_kp_F7BhcA","runtimeGen":"generation"},"run":"run2","ts":1700000000022,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d2","requestId":"f-d2"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0021","kind":"question","status":"waiting","data":{"request":"qst_0020","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"WdvyOZtUbBxZBAIk_tirBK8lebLazAkJRAtiQRJgN6c","runtimeGen":"generation"},"run":"run2","ts":1700000000023,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d3","requestId":"f-d3"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0023","kind":"question","status":"waiting","data":{"request":"qst_0022","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"cIU6CuLb9JxdFVfAXYLGzYkY4Z5r4DBY_PDawtHHrXQ","runtimeGen":"generation"},"run":"run2","ts":1700000000024,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d4","requestId":"f-d4"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0024","kind":"notice","status":"completed","data":{"level":"warning","code":"agy_question_unavailable","text":"A question from Antigravity could not be shown; Bosun did not answer it for you"},"run":"run2","ts":1700000000025,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0017","kind":"question","status":"cancelled","data":{"request":"qst_0016","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"BMz3S7WcmcnbA-63WQWZ2oLOQ1jcll5K8quLUBitKCc","runtimeGen":"generation","reason":"skipped"},"run":"run2","ts":1700000000026,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d1","requestId":"f-d1"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0019","kind":"question","status":"cancelled","data":{"request":"qst_0018","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"kykbPgc7FmyL7-oM1-FPVSJAXftsN7e-o_kp_F7BhcA","runtimeGen":"generation","reason":"skipped"},"run":"run2","ts":1700000000027,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d2","requestId":"f-d2"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0021","kind":"question","status":"cancelled","data":{"request":"qst_0020","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"WdvyOZtUbBxZBAIk_tirBK8lebLazAkJRAtiQRJgN6c","runtimeGen":"generation","reason":"skipped"},"run":"run2","ts":1700000000028,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d3","requestId":"f-d3"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0023","kind":"question","status":"cancelled","data":{"request":"qst_0022","questions":[{"id":"q1","header":"","prompt":"Which option do you prefer?","multiSelect":false,"allowOther":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]}],"answer":null,"declinable":true,"bind":"cIU6CuLb9JxdFVfAXYLGzYkY4Z5r4DBY_PDawtHHrXQ","runtimeGen":"generation","reason":"skipped"},"run":"run2","ts":1700000000029,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d4","requestId":"f-d4"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"run2","kind":"run","status":"completed","data":{"trigger":"user"},"run":"run2","ts":1700000000030,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"}}
+  },
+  {
+   "peer": 1,
+   "record": {"item":"itm_0025","kind":"tool_call","status":"cancelled","data":{"server":"agy","name":"ask_question","input":{"withheld":"question not shown"},"output":null},"run":"run2","ts":1700000000031,"native":{"provider":"agy","thread":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","item":"d5"}}
+  }
+ ],
+ "logs": [
+  "peer1: agy acp unhandled foreign_elicitation keys=message,mode,requestedSchema,sessionId,toolCallId thread=thread run=run"
+ ],
+ "processes": {
+  "peer1": {
+   "launches": [{"argv":["acp"],"env":{"PATH":"/usr/bin:/bin","HOME":"<root>/peer1/home","LANG":"C.UTF-8","USER":"replay","XDG_CONFIG_HOME":"<root>/peer1/home/.config","GEMINI_API_KEY":"kept-by-today's-scrubber","AGY_CLI_DISABLE_AUTO_UPDATE":"true","DSH_TELEMETRY_DISABLED":"1"}}],
+   "toAgent": [{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"bosun","version":"0.1.0"}}},{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"<root>/peer1/cwd","mcpServers":[]}},{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","prompt":[{"type":"text","text":"<7389 chars sha256:2200787505dee90c64eecfea17f6edeb319efccaec585ec66eae46a8c1764f18>"}]}},{"jsonrpc":"2.0","id":"e1","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e2","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e3","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e4","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e5","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e6","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"e7","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","prompt":[{"type":"text","text":"<4411 chars sha256:4905c55652476f9e7bc69bb2ea65ecebccad4ec989d34c08eea394776765da8b>"}]}},{"jsonrpc":"2.0","id":"f-d5","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"f-d1","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"f-d2","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"f-d3","result":{"action":"cancel"}},{"jsonrpc":"2.0","id":"f-d4","result":{"action":"cancel"}}],
+   "fromAgent": [{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"},"agentCapabilities":{"loadSession":true,"load_session":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"session_capabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{},"fork":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true}}},"authMethods":[{"id":"oauth-personal","name":"oauth-personal"},{"id":"oauth-business","name":"oauth-business"},{"id":"gemini-api-key","name":"gemini-api-key"},{"id":"agent-platform","name":"agent-platform"}]}},{"jsonrpc":"2.0","id":2,"result":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","models":{"currentModelId":"gemini-4-neon-high","availableModels":[]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"default"},{"id":"accept-edits","name":"accept-edits"},{"id":"auto","name":"auto"},{"id":"plan","name":"plan"}]},"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"gemini 4 neon"},{"value":"gemini-4-hydrogen","name":"gemini 4 hydrogen"},{"value":"gemini-4-carbon","name":"gemini 4 carbon"},{"value":"claude-opus-5-5","name":"claude opus 5 5"},{"value":"claude-sonnet-5-5","name":"claude sonnet 5 5"},{"value":"gemini-pro-orchestrator-neon","name":"gemini pro orchestrator neon"},{"value":"gemini-pro-orchestrator","name":"gemini pro orchestrator"},{"value":"gemini-pro-orchestrator-argon","name":"gemini pro orchestrator argon"}]},{"id":"thought_level","name":"Thought level","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"low"},{"value":"medium","name":"medium"},{"value":"high","name":"high"},{"value":"xhigh","name":"xhigh"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"default"},{"value":"accept-edits","name":"accept-edits"},{"value":"auto","name":"auto"},{"value":"plan","name":"plan"}]}],"_meta":{"antigravity":{"tier":{"name":"tier","id":"tier","upgradeUri":"https://example.invalid/upgrade"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"e1","method":"elicitation/create","params":{"sessionId":"other","toolCallId":"c1","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"e2","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"c2","mode":"url","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}},"url":"https://example.invalid/form"}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"c3","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Please provide your API key","options":["Environment variable","Later"],"is_multi_select":false}]},"args":{"questions":[{"question":"Please provide your API key","options":["Environment variable","Later"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"e3","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"c3","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Please provide your API key","oneOf":[{"const":"1","title":"Environment variable"},{"const":"2","title":"Later"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Please provide your API key"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"c4","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"e4","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"c4","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"number","title":"How many?"},"q1_other":{"type":"string"}}}}},{"jsonrpc":"2.0","id":"e5","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"c4","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","id":"e6","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"missing","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"c5","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Question 1","options":["a","b"],"is_multi_select":false},{"question":"Question 2","options":["a","b"],"is_multi_select":false},{"question":"Question 3","options":["a","b"],"is_multi_select":false},{"question":"Question 4","options":["a","b"],"is_multi_select":false},{"question":"Question 5","options":["a","b"],"is_multi_select":false}]},"args":{"questions":[{"question":"Question 1","options":["a","b"],"is_multi_select":false},{"question":"Question 2","options":["a","b"],"is_multi_select":false},{"question":"Question 3","options":["a","b"],"is_multi_select":false},{"question":"Question 4","options":["a","b"],"is_multi_select":false},{"question":"Question 5","options":["a","b"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"e7","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"c5","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Question 1","oneOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Question 1"},"q2":{"type":"string","title":"Question 2","oneOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]},"q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Question 2"},"q3":{"type":"string","title":"Question 3","oneOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]},"q3_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Question 3"},"q4":{"type":"string","title":"Question 4","oneOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]},"q4_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Question 4"},"q5":{"type":"string","title":"Question 5","oneOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]},"q5_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Question 5"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed"}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"c3","status":"completed"}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"c4","status":"completed"}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call_update","toolCallId":"c5","status":"completed"}}},{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"d1","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"f-d1","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"d1","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"d2","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"f-d2","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"d2","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"d3","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"f-d3","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"d3","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"d4","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"f-d4","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"d4","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","update":{"sessionUpdate":"tool_call","toolCallId":"d5","name":"ask_question","kind":"other","title":"Question","status":"in_progress","rawInput":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]},"args":{"questions":[{"question":"Which option do you prefer?","options":["A","B","C"],"is_multi_select":false}]}}}},{"jsonrpc":"2.0","id":"f-d5","method":"elicitation/create","params":{"sessionId":"6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f","toolCallId":"d5","mode":"form","message":"","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which option do you prefer?","oneOf":[{"const":"1","title":"A"},{"const":"2","title":"B"},{"const":"3","title":"C"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which option do you prefer?"}}}}},{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}]
+  }
+ },
+ "files": {
+  "agy-quarantine.json": null,
+  "agy-catalog.json": "{\"version\":\"1.5.25\",\"models\":[{\"id\":\"gemini-4-neon\",\"label\":\"gemini 4 neon\"},{\"id\":\"gemini-4-hydrogen\",\"label\":\"gemini 4 hydrogen\"},{\"id\":\"gemini-4-carbon\",\"label\":\"gemini 4 carbon\"},{\"id\":\"claude-opus-5-5\",\"label\":\"claude opus 5 5\"},{\"id\":\"claude-sonnet-5-5\",\"label\":\"claude sonnet 5 5\"},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"gemini pro orchestrator neon\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"gemini pro orchestrator\"},{\"id\":\"gemini-pro-orchestrator-argon\",\"label\":\"gemini pro orchestrator argon\"}],\"efforts\":{\"gemini-4-neon\":[\"low\",\"medium\",\"high\",\"xhigh\"]},\"defaultEffort\":{\"gemini-4-neon\":\"high\"},\"at\":1000,\"default\":\"gemini-4-neon\"}\n"
+ }
+}
