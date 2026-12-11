@@ -5,6 +5,7 @@ import {
   LOCAL_STATE_VERSION, NATIVE_PROFILE_SCHEMA_VERSION, legacyCeiling, legacyRequiredVersion, userVersion,
 } from "./state-version.ts";
 import { submissionFence } from "./submissions.ts";
+import { RETRY_EXACT_BASE } from "./subtasks/retry-fence.ts";
 import { VERSION } from "./version.ts";
 
 // Named local fences (protocol §8.8). `user_version` 9 means the `required_feature` table is authoritative: a writer
@@ -30,7 +31,7 @@ export interface LocalFence {
 }
 
 /** One entry per feature, appended by that feature. Names are never removed (a retired fence keeps `holds`). */
-export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([submissionFence()]);
+export const LOCAL_FENCES: readonly LocalFence[] = Object.freeze([submissionFence(), RETRY_EXACT_BASE]);
 
 export const REQUIRED_FEATURE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS required_feature (

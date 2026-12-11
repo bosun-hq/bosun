@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAccount, createDevice } from "@bosun/identity";
 import { SqliteEventLog } from "../eventlog.ts";
+import { ownedTransaction } from "../local-fences.ts";
 import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "../profiles.ts";
 import { SubtaskJournal, Subtasks, type TaskAck } from "./index.ts";
 import { TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./tools.ts";
@@ -73,7 +74,8 @@ function fixture(name = "source", options: ConstructorParameters<typeof Subtasks
         const device = answer === "approve" ? approver : undefined;
         try {
           commits.push(device);
-          db.transaction(() => commit(device))();
+          // The daemon commits an approval in an owned transaction, as the fence guards require.
+          ownedTransaction(db, () => commit(device));
           resolve(true);
         } catch {
           resolve(false);

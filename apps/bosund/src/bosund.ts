@@ -72,6 +72,7 @@ import {
   CODEX_RESET_CREDIT_DETAILS, parseCodexResetCreditDetailsCommand, readCodexResetCreditDetails,
   PROJECT_REMOVE, type TerminalPolicySnapshot,
   type LimitState, type RecordBody, type TerminalBinding, TASK_POLICY_CLIENT_OPS, type ResultReason, WORKSPACE_CLIENT_OPS, parseWorkspaceCommand,
+  type CommandResultBody,
 } from "@bosun/protocol";
 import { CLIENT_OPS, type CommandBody, CommandError, parseCommandBody } from "./commands.ts";
 import { attachmentSpool, prepareAttachments, resetAttachmentSpool, threadAttachmentSpool } from "./attachments.ts";
@@ -742,6 +743,8 @@ export class Bosund {
       if (!opts.taskMcp && machine.policy === "unknown") return "runtime_unavailable";
       // A profile attempt goes only to a target that advertises profile subtasks and that runtime's profile now.
       if (spawn.profile !== undefined && !profileChildTarget(machine, spawn.runtime, spawn.profile)) return "unsupported_target";
+      // An exact spawn goes only to a target that advertises worktrees and exact starts now.
+      if (spawn.exactStart && !(machine.worktreeWorkspace && machine.worktreeBaseExact)) return "unsupported_target";
       if (effectiveMode(spawn.mode, cap) !== spawn.mode) return "invalid";
       if (!machine.projects.some(project => project.id === spawn.project)) return "unknown_project";
       if (!machine.runtimes.some(runtime => runtime.id === spawn.runtime &&
@@ -1262,14 +1265,15 @@ export class Bosund {
     this.refreshRetryCards();
   }
 
-  /** A retry action pins a target's default model, so its cards follow a change in what that target publishes. */
+  /** A retry action pins a target's default model, and a worktree one needs its flags: cards follow a change in either. */
   private refreshRetryCards(): void {
     if (!this.taskTools || this.stopping) return;
     try {
       const seen = new Set<string>();
       for (const target of this.targets()) {
         seen.add(target.device);
-        const defaults = JSON.stringify(target.defaultModels ?? {});
+        const defaults = JSON.stringify({ defaultModels: target.defaultModels ?? {},
+          worktreeWorkspace: target.worktreeWorkspace, worktreeBaseExact: target.worktreeBaseExact });
         if (this.retryDefaults.get(target.device) === defaults) continue;
         this.retryDefaults.set(target.device, defaults);
         this.subtasks.refreshRetryCards(target.device);
@@ -2490,9 +2494,11 @@ export class Bosund {
     }
     if (signedBody.op === "command_result" || signedBody.op === "result_frame") {
       if (signedBody.op === "command_result" && sender.role === "machine") {
+        let rejection: CommandResultBody | undefined;
         try {
           this.authorizeCommand(opened);
           const receipt = parseCommandResult(signedBody);
+          if (receipt.outcome === "rejected") rejection = receipt;
           const waiting = this.taskSendReceipts.get(receipt.replyTo);
           if (waiting?.target === sender.device && envelope.id === resultCommandId({ from: this.deviceId, to: sender.device, id: receipt.replyTo })) {
             const outcome = receipt.outcome === "accepted"
@@ -2501,6 +2507,16 @@ export class Bosund {
             waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }) });
           }
         } catch { /* unauthenticated and malformed results cannot resolve a handoff */ }
+        // A target without exact starts can refuse a version-3 spawn this way. Outside the catch: a failure to record
+        // it leaves the result unacknowledged.
+        if (rejection && this.subtasks) {
+          const refused = rejection;
+          this.opts.store.atomic(() => {
+            const ended = this.subtasks.spawnRejected({ device: sender.device, role: "machine" }, envelope.id, refused);
+            if (ended) this.taskGrants.acknowledge(sender.device, { ...ended, state: "not_started" });
+          });
+          this.wakeTasks();
+        }
       }
       ack();
       return;
@@ -3829,7 +3845,7 @@ export class Bosund {
       if (workspaceRequest) {
         cwd = await this.workspaces.reserve(start.childThread, spawn.project, start.directory, spawn.base, workspaceRequest,
           spawn.orchestrationVersion);
-        await this.workspaces.provision(start.childThread);
+        await this.workspaces.provision(start.childThread, { exact: spawn.exactStart === true });
       } else if (!this.workspaces.matches(start.childThread, null)) throw new CommandError("thread_exists");
       if (!runtime) {
         try {
@@ -3865,8 +3881,13 @@ export class Bosund {
       }, (run, gen) => {
         if (tasks.runtimeStarted(start, run, gen)) this.observeChildPrompts(start.childThread, run, gen);
         this.wakeTasks();
-      });
-      if (result && "refused" in result && result.gated) {
+      }, "new", undefined, workspaceRequest ? {
+        ...(spawn.exactStart && { prepare: () => this.workspaces.verifyInitial(start.childThread, { exact: true }) }),
+      } : undefined);
+      if (result && "deferred" in result) {
+        // The runtime session changed during preparation: the claim is released below and taken again.
+        deferred = true;
+      } else if (result && "refused" in result && result.gated) {
         // The child's profile gate refused it before anything reached the runtime: the operator or its authorization.
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_not_allowed" });
       } else if (result && "refused" in result) {
@@ -3875,15 +3896,15 @@ export class Bosund {
           : inventory?.login === "logged_out" ? "runtime_logged_out"
             : result.failedStart ? "native_start_refused" : undefined;
         tasks.runtimeState(start, { ...start.id, state: "not_started", reason: "runtime_unavailable",
-          ...(spawn.orchestrationVersion === 1 && startFailure && { startFailure }) });
+          // An exact start has no failed-start successor: it would not carry the requirement the user approved.
+          ...(spawn.orchestrationVersion === 1 && !spawn.exactStart && startFailure && { startFailure }) });
       }
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
-      const row = tasks.journal.target(start.id.attempt);
+      // A stale launch, whose attempt was claimed again, records nothing and delays nothing.
+      const row = tasks.launchRow(start);
       if (row?.startHandoff === false && (error instanceof CommandError || error instanceof ProtocolError) &&
           (error.code === "not_readable" || error.code === "busy")) {
-        this.childFolderRetry.set(start.childThread, this.now() + 2_000);
-        tasks.releaseUnstarted(token, start);
         deferred = true;
         return;
       }
@@ -3894,6 +3915,13 @@ export class Bosund {
     } finally {
       if (!deferred) this.workspaces.observe(start.childThread);
       if (runtime && (runtime !== this.threads.get(start.childThread) || !this.opts.identity.canWriteThread(start.childThread))) {
+        tasks.releaseUnstarted(token, start);
+      }
+      // A claim this launch still owns, neither handed off nor settled, is released and taken again. The journal row
+      // decides: `beginStart` may have consumed the ticket without settling.
+      const owned = this.stopping ? null : tasks.launchRow(start);
+      if (owned?.state === "accepted" && owned.startHandoff === false) {
+        this.childFolderRetry.set(start.childThread, this.now() + 2_000);
         tasks.releaseUnstarted(token, start);
       }
     }

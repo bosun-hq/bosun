@@ -233,6 +233,26 @@ The final directory contains the signed macOS client ZIP, Linux client `.deb` an
 
 Branch and pull request CI run tests and type checks. For a local Linux staging package, run `bun scripts/package-linux.ts dist/staging/linux --staging`.
 
+### Release gate for exact starts
+
+A daemon that publishes `worktreeBaseExact` (protocol §11.5) promises the final check of §8.4.1 on every runtime that runs subtasks. Before tagging a release that first publishes it, or that changes a runtime adapter's preparation, run the gate on a machine with those runtimes installed and signed in:
+
+```sh
+BOSUN_RETRY_GATE=codex,dsh,claude \
+BOSUN_RETRY_GATE_MODEL_CODEX=<model> BOSUN_RETRY_GATE_MODEL_DSH=<model> \
+  bun test apps/bosund/src/subtasks/retry-worktree-gate.live.test.ts 2>&1 | tee retry-gate.log
+```
+
+Name only the installed runtimes; the others are skipped. Claude uses `claude-haiku-5-5` unless `BOSUN_RETRY_GATE_MODEL_CLAUDE` is set. Each runtime takes two provider turns. Each case prints one JSON line. Every test must pass, including the documented limit: if a switch between two observations stops passing the check, change the contract text in the same change. Put any path listed in `atFirstMessage` or `afterTurn` in the release notes: the runtime wrote it into the new worktree. `BOSUN_RETRY_GATE_FAKE=1` runs the harness against doubles without a provider; it checks the harness only.
+
+Check a downgrade against older builds with the previous release's sources (`git archive <tag> | tar -x -C <dir>`, then `bun install --frozen-lockfile` there) and with a daemon binary from before local state names:
+
+```sh
+BOSUN_PRE_FEATURE_SOURCE=<dir> BOSUN_PRE_FENCE_BINARY=<path to bosun> \
+  bun test apps/bosund/src/subtasks/retry-worktree-downgrade.test.ts apps/bosund/src/subtasks/retry-worktree-redelivery.test.ts \
+  apps/bosund/src/local-fences.test.ts
+```
+
 ### macOS Developer ID release
 
 A public candidate requires a **Developer ID Application** identity for `dev.bosun.client`, Hardened Runtime, Apple's timestamp, notarization and a stapled ticket. Verify Keychain continuity with two builds signed by the same certificate in a disposable macOS account before upgrading a tester's install. Moving from a different certificate requires its own continuity check.

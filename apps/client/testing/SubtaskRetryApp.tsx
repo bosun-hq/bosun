@@ -7,6 +7,7 @@
 //   delay=ms   the port answers after this many milliseconds
 //   readonly=1 the source is read-only
 //   phone=1    the iPhone shell instead of the desktop one
+//   worktree=1 one more ended card, `tree`, whose attempt ran in its own worktree, with that worktree kept for its changes
 // Every port call is printed in `fixture-calls`; `go-offline` drops the connection.
 import { effect, host, mount, signal, Text, View } from "nsh";
 import { commandDigest, type RecordBody, type RetryAction } from "@bosun/protocol";
@@ -46,6 +47,13 @@ const CARDS: { id: string; state: string; text: string; extra?: Record<string, u
     extra: { reason: "start_breaker_open", breaker: { chain: "chain_1", failedStarts: 3, state: "open" }, retry: offer("tsk_tripped", SHORT) } },
 ];
 
+const BASE = "89abcdef0123456789abcdef0123456789abcdef";
+const EARLIER = "thr_retry_child";
+if (params.worktree) {
+  CARDS.push({ id: "tree", state: "not_started", text: SHORT, extra: { reason: "invalid_base", isolation: "worktree",
+    childThread: EARLIER, retry: offer("tsk_tree", SHORT, 0, { workspace: "worktree", base: BASE }) } });
+}
+
 const records = (): RecordBody[] => [
   ...CARDS.map(({ id, state, text, extra }, index) => ({
     ...taskRecord(state, { task: `tsk_${id}`, attempt: `tsk_${id}.a1`, title: `Retry ${id}`, contextSent: context(text), ...extra }),
@@ -71,12 +79,20 @@ mount(() => {
   const record = (line: string) => calls.set([...calls(), line]);
   class Source extends FakeDataSource {
     override async threads() {
-      return (await super.threads()).map(thread => {
+      const threads = (await super.threads()).map(thread => {
         if (thread.id !== PARENT) return thread;
         const projected = summarize(thread.id, thread.location.machineId, records()).subtasks;
         const byId = new Map(projected.map(task => [task.id, task]));
-        return { ...thread, subtasks: thread.subtasks.map(task => byId.get(task.id) ?? task) };
+        const added = params.worktree ? projected.filter(task => task.id === "r_tree") : [];
+        return { ...thread, subtasks: [...thread.subtasks.map(task => byId.get(task.id) ?? task), ...added] };
       });
+      const parent = threads.find(thread => thread.id === PARENT);
+      if (!params.worktree || !parent) return threads;
+      // The ended attempt's own thread, which carries its worktree view.
+      return [...threads, { ...parent, id: EARLIER, parentThreadId: PARENT, subtasks: [], waiting: [], workspace: {
+        id: EARLIER, owner: parent.location.machineId, branch: `bosun/${EARLIER}`, baseCommit: BASE, pinned: false,
+        state: "kept" as const, cleanAt: null, cleanupBlockers: ["changes" as const],
+      } }];
     }
 
     override async machines() {

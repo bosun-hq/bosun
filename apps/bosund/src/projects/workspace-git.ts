@@ -44,7 +44,7 @@ export async function gitCommon(git: Git): Promise<string | null> {
   return result.exitCode === 0 ? canonical(result.stdout.replace(/\n$/, "")) : null;
 }
 
-function safeOutput(out: { exitCode: number | null; stdout: string }): string {
+export function safeOutput(out: { exitCode: number | null; stdout: string }): string {
   // runArgv caps output and decodes it as UTF-8. An incomplete or lossy view must never authorize removal.
   if (out.exitCode !== 0 || out.stdout.length >= 256 * 1024 || out.stdout.includes("\ufffd") ||
       (out.stdout && !out.stdout.endsWith("\0"))) throw new ProtocolError("unavailable", "unavailable");

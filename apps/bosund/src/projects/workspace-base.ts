@@ -28,7 +28,19 @@ export async function resolveWorkspaceBase(
       ref = symbolic.stdout.trim();
       revision = ref;
     }
-  } else if (!fullObjectId(requested)) {
+  } else if (fullObjectId(requested)) {
+    // A full object id is never a ref name or an abbreviation: Git must resolve it to an object with exactly this id,
+    // which also makes its width that of the repository's ids. Only then is it peeled.
+    const id = requested.toLowerCase();
+    const object = await git("rev-parse", "--verify", "--end-of-options", `${id}^{object}`);
+    if (object.exitCode === null) return { error: "unavailable" };
+    if (object.exitCode !== 0 || object.stdout.trim() !== id) return { error: "invalid_base" };
+    const type = await git("cat-file", "-t", id);
+    if (type.exitCode === null) return { error: "unavailable" };
+    const kind = type.stdout.trim();
+    if (type.exitCode !== 0 || kind !== "commit" && kind !== "tag") return { error: "invalid_base" };
+    revision = id;
+  } else {
     if (!requested || requested.startsWith("-") || requested.startsWith("/") ||
         requested.includes("\0") || requested === "HEAD") return { error: "invalid_base" };
     // Prefix short names for validation. check-ref-format does not support an
@@ -44,11 +56,6 @@ export async function resolveWorkspaceBase(
 
   const commit = await gitCommit(git, revision);
   if (!commit) return { error: "invalid_base" };
-  // A full object id pins exactly that commit, or the commit an annotated tag with that id names.
-  if (requested !== undefined && fullObjectId(requested) && commit !== requested.toLowerCase()) {
-    const type = await git("cat-file", "-t", "--end-of-options", requested);
-    if (type.exitCode !== 0 || type.stdout.trim() !== "tag") return { error: "invalid_base" };
-  }
   return { commit, ref };
 }
 

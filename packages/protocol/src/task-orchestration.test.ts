@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { ed25519PublicKey } from "@bosun/crypto";
 import {
-  buildRecord, encodeTaskJson, genesisHash, makeTaskOutputData, openRecord, parseRecordBody,
+  buildRecord, commandDigest, encodeTaskJson, parseAnyRetryAction, parseRetryAction, retryActionDigest, genesisHash, makeTaskOutputData, openRecord, parseRecordBody,
   parseTaskAckOrchestration, parseTaskClientCommand, parseTaskReturnSchema, parseTaskSpawnOrchestration,
   ProtocolError, resultReason, TASK_OUTPUT_ENVELOPE_BYTES, TASK_OUTPUT_VALUE_BYTES, TASK_RESULT_INLINE_BYTES,
-  type RecordBody, type TaskJson,
+  type RecordBody, type RetryAction, type RetryActionV2, type TaskJson,
 } from "./index.ts";
 
 const pair = { task: "tsk_1", attempt: "tsk_1.a1" };
@@ -141,4 +141,41 @@ describe("§8 task orchestration wire fields", () => {
       expect(rejection(() => parseRecordBody({ ...workspace, data: { ...workspace.data, ...patch } }))).toBe("invalid");
     }
   });
+});
+
+describe("§8.8 worktree retry action vectors", () => {
+  const W1: RetryAction = {"attachments":[],"base":"89abcdef0123456789abcdef0123456789abcdef","dependencies":[],"from":"tsk_0005.a1","includeResults":false,"model":"default","modelSource":"default","orchestrationVersion":1,"peers":[],"project":"prj_web","refs":[],"returns":null,"runtime":"claude","target":"dev_machineA","task":"tsk_0005","text":"DPl8qRmpjuqvmQqergYerDdQolwrBhOH6hfqg5PZ29E","thread":"thr_parent01","v":1,"workspace":"worktree"};
+  const W2: RetryAction = {"attachments":[],"base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":[],"from":"tsk_0006.a2","includeResults":false,"model":"gpt-5.4","modelSource":"sent","orchestrationVersion":1,"peers":[],"project":"prj_api","refs":[],"returns":"RSijx5xKruJCox5YY2Zlf46aPxHMjSywQNm_Yasbu2M","runtime":"codex","target":"dev_machineB","task":"tsk_0006","text":"z14CpDhxqQ_1ahv26BYPRxll2wkoLEPHDyc2iiDy_9s","thread":"thr_parent01","v":1,"workspace":"worktree"};
+  const W3: RetryActionV2 = {"attachments":[],"base":"0123456789abcdef0123456789abcdef01234567","dependencies":[],"from":"tsk_0007.a1","includeResults":false,"model":"default","modelSource":"sent","orchestrationVersion":2,"peers":[],"profile":"dsh_native_default","project":"prj_docs","refs":[],"returns":null,"runtime":"dsh","target":"dev_machineA","task":"tsk_0007","text":"DPl8qRmpjuqvmQqergYerDdQolwrBhOH6hfqg5PZ29E","thread":"thr_parent02","v":2,"workspace":"worktree"};
+
+  test("W1 to W3 parse and match their digests", () => {
+    for (const [action, digest, keys] of [[W1, "Kbe8Hzvw_hav1cmhTDS28MkxI_uGT5EALT1Ji75pZ9c", 19], [W2, "ep1Uzfoc12FW0iOWJa1gMDio0Q2j1PW0hYHZalxsTns", 19], [W3, "7FCBnJiOofUHQaiMfB2cEyqLJx9l3PLiXDMWuXKvNgA", 20]] as const) {
+      expect(Object.keys(action)).toHaveLength(keys);
+      expect(parseAnyRetryAction(JSON.parse(JSON.stringify(action)))).toEqual(action);
+      expect(retryActionDigest(action)).toBe(digest);
+    }
+  });
+
+  test("a base that is not a lowercase full id, or a base with a shared workspace, is not an action", () => {
+    const cases = [
+      [{ workspace: "shared" }, "lMLJ12ydjNBj5lqgrErXcajf57j10uDVTUA7zRlyfAk"],
+      [{ base: W1.base!.toUpperCase() }, "aAOj640aVxWHG_LWiEs2SDYPDeRJ7FipPPbuHZN2kiA"],
+      [{ base: W1.base!.slice(0, 12) }, "YqivvQDrufcZUd0H3JU56yYGWjxXgkMOJF2nLSu02UE"],
+      [{ base: "main" }, "U35F4xUyWuvDl3ZSlBb4gIE7-bc8iQSLW2iTh1Ogyus"],
+      [{ base: null }, "W3LmGgqQEMQAP66tfEfROE3Sh3ftCDu1DaOMTZAaUkY"],
+    ] as const;
+    for (const [change, digest] of cases) {
+      const action = { ...W1, ...change };
+      expect(rejection(() => parseRetryAction(action))).toBe("invalid");
+      expect(commandDigest(action)).toBe(digest);
+    }
+  });
+
+  test("the digest binds the workspace and the base", () => {
+    const other = { ...W1, base: "0123456789abcdef0123456789abcdef01234567" };
+    const shared: RetryAction = { ...W1, workspace: "shared", base: null };
+    expect(retryActionDigest(parseRetryAction(other))).toBe("wACuy8o3iReGjYfVU3FDPC3PN3rw2zhT0_OySRWGv1I");
+    expect(retryActionDigest(parseRetryAction(shared))).toBe("9Ou4at7RKieipZb3As8aImr6NcDTVOFHfgKzF_qIPYM");
+  });
+
 });

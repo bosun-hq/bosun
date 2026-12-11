@@ -627,17 +627,29 @@ export class ThreadRuntime {
     });
   }
 
-  /** A subtask uses the same adapter and native acceptance records as client turns. */
+  /**
+   * A subtask uses the same adapter and native acceptance records as client turns. With `launch`, a subtask's initial
+   * launch in a worktree: `prepare` runs after the runtime session is prepared, and `deferred` reports that the session
+   * was replaced meanwhile, with nothing handed off.
+   */
   async startTask(
     input: UserInput, begin: (run: string, gen: string) => boolean, started: (run: string, runtimeGen: string) => void,
-    delivery: "new" | "queue" = "new", canDispatch?: () => boolean,
-  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true; gated?: true } | null> {
+    delivery: "new" | "queue" = "new", canDispatch?: () => boolean, launch?: { prepare?: () => Promise<void> },
+  ): Promise<{ run: string; runtimeGen: string; outcome: RunOutcome } | { refused: true; failedStart?: true; gated?: true } |
+    { deferred: true } | null> {
     if (this.deps.store.sessionReplacement(this.thread)) return null;
     let adapter: RuntimeAdapter;
     try { adapter = await this.ensureAdapter(); } catch (error) {
       if (error instanceof CommandError && !(error instanceof ProfileRefusal) && (error.code === "not_readable" || error.code === "busy")) throw error;
       // The profile gate refused before any handoff: a definite refusal, never a failed start.
       return { refused: true, ...(error instanceof ProfileRefusal && { gated: true as const }) };
+    }
+    if (launch) {
+      // A throw reaches the launch before anything is locked or handed off. Nothing is awaited from here to `begin`.
+      if (launch.prepare) await launch.prepare();
+      if (this.deps.store.sessionReplacement(this.thread) || this.adapter !== adapter || adapter.isClosed) {
+        return { deferred: true };
+      }
     }
     const run = defaultNewId("run");
     if (this.closed || this.locked !== null || adapter.activeRunId !== null || !this.deps.canDispatch() ||
