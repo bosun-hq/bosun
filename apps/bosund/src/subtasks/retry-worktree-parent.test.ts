@@ -387,7 +387,7 @@ describe("a rejection of the sealed version-3 spawn", () => {
     expect(f.reject(next)).toEqual({ task: "tsk_1", attempt: "tsk_1.a2" });
     expect(f.reject(next)).toBeUndefined();
     f.restart();
-    expect(latest(f)).toMatchObject({ state: "not_started", current: true,
+    expect(latest(f)).toMatchObject({ state: "not_started", current: true, proof: "target_ack",
       outcome: { task: "tsk_1", attempt: "tsk_1.a2", state: "not_started", reason: "unsupported_target" } });
     expect(latest(f).breaker).toEqual(breaker!);
     expect(f.effects("card").length).toBeGreaterThan(cards);

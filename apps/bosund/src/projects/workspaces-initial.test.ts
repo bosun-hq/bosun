@@ -111,6 +111,7 @@ const differences: [string, (f: { path: string; checkout: string }) => Promise<v
     unlinkSync(join(readFileSync(join(f.path, ".git"), "utf8").slice("gitdir: ".length, -1), "gitdir"));
   }],
   ["a deleted tree", async f => { rmSync(f.path, { recursive: true, force: true }); }],
+  ["a deleted worktrees root", async f => { rmSync(dirname(f.path), { recursive: true, force: true }); }],
   ["a locked worktree", async f => { await git(f.checkout, "worktree", "lock", "--", f.path); }],
 ];
 
@@ -198,10 +199,19 @@ for (const format of ["sha1", "sha256"] as const) {
           await change(f);
           expect([name, await code(f.workspaces.provision(thread, exact))]).toEqual([name, "conflict"]);
           expect([name, await code(f.workspaces.verifyInitial(thread, exact))]).toEqual([name, "conflict"]);
-          expect(existsSync(f.path)).toBe(name !== "a deleted tree");
+          expect(existsSync(f.path)).toBe(name !== "a deleted tree" && name !== "a deleted worktrees root");
         });
       }
     }, 60_000);
+
+    test("a deleted worktrees root at the final check is conflict without recreating it", async () => {
+      await fixture(format, async f => {
+        await f.workspaces.provision(thread, exact);
+        rmSync(dirname(f.path), { recursive: true, force: true });
+        expect(await code(f.workspaces.verifyInitial(thread, exact))).toBe("conflict");
+        expect(existsSync(dirname(f.path))).toBe(false);
+      });
+    }, 30_000);
 
     test("a launch without the exact start checks the registration and the commit only", async () => {
       await fixture(format, async f => {

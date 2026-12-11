@@ -2445,19 +2445,48 @@ export class Bosund {
     }
     if (signedBody.op === "command_result" || signedBody.op === "result_frame") {
       if (signedBody.op === "command_result" && sender.role === "machine") {
-        let rejection: CommandResultBody | undefined;
+        let authorized = false;
         try {
           this.authorizeCommand(opened);
-          const receipt = parseCommandResult(signedBody);
-          if (receipt.outcome === "rejected") rejection = receipt;
-          const waiting = this.taskSendReceipts.get(receipt.replyTo);
-          if (waiting?.target === sender.device && envelope.id === resultCommandId({ from: this.deviceId, to: sender.device, id: receipt.replyTo })) {
-            const outcome = receipt.outcome === "accepted"
-              ? receipt.disposition === "queued" ? "queued" : "dispatched"
-              : receipt.reason!;
-            waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }) });
+          authorized = true;
+        } catch (error) {
+          if (error instanceof ProtocolError && error.code === "list_behind") {
+            try {
+              await this.syncDevices(session);
+              this.applyRevocations();
+              this.syncThreadClientGrants();
+              this.flushGrants();
+              this.uplink.onSession();
+              this.resumeRotations();
+              this.refreshDiscoveryGrants();
+            } catch (syncError) {
+              this.failDeviceSync(session, syncError);
+              return;
+            }
+            if (session !== this.session) return;
+            try {
+              this.opts.identity.list.requireActive(sender.device, "machine");
+              this.authorizeCommand(opened);
+              authorized = true;
+            } catch (retryError) {
+              if (retryError instanceof ProtocolError && retryError.code === "list_behind") return;
+            }
           }
-        } catch { /* unauthenticated and malformed results cannot resolve a handoff */ }
+        }
+        let rejection: CommandResultBody | undefined;
+        if (authorized) {
+          try {
+            const receipt = parseCommandResult(signedBody);
+            if (receipt.outcome === "rejected") rejection = receipt;
+            const waiting = this.taskSendReceipts.get(receipt.replyTo);
+            if (waiting?.target === sender.device && envelope.id === resultCommandId({ from: this.deviceId, to: sender.device, id: receipt.replyTo })) {
+              const outcome = receipt.outcome === "accepted"
+                ? receipt.disposition === "queued" ? "queued" : "dispatched"
+                : receipt.reason!;
+              waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }) });
+            }
+          } catch { /* unauthenticated and malformed results cannot resolve a handoff */ }
+        }
         // A target without exact starts can refuse a version-3 spawn this way. Outside the catch: a failure to record
         // it leaves the result unacknowledged.
         if (rejection && this.subtasks) {

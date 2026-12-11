@@ -3,6 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { addEntry, createDevice, deviceSigner, joinRequest } from "@bosun/identity";
 import { parseTaskRetry, ProtocolError, resultCommandId, WORKSPACE_ITEM } from "@bosun/protocol";
 import type { Bosund } from "../bosund.ts";
 import { CommandError } from "../commands.ts";
@@ -447,6 +448,65 @@ describe("the parent of a retry", () => {
       expect(daemon.bosund.subtasks.journal.userRetriesUsed(task)).toBe(1);
       expect(daemon.store.log.db.query("SELECT state FROM ref_task_attempts WHERE task = ?").get(task))
         .toEqual({ state: "not_started" });
+      const edge = (daemon.bosund as unknown as { deletionGraph(): { child: string; settled: boolean }[] })
+        .deletionGraph().find(entry => entry.child === sealed.childThread);
+      expect(edge?.settled).toBe(true);
+    } finally {
+      target.disconnect();
+      await f.cleanup();
+    }
+  }, 60_000);
+
+  test("a target rejection with a newer checkpoint is kept unacked until devices sync and then settles", async () => {
+    const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+    const adapters = scriptedAdapters();
+    const target = new TestClient(f.peer, () => f.relay.port!, f.machine, f.client.list, true);
+    try {
+      const repo = join(f.dir, "repo");
+      await fixtureRepo(repo);
+      const peer: TaskTarget = {
+        device: f.peer.device, name: "Target", online: true, lastSeen: null, policy: "accept", taskOrchestrationV1: true,
+        worktreeWorkspace: true, worktreeBaseExact: true,
+        runtimes: [{ id: "claude", models: ["test/model"], loggedIn: true, limited: false }],
+        projects: [{ id: "prj_child", name: "Child" }], defaultModels: { claude: "test/model" },
+      };
+      const startDaemon = () => f.bosund({ openAdapter: adapters.openAdapter, projects: new StaticProjectRegistry([
+        { id: f.project.id, path: repo }]), taskMcp: { cap: () => "full_access", targets: () => [peer] } });
+      const daemon = await startDaemon();
+      await target.connect();
+      const thread = await f.createThread("claude", { mode: "full_access" });
+      expect(await f.client.call({ op: "send", thread, text: "Delegate", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+      await until(() => (adapters.turns.get(thread)?.length ?? 0) === 1, 3_000, "parent turn");
+      const { task, attempt } = decodeReply(await adapters.turns.get(thread)![0]!.taskMcp!.call("spawn_task", {
+        target: f.peer.device, project: "prj_child", runtime: "claude", text: "Remote synthetic task", isolation: "worktree" },
+      1, new AbortController().signal)) as { task: string; attempt: string };
+      for (const ack of [{ state: "accepted" }, { state: "running", run: "run_child" },
+        { state: "failed", failure: providerFailure }]) {
+        expect(await target.call({ op: "task_ack", task, attempt, ...ack })).toMatchObject({ outcome: "accepted" });
+      }
+      const failed = await taskCard(f, thread, task, card => card.data.state === "failed" && !!card.data.retry, "retry card");
+      expect(await f.client.call(retryBody(failed))).toMatchObject({ outcome: "accepted" });
+      const sealed = daemon.bosund.subtasks.parent(task)!;
+      const replyTo = sealed.spawnCommand;
+
+      // Stamp the target's rejection with a device-list entry the parent has not seen yet.
+      const extra = addEntry(f.client.list, deviceSigner(f.client.keys),
+        joinRequest(createDevice("client"), f.client.list.account), Date.now());
+      f.client.list.append(extra);
+      await target.command({ op: "command_result", replyTo, outcome: "rejected", reason: "invalid", at: Date.now() },
+        { id: resultCommandId({ from: f.machine.device, to: f.peer.device, id: replyTo }) });
+      await Bun.sleep(300);
+      expect(daemon.bosund.subtasks.parent(task)?.state).toBe("requested");
+
+      // Once the missing entry reaches the relay and the parent reconnects, the unacked rejection is redelivered and settles it.
+      await daemon.bosund.stop();
+      daemon.store.close();
+      await f.client.publish(extra);
+      const restarted = await startDaemon();
+      const card = await taskCard(f, thread, task,
+        card => card.data.attempt === `${task}.a2` && card.data.state === "not_started", "redelivered rejection");
+      expect(card.data).toMatchObject({ reason: "unsupported_target", isolation: "worktree" });
+      expect(restarted.bosund.subtasks.parent(task)).toMatchObject({ state: "not_started", proof: "target_ack" });
     } finally {
       target.disconnect();
       await f.cleanup();

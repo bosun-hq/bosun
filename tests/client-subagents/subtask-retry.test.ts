@@ -377,7 +377,11 @@ describe("a retry in a new worktree", () => {
 
   test("warns when the last attempt could not use the ID or the project", () => {
     const warning = "上一次尝试在那台机器上无法使用这个 ID 或项目。";
-    for (const reason of ["invalid_base", "not_a_repo"]) expect(confirm({ reason }).warnings).toContain(warning);
+    for (const reason of ["invalid_base", "not_a_repo"]) {
+      expect(confirm({ reason }).warnings).toContain(warning);
+      const offer = subtaskRetryOf(worktreeCard({ reason }), PARENT) as SubtaskRetry;
+      expect(retryConfirmation({ retry: { ...offer, turnsSince: 0, reason }, ...names }).warnings).toContain(warning);
+    }
     expect(confirm({ reason: "conflict" }).warnings).not.toContain(warning);
     expect(confirm().warnings).not.toContain(warning);
     // The reason comes from the ended attempt's card.
@@ -391,6 +395,8 @@ describe("a retry in a new worktree", () => {
       body({ state: "not_started", reason, ...extra });
     expect(ended("conflict")).toBe("子任务的工作树和起点不一致，所以没有启动。");
     expect(ended("unavailable")).toBe("无法确认子任务工作树的状态（例如索引里有被标记为隐藏的文件，或检查没能完成），所以没有启动。");
+    expect(ended("invalid_base")).toBe("目标机器的仓库里找不到这个起点，所以没有启动。");
+    expect(ended("not_a_repo")).toBe("目标机器上这个项目不是 Git 仓库，无法创建工作树，所以没有启动。");
     expect(ended("unsupported_target")).toBe("目标机器没有接受这次启动（可能是它的版本不支持）。");
     expect(ended("invalid_schema")).toBe("目标机器没有接受这次启动要求（结果格式无效，或它的版本不支持）。");
     expect(ended("worktree_missing")).toBe("子任务的工作树已不存在");
