@@ -47,6 +47,8 @@ const failedHandoff = { class: "transport_error", retryable: false, message: "ha
 export class ChildRuntime {
   boot = "boot-1";
   next: Next = "accept";
+  /** A first turn with this text ends at the usage limit. */
+  limitText = "hit limit";
   /** Whether an interrupt ends the turn the way a runtime reports it. */
   interruptEnds = true;
   /** As a shared server: closing the adapter does not end the work. */
@@ -120,7 +122,7 @@ export class ChildRuntime {
       },
       startRun: async input => {
         // The child's first turn ends at the limit, which pauses it.
-        if (!input.resumes && input.message.text === "hit limit") return turn(input, "limited");
+        if (!input.resumes && input.message.text === this.limitText) return turn(input, "limited");
         if (!input.resumes) return turn(input, "accept");
         this.starts.push(input);
         if (this.next !== "hang") return turn(input, this.next);

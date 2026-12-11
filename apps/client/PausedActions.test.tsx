@@ -3,13 +3,14 @@
 // signed commands themselves are tests/integration and apps/bosund/src/subtasks/paused-actions-e2e.test.ts.
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import { CARRY_SECRET, CURRENT_RUNTIME, SCROLL_TO_END } from "./src/data/paused-actions";
+import { CARRY_SECRET, CURRENT_RUNTIME, pausedMessage, SCROLL_TO_END } from "./src/data/paused-actions";
 
-const start = async (params: Record<string, string> = {}) => {
+/** `ready`: what shows once the thread's paused work is drawn. */
+const start = async (params: Record<string, string> = {}, ready = "id:paused-reassign:r_paused") => {
   const app = await open("./testing/PausedActionsApp.tsx", { platform: "macos", width: 1440, height: 3200, clock: {}, host: { params } });
   await app.waitFor("id:timeline");
   await app.press("id:thread:t-pay");
-  await app.waitFor("id:paused-reassign:r_paused");
+  await app.waitFor(ready);
   return app;
 };
 const calls = (app: App) => (app.texts().find(text => /^(reassign|preview|give-up|end|switch) /.test(text)) ?? "").split("|").filter(Boolean);
@@ -40,6 +41,48 @@ test("context taken to another machine is shown in full and confirmed only after
   await app.waitFor(`text:${SCROLL_TO_END}`, { state: "gone" });
   await app.press("id:reassign-confirm");
   await app.waitFor("text:/reassign t-pay tsk_paused.a1 mac-mini claude carry/");
+});
+
+test("an excerpt that could not be read is asked again by 重试", async () => {
+  const app = await start({ unreadable: "1" });
+  await app.press("id:paused-reassign:r_paused");
+  await app.press("id:reassign-row:mac-mini:claude");
+  await app.press("id:reassign-carry");
+  await app.waitFor(`text:${pausedMessage("unavailable")}`);
+  expect(app.enabled("id:reassign-confirm")).toBe(false);
+  await app.press("id:reassign-excerpt-retry");
+  await app.waitFor("id:reassign-excerpt:r_paused");
+  expect(app.shows("id:reassign-excerpt-retry")).toBe(false);
+  expect(app.texts()).not.toContain(pausedMessage("unavailable"));
+  expect(calls(app)).toEqual(["preview tsk_paused.a1", "preview tsk_paused.a1"]);
+});
+
+test("turning the context off and on asks again for a failed excerpt, and keeps one that was read", async () => {
+  const app = await start({ unreadable: "1" });
+  await app.press("id:paused-reassign:r_paused");
+  await app.press("id:reassign-row:mac-mini:claude");
+  await app.press("id:reassign-carry");
+  await app.waitFor("id:reassign-excerpt-retry");
+  await app.press("id:reassign-carry");
+  await app.press("id:reassign-carry");
+  await app.waitFor("id:reassign-excerpt:r_paused");
+  await app.press("id:reassign-carry");
+  await app.press("id:reassign-carry");
+  await app.waitFor("id:reassign-excerpt:r_paused");
+  expect(calls(app)).toEqual(["preview tsk_paused.a1", "preview tsk_paused.a1"]);
+});
+
+test("a group says that an excerpt could not be read, and 重试 reads only that one", async () => {
+  const app = await start({ group: "1", unreadable: "1" }, "id:group-reassign-signed");
+  await app.press("id:group-reassign-signed");
+  await app.press("id:reassign-row:dev-vm:claude");
+  await app.press("id:reassign-carry");
+  await app.waitFor(`text:${pausedMessage("unavailable")}`);
+  expect(app.enabled("id:reassign-confirm")).toBe(false);
+  await app.press("id:reassign-excerpt-retry");
+  await app.waitFor("id:reassign-excerpt-status", { state: "gone" });
+  expect(app.enabled("id:reassign-confirm")).toBe(true);
+  expect(calls(app)).toEqual(["preview tsk_paused.a1", "preview tsk_paused2.a1", "preview tsk_paused.a1"]);
 });
 
 test("a child that asked for a secret is reassigned only without its context", async () => {

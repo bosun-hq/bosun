@@ -38,12 +38,14 @@ export type ReassignSheet = {
   items: string[];
   picked: string | null;
   carry: boolean;
-  /** Each attempt's excerpt, fetched when carry is turned on, or why it could not be. */
-  previews: Readonly<Record<string, { preview: HandoffPreview } | { failed: string }>>;
+  /** Each attempt's excerpt, fetched when carry is turned on, or why it could not be. Only an excerpt is kept. */
+  previews: Readonly<Record<string, { preview: HandoffPreview } | PreviewFailure>>;
   readToEnd: boolean;
   busy: boolean;
 };
 
+/** `retry`: asking again can answer differently, as when the paused attempt's records have not all arrived. */
+export type PreviewFailure = { failed: string; retry: boolean };
 export type GiveUpRequest = { parent: ThreadId; item: string; attempt: string; target: string };
 export type SwitchRequest = { thread: ThreadId; runtime: string; pauseId: string; consent?: SwitchProfile };
 export type SwitchRow = { key: string; machineId: string; machine: string; runtime: string; disabled?: string };
@@ -123,13 +125,17 @@ export function createPausedStore(deps: Deps) {
 
   /** One preview per attempt: each signed command needs its own boundary. */
   const fetchPreviews = async () => {
+    // A failure is not an answer to keep: it is asked again.
+    sheet.update(state => state && { ...state,
+      previews: Object.fromEntries(Object.entries(state.previews).filter(([, held]) => "preview" in held)) });
     const current = sheet();
     if (!current) return;
     for (const item of current.items) {
       const card = row(current.parent, item);
       if (!card?.task || !card.attempt || sheet()?.previews[item]) continue;
       const answer = await port()!.preview(current.parent, { item, task: card.task, attempt: card.attempt });
-      const result = "preview" in answer ? { preview: answer.preview } : { failed: pausedMessage(answer.kind === "applied" ? "failed" : answer.kind) };
+      const result = "preview" in answer ? { preview: answer.preview }
+        : { failed: pausedMessage(answer.kind === "applied" ? "failed" : answer.kind), retry: answer.kind === "unavailable" };
       sheet.update(state => state && state.parent === current.parent ? { ...state, previews: { ...state.previews, [item]: result } } : state);
     }
   };
@@ -140,6 +146,14 @@ export function createPausedStore(deps: Deps) {
     sheet.update(state => state && { ...state, carry: !state.carry, readToEnd: false });
     if (sheet()?.carry) void fetchPreviews();
   };
+  /** Why an excerpt of one of these attempts could not be read. */
+  const previewFailure = (items: readonly string[]): PreviewFailure | undefined => {
+    for (const item of items) {
+      const held = sheet()?.previews[item];
+      if (held && "failed" in held) return held;
+    }
+  };
+  const retryPreviews = () => { if (sheet()?.carry) void fetchPreviews(); };
   const markRead = () => sheet.update(state => state && !state.readToEnd ? { ...state, readToEnd: true } : state);
 
   const confirmation = (): ReassignConfirmation | undefined => {
@@ -352,7 +366,8 @@ export function createPausedStore(deps: Deps) {
 
   return {
     removalNote,
-    sheet, rows, picked, offerOf, openReassign, closeReassign, pick, toggleCarry, carryReason, confirmation, ready,
+    sheet, rows, picked, offerOf, openReassign, closeReassign, pick, toggleCarry, previewFailure, retryPreviews,
+    carryReason, confirmation, ready,
     confirmReassign, markRead,
     giveUpRequest, giveUpOffer, requestGiveUp, confirmGiveUp, machineName,
     note, delivery,
