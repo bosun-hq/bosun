@@ -43,24 +43,31 @@ function linuxStat(pid: number, directory: string): { process: Process; state: s
   return { process: { pid, parent: Number(parent), group: Number(group), start }, state };
 }
 
+/**
+ * A restricted procfs can omit other users entirely. True only for the procfs of our PID namespace with unrestricted
+ * visibility, on which a missing entry means that there is no such process.
+ */
+export function linuxProcVisible(proc: string, self: number): boolean {
+  if (readlinkSync(`${proc}/self`) !== String(self)) return false;
+  const selfStatus = readFileSync(`${proc}/self/status`, "utf8");
+  if (!new RegExp(`^NSpid:[ \t]+${self}[ \t]*$`, "m").test(selfStatus)) return false;
+  const mounts = readFileSync(`${proc}/self/mountinfo`, "utf8").split("\n")
+    .map(line => line.split(" "))
+    .filter(fields => fields[4] === "/proc" || fields[4]?.startsWith("/proc/"));
+  const main = mounts.filter(fields => fields[4] === "/proc");
+  if (main.length !== 1) return false;
+  const mount = main[0]!;
+  const separator = mount.indexOf("-");
+  return !(mount[3] !== "/" || separator < 6 || mount[separator + 1] !== "proc" ||
+      !mount[separator + 3] ||
+      mount[separator + 3]!.split(",").some(option => option.startsWith("hidepid=") && option !== "hidepid=0") ||
+      mounts.some(fields => /^\/proc\/(?:\d+|self|thread-self)(?:\/|$)/.test(fields[4]!)));
+}
+
 export function linuxGroupMembers(group: number, uid: number, proc = "/proc", self = process.pid): Process[] | null {
   try {
-    // A restricted procfs can omit other users entirely. Require the procfs
-    // for our PID namespace with unrestricted visibility before scanning.
-    if (readlinkSync(`${proc}/self`) !== String(self)) return null;
-    const selfStatus = readFileSync(`${proc}/self/status`, "utf8");
-    if (!new RegExp(`^NSpid:[ \t]+${self}[ \t]*$`, "m").test(selfStatus)) return null;
-    const mounts = readFileSync(`${proc}/self/mountinfo`, "utf8").split("\n")
-      .map(line => line.split(" "))
-      .filter(fields => fields[4] === "/proc" || fields[4]?.startsWith("/proc/"));
-    const main = mounts.filter(fields => fields[4] === "/proc");
-    if (main.length !== 1) return null;
-    const mount = main[0]!;
-    const separator = mount.indexOf("-");
-    if (mount[3] !== "/" || separator < 6 || mount[separator + 1] !== "proc" ||
-        !mount[separator + 3] ||
-        mount[separator + 3]!.split(",").some(option => option.startsWith("hidepid=") && option !== "hidepid=0") ||
-        mounts.some(fields => /^\/proc\/(?:\d+|self|thread-self)(?:\/|$)/.test(fields[4]!))) return null;
+    // Require unrestricted visibility before scanning.
+    if (!linuxProcVisible(proc, self)) return null;
 
     const members: Process[] = [];
     for (const name of linuxNames(proc, MAX_PROCESSES)) {
