@@ -327,8 +327,6 @@ export class Bosund {
   }>();
   private readonly taskTools?: TaskTools;
   private readonly workspaces: Workspaces;
-  /** §11.5 `workspaceAttach`: not advertised, so the listing is not served. */
-  private readonly workspaceAttach: boolean = false;
   private readonly prCheckout: PrCheckout;
   private readonly inFlightCommands = new Map<string, { digest: string; done: Promise<void> }>();
   private codexDetailInFlight = false;
@@ -2987,8 +2985,6 @@ export class Bosund {
           }
         } else if (op === "project_workspaces") {
           const { project } = parseProjectWorkspacesCommand(operation);
-          // §5.11 "Listing": refused until this writer advertises it.
-          if (!this.workspaceAttach) throw new CommandError("unsupported_op");
           result = { outcome: "accepted", disposition: "applied", projectWorkspaces: await this.listWorkspaces(project) };
         } else if (WORKSPACE_CLIENT_OPS.has(op)) {
           const body = parseWorkspaceCommand(operation);

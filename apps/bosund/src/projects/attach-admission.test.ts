@@ -358,3 +358,32 @@ test("a worktree the listing could not fit is still admitted, and an attached on
     await f.cleanup();
   }
 }, 90_000);
+
+test("clean now is refused while a thread is attached, archiving it changes nothing, and deleting it lifts the hold", async () => {
+  const archived = new Set<string>();
+  const w = await world({ signedRelay: true, deletionFixture: true }, { isThreadArchived: thread => archived.has(thread) });
+  const { f } = w;
+  try {
+    const owner = await w.owner();
+    expect(await f.client.call({ op: "send", thread: owner.thread, text: "work", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+    await f.client.waitFor(owner.thread, body => body.kind === "run" && body.status === "completed", "owner run");
+    const attacher = w.create(owner.thread);
+    expect(await f.client.call(attacher)).toMatchObject({ outcome: "accepted" });
+    await f.follow(attacher.thread);
+    const clean = () => f.client.call({ op: "workspace_action", action: "clean_now", workspace: owner.thread });
+    expect(await clean()).toMatchObject({ outcome: "rejected", reason: "workspace_ineligible" });
+    archived.add(attacher.thread);
+    await w.daemon().bosund.sweepWorkspaces();
+    expect(await clean()).toMatchObject({ outcome: "rejected", reason: "workspace_ineligible" });
+    expect(w.item(owner.thread)).toMatchObject({ state: "kept", held: true, attached: [attacher.thread] });
+    expect(existsSync(owner.path)).toBe(true);
+
+    expect(await f.client.call({ op: THREAD_DELETE, thread: attacher.thread, expiresAt: Date.now() + 30_000 }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => !w.item(owner.thread)?.held, 5_000, "owner released");
+    expect(await clean()).toMatchObject({ outcome: "accepted" });
+    await until(() => !existsSync(owner.path), 5_000, "worktree removed");
+  } finally {
+    await f.cleanup();
+  }
+}, 60_000);

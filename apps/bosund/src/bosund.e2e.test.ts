@@ -78,10 +78,11 @@ test("thread_create is idempotent, needs a registered project and a thread id th
   expect(f.client.alerts).toEqual([]);
 });
 
-test("a writer that does not advertise worktree attachment refuses its listing, and a bare worktree field", async () => {
+test("the worktree listing is served for a project, and a bare worktree field is refused", async () => {
   f = await fixture();
   const { store } = await f.bosund();
-  expect(await f.client.call({ op: "project_workspaces", project: f.project.id })).toMatchObject({ outcome: "rejected", reason: "unsupported_op" });
+  // The fixture project is a plain directory.
+  expect(await f.client.call({ op: "project_workspaces", project: f.project.id })).toMatchObject({ outcome: "rejected", reason: "not_a_repo" });
   const { thread, nonce } = f.newThread();
   const create = { op: "thread_create", thread, nonce, project: f.project.id, runtime: "fake", mode: "approval_required" };
   expect(await f.client.call({ ...create, worktree: "thr_owner" })).toMatchObject({ outcome: "rejected", reason: "invalid" });

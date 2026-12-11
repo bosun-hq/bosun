@@ -15,7 +15,7 @@ function runtime(id: RuntimeInventory["id"], models?: RuntimeInventory["models"]
     health: { ok: true, checkedAt: now, failure: null }, ...(models && { models }) };
 }
 
-function publisherFixture(runtimes: RuntimeInventory[], retry: { enabled: boolean }) {
+function publisherFixture(runtimes: RuntimeInventory[], retry: { enabled: boolean }, cleanup: { on: boolean } = { on: false }) {
   const { keys } = createAccount();
   const machine = createDevice("machine");
   const client = createDevice("client");
@@ -32,7 +32,8 @@ function publisherFixture(runtimes: RuntimeInventory[], retry: { enabled: boolea
     quotaSink: () => () => {}, accountFor: () => "unknown" };
   const envelopes: DiscoveryEnvelope[] = [];
   const publisher = new InventoryPublisher({ name: "retry fixture", allowLegacyAccountKey: true, inventory,
-    taskUserRetry: () => retry.enabled }, identity, db, envelope => { envelopes.push(envelope); return true; }, () => now);
+    taskUserRetry: () => retry.enabled, ...(cleanup.on && { workspaceCleanup: () => ({ after: "2h" as const, bytes: 0 }) }) },
+    identity, db, envelope => { envelopes.push(envelope); return true; }, () => now);
   publisher.acceptGrant(buildGrant(material, { id: machine.device, box: machine.box.publicKey }, client, identity.list));
   return { db, publisher, envelopes, machine,
     open: () => openDiscovery(envelopes.at(-1), { list: identity.list, accountKeys: keyring }).inventory };
@@ -69,4 +70,22 @@ test("task targets carry each runtime's single published default model, and only
     expect(local!.defaultModels).not.toHaveProperty("dsh");
     expect(local!.runtimes.find(entry => entry.id === "claude")?.models).toEqual(["default", "opus"]);
   } finally { fixture.db.close(); }
+});
+
+test("a writer with isolated workspaces advertises attaching to one, on its own entry and in task targets", async () => {
+  for (const on of [true, false]) {
+    const fixture = publisherFixture([runtime("claude")], { enabled: false }, { on });
+    try {
+      await fixture.publisher.refresh();
+      fixture.publisher.publish();
+      const [target] = fixture.publisher.taskTargets();
+      for (const entry of [fixture.open(), target!]) {
+        expect(entry.worktreeWorkspace).toBe(on ? true : undefined);
+        expect(entry.workspaceAttach).toBe(on ? true : undefined);
+      }
+      const published = fixture.envelopes.length;
+      fixture.publisher.publish();
+      expect(fixture.envelopes).toHaveLength(published);
+    } finally { fixture.db.close(); }
+  }
 });
