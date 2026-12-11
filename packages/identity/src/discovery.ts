@@ -38,6 +38,11 @@ export interface Inventory {
   taskOrchestrationV1?: true;
   /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
   taskUserRetry?: true;
+  /**
+   * §11.5: this machine implements the actions on paused work: ending a pause or switching at it as a thread's writer,
+   * reassign and the handoff preview as a parent writer, and carried context as a target.
+   */
+  pauseActions?: true;
   /** §11.5: this writer applies `thread_fork` and `thread_fork_seed_settle`. */
   threadFork?: true;
   /** §§8.4, 8.6: this machine admits subtasks under the subtask profiles its runtime rows advertise. */
@@ -162,6 +167,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (!isObj(inventory) || typeof inventory.name !== "string" || typeof inventory.at !== "number") throw new ProtocolError("invalid", "inventory needs name and at");
   if (author.role !== "machine" || inventory.taskOrchestrationV1 !== true) delete inventory.taskOrchestrationV1;
   if (author.role !== "machine" || inventory.taskUserRetry !== true) delete inventory.taskUserRetry;
+  if (author.role !== "machine" || inventory.pauseActions !== true) delete inventory.pauseActions;
   if (author.role !== "machine" || inventory.threadFork !== true) delete inventory.threadFork;
   if (author.role !== "machine" || inventory.taskProfileChildren !== true) delete inventory.taskProfileChildren;
   if (inventory.taskProfilePolicy !== undefined) {

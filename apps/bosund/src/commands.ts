@@ -22,7 +22,9 @@ export type CommandBody =
   | { op: "thread_continue_import"; thread: string; nonce: string; project: string; sourceThread: string; method: "native" | "context" }
   | ThreadForkCommand
   | { op: "thread_fork_seed_settle"; thread: string; item: string; attempt: string; choice: ForkSeedChoice }
-  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string } & Omit<SettingSelection, "effort"> & { effort?: string })
+  /** `pauseId`: switch at that usage pause, which the switch ends (§10.3). */
+  | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string; pauseId?: string } &
+    Omit<SettingSelection, "effort"> & { effort?: string })
   | ({ op: "thread_settings"; thread: string; expectedRuntime?: string; expectedRuntimeEpoch?: number; profile?: string } & SettingsPatch)
   | {
     op: "send"; thread: string; text: string; delivery: "new" | "queue" | "steer"; expectedRun?: string;
@@ -204,13 +206,14 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
     case "thread_runtime_switch": {
       const { expectedRuntimeEpoch, model, effort, fast } = body;
       const profiles = profilesEnforced();
-      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt",
+      if (!hasOnly(body, ["op", "thread", "expectedRuntimeEpoch", "runtime", "model", "effort", "fast", "ckpt", "pauseId",
         ...(profiles ? ["profile"] : [])]) || !isNonNegativeInteger(expectedRuntimeEpoch)) {
         throw new CommandError("invalid");
       }
       const profile = profiles && body.profile !== undefined ? id(body, "profile") : undefined;
       return { op: "thread_runtime_switch", thread, expectedRuntimeEpoch, runtime: id(body, "runtime"),
         ...(profile !== undefined && { profile }),
+        ...(body.pauseId !== undefined && { pauseId: id(body, "pauseId") }),
         ...(model !== undefined && { model: text(body, "model") }),
         ...(effort !== undefined && { effort: text(body, "effort") }),
         ...(fast !== undefined && { fast: readFast(body, "fast") }),

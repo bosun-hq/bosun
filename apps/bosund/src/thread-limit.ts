@@ -14,6 +14,7 @@ import type { ThreadWriter } from "./writer.ts";
 import { CODEX } from "./runtimes/codex.ts";
 import { evaluate, HOST_PROOF, type ProofSystem } from "./process-proof.ts";
 import type { SettledEvidence, Submission } from "./submissions.ts";
+import { profilesEnforced } from "./profile-enforcement.ts";
 
 export interface LimitClock {
   now(): number;
@@ -62,6 +63,8 @@ interface Options {
   /** The stop proof of a cancelled paused attempt (§5.7), for the child thread of a subtask attempt. */
   stop?: TaskStop;
   proof?: ProofSystem;
+  /** The thread is taking or running something else: a pause is not ended under it (§5.7). */
+  busy?: () => boolean;
   /**
    * Decide a carried first turn whose start is no longer in flight, from what this machine can prove. Runs inside the
    * owner's transaction.
@@ -295,13 +298,17 @@ export class ThreadLimit {
 
   async apply(command: LimitResume, ctx: CommandContext): Promise<ApplyResult> {
     const current = this.record;
+    if (command.end && !profilesEnforced()) throw new CommandError("unsupported_op");
     if (!current || !matchesLimitResume(command, { ...current, thread: this.thread, run: current.run! })) {
       throw new CommandError("not_limited");
     }
+    if (command.end) return this.end(current, ctx);
     if (command.now) {
       if (this.queued > 0 || !this.opts.canDispatch()) throw new CommandError("busy");
       return (await this.serial(() => this.resume(current, ctx)))!;
     }
+    // A schedule edit never races a continue, a recovery or a runtime switch: nothing is written while one runs.
+    if (this.queued > 0) throw new CommandError("busy");
     if (command.enabled && (current.data.dispatch || this.saved?.handoff)) throw new CommandError("dispatch_unknown");
     if (command.enabled && current.data.resetAt === null) throw new CommandError("no_reset_time");
     this.write(current.run!, {
@@ -311,6 +318,52 @@ export class ThreadLimit {
     this.arm();
     return APPLIED;
   }
+
+  /** `limit_resume { end: true }` (§5.7): end the pause without a continue. No runtime is opened. */
+  private end(current: ReturnType<typeof parseLimitRecord>, ctx: CommandContext): ApplyResult {
+    // A subtask's pause belongs to its parent: that attempt is cancelled or reassigned instead.
+    if (current.data.attempt) throw new CommandError("closed");
+    if (this.queued > 0 || this.opts.busy?.()) throw new CommandError("busy");
+    // Ending never reconciles or adopts: an unknown delivery is looked at first, with "continue".
+    if (this.saved?.handoff || current.data.dispatch) throw new CommandError("dispatch_unknown");
+    this.opts.writer.atomic(() => {
+      this.endPause("user", "This run will not be continued.");
+      ctx.persist({ kind: "final", result: APPLIED });
+    });
+    this.arm();
+    return APPLIED;
+  }
+
+  /**
+   * End the waiting pause without a continue, inside the caller's transaction: the user ended it, or the thread moved to
+   * another runtime. The queue then drains.
+   */
+  endPause(reason: "user" | "runtime_switched", text: string): void {
+    const current = this.record!;
+    const { dispatch: _unknown, ...data } = current.data;
+    this.write(current.run!, { ...data, autoResume: false, resumeAt: null }, "cancelled");
+    this.opts.store.setLimitRuntime(this.thread, null);
+    this.opts.writer.write({
+      item: defaultNewId("ntc"), kind: "notice", run: current.run!, ts: this.opts.clock.now(), status: "completed",
+      data: { level: "info", code: "limit_ended", reason, text },
+    });
+  }
+
+  /** Hold the owner's queue for work done outside it: no continue, schedule edit or settlement runs until released. */
+  reserve(): () => void {
+    const gate = Promise.withResolvers<void>();
+    void this.serial(() => gate.promise);
+    return () => gate.resolve();
+  }
+
+  /** The thread's latest pause while it waits under this id. */
+  pause(pauseId: string): LimitState | null {
+    const current = this.record;
+    return current?.status === "waiting" && current.data.pauseId === pauseId ? current.data : null;
+  }
+
+  /** A continue's handoff is saved and not yet resolved. */
+  get handedOff() { return !!this.saved?.handoff; }
 
   /** The one owner's queue: no operation starts before the previous one has settled. */
   private serial<T>(work: () => T | Promise<T>): Promise<T> {

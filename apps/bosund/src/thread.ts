@@ -284,6 +284,7 @@ export class ThreadRuntime {
         halt: () => this.haltStopped(),
         finalize: (attempt: string) => this.finalizeStop(attempt),
       } }),
+      busy: () => this.locked !== null || !!this.opening || !!this.starting || this.activeRun !== null,
       firstTurn: (row, evidence) => this.reconcileFirstTurn(row, evidence),
       ...(deps.defaultAutoResume && { defaultAutoResume: deps.defaultAutoResume }),
       ...(deps.canResumeTask && { canResumeTask: deps.canResumeTask }),
@@ -1408,20 +1409,31 @@ export class ThreadRuntime {
     cmd: Extract<CommandBody, { op: "thread_runtime_switch" }>, ctx: CommandContext,
   ): Promise<ApplyResult> {
     const { store } = this.deps;
+    if (cmd.pauseId !== undefined && !profilesEnforced()) throw new CommandError("unsupported_op");
     if (this.deps.scratchAvailable?.(true) === false) throw new CommandError("unavailable");
     if (store.isImportedThread(this.thread)) throw new CommandError("read_only_thread");
     if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
     // An unsettled fork seed is the person's to settle, never abandoned by a switch.
     if (this.locked || this.opening || this.starting || this.activeRun || this.forkSeed.unsettled) throw new CommandError("busy");
+    const { pauseId } = cmd;
+    // A continue or another switch holds the pause while it runs.
+    if (pauseId !== undefined && this.limit.resuming) throw new CommandError("busy");
     const epoch = this.runtimeEpoch;
     if (cmd.expectedRuntimeEpoch !== epoch || !Number.isSafeInteger(epoch + 1)) throw new CommandError("stale_runtime");
+    if (pauseId !== undefined) {
+      const pause = this.limit.pause(pauseId);
+      if (!pause) throw new CommandError("not_limited");
+      if (pause.attempt) throw new CommandError("closed");
+    }
     const profile = profilesEnforced() ? this.admitSwitchProfile(cmd) : undefined;
     if (cmd.runtime === this.info.runtime) throw new CommandError("same_runtime");
     if (store.runtimeHandoff(this.thread)?.imported || this.nativeImportFirstTurn()) throw new CommandError("busy");
     if (this.hasUnresolvedDelivery() || this.limit.deliveryUnknown || store.items(this.thread, "user_message", "running").length) {
       return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
     }
-    if (this.limit.held || store.sessionReplacement(this.thread)) throw new CommandError("busy");
+    // At a named pause only that waiting pause is waived: a saved handoff or an unresolved dispatch still holds.
+    if ((pauseId === undefined ? this.limit.held : this.limit.handedOff || !!this.limit.pause(pauseId)?.dispatch) ||
+        store.sessionReplacement(this.thread)) throw new CommandError("busy");
     if (!isRuntimeId(cmd.runtime) ||
         (isProfileRuntime(cmd.runtime) && effectiveMode(this.info.mode, "auto") === "read_only")) {
       throw new CommandError("unsupported_target");
@@ -1453,11 +1465,22 @@ export class ThreadRuntime {
     if (header?.kind !== "thread") throw new CommandError("unknown_thread");
     const result = { outcome: "accepted", disposition: "applied", thread: this.thread } as const;
     this.locked = "runtime_switch";
+    // No timer, continue, "end" or schedule edit acts on the pause while the switch is prepared.
+    const release = pauseId === undefined ? undefined : this.limit.reserve();
     try {
       const source = await this.describeWorkspace(ctx.to);
       if (this.closed || this.deps.workspaceBlocked?.()) throw new CommandError("closed");
       if (this.deps.canWrite?.() === false) throw new CommandError("not_target");
       ctx.reauthorize?.();
+      if (pauseId !== undefined) {
+        if (this.runtimeEpoch !== epoch) throw new CommandError("stale_runtime");
+        const pause = this.limit.pause(pauseId);
+        if (!pause) throw new CommandError("not_limited");
+        if (pause.dispatch || this.limit.handedOff) throw new CommandError("busy");
+        if (this.hasUnresolvedDelivery() || store.items(this.thread, "user_message", "running").length) {
+          return { outcome: "indeterminate", reason: "delivery_unknown", thread: this.thread };
+        }
+      }
       const native = store.nativeSession(this.thread, cmd.runtime)?.native ?? null;
       this.writer.atomic(() => {
         if (profilesEnforced()) {
@@ -1478,6 +1501,9 @@ export class ThreadRuntime {
         store.setRuntimeRoute(this.thread, cmd.runtime, settings.model, native);
         store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, settings);
         store.setRuntimeHandoff(this.thread, { epoch: epoch + 1, source });
+        if (pauseId !== undefined) {
+          this.limit.endPause("runtime_switched", `Switched to ${cmd.runtime}. This run will not be continued.`);
+        }
         ctx.persist({ kind: "final", result });
       }, true);
       // Eviction drops the endpoint before any await and therefore before the next dispatch.
@@ -1489,6 +1515,8 @@ export class ThreadRuntime {
       await closing.catch(() => { this.deps.log(`retired adapter close failed thread=${this.thread}`); });
       return result;
     } finally {
+      // After a refusal the pause still waits, and releasing restores its timer.
+      release?.();
       this.locked = null;
       this.wake();
     }
