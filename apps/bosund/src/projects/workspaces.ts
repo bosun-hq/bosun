@@ -451,7 +451,8 @@ export class Workspaces {
     const data: WorkspaceView = {
       id: row.id, owner: row.owner, branch: row.branch, baseCommit: row.baseCommit, pinned: row.pinned,
       state, cleanAt: row.cleanAt,
-      ...(row.orchestrationVersion === 1 && row.bytes !== undefined && { bytes: row.bytes }),
+      // A top-level row is reserved with a placeholder `bytes`; only a provisioned one has measured it.
+      ...(row.bytes !== undefined && (row.orchestrationVersion === 1 || row.gitDir !== undefined) && { bytes: row.bytes }),
       ...(state === "kept" && row.cleanupBlockers && { cleanupBlockers: row.cleanupBlockers }),
       ...(status && row.discard && {
         head: row.discard.head, statusSummary: { modified: status.modified, untracked: status.untracked },
