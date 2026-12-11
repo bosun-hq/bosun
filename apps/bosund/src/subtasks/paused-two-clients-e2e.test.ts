@@ -453,3 +453,31 @@ test("a subtask child's pause is its parent's to end: neither ending nor switchi
     pauseId: data.pauseId })).toMatchObject({ outcome: "rejected", reason: "closed" });
   expect(t.limit().status).toBe("waiting");
 });
+
+test("a child that has handled a secret is never carried, and is still reassigned without context", async () => {
+  const { call, preview, body, pauseId } = await paused();
+  const reviewed = (await call(preview)).handoff!;
+  // The paused child asks for a secret, then runs into its limit again.
+  const childThread = t.target.bosund.threads.get(t.childThread)!;
+  childThread.writer.write({ item: "itm_secret", kind: "secret_request", status: "cancelled", run: t.pauseRun, ts: 1,
+    data: {} });
+  t.child.next = "accept";
+  expect(await t.resume()).toMatchObject({ outcome: "accepted" });
+  await until(() => old().state === "running", 10_000, "continue observed");
+  t.child.finish!("limited");
+  await until(() => old().outcome?.limit?.noCarry === "secret_request", 10_000, "noCarry on the card");
+  const newPause = old().outcome!.limit!.pauseId;
+  expect(newPause).not.toBe(pauseId);
+  expect(await call(preview)).toMatchObject({ outcome: "rejected", reason: "carry_secret" });
+  for (const excerpt of [reviewed.excerpt, undefined]) {
+    expect(await call(body(to(), { carry: { pauseId: newPause, boundary: reviewed.boundary, ...(excerpt && { excerpt }) } })))
+      .toMatchObject({ outcome: "rejected", reason: "carry_secret" });
+  }
+  // Without the card's flag the verified records still refuse.
+  const row = old();
+  const { noCarry: _flag, ...limit } = row.outcome!.limit!;
+  journal().putParent({ ...row, outcome: { ...row.outcome!, limit } });
+  expect(await call(preview)).toMatchObject({ outcome: "rejected", reason: "carry_secret" });
+  expect(journal().userRetriesUsed(t.task)).toBe(0);
+  expect(await call(body())).toMatchObject({ outcome: "accepted" });
+});

@@ -4101,11 +4101,17 @@ export class Bosund {
     const row = limit.attempt ? tasks.journal.target(limit.attempt) : null;
     if (!row?.startClaim || !row.runtimeGen || row.childThread !== thread || row.run !== run) return;
     const id = { task: row.task, attempt: row.attempt };
-    // A child that asked for a secret is never carried (§8.8); no run is active at a pause, so none appears later.
-    const secret = this.opts.store.items(thread, "secret_request").length > 0;
     if (tasks.runtimeState({ id, childThread: thread, claim: row.startClaim, run, runtimeGen: row.runtimeGen },
-      { ...id, state: "paused", reason: "usage_limit",
-        limit: { ...limit, ...(secret && profilesEnforced() && { noCarry: "secret_request" as const }) } })) this.wakeTasks();
+      { ...id, state: "paused", reason: "usage_limit", limit: this.pausedLimit(thread, limit) })) this.wakeTasks();
+  }
+
+  /**
+   * The pause as its parent is told it. A child that asked for a secret is never carried (§8.8); no run is active at a
+   * pause, so none appears later.
+   */
+  private pausedLimit(thread: string, limit: LimitState): LimitState {
+    if (!profilesEnforced() || !this.opts.store.items(thread, "secret_request").length) return limit;
+    return { ...limit, noCarry: "secret_request" };
   }
 
   private observeChildRun(thread: string, run: string, runtimeGen: string, outcome: RunOutcome | "continued"): void {
@@ -4218,7 +4224,8 @@ export class Bosund {
     } else if (outcome.failure?.class === "usage_limit") {
       const item = this.opts.store.item(thread, LIMIT_ITEM);
       if (item?.status === "waiting" && item.run === run) {
-        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit", limit: parseLimitRecord(item).data });
+        tasks.runtimeState(ref, { ...ref.id, state: "paused", reason: "usage_limit",
+          limit: this.pausedLimit(thread, parseLimitRecord(item).data) });
       }
     } else {
       runtime?.discardTaskFollowUps();
