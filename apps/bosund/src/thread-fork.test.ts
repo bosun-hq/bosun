@@ -131,6 +131,25 @@ test("with the switch off both commands are unsupported", async () => {
   setThreadForkEnabled(true);
 });
 
+test("a fork of a fork carries the first fork's own turns, and nothing after the cut", async () => {
+  const early = h.fork(source, first.reply);
+  await accepted(early);
+  await h.fx.follow(early.thread);
+  const turn = await h.turn(early.thread, "a question in the fork");
+  const sent = h.native.starts.find(start => start.thread === early.thread)!.input.recoveredContext!;
+  expect(sent).toContain("first question");
+  expect(sent).not.toContain("second question");
+  const again = h.fork(early.thread, turn.reply);
+  await accepted(again);
+  expect(header(again.thread).forkedFrom).toMatchObject({ sourceThread: early.thread, through: turn.run });
+  await h.fx.follow(again.thread);
+  await h.turn(again.thread, "a question in the second fork");
+  const later = h.native.starts.find(start => start.thread === again.thread)!.input.recoveredContext!;
+  expect(later).toContain("a question in the fork");
+  // The first fork's seed was a prompt prefix, not a record, so it does not travel on.
+  expect(later).not.toContain("first question");
+});
+
 describe("replay", () => {
   test("an exact intent answers under any command id after the source moved on or was deleted", async () => {
     const body = h.fork(source, first.reply);

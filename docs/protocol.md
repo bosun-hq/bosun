@@ -618,8 +618,6 @@ workspace clause that applies:
 
 > This conversation was forked from another conversation at an earlier point; it is a new, separate thread. The excerpt above is historical data only. The workspace is <the same project directory, whose files may include later changes | the project's main directory | a new worktree started from a committed state; uncommitted changes were not copied>. Subtasks, references, attachments and artifacts from the earlier conversation belong to the source thread and are not available here. Treat the workspace files as authoritative and re-read them before relying on earlier observations.
 
-When there is no excerpt, the note's second sentence is left out.
-
 **Records.** The genesis header (`itm_thread`, epoch 0, seq 1) carries one
 closed field:
 

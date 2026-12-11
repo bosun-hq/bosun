@@ -190,6 +190,17 @@ describe("the queue and refusals while uncertain", () => {
   });
 });
 
+test("deletion waits for an attempt in flight and may settle an uncertain one", async () => {
+  const id = await fork();
+  h.native.next.push("silent");
+  await h.fx.client.command({ op: "send", thread: id, text: "first message", delivery: "new" });
+  await until(() => seed(id)?.state === "attempted" && submitted(id).length === 1, "attempt");
+  expect(store().deletionBusy(id)).toBe(true);
+  h.native.release();
+  await until(() => seed(id)?.state === "uncertain", "uncertain");
+  expect(store().deletionBusy(id)).toBe(false);
+});
+
 describe("thread_fork_seed_settle", () => {
   test("refuses in order", async () => {
     const id = await fork();

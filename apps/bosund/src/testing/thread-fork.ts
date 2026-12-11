@@ -1,6 +1,9 @@
 // Test fixture for thread fork: a signed-relay daemon with a scripted native runtime whose delivery of a
 // receipt-required turn each test chooses.
 import { spyOn } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { Failure, RecordBody } from "@bosun/protocol";
 import { FakeRuntimeAdapter } from "../adapters/fake.ts";
 import type { AdapterConfig, StartRunInput, StartRunResult } from "../adapters/types.ts";
@@ -35,11 +38,6 @@ export class ForkNative {
   /** End every submission that was left unanswered. A daemon cannot stop while one is in flight. */
   release(): void {
     for (const answer of this.hung.splice(0)) answer();
-  }
-
-  /** Leave them unanswered for good, as a killed daemon's runtime calls are. */
-  abandon(): void {
-    this.hung.length = 0;
   }
 
   hang(): Promise<StartRunResult> {
@@ -94,7 +92,7 @@ export interface ForkFixture {
   daemon: Daemon;
   /** Stop the daemon and start another on the same store and relay. */
   restart(options?: Options): Promise<Daemon>;
-  /** Kill the daemon, so that nothing more reaches its store, and start another. */
+  /** Start another daemon on the store exactly as it is now, as after this one was killed. */
   crash(): Promise<Daemon>;
   /** Send `text` and wait for the turn to end. Returns the item ids of the message and the reply, and the run. */
   turn(thread: string, text: string): Promise<{ message: string; reply: string; run: string }>;
@@ -126,13 +124,21 @@ export async function forkFixture(options: Options = {}): Promise<ForkFixture> {
       return daemon;
     },
     async crash() {
-      // Nothing the old daemon does after this reaches the store or the relay: that is the kill.
-      const killed = daemon.bosund as unknown as { stopping: boolean; relay?: { stop(): void }; stop(): Promise<void> };
-      killed.stopping = true;
+      // The kill: nothing more is uploaded, and what the store holds now is what the next daemon finds. The old daemon
+      // is then torn down in full, so that none of its timers outlives it, and what that wrote is thrown away.
+      (daemon.bosund as unknown as { relay?: { stop(): void } }).relay?.stop();
+      const path = join(fx.dir, "state.db");
+      const snapshot = join(fx.dir, "killed.db");
+      const version = daemon.store.log.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+      daemon.store.log.db.run(`VACUUM INTO '${snapshot}'`);
+      native.release();
+      await daemon.bosund.stop();
       daemon.store.close();
-      killed.relay?.stop();
-      killed.stop = async () => {};
-      native.abandon();
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+      renameSync(snapshot, path);
+      chmodSync(path, 0o600);
+      const restored = new Database(path);
+      try { restored.run(`PRAGMA user_version = ${version}`); } finally { restored.close(); }
       fx.client.disconnect();
       await fx.client.connect();
       daemon = await start();

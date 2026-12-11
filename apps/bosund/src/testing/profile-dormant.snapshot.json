@@ -586,6 +586,8 @@
       "table thread_delete_stage: CREATE TABLE thread_delete_stage ( thread TEXT NOT NULL REFERENCES thread_delete_fence(thread), staged TEXT NOT NULL, PRIMARY KEY (thread, staged) ) STRICT, WITHOUT ROWID",
       "table thread_delete_workspace: CREATE TABLE thread_delete_workspace ( thread TEXT PRIMARY KEY REFERENCES thread_delete_fence(thread), lifecycle TEXT NOT NULL ) STRICT, WITHOUT ROWID",
       "table thread_fork_intent: CREATE TABLE thread_fork_intent ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT, WITHOUT ROWID",
+      "table thread_fork_prepare: CREATE TABLE thread_fork_prepare (thread TEXT PRIMARY KEY) STRICT, WITHOUT ROWID",
+      "table thread_fork_seed: CREATE TABLE thread_fork_seed ( thread TEXT PRIMARY KEY, sealed TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('pending', 'attempted', 'uncertain')), attempt TEXT, item TEXT, run TEXT, session TEXT, combined INTEGER NOT NULL DEFAULT 0 CHECK (combined IN (0, 1)) ) STRICT, WITHOUT ROWID ",
       "table thread_import_continuation: CREATE TABLE thread_import_continuation ( thread TEXT PRIMARY KEY, intent TEXT NOT NULL ) STRICT",
       "table thread_key_checkpoint: CREATE TABLE thread_key_checkpoint ( thread TEXT NOT NULL, key TEXT NOT NULL, list_seq INTEGER NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
       "table thread_keys: CREATE TABLE thread_keys ( thread TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, material TEXT NOT NULL, PRIMARY KEY (thread, key) ) STRICT",
