@@ -19,12 +19,23 @@ const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export const WORK_STATUSES = ["todo", "in_progress", "review", "done"] as const;
+export type WorkStatus = (typeof WORK_STATUSES)[number];
+export const TICKET_MAX = 64;
+const TICKET_FORBIDDEN = /[\p{Cc}\p{Bidi_Control}]/u;
+
+export function isWorkStatus(value: unknown): value is WorkStatus {
+  return typeof value === "string" && (WORK_STATUSES as readonly string[]).includes(value);
+}
+
 export type ReadPosition = { epoch: number; seq: number };
 export type DraftReference = { ref: string; label?: string };
 export type DraftAttachment = { id: string; name: string; mime: string; size: number; blob: string; fileKey: string; storageId?: string };
 export type MetaDraft = { text: string; refs: DraftReference[]; attachments: DraftAttachment[] };
 export type MetaUpdate = { hlc: Hlc } & (
   | { field: "title"; value: string | null }
+  | { field: "ticket"; value: string | null }
+  | { field: "workStatus"; value: WorkStatus | null }
   | { field: "pinned" | "archived"; value: boolean }
   | { field: "readUpTo"; value: ReadPosition }
   | { field: `draft:${string}`; value: MetaDraft | null }
@@ -127,6 +138,15 @@ export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
   const hlc = { wall: int(clock.wall), n: int(clock.n), dev: id(clock.dev) };
   switch (field) {
     case "title": return { field, value: value === null ? null : string(value, 200, "characters"), hlc };
+    case "ticket": {
+      if (value === null) return { field, value: null, hlc };
+      const text = string(value, TICKET_MAX, "characters");
+      if (!text.trim() || TICKET_FORBIDDEN.test(text)) invalid("Invalid metadata ticket");
+      return { field, value: text, hlc };
+    }
+    case "workStatus":
+      if (value !== null && !isWorkStatus(value)) invalid("Invalid metadata workStatus");
+      return { field, value, hlc };
     case "pinned":
     case "archived":
       if (typeof value !== "boolean") invalid("Expected a metadata boolean");

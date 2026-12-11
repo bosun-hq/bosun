@@ -29,6 +29,8 @@ import { ModelPicker } from "./ModelPicker";
 import { MODE_ICON } from "./ModePicker";
 import { newThreadMode } from "../data/modePicker";
 import { MODE_LABEL } from "../data/permissions";
+import { extractTaskFromPrompt, ticketEdit } from "../data/sidebar-tasks";
+import { TITLE_MAX, TITLE_TOO_LONG, titleEdit } from "../data/thread-actions";
 import { createFirstMessageQueue, type LocalService } from "./local-service/service";
 import { ProjectPicker } from "./ProjectPicker";
 import { compositionTracker, imeComposing } from "./ime";
@@ -36,7 +38,13 @@ import { bindShortcut } from "./shortcuts";
 import { Spinner } from "./kit";
 
 export function createNewThreadState() {
-  return { draft: signal(""), models: signal<Record<string, ModelChoice>>({}), last: signal<ModelChoice | undefined>(undefined) };
+  return {
+    draft: signal(""),
+    ticket: signal(""),
+    title: signal(""),
+    models: signal<Record<string, ModelChoice>>({}),
+    last: signal<ModelChoice | undefined>(undefined),
+  };
 }
 
 export function NewThreadView(props: { store: Store; picker: Picker; state: ReturnType<typeof createNewThreadState>;
@@ -133,10 +141,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     return st === "starting" || st === "restarting";
   };
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
+  const hasTodoPayload = () => !!state.ticket().trim() || !!state.title().trim() || !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
+  const canSaveTodo = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+    && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
   const canSubmitOrQueue = () => ready() || (localStarting() && hasPayload() && !uploadsBlocked());
+  const savingTodo = signal(false);
+  const todoError = signal<string | null>(null);
 
   const attach = async () => {
     const availability = await s.checkAttachmentStorage();
@@ -150,7 +163,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
 
   /** The DSH consent this page shows before it signs a creation with the profile: what it was opened for, so a change closes it. */
-  const consent = signal<{ text: string; attached: PendingAttachment[]; key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
+  const consent = signal<{ text: string; attached: PendingAttachment[]; key: string; profile: ProfileId; sheet: ProfileConsentSheet; todoOnly?: true } | null>(null);
   const consentKey = () => JSON.stringify([machine()?.id ?? "", p.choice() ? threadTarget(p.choice()!) : null, ws.current(), selection()?.runtime ?? ""]);
   // The project, machine or runtime changed while the sheet was open: it closes and nothing is sent.
   effect(() => { const open = consent(); if (open && open.key !== consentKey()) untracked(() => consent.set(null)); });
@@ -181,6 +194,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     remember(target.machine, selected);
     // What was created is remembered for its project; a toggle never is.
     ws.remember(ws.current() ?? "shared");
+    const extracted = extractTaskFromPrompt(text);
+    const explicitTicket = state.ticket().trim();
+    const explicitTitle = state.title().trim();
+    const finalTicket = explicitTicket || extracted.ticket || "";
+    const finalTitle = explicitTitle || (explicitTicket && extracted.title ? extracted.title : "");
     const snapshot = attached.length > 0 ? [...attached] : undefined;
     const started = s.startProjectThread(input, text, { machineId: target.machine, runtime: selected.runtime,
       project: project ? p.displayName(project) : SCRATCH_LABEL, ...(!project && { scratch: true as const }),
@@ -188,9 +206,84 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       model: selected.model ?? "默认模型", mode: modeLabel() }, snapshot);
     if (s.view() === "thread") {
       state.draft.set("");
+      state.ticket.set("");
+      state.title.set("");
+      todoError.set(null);
       if (snapshot) s.clearNewThreadAttachments({ keepLocal: true });
     }
-    await started.catch(() => {});
+    const created = await started.catch(() => undefined);
+    const threadId = created?.thread;
+    if (threadId && (finalTitle || finalTicket)) {
+      const boundedTitle = finalTitle ? [...finalTitle].slice(0, TITLE_MAX).join("") : undefined;
+      void s.applyInitialTaskMeta(threadId, {
+        ...(boundedTitle ? { title: boundedTitle } : {}),
+        ...(finalTicket ? { ticket: finalTicket } : {}),
+      });
+    }
+  };
+
+  const saveTodo = async (profile?: ProfileId) => {
+    if (!canSaveTodo() || savingTodo()) return;
+    const project = placedProject();
+    const scratchNow = ws.scratch();
+    const target = scratchNow ? { machine: machine()?.id ?? null, project: null } : threadTarget(p.choice()!);
+    const selected = selection()!;
+    const runtimeId = Object.entries(runtimeNames).find(([, label]) => label === selected.runtime)?.[0];
+    if (!target.machine || !runtimeId) return;
+    const offer = profileOffer(machine() ?? { name: "", runtimes: [] }, runtimeId);
+    if (offer && (!offer.offered || profile !== offer.profile)) {
+      if (!offer.offered || !machine()) return;
+      consent.set({ text: state.draft().trim(), attached: [], key: consentKey(), profile: offer.profile, todoOnly: true,
+        sheet: consentSheet(offer.profile, machine()!.name, !scratchNow && project ? { kind: "create", project: p.displayName(project) } : { kind: "scratch" },
+          machineRelaysQuestions(machine()!, offer.profile)) });
+      return;
+    }
+    const extracted = extractTaskFromPrompt(state.draft());
+    const ticketValue = state.ticket().trim() || extracted.ticket || "";
+    const explicitTitle = state.title().trim();
+    if (explicitTitle) {
+      const checkTitle = titleEdit(explicitTitle);
+      if (!checkTitle.ok && checkTitle.reason === "too_long") {
+        todoError.set(TITLE_TOO_LONG);
+        return;
+      }
+    }
+    const rawTitle = explicitTitle || extracted.title || ticketValue;
+    const titleValue = rawTitle ? [...rawTitle].slice(0, TITLE_MAX).join("") : "";
+    if (ticketValue) {
+      const checkTicket = ticketEdit(ticketValue);
+      if (!checkTicket.ok) {
+        todoError.set(checkTicket.reason === "too_long" ? "Ticket 编号最多 64 个字" : "Ticket 编号不能包含控制字符");
+        return;
+      }
+    }
+    const projectPart = scratchNow ? { projectId: null } : ws.projectFields();
+    if (!projectPart) return;
+    const input: NewThread = {
+      machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
+      ...(selected.model && { model: selected.model }),
+      ...(selected.effort !== undefined && { effort: selected.effort }),
+      ...(selected.fast !== undefined && { fast: selected.fast }) };
+    remember(target.machine, selected);
+    // What was created is remembered for its project; a toggle never is.
+    ws.remember(ws.current() ?? "shared");
+    savingTodo.set(true);
+    todoError.set(null);
+    try {
+      await s.createTodoThread({
+        thread: input,
+        ...(titleValue && { title: titleValue }),
+        ...(ticketValue && { ticket: ticketValue }),
+        ...(state.draft().trim() && { notes: state.draft().trim() }),
+      });
+      state.draft.set("");
+      state.ticket.set("");
+      state.title.set("");
+    } catch {
+      todoError.set("没能保存待做任务，请重试。");
+    } finally {
+      savingTodo.set(false);
+    }
   };
 
   // Auto-send once all pending new-thread attachments finish encrypting & uploading.
@@ -298,7 +391,32 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onRemove={(id) => s.removeNewThreadAttachment(id)}
               />
             </If>
-            <View class="px-4 pb-2 pt-4">
+            <View class="flex-row items-center gap-2 border-b border-hairline px-4" classList={{ "py-2": !mobile(), "py-1": mobile() }}>
+              <Input
+                testID="new-thread-ticket"
+                accessibilityLabel="Ticket 编号"
+                placeholder="Ticket (如 BOS-412)"
+                autoCorrect={false}
+                value={state.ticket()}
+                onChange={({ value }) => { state.ticket.set(value); todoError.set(null); }}
+                onCompositionChange={({ composing }) => composition(composing)}
+                onBlur={() => composition(false)}
+                class={`${mobile() ? "min-h-11 w-[124px]" : "h-6 w-[132px]"} shrink-0 font-mono text-xs text-title placeholder:text-helper`}
+              />
+              <View class="h-3.5 w-px shrink-0 bg-hairline" />
+              <Input
+                testID="new-thread-title"
+                accessibilityLabel="任务标题"
+                placeholder="任务标题（可选）"
+                autoCorrect={false}
+                value={state.title()}
+                onChange={({ value }) => { state.title.set(value); todoError.set(null); }}
+                onCompositionChange={({ composing }) => composition(composing)}
+                onBlur={() => composition(false)}
+                class={`${mobile() ? "min-h-11" : "h-6"} min-w-0 flex-1 text-xs text-body placeholder:text-helper`}
+              />
+            </View>
+            <View class="px-4 pb-2 pt-3">
               <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
                 placeholder={placeholder()} value={state.draft()}
                 submitBehavior={enterSends() ? "submit" : "newline"}
@@ -349,6 +467,16 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                     if (id) remember(id, next, explicitEffort);
                   }} />}
               </If>
+              <If when={canSaveTodo() || savingTodo()}>
+                <Button
+                  testID="save-todo-thread"
+                  compact
+                  variant="tertiary"
+                  label={savingTodo() ? "保存中…" : "存为待做"}
+                  disabled={!canSaveTodo() || savingTodo()}
+                  onPress={() => void saveTodo()}
+                />
+              </If>
               <View role="button" testID="start-project-thread" accessibilityLabel="发送" disabled={!canSubmitOrQueue()}
                 onPress={() => void submit()} class="h-8 w-8 shrink-0 items-center justify-center rounded-full focus:border-2 focus:border-primary"
                 classList={{ "bg-primary": canSubmitOrQueue(), "bg-fill-medium": !canSubmitOrQueue() }}>
@@ -356,6 +484,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               </View>
             </View>
           </View>
+          <If when={todoError()}>
+            {(err) => <Text testID="new-thread-todo-error" class="px-3 text-xs text-danger">{err()}</Text>}
+          </If>
           <If when={props.localService?.banner()}>
             {(b) => (
               <View testID="local-startup-status" class="flex-row items-center justify-between gap-2 px-2">
@@ -425,7 +556,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 // project, machine or runtime never signs.
                 if (!shown || imeComposing() || shown.key !== consentKey()) return;
                 consent.set(null);
-                void dispatchMessage(shown.text, shown.attached, shown.profile);
+                if (shown.todoOnly) void saveTodo(shown.profile);
+                else void dispatchMessage(shown.text, shown.attached, shown.profile);
               }} />
             </View>
           }>

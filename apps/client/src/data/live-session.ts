@@ -18,7 +18,7 @@ import {
   type AttachmentStorageAvailability,
 } from "./attachment-storage";
 import { authenticateThreadMeta, isDeviceId, newThread, verifyMetadataCheckpoint, type CutoffItem, type ThreadMetaView } from "@bosun/identity";
-import { compareReadPosition, equalMetaCursor, HlcClock, isTerminalEnvelopeId, normalizePermissionMode, parseArtifactRecord, parseMetaCheckpoint, parseMetaEnvelope, ProtocolError, type MetaDraft, type MetaStreamCursor, type MetaUpdate, type ReadPosition } from "@bosun/protocol";
+import { compareReadPosition, equalMetaCursor, HlcClock, isTerminalEnvelopeId, normalizePermissionMode, parseArtifactRecord, parseMetaCheckpoint, parseMetaEnvelope, ProtocolError, TICKET_MAX, type MetaDraft, type MetaStreamCursor, type MetaUpdate, type ReadPosition, type WorkStatus } from "@bosun/protocol";
 import { CommandClient } from "../commands/client";
 import { FirstMessageJournal } from "../commands/first-message-journal";
 import { ImportContinuation } from "../commands/import-continuation";
@@ -688,6 +688,8 @@ export class LiveSession {
         setThreadArchived: (thread: string, archived: boolean) => this.setArchived(thread, archived),
         setThreadPinned: (thread: string, pinned: boolean) => this.setPinned(thread, pinned),
         setThreadTitle: (thread: string, title: string) => this.setTitle(thread, title),
+        setThreadTicket: (thread: string, ticket: string | null) => this.setTicket(thread, ticket),
+        setThreadWorkStatus: (thread: string, status: WorkStatus | null) => this.setWorkStatus(thread, status),
         setThreadReadUpTo: (thread: string, position: ReadPosition) => this.setReadUpTo(thread, position),
       }),
       ...(sync && {
@@ -1048,6 +1050,27 @@ export class LiveSession {
     const clock = new HlcClock(this.identity.deviceId);
     if (fields.title) clock.observe(fields.title.hlc);
     await this.writeMeta(thread, { field: "title", value: title, hlc: clock.tick() });
+  }
+
+  /** Ticket key: a signed `ticket` edit (§6), trimmed and bounded to 64 code points, or null to clear. */
+  private async setTicket(thread: string, ticket: string | null): Promise<void> {
+    const clean = ticket === null ? null : ticket.trim();
+    if (clean !== null) {
+      if (!clean) throw new ProtocolError("invalid", "Ticket cannot be empty");
+      if ([...clean].length > TICKET_MAX) throw new ProtocolError("too_large", "Ticket exceeds the metadata limit");
+    }
+    const { fields } = await this.projection.threadMeta(this.identity.recordContext(thread));
+    const clock = new HlcClock(this.identity.deviceId);
+    if (fields.ticket) clock.observe(fields.ticket.hlc);
+    await this.writeMeta(thread, { field: "ticket", value: clean, hlc: clock.tick() });
+  }
+
+  /** Work status: a signed `workStatus` edit (§6), or null to clear back to automatic state. */
+  private async setWorkStatus(thread: string, status: WorkStatus | null): Promise<void> {
+    const { fields } = await this.projection.threadMeta(this.identity.recordContext(thread));
+    const clock = new HlcClock(this.identity.deviceId);
+    if (fields.workStatus) clock.observe(fields.workStatus.hlc);
+    await this.writeMeta(thread, { field: "workStatus", value: status, hlc: clock.tick() });
   }
 
   /** The read position: a signed `readUpTo` edit. Nothing is signed for a position at or behind the verified one, since

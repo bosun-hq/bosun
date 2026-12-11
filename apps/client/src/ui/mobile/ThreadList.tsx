@@ -14,6 +14,9 @@ import { createLoadPhase, SkeletonRows } from "../loadState";
 import { topLevelThreads } from "../../data/thread-tree";
 import { measured } from "../measure";
 import { touch } from "./touch";
+import {
+  type SidebarStatusFilter, STATUS_FILTER_LABEL, taskDisplayTitle, type TaskStatus, threadTicket,
+} from "../../data/sidebar-tasks";
 import { filterThreads, machineStatus, noFilter, type ThreadFilter, threadSections, waitingBadge, waitingDetail } from "./threadListModel";
 import { machineName } from "../../data/machine-name";
 
@@ -24,11 +27,11 @@ export function ThreadList(props: { env: MobileEnv }) {
   const { store, nav, now, picker } = env;
   const filter = signal<ThreadFilter>(noFilter);
   const searching = signal(false);
-  const picking = signal<"machine" | "project" | null>(null);
+  const picking = signal<"machine" | "project" | "status" | null>(null);
   const folded = signal<ReadonlySet<Section>>(new Set());
   const machineLabel = (id: string) => store.machineLabel(id);
-  const visible = computed(() => filterThreads(store.threads(), filter(), machineLabel));
-  const sections = computed(() => threadSections(visible(), now()));
+  const visible = computed(() => filterThreads(store.threads(), filter(), machineLabel, store.taskStatusOf));
+  const sections = computed(() => threadSections(visible(), now(), store.taskStatusOf));
   const status = computed(() => machineStatus(store.machines()));
   const offline = () => store.connection() === "offline";
   const listPhase = createLoadPhase(() => !store.threadsLoaded() && store.threadsLoading() && store.threads().length === 0);
@@ -47,6 +50,13 @@ export function ThreadList(props: { env: MobileEnv }) {
     ...store.machines().map((m) => ({ id: m.id, label: m.name, detail: m.online ? "在线" : "离线" })),
   ]);
   const projectChoices = computed(() => [{ id: null, label: "所有项目" }, ...projects().map((name) => ({ id: name, label: name }))]);
+  const statusChoices: readonly { id: SidebarStatusFilter | null; label: string }[] = [
+    { id: null, label: "所有状态" },
+    { id: "attention", label: STATUS_FILTER_LABEL.attention },
+    { id: "running", label: STATUS_FILTER_LABEL.running },
+    { id: "todo", label: STATUS_FILTER_LABEL.todo },
+  ];
+  const activeStatus = () => (filter().status && filter().status !== "all") ? filter().status! : null;
   const trailing = <>
     <HeaderButton icon="search" label="搜索" testID="thread-search" onPress={() => searching.update((on) => !on)} />
     {picker && <HeaderButton icon="compose" label="新线程" testID="new-thread" onPress={() => nav.push({ kind: "new" })} />}
@@ -61,17 +71,20 @@ export function ThreadList(props: { env: MobileEnv }) {
       <If when={searching()}>
         <View class="mx-5 flex-row items-center gap-1.5 rounded-[10px] bg-fill px-2.5">
           <View class="shrink-0"><Icon name="search" size={16} color={token("description")} /></View>
-          <Input testID="thread-query" accessibilityLabel="搜索线程" placeholder="线程、项目或机器" autoFocus autoCorrect={false}
+          <Input testID="thread-query" accessibilityLabel="搜索线程" placeholder="ticket、线程、分支或机器" autoFocus autoCorrect={false}
             class="h-11 min-w-0 flex-1 text-[17px] text-body" value={filter().query} onChange={({ value }) => filter.update((f) => ({ ...f, query: value }))} />
         </View>
       </If>
       <View class="min-w-0 flex-row items-center gap-2 px-5">
         <ThreadFilterPill testID="filter-machine" label={filter().machineId ? machineLabel(filter().machineId!) : "所有机器"} active={!!filter().machineId}
-          keepWhole={!filter().machineId && !!filter().project}
+          keepWhole={!filter().machineId && (!!filter().project || !!activeStatus())}
           onPress={() => picking.set("machine")} />
         <ThreadFilterPill testID="filter-project" label={filter().project ?? "所有项目"} active={!!filter().project}
-          keepWhole={!filter().project && !!filter().machineId}
+          keepWhole={!filter().project && (!!filter().machineId || !!activeStatus())}
           onPress={() => picking.set("project")} />
+        <ThreadFilterPill testID="filter-status" label={activeStatus() ? STATUS_FILTER_LABEL[activeStatus()!] : "状态"} active={!!activeStatus()}
+          keepWhole={!activeStatus()}
+          onPress={() => picking.set("status")} />
       </View>
       <Scroll testID="thread-rows" class="min-h-0 flex-1" contentClass="px-5 pb-6">
         <IncomingEntryRow env={env} testID="incoming-tasks-entry" />
@@ -113,10 +126,14 @@ export function ThreadList(props: { env: MobileEnv }) {
         </If>
       </Scroll>
       <ChoiceSheet open={picking() !== null}
-        title={picking() === "machine" ? "机器" : "项目"}
-        choices={picking() === "machine" ? machineChoices() : projectChoices()}
-        selected={picking() === "machine" ? filter().machineId : filter().project}
-        onSelect={(id) => filter.update((f) => picking() === "machine" ? { ...f, machineId: id } : { ...f, project: id })}
+        title={picking() === "machine" ? "机器" : picking() === "project" ? "项目" : "状态"}
+        choices={picking() === "machine" ? machineChoices() : picking() === "project" ? projectChoices() : statusChoices}
+        selected={picking() === "machine" ? filter().machineId : picking() === "project" ? filter().project : activeStatus()}
+        onSelect={(id) => filter.update((f) => picking() === "machine"
+          ? { ...f, machineId: id }
+          : picking() === "project"
+          ? { ...f, project: id }
+          : { ...f, status: (id as SidebarStatusFilter | null) ?? "all" })}
         onClose={() => picking.set(null)} />
     </View>
   );
@@ -155,6 +172,8 @@ function ThreadRow(props: { env: MobileEnv; thread: ThreadSummary; onPress: () =
   const id = props.thread.id;
   const t = () => props.thread;
   const badge = () => waitingBadge(t());
+  const ticket = () => threadTicket(t());
+  const taskStatus = () => store.taskStatusOf(t());
   const machine = () => store.machine(t().location.machineId);
   return (
     <View ref={touch(`thread:${id}`)} role="button" testID={`thread:${id}`} accessibilityLabel={t().title} onPress={onPress}
@@ -162,8 +181,17 @@ function ThreadRow(props: { env: MobileEnv; thread: ThreadSummary; onPress: () =
       <View class="shrink-0"><ProjectMark name={t().location.project || "无项目"} /></View>
       <View class="min-w-0 flex-1 gap-1">
         <View class="flex-row items-center gap-2">
-          <Text class="min-w-0 flex-1 truncate text-[17px] font-semibold leading-[22px] text-title">{t().title}</Text>
-          <If when={badge()} else={<RowStatus thread={t()} now={now()} />}>{(text) => <View class="shrink-0"><StatePill testID={`status:${id}`} text={text()} tone="warning" /></View>}</If>
+          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <If when={ticket()}>
+              {(key) => (
+                <View testID={`mobile-ticket:${id}`} class="max-w-[100px] shrink-0 rounded bg-fill px-1.5 py-0.5">
+                  <Text class="truncate font-mono text-xs font-medium text-subtitle">{key()}</Text>
+                </View>
+              )}
+            </If>
+            <Text class="min-w-0 flex-1 truncate text-[17px] font-semibold leading-[22px] text-title">{taskDisplayTitle(t().title, ticket())}</Text>
+          </View>
+          <If when={badge()} else={<RowStatus thread={t()} taskStatus={taskStatus()} now={now()} />}>{(text) => <View class="shrink-0"><StatePill testID={`status:${id}`} text={text()} tone="warning" /></View>}</If>
         </View>
         <View class="flex-row items-center gap-2">
           <If when={badge()} else={
@@ -181,8 +209,8 @@ function ThreadRow(props: { env: MobileEnv; thread: ThreadSummary; onPress: () =
   );
 }
 
-/** Right of the title when nothing waits: ✓ 完成 for a new result, 运行中 with a green dot, else the age. */
-function RowStatus(props: { thread: ThreadSummary; now: number }) {
+/** Right of the title when nothing waits: ✓ 完成 for a new result, 待验收 / 待做 for task states, 运行中 with a green dot, else the age. */
+function RowStatus(props: { thread: ThreadSummary; taskStatus: TaskStatus; now: number }) {
   return (
     <>
       <If when={props.thread.badge === "new_result"}>
@@ -191,13 +219,19 @@ function RowStatus(props: { thread: ThreadSummary; now: number }) {
           <Text class="text-[15px] text-description">完成</Text>
         </View>
       </If>
-      <If when={props.thread.badge === "running"}>
+      <If when={props.thread.badge === "running" || (props.thread.badge === null && props.taskStatus === "running")}>
         <View class="shrink-0 flex-row items-center gap-1.5">
           <View class="shrink-0"><Dot color="bg-success" size={6} /></View>
           <Text class="text-[15px] text-subtitle">运行中</Text>
         </View>
       </If>
-      <If when={props.thread.badge === null}>
+      <If when={props.thread.badge === null && props.taskStatus === "review"}>
+        <Text class="shrink-0 text-[15px] text-info-fg">待验收</Text>
+      </If>
+      <If when={props.thread.badge === null && props.taskStatus === "todo"}>
+        <Text class="shrink-0 text-[15px] text-description">待做</Text>
+      </If>
+      <If when={props.thread.badge === null && props.taskStatus !== "review" && props.taskStatus !== "todo" && props.taskStatus !== "running"}>
         <Text class="shrink-0 text-[15px] text-helper">{ageLabel(props.thread.updatedAt, props.now)}</Text>
       </If>
     </>
@@ -209,11 +243,21 @@ function EndedRow(props: { env: MobileEnv; thread: ThreadSummary; onPress: () =>
   const { onPress } = props;
   const id = props.thread.id;
   const t = () => props.thread;
+  const ticket = () => threadTicket(t());
   return (
     <View ref={touch(`thread:${id}`)} role="button" testID={`thread:${id}`} accessibilityLabel={t().title} onPress={onPress}
       class="flex-row items-center gap-3 active:bg-fill-weak" style={{ height: 48 }}>
       <View class="shrink-0"><ProjectMark name={t().location.project || "无项目"} muted /></View>
-      <Text class="min-w-0 flex-1 truncate text-[17px] text-subtitle">{t().title}</Text>
+      <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+        <If when={ticket()}>
+          {(key) => (
+            <View testID={`mobile-ticket:${id}`} class="max-w-[100px] shrink-0 rounded bg-fill px-1.5 py-0.5">
+              <Text class="truncate font-mono text-xs text-description">{key()}</Text>
+            </View>
+          )}
+        </If>
+        <Text class="min-w-0 flex-1 truncate text-[17px] text-subtitle">{taskDisplayTitle(t().title, ticket())}</Text>
+      </View>
       <Text class="shrink-0 text-[15px] text-helper">{ageLabel(t().updatedAt, now())}</Text>
     </View>
   );

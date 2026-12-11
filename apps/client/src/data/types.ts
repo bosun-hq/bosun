@@ -5,7 +5,7 @@ import type { McpRisk, McpServerSummary } from "./mcp-inventory";
 import type { PermissionApprovalScope, PermissionMode } from "@bosun/protocol";
 import type { PermissionCaps, RecordBody, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TerminalPolicySnapshot, TimelineSource, WorkspaceCleanup, WorkspaceView } from "@bosun/protocol";
 import type { NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { ReadPosition } from "@bosun/protocol";
+import type { ReadPosition, WorkStatus } from "@bosun/protocol";
 import type { ActionTarget } from "./approval-confirm";
 import type { NetworkApproval } from "./network-approval";
 import type { TaskResultDelivery } from "./task-result-delivery";
@@ -31,6 +31,7 @@ export type MachineId = string;
 export type ThreadId = string;
 
 export type { Runtime };
+export type { WorkStatus };
 
 export type Machine = {
   id: MachineId;
@@ -175,6 +176,10 @@ export type ThreadSummary = {
   promptTitled?: true;
   archived?: boolean;
   pinned?: boolean;
+  /** Optional ticket key (e.g. BOS-412), encrypted in §6 metadata; null explicitly clears a previous value. */
+  ticket?: string | null;
+  /** Optional workflow status (todo / in_progress / review / done), encrypted in §6 metadata. */
+  workStatus?: WorkStatus | null;
   /** The account's verified read position (§6 `readUpTo`). The open thread moves it when its latest result is seen. */
   readUpTo?: ReadPosition;
   /** Where the latest completed assistant message of the thread sits in its log (data/read-position.ts): past `readUpTo`, the
@@ -207,7 +212,7 @@ export type ThreadSummary = {
   forkedFrom?: ForkedFrom;
 };
 
-export type ThreadMetadata = Partial<Pick<ThreadSummary, "title" | "archived" | "pinned" | "readUpTo" | "syncedDraft">>;
+export type ThreadMetadata = Partial<Pick<ThreadSummary, "title" | "archived" | "pinned" | "ticket" | "workStatus" | "readUpTo" | "syncedDraft">>;
 
 /** A summary in the thread index and the per-thread revision it reflects. */
 export type ThreadIndexEntry = ThreadSummary & {

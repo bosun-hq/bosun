@@ -3,6 +3,7 @@ import { Input } from "nsh/base";
 import type { SearchHit } from "../data/types";
 import type { Store } from "../store";
 import { threadDisplayTitle } from "../data/threadTitle";
+import { taskDisplayTitle, threadTicket } from "../data/sidebar-tasks";
 import { importedAt } from "../data/t3";
 import type { Appearance } from "../appearance";
 import {
@@ -148,6 +149,8 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
       threads: s.threads().filter((thread) => !thread.relationshipHeader?.codexChild).map((thread) => ({
         id: thread.id,
         title: thread.title,
+        ticket: threadTicket(thread),
+        branch: thread.workspace?.branch ?? thread.location.branch,
         project: thread.location.project || "无项目",
         machine: s.machineLabel(thread.location.machineId),
         archived: !!thread.archived,
@@ -272,7 +275,8 @@ function PaletteHeader(props: { title: string; first: boolean }) {
 function PaletteRowView(props: { palette: CommandPalette; row: PaletteRow }) {
   const p = props.palette;
   const selected = () => p.selected() === props.row.key;
-  const label = () => props.row.kind === "thread" ? props.row.thread.title : props.row.command.label;
+  const ticket = () => props.row.kind === "thread" ? props.row.thread.ticket ?? null : null;
+  const label = () => props.row.kind === "thread" ? taskDisplayTitle(props.row.thread.title, ticket()) : props.row.command.label;
   const detail = () => props.row.kind === "thread"
     ? [props.row.thread.project, props.row.thread.machine, props.row.thread.archived && "已归档"].filter(Boolean).join(" · ")
     : undefined;
@@ -281,7 +285,7 @@ function PaletteRowView(props: { palette: CommandPalette; row: PaletteRow }) {
     <View
       role="button"
       testID={`palette:${props.row.key}`}
-      accessibilityLabel={[label(), detail(), shortcut()].filter(Boolean).join("，")}
+      accessibilityLabel={[ticket(), label(), detail(), shortcut()].filter(Boolean).join("，")}
       ref={(ref) => p.rowRef(props.row.key, ref)}
       accessibilityState={{ selected: selected() }}
       onMouseEnter={() => p.selected.set(props.row.key)}
@@ -290,7 +294,16 @@ function PaletteRowView(props: { palette: CommandPalette; row: PaletteRow }) {
       classList={{ "bg-fill-weak": selected() }}
     >
       <View class="min-w-0 flex-1 gap-0.5">
-        <Text class="truncate text-[13px] text-body">{label()}</Text>
+        <View class="min-w-0 flex-row items-center gap-1.5">
+          <If when={ticket()}>
+            {(key) => (
+              <View class="max-w-[92px] shrink-0 rounded bg-fill px-1 py-px">
+                <Text class="truncate font-mono text-[11px] font-medium text-subtitle">{key()}</Text>
+              </View>
+            )}
+          </If>
+          <Text class="min-w-0 flex-1 truncate text-[13px] text-body">{label()}</Text>
+        </View>
         <If when={detail()}>{(line) => <Text class="truncate text-xs text-description">{line()}</Text>}</If>
       </View>
       <If when={shortcut()}>{(keys) => <Text class="shrink-0 font-mono text-xs text-description">{keys()}</Text>}</If>
