@@ -1,7 +1,7 @@
 // Commands (§5.1) sealed to the recipient's device key and verified against the device list, and the client-only
 // check for approvals and answers (§5.3, §8.3, AGENTS.md rule 3).
 import { canonicalBytes, openSealedBox, sealBox } from "@bosun/crypto";
-import { ARTIFACT_CLIENT_OPS, b64u, CAPTURE_REF, CODEX_RESET_CREDIT_DETAILS, MACHINE_SETTINGS_NETWORK_OPS, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, PROJECT_REMOVE, fromB64u, isClientTaskCancellation, ProtocolError, PR_CHECKOUT, RUNTIME_BILLING_SET, SCRATCH_DIRECTORY_OPS, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, WORKSPACE_CLIENT_OPS, type CommandEnvelope } from "@bosun/protocol";
+import { FORK_CLIENT_OPS, ARTIFACT_CLIENT_OPS, b64u, CAPTURE_REF, CODEX_RESET_CREDIT_DETAILS, MACHINE_SETTINGS_NETWORK_OPS, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, PROJECT_REMOVE, fromB64u, isClientTaskCancellation, ProtocolError, PR_CHECKOUT, RUNTIME_BILLING_SET, SCRATCH_DIRECTORY_OPS, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, WORKSPACE_CLIENT_OPS, type CommandEnvelope } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceInfo, DeviceList } from "./device-list.ts";
 import { isDeviceId } from "./ids.ts";
@@ -32,7 +32,7 @@ export function buildCommand(input: { list: DeviceList; from: DeviceIdentity; to
 }
 
 /** Ops whose effect is a decision only the person may make: accepted from active clients only. */
-export const CLIENT_ONLY_OPS: ReadonlySet<string> = new Set([PR_CHECKOUT, CODEX_RESET_CREDIT_DETAILS, ...ARTIFACT_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...WORKSPACE_CLIENT_OPS, ...MCP_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...SCRATCH_DIRECTORY_OPS, ...MACHINE_SETTINGS_NETWORK_OPS, "machine_remove", THREAD_DELETE, CAPTURE_REF, "native_rule_revoke", "approve", "answer", "limit_resume", "secret_provide", "secret_decline", "secret_delete", "project_add", PROJECT_REMOVE, "machine_direct_set", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, "quota_refresh", "thread_settings", "thread_runtime_switch", "thread_continue_import", "task_reopen", "task_retry"]);
+export const CLIENT_ONLY_OPS: ReadonlySet<string> = new Set([PR_CHECKOUT, CODEX_RESET_CREDIT_DETAILS, ...ARTIFACT_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...WORKSPACE_CLIENT_OPS, ...MCP_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...SCRATCH_DIRECTORY_OPS, ...MACHINE_SETTINGS_NETWORK_OPS, "machine_remove", THREAD_DELETE, CAPTURE_REF, "native_rule_revoke", "approve", "answer", "limit_resume", "secret_provide", "secret_decline", "secret_delete", "project_add", PROJECT_REMOVE, "machine_direct_set", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, "quota_refresh", "thread_settings", "thread_runtime_switch", "thread_continue_import", "task_reopen", "task_retry", ...FORK_CLIENT_OPS]);
 
 export function parseMachineDirectSet(body: { op: string; [k: string]: unknown }): boolean {
   if (body.op !== "machine_direct_set" || Object.keys(body).length !== 3 || !("ckpt" in body) || typeof body.enabled !== "boolean") {

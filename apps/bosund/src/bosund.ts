@@ -3175,6 +3175,8 @@ export class Bosund {
               if (!await this.continueImport(body, persist, session)) return;
               if (store.ledger(sender.device, envelope.id)) return;
               result = IMPORT_CONTINUED;
+            } else if (body.op === "thread_fork") {
+              throw new CommandError("unsupported_op");
             } else {
               result = await this.apply(body, { id: envelope.id, from: sender.device, to: this.deviceId, authorization: envelope, persist,
                 reauthorize: () => this.authorizeCommand(opened) });
@@ -4769,7 +4771,7 @@ export class Bosund {
     return result;
   }
 
-  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+  private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     const switching = body.op === "thread_runtime_switch";
     const artifactOp = body.op === "artifact_reply" || body.op === "artifact_delete";
     if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError(switching ? "closed" : "not_found");

@@ -132,3 +132,7 @@ export {
   parseBlobReference, parseUserS3Config, s3ObjectDir, s3ObjectKey, validateS3EndpointUrl,
   type BlobStorageResolution, type S3EndpointErrorCode, type S3Provider, type UserS3StorageConfig,
 } from "./storage-s3.ts";
+export {
+  FORK_CLIENT_OPS, FORK_NOTICE_CODES, FORK_SEED_ATTEMPT, FORK_SEED_CHOICES, forkSeedSettledItem, forkSeedUncertainItem,
+  matchesForkNotice, parseForkedFrom, readForkedFrom, THREAD_FORKED_ITEM, type ForkedFrom, type ForkSeedChoice,
+} from "./fork.ts";

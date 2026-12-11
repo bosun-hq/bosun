@@ -6,7 +6,7 @@ import type { SettingSelection, SettingsPatch } from "./thread-settings.ts";
 import { isBlobId, isStorageId } from "@bosun/crypto";
 import {
   normalizePermissionMode, parseArtifactDeleteCommand, parseArtifactReplyCommand, parseLimitResume, parseSendNotAfter,
-  parseWorkspaceSelection, ProtocolError, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
+  parseWorkspaceSelection, ProtocolError, FORK_SEED_ATTEMPT, isProfileId, type ForkSeedChoice, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
   type WorkspaceSelection,
 } from "@bosun/protocol";
 import type { ApprovalChoice, ApprovalScope, AttachmentMeta, BosunMode, QuestionAnswer } from "./adapters/types.ts";
@@ -20,6 +20,8 @@ export type CommandBody =
   /** Client-signed creation on a registered project or in the writer's private scratch directory. */
   | ({ op: "thread_create"; thread: string; nonce: string; project: string | null; runtime: string; mode: BosunMode; profile?: string } & SettingSelection & WorkspaceSelection)
   | { op: "thread_continue_import"; thread: string; nonce: string; project: string; sourceThread: string; method: "native" | "context" }
+  | ThreadForkCommand
+  | { op: "thread_fork_seed_settle"; thread: string; item: string; attempt: string; choice: ForkSeedChoice }
   | ({ op: "thread_runtime_switch"; thread: string; expectedRuntimeEpoch: number; runtime: string; profile?: string } & Omit<SettingSelection, "effort"> & { effort?: string })
   | ({ op: "thread_settings"; thread: string; expectedRuntime?: string; expectedRuntimeEpoch?: number; profile?: string } & SettingsPatch)
   | {
@@ -39,6 +41,12 @@ export type CommandBody =
     profile?: string;
   }
   | { op: "answer"; thread: string; item: string; request: string; bind: string; answer: Record<string, QuestionAnswer>; origin: "user" };
+
+/** `thread_fork`: `method: "native"` parses and is refused at admission. */
+export type ThreadForkCommand = {
+  op: "thread_fork"; thread: string; nonce: string; sourceThread: string; item: string; expectedRuntimeEpoch: number;
+  method: "context" | "native"; mode: BosunMode; profile?: string;
+} & WorkspaceSelection;
 
 export class CommandError extends Error {
   constructor(readonly code: string, message = code) {
@@ -214,6 +222,26 @@ export function parseCommandBody(body: Record<string, unknown>): CommandBody {
           (method !== "native" && method !== "context")) throw new CommandError("invalid");
       return { op: "thread_continue_import", thread, nonce: nonce(body, "nonce"), project: id(body, "project"),
         sourceThread: id(body, "sourceThread"), method };
+    }
+    case "thread_fork": {
+      const { method, expectedRuntimeEpoch, profile } = body;
+      if (!hasOnly(body, ["op", "thread", "nonce", "sourceThread", "item", "expectedRuntimeEpoch", "method", "mode", "profile",
+        "workspace", "base", "ckpt"]) || (method !== "context" && method !== "native") || !isNonNegativeInteger(expectedRuntimeEpoch)) {
+        throw new CommandError("invalid");
+      }
+      if (profile !== undefined && !isProfileId(profile)) throw new CommandError("invalid");
+      let workspace: WorkspaceSelection;
+      try { workspace = parseWorkspaceSelection(body); }
+      catch (err) { throw new CommandError(err instanceof ProtocolError ? err.code : "invalid"); }
+      return { op: "thread_fork", thread, nonce: nonce(body, "nonce"), sourceThread: id(body, "sourceThread"), item: id(body, "item"),
+        expectedRuntimeEpoch, method, mode: mode(body, "mode"), ...(profile !== undefined && { profile }),
+        ...workspace };
+    }
+    case "thread_fork_seed_settle": {
+      const { attempt, choice } = body;
+      if (!hasOnly(body, ["op", "thread", "item", "attempt", "choice", "ckpt"]) || typeof attempt !== "string" ||
+          !FORK_SEED_ATTEMPT.test(attempt) || (choice !== "resend" && choice !== "without")) throw new CommandError("invalid");
+      return { op: "thread_fork_seed_settle", thread, item: id(body, "item"), attempt, choice };
     }
     case "thread_settings": {
       const { model, effort, fast } = body;

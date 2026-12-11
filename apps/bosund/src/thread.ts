@@ -1831,8 +1831,10 @@ export class ThreadRuntime {
   // ── commands ───────────────────────────────────────────────────────────────
 
   /** Apply one verified client command. Throws CommandError on rejection. */
-  async apply(cmd: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" }>, ctx: CommandContext): Promise<ApplyResult> {
+  async apply(cmd: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     switch (cmd.op) {
+      case "thread_fork_seed_settle":
+        throw new CommandError("unsupported_op");
       case "session_restart":
         return this.restartSession(ctx);
       case "thread_settings":
