@@ -22,6 +22,7 @@ export function DecisionFold(props: { pending: boolean; children: JSX.Element })
   let pending = props.pending;
   const opacity = createAnimatedValue(0);
   const fading = signal(false);
+  const active = () => !reduceMotion() && (props.pending || fading());
   effect(() => {
     const next = props.pending;
     if (pending && !next && !reduceMotion()) {
@@ -39,8 +40,8 @@ export function DecisionFold(props: { pending: boolean; children: JSX.Element })
   });
   return (
     <View ref={node => { panel = node ?? undefined; }} class="min-w-0 overflow-hidden">
-      <ShaderTransition value={props.pending} duration={reduceMotion() ? 0 : 140}
-        source={!reduceMotion() && (props.pending || fading()) ? decisionFade : undefined} uniforms={{ opacity }} fallback="none">
+      <ShaderTransition value={props.pending} duration={active() ? 140 : 0} fallback="none"
+        source={active() ? decisionFade : undefined} uniforms={active() ? { opacity } : undefined}>
         {props.children}
       </ShaderTransition>
     </View>
