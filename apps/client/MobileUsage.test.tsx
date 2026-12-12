@@ -224,3 +224,18 @@ test("dark mode draws every view", async () => {
   await app.setColorScheme("light");
   expect(app.shows("id:usage-pace-note")).toBe(true);
 });
+
+test("native readings on a dark phone follow the segment and enabled runtimes", async () => {
+  const app = await start({ variant: "native" });
+  await app.setColorScheme("dark");
+  await app.waitFor("text:Gemini Models");
+  expect(text(app)).toContain("会话（5 小时）");
+  expect(text(app)).toContain("剩余 26% · 1 小时 30 分钟后重置");
+  expect(text(app)).not.toContain("12.3K / 200K");
+  await app.press("id:usage-tab:1");
+  await app.waitFor("text:12.3K / 200K");
+  expect(text(app)).not.toContain("不可见");
+  expect(text(app)).not.toContain("Gemini Models");
+  await app.press("id:usage-tab:0");
+  expect(text(app)).not.toContain("12.3K / 200K");
+});

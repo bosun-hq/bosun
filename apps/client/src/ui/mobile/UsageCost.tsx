@@ -228,7 +228,7 @@ function Notes(props: { report: () => NonNullable<ReturnType<typeof usageHistory
 }
 
 /** 费用 or token (`metric`): the report of the machines in scope, or a plain 暂无数据. */
-export function UsageCost(props: { env: MobileEnv; metric: () => Metric }) {
+export function UsageCost(props: { env: MobileEnv; metric: () => Metric; hasReadings?: boolean }) {
   const { store } = props.env;
   const l = store.limits;
   const history = computed(() => {
@@ -237,11 +237,11 @@ export function UsageCost(props: { env: MobileEnv; metric: () => Metric }) {
     return usageHistory(store.machines(), { machineId: null, runtime: null, account: null }, l.source.now(), l.usageRange());
   });
   return (
-    <If when={history()} else={<Text testID="usage-history-unavailable" class="py-10 text-center text-[15px] text-description">暂无数据</Text>}>
+    <If when={history()} else={<Text testID="usage-history-unavailable" class="py-10 text-center text-[15px] text-description">{props.hasReadings ? "暂无历史数据" : "暂无数据"}</Text>}>
       {(report) => (
         <If when={report().usage.length > 0} else={
           <View class="gap-3.5">
-            <Text testID="usage-history-empty" class="py-10 text-center text-[15px] text-description">暂无数据</Text>
+            <Text testID="usage-history-empty" class="py-10 text-center text-[15px] text-description">{props.hasReadings ? "暂无历史数据" : "暂无数据"}</Text>
             <Notes report={report} />
           </View>
         }>

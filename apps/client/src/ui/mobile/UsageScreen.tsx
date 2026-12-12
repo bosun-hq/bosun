@@ -9,7 +9,7 @@ import { ChoiceSheet } from "./ChoiceSheet";
 import type { MobileEnv } from "./env";
 import { FilterPill, HeaderButton, LargeHeader } from "./kit";
 import { UsageCost, HitSegmented } from "./UsageCost";
-import { RuntimeUsageReadings } from "../usage/UsageView";
+import { runtimeReadingSections, RuntimeUsageReadings } from "../usage/RuntimeUsageReadings";
 import { UsageLimits } from "./UsageLimits";
 
 const tabs: readonly { id: UsageTab; title: string }[] = [
@@ -22,6 +22,7 @@ export function UsageScreen(props: { env: MobileEnv }) {
   const { store } = props.env;
   const limits = store.limits;
   limits.usageTab.set("limits");
+  const sections = runtimeReadingSections(store);
   const choosing = signal(false);
   const rangeLabel = computed(() => USAGE_RANGES.find((r) => r.id === limits.usageRange())?.label ?? "");
   const metric = (): Metric => (limits.usageTab() === "tokens" ? "tokens" : "cost");
@@ -39,8 +40,8 @@ export function UsageScreen(props: { env: MobileEnv }) {
         </View>
       </If>
       <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-5 pb-6 pt-2">
-        <RuntimeUsageReadings store={store} />
-        <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
+        <RuntimeUsageReadings sections={sections} quota={limits.usageTab() === "limits"} />
+        <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} hasReadings={sections().length > 0} />}>
           <UsageLimits env={props.env} />
         </If>
       </Scroll>

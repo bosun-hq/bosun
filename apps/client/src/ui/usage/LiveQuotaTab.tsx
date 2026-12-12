@@ -22,6 +22,14 @@ import { notices, pace } from "./quotaPace";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 
+export function QuotaTrack(props: { id: string; token: FishToken; percent: number }) {
+  return (
+    <View class="h-2 w-full overflow-hidden rounded-full bg-fill-weak">
+      <View ref={measured(`desk:live-quota-fill:${props.id}`)} class="h-2 rounded-full" style={{ backgroundColor: fishColor(props.token), width: `${props.percent}%` }} />
+    </View>
+  );
+}
+
 function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number }) {
   const limit = () => props.row.limit;
   const balance = () => {
@@ -48,9 +56,7 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
       </View>
       <If when={limit().remaining !== null}>
         <View ref={measured(`desk:live-quota-track:${props.row.window}`)} role="progressbar" accessibilityLabel={`${windowLabel(limit().window)} · ${balance()}`} class="relative h-2">
-          <View class="h-2 w-full overflow-hidden rounded-full bg-fill-weak">
-            <View ref={measured(`desk:live-quota-fill:${props.row.window}`)} class="h-2 rounded-full" style={{ backgroundColor: fishColor(props.token), width: `${fillPct()}%` }} />
-          </View>
+          <QuotaTrack id={props.row.window} token={props.token} percent={fillPct()} />
           <If when={paceRatio() !== null}>
             <View ref={measured(`desk:live-quota-pace:${props.row.window}`)} testID={`quota-pace:${limit().window}`} class="absolute h-4 w-0.5 rounded-[1px] bg-title"
               style={{ left: `${Math.round((paceRatio() ?? 0) * 100)}%`, marginLeft: (paceRatio() ?? 0) >= 0.98 ? -2 : 0, top: -4 }} />

@@ -48,7 +48,18 @@ class Source extends FakeDataSource {
   override async threads() { return []; }
   override async machines(): Promise<Machine[]> {
     return [
-      { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", runtimes: [], usage: miniUsage(this.extra) },
+      { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", runtimes: [{
+        id: "agy", version: null, login: "logged_in", accountCount: null, limits: [],
+        nativeUsage: [{ label: "Gemini Models · weekly 剩余", value: 26, unit: "%", at: Date.now(), resetAt: Date.now() + 2 * 86400000 },
+          { label: "今日输入", value: 72513, unit: "tokens", at: Date.now() }],
+        turnUsage: ["", "fixture-thread"].map(thread => ({
+          day: new Date().toISOString().slice(0, 10), at: Date.now(), thread, input: 1987, output: 10, cached: 20,
+        })),
+        contextUsage: { used: 12300, size: 200000, at: Date.now() },
+      }], machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
+        usageSources: [{ id: "example", host: "meter.example", runtime: "all",
+          values: { used: 5000, limit: 20000, balance: 11234, tokens: 4002 }, error: "最近刷新失败" }],
+      }, usage: miniUsage(this.extra) },
       { id: "peer", name: "Fixture Peer", online: true, lastSeen: "", runtimes: [], usage: peerUsage() },
     ];
   }
