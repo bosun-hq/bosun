@@ -106,7 +106,7 @@ test("markdown subtask links open a tab; closing and promoting use the active ta
 });
 
 test("right composer keeps drafts and routes Enter, command-Enter and Stop to the active subtask", async () => {
-  const app = await start();
+  const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, host: { params: { inventory: "1" } } });
   await app.waitFor("id:thread:t-berth");
   await app.type("id:composer-dock >> id:composer", "主线程草稿");
   await app.press("id:subtask-row:berth-st1");

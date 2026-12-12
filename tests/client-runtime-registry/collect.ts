@@ -448,12 +448,12 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
   out.settingsSections = each(Object.keys(settingsHosts), key => ({
     phone: settingsModel.runtimeSection(settingsHosts[key], NOW),
     desktop: draw(runtimesPage.RuntimesPage, { store: machineStore(settingsHosts[key]) }),
-    // The machine page draws the same rows as above; which ones, and in what order, is its own choice.
+    // Only the runtime settings page should offer runtime controls.
     machinePage: byTestID(draw(machinePage.MachinePage, { machine: settingsHosts[key] }), "settings-runtime:").map(row => row.testID),
     privacy: texts(draw(privacyPage.PrivacyPage, { store: privacyStore(settingsHosts[key]) })),
     phonePrivacy: texts(draw(phonePrivacy.PrivacyPage, { store: privacyStore(settingsHosts[key]), onBack: () => {} })),
     phoneMachine: byTestID(draw(machineScreen.MachineScreen, { id: "dev_a",
-      env: { store: machineStore(settingsHosts[key]), nav: { pop: () => {} }, now: () => NOW, bottomInset: () => 0 } }), "runtime"),
+      env: { store: machineStore(settingsHosts[key]), nav: { pop: () => {} }, now: () => NOW, bottomInset: () => 0 } }), "machine-runtimes"),
   }));
   const { RuntimeDetail } = await import("../../apps/client/src/ui/settings/RuntimeList");
   out.runtimeDetails = each(IDS.slice(0, -1), id => draw(RuntimeDetail, { runtime: runtime(id, { healthy: false,
@@ -461,7 +461,7 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
 
   // ---- status bar and dialogs ----------------------------------------------------------------------------------------
   out.statusBar = (() => {
-    const statusStore = statusBarStore(anyLabel.slice(0, 5).map(name => account(name)));
+    const statusStore = statusBarStore(anyLabel.slice(0, 5).map(name => account(name)), everything());
     return [1440, 1000, 800, 600].map(width => {
       const drawn = draw(statusBar.StatusBar, { store: statusStore, width });
       return { width, quota: byTestID(drawn, "status-quota"), titles: byTestID(drawn, "quota-block:").map(block => texts([block])[0]) };
@@ -492,8 +492,8 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
 
 const privacyStore = (host: Any) => ({ machines: () => [host], connection: () => "connected", previewCacheBytes: () => 0, previewCacheMaxBytes: 1, source: {} });
 const machineStore = (host: Any) => ({ machine: () => host, machines: () => [host], source: { commandActions: {} }, connection: () => "connected" });
-const statusBarStore = (accounts: Any[]) => ({
-  status: () => ({ accounts, running: [], waiting: [] }), machines: () => [], connection: () => "connected", source: {},
-  quotaRefresh: () => undefined, limits: { }, view: () => "thread",
+const statusBarStore = (accounts: Any[], host: Any) => ({
+  status: () => ({ accounts, running: [], waiting: [] }), machines: () => [host], connection: () => "connected", source: {},
+  quotaRefresh: () => ({ loading: false, nextRetryAt: null }), limits: { }, view: () => "thread",
   machineLabel: (id: string) => id,
 });

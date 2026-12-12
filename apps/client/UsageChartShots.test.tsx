@@ -41,10 +41,11 @@ for (const scheme of ["light", "dark"] as const) {
     await shot(app, `${scheme}-tokens-7d`);
     await app.press("id:usage-tab:cost");
     await app.waitFor("id:usage-cost");
-    await app.scroll("id:usage-scroll", 520);
+    await app.press("id:usage-detail:project");
+    await app.waitFor("id:usage-detail:project-note");
     await shot(app, `${scheme}-cost-empty-breakdowns`);
     // 90 天: ninety columns, the densest case.
-    await app.scroll("id:usage-scroll", -520);
+    await app.press("id:usage-detail:model");
     await app.press("id:usage-range:90d");
     await app.waitFor("id:usage-col:89");
     await app.hover("id:usage-col:70");

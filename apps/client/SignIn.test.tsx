@@ -33,8 +33,13 @@ test("only the runtime center states the credential policy for all machines", as
   expect(app.shows("id:settings-runtimes-statement")).toBe(false);
 });
 
-test("the phone's runtimes group carries the same sentence", async () => {
+test("the phone lists authenticated runtimes only and keeps the credential statement with the commands", async () => {
   const app = await phone();
+  expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
+  expect(app.shows("id:settings-runtime:mac-mini:dsh")).toBe(false);
+  expect(app.shows("id:machine-runtimes >> role:switch")).toBe(false);
+  await app.press("id:settings-runtime:mac-mini:claude");
+  await app.waitFor("id:runtime-detail:claude");
   expect(app.texts()).toContain(RUNTIME_CREDENTIAL_STATEMENT);
 });
 
@@ -56,17 +61,17 @@ test("Claude Code and Codex rows offer their commands with copy buttons and no i
   await expect(app.type("id:sign-in-where", "x")).rejects.toThrow();
 });
 
-test("the phone's sheet shows the same commands, with no input and no terminal", async () => {
+test("the phone's runtime detail offers copy for a visible runtime, with no input and no terminal", async () => {
   const app = await phone();
   expect(app.shows("id:sign-in:dsh")).toBe(false);
-  await app.press("id:settings-runtime:mac-mini:codex");
-  await app.waitFor("id:runtime-detail:codex");
-  await app.press("id:sign-in-copy:codex login");
-  expect(app.clipboard()).toBe("codex login");
+  await app.press("id:settings-runtime:mac-mini:claude");
+  await app.waitFor("id:runtime-detail:claude");
+  await app.press("id:sign-in-copy:/login");
+  expect(app.clipboard()).toBe("/login");
   expect(app.shows("id:sign-in-terminal")).toBe(false);
   await expect(app.type("id:sign-in-where", "x")).rejects.toThrow();
   await app.press("id:mobile-back");
-  await app.waitFor("id:runtime-detail:codex", { state: "gone" });
+  await app.waitFor("id:runtime-detail:claude", { state: "gone" });
 });
 
 test("no terminal is offered where the machine allows none", async () => {

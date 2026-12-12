@@ -42,7 +42,7 @@ export function UsageScreen(props: { env: MobileEnv }) {
   const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
   const providers = computed(() => {
     const hosts = store.machines().filter(m => !limits.usageMachine() || m.id === limits.usageMachine());
-    return [{ id: null, label: "所有提供方" }, ...[...new Set(hosts.flatMap(installedRuntimes))].map(id => ({ id, label: id }))];
+    return [{ id: null, label: "所有提供方" }, ...[...new Set(hosts.flatMap(installedRuntimes))].map(label => ({ id: label, label }))];
   });
   const options = { machine: machines, runtime: providers, range: () => USAGE_RANGES };
   const values = { machine: limits.usageMachine, runtime: limits.usageRuntime, range: limits.usageRange };

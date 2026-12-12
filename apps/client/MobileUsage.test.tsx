@@ -256,7 +256,7 @@ test("a quota at exactly 15% leads healthy windows, native counters and relay ba
   expect(body).toContain("18.4k token");
   expect(body).toContain("27%");
   expect(body).toContain("relay.example");
-  expect(body).toContain("42.80");
+  expect(body).toContain("$42.80");
 });
 
 test("environment and provider filters scope quotas, chart and ranking together", async () => {

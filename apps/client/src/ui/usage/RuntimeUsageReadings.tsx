@@ -1,7 +1,7 @@
 import { computed, Text, View } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import type { UsageSourceReport } from "@bosun/protocol";
-import { compact, rangeLength } from "../../data/usageModel";
+import { compact, rangeLength, sourceBalance } from "../../data/usageModel";
 import { runtimeNames } from "../../data/runtime-registry";
 import { windowLabel } from "../../data/limits";
 import { quotaUpdatedText } from "../../data/status";
@@ -14,8 +14,6 @@ import { QuotaTrack } from "./LiveQuotaTab";
 import { pace } from "./quotaPace";
 
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 6 });
-// Reports do not specify a currency. Keep the provider's own units and precision.
-const balanceText = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 type Line = { label: string; value: string; exact?: string; percent?: number; marker?: number | null; remaining?: boolean };
 type Block = { title: string; lines: Line[]; error?: string; headline?: string; unit?: string; caption?: string; updated?: string; exact?: string };
@@ -85,7 +83,7 @@ function sourceBlock(report: UsageSourceReport, quota: boolean, now: number): Bl
     if (reset !== undefined) lines.push({ label: "重置", value: resetText(reset < 1e12 ? reset * 1000 : reset, now) });
   } else if (count !== undefined) lines.push(tokenLine("token", count));
   const error = quota ? report.error : undefined;
-  const headline = quota && balance !== undefined ? balanceText.format(balance) : undefined;
+  const headline = quota && balance !== undefined ? sourceBalance(balance) : undefined;
   const updated = report.at != null ? quotaUpdatedText(report.at, now) : undefined;
   return lines.length || error || headline ? { title: report.host, lines, error, headline, unit: headline ? "余额" : undefined, updated } : null;
 }

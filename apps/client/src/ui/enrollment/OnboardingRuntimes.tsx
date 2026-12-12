@@ -10,7 +10,7 @@ import type { Store } from "../../store";
 import { Button, Dot, Icon, ink } from "../kit";
 import type { LocalService } from "../local-service/service";
 import { SignInSteps } from "../SignInSheet";
-import { openExternalLink } from "../web-url";
+import { openRuntimeDocs } from "../RuntimeUpdate";
 
 const experimental = (entry: ClientRuntime) => !!(entry.experimental || entry.profile);
 const listClass = "overflow-hidden rounded-2xl border border-hairline bg-surface shadow-xs";
@@ -217,7 +217,7 @@ function Scanning() {
   const slow = signal(false);
   const timer = setTimeout(() => slow.set(true), 2000);
   cleanup(() => clearTimeout(timer));
-  return <View testID="onboarding-scanning" accessibilityLabel="正在检测本机运行时" class="mt-6 gap-3">
+  return <View role="group" testID="onboarding-scanning" accessibilityLabel="正在检测本机运行时" class="mt-6 gap-3">
     <View class={listClass}>
       <Each of={[120, 96, 140]}>{(width, index) =>
         <View class="flex-row items-center gap-3 px-4 py-3.5 animate-pulse motion-reduce:animate-none"
@@ -272,7 +272,7 @@ function InstallHelp() {
         <View class="gap-2 border-t border-hairline py-2">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-title">{entry().label}</Text>
-            <If when={entry().updates?.docs}>{url => <Button compact label="安装说明" onPress={() => openExternalLink(url())} />}</If>
+            <If when={entry().updates?.docs}>{url => <Button compact label="安装说明" onPress={() => openRuntimeDocs(url())} />}</If>
           </View>
           <If when={installCommand(entry())} else={
             <If when={entry().updates?.updatedBy}><Text class="text-xs text-description">{entry().updates?.updatedBy}</Text></If>

@@ -382,6 +382,11 @@ const group = (int: string) => int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 /** 1388 → "1,388" */
 export const grouped = (n: number) => group(String(Math.round(n)));
 
+// The custom source's balance field uses the same dollar display in settings and on both usage surfaces.
+// Provider-native credits and price estimates have their own units and formatters.
+const balanceAmount = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+export const sourceBalance = (amount: number) => `$${balanceAmount.format(amount)}`;
+
 /** "12.9M", "840k", "512": the charts' axis units, so a figure reads the same in a tile, a list and an axis. */
 export const compact = (n: number): string => (Math.abs(n) < 999.5 ? String(Math.round(n)) : compactNumber(n));
 

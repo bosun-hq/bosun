@@ -81,21 +81,29 @@ export function Segments<T extends string>(props: {
     props.onChange(next.value);
     queueMicrotask(() => refs.get(next.value)?.focus());
   };
-  return <Scroll horizontal scrollbar={false} role={props.tabs ? "tablist" : "radiogroup"} testID={props.id} accessibilityLabel={props.label}
-    class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail} classList={{ "opacity-50": !!props.disabled }}>
-    <Each of={props.options} key={item => item.value}>{option => {
-      const on = () => option().value === props.value;
-      const disabled = () => !!props.disabled || !!option().disabled;
-      return <View role={props.tabs ? "tab" : "radio"} testID={`${props.id}:${option().value}`} accessibilityLabel={`${props.label}：${option().label}`}
-        ref={ref => { if (ref) refs.set(option().value, ref); else refs.delete(option().value); }}
-        focusable={on()} captureKeys={["left", "right", "home", "end"]} onKeyDown={event => move(event.key)}
-        accessibilityState={props.tabs ? {selected: on()} : {checked: on(), selected: on()}} disabled={disabled()}
-        onPress={() => { if (!disabled() && !on()) props.onChange(option().value); }}
-        style={segmentShadow(on())} class={`h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring ${segmentThumb(on())}`}>
-        <Text class={`text-[12.5px] ${segmentLabel(on())}`} classList={{ "opacity-40": !!option().disabled }}>{option().label}</Text>
-      </View>;
-    }}</Each>
-  </Scroll>;
+  const choices = () => <Each of={props.options} key={item => item.value}>{option => {
+    const on = () => option().value === props.value;
+    const disabled = () => !!props.disabled || !!option().disabled;
+    return <View role={props.tabs ? "tab" : "radio"} testID={`${props.id}:${option().value}`} accessibilityLabel={`${props.label}：${option().label}`}
+      ref={ref => { if (ref) refs.set(option().value, ref); else refs.delete(option().value); }}
+      focusable={on()} captureKeys={["left", "right", "home", "end"]} onKeyDown={event => move(event.key)}
+      accessibilityState={props.tabs ? {selected: on()} : {checked: on(), selected: on()}} disabled={disabled()}
+      onPress={() => { if (!disabled() && !on()) props.onChange(option().value); }}
+      style={segmentShadow(on())} class={`h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring ${segmentThumb(on())}`}>
+      <Text class={`text-[12.5px] ${segmentLabel(on())}`} classList={{ "opacity-40": !!option().disabled }}>{option().label}</Text>
+    </View>;
+  }}</Each>;
+  return <If when={props.tabs} else={
+    <Scroll horizontal scrollbar={false} role="radiogroup" testID={props.id} accessibilityLabel={props.label}
+      class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail} classList={{ "opacity-50": !!props.disabled }}>
+      {choices()}
+    </Scroll>
+  }>
+    <Scroll horizontal scrollbar={false} role="tablist" testID={props.id} accessibilityLabel={props.label}
+      class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail} classList={{ "opacity-50": !!props.disabled }}>
+      {choices()}
+    </Scroll>
+  </If>;
 }
 
 export function MachineTabs(props: {

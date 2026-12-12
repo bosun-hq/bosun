@@ -1,6 +1,7 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
 import { RuntimeDetail } from "../settings/RuntimeList";
+import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
 import { visibleRuntimes } from "../../models";
 import { compact } from "../../data/usageModel";
 import { windowLabel, pct } from "../../data/limits";
@@ -146,7 +147,10 @@ export function RuntimeScreen(props: { env: MobileEnv; id: string; runtime: Runt
     <NavHeader title={runtime() ? runtimeNames[props.runtime] : "运行时"} backLabel={machine()?.name ?? "机器"} onBack={props.env.nav.pop} />
     <Scroll class="min-h-0 flex-1" contentClass="p-4">
       <If when={runtime()} else={<Text class="text-description">此运行时暂不可用</Text>}>{rt =>
-        <RuntimeDetail machine={machine()!} runtime={rt()} store={props.env.store} now={props.env.now} usage={() => props.env.nav.push({kind: "runtime-usage", runtime: props.runtime})} />
+        <View class="gap-4">
+          <Text class="text-[13px] leading-[18px] text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text>
+          <RuntimeDetail machine={machine()!} runtime={rt()} store={props.env.store} now={props.env.now} usage={() => props.env.nav.push({kind: "runtime-usage", runtime: props.runtime})} />
+        </View>
       }</If>
     </Scroll>
   </View>;

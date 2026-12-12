@@ -180,7 +180,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </View>}
           </If>
         }>
-          <Scroll horizontal testID="model-runtimes" class="h-8 shrink-0 rounded-[8px] bg-fill-weak"
+          <Scroll horizontal role="radiogroup" testID="model-runtimes" class="h-8 shrink-0 rounded-[8px] bg-fill-weak"
             contentClass={segmentRail} accessibilityLabel="运行时">
             <Each of={catalogs()} key={c => c.runtime}>{c => {
               const active = () => catalog()?.runtime === c().runtime;
@@ -251,7 +251,7 @@ export function ModelPicker(props: ModelPickerProps) {
         <View class="shrink-0 flex-row items-center gap-2 border-t border-hairline px-3 py-2.5">
           <If when={selectedModel()?.efforts?.length}>
             <Text class="shrink-0 whitespace-nowrap text-xs text-body" tooltip="←→ 切换思考强度">思考强度</Text>
-            <Scroll horizontal class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
+            <Scroll horizontal role="radiogroup" class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
               <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => {
                 const active = () => value().effort === e().id;
                 return <View role="radio" testID={`model-effort:${e().id}`}

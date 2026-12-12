@@ -3,6 +3,7 @@ import type { UsageSourceReport } from "@bosun/protocol";
 import type { Machine } from "../../data/types";
 import { runtimeById, runtimeNames } from "../../data/runtime-registry";
 import { updateAgo } from "../../data/runtime-updates";
+import { sourceBalance } from "../../data/usageModel";
 import { usageChartStyles } from "../../data/usageChartStyle";
 import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
@@ -22,7 +23,7 @@ const reachable = (machine: Machine) => machine.online && !machine.presenceUnkno
 function reading(report: UsageSourceReport, now: number) {
   const parts = Object.entries(report.values).map(([name, value]) => {
     const display = name === "reset" ? new Date(value < 1e12 ? value * 1000 : value).toLocaleString()
-      : name === "balance" ? `$${value.toFixed(2)}` : compactNumber(value).replace("K", "k");
+      : name === "balance" ? sourceBalance(value) : compactNumber(value);
     return `${labels[name] ?? name} ${display}`;
   });
   if (report.at) parts.push(`${updateAgo(report.at, now)}刷新`);
@@ -126,7 +127,7 @@ function SourceRow(props: Context & { report: UsageSourceReport; now: number }) 
       <View class="flex-row flex-wrap items-center gap-2">
         <Text class="min-w-0 shrink truncate text-sm font-medium text-title">{props.report.host}</Text>
         <Text class="rounded-md bg-fill-weak px-1.5 py-0.5 text-[11.5px] text-description">
-          {props.report.runtime === "all" ? "所有运行时" : runtimeById(props.report.runtime)?.label ?? props.report.runtime}
+          {props.report.runtime === "all" ? "所有运行时" : runtimeById(props.report.runtime)?.label ?? "未知运行时"}
         </Text>
       </View>
       <Text class="text-[12.5px] tabular-nums leading-[18px] text-description">{reading(props.report, props.now)}</Text>

@@ -7,16 +7,16 @@ import type { ThreadId } from "./src/data/types";
 import { createStore } from "./src/store";
 import { pickerLabel, SWITCH_PENDING_REASON } from "./src/threadPicker";
 import { storePicker } from "./src/ui/mobile/threadPickerOf";
-import { FakeDataSource } from "./testing/fixtures/fake";
+import { ProjectModelSource } from "./testing/fixtures/projectModels";
 
 type Writer = { record: string; current: { runtime: "Codex"; model: string; effort?: string }; nextTurn?: { runtime: "Codex"; model: string; effort?: string } };
 
-class Source extends FakeDataSource {
+class Source extends ProjectModelSource {
   readonly switches: unknown[][] = [];
   switchThreadRuntime?: (thread: ThreadId, epoch: number, runtime: string, settings?: unknown) => Promise<void> = async (...args) => { this.switches.push(args); };
   /** The Codex thread's header as its writer reports it: the runtime epoch and the settings (what runs, what waits for the next turn). */
-  constructor(options: ConstructorParameters<typeof FakeDataSource>[0], header: { epoch?: number; writer?: Writer } = { epoch: 3 }) {
-    super(options);
+  constructor(options: ConstructorParameters<typeof ProjectModelSource>[0], header: { epoch?: number; writer?: Writer } = { epoch: 3 }) {
+    super(options, false);
     this.reportSummary("t-sync", { ...(header.epoch !== undefined && { runtimeEpoch: header.epoch }), ...(header.writer && { writerSettings: header.writer }) });
   }
 }

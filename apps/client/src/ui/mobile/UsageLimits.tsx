@@ -110,7 +110,6 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
   const color = () => runtimeColor(props.runtime);
   const quota = () => b().lines.find(line => line.remaining);
   const balance = () => b().unit === "余额";
-  const details = () => b().lines.filter((line, i) => line.remaining || i > 0 || !b().headline || balance());
   return (
     <View testID={props.id} class="gap-2 border-b border-hairline py-[13px]">
       <View class="flex-row items-center gap-1.5">
@@ -131,7 +130,7 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
         <Bar row={{ value: b().headline ?? line().value, low: lowReading(b()), remaining: (line().percent ?? 0) / 100, pace: line().marker ?? null }}
           color={color()} label={line().label} testID={`${props.id}:bar`} />
       }</If>
-      <Each of={details()}>{line =>
+      <Each of={b().lines}>{line =>
         <View class="gap-1.5">
           <View class="flex-row items-center justify-between gap-2">
             <If when={!line().remaining}><Text class="min-w-0 flex-1 text-xs text-subtitle">{line().label}</Text></If>

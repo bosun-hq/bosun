@@ -134,7 +134,7 @@ function Swimlanes(props: { data: Chart }) {
   const right = () => d.compact() ? 96 : 110;
   const gap = () => d.compact() ? 10 : 20;
   return (
-    <View ref={measured("row:usage-chart")} testID="usage-chart" accessibilityLabel={d.summary()}>
+    <View role="group" ref={measured("row:usage-chart")} testID="usage-chart" accessibilityLabel={d.summary()}>
       <If when={!d.phone()}>
         <View class="flex-row items-center pb-2" style={{ gap: gap() }}>
           <Text class={tick} style={{ width: left() }}>运行时</Text>
