@@ -5,7 +5,7 @@ import { machineReachable } from "../../data/machine-settings";
 import { profileOffer, runtimeRowBlock } from "../../data/native-profiles";
 import { RUNTIMES, runtimeById, type ClientRuntime, type RuntimeId } from "../../data/runtime-registry";
 import { signInCommands } from "../../data/sign-in-commands";
-import { visibleRuntimes } from "../../models";
+import { runnableRuntimes, runtimeAuthenticated } from "../../models";
 import type { Store } from "../../store";
 import { Button, CopyButton, Dot, Icon, ink, switchPosition } from "../kit";
 import type { LocalService } from "../local-service/service";
@@ -30,7 +30,8 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
     const state = service.state();
     return state.status !== "ready" && state.status !== "starting" && state.status !== "restarting" ? service.banner()?.text ?? "本地服务暂不可用，请重试。" : undefined;
   };
-  const scanning = computed(() => !localError() && (refreshing() || inventory() == null || service.state().status !== "ready"));
+  const scanning = computed(() => !localError() &&
+    (refreshing() || inventory() == null || machine()?.runtimeScanPending === true || service.state().status !== "ready"));
   const slow = signal(false);
   effect(() => {
     slow.set(false);
@@ -47,14 +48,14 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
     failed.set(null);
   };
   const enabled = (rt: RuntimeSummary) => choices()[key(rt.id)] ??
-    (!experimental(runtimeById(rt.id)!) && rt.login === "logged_in" && rt.healthy !== false &&
+    (!experimental(runtimeById(rt.id)!) && runtimeAuthenticated(rt) && rt.healthy !== false &&
       !machine()?.machineSettings?.runtimePreferences?.disabled.includes(rt.id));
   // Preview the selection using the same health, login and signed profile gates
   // as the workspace. A preference cannot override the daemon's operator policy.
   const projected = () => ({ name: machine()?.name ?? "这台机器", runtimes: rows(), taskProfileChildren: machine()?.taskProfileChildren });
-  const ready = computed(() => visibleRuntimes(projected()).filter(enabled).length);
+  const ready = computed(() => runnableRuntimes(projected()).filter(enabled).length);
   const blocked = (rt: RuntimeSummary) => {
-    if (rt.login !== "logged_in") return undefined;
+    if (!runtimeAuthenticated(rt)) return undefined;
     const offer = profileOffer(projected(), rt.id);
     return runtimeRowBlock(rt.id, rt, projected().name) ?? (offer && !offer.offered ? offer.reason :
       rt.healthy === false ? "健康检查未通过，请重新检测。" : undefined);
@@ -145,7 +146,7 @@ function RuntimeRow(props: { rt: RuntimeSummary; model: Setup; first: boolean })
   const name = () => entry().label;
   const checked = () => model.enabled(props.rt);
   const translate = switchPosition(checked, 16);
-  const loggedIn = () => props.rt.login === "logged_in";
+  const loggedIn = () => runtimeAuthenticated(props.rt);
   const hasCommand = () => signInCommands(props.rt.id).length > 0;
   const expanded = signal(false);
   const profile = () => entry().profile;
@@ -169,7 +170,7 @@ function RuntimeRow(props: { rt: RuntimeSummary; model: Setup; first: boolean })
         <View class="flex-row items-center gap-[5px]">
           <Dot color={loggedIn() ? "bg-success" : "bg-helper"} />
           <Text class="min-w-0 flex-1 text-[12.5px] leading-4 text-subtitle">
-            {loggedIn() ? "已登录" : props.rt.login === "unknown" ? "状态待确认" :
+            {props.rt.apiKeyAuth ? "API 密钥授权" : loggedIn() ? "已登录" : props.rt.login === "unknown" ? "状态待确认" :
               windowSize().width < 480 ? "未登录" : "未登录 · 登录后才显示在首页"}
           </Text>
         </View>

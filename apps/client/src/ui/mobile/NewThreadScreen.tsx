@@ -4,7 +4,6 @@
 // shows the first message as pending there, so after sending this page is replaced by the thread page.
 import { type InputRef, keyboardFrame, Picker, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
-import { handleComposerPaste } from "../../data/composer-paste";
 import { buildLocalCommands } from "../../data/composer-menu";
 import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL, type NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { runningWarning, sharedLabel } from "../../data/workspace-sharing";
@@ -259,7 +258,7 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     </View>
                   </If>
                   <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline placeholder="描述任务" value={session.state.draft()}
-                    pasteBehavior="report" onPaste={event => void handleComposerPaste(event, input, store, () => session.machine()?.id)}
+                    pasteBehavior="report" onPaste={event => void session.paste?.(event, input)}
                     onChange={({ value }) => menu.onChange(value)}
                     onSelectionChange={menu.onSelectionChange}
                     onCaretMove={menu.onCaretMove}

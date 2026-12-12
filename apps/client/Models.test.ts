@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
+import { readRuntimeSummaries } from "@bosun/identity";
 import type { Machine } from "./src/data/types";
-import { carriedChoice, choiceLabel, choiceParts, isValidChoice, installedRuntimes, previewMachine, runtimeCatalogs, validChoice } from "./src/models";
+import { carriedChoice, choiceLabel, choiceParts, isValidChoice, installedRuntimes, previewMachine, runtimeCatalogs, validChoice, visibleRuntimes } from "./src/models";
 import { modelCatalogs } from "./testing/modelCatalogs";
 
 test("catalog changes revalidate runtime, model, effort and fast output", () => {
@@ -76,6 +77,25 @@ test("runtime visibility requires login and excludes disabled, unhealthy or bloc
   expect(installedRuntimes(mach("a", true, null))).toEqual([]);
   expect(installedRuntimes(mach("a", true, undefined))).toEqual([]);
   expect(installedRuntimes(null)).toEqual([]);
+});
+
+test("only explicit healthy Codex API-key sign-in unlocks model selection without subscription usage", () => {
+  const row = { ...rt("codex", "unknown", true), apiKeyAuth: true };
+  const machine = mach("api", true, []);
+  machine.runtimes = readRuntimeSummaries([row]);
+  expect(installedRuntimes(machine)).toEqual(["Codex"]);
+  expect(validChoice(runtimeCatalogs(machine, ["Codex"]))).toEqual({ runtime: "Codex" });
+  expect(visibleRuntimes(machine)).toEqual([]);
+  expect(machine.runtimes?.[0]?.accountCount).toBeNull();
+  for (const change of [{ apiKeyAuth: false }, { apiKeyAuth: "true" }, { login: "logged_out" },
+    { login: undefined }, { healthy: false }, { id: "claude" }]) {
+    machine.runtimes = readRuntimeSummaries([{ ...row, ...change }]);
+    expect(installedRuntimes(machine)).toEqual([]);
+  }
+  machine.runtimes = readRuntimeSummaries([row]);
+  machine.machineSettings = { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
+    runtimePreferences: { revision: 5, disabled: ["codex"] } };
+  expect(installedRuntimes(machine)).toEqual([]);
 });
 
 test("before a project is chosen the composer previews a machine that can actually start a thread", () => {

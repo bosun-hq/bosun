@@ -56,6 +56,8 @@ export interface Inventory {
   directLan?: DirectLanInventory;
   name: string;
   at: number;
+  /** A machine's first scan can publish available CLIs before the installed list is complete. */
+  runtimeScanPending?: true;
   runtimes?: { id: string; version?: string; loggedIn?: boolean; [k: string]: unknown }[];
   projects?: { id: string; [k: string]: unknown }[];
   [k: string]: unknown;
@@ -169,6 +171,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   try { plain = xchacha20poly1305Open(key, fromB64u(env.nonce), ct, canonicalBytes(header)); } catch { throw new ProtocolError("decrypt_failed", "discovery record does not decrypt"); }
   const inventory = parseJson(plain, "inventory");
   if (!isObj(inventory) || typeof inventory.name !== "string" || typeof inventory.at !== "number") throw new ProtocolError("invalid", "inventory needs name and at");
+  if (author.role !== "machine" || inventory.runtimeScanPending !== true) delete inventory.runtimeScanPending;
   if (author.role !== "machine" || inventory.taskOrchestrationV1 !== true) delete inventory.taskOrchestrationV1;
   if (author.role !== "machine" || inventory.taskUserRetry !== true) delete inventory.taskUserRetry;
   if (author.role !== "machine" || inventory.pauseActions !== true) delete inventory.pauseActions;

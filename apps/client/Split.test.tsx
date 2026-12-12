@@ -105,6 +105,19 @@ test("markdown subtask links open a tab; closing and promoting use the active ta
   await app.waitFor("id:split-tab:berth-st1");
 });
 
+test("the right composer opens the shared runtime settings page", async () => {
+  const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, host: { params: { inventory: "1" } } });
+  await app.waitFor("id:subtask-row:berth-st1");
+  await app.press("id:subtask-row:berth-st1");
+  await app.waitFor("id:split-composer >> id:runtime");
+  await app.press("id:split-composer >> id:runtime");
+  await app.waitFor("id:model-manage");
+  await app.press("id:model-manage");
+  await app.waitFor("id:settings-runtimes-page");
+  expect(app.shows("id:settings-nav:runtimes")).toBe(true);
+  app.dispose();
+});
+
 test("right composer keeps drafts and routes Enter, command-Enter and Stop to the active subtask", async () => {
   const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, host: { params: { inventory: "1" } } });
   await app.waitFor("id:thread:t-berth");

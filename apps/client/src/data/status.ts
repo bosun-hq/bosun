@@ -380,7 +380,11 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
       const tokens = days.filter(row => row.day === latest).reduce((sum, row) => sum + row.input + row.output, 0);
       remember({ ...origin, at: Date.parse(latest), value: compactCount(tokens), period: latest.slice(5), description: "输入与输出" });
     }
-    const turn = rt.turnUsage?.[0];
+    // ReportedUsage.turns interleaves daily totals with a capped breakdown by thread.
+    // A thread can tie its day's timestamp and sort first. Only the empty thread covers the whole day.
+    const turns = rt.turnUsage ?? [];
+    const turn = turns.reduce<(typeof turns)[number] | undefined>((latest, row) =>
+      row.thread === "" && (!latest || row.day > latest.day) ? row : latest, undefined);
     if (turn) remember({ ...origin, at: turn.at, value: compactCount(turn.input + turn.output), period: turn.day.slice(5), description: "输入与输出" });
     const context = rt.contextUsage;
     if (context && context.size > 0) {
@@ -397,24 +401,32 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
       } else remember({ ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") });
     }
     for (const source of machine.machineSettings?.usageSources ?? []) {
-      if (!source.at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
-      const { used, limit, tokens, balance } = source.values;
-      const shared = { ...origin, at: source.at };
+      const { at } = source;
+      if (!at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
+      const { used, limit, tokens, balance, reset } = source.values;
+      // HTTP refresh failures retain the previous values. A future reset does not make an old observation fresh.
+      const resetAt = reset !== undefined && reset < 1e12 ? reset * 1000 : reset;
+      const stale = !!source.error || staleObservation(at, now) ||
+        (resetAt !== undefined && !runtimeLimitIsCurrent({ resetAt }, now));
       const target = source.runtime === "all" ? fallbacks : rows;
+      const report = (value: string, period: string, remaining?: number) => remember({
+        ...origin, at, stale, value, ...(remaining !== undefined && { remaining }),
+        ...(stale ? { description: period, period: "上次" } : { period }),
+      }, target);
       if (used !== undefined && limit !== undefined && limit > 0) {
         const remaining = clampShare(1 - used / limit);
-        remember({ ...shared, remaining, value: percent(remaining), period: "剩余" }, target);
-      } else if (tokens !== undefined) remember({ ...shared, value: compactCount(tokens), period: "Token" }, target);
-      else if (balance !== undefined) remember({ ...shared, value: sourceBalance(balance), period: "余额" }, target);
-      else if (used !== undefined) remember({ ...shared, value: compactCount(used), period: "已用" }, target);
+        report(percent(remaining), "剩余", remaining);
+      } else if (tokens !== undefined) report(compactCount(tokens), "Token");
+      else if (balance !== undefined) report(sourceBalance(balance), "余额");
+      else if (used !== undefined) report(compactCount(used), "已用");
     }
     // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
     if (!rows.has(runtime)) remember({ ...origin, at: 0, value: "—", period: "" });
   }
-  // A machine-wide source cannot displace a dedicated reading, even one from a later machine.
+  // Keep any current dedicated reading, even one from a later machine.
   for (const [runtime, fallback] of fallbacks) {
     const current = rows.get(runtime);
-    if (!current || (current.value === "—" && !current.limited)) rows.set(runtime, fallback);
+    if (!current || (current.value === "—" && !current.limited) || (current.stale && !fallback.stale)) rows.set(runtime, fallback);
   }
   return { accounts, rows: [...rows.values()].sort(compare) };
 }

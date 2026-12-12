@@ -3,7 +3,7 @@ import { cleanup, host, keymap, mount, Storage } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import { EnrollmentDesktop } from "../EnrollmentDesktop";
 import type { CommandActions } from "../src/commands/types";
-import type { Machine } from "../src/data/types";
+import type { DataEvent, Machine } from "../src/data/types";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "../src/enrollment/adapter";
 import type { LocalMachinePort, LocalMachineState } from "../src/enrollment/local-mode";
 import { rectsOf } from "../src/ui/measure";
@@ -27,6 +27,7 @@ mount(() => {
   };
   const list = (): RuntimeSummary[] | null => {
     if (!scanned && mode === "scanning") return null;
+    if (!scanned && mode === "partial") return [row("claude", "2.1.332")];
     if (!scanned && (mode === "empty" || mode === "empty-rescan-failed")) return [];
     const direct = [row("claude", "2.1.332"), row("codex", "0.174.0", !scanned && mode === "login" ? "logged_out" : "logged_in")];
     if (mode === "stable") return direct;
@@ -40,10 +41,27 @@ mount(() => {
     return [
       { id: "remote", name: "Remote server", online: true, lastSeen: "", runtimes: [row("kiro", "1.0.0")] },
       { id: local, name: "开发机 MacBook Pro", online: true, lastSeen: "", taskProfileChildren: true,
+        ...(!scanned && mode === "partial" && { runtimeScanPending: true as const }),
         machineSettings: { registeredProjects: 0, labelRevision: 0, daemonVersion: "0.1.4", runtimePreferences: { revision, disabled: [...disabled] } },
         ...(installed && { installedRuntimes: installed, runtimes: installed.filter(rt => !disabled.has(rt.id)) }) },
     ];
   };
+  if (mode === "partial") {
+    // Deliver the completed inventory through the live machines event, without a manual refresh.
+    const observers = new Set<(event: DataEvent) => void>();
+    const subscribe = source.subscribe.bind(source);
+    source.subscribe = listener => {
+      observers.add(listener);
+      const stop = subscribe(listener);
+      return () => { observers.delete(listener); stop(); };
+    };
+    cleanup(keymap.bind("alt+f", () => {
+      scanned = true;
+      void source.machines().then(machines => {
+        for (const observer of observers) observer({ type: "machines", machines });
+      });
+    }, { when: "always" }));
+  }
   const actions: CommandActions = {
     createThread: unused, promoteQueued: unused, retryQueued: unused, answer: unused,
     provideSecret: unused, declineSecret: unused, deleteSecret: unused,

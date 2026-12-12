@@ -5,7 +5,7 @@ import type { SettingSelection, SettingsPatch } from "./thread-settings.ts";
 // decrypted from a signature-verified envelope; anything malformed is rejected with `invalid`.
 import { isBlobId, isStorageId } from "@bosun/crypto";
 import {
-  normalizePermissionMode, parseArtifactDeleteCommand, parseArtifactReplyCommand, parseLimitResume, parseSendNotAfter,
+  MAX_COMMAND_TEXT_UNITS, normalizePermissionMode, parseArtifactDeleteCommand, parseArtifactReplyCommand, parseLimitResume, parseSendNotAfter,
   parseWorkspaceSelection, ProtocolError, FORK_SEED_ATTEMPT, isProfileId, type ForkSeedChoice, type ArtifactDeleteCommand, type ArtifactReplyCommand, type LimitResume,
   type WorkspaceAttachSelection, type WorkspaceSelection,
 } from "@bosun/protocol";
@@ -58,7 +58,6 @@ export class CommandError extends Error {
 }
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
-const MAX_TEXT = 256 * 1024;
 const DECISIONS: readonly string[] = ["approve_once", "approve_session", "decline", "cancel"];
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -74,7 +73,7 @@ function id(o: Record<string, unknown>, k: string): string {
 
 function text(o: Record<string, unknown>, k: string, allowEmpty = false): string {
   const v = o[k];
-  if (typeof v !== "string" || (!allowEmpty && v.length === 0) || v.length > MAX_TEXT) throw new CommandError("invalid", `${k} must be text`);
+  if (typeof v !== "string" || (!allowEmpty && v.length === 0) || v.length > MAX_COMMAND_TEXT_UNITS) throw new CommandError("invalid", `${k} must be text`);
   return v;
 }
 

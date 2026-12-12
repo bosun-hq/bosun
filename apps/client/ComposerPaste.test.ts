@@ -37,6 +37,19 @@ test("native text insertion through 400 KiB, then one UTF-8 attachment with the 
   expect((await item.picked?.text()) === text + "!").toBe(true);
 });
 
+test("ASCII exceeding the command character limit is attached even below the paste byte budget", async () => {
+  const thread = setup();
+  const boundary = "x".repeat(256 * 1024);
+  await thread.paste(boundary);
+  expect(thread.inserted() === boundary).toBe(true);
+  const over = "x".repeat(300 * 1024);
+  await thread.paste(over);
+  expect(thread.inserted() === boundary).toBe(true);
+  expect(thread.attachments.length).toBe(1);
+  expect(thread.attachments[0]?.pastedText).toBe(true);
+  expect(await thread.attachments[0]?.picked?.text() === over).toBe(true);
+});
+
 test("one new thread paste accepts images and local files without inserting their clipboard titles", async () => {
   const example = setup();
   await example.paste("image.png", [

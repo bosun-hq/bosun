@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES } from "../../data/sign-in-commands";
-import { visibleRuntimes } from "../../models";
+import { runnableRuntimes } from "../../models";
 import type { Store } from "../../store";
 import { RuntimeRows } from "./RuntimeList";
 import { MachineTabs } from "./parts";
@@ -21,7 +21,7 @@ export function RuntimesPage(props: { store: Store; machine: string; selectMachi
         <RuntimeRows machine={machine()} store={props.store} leave={props.leave} header={
           <View class="flex-row items-center gap-2">
             <Text class="text-[15px] font-medium text-title">已检测运行时</Text>
-            <Text class="text-xs tabular-nums text-description">{`${visibleRuntimes(machine()).length} 个已就绪`}</Text>
+            <Text class="text-xs tabular-nums text-description">{`${runnableRuntimes(machine()).length} 个已就绪`}</Text>
           </View>
         } />
         <View class="gap-3 border-t border-hairline pt-4">

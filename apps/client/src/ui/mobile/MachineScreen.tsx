@@ -2,7 +2,7 @@ import { Scroll, signal, Text, token, View } from "nsh";
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
 import { RuntimeDetail } from "../settings/RuntimeList";
 import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
-import { visibleRuntimes } from "../../models";
+import { runnableRuntimes } from "../../models";
 import { compact } from "../../data/usageModel";
 import { windowLabel, pct } from "../../data/limits";
 import { runtimeNames, EXPERIMENTAL_TAG } from "../../data/runtime-labels";
@@ -65,6 +65,7 @@ function PrivateNetworkGroup(props: { machine: () => Machine; store: Store }) {
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 
 function runtimeStatus(rt: RuntimeSummary, now: number) {
+  if (rt.apiKeyAuth) return "API 密钥授权";
   const window = rt.limits.find(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining != null));
   if (window) return `${windowLabel(window.window)} ${window.limited ? "已达上限" : `剩余 ${pct(window.remaining!)}`}`;
   const reading = rt.nativeUsage?.find(r => r.unit === "%" || r.unit === "tokens");
@@ -74,7 +75,7 @@ function runtimeStatus(rt: RuntimeSummary, now: number) {
 
 // Read-only inventory. Details keep version, privacy and update information reachable.
 function AvailableRuntimes(props: { env: MobileEnv; machine: Machine }) {
-  const rows = () => visibleRuntimes(props.machine);
+  const rows = () => runnableRuntimes(props.machine);
   return (
     <Block label="可用运行时" testID="machine-runtimes" footnote="运行时启停与用量来源请在该电脑的桌面端设置中管理。">
       <Each of={rows()} key={rt => rt.id}>{(rt, i) => {
@@ -142,7 +143,7 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
 
 export function RuntimeScreen(props: { env: MobileEnv; id: string; runtime: RuntimeId }) {
   const machine = () => props.env.store.machine(props.id);
-  const runtime = () => visibleRuntimes(machine()).find(rt => rt.id === props.runtime);
+  const runtime = () => runnableRuntimes(machine()).find(rt => rt.id === props.runtime);
   return <View class="min-h-0 flex-1">
     <NavHeader title={runtime() ? runtimeNames[props.runtime] : "运行时"} backLabel={machine()?.name ?? "机器"} onBack={props.env.nav.pop} />
     <Scroll class="min-h-0 flex-1" contentClass="p-4">

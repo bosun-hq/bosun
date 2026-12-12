@@ -1,4 +1,4 @@
-import { visibleRuntimes } from "../../../models";
+import { runnableRuntimes } from "../../../models";
 // What the iPhone settings pages show, as pure functions of facts the client really has (the verified account,
 // the machine directory, the runtime inventories, the preferences). A fact that is missing yields `undefined` or an
 // empty list and the page does not draw that piece: nothing here is made up.
@@ -24,7 +24,7 @@ export const machineIsOnline = (machine: Pick<Machine, "online" | "presenceUnkno
 
 /** The runtimes a machine reports as installed: "Claude Code、DSH". */
 export function installedRuntimes(machine: Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChildren">): string[] {
-  return reportedRuntimes(visibleRuntimes(machine)).map(runtime => runtime.label);
+  return reportedRuntimes(runnableRuntimes(machine)).map(runtime => runtime.label);
 }
 
 /** The second line of a machine row (Mobile-Settings): "在线 · Claude Code、DSH", "离线 2 小时". */

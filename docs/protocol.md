@@ -7360,6 +7360,15 @@ The parent machine picks the child thread with the **target as writer** (`thread
   amendment of this contract defines. A reader drops a `runtimes[]` entry whose id it does not know
   and keeps the rest. A client shows a thread whose runtime id it does
   not know by that id and offers no model, effort or mode change for it.
+- **`runtimeScanPending`.** A machine publishing early `runtimes` rows during
+  its first scan marks the inventory with literal `true`. Clients can offer
+  these CLIs immediately. First-run setup waits to save preferences until
+  the machine publishes the complete list and omits the flag.
+- **`runtimes[].apiKeyAuth`.** A healthy Codex row can carry literal
+  `true` when the native account probe explicitly reports API-key auth.
+  Its subscription login remains `unknown`. The hint makes the runtime
+  selectable without exposing a key, attributing a subscription or changing
+  billing policy. A missing or failed probe never supplies the hint.
 - **`runtimes[].profiles`.** An entry may carry `profiles`, the
   native-mediated execution profiles (§5.3) the writer executes for that
   runtime now: `["dsh_native_default"]` on the `dsh` row,

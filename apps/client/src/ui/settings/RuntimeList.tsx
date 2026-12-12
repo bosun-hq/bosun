@@ -1,6 +1,6 @@
 import { computed, effect, signal, Text, View, type JSX } from "nsh";
 import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
-import { visibleRuntimes } from "../../models";
+import { runnableRuntimes, runtimeAuthenticated } from "../../models";
 import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
 import { runtimeNames, windowLabels } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
@@ -18,13 +18,13 @@ import { Section, Toggle } from "./parts";
 type Context = { machine: Machine; store?: Store | undefined; leave?: (() => void) | undefined };
 export const installed = (machine: Machine) => machine.installedRuntimes ?? machine.runtimes ?? [];
 const disabled = (m: Machine, id: RuntimeId) => !!m.machineSettings?.runtimePreferences?.disabled.includes(id);
-const login = (rt: RuntimeSummary) => rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
+const login = (rt: RuntimeSummary) => rt.apiKeyAuth ? "API 密钥授权" : rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
 const accounts = (props: Context, rt: RuntimeSummary) => props.store?.limits?.accounts().filter(account =>
   account.runtime === runtimeNames[rt.id] && account.machines.includes(props.machine.id)) ?? [];
 const newer = (rt: RuntimeSummary, now: number) => rt.update && runtimeUpdateView(rt.update, rt.id, now).update.status === "newer";
 function rank(machine: Machine, runtime: RuntimeSummary) {
   if (disabled(machine, runtime.id)) return 2;
-  return runtime.login === "logged_in" ? 0 : 1;
+  return runtimeAuthenticated(runtime) ? 0 : 1;
 }
 
 function clock() {
@@ -40,7 +40,7 @@ export function RuntimeRow(props: Context & { runtime: RuntimeSummary; selected:
   const rt = () => props.runtime;
   const name = () => runtimeNames[rt().id];
   const off = () => disabled(props.machine, rt().id);
-  const ready = () => visibleRuntimes(props.machine).some(row => row.id === rt().id);
+  const ready = () => runnableRuntimes(props.machine).some(row => row.id === rt().id);
   const status = () => {
     if (off()) return "已停用";
     const known = accounts(props, rt());
@@ -79,7 +79,7 @@ export function RuntimeRow(props: Context & { runtime: RuntimeSummary; selected:
           </View>
         </View>
         <Text class="shrink-0 text-[13px] font-medium text-subtitle">
-          {props.selected ? "收起" : rt().login !== "logged_in" && signInCommands(rt().id).length ? "登录命令" : "详情"}
+          {props.selected ? "收起" : !runtimeAuthenticated(rt()) && signInCommands(rt().id).length ? "登录命令" : "详情"}
         </Text>
         <Icon name={props.selected ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
       </View>

@@ -110,6 +110,28 @@ test("onboarding shows a delayed scan hint without blocking the local workspace"
   expect(actions(app)).toBeUndefined();
 });
 
+test("a usable partial CLI list cannot finish setup until the completed inventory and its late toggles are saved", async () => {
+  const app = await start("partial");
+  await app.waitFor("text:开发机 MacBook Pro");
+  await app.waitFor("id:onboarding-scanning");
+  expect(app.shows("id:onboarding-empty")).toBe(false);
+  for (const id of ["onboarding-continue", "onboarding-step:2"]) {
+    await expect(app.press("id:" + id)).rejects.toThrow(/disabled/);
+    expect(app.storage()[key]).toBe("pending");
+    expect(actions(app)).toBeUndefined();
+  }
+  await app.keyboard.press("alt+f");
+  await app.waitFor("id:onboarding-ready");
+  expect(app.shows("id:onboarding-scanning")).toBe(false);
+  expect(app.shows("id:onboarding-runtime:agy")).toBe(true);
+  expect(app.storage()[key]).toBe("pending");
+  expect(actions(app)).toBeUndefined();
+  await app.press("id:onboarding-toggle:opencode");
+  await sync(app);
+  expect(actions(app)).toBe("opencode:true:4,agy:false:5,providers");
+  expect(app.storage()[key]).toBe("done");
+});
+
 test("only a confirmed empty inventory can permanently skip setup without saving preferences", async () => {
   for (const mode of ["empty", "failed", "retry"]) {
     const app = await start(mode);

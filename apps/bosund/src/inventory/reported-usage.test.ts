@@ -1,6 +1,8 @@
 import { readRuntimeSummaries } from "@bosun/identity";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { SqliteEventLog } from "../eventlog.ts";
+import { DaemonStore } from "../store.ts";
 import { ITEMS_SCHEMA } from "../submissions.ts";
 import { cliReadings, ReportedUsage } from "./reported-usage.ts";
 import type { RuntimeInventory } from "./types.ts";
@@ -74,9 +76,9 @@ test("concurrent health refreshes and restarts share one CLI admission", async (
 test("HTTP usage rejects remote HTTP and redirects and keeps its previous measurement after a bad response", async () => {
   let calls=0, redirect=false;
   const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){calls++;return redirect?Response.redirect("https://example.invalid/"):Response.json({balance:17});}});
-  const db=new Database(":memory:");
+  const store = new DaemonStore(new SqliteEventLog(":memory:"));
   try {
-    const source=new HttpUsage(db,"machine",600000);
+    const source=new HttpUsage(store,"machine",600000);
     const config={runtime:"all",url:server.url.href,fields:{balance:"balance"},header:"",key:""};
     await expect(source.add("bad",{...config,url:"http://example.invalid"})).rejects.toThrow();
     await source.add("good",config);
@@ -87,7 +89,7 @@ test("HTTP usage rejects remote HTTP and redirects and keeps its previous measur
     await source.refresh(601000,[]);
     expect(source.reports()[0]).toMatchObject({error:"HTTP 302",at:1000,values:{balance:17}});
     expect(calls).toBe(2);
-  } finally {server.stop(true);db.close();}
+  } finally {server.stop(true);store.close();}
 });
 
 test("Antigravity CLI windows preserve the reported group, percentage and reset", () => {
@@ -99,15 +101,15 @@ test("Antigravity CLI windows preserve the reported group, percentage and reset"
 });
 
 test("manual refresh and removal affect only the selected source in the current scope", async () => {
-  const db = new Database(":memory:");
+  const store = new DaemonStore(new SqliteEventLog(":memory:"));
   const calls: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     calls.push(new URL(request.url).pathname);
     return Response.json({ balance: calls.length });
   } });
   try {
-    const first = new HttpUsage(db, "first", 600000);
-    const second = new HttpUsage(db, "second", 600000);
+    const first = new HttpUsage(store, "first", 600000);
+    const second = new HttpUsage(store, "second", 600000);
     const config = { runtime: "codex", fields: { balance: "balance" }, header: "", key: "" };
     for (const source of [first, second]) {
       for (const id of ["a", "b"]) await source.add(id, { ...config, url: new URL(id, server.url).href });
@@ -118,13 +120,12 @@ test("manual refresh and removal affect only the selected source in the current 
     first.requestRefresh("b", []);
     await first.refresh(101, [], "b");
     expect(calls).toEqual(["/b"]);
-    const remove = await first.prepareRemoval("a");
-    db.transaction(remove)();
+    first.remove("a", () => {});
     expect(first.reports().map(r => r.id)).toEqual(["b"]);
     expect(second.reports().map(r => r.id)).toEqual(["a", "b"]);
     expect(() => first.requestRefresh("a", [])).toThrow();
   } finally {
     server.stop(true);
-    db.close();
+    store.close();
   }
 });

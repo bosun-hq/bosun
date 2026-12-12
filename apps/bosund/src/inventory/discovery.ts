@@ -91,6 +91,7 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
     const executable = profiles?.(runtime);
     return {
       id, version: runtimeVersion(runtime.version), login,
+      ...(id === CODEX.id && login === "unknown" && runtime.health.ok && runtime.apiKeyAuth && { apiKeyAuth: true as const }),
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
       ...(descriptor(id)?.privacy && { privacy: descriptor(id)!.privacy }),
@@ -637,9 +638,12 @@ export class InventoryPublisher {
       ...(directLan && { directLan }),
       ...(this.options.developmentPortPreviews && { developmentPortPreviews: this.options.developmentPortPreviews }),
       ...(Object.keys(permissionCaps).length > 0 && { permissionCaps }),
-      ...(mcpServers?.length && { mcpServers }), ...(policy.length && { policy }), ...(projects?.length && { projects }), ...(runtimes && {
-      runtimes: runtimes.map(({ version, ...runtime }) => ({ ...runtime, ...(version !== null && { version }) })),
-    }) };
+      ...(mcpServers?.length && { mcpServers }), ...(policy.length && { policy }), ...(projects?.length && { projects }),
+      ...(runtimes && {
+        // A local workspace can offer each CLI as soon as it is ready. Setup needs the complete list.
+        ...(!this.ready && { runtimeScanPending: true as const }),
+        runtimes: runtimes.map(({ version, ...runtime }) => ({ ...runtime, ...(version !== null && { version }) })),
+      }) };
   }
 
   private carriedQuota(key: CommittedKey, at: number): RuntimeQuotaSnapshot | undefined {
@@ -752,7 +756,7 @@ export class InventoryPublisher {
     // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
     const updates = this.options.runtimeUpdates?.();
     if (updates) attachRuntimeUpdates(body, updates, budget);
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.runtimeScanPending, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

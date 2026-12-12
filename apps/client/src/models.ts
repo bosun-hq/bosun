@@ -1,5 +1,6 @@
 // UI view models only. The pending discovery/switch contract must be adapted here;
 // these types are never serialized as commands or treated as a server capability.
+import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine, Runtime } from "./data/types";
 import { runtimeNames } from "./data/runtime-labels";
 import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
@@ -24,19 +25,29 @@ type Inventory = Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChil
 
 /** Only a verified inventory can make a runtime visible. Settings and onboarding
  * deliberately read the full installed inventory so people can fix these states. */
-export function visibleRuntimes(machine: Inventory | null | undefined) {
+export function runtimeAuthenticated(row: RuntimeSummary) {
+  return row.login === "logged_in" || (row.id === "codex" && row.login === "unknown" &&
+    row.healthy === true && row.apiKeyAuth === true);
+}
+
+export function runnableRuntimes(machine: Inventory | null | undefined) {
   if (!machine?.runtimes) return [];
   const host = { ...machine, name: machine.name ?? "" };
   const disabled = machine.machineSettings?.runtimePreferences?.disabled;
   // Signed summaries omit uninstalled entries. A richer local probe can also carry an explicit flag.
   return machine.runtimes.filter(row => Object.hasOwn(runtimeNames, row.id) &&
-    (!("installed" in row) || row.installed === true) && row.login === "logged_in" && row.healthy !== false &&
+    (!("installed" in row) || row.installed === true) && runtimeAuthenticated(row) && row.healthy !== false &&
     !disabled?.includes(row.id) && !runtimeRowBlock(row.id, row, host.name) &&
     profileOffer(host, row.id)?.offered !== false);
 }
 
+/** Account usage and quota need a verified subscription login. An API key alone is insufficient. */
+export function visibleRuntimes(machine: Inventory | null | undefined) {
+  return runnableRuntimes(machine).filter(row => row.login === "logged_in");
+}
+
 export function installedRuntimes(machine: Inventory | null | undefined): Runtime[] {
-  return visibleRuntimes(machine).map(row => runtimeNames[row.id]);
+  return runnableRuntimes(machine).map(row => runtimeNames[row.id]);
 }
 
 /**
@@ -74,7 +85,7 @@ const effortLabel = (id: string) => Object.hasOwn(effortLabels, id) ? effortLabe
 /** Live machines offer their verified catalog, or the runtime default when it is absent. */
 export function runtimeCatalogs(machine: Machine | null | undefined, available: Runtime[], discoveryPending = false): ModelCatalog[] {
   const loading = modelCatalogLoading(machine, discoveryPending);
-  return visibleRuntimes(machine).map(inventory => {
+  return runnableRuntimes(machine).map(inventory => {
     const runtime = runtimeNames[inventory.id];
     const reported = inventory.models;
     const catalog = {

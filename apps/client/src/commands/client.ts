@@ -1,4 +1,4 @@
-import { MACHINE_SETTINGS_NETWORK_OPS, parseMachineSettingsCommand, type MachineTaskPolicyPatch } from "@bosun/protocol";
+import { MACHINE_SETTINGS_NETWORK_OPS, MAX_COMMAND_TEXT_UNITS, parseMachineSettingsCommand, type MachineTaskPolicyPatch } from "@bosun/protocol";
 import { isChildProfile, isImplementedProfile, MAX_PROFILE_LIST, PROFILE_RUNTIMES, type ProfileId } from "@bosun/protocol";
 import {
   GITHUB_REQUEST_MS, isGitHubPreviewOp, matchesGitHubTarget, parseGitHubPreviewRequest,
@@ -75,7 +75,6 @@ type Pending = {
 
 const MAILBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ENVELOPE_BYTES = 1_048_576;
-const MAX_TEXT = 256 * 1024;
 const MESSAGE_WAIT_MS = 60_000;
 // The writer prunes command ids after seven days. Leave a margin for differences in clocks.
 const MESSAGE_RETRY_MS = 24 * 60 * 60 * 1000;
@@ -92,7 +91,7 @@ function commandId(): string {
 }
 
 function messageText(value: string, allowEmpty = false): string {
-  if ((!allowEmpty && value.length === 0) || value.length > MAX_TEXT) throw new ProtocolError("invalid", "Invalid message length");
+  if ((!allowEmpty && value.length === 0) || value.length > MAX_COMMAND_TEXT_UNITS) throw new ProtocolError("invalid", "Invalid message length");
   return value;
 }
 

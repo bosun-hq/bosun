@@ -61,6 +61,8 @@ export interface RuntimeInventory {
   path: string | null;
   version: string | null;
   login: "logged_in" | "logged_out" | "unknown";
+  /** The Codex app server explicitly reported API-key auth, not a subscription. */
+  apiKeyAuth?: true;
   /** Accounts this runtime can use on this machine (today at most one: the logged-in one). */
   accounts: AccountRef[];
   models?: RuntimeModel[];

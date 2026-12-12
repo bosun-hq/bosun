@@ -56,6 +56,8 @@ export type Machine = {
   presenceUnknown?: boolean;
   /** Private listener state from signed, sealed machine inventory. Omission means unsupported. */
   directLanEnabled?: boolean;
+  /** Early CLI rows are usable, but setup must wait for the complete installed list. */
+  runtimeScanPending?: true;
   installedRuntimes?: RuntimeSummary[];
   runtimes?: RuntimeSummary[] | null;
   usage?: UsageSummary;

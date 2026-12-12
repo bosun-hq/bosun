@@ -385,7 +385,7 @@ export class Bosund {
     this.profileMachine = profileMachine(opts.nativeProfiles);
     if (profilesEnforced()) this.fenceDisabledProfiles();
     this.settingsKeys = new Keyring(opts.identity.account);
-    this.httpUsage = new HttpUsage(opts.store.log.db, opts.identity.account + "/" + opts.identity.machine.device, INVENTORY_REFRESH_MS);
+    this.httpUsage = new HttpUsage(opts.store, opts.identity.account + "/" + opts.identity.machine.device, INVENTORY_REFRESH_MS);
     this.runtimePrefs = new RuntimePreferences(opts.store.log.db, opts.identity.account, opts.identity.machine.device);
     this.machineLabel = new MachineLabel(opts.store.log.db, opts.identity.account, opts.identity.machine.device);
     this.now = opts.limitClock?.now ?? opts.now ?? Date.now;
@@ -1087,7 +1087,9 @@ export class Bosund {
       await this.recoverWritableThreads();
       if (this.stopping) return;
     }
+    this.resumeUsageCleanup();
     this.maintenance = setInterval(() => {
+      this.resumeUsageCleanup();
       this.prunePrivateState();
       this.mailboxRetry.prune();
       this.mailboxRetry.ready();
@@ -1259,6 +1261,10 @@ export class Bosund {
     } catch {
       this.log("project retirement recovery deferred");
     }
+  }
+
+  private resumeUsageCleanup(): void {
+    void this.httpUsage.cleanupCredentials().catch(() => this.log("usage credential cleanup deferred"));
   }
 
   private refreshRuntimeInventory(): void {
@@ -3034,9 +3040,9 @@ export class Bosund {
         } else if (op === "machine_usage_source_add") {
           if (!this.inventory || sender.role !== "client" || (typeof operation.expiresAt !== "number" || !Number.isSafeInteger(operation.expiresAt))) throw new CommandError("invalid");
           checkMachineSettingsDeadline(operation.expiresAt, this.now());
-          await this.httpUsage.add(envelope.id, operation);
-          result = { outcome: "accepted", disposition: "applied" };
-          persist({ kind: "final", result });
+          const applied = { outcome: "accepted", disposition: "applied" } as const;
+          await this.httpUsage.add(envelope.id, operation, () => persist({ kind: "final", result: applied }));
+          result = applied;
           this.publishInventory();
           void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => this.publishInventory())
             .catch(() => this.log("usage source refresh failed"));
@@ -3044,23 +3050,24 @@ export class Bosund {
           const command = parseMachineSettingsCommand(operation, { profiles: this.subtasks.journal.profiles });
           if (!this.inventory || command.op === "machine_remove") throw new CommandError("unsupported_op");
           const applied = { outcome: "accepted", disposition: "applied" } as const;
-          if (command.op === "machine_usage_source_remove" || command.op === "machine_usage_source_refresh") {
+          if (command.op === "machine_usage_source_remove") {
+            if (sender.role !== "client") throw new CommandError("not_client");
+            checkMachineSettingsDeadline(command.expiresAt, this.now());
+            this.httpUsage.remove(command.sourceId, () => persist({ kind: "final", result: applied }));
+            result = applied;
+            this.resumeUsageCleanup();
+          } else if (command.op === "machine_usage_source_refresh") {
             if (sender.role !== "client") throw new CommandError("not_client");
             checkMachineSettingsDeadline(command.expiresAt, this.now());
             const disabled = this.runtimePrefs.snapshot().disabled;
-            const remove = command.op === "machine_usage_source_remove"
-              ? await this.httpUsage.prepareRemoval(command.sourceId) : undefined;
             result = store.atomic(() => {
-              if (remove) remove();
-              else this.httpUsage.requestRefresh(command.sourceId, disabled);
+              this.httpUsage.requestRefresh(command.sourceId, disabled);
               persist({ kind: "final", result: applied });
               return applied;
             });
             // Network I/O must not block later approvals or interrupts on the serial command chain.
-            if (command.op === "machine_usage_source_refresh") {
-              void this.httpUsage.refresh(this.now(), disabled, command.sourceId).then(() => this.publishInventory())
-                .catch(() => this.log("usage source refresh failed"));
-            }
+            void this.httpUsage.refresh(this.now(), disabled, command.sourceId).then(() => this.publishInventory())
+              .catch(() => this.log("usage source refresh failed"));
           } else result = store.atomic(() => {
             checkMachineSettingsDeadline(command.expiresAt, this.now());
             if (command.op === "machine_status_get") {

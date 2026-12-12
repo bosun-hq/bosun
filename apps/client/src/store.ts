@@ -897,7 +897,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     }
   });
   /** Requests the desktop/mobile shell to open a specific Settings section (e.g. "storage"). */
-  const requestedSettingsSection = signal<string | null>(null);
+  const requestedSettingsSection = directory?.requestedSettingsSection ?? signal<string | null>(null);
   /** A message sent while its attachments were still uploading: it goes once they are encrypted. */
   const waitingSend = signal<SendPlan | null>(null);
   /** Why a held message was not sent (it stays in the composer). */
@@ -5302,6 +5302,7 @@ type StoreDirectory = {
   composerShortcut: Partial<Record<"main" | "right", { modEnter: () => void; modShiftEnter: () => void }>>;
   composerDrafts?: ReturnType<typeof createComposerDrafts> | undefined;
   chatSettingsOpen: Signal<boolean>;
+  requestedSettingsSection: Signal<string | null>;
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
   workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;

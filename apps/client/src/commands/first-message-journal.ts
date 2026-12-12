@@ -1,5 +1,5 @@
 import { isBlobId, isStorageId, MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
-import { isImplementedProfile, normalizePermissionMode, PROFILE_RUNTIMES } from "@bosun/protocol";
+import { isImplementedProfile, MAX_COMMAND_TEXT_UNITS, normalizePermissionMode, PROFILE_RUNTIMES } from "@bosun/protocol";
 import { isAccountId, isDeviceId, MODEL_EFFORTS, threadIdOf } from "@bosun/identity";
 import { fromB64u, ProtocolError, resultCommandId, userMessageItemId, type CommandEnvelope } from "@bosun/protocol";
 import type { ChatSettingsBridge } from "../data/chatSettings";
@@ -26,7 +26,6 @@ export type FirstMessageEntry = FirstMessageInput & Readonly<{ since: number }> 
 const COMMAND_ID = /^cmd_[A-Za-z0-9_-]{32}$/;
 const WIRE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const NONCE = /^[A-Za-z0-9_-]{22}$/;
-const MAX_TEXT = 256 * 1024;
 const MAX_ENTRIES = 32;
 const MAILBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const writes = new WeakMap<ChatSettingsBridge, Promise<unknown>>();
@@ -76,11 +75,11 @@ function parseInput(value: unknown, account: string): FirstMessageInput {
   const permissionMode = mode === "auto" ? mode : normalizePermissionMode(mode);
   if (!isDeviceId(machineId) || !isThreadNonce(nonce) || thread !== threadIdOf({ account, writer: machineId, nonce }) ||
       typeof runtime !== "string" || !WIRE_ID.test(runtime) ||
-      (model !== undefined && (typeof model !== "string" || !model.length || model.length > MAX_TEXT)) ||
+      (model !== undefined && (typeof model !== "string" || !model.length || model.length > MAX_COMMAND_TEXT_UNITS)) ||
       (effort !== undefined && !MODEL_EFFORTS.some(value => value === effort)) ||
       (fast !== undefined && typeof fast !== "boolean") ||
       permissionMode === undefined ||
-      typeof text !== "string" || (!parsedAttachments?.length && !text.length) || text.length > MAX_TEXT ||
+      typeof text !== "string" || (!parsedAttachments?.length && !text.length) || text.length > MAX_COMMAND_TEXT_UNITS ||
       typeof createId !== "string" || !COMMAND_ID.test(createId) ||
       typeof sendId !== "string" || !COMMAND_ID.test(sendId) || createId === sendId ||
       (profile !== undefined && (!isImplementedProfile(profile) || PROFILE_RUNTIMES[profile] !== runtime))) throw invalid();

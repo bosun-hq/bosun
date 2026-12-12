@@ -1,4 +1,6 @@
 import { attachmentExport } from "bosun/attachment-export";
+import { MAX_COMMAND_TEXT_UNITS } from "@bosun/protocol";
+import { cleanup, effect, signal } from "nsh";
 import type { Store } from "../store";
 import { localUrl } from "./attachments";
 import { MAX_ATTACHMENTS, pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "./attachment-storage";
@@ -51,50 +53,97 @@ async function localEntry(uri: string): Promise<PickedFileEntry> {
 }
 
 let lastStamp = 0;
+type Input = { insertText(text: string): void };
+type PasteRead = { current(): boolean; draft: string; begin(): () => void };
+
+/** Cover the gap between the paste event and registration of the upload.
+ * A read belongs to this composer instance and destination, even if a user
+ * switches to another project on the same machine and then comes back. */
+export function createComposerPaste(store: PasteStore, options: {
+  draft: () => string; machine?: () => string | undefined; identity: () => string | null;
+}) {
+  const reads = signal(0);
+  const destination = () => JSON.stringify([options.identity(), options.machine?.()]);
+  let key = destination();
+  let generation = 0;
+  let disposed = false;
+  effect(() => {
+    const next = destination();
+    if (next !== key) {
+      key = next;
+      generation++;
+      reads.set(0);
+    }
+  });
+  cleanup(() => { disposed = true; });
+  const paste = (event: Payload, input: Input | undefined) => {
+    const owner = generation;
+    const origin = destination();
+    const current = () => !disposed && owner === generation && origin === destination();
+    return handleComposerPaste(event, input, store, options.machine, {
+      current, draft: options.draft(),
+      begin() {
+        reads.update(n => n + 1);
+        return () => { if (current()) reads.update(n => n - 1); };
+      },
+    });
+  };
+  return { pending: () => reads() > 0, paste };
+}
 
 /** Pair with pasteBehavior="report". insertText preserves the native selection,
  * input history and IME. File URLs can also carry the Finder filename as text. */
 export async function handleComposerPaste(
-  event: Payload, input: { insertText(text: string): void } | undefined, store: PasteStore,
-  newThreadMachine?: () => string | undefined,
+  event: Payload, input: Input | undefined, store: PasteStore,
+  newThreadMachine?: () => string | undefined, read?: PasteRead,
 ) {
   const { files, text } = event;
   const uris = unmatchedUris(files, event.uris);
   const plain = !files.length && !uris.length;
-  if (plain && new TextEncoder().encode(text).byteLength <= PASTE_TEXT_LIMIT) {
-    if (text) input?.insertText(text);
+  if (plain && !text) return;
+  if (plain && text.length + (read?.draft.length ?? 0) <= MAX_COMMAND_TEXT_UNITS &&
+      new TextEncoder().encode(text).byteLength <= PASTE_TEXT_LIMIT) {
+    input?.insertText(text);
     return;
   }
 
   const target = newThreadMachine ?? store.selectedId;
   const id = target();
+  const current = () => id === target() && (read?.current() ?? true);
   const items = newThreadMachine ? store.newThreadAttachments : store.attachments;
   const count = plain ? 1 : files.length + uris.length;
   const full = () => items().length + count > MAX_ATTACHMENTS;
   const warn = (message: string) => store.storageWarning.set({ message });
   const limit = () => warn(`单条消息最多添加 ${MAX_ATTACHMENTS} 个附件`);
   if (full()) return limit();
+  let finish = read?.begin();
   try {
-    if (!(await store.checkAttachmentStorage()).available || id !== target()) return;
+    if (!(await store.checkAttachmentStorage()).available || !current()) return;
     const entries = plain ? [textFile(text, new Date())] : pastedFileEntries(files);
     for (const uri of uris) {
-      if (id !== target()) return;
+      if (!current()) return;
       entries.push(await localEntry(uri));
     }
+    if (!current()) return;
     lastStamp = Math.max(Date.now(), lastStamp + 1);
     const pending = await pendingFromPickedFiles(entries, lastStamp);
-    if (target() !== id || full()) {
+    if (!current() || full()) {
       for (const item of pending) {
         const url = localUrl(item.local);
         if (url) URL.revokeObjectURL(url);
       }
-      if (target() === id) limit();
+      if (current()) limit();
       return;
     }
     if (plain && pending[0]?.picked) pending[0].pastedText = true;
-    if (newThreadMachine) await store.addNewThreadAttachments(pending, id ?? undefined);
-    else await store.addAttachments(pending);
+    // Both methods register rows synchronously before awaiting the network.
+    const upload = newThreadMachine ? store.addNewThreadAttachments(pending, id ?? undefined) : store.addAttachments(pending);
+    finish?.();
+    finish = undefined;
+    await upload;
   } catch {
-    if (target() === id) warn("无法添加粘贴的附件，请重试");
+    if (current()) warn("无法添加粘贴的附件，请重试");
+  } finally {
+    finish?.();
   }
 }

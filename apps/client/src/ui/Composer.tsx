@@ -4,7 +4,7 @@
 import { CarryOnChip } from "./PausedActions";
 import { batch, cleanup, computed, effect, type InputRef, keymap, Picker, platform, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
-import { handleComposerPaste } from "../data/composer-paste";
+import { createComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
@@ -173,6 +173,7 @@ export function Composer(props: {
   const s = props.store;
   // The draft lives in the store, per thread: switching threads saves and restores it.
   const draft = s.draft;
+  const { paste, pending: readingPaste } = createComposerPaste(s, { draft, identity: s.selectedId });
   const settings = () => s.preferences.state().value;
   const commandEnter = () => platform.desktop && settings().device.sendShortcut === "command_enter";
   const queuesByDefault = () => settings().account.duringRun === "queue";
@@ -208,7 +209,7 @@ export function Composer(props: {
   const take = (queue: boolean) => {
     const text = draft().trim();
     // Quotes or attachments alone make a message too; a failed upload holds the message back.
-    if ((!text && !s.quotes().length && s.attachments().length === 0) || !s.canSend() || s.waitingSend()) return null;
+    if ((!text && !s.quotes().length && s.attachments().length === 0) || readingPaste() || !s.canSend() || s.waitingSend()) return null;
     // The thread's run state is still loading: sending now could pick the wrong mode. The draft stays.
     if (s.refuseUnsettled()) return null;
     if (s.uploadsOpen()) {
@@ -466,7 +467,7 @@ export function Composer(props: {
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
-            pasteBehavior="report" onPaste={event => void handleComposerPaste(event, input, s)}
+            pasteBehavior="report" onPaste={event => void paste(event, input)}
             onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); composition(false); }}
@@ -519,7 +520,7 @@ export function Composer(props: {
           <ActionSlot
             mode={() => s.working() && !hasContent() ? "stop" : s.limits.gated() ? "queue"
               : !s.working() ? "send" : queuesByDefault() ? "queue" : "steer"}
-            ready={() => hasContent() && s.canSend()}
+            ready={() => hasContent() && !readingPaste() && s.canSend()}
             gated={() => s.limits.gated()}
             onSend={primary}
             onStop={() => void s.interrupt()}

@@ -3,13 +3,14 @@ import { cleanup, computed, effect, Image, type InputRef, Picker as FilePicker, 
 import paperclip from "../../assets/icons/paperclip.svg";
 import { Dialog, Input, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
-import { handleComposerPaste } from "../data/composer-paste";
+import { createComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles } from "../data/attachment-storage";
 import { buildLocalCommands, composerPlaceholder } from "../data/composer-menu";
 import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL } from "../data/new-thread-workspace";
 import type { Project } from "../data/projects";
 import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-sharing";
 import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
+import { newThreadDestination, newThreadUploadKey } from "./newThreadUpload";
 import { AttachPicker, BaseControl } from "./AttachWorkspace";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
@@ -154,16 +155,26 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
   /** The runtime and model a thread would start with; null when no runtime here can start one. Nothing is made up. */
   const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
+  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
+  const destination = () => newThreadDestination(p.choice(), ws);
+  const { paste, pending: readingPaste } = createComposerPaste(s, {
+    draft: state.draft, machine: () => machine()?.id, identity: destination,
+  });
+  const uploadKey = () => newThreadUploadKey({
+    machine: machine(), destination: destination(), selected: selection(), mode: startMode(),
+    attachments: s.newThreadAttachments(),
+  });
   const queuedSend = createFirstMessageQueue();
-  const waitingUploadSend = signal<{ text: string } | null>(null);
+  const waitingUploadSend = signal<{ text: string; key: string } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const hasTodoPayload = () => !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
-  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+  const ready = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
-  const canSaveTodo = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+  const canSaveTodo = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
-  const canSubmitOrQueue = () => ready() || (localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
+  const canSubmitOrQueue = () => ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
   const savingTodo = signal(false);
   const todoError = signal<string | null>(null);
 
@@ -279,13 +290,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
 
   // Auto-send once all pending new-thread attachments finish encrypting & uploading.
-  // Clear the hold if uploads fail, attachments are emptied, or the user edits the draft.
+  // A change cancels the original submission, even if the target later returns.
   effect(() => {
     const held = waitingUploadSend();
-    const currentDraft = state.draft().trim();
-    const currentAttachments = s.newThreadAttachments();
     if (!held) return;
-    if (s.failedNewThreadUploads() > 0 || currentAttachments.length === 0 || currentDraft !== held.text) {
+    if (readingPaste() || uploadsBlocked() || state.draft().trim() !== held.text || held.key !== uploadKey()) {
       waitingUploadSend.set(null);
       return;
     }
@@ -299,7 +308,13 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   effect(() => {
     const pending = queuedSend.pending();
     if (!pending) return;
-    if (s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && !s.newThreadUploadsOpen() && !uploadsBlocked()) {
+    // Startup may fill in a missing inventory for a text-only submission.
+    // Adding files requires an explicit send with the new payload.
+    if (readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
+      queuedSend.clear();
+      return;
+    }
+    if (ready()) {
       const taken = untracked(() => queuedSend.take());
       if (taken) void dispatchMessage(taken.text);
     }
@@ -310,20 +325,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const attached = s.newThreadAttachments();
     if ((!text && attached.length === 0) || uploadsBlocked()) return;
     menu.setComposing(false);
-    if (ready()) {
-      if (s.newThreadUploadsOpen()) {
-        waitingUploadSend.set({ text });
-        return;
-      }
+    if (!canSubmitOrQueue()) return;
+    if (attached.length && (s.newThreadUploadsOpen() || !ready())) {
+      waitingUploadSend.set({ text, key: uploadKey() });
+    } else if (ready()) {
       await dispatchMessage(text, attached);
-      return;
-    }
-    if (localStarting() && !timedOut()) {
+    } else {
       queuedSend.enqueue(text);
     }
   };
-  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
-  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
   const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
   const locationLabel = () => {
     const c = p.choice();
@@ -388,7 +398,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
             <View ref={measured("desk:newthread-input")} class="px-4 pb-1.5 pt-3.5">
               <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
                 placeholder={placeholder()} value={state.draft()}
-                pasteBehavior="report" onPaste={event => void handleComposerPaste(event, input, s, () => machine()?.id)}
+                pasteBehavior="report" onPaste={event => void paste(event, input)}
                 submitBehavior={enterSends() ? "submit" : "newline"}
                 onChange={({ value }) => menu.onChange(value)}
                 onSelectionChange={menu.onSelectionChange}

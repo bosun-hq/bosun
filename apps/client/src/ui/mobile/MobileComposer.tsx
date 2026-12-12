@@ -8,8 +8,8 @@ import { registerQuestionFocus } from "../cards/questionFocus";
 import { CarryOnChip } from "../PausedActions";
 import { computed, effect, type InputRef, keyboardFrame, keymap, Picker, safeArea, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
-import { handleComposerPaste } from "../../data/composer-paste";
-import { visibleRuntimes } from "../../models";
+import { createComposerPaste } from "../../data/composer-paste";
+import { runnableRuntimes } from "../../models";
 import { buildLocalCommands, canMentionThreadFiles, type LocalCommandId } from "../../data/composer-menu";
 import type { Attachment, ReferenceLink } from "../../data/types";
 import type { Store } from "../../store";
@@ -115,6 +115,7 @@ export function QueuedRows(props: { store: Store; readOnly?: boolean }) {
 export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?: () => void }) {
   const { store: s, nav } = props.env;
   const draft = s.draft;
+  const { paste, pending: readingPaste } = createComposerPaste(s, { draft, identity: s.selectedId });
   let input: InputRef | undefined;
   registerQuestionFocus(s, () => input?.focus(), () => nav.covers(props.thread));
   let barRef: ViewRef | undefined;
@@ -135,7 +136,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   const expanded = () => focused();
 
   const hasContent = () => draft().trim() !== "" || s.quotes().length > 0 || s.attachments().length > 0;
-  const action = () => trailing({ working: s.working(), hasContent: hasContent(), canSend: s.canSend() });
+  const action = () => trailing({ working: s.working(), hasContent: hasContent(), canSend: !readingPaste() && s.canSend() });
   const sendDisabled = () => { const a = action(); return a.kind === "send" && a.disabled; };
   const placeholder = () => placeholderOf({ working: s.working(), limit: limitPlaceholder(s) });
   const choices = () => sendChoices({ working: s.working(), gated: s.limits.gated(), hasContent: hasContent() });
@@ -146,7 +147,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
    * they are done and the draft stays until it goes). */
   const take = (queue: boolean) => {
     const text = draft().trim();
-    if ((!text && !s.quotes().length && s.attachments().length === 0) || !s.canSend() || s.waitingSend()) return null;
+    if ((!text && !s.quotes().length && s.attachments().length === 0) || readingPaste() || !s.canSend() || s.waitingSend()) return null;
     // The thread's run state is still loading: sending now could pick the wrong mode. The draft stays.
     if (s.refuseUnsettled()) return null;
     if (s.uploadsOpen()) {
@@ -203,7 +204,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
     const id = s.summary()?.location.machineId;
     return id ? s.machine(id) : null;
   };
-  const noRuntime = () => !!machine() && !picker()?.loading && !visibleRuntimes(machine()).length;
+  const noRuntime = () => !!machine() && !picker()?.loading && !runnableRuntimes(machine()).length;
   const openModel = () => {
     if (noRuntime()) nav.push({ kind: "machine", id: machine()!.id });
     else if (picker()?.interactive) nav.present({ kind: "thread-model" });
@@ -422,7 +423,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
               onBlur={() => { focused.set(false); composing.set(false); menu.onBlur(); }}
               onCompositionChange={({ composing: marked }) => { composing.set(marked); menu.setComposing(marked); }}
               pasteBehavior="report"
-              onPaste={event => void handleComposerPaste(event, input, s)}
+              onPaste={event => void paste(event, input)}
               onContentSizeChange={({ size }) => {
                 if (draft() === "") line.set(Math.max(24, size.height));
                 height.set(Math.min(maxField(), Math.max(line(), size.height)));
