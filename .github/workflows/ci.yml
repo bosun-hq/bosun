@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main, fix/nsh-rust-lock]
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
