@@ -29,11 +29,26 @@ test("the first press of a thread after searching opens its page", async () => {
   await app.waitFor("id:thread-title");
 });
 
-async function projectPicker() {
+async function newThread() {
   const app = await open("./testing/MobileNewThreadApp.tsx", phone);
   await app.waitFor("id:new-thread");
   await app.press("id:new-thread");
   await app.waitFor("id:new-thread-project");
+  return app;
+}
+
+test("the first press of the project name opens the picker and preserves the draft", async () => {
+  const app = await newThread();
+  await app.type("id:new-thread-input", "草稿");
+  await app.press("id:new-thread-project");
+  await app.waitFor("id:project-sheet");
+  await app.press("id:project-sheet-close");
+  await app.waitFor("id:project-sheet", { state: "gone" });
+  expect(app.value("id:new-thread-input")).toBe("草稿");
+});
+
+async function projectPicker() {
+  const app = await newThread();
   await app.press("id:new-thread-project");
   await app.waitFor("id:project-query");
   return app;

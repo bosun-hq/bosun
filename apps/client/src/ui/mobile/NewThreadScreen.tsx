@@ -132,7 +132,7 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
           const bottom = () => keyboardFrame().height > 0 ? keyboardFrame().height + 12 : Math.max(env.bottomInset(), 12);
           return (
             <>
-              <Scroll testID="new-thread-body" class="min-h-0 flex-1" contentClass="grow items-center justify-center px-6 py-4">
+              <Scroll testID="new-thread-body" keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="grow items-center justify-center px-6 py-4">
                 <If when={project()} else={
                   <View class="w-full items-center gap-3">
                     <Text role="header" class="text-center text-[28px] font-semibold leading-9 text-title">想做什么？</Text>
