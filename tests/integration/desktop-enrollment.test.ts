@@ -14,9 +14,11 @@ import { main as bosunCli } from "../../apps/bosund/src/cli";
 import { bosunPaths } from "../../apps/bosund/src/config";
 import { SqliteEventLog } from "../../apps/bosund/src/eventlog";
 import { loadMachineKey, MachineIdentity, pairedRelay, pinAccount, pinnedAccount } from "../../apps/bosund/src/identity";
+import type { RuntimeInventory } from "../../apps/bosund/src/inventory/types";
 import { connectLocalPairing, localPairDirectory, startLocalPairing } from "../../apps/bosund/src/local-pair";
 import { LocalAccountAttachment } from "../../apps/bosund/src/local-account-upgrade";
 import { LOCAL_RELAY_URL, LocalRelayBroker, localRelayRpc } from "../../apps/bosund/src/local-relay";
+import { RuntimePreferences } from "../../apps/bosund/src/machine-settings";
 import { FileProjectRegistry, projectsPath, StaticProjectRegistry } from "../../apps/bosund/src/projects/index";
 import { DaemonStore } from "../../apps/bosund/src/store";
 import { LiveSession } from "../../apps/client/src/data/live-session";
@@ -864,9 +866,17 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
   const localStore = new DaemonStore(new SqliteEventLog(paths.stateDb));
   const project = { id: "prj_local", name: "Local fixture", path: home };
   const projects = new StaticProjectRegistry([project]);
+  const runtimes: RuntimeInventory[] = (["codex", "dsh", "agy", "opencode"] as const).map(id => ({
+    id, name: id, installed: true, path: null, version: null, login: "logged_in", accounts: [],
+    health: { ok: true, checkedAt: Date.now(), failure: null },
+  }));
   const makeCore = (home: string, store: DaemonStore, identity: MachineIdentity,
     relay: NonNullable<ConstructorParameters<typeof Bosund>[0]["relay"]>) => new Bosund({
       home, store, identity, relay, projects, openAdapter: (_thread, config) => FakeRuntimeAdapter.open(config), log() {},
+      discovery: { name: "Local fixture", inventory: {
+        refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [],
+        quotaSink: () => () => {}, accountFor: () => "unknown",
+      } },
     });
   let starts = 0;
   let failNextStart = false;
@@ -924,6 +934,14 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
     localCore = makeLocalCore();
     await localCore.start();
     await until(async () => (await firstLocal.source.machines()).some(row => row.id === machine.device && row.online));
+    // Onboarding sends signed choices to the local machine before there is a signed-in identity.
+    const localSettings = new RuntimePreferences(localStore.log.db, localAccount, machine.device);
+    for (const [revision, id] of ["codex", "dsh", "agy", "opencode"].entries()) {
+      await firstLocal.source.commandActions!.setRuntimeEnabled!(machine.device, id, id === "codex", revision);
+    }
+    expect(localSettings.snapshot()).toEqual({ revision: 4, disabled: ["agy", "dsh", "opencode"] });
+    new RuntimePreferences(localStore.log.db, "other-account", machine.device).set("codex", false, 0);
+    new RuntimePreferences(localStore.log.db, localAccount, "other-device").set("codex", false, 0);
     const thread = await firstLocal.source.commandActions!.createThread({ machineId: machine.device, projectId: project.id, runtime: "codex" });
     await until(() => firstLocal.localThreadIds?.().includes(thread) === true);
 
@@ -957,12 +975,36 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
       account: verified.accountLabel, seq: head.seq, hash: b64u(head.hash),
     } })).toMatchObject({ t: "error", code: "unauthorized" });
 
+    // A failed preference write must not leave a paired slot, even after the first insert.
+    const slot = bosunPaths(join(home, "signed-in", verified.accountLabel));
+    const destination = (await loadMachineKey(slot)).device;
+    const unpaired = new SqliteEventLog(slot.stateDb);
+    try {
+      const prefs = new RuntimePreferences(unpaired.db, verified.accountLabel, destination);
+      expect(prefs.snapshot()).toEqual({ revision: 0, disabled: [] });
+      unpaired.db.run(`CREATE TRIGGER fail_seed BEFORE INSERT ON bosun_runtime_preferences
+        WHEN NEW.runtime = 'dsh' BEGIN SELECT RAISE(ABORT, 'fixture seed failure'); END`);
+      await expect(firstLocal.attachSignedInAccount!(target, signal())).rejects.toMatchObject({ code: "local_unavailable" });
+      expect(pairedRelay(unpaired.db)).toBeNull();
+      expect(pinnedAccount(unpaired.db)).toBeNull();
+      expect(unpaired.db.query("SELECT 1 FROM device_list LIMIT 1").get()).toBeNull();
+      expect(prefs.snapshot()).toEqual({ revision: 0, disabled: [] });
+      expect(starts).toBe(0);
+      unpaired.db.run("DROP TRIGGER fail_seed");
+    } finally { unpaired.close(); }
+
     await firstLocal.attachSignedInAccount!(target, signal());
     expect(startupCalls).toBe(startsBeforeAttach);
     const online = () => verified.source.machines();
-    await until(async () => (await online()).some(row => row.online));
+    await until(async () => (await online()).some(row => row.online && row.machineSettings?.runtimePreferences));
     const remote = (await online()).find(row => row.online)!;
     expect(remote.id).not.toBe(machine.device);
+    expect(remote.id).toBe(destination);
+    expect(remote.machineSettings?.runtimePreferences).toEqual({ revision: 3, disabled: ["agy", "dsh", "opencode"] });
+    expect(remote.runtimes?.map(row => row.id)).toEqual(["codex"]);
+    await verified.source.commandActions!.setRuntimeEnabled!(remote.id, "dsh", true, 3);
+    await until(async () => (await online()).some(row => row.machineSettings?.runtimePreferences?.revision === 4));
+    expect(localSettings.snapshot().disabled).toContain("dsh");
     await attachment.close();
     await until(async () => (await online()).some(row => row.id === remote.id && !row.online));
     attachment = makeAttachment();
@@ -981,8 +1023,11 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
 
     expect((await firstLocal.localMachine.disable()).status).toBe("disabled");
     await until(async () => (await online()).some(row => row.id === remote.id && !row.online));
+    const lastInventory = (await online()).find(row => row.id === remote.id)!.inventorySeq!;
     expect((await firstLocal.localMachine.enable()).status).toBe("ready");
-    await until(async () => (await online()).some(row => row.id === remote.id && row.online));
+    await until(async () => (await online()).some(row => row.id === remote.id && row.online && (row.inventorySeq ?? 0) > lastInventory));
+    const resumed = (await online()).find(row => row.id === remote.id)!;
+    expect(resumed.machineSettings?.runtimePreferences).toEqual({ revision: 4, disabled: ["agy", "opencode"] });
     await until(() => firstLocal.source.connection() === "connected");
     await firstLocal.source.sendMessage(thread, "local-only after re-enable");
     await until(async () => (await firstLocal.source.timeline(thread, 30)).filter(row => row.item.kind === "assistant" && !row.item.streaming).length === 2);
@@ -998,9 +1043,18 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
     const nextAccount = account = await switchSignIn.completeAutomatically(signal());
     switchSignIn.close();
     expect(nextAccount.accountLabel).not.toBe(verified.accountLabel);
+    // Even on first attachment, preserve an account's own preferences, including explicit enables.
+    const otherSlot = bosunPaths(join(home, "signed-in", nextAccount.accountLabel));
+    const otherDevice = (await loadMachineKey(otherSlot)).device;
+    const otherStore = new SqliteEventLog(otherSlot.stateDb);
+    try {
+      new RuntimePreferences(otherStore.db, nextAccount.accountLabel, otherDevice).set("agy", true, 0);
+    } finally { otherStore.close(); }
     const stopsBeforeSwitch = stoppedAccounts.length;
     await firstLocal.attachSignedInAccount!(nextAccount.localAttachment!, signal());
-    await until(async () => (await nextAccount.source.machines()).some(row => row.online));
+    await until(async () => (await nextAccount.source.machines()).some(row => row.online && row.machineSettings?.runtimePreferences));
+    const other = (await nextAccount.source.machines()).find(row => row.id === otherDevice)!;
+    expect(other.machineSettings?.runtimePreferences).toEqual({ revision: 1, disabled: [] });
     expect(starts).toBe(4);
     expect(stoppedAccounts.slice(stopsBeforeSwitch)).toEqual([verified.accountLabel]);
 

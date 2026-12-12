@@ -167,7 +167,7 @@ export function claimPairInvitation(db: Database, id: string): boolean {
   }
 }
 
-export function persistMachinePair(db: Database, result: PairResult): void {
+export function persistMachinePair(db: Database, result: PairResult, initialize?: () => undefined): void {
   // Pairing is infrequent. Use a fully synced transaction for the trust anchor.
   db.run("PRAGMA synchronous = FULL");
   try {
@@ -187,6 +187,8 @@ export function persistMachinePair(db: Database, result: PairResult): void {
       const write = db.query("INSERT INTO identity_state (k, v) VALUES (?, ?)");
       write.run("pair_checkpoint", JSON.stringify(result.ckpt));
       write.run("pair_relay", result.relay);
+      // First-pair settings must commit with the trust anchor or be retried with it.
+      initialize?.();
     }).immediate();
   } finally {
     db.run("PRAGMA synchronous = NORMAL");

@@ -933,7 +933,8 @@ export class LocalRelayBroker {
         if (conn.preparedAccount?.account !== account || conn.preparedAccount.relay !== relay) return report("unauthorized");
         const checkpoint = parseCheckpoint(msg.checkpoint);
         if (checkpoint.account !== account) return report("wrong_account");
-        request = { ...binding, action, checkpoint };
+        // Bind the source to the local relay and its machine, never to fields supplied by the client.
+        request = { ...binding, action, checkpoint, local: { account: localAccount, device: this.opts.daemon.device } };
       } else {
         request = { ...binding, action };
       }
