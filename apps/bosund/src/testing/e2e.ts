@@ -309,8 +309,9 @@ const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 export interface FixtureIdentities { account: AccountKeys; client: DeviceIdentity; machine: DeviceIdentity; peer: DeviceIdentity }
 
-export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame, secondClient, loopback, identities, hostname, onListen }: {
+export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame, secondClient, loopback = true, identities, hostname, onListen }: {
   secondClient?: boolean;
+  /** Match the clients' IPv4 loopback address so a wildcard listener cannot share their port. */
   loopback?: boolean;
   deletionFixture?: true; observeFrame?: RelayOptions["observeFrame"];
   /** Fixed identities, so that a daemon on another machine can derive the same account and device keys. */
