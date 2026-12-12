@@ -85,3 +85,14 @@ test("applies only committed edits and preserves other fields through overlappin
   expect(state.busy.device).toBe(false);
   expect(await repository.readDevice()).toMatchObject({ richInput: false, announceReplies: false, sendShortcut: "command_enter" });
 });
+
+test("usage chart style is validated and shared by accounts on the same device", async () => {
+  const bridge = settingBridge();
+  const device = sqliteChatSettings(bridge);
+  expect((await device.readDevice()).usageChartStyle).toBe("swimlanes");
+  expect(readChatSettings({ usageChartStyle: "invalid" }, null).device.usageChartStyle).toBe("swimlanes");
+  for (const usageChartStyle of ["stacked", "cumulative_matrix", "swimlanes"] as const) {
+    await device.writeDevice({ ...await device.readDevice(), usageChartStyle });
+    expect((await sqliteChatSettings(bridge, "a").readDevice()).usageChartStyle).toBe(usageChartStyle);
+  }
+});

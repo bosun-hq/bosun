@@ -3,7 +3,7 @@
 // possible. Pure and nsh-free: the desktop's `Composer` / `ModelPicker`, the phone's composer and the phone's one model sheet (new
 // thread and open thread) all read this, so the rules exist once. The choice rules themselves stay in `models.ts`.
 import type { Machine, Runtime } from "./data/types";
-import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, withProfileOffers, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
+import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, installedRuntimes, isValidChoice, modelCatalogLoading, runtimeCatalogs, withDefaultEffort, type ModelCatalog, type ModelChoice, type ModelOption } from "./models";
 import { switchProfile, type SwitchProfile } from "./data/native-profiles";
 import { runtimeTitle } from "./data/runtime-labels";
 import { runtimeShort } from "./data/runtime-registry";
@@ -24,7 +24,7 @@ export const SWITCH_BUSY_REASON = "这一轮结束后才能换 agent。";
 export const SWITCH_PENDING_REASON = "换 agent 还在生效，稍后再换。";
 
 export type ThreadPickerInput = {
-  machine: Pick<Machine, "name" | "online" | "presenceUnknown" | "runtimes" | "inventorySeq"> | null | undefined;
+  machine: Pick<Machine, "name" | "online" | "presenceUnknown" | "runtimes" | "inventorySeq" | "machineSettings" | "taskProfileChildren"> | null | undefined;
   discoveryPending?: boolean;
   /** The runtime and model the thread's location reports: the fallback while its settings are not known. */
   location: { runtime: Runtime; model?: string };
@@ -82,14 +82,12 @@ export function threadPicker(input: ThreadPickerInput): ThreadPicker {
   const offline = !!machine && !machine.online && !machine.presenceUnknown;
   const reason = input.canChange && offline ? offlineReason(machineName) : null;
   const interactive = input.canChange && !reason;
-  // Switching needs a second runtime the machine can run; the thread's own runtime always stays listed.
+  // Only offer a switch to another usable runtime.
   const others = machine ? installedRuntimes(machine).filter((runtime) => runtime !== input.location.runtime) : [];
   const possible = runtimeSwitchGate.enabled && interactive && others.length > 0;
   const runtimeSwitch = possible && !!input.canSwitchRuntime;
   const switchReason = !possible || runtimeSwitch ? null : input.switchPending ? SWITCH_PENDING_REASON : input.switchBusy ? SWITCH_BUSY_REASON : null;
-  // Another runtime that runs only under a profile is offered only where the writer advertises that profile; the thread's own stays.
-  const catalogs = withProfileOffers(runtimeCatalogs(machine, runtimeSwitch ? [input.location.runtime, ...others] : [input.location.runtime], input.discoveryPending),
-    machine, input.location.runtime);
+  const catalogs = runtimeCatalogs(machine, runtimeSwitch ? [input.location.runtime, ...others] : [input.location.runtime], input.discoveryPending);
   const value = input.settings.value ?? { runtime: input.location.runtime, model: input.location.model };
   // Thread settings describe the writer's actual selection, even if the catalog has changed.
   const threadChoice = (choice: ModelChoice) => choice.effort !== undefined ? choice : withDefaultEffort(catalogs, choice, true);

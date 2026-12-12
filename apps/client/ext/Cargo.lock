@@ -189,11 +189,13 @@ version = "0.1.0"
 dependencies = [
  "bosun-credentials",
  "cc",
+ "libc",
  "nsh-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "tempfile",
+ "url",
  "zeroize",
 ]
 

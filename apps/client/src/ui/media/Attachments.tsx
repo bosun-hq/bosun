@@ -111,6 +111,11 @@ export function AttachmentListTray(props: {
 }) {
   return (
     <View testID={props.testID ?? "composer-attachments"} class="flex-row flex-wrap gap-2 px-3 pt-2.5">
+      <If when={props.items().find(item => item.pastedText)}>
+        {(item) => <Text testID="pasted-text-notice" class="w-full text-xs tabular-nums text-description">
+          {`已将 ${Math.ceil(item().bytes / 1024)} KB 粘贴文本转为文件附件`}
+        </Text>}
+      </If>
       <Each of={props.items()} key={(a) => a.id}>
         {(a) => <AttachmentChip a={a} sending={props.sending} onRetry={props.onRetry} onRemove={props.onRemove} />}
       </Each>

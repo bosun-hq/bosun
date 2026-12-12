@@ -15,12 +15,27 @@ fn native(registry: &mut Registry) {
     registry.module::<AttachmentExport>();
 }
 
-/// Local save dialog for verified attachment bytes.
+mod paste;
+use paste::PastedFile;
+
+/// Native clipboard import and local export for composer attachments.
 #[module]
 pub struct AttachmentExport;
 
 #[module(name = "attachmentExport")]
 impl AttachmentExport {
+    /// Read only a local file still on the system clipboard. A copied path in plain text never grants access.
+    pub fn read_pasted_file(uri: String) -> Result<Later<PastedFile>, String> {
+        Ok(Later::new(async move {
+            let path = paste::clipboard_path(&uri, &clipboard_files().await)
+                .ok_or_else(|| "Clipboard file unavailable".to_owned())?;
+            blocking(move || paste::read(&path))
+                .await
+                .map_err(|_| "Could not read pasted file".to_owned())?
+                .map_err(|_| "Could not read pasted file".to_owned())
+        }))
+    }
+
     /// Print a recovery code through the native macOS print dialog.
     /// Cancellation (or a print operation that fails) resolves to false.
     pub fn print_recovery_code(code: String) -> Result<Later<bool>, String> {

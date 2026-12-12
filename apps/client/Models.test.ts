@@ -28,14 +28,14 @@ test("a missing machine or inventory never offers a model or effort from another
   const runtimes = ["Claude Code", "Codex"] as const;
   for (const machine of [null, mach("unknown", true, undefined), mach("unverified", true, null)]) {
     const pending = runtimeCatalogs(machine, [...runtimes], true);
-    expect(pending.every(c => c.loading && !c.models.length)).toBe(true);
+    expect(pending).toEqual([]);
     expect(validChoice(pending)).toBe(null);
     expect(isValidChoice(pending, { runtime: "Codex" })).toBe(false);
 
     const settled = runtimeCatalogs(machine, [...runtimes]);
-    expect(settled.every(c => !c.loading && !c.models.length)).toBe(true);
-    expect(validChoice(settled, { runtime: "Codex", model: "saved", effort: "high", fast: true })).toEqual({ runtime: "Codex" });
-    expect(isValidChoice(settled, { runtime: "Codex" })).toBe(true);
+    expect(settled).toEqual([]);
+    expect(validChoice(settled, { runtime: "Codex", model: "saved", effort: "high", fast: true })).toBe(null);
+    expect(isValidChoice(settled, { runtime: "Codex" })).toBe(false);
     expect(choiceLabel({ runtime: "Codex", model: "saved" }, settled)).toBe("saved");
   }
 });
@@ -51,7 +51,7 @@ test("a verified runtime default or model list can be used while other discovery
   };
   const catalogs = runtimeCatalogs(machine, ["Claude Code", "Codex"], true);
   expect(catalogs.every(c => !c.loading)).toBe(true);
-  expect(validChoice(catalogs)).toEqual({ runtime: "Claude Code" });
+  expect(validChoice(catalogs)).toEqual({ runtime: "Codex", model: "native", effort: "xhigh" });
   const codex = validChoice(catalogs, { runtime: "Codex" });
   expect(codex).toEqual({ runtime: "Codex", model: "native", effort: "xhigh" });
   expect(choiceLabel(codex!, catalogs)).toBe("Native model 极高");
@@ -62,11 +62,15 @@ const rt = (id: "claude" | "codex" | "dsh", login: "logged_in" | "logged_out" | 
 const mach = (id: string, online: boolean, runtimes: ReturnType<typeof rt>[] | null | undefined): Machine =>
   ({ id, name: id, online, lastSeen: "", ...(runtimes !== undefined && { runtimes }) });
 
-test("installedRuntimes lists installed runtimes that are not failing their probe, whatever their login state", () => {
+test("runtime visibility requires login and excludes disabled, unhealthy or blocked runtimes", () => {
   expect(installedRuntimes(mach("a", true, [rt("claude", "logged_in"), rt("codex", "logged_in", true), rt("dsh", "logged_in", false)])))
     .toEqual(["Claude Code", "Codex"]);
-  // Login state is information only (T3 Code / Orca, #126): a probe that misreads it must never hide a runtime.
-  expect(installedRuntimes(mach("a", true, [rt("claude", "logged_out"), rt("codex", "unknown")]))).toEqual(["Claude Code", "Codex"]);
+  expect(installedRuntimes(mach("a", true, [rt("claude", "logged_out"), rt("codex", "unknown")]))).toEqual([]);
+  const disabled = mach("a", true, [rt("claude", "logged_in"), rt("dsh", "logged_in"), rt("codex", "logged_in")]);
+  disabled.machineSettings = { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
+    runtimePreferences: { revision: 4, disabled: ["claude"] } };
+  expect(installedRuntimes(disabled)).toEqual(["Codex"]);
+  expect(runtimeCatalogs(disabled, ["Claude Code", "DSH", "Codex"]).map(c => c.runtime)).toEqual(["Codex"]);
   expect(installedRuntimes(mach("a", true, null))).toEqual([]);
   expect(installedRuntimes(mach("a", true, undefined))).toEqual([]);
   expect(installedRuntimes(null)).toEqual([]);
@@ -75,12 +79,12 @@ test("installedRuntimes lists installed runtimes that are not failing their prob
 test("before a project is chosen the composer previews a machine that can actually start a thread", () => {
   const ok = [rt("claude", "logged_in")];
   const machines = [mach("off", false, ok), mach("out", true, [rt("claude", "logged_out")]), mach("a", true, ok), mach("b", true, ok)];
-  // The first reachable machine with a usable runtime, regardless of login.
-  expect(previewMachine(machines, null, null)?.id).toBe("out");
+  // The first reachable machine with a usable runtime, ignoring signed-out runtimes.
+  expect(previewMachine(machines, null, null)?.id).toBe("a");
   // The pick is kept while it still qualifies, so a machine earlier in the list coming online does not take over.
   expect(previewMachine([mach("early", true, ok), ...machines.slice(2)], null, "b")?.id).toBe("b");
-  expect(previewMachine(machines, null, "gone")?.id).toBe("out");
-  expect(previewMachine([mach("a", true, [rt("claude", "logged_out")]), mach("b", true, ok)], null, "a")?.id).toBe("a");
+  expect(previewMachine(machines, null, "gone")?.id).toBe("a");
+  expect(previewMachine([mach("a", true, [rt("claude", "logged_out")]), mach("b", true, ok)], null, "a")?.id).toBe("b");
   // The palette's machine filter wins, offline or not: its inventory is still the truth about it.
   expect(previewMachine(machines, "off", "a")?.id).toBe("off");
   expect(previewMachine(machines, "missing", "a")).toBe(null);
@@ -88,7 +92,7 @@ test("before a project is chosen the composer previews a machine that can actual
   expect(previewMachine([mach("bad", true, [rt("codex", "logged_in", false)])], null, null)).toBe(null);
   expect(previewMachine([], null, null)).toBe(null);
   // No online machine has one (startup, presence not known yet): the first offline machine that does.
-  expect(previewMachine([mach("out", false, [rt("claude", "logged_out")]), mach("off", false, ok), mach("off2", false, ok)], null, null)?.id).toBe("out");
+  expect(previewMachine([mach("out", false, [rt("claude", "logged_out")]), mach("off", false, ok), mach("off2", false, ok)], null, null)?.id).toBe("off");
 });
 
 test("a choice is carried to another machine only when its catalog has that runtime and model", () => {

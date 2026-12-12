@@ -1,3 +1,4 @@
+import { readUsageChartStyle, type UsageChartStyle } from "./usageChartStyle";
 import type { ModelChoice } from "../models";
 import { isPermissionMode, type PermissionMode } from "./permissions";
 import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
@@ -8,6 +9,7 @@ import { readRememberedBases, type RememberedBases } from "./attach-workspace";
 export type DeviceChatSettings = {
   /** The board's 富文本输入框. The composer is still a plain input, so the switch is drawn disabled and off and nothing reads this. */
   richInput: boolean;
+  usageChartStyle: UsageChartStyle;
   sendShortcut: "enter" | "command_enter";
   showExecutionLocation: boolean;
   announceReplies: boolean;
@@ -34,6 +36,7 @@ export type ChatSettings = { device: DeviceChatSettings; account: AccountChatSet
 const defaults: ChatSettings = {
   device: {
     richInput: false,
+    usageChartStyle: "swimlanes",
     sendShortcut: "enter",
     showExecutionLocation: true,
     announceReplies: true,
@@ -62,6 +65,7 @@ export function readChatSettings(deviceValue: unknown, accountValue: unknown): C
   const account = record(accountValue);
   return {
     device: {
+      usageChartStyle: readUsageChartStyle(device.usageChartStyle),
       richInput: readBool(device.richInput, defaults.device.richInput),
       sendShortcut: device.sendShortcut === "command_enter" ? "command_enter" : defaults.device.sendShortcut,
       showExecutionLocation: readBool(device.showExecutionLocation, defaults.device.showExecutionLocation),

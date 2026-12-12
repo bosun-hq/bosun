@@ -152,8 +152,7 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
       catalogs,
       loading: models.runtimeCatalogs({ name: MACHINE, runtimes: host.runtimes }, available, true).map((c: Any) => !!c.loading),
       newThread: models.withProfileOffers(catalogs, host),
-      keeping: Object.fromEntries(LABELS.map(label => [label, models.withProfileOffers(catalogs, host, label)
-        .filter((c: Any) => c.disabled).map((c: Any) => [c.runtime, c.unavailable ?? null])])),
+      supplied: models.withProfileOffers(LABELS.map(runtime => ({ runtime, models: [] })), host).map((c: Any) => c.runtime),
       runtimeDefault: catalogs.map((c: Any) => [c.runtime, models.canChooseRuntimeDefault(c, "Claude Code", false, true),
         models.canChooseRuntimeDefault(c, "Claude Code", true, false)]),
       choice: LABELS.map(label => models.validChoice(catalogs, { runtime: label })),

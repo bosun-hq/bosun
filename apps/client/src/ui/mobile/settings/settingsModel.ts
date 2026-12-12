@@ -1,3 +1,4 @@
+import { visibleRuntimes } from "../../../models";
 // What the iPhone settings pages show, as pure functions of facts the client really has (the verified account,
 // the machine directory, the runtime inventories, the preferences). A fact that is missing yields `undefined` or an
 // empty list and the page does not draw that piece: nothing here is made up.
@@ -22,12 +23,12 @@ export const presenceKnown = (machine: Pick<Machine, "presenceUnknown">): boolea
 export const machineIsOnline = (machine: Pick<Machine, "online" | "presenceUnknown">): boolean => presenceKnown(machine) && machine.online;
 
 /** The runtimes a machine reports as installed: "Claude Code、DSH". */
-export function installedRuntimes(machine: Pick<Machine, "runtimes">): string[] {
-  return reportedRuntimes(machine.runtimes ?? []).map(runtime => runtime.label);
+export function installedRuntimes(machine: Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChildren">): string[] {
+  return reportedRuntimes(visibleRuntimes(machine)).map(runtime => runtime.label);
 }
 
 /** The second line of a machine row (Mobile-Settings): "在线 · Claude Code、DSH", "离线 2 小时". */
-export function machineRowText(machine: Pick<Machine, "online" | "presenceUnknown" | "lastSeen" | "runtimes">): string {
+export function machineRowText(machine: Pick<Machine, "online" | "presenceUnknown" | "lastSeen" | "runtimes" | "machineSettings" | "taskProfileChildren">): string {
   if (!presenceKnown(machine)) return installedRuntimes(machine).join("、");
   if (machine.online) return ["在线", installedRuntimes(machine).join("、")].filter(Boolean).join(" · ");
   const age = offlineFor(machine.lastSeen);

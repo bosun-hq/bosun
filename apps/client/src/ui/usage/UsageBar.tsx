@@ -2,6 +2,7 @@
 // breadcrumb 用量 / 所有机器 / 所有运行时 on the left; on the right the range (费用 and token only),
 // the view switch, refresh and close. When the bar's width (the window less the open sidebar) cannot
 // hold both, the range and the view switch move to a row of their own under the bar, in the page.
+import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
 import { platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
@@ -27,7 +28,7 @@ export const usageMainWidth = (store: Store) =>
 /** The switches leave the top bar when its filters and its actions would not fit side by side. */
 export const usageStacked = (store: Store) => toolbarLayout(usageMainWidth(store), store.sidebarOpen()) === "stacked";
 
-/** One segment of a segmented control (the shell is `fill-weak`, the selected item a raised pill). */
+/** One segment of a segmented control (the shell is `fill-weak`, the selected item a raised thumb). */
 export function Seg(props: { label: string; on: boolean; onPress: () => void; testID: string }) {
   return (
     <View
@@ -36,16 +37,16 @@ export function Seg(props: { label: string; on: boolean; onPress: () => void; te
       accessibilityLabel={props.label}
       accessibilityState={{ checked: props.on, selected: props.on }}
       onPress={props.onPress}
-      class="h-7 shrink-0 justify-center rounded-full px-2.5"
-      classList={{ "bg-surface shadow-xs": props.on }}
+      class={`h-7 shrink-0 justify-center px-2.5 ${segmentThumb(props.on)}`}
+      style={segmentShadow(props.on)}
     >
-      <Text class={`text-[13px] font-medium ${props.on ? "text-title" : "text-description"}`}>{props.label}</Text>
+      <Text class={`text-[13px] ${segmentLabel(props.on)}`}>{props.label}</Text>
     </View>
   );
 }
 
 export function SegGroup(props: { label: string; children: JSX.Element }) {
-  return <View role="radiogroup" accessibilityLabel={props.label} class="h-8 shrink-0 flex-row items-center gap-0.5 rounded-full bg-fill-weak p-0.5">{props.children}</View>;
+  return <View role="radiogroup" accessibilityLabel={props.label} class={`h-8 shrink-0 ${segmentRail}`}>{props.children}</View>;
 }
 
 function FilterMenu(props: {

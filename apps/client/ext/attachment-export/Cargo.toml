@@ -9,6 +9,10 @@ rust-version = "1.97"
 [dependencies]
 nsh-core.workspace = true
 zeroize.workspace = true
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))'.dependencies]
 tempfile = "3"

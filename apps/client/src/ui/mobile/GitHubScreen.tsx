@@ -2,6 +2,7 @@
 // the thread machine's GitHub preview (#671) and says what it has: skeletons while the first read runs, the content, an offline snapshot
 // with its age, or why nothing could be read. Merging is the desktop's signed squash command, behind the same confirmation, and appears
 // only where this thread tracks the PR and the client can sign it. Nothing here is a second data path: the page reads the panel.
+import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
 import type { GitHubTarget } from "@bosun/protocol";
 import { cleanup, Clipboard, computed, openUrl, Scroll, signal, Text, token, View } from "nsh";
 import { githubUrl } from "../../data/pull-requests";
@@ -63,15 +64,15 @@ function Skeleton() {
 function Tabs(props: { selected: PrView; onChange: (view: PrView) => void }) {
   return (
     <View role="tablist" accessibilityLabel="PR 视图" testID="github-tabs" class="relative" style={{ height: TOUCH }}>
-      <View ref={measured("row:github-tabs-track")} class="absolute left-0 right-0 rounded-full border border-hairline bg-fill-weak" style={{ top: 4, height: 36 }} />
+      <View ref={measured("row:github-tabs-track")} class={`absolute left-0 right-0 ${segmentRail}`} style={{ top: 4, height: 36 }} />
       <View class="flex-row px-0.5" style={{ height: TOUCH }}>
         <Each of={prViews} key={(view) => view.id}>
           {(view) => (
             <View ref={touch(`github-tab:${view().id}`)} role="tab" testID={`github-tab:${view().id}`} accessibilityLabel={view().title}
               accessibilityState={{ selected: props.selected === view().id }} onPress={() => props.onChange(view().id)}
               class="flex-1 justify-center px-0.5" style={{ height: TOUCH }}>
-              <View class="items-center justify-center rounded-full" classList={{ "bg-surface shadow-xs": props.selected === view().id }} style={{ height: 32 }}>
-                <Text class="text-[15px]" classList={{ "text-title font-semibold": props.selected === view().id, "text-description font-medium": props.selected !== view().id }}>
+              <View class={`items-center justify-center ${segmentThumb(props.selected === view().id)}`} style={{ height: 32, ...segmentShadow(props.selected === view().id) }}>
+                <Text class={`text-[15px] ${segmentLabel(props.selected === view().id)}`}>
                   {view().title}
                 </Text>
               </View>

@@ -312,6 +312,7 @@ export type FileRef = {
 
 /** A file in the composer, before the message is sent (one 56pt chip each). */
 export type PendingAttachment = {
+  pastedText?: true;
   id: string;
   name: string;
   bytes: number;

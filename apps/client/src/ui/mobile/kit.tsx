@@ -2,6 +2,7 @@
 // large titles, 44pt touch targets, grouped lists on 14pt cards with a hairline ring, 51x31 switches,
 // 34pt filter pills and the four-tab bar. Colors and sizes come from theme.json's tokens; nothing
 // here is a raw color. Desktop's `ui/kit.tsx` stays the source for `Icon`, `Dot` and `Spinner`.
+import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
 import { Image, type JSX, Text, token, View, type ViewRef } from "nsh";
 import compose from "../../../assets/icons/mobile/compose.svg";
 import chevronUp from "../../../assets/icons/mobile/chevron-up.svg";
@@ -163,15 +164,15 @@ export function ToggleSwitch(props: { checked: boolean; onChange: (next: boolean
 export function Segmented(props: { items: readonly string[]; selected: number; onChange: (index: number) => void; label: string; testID?: string }) {
   return (
     <View role="radiogroup" accessibilityLabel={props.label} testID={props.testID}
-      class="h-8 flex-row gap-0.5 rounded-[9px] bg-fill p-0.5">
+      class={`h-8 ${segmentRail}`}>
       <Each of={props.items.map((title, index) => ({ title, index }))} key={(item) => item.title}>
         {(item) => (
           <View ref={touch(props.testID && `${props.testID}:${item().index}`)} role="radio" testID={props.testID && `${props.testID}:${item().index}`} accessibilityLabel={item().title}
             accessibilityState={{ checked: props.selected === item().index }}
             onPress={() => props.onChange(item().index)}
-            class="flex-1 items-center justify-center rounded-[7px]"
-            classList={{ "bg-surface shadow-xs": props.selected === item().index }}>
-            <Text class="text-[13px] text-title" classList={{ "font-semibold": props.selected === item().index, "font-medium": props.selected !== item().index }}>
+            class={`h-7 flex-1 items-center justify-center ${segmentThumb(props.selected === item().index)}`}
+            style={segmentShadow(props.selected === item().index)}>
+            <Text class={`text-[13px] ${segmentLabel(props.selected === item().index)}`}>
               {item().title}
             </Text>
           </View>

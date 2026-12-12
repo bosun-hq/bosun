@@ -9,7 +9,7 @@ import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
 import { DEFAULT_RUNTIME } from "../../data/runtime-registry";
-import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
+import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, type ModelChoice } from "../../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { imeComposing } from "../ime";
@@ -41,9 +41,7 @@ export function createNewThreadSession(env: MobileEnv) {
   /** 临时对话 on a machine that still advertises scratch threads. */
   const scratchPlaced = () => workspace.scratch() && advertisesScratch(machine());
   const runtimes = () => chosen()?.runtimes ?? (scratchPlaced() && machine() ? installedRuntimes(machine()!) : []);
-  // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
-  const catalogs = () => withProfileOffers(runtimeCatalogs(machine(), runtimes(), s.discoveryPending()), machine())
-    .map((c) => ({ ...c, disabled: c.disabled || !runtimes().includes(c.runtime) }));
+  const catalogs = () => runtimeCatalogs(machine(), runtimes(), s.discoveryPending());
   const remembered = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   const remember = (machineId: string, next: ModelChoice, explicitEffort?: boolean) => {
     const preference = newThreadPreference(next, remembered(machineId), explicitEffort);

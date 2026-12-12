@@ -55,6 +55,5 @@ test("a task naming an unknown runtime keeps the id", () => {
 
 test("no model catalog exists for an unknown runtime", () => {
   const catalogs = runtimeCatalogs({ id: "dev_mini", runtimes: [] } as never, ["nova" as never]);
-  expect(catalogs.map(catalog => catalog.models.length)).toEqual([0]);
-  expect(catalogs[0]!.disabled).toBe(false);
+  expect(catalogs).toEqual([]);
 });

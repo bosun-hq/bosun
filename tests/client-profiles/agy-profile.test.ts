@@ -63,12 +63,10 @@ describe("offering Antigravity", () => {
       .toEqual({ offered: false, reason: "Mac mini 已关闭 Antigravity 执行配置，现在不能用 Antigravity。" });
   });
 
-  test("the pickers list a reported Antigravity disabled with its own reason, also when its row is unhealthy", () => {
+  test("the pickers hide a blocked Antigravity until it is ready", () => {
     const host = machine([runtime("claude"), runtime("agy", { healthy: false, ...state("outdated") })]);
     const catalogs = withProfileOffers(runtimeCatalogs(host, ["Claude Code"]), host);
-    expect(catalogs.find(c => c.runtime === "Antigravity")).toMatchObject({
-      disabled: true, unavailable: "Mac mini 上的 Antigravity CLI 版本过旧（需要 1.5.25 或更新），在终端运行 agy update 后再用。",
-    });
+    expect(catalogs.find(c => c.runtime === "Antigravity")).toBeUndefined();
     expect(withProfileOffers(runtimeCatalogs(ready(), ["Claude Code", "Antigravity"]), ready()).find(c => c.runtime === "Antigravity")?.disabled)
       .toBe(false);
     // Not reported at all: not listed, as for every other runtime.

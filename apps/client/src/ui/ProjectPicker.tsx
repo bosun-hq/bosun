@@ -1,6 +1,7 @@
 // The project palette (Desktop-Model-Picker 2, BOS-210): search, a machine filter, 无项目, one row
 // per project with a two-letter tile (a repository on several machines is one row that expands to
 // them), ⌘1…⌘9, 发现的项目 with 添加, ↑↓ and ↵, and 添加项目 by path on a machine.
+import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
 import { keymap, Scroll, Text, token, View, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Input } from "nsh/base";
@@ -199,20 +200,20 @@ export function MachineFilter(props: { value: () => string | null; onSelect: (id
         accessibilityLabel={s.label}
         accessibilityState={{ checked: on() }}
         onPress={() => props.onSelect(s.id)}
-        class="h-7 max-w-full justify-center rounded-full border px-2.5 focus:bg-fill"
-        classList={{ "border-border bg-surface-strong shadow-xs": on(), "border-transparent": !on() }}
+        class={`h-7 shrink-0 justify-center px-2.5 focus:bg-fill ${segmentThumb(on())}`}
+        style={segmentShadow(on())}
       >
-        <Text class={`max-w-[200px] truncate text-[13px] ${on() ? "font-medium text-title" : "text-description"}`}>{s.label}</Text>
+        <Text class={`text-[13px] ${segmentLabel(on())}`}>{s.label}</Text>
       </View>
     );
   };
   return (
-    <View role="radiogroup" accessibilityLabel="机器" class="min-h-8 max-w-full flex-row flex-wrap gap-0.5 self-start rounded-2xl bg-fill-weak p-0.5">
+    <Scroll horizontal class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail} role="radiogroup" accessibilityLabel="机器">
       <Seg id={null} label="全部机器" />
       <Each of={props.machines} key={(m) => m.id}>
         {(m) => <Seg id={m().id} label={m().name} />}
       </Each>
-    </View>
+    </Scroll>
   );
 }
 
