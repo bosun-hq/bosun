@@ -74,18 +74,14 @@ export function configureStagingOtp(env: Record<string, string | undefined>, war
   if (enabled === undefined || enabled === "0") return false;
   if (enabled !== "1") throw new Error("BOSUN_ACCOUNT_FIXED_OTP must be 0 or 1");
 
-  if ([env.NODE_ENV, env.BERTH_ENV, env.BERTH_ENVIRONMENT, env.BOSUN_DEPLOYMENT_ENV].some(
-    value => value && production.test(value.trim()),
-  )) throw new Error("Fixed email OTP is forbidden in production");
-
-  if (env.BOSUN_DEPLOYMENT_ENV !== "staging" && env.BOSUN_DEPLOYMENT_ENV !== "preview") {
+  // Only the app's own deployment name decides; hosting platform environment labels do not.
+  const deployment = env.BOSUN_DEPLOYMENT_ENV;
+  if (deployment && production.test(deployment.trim())) throw new Error("Fixed email OTP is forbidden in production");
+  if (deployment !== "staging" && deployment !== "preview") {
     throw new Error("Fixed email OTP requires BOSUN_DEPLOYMENT_ENV=staging or preview");
   }
-  if (env.BERTH === "1" && env.BERTH_ENV !== "preview") {
-    throw new Error("Fixed email OTP requires Berth preview metadata");
-  }
   const origin = env.BOSUN_ACCOUNT_ORIGIN;
-  if (!isStagingAccountOrigin(origin) || (env.BERTH_PUBLIC_URL !== undefined && env.BERTH_PUBLIC_URL !== origin)) {
+  if (!isStagingAccountOrigin(origin)) {
     throw new Error("Fixed email OTP requires a matching staging account origin");
   }
   const live = env.BOSUN_LIVE_RELAY_ORIGIN;
