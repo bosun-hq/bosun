@@ -278,6 +278,9 @@ dependencies = [
  "nsh-core",
  "png",
  "wasmi",
+ "wasmi_collections",
+ "wasmi_core",
+ "wasmi_ir",
  "zeroize",
 ]
 

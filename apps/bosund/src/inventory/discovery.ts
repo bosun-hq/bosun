@@ -54,6 +54,9 @@ export type DiscoveryOptions = {
   homeDirectory?: string;
   developmentPortPreviews?: true;
   permissionModeCap?(runtime: string): PermissionMode | undefined;
+  nativeUsage?(rows: RuntimeInventory[]): Promise<Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>>;
+  contextUsage?(): (NonNullable<RuntimeSummary["contextUsage"]> & {runtime: string})[];
+  turnUsage?(): (NonNullable<RuntimeSummary["turnUsage"]>[number] & { runtime: string })[];
   machineSettings?(): MachineSettings & { name?: string };
   scratchThreads?(): boolean;
   scratchDirectoryManagement?(): boolean;
@@ -398,6 +401,7 @@ export class InventoryPublisher {
     return this.refreshTask ??= (async () => {
       const { inventory } = this.options;
       await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota);
+      this.nativeUsage = await this.options.nativeUsage?.(inventory.inventory()) ?? new Map();
       const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
       const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
       for (const runtime of QUOTA_RUNTIMES) {
@@ -414,8 +418,14 @@ export class InventoryPublisher {
     })().finally(() => { this.refreshTask = undefined; });
   }
 
+  private nativeUsage = new Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>();
+  private contexts: ReturnType<NonNullable<DiscoveryOptions["contextUsage"]>> = [];
+  private turnUsage: ReturnType<NonNullable<DiscoveryOptions["turnUsage"]>> = [];
+
   refreshUsage(): Promise<void> {
     return this.usageTask ??= (async () => {
+      this.contexts = this.options.contextUsage?.() ?? [];
+      this.turnUsage = this.options.turnUsage?.() ?? [];
       this.history = await this.options.inventory.refreshUsage?.();
     })().finally(() => { this.usageTask = undefined; });
   }
@@ -525,7 +535,7 @@ export class InventoryPublisher {
       const defaultModels: Record<string, string> = {};
       const runtimes = Array.isArray(body.runtimes) ? body.runtimes.flatMap(runtime => {
         // Only a runtime that can be a subtask target is a task target.
-        if (!runtime || typeof runtime.id !== "string" || !can(runtime.id, "subtaskTarget")) return [];
+        if (!runtime || typeof runtime.id !== "string" || (local ? body.runtimePreferences : body.machineSettings?.runtimePreferences)?.disabled.includes(runtime.id) || !can(runtime.id, "subtaskTarget")) return [];
         // Only a structured catalog with exactly one default names one; a legacy list of ids has none.
         const catalog = readRuntimeModels(runtime.models);
         const defaultModel = catalog?.find(model => model.default === true)?.id;
@@ -561,10 +571,19 @@ export class InventoryPublisher {
   private body(at: number): Inventory {
     const { name, inventory, sshHost, homeDirectory } = this.options;
     const machineSettings = this.options.machineSettings?.();
-    const { name: label, ...settings } = machineSettings ?? {};
+    const { name: label, runtimePreferences, usageSources, ...settings } = machineSettings ?? {};
     // A runtime row lists the execution profiles this writer runs now, only once profiles are enforced.
     const runtimes = this.ready ? summarize(inventory.inventory(), inventory.rateLimits(), at,
       profilesEnforced() ? this.options.runtimeProfiles : undefined) : undefined;
+    for (const rt of runtimes ?? []) {
+      if (machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;
+      const rows = this.turnUsage.filter(row => row.runtime === rt.id).map(({runtime, ...row}) => row);
+      const nativeUsage = this.nativeUsage.get(rt.id);
+      if (nativeUsage?.length) rt.nativeUsage = nativeUsage;
+      const context = this.contexts.find(c => c.runtime === rt.id);
+      if (context) rt.contextUsage = {used: context.used, size: context.size, at: context.at};
+      if (rows.length) rt.turnUsage = rows;
+    }
     const projects = this.options.projects?.();
     const policy = this.policy();
     const mcpServers = this.options.mcpServers?.();
@@ -589,7 +608,7 @@ export class InventoryPublisher {
     // Profile subtasks and the permission each rule grants for them are published only once profiles are enforced.
     const profileChildren = profilesEnforced() && this.options.taskProfileChildren?.() === true;
     const taskProfilePolicy = profileChildren ? this.options.taskProfilePolicy?.() : undefined;
-    return { name: label ?? name, at, ...(machineSettings && { machineSettings: settings as MachineSettings }),
+    return { name: label ?? name, at, ...(runtimePreferences && {runtimePreferences}), ...(usageSources && {usageSources}), ...(machineSettings && { machineSettings: settings as MachineSettings }),
       taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, prCheckoutRefusalDetails: true, sendNotAfter: true,
       ...(this.options.taskUserRetry?.() === true && { taskUserRetry: true as const }),
       // The actions on paused work are rolled out with profile enforcement.
@@ -726,7 +745,7 @@ export class InventoryPublisher {
     // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
     const updates = this.options.runtimeUpdates?.();
     if (updates) attachRuntimeUpdates(body, updates, budget);
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

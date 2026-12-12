@@ -37,6 +37,15 @@ test("machine status, rename and policy go through signed, closed expiring comma
   await answer({ op: "machine_status_get" }, { machineStatus: { inventorySeq: 4 } });
   expect(await status).toMatchObject({ inventorySeq: 4, lastSeenAt: expect.any(Number) });
 
+  const toggle = client.setRuntimeEnabled(mini.device, "dsh", false, 0);
+  await answer({ op: "machine_runtime_set", runtime: "dsh", enabled: false, ifRevision: 0 });
+  await toggle;
+
+  const source = { runtime: "all", url: "https://example.invalid/usage", fields: { used: "used" }, header: "", key: "" };
+  const added = client.addUsageSource(mini.device, source);
+  await answer({ ...source, op: "machine_usage_source_add" });
+  await added;
+
   const renamed = client.renameMachine(mini.device, "  小机器  ", 2);
   await answer({ op: "machine_rename", name: "小机器", ifRevision: 2 });
   await renamed;

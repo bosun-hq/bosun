@@ -114,6 +114,9 @@ test("quick ✓ complete archives the task, and rename dialog edits both ticket 
 test("new thread view lets the user park a ticket as 待做 without starting an agent run", async () => {
   const app = await start();
   await app.press("id:new-thread");
+  await app.waitFor("id:project-picker");
+  await app.keyboard.press("mod+1");
+  await app.waitFor("id:project-picker", { state: "gone" });
   await app.type("id:new-thread-input", "https://example.test/issue/BOS-501/bulk-archive-completed-tasks");
   await app.waitFor("id:save-todo-thread");
   await app.press("id:save-todo-thread");

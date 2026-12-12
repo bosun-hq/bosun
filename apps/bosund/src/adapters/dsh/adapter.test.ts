@@ -89,7 +89,7 @@ test("records the latest valid context usage once and resets it between runs", (
   }
   const usage = records.filter(record => record.kind === "usage");
   expect(usage).toHaveLength(1);
-  expect(usage[0]?.data).toEqual({ model: null, context: { used: 30, size: 1000 } });
+  expect(usage[0]?.data).toEqual({ model: null, input: 400, output: 17, cachedInput: 70, reasoning: 0, context: { used: 30, size: 1000 } });
 }));
 
 test("sends DSH task guidance once after new or resumed ACP MCP negotiation", async () => {

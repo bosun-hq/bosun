@@ -9,7 +9,7 @@ import { runtimeByLabel } from "./runtime-registry";
 export function usageAccounts(machines: readonly Machine[], filter: UsageFilter): string[] {
   const ids = machines.filter(machine => !filter.machineId || machine.id === filter.machineId)
     .flatMap(machine => (machine.usage?.accounts ?? []).filter(account =>
-      !filter.runtime || runtimeNames[account.runtime] === filter.runtime).map(account => account.id));
+      !machine.machineSettings?.runtimePreferences?.disabled.includes(account.runtime) && (!filter.runtime || runtimeNames[account.runtime] === filter.runtime)).map(account => account.id));
   return [...new Set(ids)].sort();
 }
 
@@ -85,6 +85,7 @@ export function usageHistory(
     }
     for (const row of rows) {
       const runtime = runtimeNames[row.runtime];
+      if (machine.machineSettings?.runtimePreferences?.disabled.includes(row.runtime)) continue;
       if (!requested.has(row.day) || (filter.runtime && runtime !== filter.runtime) ||
           (filter.account && row.account !== filter.account)) continue;
       const models = modelsByBucket.get(modelBucket(row.day, row.runtime, row.account));

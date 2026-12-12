@@ -66,6 +66,7 @@ export class MachinePush {
     private readonly store: DaemonStore,
     private readonly now: () => number,
     private readonly send: (message: RelayMessage) => boolean,
+    private readonly enabled: (thread: string) => boolean = () => true,
   ) {}
 
   connect() {
@@ -115,6 +116,7 @@ export class MachinePush {
   appended(envelope: RecordEnvelope) {
     if (!this.ready || this.identity.list.frozen) return;
     const { thread, author } = envelope;
+    if (!this.enabled(thread)) return;
     if (this.confirmedThreads.has(thread) && this.caughtUp(thread)) this.schedule();
     try {
       const opened = openRecord(envelope, {
@@ -195,6 +197,7 @@ export class MachinePush {
       WHERE kind = 'run_progress' AND status IN ('running', 'waiting')`).all();
     const byThread = new Map<string, ActivityRow>();
     for (const { thread, body: raw } of records) {
+      if (!this.enabled(thread)) continue;
       const uplink = this.store.uplink(thread);
       if (!this.identity.canWriteThread(thread) || uplink.blocked || uplink.diverged || !this.caughtUp(thread)) continue;
       const body = JSON.parse(raw);
@@ -214,7 +217,7 @@ export class MachinePush {
     // While newer commits are pending, retain the last confirmed projection rather than
     // treating the missing thread as ended. Its final committed append triggers a refresh.
     for (const thread of this.confirmedThreads.keys()) {
-      if (!this.identity.canWriteThread(thread) || this.caughtUp(thread)) this.confirmedThreads.delete(thread);
+      if (!this.enabled(thread) || !this.identity.canWriteThread(thread) || this.caughtUp(thread)) this.confirmedThreads.delete(thread);
     }
     for (const [thread, row] of byThread) this.confirmedThreads.set(thread, row);
     let withheld = false;

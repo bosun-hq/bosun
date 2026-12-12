@@ -34,6 +34,10 @@ export interface RuntimeSummary {
   id: typeof RUNTIME_IDS[number];
   version: string | null;
   login: "logged_in" | "logged_out" | "unknown";
+  nativeUsage?: { label: string; value: number; unit: "%" | "tokens" | "次"; at: number; resetAt?: number }[];
+  contextUsage?: { used: number; size: number; at: number };
+  /** Empty thread denotes the daily total across all threads. */
+  turnUsage?: { thread: string; day: string; at: number; input: number; output: number; cached: number }[];
   accountCount: number | null;
   /** Result of the local availability probe, when the machine reports it. */
   healthy?: boolean;
@@ -134,8 +138,27 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     const buildState = id === "agy" && (AGY_BUILD_STATES as readonly unknown[]).includes(row.buildState)
       ? row.buildState as AgyBuildState : undefined;
     const version = runtimeVersion(row.version);
+    const context = object(row.contextUsage);
+    const validCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+    const contextUsage = context && validCount(context.used) && validCount(context.size) && context.size && validCount(context.at)
+      ? {used: context.used, size: context.size, at: context.at} : undefined;
     const update = readRuntimeUpdate(row.update, { id, version }, at);
     return [{ id, version, login, accountCount: count, limits,
+      ...(contextUsage && { contextUsage }),
+      ...(Array.isArray(row.nativeUsage) && {nativeUsage: row.nativeUsage.slice(0,64).flatMap(entry => {
+        const v = object(entry);
+        if (!v || typeof v.label !== "string" || v.label.length > 100 || typeof v.value !== "number" || !Number.isFinite(v.value) ||
+            (v.unit !== "%" && v.unit !== "tokens" && v.unit !== "次") || !validCount(v.at)) return [];
+        return [{label:v.label, value:v.value, unit:v.unit, at:v.at, ...(validCount(v.resetAt) && {resetAt:v.resetAt})}];
+      })}),
+      ...(Array.isArray(row.turnUsage) && { turnUsage: row.turnUsage.slice(0, 218).flatMap(entry => {
+        const v = object(entry);
+        if (!v || typeof v.thread !== "string" || !/^[A-Za-z0-9_-]{0,128}$/.test(v.thread) ||
+            typeof v.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v.day)) return [];
+        const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+        if (!count(v.at) || !count(v.input) || !count(v.output) || !count(v.cached)) return [];
+        return [{ thread: v.thread, day: v.day, at: v.at, input: v.input, output: v.output, cached: v.cached }];
+      }) }),
       ...(update && { update }),
       ...(models && { models }), ...(profiles && { profiles }), ...(buildState && { buildState }),
       ...(typeof row.healthy === "boolean" && { healthy: row.healthy }),

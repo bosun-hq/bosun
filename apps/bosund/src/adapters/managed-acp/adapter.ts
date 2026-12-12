@@ -1,3 +1,4 @@
+import { promptTokens } from "../acp/tokens.ts";
 // A managed ACP runtime (ACP v1) as a Bosun runtime under its native-mediated execution profile (protocol §10.5). The
 // runtime decides which actions ask for permission, and Bosun does not check the actions it runs without asking. Bosun
 // runs reported versions at or above the dialect's minimum, keeps the CLI in its native mode, turns every answerable
@@ -680,7 +681,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       if (!end.known) this.trace(run, `stop_reason ${logName(result.stopReason)}`);
       status = end.status;
       failure = end.failure;
-      const counted = tokens(result.usage);
+      const counted = promptTokens(result.usage);
       if (counted) run.tokens = counted;
     } catch (error) {
       // An error answering the prompt follows submission: the runtime received the message. A carried first turn
@@ -1267,15 +1268,6 @@ function hunk(oldText: string, newText: string): string {
 function bounded(value: unknown): unknown {
   const text = JSON.stringify(value) ?? "null";
   return Buffer.byteLength(text) <= 16 * 1024 ? value : { truncated: true, bytes: Buffer.byteLength(text) };
-}
-
-function tokens(raw: unknown): Run["tokens"] {
-  const usage = object(raw);
-  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const input = count(usage.inputTokens);
-  const output = count(usage.outputTokens);
-  if (input === undefined || output === undefined) return;
-  return { input, cachedInput: count(usage.cachedReadTokens) ?? 0, output, reasoning: count(usage.thoughtTokens) ?? 0 };
 }
 
 /** Opens a thread adapter of the dialect's runtime. */

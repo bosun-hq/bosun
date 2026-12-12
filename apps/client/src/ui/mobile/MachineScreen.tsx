@@ -4,7 +4,8 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { runtimeById } from "../../data/runtime-registry";
 import { cleanupOptions } from "../settings/machine-model";
-import { privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
+import { UsageSources } from "../settings/UsageSources";
+import { RuntimeRows, privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
 import { RuntimeUpdateLines, RuntimeUpdateSuggestion, updateChecksControl } from "../RuntimeUpdate";
 import { Dot, Icon, seriesColor } from "../kit";
 import { measured } from "../measure";
@@ -119,6 +120,7 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
                 </View>
               </If>
             </View>
+            <If when={current().machineSettings?.runtimePreferences} else={
             <If when={runtimeSection(current(), props.env.now()).length > 0}>
               <Block label="运行时" testID="machine-runtimes" footnote={RUNTIME_CREDENTIAL_STATEMENT}>
                 <Each of={runtimeSection(current(), props.env.now())} key={(facts) => facts.id}>{(facts, index) => <>
@@ -127,6 +129,10 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
                 </>}</Each>
               </Block>
             </If>
+            }>
+              <Block label="运行时"><RuntimeRows machine={current()} store={store} /></Block>
+            </If>
+            <If when={current().machineSettings?.usageSources && store.source.commandActions?.addUsageSource}><UsageSources machine={current()} store={store} /></If>
             <RuntimeUpdateSuggestion machine={current()} store={store} />
             <UpdateChecksGroup machine={current} store={store} />
             <CleanupGroup machine={current} store={store} />
