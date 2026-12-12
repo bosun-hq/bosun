@@ -16,7 +16,8 @@ import type { DataSource } from "../src/data/source";
 import type { DataEvent, PendingAttachment, ThreadSnapshot, TimelineItem } from "../src/data/types";
 import { createStore } from "../src/store";
 import { createNewThreadSession } from "../src/ui/mobile/newThreadSession";
-import { FakeDataSource } from "./fixtures/fake";
+import type { FakeDataSource } from "./fixtures/fake";
+import { ProjectModelSource } from "./fixtures/projectModels";
 
 const PNG_A = Uint8Array.from(
   atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
@@ -137,7 +138,7 @@ async function runSuite(): Promise<void> {
     let online = true;
     const uploadResolvers = new Map<string, () => void>();
 
-    class HarnessSource extends FakeDataSource {
+    class HarnessSource extends ProjectModelSource {
       readonly accountId = "acc_store_r3";
       readonly storage = fakeStorage;
       readonly commandActions = {

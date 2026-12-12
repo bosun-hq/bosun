@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
 import { b64u, buildRecord, genesisHash, relayAuthResponse, resultCommandId } from "@bosun/protocol";
 import { FakeRuntimeAdapter } from "../../apps/bosund/src/adapters/fake";
 import { Bosund } from "../../apps/bosund/src/bosund";
+import { descriptors } from "../../apps/bosund/src/runtimes/registry";
 import { main as bosunCli } from "../../apps/bosund/src/cli";
 import { bosunPaths } from "../../apps/bosund/src/config";
 import { SqliteEventLog } from "../../apps/bosund/src/eventlog";
@@ -1046,8 +1047,15 @@ test("a desktop pairs two daemons and runs a signed turn on the sponsor-invited 
     await until(() => device.mounted[0]!.pairingState().keys().length > 0);
 
     const registered: { machine: string; project: string }[] = [];
+    // Discovery also searches Homebrew and application bundles, even with a minimal PATH.
+    // Keep both enrollment daemons independent of the host's installed CLIs and network.
+    const bin = join(home, "bin");
+    mkdirSync(bin);
+    for (const command of new Set(descriptors().map(runtime => runtime.binary.command))) {
+      symlinkSync("/usr/bin/false", join(bin, command));
+    }
     for (const platform of ["darwin", "linux"] as const) {
-      const env = { HOME: home, BOSUN_HOME: join(home, platform), BOSUN_RELAY_URL: endpoint, PATH: "/usr/bin:/bin" };
+      const env = { HOME: home, BOSUN_HOME: join(home, platform), BOSUN_RELAY_URL: endpoint, PATH: `${bin}:/usr/bin:/bin` };
       const code = new PairMailbox<string>();
       let fingerprint: string | undefined;
       const invite = platform === "linux" ? await account.pairing.inviteMachine!(signal()) : undefined;

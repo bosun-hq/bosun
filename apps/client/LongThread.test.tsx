@@ -51,6 +51,9 @@ async function run(rounds: number, round: number, far: number) {
   // The reply finishes and the composer is idle again.
   await app.waitFor("id:streaming", { state: "gone", timeout: 30_000 });
   expect(app.texts().join("\n")).not.toContain("↵ 发送 · ⇧↵ 换行");
+  // Resuming an import creates a writable continuation. The recent-row cap can fold the original history.
+  expect(app.shows("id:thread:continued-native-t-long")).toBe(true);
+  if (!app.shows("id:thread:t-long")) await app.press("id:group-more:pay-gateway@mac-mini");
   expect(app.shows("id:thread:t-long")).toBe(true);
 }
 
