@@ -141,7 +141,7 @@ mount(() => {
   }, { when: "always" });
   cleanup(() => store.dispose());
   return <View class="flex-1 bg-background">
-    <SettingsPage store={store} close={() => {}} initialPage="machines"
+    <SettingsPage store={store} close={() => {}} initialPage="mcp"
       initialMachine={typeof host.params.machine === "string" ? host.params.machine : "mac-mini"} />
     <Each of={calls()}>{entry => <Text testID="call">{entry()}</Text>}</Each>
   </View>;

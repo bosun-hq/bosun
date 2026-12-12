@@ -36,11 +36,12 @@ const claude: RuntimeSummary = {
   id: "claude", version: "2.1.323", login: "logged_in", accountCount: 1,
   limits: [{ window: "five_hour", remaining: 0.96, limited: false, resetAt: NOW + 232 * 60_000 }],
 };
-const dsh: RuntimeSummary = { id: "dsh", version: null, login: "logged_in", accountCount: 1, privacy: { sessionLogUpload: false, telemetry: false }, limits: [] };
+const dsh: RuntimeSummary = { id: "dsh", profiles: ["dsh_native_default"], version: null, login: "logged_in", accountCount: 1, privacy: { sessionLogUpload: false, telemetry: false }, limits: [] };
 const codex: RuntimeSummary = { id: "codex", version: "0.9.1", login: "logged_in", accountCount: 1, limits: [] };
 
 const machines = (): Machine[] => host.params.machines === "none" ? [] : [
-  { id: "mac-mini", name: "Mac mini", os: "macOS", online: true, lastSeen: "刚刚", worktreeWorkspace: true, workspaceCleanup: { after: "1h", bytes: 0 }, runtimes: [claude, dsh] },
+  { id: "mac-mini", name: "Mac mini", os: "macOS", online: true, lastSeen: "刚刚", worktreeWorkspace: true, workspaceCleanup: { after: "1h", bytes: 0 }, runtimes: [claude, dsh, { ...codex, login: "logged_out" }, { ...codex, id: "opencode" }],
+    machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 1, runtimePreferences: { revision: 1, disabled: ["opencode"] } } },
   { id: "dev-vm", name: "dev-vm", os: "Linux", online: true, lastSeen: "刚刚", runtimes: [codex] },
   { id: "mbp", name: "MacBook Pro", os: "macOS", online: false, lastSeen: "2 小时前", runtimes: null },
 ];

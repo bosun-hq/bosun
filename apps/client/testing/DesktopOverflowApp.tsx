@@ -2,7 +2,7 @@
 // plus a probe that reports `frames:{"desk:<id>":[x,y,w,h]}`. No native `bosun/*` module, so it runs headless.
 import { host, keymap, mount, signal, Text, View, windowSize } from "nsh";
 import { FakeDataSource } from "./fixtures/fake";
-import { fakeStatusAccounts } from "./fixtures/fakeStatus";
+import { fakeStatusAccounts, statusInventory } from "./fixtures/fakeStatus";
 import { boardPr, codeScene, FakePreviews } from "./fixtures/prPanelPreviews";
 import { FakeProjectSource } from "./fixtures/projects";
 import { createFakePermissions } from "../src/data/fakePermissions";
@@ -56,6 +56,15 @@ class StressSource extends FakeDataSource {
       ...m,
       name: i === 0 ? "Mac mini (Production Staging Long Name)" : i === 1 ? "dev-vm-eu-central-1.staging-release.example.test" : LONG_MACHINE,
       online: i !== 2,
+      runtimes: [
+        ...statusInventory,
+        { id: "agy", version: null, accountCount: 1, login: "logged_in", profiles: ["agy_native_default"], limits: [],
+          nativeUsage: [{ label: "Gemini Models · weekly 剩余", value: 27, unit: "%", at: this.limits.now() }] },
+        { id: "opencode", version: null, accountCount: 1, login: "logged_in", profiles: ["opencode_native_default"], limits: [],
+          nativeUsage: [{ label: "今日输入", value: 72513, unit: "tokens", at: this.limits.now() }] },
+        { id: "cursor", version: null, accountCount: 1, login: "unknown", profiles: ["cursor_native_default"], limits: [],
+          nativeUsage: [{ label: "今日输入", value: 60000, unit: "tokens", at: this.limits.now() }] },
+      ],
       lastSeenAt: i === 2 ? this.limits.now() - 2 * 3_600_000 : undefined,
     }));
   }
@@ -72,10 +81,25 @@ class StressSource extends FakeDataSource {
     const accounts = fakeStatusAccounts(now).map((a) => a.runtime === "Codex"
       ? { ...a, limited: null, windows: a.windows.map((w, idx) => idx === 0 ? { ...w, used: 1.4 } : w) }
       : a);
+    const reset = param("wideReset", "");
+    if (reset) {
+      const resetAt = reset === "unknown" ? null : now + (6 * 24 + 19) * 3_600_000;
+      for (const runtime of ["Antigravity", "Claude Code", "Codex"] as const) {
+        accounts.unshift({
+          runtime, account: `limited-${runtime}`, label: "账号 2", machines: ["mac-mini"],
+          billing: "window", limited: { window: "weekly", resetAt },
+          windows: [{ window: "weekly", lengthMin: 10080, used: 1, resetAt }],
+          updatedAt: runtime === "Antigravity" ? now : now - 1,
+        });
+      }
+    }
     return {
       ...snap,
       accounts,
-      running: [{ threadId: "t-pay", title: "定位回调签名偶发失败并补全回归测试", runtime: "Codex" as const, machineId: "dev-vm", since: now - 300_000 }],
+      running: Array.from({ length: reset ? 10 : 1 }, (_, index) => ({
+        threadId: index === 0 ? "t-pay" : `running-${index}`, title: "定位回调签名偶发失败并补全回归测试",
+        runtime: "Codex" as const, machineId: "dev-vm", since: now - 300_000,
+      })),
       waiting: [{ threadId: "t-pay", itemId: "a1", title: "批准在生产环境执行数据库迁移脚本", runtime: "Claude Code" as const, machineId: "mbp", waitingFor: "permission" as const, since: now - 120_000 }],
     };
   }

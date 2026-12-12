@@ -5,6 +5,7 @@ import type { RuntimeLimitSummary } from "@bosun/identity";
 import type { MachineQuota, RuntimeQuota } from "./src/data/usage-quota";
 import type { UsageDay } from "./src/data/limits";
 import type { LiveUsageHistory } from "./src/data/usage-history";
+import { RUNTIMES } from "./src/data/runtime-registry";
 import { limitsView } from "./src/ui/mobile/usageLimitsModel";
 import { chartOf, detailLines, labelledColumns, reportNotes, runtimeRows, summaryOf } from "./src/ui/mobile/usageCostModel";
 
@@ -15,6 +16,16 @@ const win = (window: RuntimeLimitSummary["window"], remaining: number | null, mi
 const reported = (id: string, name: string, runtimes: RuntimeQuota[]): MachineQuota => ({ id, name, state: "reported", runtimes });
 const claude = (accounts: { id: string; windows: RuntimeLimitSummary[] }[]): RuntimeQuota =>
   ({ runtime: "Claude Code", accountCount: accounts.length, login: "logged_in", windows: [], accounts });
+
+test("each registered provider with a quota appears in registry order, including providers without usage history", () => {
+  const entries = [...RUNTIMES].reverse().map(({ label }): RuntimeQuota => ({
+    runtime: label, login: "logged_in", accountCount: 1, windows: [win("five_hour", 0.5, 60)],
+  }));
+  const view = limitsView([reported("mini", "Mac mini", entries)], "connected", NOW);
+  expect(view.sections.map(section => [section.runtime, section.blocks[0]!.headline.text])).toEqual(
+    RUNTIMES.map(({ label }) => [label, "50%"]));
+  expect(view.sections.some(section => section.runtime === "Antigravity")).toBe(true);
+});
 
 test("two Claude accounts and one Codex account on three machines are the board's numbers", () => {
   const codex = (): RuntimeQuota => ({ runtime: "Codex", accountCount: 1, login: "logged_in", windows: [],
@@ -80,11 +91,12 @@ test("without account ids each machine's active account is one row, named by the
   expect(rows[1]!.low).toBe(false);
 });
 
-test("amber is under 15%, at a limit, and not above", () => {
+test("amber is at or under 15%, at a limit, and not above", () => {
   const rows = (r: number | null, limited = false) => limitsView([reported("a", "A", [claude([{ id: "use_a", windows: [win("weekly", r, 600, limited)] }])])], "connected", NOW)
     .sections[0]!.blocks[0]!;
   expect(rows(0.149).headline.low).toBe(true);
-  expect(rows(0.15).headline.low).toBe(false);
+  expect(rows(0.15).headline.low).toBe(true);
+  expect(rows(0.151).headline.low).toBe(false);
   expect(rows(0.9, true).headline.low).toBe(true);
   expect(rows(null, true).headline).toMatchObject({ kind: "limited", text: "已达上限" });
   expect(rows(null).headline).toMatchObject({ kind: "unknown", text: "未知" });
@@ -197,7 +209,7 @@ test("明细 by machine and by day: the chosen metric first, 未定价 where not
   const unpriced = days[0]!;
   expect(unpriced.primary).toBe("未定价");
   expect(unpriced.muted).toBe(true);
-  expect(unpriced.facts).toBe("500K token");
+  expect(unpriced.facts).toBe("500k token");
   const tokens = detailLines(usage, none, "machine", "tokens", name);
   expect(tokens.map((r) => r.primary)).toEqual(["4M", "2.5M"]);
 });

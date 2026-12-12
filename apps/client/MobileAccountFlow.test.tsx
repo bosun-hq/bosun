@@ -5,8 +5,10 @@ import type { App } from "nsh/test";
 import { touchTargets, undersized } from "./testing/touch";
 
 const phone = { platform: "ios", width: 390, height: 844, safeArea: { top: 47, right: 0, bottom: 34, left: 0 } } as const;
+const introKey = "bosun.mobile.onboarding.v1";
+const returning = { [introKey]: "done" };
 const start = (mode: string, params: Record<string, string> = {}): Promise<App> =>
-  open("./testing/MobileAccountApp.tsx", { ...phone, clock: {}, host: { params: { mode, ...params } } });
+  open("./testing/MobileAccountApp.tsx", { ...phone, clock: {}, storage: returning, host: { params: { mode, ...params } } });
 const text = (app: App) => app.texts().join("\n");
 const CODE = ["7KQ2", "M9XD", "3HF8", "R5WB", "0NTY", "C6VE", "G4ZJ", "2PSA"];
 
@@ -27,6 +29,7 @@ async function toShell(app: App) {
   await app.press("id:recovery-saved-checkbox");
   await app.press("id:enrollment-saved");
   await app.waitFor("id:recovery-group-3");
+  expect(app.shows("id:enrollment-replace-data")).toBe(true);
   await app.type("id:recovery-group-3", "3hf8");
   await app.type("id:recovery-group-6", "c6ve");
   await app.press("id:enrollment-confirm-secret");
@@ -34,10 +37,162 @@ async function toShell(app: App) {
 }
 const noSmall = async (app: App) => expect(undersized(await touchTargets(app))).toEqual([]);
 
+test("clean email enrollment reaches mobile home without a recovery challenge", async () => {
+  const app = await start("first");
+  await signIn(app);
+  await app.waitFor("id:mobile-shell");
+  expect(text(app)).toContain("auto");
+  expect(app.shows("id:recovery-code")).toBe(false);
+  expect(app.shows("id:enrollment-confirm-secret")).toBe(false);
+  for (const group of CODE) expect(text(app)).not.toContain(group);
+  app.dispose();
+});
+
+// ---- Device-local first run ----
+
+const launch = (mode = "first", storage: Record<string, string> = {}) =>
+  open("./testing/MobileAccountApp.tsx", { ...phone, clock: {}, storage, host: { params: { mode, methods: "1" } } });
+
+test("first launch previews all four scenes, supports back, then uses the real email and recovery flow", async () => {
+  const app = await launch("first-replace");
+  await app.waitFor("id:mobile-onboarding");
+  for (const step of [0, 1, 2, 3]) {
+    await app.waitFor(`id:intro-step:${step}`);
+    expect(app.shows("id:account-signin")).toBe(false);
+    expect(app.shows("id:enrollment-email")).toBe(false);
+    expect(app.shows("id:mobile-shell")).toBe(false);
+    expect(app.storage()[introKey]).toBeUndefined();
+    if (step === 1) {
+      const targets = await touchTargets(app);
+      for (const id of ["intro-skip", "intro-next", "intro-back"]) expect(targets[id]).toBeDefined();
+      expect(undersized(targets)).toEqual([]);
+      await app.press("id:intro-back");
+      await app.waitFor("id:intro-step:0");
+      await app.press("id:intro-next");
+      await app.waitFor("id:intro-step:1");
+    }
+    await app.press("id:intro-next");
+  }
+  await app.waitFor("id:account-signin");
+  expect(app.shows("id:mobile-onboarding")).toBe(false);
+  expect(app.shows("id:enrollment-github")).toBe(true);
+  expect(app.shows("id:enrollment-passkey")).toBe(true);
+  expect(app.shows("id:relay-change")).toBe(true);
+  expect(app.storage()[introKey]).toBe("done");
+  expect(app.texts().join(" ")).not.toContain("code:user@example.test");
+  await toShell(app);
+  expect(app.shows("id:mobile-onboarding")).toBe(false);
+});
+
+test("horizontal swipes move one stop at a time while short and vertical drags stay put", async () => {
+  const app = await launch();
+  await app.waitFor("id:intro-step:0");
+  await app.drag("id:intro-scene", { x: -130 });
+  await app.waitFor("id:intro-step:1");
+  // Let each gesture settle on the manual clock before checking the selected stop.
+  await app.wait(800);
+  for (const by of [{ x: -20 }, { x: -60, y: 130 }]) {
+    await app.drag("id:intro-scene", by);
+    await app.wait(800);
+    expect(app.shows("id:intro-step:1")).toBe(true);
+  }
+  await app.drag("id:intro-scene", { x: 130 });
+  await app.waitFor("id:intro-step:0");
+  expect(app.storage()[introKey]).toBeUndefined();
+});
+
+test("with reduced motion, returning from sign-in restores the skipped stop and keeps the email draft", async () => {
+  const app = await open("./testing/MobileAccountApp.tsx", {
+    ...phone, clock: {}, reducedMotion: true, host: { params: { mode: "first" } },
+  });
+  await app.waitFor("id:intro-step:0");
+  await app.press("id:intro-next");
+  await app.waitFor("id:intro-step:1");
+  await app.press("id:intro-skip");
+  await app.waitFor("id:enrollment-email");
+  await app.type("id:enrollment-email", "draft@example.test");
+  await app.press("id:intro-back");
+  await app.waitFor("id:intro-step:1");
+  expect(app.shows("id:account-signin")).toBe(false);
+  await app.press("id:intro-skip");
+  await app.waitFor("id:enrollment-email");
+  expect(app.value("id:enrollment-email")).toBe("draft@example.test");
+  expect(app.enabled("id:enrollment-submit-sign-in")).toBe(true);
+  expect(text(app)).not.toContain("code:draft@example.test");
+});
+
+test("leaving early keeps first run pending, skipping remembers it across launches and email changes", async () => {
+  const interrupted = await launch();
+  await interrupted.waitFor("id:intro-step:0");
+  await interrupted.press("id:intro-next");
+  await interrupted.waitFor("id:intro-step:1");
+  const saved = interrupted.storage();
+  interrupted.dispose();
+  const app = await launch("first", saved);
+  await app.waitFor("id:intro-step:0");
+  await app.press("id:intro-skip");
+  await app.waitFor("id:enrollment-email");
+  expect(app.storage()[introKey]).toBe("done");
+  await app.type("id:enrollment-email", "user@example.test");
+  await app.press("id:enrollment-submit-sign-in");
+  await app.waitFor("id:enrollment-back-email");
+  await app.press("id:enrollment-back-email");
+  await app.waitFor("id:enrollment-email");
+  expect(app.value("id:enrollment-email")).toBe("user@example.test");
+  const reopened = await launch("first", app.storage());
+  await reopened.waitFor("id:enrollment-email");
+  expect(reopened.shows("id:mobile-onboarding")).toBe(false);
+  expect(reopened.value("id:enrollment-email")).toBe("");
+});
+
+test("a compact Android phone can skip in dark mode and use a provider without email", async () => {
+  const app = await open("./testing/MobileAccountApp.tsx", {
+    ...phone, platform: "android", width: 320, height: 568, colorScheme: "dark", clock: {}, host: { params: { mode: "welcome" } },
+  });
+  await app.waitFor("id:intro-step:0");
+  await noSmall(app);
+  await app.press("id:intro-next");
+  await app.waitFor("id:intro-step:1");
+  await app.press("id:intro-skip");
+  await app.waitFor("id:enrollment-sign-in");
+  expect(app.shows("id:enrollment-email")).toBe(false);
+  await app.press("id:enrollment-sign-in");
+  await app.waitFor("id:recovery-code");
+});
+
+test("resume, cached history and local recovery have priority over first run", async () => {
+  for (const [mode, destination] of [["splash", "enrollment-splash"], ["cached", "fixture-cached"], ["unreadable", "enrollment-discard-local"]] as const) {
+    const app = await launch(mode);
+    await app.waitFor(`id:${destination}`);
+    expect(app.shows("id:mobile-onboarding")).toBe(false);
+    if (mode === "cached") expect(app.storage()[introKey]).toBe("done");
+    if (mode === "unreadable") {
+      await app.press("id:enrollment-discard-local");
+      await app.waitFor("id:enrollment-email");
+      expect(text(app)).toContain("discard");
+    }
+    app.dispose();
+  }
+});
+
+test("an existing installation resumes and signs out directly to sign-in without a first-run marker", async () => {
+  const app = await launch("signed-in");
+  await toSettings(app);
+  expect(app.storage()[introKey]).toBe("done");
+  await app.press("id:account-row");
+  await app.waitFor("id:account-signout");
+  await app.press("id:account-signout");
+  await app.waitFor("id:signout-sheet:confirm");
+  await app.press("id:signout-sheet:confirm");
+  await app.waitFor("id:enrollment-email");
+  expect(text(app)).toContain("signout");
+  expect(app.shows("id:mobile-onboarding")).toBe(false);
+});
+
 test("standalone verification keeps all six code boxes inside the page at 320 and 390 points", async () => {
   for (const width of [320, 390]) {
     const app = await open("./testing/MobileAccountApp.tsx", {
-      ...phone, width, clock: {}, host: { params: { mode: "first", measureCode: "1" } },
+      ...phone, width, clock: {}, storage: returning, host: { params: { mode: "first-replace", measureCode: "1" } },
     });
     await app.waitFor("id:enrollment-email");
     await app.type("id:enrollment-email", "tester@example.test");
@@ -195,7 +350,7 @@ test("the launch shows only the logo until the saved account is read", async () 
 // ---- the six-digit code ----
 
 test("the sixth digit submits; a wrong code is reported and stays typed, and a corrected one signs in", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await app.waitFor("id:enrollment-email");
   await app.type("id:enrollment-email", "user@example.test");
   await app.press("id:enrollment-submit-sign-in");
@@ -240,7 +395,7 @@ test("resend waits out its countdown, and 换个邮箱 returns to the address", 
 // ---- 2 恢复码 ----
 
 test("恢复码 shows the eight groups with their numbers, the two ways to keep it, the warning, and 继续 behind the checkbox", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   expect(text(app)).toContain("保存你的恢复码");
   expect(text(app)).toContain("只会显示这一次。用于在所有设备都不可用时找回账号。");
@@ -262,7 +417,7 @@ test("恢复码 shows the eight groups with their numbers, the two ways to keep 
 });
 
 test("复制 puts the code on the clipboard and says so on the button; 存到密码管理器 hands it to the share sheet", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await app.onShare({ action: "shared" });
   await toRecovery(app);
   await app.waitFor("id:recovery-share");
@@ -278,7 +433,7 @@ test("复制 puts the code on the clipboard and says so on the button; 存到密
 });
 
 test("the code is in no accessibility label and in no text once the account exists", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   for (const group of CODE) expect(app.shows(`label:/${group}/`)).toBe(false);
   await app.press("id:recovery-saved-checkbox");
@@ -311,7 +466,7 @@ test("the code is in no accessibility label and in no text once the account exis
 });
 
 test("the confirmation keeps its controls at 44pt and the code pages render in dark mode", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   await app.setColorScheme("dark");
   expect(app.shows("id:recovery-code")).toBe(true);
@@ -628,7 +783,7 @@ test("the address typed on the sign-in page is still there after the code step, 
 });
 
 test("the confirm groups typed before 返回查看 are still there when the page comes back", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   await app.press("id:recovery-saved-checkbox");
   await app.press("id:enrollment-saved");

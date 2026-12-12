@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { readUsageSummary, shiftUsageDay, USAGE_HOUR_MS, type UsageModelBucket, type UsageSummary } from "@bosun/identity";
+import { estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
+import { usageBoardMachines } from "../../apps/client/testing/fixtures/usageBoardFixtures";
 import { usageHistory } from "../../apps/client/src/data/usage-history";
 import type { UsageFilter } from "../../apps/client/src/data/usageModel";
 import { tilesFor } from "../../apps/client/src/data/usageView";
@@ -67,4 +69,24 @@ test("equal cache discounts and premiums display zero", () => {
     input: 100, output: 10, cacheRead: 5, cacheWrite: 18,
   }])], all, hour, "7d")!;
   expect(tilesFor("cost", report, all).find((t) => t.id === "cache-saved")?.value).toBe("US$0.00");
+});
+
+test("cache counts above the inclusive input never subtract uncached cost", () => {
+  expect(estimateUsageBucketUsd("gpt-6-astra", { input: 1, output: 0, cacheRead: 2000000, cacheWrite: 0 })).toBe(2);
+});
+
+test("the board's Codex day and hour totals agree with the priced model to the cent", () => {
+  const machines = usageBoardMachines(["mac-mini", "mbp", "dev-vm"].map(id => ({
+    id, name: id, online: true, lastSeen: "",
+  })), hour);
+  for (const range of ["90d", "24h"] as const) {
+    const report = usageHistory(machines, { ...all, runtime: "Codex" }, hour, range)!;
+    expect(report.usage.length).toBeGreaterThan(0);
+    for (const row of report.usage) {
+      const model = row.models!.find(entry => entry.model === "gpt-6-astra")!;
+      expect(model.estimatedCostUsd).toBeCloseTo(row.costUsd, 2);
+      expect(row.models!.reduce((sum, entry) => sum + entry.inputTokens, 0)).toBe(row.inputTokens);
+      expect(row.models!.reduce((sum, entry) => sum + entry.outputTokens, 0)).toBe(row.outputTokens);
+    }
+  }
 });

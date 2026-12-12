@@ -8,14 +8,15 @@ import { pct, untilText, windowLabel } from "../../data/limits";
 import { quotaGapMessage, type QuotaRefreshState } from "../../data/loading-copy";
 import type { MachineQuota } from "../../data/usage-quota";
 import type { ConnectionState, Runtime } from "../../data/types";
-import { SERIES } from "../../data/usageModel";
+import { RUNTIMES } from "../../data/runtime-registry";
+import { LOW_REMAINING } from "../../data/usage-quota-groups";
 import { notices, pace } from "../usage/quotaPace";
 
 /** A reported window; `model` is for the per-model weekly windows (the board's 每周 · Fable) once a machine reports them. */
 export type ReportedWindow = RuntimeLimitSummary & { model?: string };
 
-/** Under this share left a bar is amber (the desktop's threshold). */
-export const LOW_REMAINING = 0.15;
+/** At or below this share left a bar is amber (the desktop's threshold). */
+export { LOW_REMAINING };
 
 export type LimitRow = {
   /** The account (or, without account ids, the machine) this row is. */
@@ -68,7 +69,7 @@ const windowKey = (w: ReportedWindow) => `${w.window}${w.model ? `:${w.model}` :
 const windowRank = (w: ReportedWindow) => LIMIT_WINDOWS.indexOf(w.window);
 
 function row(entry: Entry, w: ReportedWindow, now: number): LimitRow {
-  const low = w.limited || (w.remaining !== null && w.remaining < LOW_REMAINING);
+  const low = w.limited || (w.remaining !== null && w.remaining <= LOW_REMAINING);
   return {
     entry: entry.key, label: entry.label, remaining: w.remaining, limited: w.limited, low,
     pace: w.remaining === null ? null : pace(w, now), resetAt: w.resetAt,
@@ -182,7 +183,7 @@ export function limitsView(
       }
     }
   }
-  const sections = SERIES.flatMap(({ runtime }) => {
+  const sections = RUNTIMES.flatMap(({ label: runtime }) => {
     const slot = byRuntime.get(runtime);
     if (!slot) return [];
     const identified = [...slot.entries.values()].filter((e) => e.id !== null).sort((a, b) => a.id!.localeCompare(b.id!));

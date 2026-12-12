@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
 import { b64u, buildRecord, genesisHash, relayAuthResponse, resultCommandId } from "@bosun/protocol";
 import { FakeRuntimeAdapter } from "../../apps/bosund/src/adapters/fake";
 import { Bosund } from "../../apps/bosund/src/bosund";
+import { descriptors } from "../../apps/bosund/src/runtimes/registry";
 import { main as bosunCli } from "../../apps/bosund/src/cli";
 import { bosunPaths } from "../../apps/bosund/src/config";
 import { SqliteEventLog } from "../../apps/bosund/src/eventlog";
@@ -384,6 +385,7 @@ test("offline cold start refuses cached history while confirmed account replacem
     const nextEmail = "replacement-offline-cold@example.test";
     const attempt = await phone.signIn(nextEmail);
     if (attempt.kind !== "first") throw new Error("Expected a new account");
+    expect(attempt.completeAutomatically).toBeUndefined();
     const draft = await attempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();
@@ -521,6 +523,7 @@ test("confirming account replacement invalidates an active offline cached cold-s
     await activeAdapter.sendSignInCode!(nextEmail, signal());
     const replacementAttempt = await activeAdapter.signIn(signal(), { email: nextEmail, otp: f.auth.sent.get(nextEmail)! });
     if (replacementAttempt.kind !== "first") throw new Error("Expected a new account");
+    expect(replacementAttempt.completeAutomatically).toBeUndefined();
     const draft = await replacementAttempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();
@@ -562,6 +565,25 @@ function compareOnFirst(account: VerifiedEnrollment) {
     finally { stop(); }
   };
 }
+
+test("a first owner completes enrollment directly and can resume without a recovery challenge", async () => {
+  const f = fixture();
+  try {
+    const machine = f.desktop();
+    const attempt = await machine.signIn();
+    if (attempt.kind !== "first" || !attempt.completeAutomatically) throw new Error("Expected automatic enrollment");
+    const account = await attempt.completeAutomatically(signal());
+    attempt.close();
+    await until(() => machine.mounted[0]?.status === "ready");
+    expect(await account.readRelayHealth!(signal())).toBe("ready");
+    const { accountLabel, deviceLabel } = account;
+    account.close();
+    const resumed = await machine.adapter().resume(signal());
+    expect(resumed?.accountLabel).toBe(accountLabel);
+    expect(resumed?.deviceLabel).toBe(deviceLabel);
+    resumed?.close();
+  } finally { await f.close(); }
+});
 
 test("a desktop without the lost keys resets via email and mounts its newly signed account", async () => {
   const f = fixture(true, undefined, { untouched: true });
@@ -971,8 +993,9 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
     await verified.details!.signOut();
     const switchSignIn = await device.signIn("local-upgrade-other@example.test");
     if (switchSignIn.kind !== "first") throw new Error("expected a second account enrollment");
-    const nextSetup = await switchSignIn.prepare(signal());
-    const nextAccount = account = await nextSetup.confirm(nextSetup.revealRecoveryCode()[nextSetup.challengeGroup - 1]!, signal());
+    // Signing out cleared the client owner. A daemon attachment alone is not an owner.
+    if (!switchSignIn.completeAutomatically) throw new Error("Expected automatic enrollment after sign out");
+    const nextAccount = account = await switchSignIn.completeAutomatically(signal());
     switchSignIn.close();
     expect(nextAccount.accountLabel).not.toBe(verified.accountLabel);
     const stopsBeforeSwitch = stoppedAccounts.length;
@@ -1046,8 +1069,15 @@ test("a desktop pairs two daemons and runs a signed turn on the sponsor-invited 
     await until(() => device.mounted[0]!.pairingState().keys().length > 0);
 
     const registered: { machine: string; project: string }[] = [];
+    // Discovery also searches Homebrew and application bundles, even with a minimal PATH.
+    // Keep both enrollment daemons independent of the host's installed CLIs and network.
+    const bin = join(home, "bin");
+    mkdirSync(bin);
+    for (const command of new Set(descriptors().map(runtime => runtime.binary.command))) {
+      symlinkSync("/usr/bin/false", join(bin, command));
+    }
     for (const platform of ["darwin", "linux"] as const) {
-      const env = { HOME: home, BOSUN_HOME: join(home, platform), BOSUN_RELAY_URL: endpoint, PATH: "/usr/bin:/bin" };
+      const env = { HOME: home, BOSUN_HOME: join(home, platform), BOSUN_RELAY_URL: endpoint, PATH: `${bin}:/usr/bin:/bin` };
       const code = new PairMailbox<string>();
       let fingerprint: string | undefined;
       const invite = platform === "linux" ? await account.pairing.inviteMachine!(signal()) : undefined;
@@ -1557,6 +1587,7 @@ test("a confirmed account replacement cannot open either account with an incompl
     first.account.close();
     const attempt = await first.device.signIn("replacement-restart@example.test");
     if (attempt.kind !== "first") throw new Error("Expected a new account");
+    expect(attempt.completeAutomatically).toBeUndefined();
     const draft = await attempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();

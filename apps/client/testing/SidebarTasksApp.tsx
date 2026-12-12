@@ -8,6 +8,7 @@ import type { DataEvent, Machine, ThreadIndexEntry, ThreadMetadata, ThreadSummar
 import type { NewThread } from "../src/commands/types";
 import { createStore } from "../src/store";
 import { FakeDataSource } from "./fixtures/fake";
+import { statusInventory } from "./fixtures/fakeStatus";
 
 const NOW = Date.now();
 const MIN = 60_000;
@@ -57,7 +58,7 @@ class TaskSource extends FakeDataSource {
   private created = 0;
 
   override connection() { return "connected" as const; }
-  override async machines(): Promise<Machine[]> { return MACHINES.map(m => ({ ...m })); }
+  override async machines(): Promise<Machine[]> { return MACHINES.map(m => ({ ...m, runtimes: statusInventory.filter(r => r.id === "claude" || r.id === "codex") })); }
   override async threads(): Promise<ThreadIndexEntry[]> { return this.rows.map(r => ({ ...r })); }
   override async thread(id: string) {
     const found = this.rows.find(r => r.id === id) ?? this.rows[0]!;

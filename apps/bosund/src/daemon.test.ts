@@ -241,11 +241,21 @@ test("signed machine Settings publishes revisions and clears an online revoked e
       .toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
     expect(await client.call({ op: "thread_runtime_switch", thread: f.newThread().thread, runtime: "codex", expectedRuntimeEpoch: 0 }))
       .toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
-    const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: { tokens: 417 } }) });
+    let tokens = 417;
+    const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: { tokens } }) });
     try {
       expect(await client.call({ op: "machine_usage_source_add", url: http.url.href, runtime: "all", key: "", header: "",
         fields: { tokens: "data.tokens" }, expiresAt })).toMatchObject({outcome: "accepted"});
       await until(() => inventory().machineSettings?.usageSources?.[0]?.values.tokens === 417, 5000, "loopback usage publication");
+      expect(inventory().machineSettings?.usageSourceActions).toBe(true);
+      const sourceId = inventory().machineSettings!.usageSources![0]!.id;
+      tokens++;
+      expect(await client.call({ op: "machine_usage_source_refresh", sourceId, expiresAt })).toMatchObject({ outcome: "accepted" });
+      await until(() => inventory().machineSettings?.usageSources?.[0]?.values.tokens === tokens, 5000, "single source refresh");
+      expect(await client.call({ op: "machine_usage_source_remove", sourceId, expiresAt: Date.now() - 1 }))
+        .toMatchObject({ outcome: "rejected", reason: "expired" });
+      expect(await client.call({ op: "machine_usage_source_remove", sourceId, expiresAt })).toMatchObject({ outcome: "accepted" });
+      await until(() => inventory().machineSettings?.usageSources?.length === 0, 5000, "source removal");
     } finally { http.stop(true); }
     const label = "Private Settings example";
     const rename = { op: "machine_rename", name: label, ifRevision: 0, expiresAt };

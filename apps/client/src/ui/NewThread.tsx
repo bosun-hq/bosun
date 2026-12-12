@@ -1,14 +1,16 @@
 // New thread composition from Desktop-Model-Picker.png.
-import { cleanup, computed, effect, Image, type InputRef, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, computed, effect, Image, type InputRef, Picker as FilePicker, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import paperclip from "../../assets/icons/paperclip.svg";
 import { Dialog, Input, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
+import { createComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles } from "../data/attachment-storage";
 import { buildLocalCommands, composerPlaceholder } from "../data/composer-menu";
 import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL } from "../data/new-thread-workspace";
 import type { Project } from "../data/projects";
 import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-sharing";
 import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
+import { newThreadDestination, newThreadUploadKey } from "./newThreadUpload";
 import { AttachPicker, BaseControl } from "./AttachWorkspace";
 import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
@@ -21,6 +23,7 @@ import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../pro
 import type { Store } from "../store";
 import { ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
 import { Button, Icon } from "./kit";
+import { segmentGlide, segmentLabel } from "./segments";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { AttachmentListTray, StorageUnavailableBanner } from "./media/Attachments";
@@ -56,31 +59,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const s = props.store;
   const p = props.picker;
   const state = props.state;
-  const composerAtBottom = signal(false);
-  let modelOpen = false;
-  let pointerDown = false;
-  let centerFrame: number | undefined;
-  const centerComposer = () => {
-    if (modelOpen || !composerAtBottom() || centerFrame !== undefined) return;
-    // The popover dismisses on pointer down. Keep the pressed control in
-    // place until NSH has handled the release and dispatched its press.
-    centerFrame = requestAnimationFrame(() => {
-      centerFrame = undefined;
-      if (!modelOpen && !pointerDown) composerAtBottom.set(false);
-    });
-  };
-  const modelOpenChanged = (open: boolean) => {
-    modelOpen = open;
-    if (open) composerAtBottom.set(true);
-    else centerComposer();
-  };
-  const releasePointer = () => {
-    pointerDown = false;
-    centerComposer();
-  };
-  cleanup(() => {
-    if (centerFrame !== undefined) cancelAnimationFrame(centerFrame);
-  });
   const mobile = () => platform.os === "ios" || windowSize().width < 600;
   cleanup(p.observe());
   const chosen = (): Project | null => {
@@ -114,9 +92,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   /** The choice can be sent: a project, or 临时对话 on a machine that still advertises scratch threads. */
   const placed = () => !!placedProject() || (ws.scratch() && !!(scratch()?.machineId ?? chosen()?.machineId) && advertisesScratch(machine()));
   const available = (): Runtime[] => placedProject()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
-  // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
-  const catalogs = () => withProfileOffers(props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()), machine())
-    .map(c => ({ ...c, disabled: c.disabled || !available().includes(c.runtime) }));
+  const catalogs = () => (props.catalogs
+    ? withProfileOffers(props.catalogs(machine()?.id ?? ""), machine()).filter(c => available().includes(c.runtime))
+    : runtimeCatalogs(machine(), available(), s.discoveryPending())).filter(c => !c.disabled);
   const localStarting = () => {
     const st = props.localService?.state().status;
     return st === "starting" || st === "restarting";
@@ -156,10 +134,12 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (localTarget() || props.localService?.state().status === "failed") void props.localService?.retry();
     s.source.retryMachineDiscovery?.();
   };
+  const enableRuntime = "启用或登录运行时 →";
+  const manageRuntimes = () => s.openSettingsSection("runtimes");
   const unavailable = () => {
     if (awaitingInventory()) return timedOut() ? "运行时信息未就绪" : "正在检测运行时…";
     if (localTarget() && props.localService?.state().status === "failed" && machine()?.runtimes == null) return "本机服务没有启动";
-    if (machine()?.runtimes != null || (s.machines().length > 0 && s.machines().every(m => m.runtimes != null))) return "无可用运行时";
+    if (machine()?.runtimes != null || (s.machines().length > 0 && s.machines().every(m => m.runtimes != null))) return enableRuntime;
     return "尚未发现可用机器";
   };
   const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
@@ -175,16 +155,26 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
   /** The runtime and model a thread would start with; null when no runtime here can start one. Nothing is made up. */
   const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
+  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
+  const destination = () => newThreadDestination(p.choice(), ws);
+  const { paste, pending: readingPaste } = createComposerPaste(s, {
+    draft: state.draft, machine: () => machine()?.id, identity: destination,
+  });
+  const uploadKey = () => newThreadUploadKey({
+    machine: machine(), destination: destination(), selected: selection(), mode: startMode(),
+    attachments: s.newThreadAttachments(),
+  });
   const queuedSend = createFirstMessageQueue();
-  const waitingUploadSend = signal<{ text: string } | null>(null);
+  const waitingUploadSend = signal<{ text: string; key: string } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const hasTodoPayload = () => !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
-  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+  const ready = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
-  const canSaveTodo = () => s.canStartThread() && s.connection() === "connected" && !!machine()
+  const canSaveTodo = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
-  const canSubmitOrQueue = () => ready() || (localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
+  const canSubmitOrQueue = () => ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
   const savingTodo = signal(false);
   const todoError = signal<string | null>(null);
 
@@ -300,13 +290,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
 
   // Auto-send once all pending new-thread attachments finish encrypting & uploading.
-  // Clear the hold if uploads fail, attachments are emptied, or the user edits the draft.
+  // A change cancels the original submission, even if the target later returns.
   effect(() => {
     const held = waitingUploadSend();
-    const currentDraft = state.draft().trim();
-    const currentAttachments = s.newThreadAttachments();
     if (!held) return;
-    if (s.failedNewThreadUploads() > 0 || currentAttachments.length === 0 || currentDraft !== held.text) {
+    if (readingPaste() || uploadsBlocked() || state.draft().trim() !== held.text || held.key !== uploadKey()) {
       waitingUploadSend.set(null);
       return;
     }
@@ -320,7 +308,13 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   effect(() => {
     const pending = queuedSend.pending();
     if (!pending) return;
-    if (s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && !s.newThreadUploadsOpen() && !uploadsBlocked()) {
+    // Startup may fill in a missing inventory for a text-only submission.
+    // Adding files requires an explicit send with the new payload.
+    if (readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
+      queuedSend.clear();
+      return;
+    }
+    if (ready()) {
       const taken = untracked(() => queuedSend.take());
       if (taken) void dispatchMessage(taken.text);
     }
@@ -331,20 +325,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const attached = s.newThreadAttachments();
     if ((!text && attached.length === 0) || uploadsBlocked()) return;
     menu.setComposing(false);
-    if (ready()) {
-      if (s.newThreadUploadsOpen()) {
-        waitingUploadSend.set({ text });
-        return;
-      }
+    if (!canSubmitOrQueue()) return;
+    if (attached.length && (s.newThreadUploadsOpen() || !ready())) {
+      waitingUploadSend.set({ text, key: uploadKey() });
+    } else if (ready()) {
       await dispatchMessage(text, attached);
-      return;
-    }
-    if (localStarting() && !timedOut()) {
+    } else {
       queuedSend.enqueue(text);
     }
   };
-  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
-  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
   const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
   const locationLabel = () => {
     const c = p.choice();
@@ -386,14 +375,16 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   bindShortcut("send", () => { if (menu.composing() || menu.handleSubmitKey()) return; void submit(); }, { prefs: { commandEnter: true } });
   const composition = compositionTracker();
   return (
-    <View testID="new-thread-view" class={`relative flex-1 items-center ${composerAtBottom() ? "justify-end pb-4" : "justify-center pt-1.5"} ${mobile() ? "px-4" : "px-8"}`}
-      onTouchStartCapture={() => { pointerDown = true; }} onTouchEndCapture={releasePointer} onTouchCancelCapture={releasePointer}>
-      <View class="w-full max-w-[600px] gap-5">
-        <View class="items-center pb-1">
+    <View testID="new-thread-view" class="relative min-h-0 flex-1">
+      {/* Leave room below the card for the model popover. Its open state never participates in layout. */}
+      <Scroll class="min-h-0 flex-1" contentClass={`items-center pb-8 ${mobile() ? "px-4" : "px-8"}`}
+        contentStyle={{ paddingTop: Math.min(88, Math.max(8, windowSize().height - 650)) }}>
+      <View class="w-full max-w-[600px] gap-4">
+        <View class="items-center pb-0.5">
           <Text class="text-center text-2xl font-medium leading-8 text-title">{placedProject() ? `要在 ${p.displayName(placedProject()!)} 里做什么？` : "想做什么？"}</Text>
         </View>
         <View class="gap-2">
-          <View ref={(v) => { cardRef = v; }} onLayout={({ bounds }) => cardWidth.set(bounds.size.width)} class="rounded-2xl border border-border bg-surface">
+          <View ref={(v) => { cardRef = v; }} onLayout={({ bounds }) => cardWidth.set(bounds.size.width)} class="rounded-2xl border border-border bg-surface shadow-xs">
             <StorageUnavailableBanner store={s} />
             <If when={s.newThreadAttachments().length > 0}>
               <AttachmentListTray
@@ -404,9 +395,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onRemove={(id) => s.removeNewThreadAttachment(id)}
               />
             </If>
-            <View class="px-4 pb-2 pt-3">
+            <View ref={measured("desk:newthread-input")} class="px-4 pb-1.5 pt-3.5">
               <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
                 placeholder={placeholder()} value={state.draft()}
+                pasteBehavior="report" onPaste={event => void paste(event, input)}
                 submitBehavior={enterSends() ? "submit" : "newline"}
                 onChange={({ value }) => menu.onChange(value)}
                 onSelectionChange={menu.onSelectionChange}
@@ -415,7 +407,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onFocus={menu.onFocus}
                 onBlur={() => { menu.onBlur(); composition(false); }}
                 onSubmit={() => { if (!menu.handleSubmitKey()) void submit(); }}
-                class="h-[40px] text-sm leading-5 text-body placeholder:text-helper" />
+                class="h-16 text-sm leading-[22px] text-body placeholder:text-helper" />
             </View>
             <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
             <View class="flex-row items-center gap-1 px-3 pb-3">
@@ -445,12 +437,13 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               </If>
               {/* A machine with no usable runtime says so; no runtime is made up for it. */}
               <If when={selection()} else={
-                <View testID="runtime-pill" role="button" disabled accessibilityLabel={`模型：${unavailable()}`}
-                  tooltip={catalogs().find(c => c.unavailable)?.unavailable} class="h-8 shrink-0 flex-row items-center px-2.5">
-                  <Text class="text-sm text-helper">{unavailable()}</Text>
+                <View testID="runtime-pill" role="button" disabled={unavailable() !== enableRuntime} accessibilityLabel={`模型：${unavailable()}`}
+                  onPress={manageRuntimes} class="h-8 shrink-0 flex-row items-center rounded-full px-2.5"
+                  classList={{ "bg-warning-bg": unavailable() === enableRuntime }}>
+                  <Text class={`shrink-0 whitespace-nowrap text-[13px] ${unavailable() === enableRuntime ? "text-warning-fg" : "text-helper"}`}>{unavailable()}</Text>
                 </View>}>
                 {(value) => <ModelPicker testID="runtime-pill" machine={machine()?.name ?? "目标机器"} catalogs={catalogs()} value={value()}
-                  allowRuntimeDefault onOpenChange={modelOpenChanged} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
+                  allowRuntimeDefault inventory={machine()} onManage={manageRuntimes} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
                     const id = machine()?.id;
                     if (id) remember(id, next, explicitEffort);
                   }} />}
@@ -533,6 +526,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
           <If when={ws.scratch() && !!machine() && !placed()}><Text testID="scratch-unsupported" class="px-3 text-sm text-description">{scratchUnsupportedText}</Text></If>
         </View>
       </View>
+      </Scroll>
       <If when={consent()}>
         {(open) => (
           <Modal id="new-thread-profile-consent" title={open().sheet.title} close={() => consent.set(null)} height={560} constrainHeight footer={
@@ -580,26 +574,29 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
  * checkout and warns when some run: information only, sending is never blocked. */
 function WorkspaceSegments(props: { ws: WorkspaceChoiceModel }) {
   const ws = props.ws;
+  const glide = segmentGlide();
   const others = () => ws.sharers().length;
   const running = () => ws.running().length;
   const label = (id: string) => id === "shared" ? sharedLabel(others()) : WORKSPACE_CHOICE_LABEL[id as keyof typeof WORKSPACE_CHOICE_LABEL];
   return (
     <View class="gap-1.5 px-3">
       <View testID="new-thread-workspace" role="radiogroup" accessibilityLabel="工作区" class="flex-row flex-wrap items-center gap-2">
-        <View class="flex-row items-center rounded-full bg-fill-weak p-0.5">
+        <Scroll horizontal class="max-w-full shrink" contentClass={glide.railClass}>
+          <View class={glide.thumbClass} style={glide.style()} />
           <Each of={ws.options()} key={(option) => option.id}>
             {(option) => {
               const selected = () => ws.current() === option().id;
+              const binding = glide.item(selected, () => !!option().disabled);
               return (
                 <View role="radio" testID={`new-thread-workspace:${option().id}`} accessibilityLabel={`工作区：${label(option().id)}`}
-                  accessibilityState={{ selected: selected(), disabled: option().disabled }} disabled={option().disabled}
+                  accessibilityState={{ checked: selected(), selected: selected(), disabled: option().disabled }} disabled={option().disabled}
                   tooltip={option().reason ?? (option().id === "shared" && others() > 0 ? SHARING_LIMITS : undefined)}
                   onPress={() => { if (!option().disabled) ws.set(option().id); }}
                   focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}
-                  class="h-7 flex-row items-center gap-1.5 rounded-full px-2.5"
-                  classList={{ "bg-surface shadow-sm": selected(), "hover:bg-fill": !selected() && !option().disabled, "opacity-40": option().disabled }}>
+                  {...binding} class="h-6 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5"
+                  classList={{ "hover:bg-fill": !selected() && !option().disabled, "opacity-40": option().disabled }}>
                   <If when={option().id === "worktree"}><Icon name="branch" size={12} color={token(selected() ? "title" : "subtitle")} /></If>
-                  <Text class="text-xs" classList={{ "font-medium text-title": selected(), "text-subtitle": !selected() }}>{label(option().id)}</Text>
+                  <Text class={`shrink-0 text-xs tabular-nums ${segmentLabel(selected())}`}>{label(option().id)}</Text>
                   <If when={option().id === "shared" && running() > 0}>
                     <View testID="new-thread-workspace-running" accessibilityLabel="有线程正在主目录运行" class="h-1.5 w-1.5 rounded-full bg-warning" />
                   </If>
@@ -607,7 +604,7 @@ function WorkspaceSegments(props: { ws: WorkspaceChoiceModel }) {
               );
             }}
           </Each>
-        </View>
+        </Scroll>
         <If when={ws.dirtyDefault()}>
           <Text testID="new-thread-worktree-reason" class="text-xs text-warning-fg">{DIRTY_WORKTREE_REASON}</Text>
         </If>

@@ -18,7 +18,7 @@ test("full settings navigation searches machines and keeps the close action", as
 test("search lists only matching pages, hides a group heading with nothing under it, and says so when nothing matches", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
   await app.waitFor("id:settings-nav:machines");
-  // 机器 matches: its group (执行) stays, 账号 has nothing left and loses its heading.
+  // 机器 matches: its group (Agent 与环境) stays, 应用 has nothing left and loses its heading.
   await app.type("id:settings-search", "机器");
   expect(app.shows("id:settings-nav:machines")).toBe(true);
   expect(app.shows("id:settings-nav:account")).toBe(false);
@@ -32,23 +32,25 @@ test("search lists only matching pages, hides a group heading with nothing under
   expect(app.shows("text:没有匹配的设置")).toBe(true);
 });
 
-test("search finds 关于, which sits under the list and not in a group", async () => {
+test("search finds 关于 in the privacy group and opens its tab", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
   await app.waitFor("id:settings-nav:machines");
   await app.type("id:settings-search", "关于");
-  expect(app.shows("id:settings-nav:about")).toBe(true);
+  expect(app.shows("id:settings-nav:privacy")).toBe(true);
+  await app.press("id:settings-nav:privacy");
+  await app.waitFor("id:settings-about-page");
   expect(app.shows("id:settings-nav:chat")).toBe(false);
   expect(app.shows("id:settings-search-empty")).toBe(false);
 });
 
-test("sidebar follows the board: groups, machine sub-list and 权限 only when its page is supplied", async () => {
+test("the four groups expose nine pages and machines keep a nested selector", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000, host: { params: { page: "machines" } } });
   await app.waitFor("id:settings-machine:mac-mini");
   const nav = app.texts().join("\n");
-  for (const label of ["执行", "账号", "通用", "外观", "通知与锁屏", "聊天", "机器", "项目", "智能体", "账号与设备", "隐私与加密", "从 T3 导入", "关于"]) {
+  for (const label of ["返回应用", "账号", "Agent 与环境", "应用", "数据与工具", "账号与设备", "运行时", "机器与服务", "项目与工作区", "权限与 MCP", "通用与外观", "对话与通知", "用量与来源", "隐私、存储与导入"]) {
     expect(nav).toContain(label);
   }
-  expect(app.shows("id:settings-nav:permissions")).toBe(false);
+  for (const old of ["appearance", "notifications", "storage", "import", "about"]) expect(app.shows(`id:settings-nav:${old}`)).toBe(false);
   expect(app.shows("id:settings-machine:dev-vm")).toBe(true);
   expect(app.shows("id:settings-reset")).toBe(false);
   // The machine sub-list belongs to the 机器 page only.
@@ -57,7 +59,7 @@ test("sidebar follows the board: groups, machine sub-list and 权限 only when i
   expect(app.shows("id:settings-reset")).toBe(true);
 });
 
-test("权限 appears under 执行 only when the host supplies its page", async () => {
+test("审批规则 renders the page supplied by its host", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000, host: { params: { permissions: "host" } } });
   await app.waitFor("id:settings-nav:permissions");
   await app.press("id:settings-nav:permissions");
@@ -66,9 +68,9 @@ test("权限 appears under 执行 only when the host supplies its page", async (
 
 test("chat page shows every wired section, row copy and option without unwired switches", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
-  await app.waitFor("id:chat-setting:sendShortcut");
+  await app.waitFor("id:chat-setting:syncDrafts");
   const text = app.texts().join("\n");
-  for (const copy of ["输入框", "发送快捷键", "跨设备同步草稿", "回复生成中再发消息", "活动", "屏幕阅读器", "↵ 发送，⇧↵ 换行",
+  for (const copy of ["输入框", "跨设备同步草稿", "回复生成中再发消息", "活动", "屏幕阅读器",
     "引用了子任务产生的 diff 或输出时，消息默认发给谁。",
     "隐藏成功的调用时仍保留失败项；专注模式只显示最终回答。审批、提问、子任务卡片和错误始终显示。",
     "每条回复下方显示机器和运行时，比如「Mac mini · Claude Code」。",
@@ -89,22 +91,25 @@ test("chat page shows every wired section, row copy and option without unwired s
 
 test("chat controls reset committed preferences and omit dead richInput/showSkills switches", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
-  await app.waitFor("id:chat-setting:sendShortcut");
+  await app.waitFor("id:chat-setting:syncDrafts");
   expect(app.shows("id:chat-setting:richInput")).toBe(false);
   expect(app.shows("id:chat-setting:showSkills")).toBe(false);
   expect(app.shows("id:chat-advanced")).toBe(false);
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
   await app.press("id:chat-setting:sendShortcut:command_enter");
+  await app.waitFor("text:⌘↵ 发送，↵ 换行");
+  await app.press("id:settings-nav:chat");
   await app.press("id:chat-setting:showToolCalls");
   await app.press("id:chat-setting:showToolCalls:focus");
   await app.press("id:settings-reset");
-  await app.waitFor("id:chat-setting:sendShortcut >> text:Enter 发送");
   await app.waitFor("id:chat-setting:showToolCalls >> text:全部显示");
+  await app.press("id:settings-nav:general");
+  await app.waitFor("text:↵ 发送，⇧↵ 换行");
 });
 
 test("恢复默认 also restores 达到用量上限时", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
-  await app.waitFor("id:chat-setting:sendShortcut");
+  await app.waitFor("id:chat-setting:syncDrafts");
   await app.scroll("id:chat-settings-scroll", 900);
   const stored = () => JSON.parse(app.storage()["bosun.settings.chat.usageLimit"] ?? "{}");
   await app.press("id:limit-setting:remind");
@@ -129,7 +134,7 @@ test("without account facts the page shows no placeholder and no dead control", 
 
 test("every settings page is free of placeholder wording", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
-  for (const section of ["general", "appearance", "notifications", "chat", "machines", "projects", "runtimes", "account", "privacy", "import", "about"]) {
+  for (const section of ["general", "chat", "machines", "projects", "runtimes", "account", "privacy", "permissions", "usage-sources"]) {
     await app.press(`id:settings-nav:${section}`);
     await app.wait(100);
     expect(app.texts().join("\n")).not.toMatch(unwired);
@@ -156,6 +161,7 @@ test("account page shows the verified facts and wires its actions", async () => 
   await app.waitFor("id:settings-security-code");
   expect(app.texts().join("\n")).toContain("1A2B 3C4D 5E6F 7A8B");
   await app.press("id:settings-security-close");
+  await app.waitFor("id:settings-security-dialog", { state: "gone", timeout: 250 });
   await app.press("id:settings-add-device");
   await app.waitFor("id:settings-add-requested");
   await app.press("id:settings-signout");
@@ -284,6 +290,7 @@ test("更改 asks for the new server, confirms the sign-out and passes the addre
   expect(app.shows("id:settings-relay-confirm >> text:更改并退出登录")).toBe(true);
   // Cancel changes nothing.
   await app.press("id:settings-relay-cancel");
+  await app.waitFor("id:settings-relay-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:settings-relay-dialog")).toBe(false);
   expect(app.shows("id:settings-relay-changed")).toBe(false);
   await app.press("id:settings-relay-change");
@@ -302,6 +309,7 @@ test("更改 reports a refused or failed change in its own words and keeps the d
   await app.waitFor("text:/这个地址无法使用/");
   await app.press("id:settings-relay-cancel");
   await app.press("id:discard-discard");
+  await app.waitFor("id:settings-relay-dialog", { state: "gone", timeout: 250 });
   await app.press("id:settings-relay-change");
   await app.type("id:settings-relay-input", "boom");
   await app.press("id:settings-relay-confirm");
@@ -352,6 +360,7 @@ test("account menu removes a device only when revocation is available", async ()
   expect(dialog).not.toContain("•");
   expect(app.shows("id:settings-remove-confirm >> text:移除 demo-linux")).toBe(true);
   await app.press("id:settings-remove-cancel");
+  await app.waitFor("id:settings-remove-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:settings-remove-dialog")).toBe(false);
   await app.press("id:settings-device-menu:demo-linux");
   await app.press("id:settings-device-remove:demo-linux");
@@ -452,10 +461,10 @@ test("a removal with no reply is never shown as removed, and a client device's d
   expect(app.shows("id:settings-removed")).toBe(false);
 });
 
-test("settings header keeps the brand on one line and a single content panel", async () => {
+test("settings header has one back action and an open content column", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
   await app.waitFor("id:settings-navigation");
-  expect(app.shows("id:settings-navigation >> text:Bosun")).toBe(true);
+  expect(app.shows("id:settings-navigation >> text:返回应用")).toBe(true);
   expect(app.shows("id:settings-panel")).toBe(true);
   expect(app.shows("id:topbar >> id:chat-settings-close")).toBe(true);
   expect(app.shows("id:topbar >> id:toggle-details")).toBe(false);
@@ -465,7 +474,7 @@ test("all full-page destinations protect the draft and return with Escape", asyn
   const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 1000, clock: {} });
   await app.waitFor("id:composer");
   await app.type("id:composer", "keep this draft");
-  for (const section of ["notifications", "account", "machines", "import", "general", "appearance", "projects", "runtimes", "privacy", "about"]) {
+  for (const section of ["chat", "account", "machines", "general", "projects", "runtimes", "privacy", "permissions", "usage-sources"]) {
     await app.press("id:settings");
     await app.press(`id:settings-nav:${section}`);
     expect(app.shows("id:sidebar")).toBe(false);

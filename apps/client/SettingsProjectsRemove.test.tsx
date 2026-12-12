@@ -32,6 +32,7 @@ test("removing a project asks first, says the files stay and the threads are kep
   expect(text).not.toMatch(/prj_/);
   // Cancel sends nothing.
   await app.press("id:project-remove-cancel");
+  await app.waitFor("id:project-remove-dialog", { state: "gone", timeout: 250 });
   expect(calls(app)).toBe("");
   await app.press(`id:project-menu:${ANOTHER}`);
   await app.press(`id:project-remove:${ANOTHER}:dock/prj_dock`);

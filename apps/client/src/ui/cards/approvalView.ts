@@ -87,7 +87,7 @@ export function summaryOf(item: ApprovalItem): string {
 }
 
 export const resultLabel = (item: ApprovalItem) => item.state === "approved" ? "已批准"
-  : item.state === "cancelled" ? "已取消" : "已拒绝";
+  : item.state === "cancelled" ? "已取消" : item.feedback ? "已拒绝并回复" : "已拒绝";
 
 /** A live record does not name the machine (it is the thread's) or the runtime (the one in force where the request began: the thread's
  * current runtime may be another since a 换 agent). */

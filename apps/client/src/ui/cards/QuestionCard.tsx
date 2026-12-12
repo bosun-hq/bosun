@@ -2,10 +2,14 @@
 // and ACP elicitation as one card. Single or multi select, a recommended option, a preview beside
 // the options, a free-text "other", number keys, several questions, answered and skipped states.
 // With several questions the footer is 上一题 / 下一题 as on the board; 跳过 returns on the last one.
-import { cleanup, effect, Text, View } from "nsh";
+import { cleanup, effect, type JSX, keyboardFrame, keymap, Scroll, type ScrollRef, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import type { Question, QuestionAnswer, QuestionItem } from "../../data/types";
+import { CardSegments } from "./CardSegments";
+import { questionPage } from "./CardMotion";
+import { questionInDock } from "./questionFocus";
 import type { Store } from "../../store";
+import { compositionTracker, imeComposing } from "../ime";
 import { decisionGuard } from "../decisionGuard";
 import { Badge, Button, Icon, ink, TaskCard, type Tone } from "../kit";
 import { Indicator, Kbd, OptionRow, Origin, RawData } from "./parts";
@@ -110,14 +114,45 @@ export function questionPreview(s: Store, id: string, q: Question): string | nul
   return q.options.find((o) => o.label === label)?.preview ?? q.options.find((o) => o.recommended)?.preview ?? q.options[0]?.preview ?? "";
 }
 
+/** In the dock, only the page scrolls. The card header, tabs, decision
+ * guard and footer stay in place when a long option is revealed. */
+export function QuestionPage(props: {
+  docked?: boolean; phone?: boolean; multiple: boolean; index: number;
+  page: ReturnType<typeof questionPage>; children: JSX.Element;
+}) {
+  let scroll: ScrollRef | undefined;
+  const limit = () => {
+    const available = windowSize().height - keyboardFrame().height;
+    const fixed = props.phone ? 120 : 104;
+    const tabs = props.multiple ? (props.phone ? 56 : 40) : 0;
+    return Math.max(68, available * 0.46 - fixed - tabs);
+  };
+  let previous = props.index;
+  effect(() => {
+    if (previous !== props.index) scroll?.scrollTo({ y: 0, animated: false });
+    previous = props.index;
+  });
+  return (
+    <View ref={props.page.ref} style={props.page.style} class="min-w-0 gap-2">
+      <If when={props.docked} else={props.children}>
+        <Scroll ref={node => { scroll = node ?? undefined; }} testID="question-pages"
+          style={{ maxHeight: limit() }} contentClass="gap-2 px-0.5 py-0.5">
+          {props.children}
+        </Scroll>
+      </If>
+    </View>
+  );
+}
+
 export function WaitingQuestion(props: {
-  item: () => QuestionItem; store: Store; onAnswer?: (answer: QuestionAnswer) => void; disabled?: boolean;
+  item: () => QuestionItem; store: Store; docked?: boolean; onAnswer?: (answer: QuestionAnswer) => void; disabled?: boolean;
 }) {
   const s = props.store;
   const id = () => props.item()?.id ?? "";
   const n = () => props.item().questions.length;
   const i = () => Math.min(tab(s, id()), n() - 1);
   const q = () => props.item().questions[i()]!;
+  const page = questionPage(i, () => `${s.loadedId()}:${id()}`);
   const selected = (label: string) => (picks(s, id())[q().id] ?? []).includes(label);
   const preview = () => questionPreview(s, id(), q());
   const other = () => others(s, id())[q().id] ?? "";
@@ -138,8 +173,45 @@ export function WaitingQuestion(props: {
   cleanup(() => { if (registered && guards.get(registered) === holds) guards.delete(registered); });
   const submit = () => { if (!props.disabled && !holds()) submitQuestion(s, props.item(), props.onAnswer); };
 
+  const composition = compositionTracker();
+  const rows = new Map<number, ViewRef>();
+  let activeIndex = -1;
+  let current = "";
+  effect(() => {
+    const identity = `${id()}:${i()}:${q().id}`;
+    if (current !== identity) activeIndex = -1;
+    current = identity;
+  });
+  const choose = (index: number) => {
+    activeIndex = index;
+    pickOption(s, props.item(), index + 1);
+  };
+  const choicesFocused = signal(false);
+  const blocked = () => imeComposing() || props.disabled || s.searchOpen() || s.findOpen() ||
+    s.approvalReviewOpen() || s.chatSettingsOpen();
+  const move = (key: string) => {
+    if (blocked() || (key !== "ArrowUp" && key !== "ArrowDown")) return;
+    const count = q().options.length;
+    if (!count) return;
+    const next = key === "ArrowDown" ? (activeIndex + 1) % count : (activeIndex < 1 ? count - 1 : activeIndex - 1);
+    choose(next);
+    rows.get(next)?.reveal({ animated: false });
+  };
+  // A focused group uses NSH's shortcut path. Child rows instead bubble
+  // hardware key events to the group, so the same key never picks twice.
+  effect(() => {
+    if (!choicesFocused() || blocked()) return;
+    return keymap.bind({ down: () => move("ArrowDown"), up: () => move("ArrowUp") },
+      { when: "notEditing", forFocus: true, repeat: false });
+  });
   const options = () => (
     <View class="gap-1.5">
+      <View class="gap-1.5" focusable={q().options.length > 0} testID={`choices:${id()}`}
+        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: -1, outlineColor: token("ring") }}
+        onFocus={() => choicesFocused.set(true)} onBlur={() => choicesFocused.set(false)}
+        captureKeys={["up", "down"]} onKeyDown={event => {
+          if (!event.repeat && !choicesFocused()) move(event.key);
+        }}>
       <Each of={q().options} key="index">
         {(o, k) => (
           <OptionRow
@@ -150,10 +222,12 @@ export function WaitingQuestion(props: {
             recommended={o().recommended}
             description={preview() === null ? o().description : undefined}
             hint={String(k() + 1)}
-            onPress={() => pickOption(s, props.item(), k() + 1)}
+            rowRef={node => { if (node) rows.set(k(), node); else rows.delete(k()); }}
+            onPress={() => choose(k())}
           />
         )}
       </Each>
+      </View>
       <If when={q().allowOther}>
         <View class="flex-row items-center gap-2.5 rounded-xl border-2 border-transparent bg-fill-weak px-3 py-2">
           <Indicator checked={!!other().trim()} multi={q().multiSelect} />
@@ -167,7 +241,9 @@ export function WaitingQuestion(props: {
               if (!q().multiSelect && value.trim()) patch.picks = { ...picks(s, id()), [q().id]: [] };
               s.setCard(id(), patch);
             }}
-            onSubmit={submit}
+            onCompositionChange={({ composing }) => composition(composing)}
+            onBlur={() => composition(false)}
+            onSubmit={() => { if (!imeComposing()) submit(); }}
             class="flex-1 text-sm text-body placeholder:text-helper"
           />
           <Kbd>{String(q().options.length + 1)}</Kbd>
@@ -182,47 +258,33 @@ export function WaitingQuestion(props: {
   return (
     <>
       <If when={n() > 1}>
-        <View role="tablist" class="flex-row flex-wrap gap-1.5">
-          <Each of={props.item().questions} key={(x) => x.id}>
-            {(x, k) => (
-              <View
-                role="tab"
-                testID={`qtab:${id()}:${k() + 1}`}
-                accessibilityState={{ selected: k() === i() }}
-                onPress={() => s.setCard(id(), { tab: k() })}
-                class="h-[26px] flex-row items-center gap-1 rounded-full px-2.5"
-                classList={{ "bg-primary": k() === i(), "bg-fill-weak": k() !== i() }}
-              >
-                <If when={k() !== i() && answered(s, props.item(), x())}>
-                  <Icon name="check" size={12} color={ink.successFg} />
-                </If>
-                <Text class={`text-xs ${k() === i() ? "text-primary-foreground" : "text-subtitle"}`}>{x().header || `问题 ${k() + 1}`}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
+        <CardSegments tabs items={props.item().questions} label={(x, k) => x.header || `问题 ${k + 1}`}
+          id={(_, k) => `qtab:${id()}:${k + 1}`} selected={(_, k) => k === i()}
+          done={x => answered(s, props.item(), x)} select={(_, k) => s.setCard(id(), { tab: k })} />
       </If>
-      <View class="gap-0.5">
-        <If when={props.item().declinable}>
-          <Text testID={`qorigin:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).origin}</Text>
-        </If>
-        <If when={questionCaption(q())}>
-          {(caption) => <Text class="text-xs font-semibold text-description">{caption()}</Text>}
-        </If>
-        <Text class="text-sm font-semibold text-title">{q().prompt}</Text>
-      </View>
-      <If when={preview() !== null} else={options()}>
-        <View class="flex-row items-start gap-3">
-          <View class="flex-1">{options()}</View>
-          <View testID={`preview:${id()}`} class="flex-[1.2] rounded-[10px] bg-fill-weak px-3 py-2.5">
-            <Text class="select-text font-mono text-xs leading-[19px] text-body">{preview() ?? ""}</Text>
+      <QuestionPage page={page} docked={props.docked} multiple={n() > 1} index={i()}>
+        <View class="gap-0.5">
+          <If when={props.item().declinable}>
+            <Text testID={`qorigin:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).origin}</Text>
+          </If>
+          <If when={questionCaption(q())}>
+            {(caption) => <Text class="text-xs font-medium text-description">{caption()}</Text>}
+          </If>
+          <Text class="text-sm font-medium text-title">{q().prompt}</Text>
+        </View>
+        <If when={preview() !== null} else={options()}>
+          <View class="flex-row items-start gap-3">
+            <View class="flex-1">{options()}</View>
+            <View testID={`preview:${id()}`} class="flex-[1.2] rounded-[10px] bg-fill-weak px-3 py-2.5">
+              <Text class="select-text font-mono text-xs leading-[19px] text-body">{preview() ?? ""}</Text>
+            </View>
           </View>
-        </View>
-      </If>
+        </If>
+      </QuestionPage>
       <If when={s.card<boolean>(id(), "refused", false)}>
         <Text testID={`qrefused:${id()}`} role="alert" class="text-xs text-danger">{ANSWER_REFUSED}</Text>
       </If>
-      <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row items-center gap-2">
+      <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row flex-wrap items-center gap-2">
         <If when={n() > 1 && i() > 0}>
           <Button testID={`qprev:${id()}`} label="上一题" variant="tertiary" onPress={() => s.setCard(id(), { tab: i() - 1 })} />
         </If>
@@ -267,7 +329,7 @@ function Answered(props: { item: () => QuestionItem; store: Store }) {
               {(answer) => (
                 <View class="flex-row items-center gap-1.5">
                   <Icon name="check" size={14} color={ink.successFg} />
-                  <Text class="text-sm font-semibold text-title">{answer()}</Text>
+                  <Text class="text-sm font-medium text-title">{answer()}</Text>
                   <If when={props.item().resolution}>{(r) => <Text class="text-xs text-description">{`· ${r()}`}</Text>}</If>
                 </View>
               )}
@@ -306,7 +368,18 @@ export function questionWhere(store: Store, item: QuestionItem) {
   };
 }
 
-export function QuestionCard(props: { item: () => QuestionItem; store: Store }) {
+export function QuestionCard(props: { item: () => QuestionItem; store: Store; docked?: boolean }) {
+  const current = questionInDock(props.store);
+  return (
+    <If when={props.docked || current() !== props.item().id} else={
+      <Text class="truncate text-[13px] text-description">{`提问 · ${props.item().questions[0]?.prompt ?? ""}`}</Text>
+    }>
+      <QuestionBody item={props.item} store={props.store} docked={props.docked} />
+    </If>
+  );
+}
+
+function QuestionBody(props: { item: () => QuestionItem; store: Store; docked?: boolean }) {
   const state = () => props.item().state;
   const status = () => questionStatus(props.store, props.item());
   const historical = () => status().historical;
@@ -325,7 +398,7 @@ export function QuestionCard(props: { item: () => QuestionItem; store: Store }) 
       badge={badge()}
     >
       <If when={state() === "waiting" && !historical() && !textOnly()}>
-        <WaitingQuestion item={props.item} store={props.store} />
+        <WaitingQuestion item={props.item} store={props.store} docked={props.docked} />
       </If>
       <If when={historical() || textOnly() || state() === "unanswered"}>
         <Each of={props.item().questions} key="index">

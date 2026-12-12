@@ -3,6 +3,7 @@
 import { cleanup, Image, keyboardFrame, safeArea, signal, Text, token, View, windowSize, type ImageAsset } from "nsh";
 import { OtpInput, Sheet } from "nsh/base";
 import { Icon, ink, Spinner } from "../../kit";
+import { FirstRun } from "./FirstRun";
 import githubMark from "../../../../assets/icons/mobile/github-mark.svg";
 import googleIcon from "../../../../assets/icons/mobile/google.svg";
 import type { onboarding } from "../../../enrollment/onboarding";
@@ -30,7 +31,7 @@ function Glyph(props: { src: ImageAsset; untinted?: boolean }) {
   return <Image src={props.src} style={{ width: 19, height: 19, ...(props.untinted ? {} : { tintColor: token("title") }) }} />;
 }
 
-export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRelay; methods?: SignInMethods }) {
+export function SignInPage(props: { form: Flow; email: boolean; tour?: () => void; relay?: MobileRelay; methods?: SignInMethods }) {
   // The address lives in the flow: coming back from the code step ("换个邮箱") or from an error finds it still typed.
   const email = () => props.form.drafts().email;
   const busy = props.form.task.busy;
@@ -42,13 +43,16 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
   const hasSocial = () => !!(githubAction() || googleAction());
   const methods = () => !!(hasSocial() || passkeyAction());
   const relayOpen = signal(false);
-  return (
-    <AccountPage testID="account-signin" center>
-      <View class="items-center gap-3.5 pt-[64px]">
-        <LogoTile />
+  const arrivalSize = () => Math.max(128, Math.min(methods() ? 204 : 276, windowSize().height - safeArea().top - safeArea().bottom - (methods() ? 574 : 404)));
+  // Mount the real fields only at the last stop. Drafts live on the flow across back/forward.
+  const fields = () => (
+      <View class="w-full max-w-[416px] items-center self-center" classList={{ "gap-2 pt-2": !!props.tour, "gap-3.5 pt-[64px]": !props.tour }}>
+        <If when={!props.tour}><LogoTile /></If>
         <Text role="header" class="mt-1 text-[26px] font-semibold leading-[32px] text-title">登录 Bosun</Text>
-        <Text class="max-w-[300px] text-center text-[14px] leading-[20px] text-subtitle">登录或注册，跨设备同步你的工作区</Text>
-        <View class="mt-3 w-full gap-3.5">
+        <Text class="max-w-[320px] text-center text-[14px] leading-[20px] text-subtitle">
+          {props.tour ? "使用电脑上的账号登录，按提示确认这台设备。" : "登录或注册，跨设备同步你的工作区"}
+        </Text>
+        <View class="w-full" classList={{ "mt-2 gap-2": !!props.tour, "mt-3 gap-3.5": !props.tour }}>
           <If when={methods()}>
             <View class="gap-2.5">
               <If when={githubAction()}>{(open) => (
@@ -72,7 +76,7 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
             <Field testID="enrollment-email" label="邮箱地址" value={email()} onChange={(next) => {
               props.form.setDraft("email", next);
               if (props.form.task.error()) props.form.task.error.set(null);
-            }} onSubmit={submit} autoFocus
+            }} onSubmit={submit} autoFocus={!props.tour}
               placeholder="you@example.com" keyboardType="email-address" autoComplete="email" disabled={busy()} />
           </If>
           <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
@@ -97,8 +101,14 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
         )}</If>
         <Text class="max-w-[300px] text-center text-[13px] leading-[18px] text-description">新邮箱将自动创建账号并开启云端加密同步</Text>
       </View>
+  );
+  return (
+    <>
+      <If when={props.tour} else={<AccountPage testID="account-signin" center>{fields()}</AccountPage>}>
+        {remember => <FirstRun remember={remember()} busy={busy()} arrivalSize={arrivalSize()} renderForm={fields} />}
+      </If>
       <If when={relayOpen() ? props.relay : undefined}>{(relay) => <RelaySheet change={relay().change} close={() => relayOpen.set(false)} />}</If>
-    </AccountPage>
+    </>
   );
 }
 
@@ -226,7 +236,7 @@ export function VerificationPage(props: { form: Flow; email: string; resendAt: n
           primary
           disabled={busy() || !ready()}
           onPress={submit}
-          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" /> : undefined}
+          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor={ink.onPrimary} /> : undefined}
         />
         <View class="flex-row flex-wrap items-center justify-center gap-1">
           <Text class="text-[13px] text-description">没收到验证码？</Text>

@@ -3,12 +3,13 @@
 // the machines the store holds, so a later report (the fixture's "report more" button) reaches it only
 // when the refresh control re-reads the source.
 import { shiftUsageDay, USAGE_DAYS, type UsageSummary } from "@bosun/identity";
-import { mount, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { AppShell } from "../src/AppShell";
 import { FakeDataSource } from "./fixtures/fake";
 import type { Machine } from "../src/data/types";
 import { localDay } from "../src/data/usageModel";
 import { createStore } from "../src/store";
+import { RuntimeContext } from "../src/ui/DetailsPanel";
 import { Seg } from "../src/ui/usage/UsageBar";
 
 const A = "use_aaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -49,13 +50,14 @@ class Source extends FakeDataSource {
   override async machines(): Promise<Machine[]> {
     return [
       { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", runtimes: [{
-        id: "agy", version: null, login: "logged_in", accountCount: null, limits: [],
+        id: "agy", version: null, login: "logged_in", profiles: ["agy_native_default"], accountCount: null, limits: [],
         nativeUsage: [{ label: "Gemini Models · weekly 剩余", value: 26, unit: "%", at: Date.now(), resetAt: Date.now() + 2 * 86400000 },
           { label: "今日输入", value: 72513, unit: "tokens", at: Date.now() }],
         turnUsage: ["", "fixture-thread"].map(thread => ({
           day: new Date().toISOString().slice(0, 10), at: Date.now(), thread, input: 1987, output: 10, cached: 20,
         })),
-        contextUsage: { used: 12300, size: 200000, at: Date.now() },
+        contextUsage: { threadId: "fixture-thread", used: 12300, size: 200000, at: Date.now() },
+        contextUsages: [{ threadId: "previous", used: 20000, size: 200000, at: Date.now() - 1000 }],
       }], machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
         usageSources: [{ id: "example", host: "meter.example", runtime: "all",
           values: { used: 5000, limit: 20000, balance: 11234, tokens: 4002 }, error: "最近刷新失败" }],
@@ -71,6 +73,16 @@ mount(() => {
   source.setConnection("connected");
   const store = createStore(source);
   void store.load();
+  if (host.params.context) {
+    const selection = signal("mini");
+    return <View class="flex-1 bg-surface">
+      <RuntimeContext threadId={selection() === "fresh" || selection() === "previous" ? selection() : "fixture-thread"} machine={store.machine(selection() === "peer" ? "peer" : "mini")}
+        runtime={selection() === "other" ? "Codex" : "Antigravity"} now={Date.now()} />
+      <Each of={["mini", "peer", "other", "fresh", "previous"]}>{id =>
+        <View testID={id()} onPress={() => selection.set(id())}><Text>{id()}</Text></View>
+      }</Each>
+    </View>;
+  }
   return (
     <View class="flex-1">
       <Seg testID="fixture-report-more" label="Report more" on={false} onPress={() => { source.extra += 500_000_000; }} />

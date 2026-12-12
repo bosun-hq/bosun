@@ -23,6 +23,48 @@ const openPicker = async (app: App) => {
 };
 const type = (app: App, value: string) => app.type("id:new-thread-input", value);
 
+test("an empty account explains desktop sign-in, links to this account and keeps search results separate", async () => {
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, width: 320, height: 568,
+    host: { params: { firstThread: "unpaired" } } });
+  await app.waitFor("id:first-thread-account");
+  expect(text(app)).toContain("登录同一账号");
+  expect(app.shows("id:first-thread-start")).toBe(false);
+  expect(undersized(await touchTargets(app))).toEqual([]);
+  await app.press("id:first-thread-account");
+  await app.waitFor("id:account-name");
+  await app.press("id:mobile-back");
+  await app.waitFor("id:first-thread-account");
+  await app.press("id:thread-search");
+  await app.type("id:thread-query", "hello");
+  await app.waitFor("text:没有符合条件的线程");
+  expect(app.shows("id:first-thread-account")).toBe(false);
+});
+
+test("the first thread uses the normal composer, selected project and machine", async () => {
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, colorScheme: "dark",
+    host: { params: { firstThread: "ready" } } });
+  await app.waitFor("id:first-thread-start");
+  expect(app.shows("id:first-thread-account")).toBe(false);
+  await app.press("id:first-thread-start");
+  await app.waitFor("id:new-thread-project");
+  await type(app, "解释这个项目的结构");
+  await app.press("id:send");
+  await app.waitFor("id:thread-screen");
+  expect(created(app)).toMatchObject({ machineId: "mac-mini", projectId: "prj_pay-gateway", text: "解释这个项目的结构" });
+});
+
+test("no first-thread shortcut while discovering machines, offline, signed out of runtimes or missing projects", async () => {
+  for (const params of [{ firstThread: "pending" }, { firstThread: "offline" }, { firstThread: "ready", noRuntime: "1" },
+    { firstThread: "ready", projects: "none" }]) {
+    const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, host: { params } });
+    await app.waitFor("id:thread-list-empty");
+    await app.wait(500);
+    expect(app.shows("id:first-thread-start")).toBe(false);
+    expect(app.shows("id:first-thread-account")).toBe(false);
+    app.dispose();
+  }
+});
+
 test("default: the most recent project, its machine, folder, branch, mode and the composer", async () => {
   const app = await start();
   await app.waitFor("id:new-thread-project");
@@ -157,8 +199,7 @@ test("sending creates the thread with the chosen machine, project, model and eff
   await type(app, "把支付回调超时改成可配置");
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
-  // The model row opens the list; choosing a model applies it and returns to the first level, where the effort is a slider.
-  await app.press("id:model-current");
+  // The model list and effort segments share a single sheet.
   await app.press("id:model-option:claude-sonnet-5-5");
   await app.waitFor("id:model-level-one");
   await app.drag("id:model-effort-slider >> label:思考强度：中", { x: 100 });
@@ -182,15 +223,12 @@ test("the model sheet lists the machine's runtimes and models with Medium as the
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
   const t = text(app);
-  // Level 1 names the chosen model with its effort; the list (level 2) has one card per runtime of the project's machine.
   for (const s of ["Opus 5.5", "Claude", "思考强度", "中"]) expect(t).toContain(s);
   expect(app.shows("id:model-effort-slider")).toBe(true);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   const list = text(app);
   for (const s of ["选择模型", "Claude", "DSH", "Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5"]) expect(list).toContain(s);
-  await app.press("id:model-back");
-  await app.waitFor("id:model-level-one");
+  expect(app.shows("id:model-runtime:DSH")).toBe(true);
   // The default effort is selected before anything is pressed: sending now carries Medium.
   await app.back();
   await type(app, "x");
@@ -202,7 +240,7 @@ test("a runtime without a model catalog offers its default honestly", async () =
   const app = await start();
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:DSH");
   await app.waitFor("id:model-use-default");
   expect(text(app)).toContain("这台机器尚未提供模型目录");
   await app.press("id:model-use-default");
@@ -224,7 +262,7 @@ test("the DSH consent sheet states the profile in full; 取消 sends nothing", a
   const app = await start();
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:DSH");
   await app.waitFor("id:model-use-default");
   await app.press("id:model-use-default");
   await app.waitFor("id:model-level-one");
@@ -308,16 +346,8 @@ test("every control of the model sheet is at least 44pt", async () => {
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
   const targets = await touchTargets(app);
-  for (const id of ["model-current", "model-effort-slider"]) expect(targets[id]).toBeDefined();
+  for (const id of ["model-done", "model-effort-slider", "model-runtime:DSH", "model-option:claude-opus-5-5"]) expect(targets[id]).toBeDefined();
   expect(undersized(targets)).toEqual([]);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
-  // The probe keeps its first report until it is pressed again: wait for the second level's own controls.
-  await app.press("id:probe-touch");
-  await app.waitFor("text:/^touch:model-back=/");
-  const list = await touchTargets(app);
-  for (const id of ["model-back", "model-option:claude-opus-5-5"]) expect(list[id]).toBeDefined();
-  expect(undersized(list)).toEqual([]);
 });
 
 test("dark mode renders the page and both sheets", async () => {
@@ -330,4 +360,19 @@ test("dark mode renders the page and both sheets", async () => {
   await app.press("id:runtime-chip");
   await app.waitFor("id:model-sheet");
   expect(text(app)).toContain("思考强度");
+});
+
+
+test("no available runtime links to the correct machine and cannot send a fallback selection", async () => {
+  const app = await start({ noRuntime: "1" });
+  await type(app, "保留这份草稿");
+  expect(app.shows("id:runtime-chip >> text:暂无可用运行时 · 查看机器")).toBe(true);
+  expect(app.enabled("id:send")).toBe(false);
+  await app.press("id:runtime-chip");
+  await app.waitFor("id:machine-screen");
+  expect(app.texts()).toContain("Mac mini");
+  expect(app.shows("id:machine-runtimes >> text:暂无可用运行时")).toBe(true);
+  await app.press("id:mobile-back");
+  await app.waitFor("id:new-thread-input");
+  expect(app.value("id:new-thread-input")).toBe("保留这份草稿");
 });

@@ -2,9 +2,10 @@
 // target, quoted snapshots), the input and a toolbar; a quiet meta row below it.
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
 import { CarryOnChip } from "./PausedActions";
-import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { batch, cleanup, computed, effect, type InputRef, keymap, Picker, platform, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
-import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
+import { createComposerPaste } from "../data/composer-paste";
+import { pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { switchProfile } from "../data/native-profiles";
@@ -14,68 +15,62 @@ import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
 import { ComposerMentionChips, ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
 import { createDispatchPicker, DispatchPickerPopup } from "./DispatchPicker";
-import { Button, Chip, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
+import { Button, Chip, CopyButton, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
 import { LimitIcon } from "./limits/parts";
 import { LimitQueueChips, LimitStrip, limitPlaceholder } from "./limits/Strip";
 import { AttachmentTray, StorageUnavailableBanner } from "./media/Attachments";
 import { sendBlockedHint } from "./media/model";
 import type { ModelChoice } from "../models";
 import { threadPicker } from "../threadPicker";
+import { followValue } from "./motion";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
 import { AdoptionNotice, ProfileChip } from "./ProfileChip";
 import { chipOf, WorkspaceChip } from "./WorkspaceChip";
+import { registerQuestionFocus } from "./cards/questionFocus";
 import { compositionTracker } from "./ime";
 
-/** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
- * the input is empty, send otherwise (disabled while there is nothing to send). The two icons cross-fade
- * and scale in place (opacity and transform, 150ms ease-out; none under reduced motion). While the
- * usage limit holds, the send face is the 排队 icon (#116 A2). */
+const actionLabel = { stop: "中断", send: "发送", steer: "插话发送", queue: "排队发送" };
+type Action = keyof typeof actionLabel;
+
+/** One focus and hit target. Only the inert faces move, even when the draft changes mid-transition. */
 function ActionSlot(props: {
-  mode: () => "stop" | "send";
+  mode: () => Action;
   ready: () => boolean;
   gated: () => boolean;
-  label: () => string;
-  size?: number;
   onSend: () => void;
   onStop: () => void;
 }) {
-  const size = props.size ?? 32;
-  const swap = createAnimatedValue(props.mode() === "stop" ? 1 : 0);
-  effect(() => {
-    const to = props.mode() === "stop" ? 1 : 0;
-    if (reduceMotion()) swap.set(to);
-    else void swap.timing(to, { duration: 150, easing: Easing.bezier(0, 0, 0.2, 1) });
-  });
-  const face = { width: size, height: size };
-  const inert = { pointerEvents: "none" as const };
-  const sendFace = { ...face, ...inert, opacity: swap.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }),
-    scale: swap.interpolate({ inputRange: [0, 1], outputRange: [1, 0.85] }) };
-  const stopFace = { ...face, ...inert, opacity: swap, scale: swap.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) };
+  const mode = computed(props.mode);
+  const stopping = () => mode() === "stop";
+  const primary = () => props.ready() && !props.gated();
+  const face = (action: Action) => {
+    const amount = followValue(() => mode() === action ? 1 : 0, 160);
+    return { pointerEvents: "none" as const, opacity: amount, scale: amount.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) };
+  };
+  const send = face("send"), steer = face("steer"), queue = face("queue"), stop = face("stop");
+  const fill = () => primary() ? "bg-primary" : "bg-fill";
+  const color = () => primary() ? ink.onPrimary : ink.description;
+  const circle = "absolute inset-0 items-center justify-center rounded-full";
   return (
     <View
       ref={measured("desk:composer-send")}
       role="button"
-      testID={props.mode() === "stop" ? "interrupt" : "send"}
-      accessibilityLabel={props.mode() === "stop" ? "中断" : props.label()}
-      disabled={props.mode() === "send" && !props.ready()}
+      testID={stopping() ? "interrupt" : "send"}
+      accessibilityLabel={actionLabel[mode()]}
+      tooltip={mode() === "steer" ? "插话 · 立即参考" : mode() === "queue" && !props.gated() ? "排队 · 本轮后发" : actionLabel[mode()]}
+      disabled={!stopping() && !props.ready()}
       desktop={{ windowDrag: false }}
-      onPress={() => { if (props.mode() === "stop") props.onStop(); else if (props.ready()) props.onSend(); }}
-      class="shrink-0 items-center justify-center rounded-full active:opacity-80"
+      onPress={() => { if (stopping()) props.onStop(); else if (props.ready()) props.onSend(); }}
+      class="relative h-8 w-8 shrink-0 items-center justify-center rounded-full active:opacity-80"
       focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
-      style={face}
     >
-      <View class="absolute items-center justify-center rounded-full"
-        classList={{ "bg-primary": props.ready() && !props.gated(), "bg-fill": !props.ready() || props.gated() }} style={sendFace}>
-        <If when={props.gated()} else={<Icon name="arrowUp" size={16} color={props.ready() ? ink.onPrimary : ink.description} />}>
-          <LimitIcon name="queue" color={ink.title} />
-        </If>
-      </View>
-      <View class="absolute items-center justify-center rounded-full bg-fill" style={stopFace}>
-        <Icon name="stop" size={16} color={ink.subtitle} />
-      </View>
+      <View class={`${circle} ${fill()}`} style={send}><Icon name="arrowUp" size={16} color={color()} /></View>
+      <View class={`${circle} ${fill()}`} style={steer}><Icon name="arrowRight" size={16} color={color()} /></View>
+      <View class={`${circle} ${fill()}`} style={queue}><LimitIcon name="queue" color={props.gated() ? ink.title : color()} /></View>
+      <View class={`${circle} bg-fill`} style={stop}><Icon name="stop" size={16} color={ink.subtitle} /></View>
     </View>
   );
 }
@@ -86,20 +81,6 @@ export function DraftRecovery(props: { store: Store }) {
   const retrying = signal<string | null>(null);
   const dismissing = signal<string | null>(null);
   const dismissFailed = signal<string | null>(null);
-  const feedback = signal<{ receipt: string; label: string } | null>(null);
-  async function copy(receipt: string) {
-    copying.set(receipt);
-    try {
-      const text = await s.unresolvedDraftText(receipt);
-      if (text === undefined) return;
-      await Clipboard.writeText(text);
-      feedback.set({ receipt, label: "已复制" });
-    } catch {
-      feedback.set({ receipt, label: "复制失败，重试" });
-    } finally {
-      copying.set(null);
-    }
-  }
   async function retry(receipt: string) {
     retrying.set(receipt);
     try { await s.retryUnresolvedDraft(receipt); }
@@ -158,10 +139,10 @@ export function DraftRecovery(props: { store: Store }) {
                   <Button variant="tertiary" testID={`retry-unresolved-draft:${receipt()}`} disabled={retrying() !== null || dismissing() !== null}
                     label={retrying() === receipt() ? "正在重试…" : "重试发送"} onPress={() => void retry(receipt())} />
                 </If>
-                <Button variant="tertiary" testID={`copy-unresolved-draft:${receipt()}`} disabled={copying() !== null}
-                  label={feedback()?.receipt === receipt() ? feedback()!.label : s.unresolvedDrafts().length === 1
+                <CopyButton variant="tertiary" testID={`copy-unresolved-draft:${receipt()}`} disabled={copying() !== null}
+                  label={s.unresolvedDrafts().length === 1
                     ? "复制原文" : `复制第 ${s.unresolvedDrafts().indexOf(receipt()) + 1} 条原文`}
-                  onPress={() => void copy(receipt())} />
+                  text={() => s.unresolvedDraftText(receipt())} onCopying={active => copying.set(active ? receipt() : null)} />
                 <If when={s.canDismissUnresolvedDraft()}>
                   <Button variant="tertiary" testID={`dismiss-unresolved-draft:${receipt()}`}
                     disabled={retrying() !== null || dismissing() !== null || copying() !== null}
@@ -192,10 +173,12 @@ export function Composer(props: {
   const s = props.store;
   // The draft lives in the store, per thread: switching threads saves and restores it.
   const draft = s.draft;
+  const { paste, pending: readingPaste } = createComposerPaste(s, { draft, identity: s.selectedId });
   const settings = () => s.preferences.state().value;
   const commandEnter = () => platform.desktop && settings().device.sendShortcut === "command_enter";
   const queuesByDefault = () => settings().account.duringRun === "queue";
   let input: InputRef | undefined;
+  const measureInput = measured(props.secondary ? "desk:split-composer-input" : "desk:composer-input");
   let cardRef: ViewRef | undefined;
   const cardWidth = signal(0);
   const modelOpenRequest = signal(0);
@@ -226,7 +209,7 @@ export function Composer(props: {
   const take = (queue: boolean) => {
     const text = draft().trim();
     // Quotes or attachments alone make a message too; a failed upload holds the message back.
-    if ((!text && !s.quotes().length && s.attachments().length === 0) || !s.canSend() || s.waitingSend()) return null;
+    if ((!text && !s.quotes().length && s.attachments().length === 0) || readingPaste() || !s.canSend() || s.waitingSend()) return null;
     // The thread's run state is still loading: sending now could pick the wrong mode. The draft stays.
     if (s.refuseUnsettled()) return null;
     if (s.uploadsOpen()) {
@@ -246,15 +229,6 @@ export function Composer(props: {
     if (!availability.available) return;
     const picked = await Picker.pickFiles({ multiple: true, maxSize: 50_000_000 }).catch(() => []);
     await attachEntries(picked.map((f) => ({ name: f.name, type: f.type, size: f.size, file: f.file })));
-  };
-  /** Files pasted with their bytes (a screenshot, a copied image) are attached as picked ones are, after the same storage
-   * check; the pasted text goes in as text, as before. Files copied in Finder arrive only as `file:` URLs, which this app
-   * has no filesystem grant to read: those stay with the picker. */
-  const pasted = async (files: readonly File[]) => {
-    if (!files.length) return;
-    const availability = await s.checkAttachmentStorage();
-    if (!availability.available) return;
-    await attachEntries(pastedFileEntries(files));
   };
   const submit = (alternate = false) => {
     const text = take(alternate ? !queuesByDefault() : queuesByDefault());
@@ -320,6 +294,7 @@ export function Composer(props: {
     s.taskRetryRequest() !== null ||
     (!props.secondary && s.split.layout().open && s.split.expanded()) ||
     modalHeld();
+  registerQuestionFocus(s, () => input?.focus(), covered);
   const menu = createComposerMenu({
     draft,
     setDraft: (value) => draft.set(value),
@@ -480,7 +455,7 @@ export function Composer(props: {
         <ComposerMentionChips controller={menu} compact={props.compact} />
         <View class="px-4 pt-2">
           <Input
-            ref={(ref) => { input = ref; }}
+            ref={(ref) => { input = ref; measureInput(ref); }}
             testID="composer"
             accessibilityLabel="消息"
             multiline
@@ -492,7 +467,7 @@ export function Composer(props: {
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
-            onPaste={(event) => void pasted(event.files)}
+            pasteBehavior="report" onPaste={event => void paste(event, input)}
             onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); composition(false); }}
@@ -504,7 +479,7 @@ export function Composer(props: {
         <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
         <DispatchPickerPopup picker={dispatch} anchorRef={() => cardRef} width={cardWidth} />
         <View class="flex-row items-center gap-1 px-2.5 pb-2.5 pt-1">
-          <View class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
+          <View ref={measured("desk:composer-attach")} class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
           <ModePicker store={s} compact={props.compact} openRequest={modeOpenRequest} />
           <ProfileChip store={s} compact={props.compact} />
           <View class="min-w-0 flex-1" />
@@ -530,6 +505,7 @@ export function Composer(props: {
           <If when={location()}>
             {(l) => (
               <ModelPicker testID="runtime" machine={machine()?.name ?? "目标机器"} contextKey={JSON.stringify([l().machineId, s.selectedId(), s.loadedId(), s.summary()?.runtimeEpoch ?? 0])}
+                inventory={machine()} onManage={() => s.openSettingsSection("runtimes")}
                 catalogs={props.modelPicker?.catalogs ?? picker().catalogs}
                 value={props.modelPicker?.value ?? picker().current}
                 onSelect={props.modelPicker?.onSelect ?? (s.canChangeSettings() ? choose : undefined)}
@@ -542,11 +518,10 @@ export function Composer(props: {
             )}
           </If>
           <ActionSlot
-            mode={() => s.working() && !hasContent() ? "stop" : "send"}
-            ready={() => hasContent() && s.canSend()}
+            mode={() => s.working() && !hasContent() ? "stop" : s.limits.gated() ? "queue"
+              : !s.working() ? "send" : queuesByDefault() ? "queue" : "steer"}
+            ready={() => hasContent() && !readingPaste() && s.canSend()}
             gated={() => s.limits.gated()}
-            label={() => s.limits.gated() ? "排队发送" : s.working() ? (queuesByDefault() ? "排队发送" : "插话发送") : "发送"}
-            size={props.compact ? 27 : undefined}
             onSend={primary}
             onStop={() => void s.interrupt()}
           />

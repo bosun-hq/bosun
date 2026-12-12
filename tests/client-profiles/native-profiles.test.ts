@@ -48,12 +48,12 @@ describe("offering DSH for a new thread or a switch", () => {
     expect(profileOffer(machine("dev_a", "Mac mini"), "claude")).toBeUndefined();
   });
 
-  test("the model catalogs keep DSH listed but disabled with the reason; the thread's own runtime and an unhealthy one keep theirs", () => {
+  test("the model catalogs hide DSH until the verified inventory offers its profile", () => {
     const host = machine("dev_a", "Mac mini");
     const catalogs = withProfileOffers(runtimeCatalogs(host, ["Claude Code", "DSH"]), host);
-    expect(catalogs.find(c => c.runtime === "DSH")).toMatchObject({ disabled: true, unavailable: "Mac mini 上的 Bosun 需要更新后才能使用 DSH。" });
+    expect(catalogs.find(c => c.runtime === "DSH")).toBeUndefined();
     expect(catalogs.find(c => c.runtime === "Claude Code")?.disabled).toBe(false);
-    expect(withProfileOffers(runtimeCatalogs(host, ["Claude Code", "DSH"]), host, "DSH").find(c => c.runtime === "DSH")?.disabled).toBe(false);
+    expect(withProfileOffers([{ runtime: "DSH", models: [] }], host)).toEqual([]);
     const offered = machine("dev_a", "Mac mini", { runtimes: [runtime("claude"), runtime("dsh", { profiles: [DSH] })] });
     expect(withProfileOffers(runtimeCatalogs(offered, ["Claude Code", "DSH"]), offered).find(c => c.runtime === "DSH")?.disabled).toBe(false);
   });

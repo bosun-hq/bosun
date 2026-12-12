@@ -1,6 +1,6 @@
 import { EmailReset } from "./EmailReset";
-import { cleanup, Clipboard, Image, signal, Text, token, View, windowSize, type JSX } from "nsh";
-import { Checkbox, Input, OtpInput } from "nsh/base";
+import { cleanup, Clipboard, Image, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
+import { Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
 import githubMark from "../../../assets/icons/mobile/github-mark.svg";
 import googleIcon from "../../../assets/icons/mobile/google.svg";
@@ -8,7 +8,7 @@ import { describeError } from "../../enrollment/diagnostics";
 import type { OAuthProvider } from "../../enrollment/adapter";
 import { recoveryGroupInput } from "../../enrollment/recovery-group";
 import type { Onboarding } from "./Onboarding";
-import { Button, Icon, ink, Spinner } from "../kit";
+import { Checkbox, Button, Icon, ink, Spinner } from "../kit";
 import { Actions, DialogTitle, ErrorText, LogoTile, SecretField } from "./parts";
 
 const below = (marginTop: number) => ({ marginTop });
@@ -44,7 +44,7 @@ export function AuthPrimaryButton(props: {
         <Text class="text-[13.5px] font-medium text-primary-foreground">{props.label}</Text>
         <Icon name="chevronRight" size={14} color={ink.onPrimary} />
       </>}>
-        <Spinner size={15} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" />
+        <Spinner size={15} color={ink.onPrimary} trackColor={ink.onPrimary} />
         <Text class="text-[13.5px] font-medium text-primary-foreground">{props.busyLabel ?? props.label}</Text>
       </If>
     </View>
@@ -105,7 +105,11 @@ function InlineError(props: { form: Onboarding }) {
 
 export type DesktopSignInMethods = { github?: () => void; google?: () => void; passkey?: () => void };
 
-export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMethods; onLocalMode?: () => void }) {
+export function SignInForm(props: {
+  form: Onboarding; methods?: DesktopSignInMethods; onLocalMode?: () => void;
+  /** The first-run page already shows the brand, why to sign in and a local shortcut. */
+  embedded?: boolean;
+}) {
   const email = () => props.form.drafts().email;
   const busy = props.form.task.busy;
   const valid = () => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email().trim());
@@ -115,28 +119,29 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
   const googleAction = () => props.methods?.google ?? (props.form.canSignInWithOAuth && props.form.providers().google ? () => props.form.signInWithOAuth("google") : undefined);
   const hasSocial = () => !!(githubAction() || googleAction());
   const hasBothSocial = () => !!(githubAction() && googleAction());
-  const hasOtherMethods = () => !!(hasSocial() || passkeyAction());
+  const hasOtherMethods = () => !!(hasSocial() || (!props.embedded ? passkeyAction() : undefined));
 
   return (
     <View>
-      <View class="px-7 pb-6 pt-7">
-        {/* centered brand header */}
-        <View class="items-center">
-          <LogoTile size={40} />
-          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
-          <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
-        </View>
+      <View class={props.embedded ? "p-5" : "px-7 pb-6 pt-7"}>
+        <If when={!props.embedded}>
+          <View class="items-center">
+            <LogoTile size={40} />
+            <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
+            <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
+          </View>
+        </If>
 
         {/* Top Social OAuth Row (signature layout) */}
         <If when={hasOtherMethods()}>
-          <View class="mt-6 gap-2.5">
+          <View class="gap-2.5" classList={{ "mt-6": !props.embedded }}>
             <If when={hasSocial()}>
               <View class="flex-row gap-2.5">
                 <If when={githubAction()}>{(action) => (
                   <SocialButton
                     testID="enrollment-github"
                     provider="github"
-                    label={hasBothSocial() ? "GitHub" : "使用 GitHub 登录"}
+                    label={props.embedded && windowSize().width >= 440 ? "GitHub 登录" : hasBothSocial() ? "GitHub" : "使用 GitHub 登录"}
                     accessibilityLabel="使用 GitHub 登录"
                     disabled={busy()}
                     onPress={action()}
@@ -146,7 +151,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
                   <SocialButton
                     testID="enrollment-google"
                     provider="google"
-                    label={hasBothSocial() ? "Google" : "使用 Google 登录"}
+                    label={props.embedded && windowSize().width >= 440 ? "Google 登录" : hasBothSocial() ? "Google" : "使用 Google 登录"}
                     accessibilityLabel="使用 Google 登录"
                     disabled={busy()}
                     onPress={action()}
@@ -154,7 +159,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
                 )}</If>
               </View>
             </If>
-            <If when={passkeyAction()}>{(action) => (
+            <If when={!props.embedded ? passkeyAction() : undefined}>{(action) => (
               <View
                 role="button"
                 testID="enrollment-passkey"
@@ -172,7 +177,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
             )}</If>
           </View>
 
-          <View class="my-5 flex-row items-center gap-3">
+          <View class={props.embedded ? "my-3 flex-row items-center gap-2.5" : "my-5 flex-row items-center gap-3"}>
             <View class="h-px flex-1 bg-hairline" />
             <Text class="text-xs text-helper">或使用邮箱</Text>
             <View class="h-px flex-1 bg-hairline" />
@@ -180,7 +185,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
         </If>
 
         {/* Email Form */}
-        <View class="gap-3.5" style={!hasOtherMethods() ? below(22) : undefined}>
+        <View class="gap-3.5" style={!props.embedded && !hasOtherMethods() ? below(22) : undefined}>
           <View class="gap-1.5">
             <Text class="text-xs font-medium text-subtitle">邮箱地址</Text>
             <Input
@@ -207,7 +212,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
 
           <AuthPrimaryButton
             testID="enrollment-submit-sign-in"
-            label="继续"
+            label={props.embedded ? "发送登录验证码" : "继续"}
             busy={busy()}
             busyLabel="正在发送验证码…"
             disabled={!valid()}
@@ -218,8 +223,16 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
 
       {/* Recessed footer */}
       <AuthCardFooter>
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-xs text-description">新邮箱将自动创建账号</Text>
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <Text class="text-xs leading-4 text-description">{props.embedded ? "也可稍后在「设置 › 账号与设备」登录" : "新邮箱将自动创建账号"}</Text>
+          <If when={props.embedded ? passkeyAction() : undefined}>{action => (
+            <View testID="enrollment-passkey" role="button" accessibilityLabel="使用通行密钥登录" disabled={busy()}
+              focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+              class="h-6 items-center justify-center rounded-md px-1 hover:bg-fill active:bg-fill-medium"
+              onPress={() => { if (!busy()) action()(); }}>
+              <Text class="whitespace-nowrap text-xs font-medium text-title">使用通行密钥</Text>
+            </View>
+          )}</If>
           <If when={props.onLocalMode}>{(onLocal) => (
             <View
               role="button"
@@ -582,6 +595,7 @@ export function RecoveryCodePanel(props: {
   confirm: () => void;
   busy?: boolean;
   hideTitle?: boolean;
+  scrollFields?: boolean;
   extra?: JSX.Element;
   confirmDisabled?: boolean;
 }) {
@@ -616,7 +630,7 @@ export function RecoveryCodePanel(props: {
     }
     finally { if (alive) { exporting.set(false); props.exporting?.(false); } }
   };
-  return (
+  const fields = () => (
     <View>
       <If when={!props.hideTitle}><DialogTitle>保存你的恢复码</DialogTitle></If>
       <Body top={props.hideTitle ? 0 : 17}>设备全部丢失时，只能用它找回对话。</Body>
@@ -644,13 +658,17 @@ export function RecoveryCodePanel(props: {
       <If when={status()}><Text testID="recovery-export-status" class="text-xs text-warning-fg" style={below(8)}>{status()}</Text></If>
       <If when={props.extra}><View style={below(15)}>{props.extra}</View></If>
       <Checkbox testID="recovery-saved-checkbox" checked={props.saved()} disabled={exporting()}
-        onChange={({ checked }) => props.saved.set(checked)} class="flex-row items-center gap-2" style={below(15)}
-        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
-        indicatorClass="h-[17px] w-[17px] items-center justify-center rounded-[3px] border border-input checked:border-primary checked:bg-primary"
-        indicator={<If when={props.saved()}><Icon name="check" size={13} color={ink.onPrimary} /></If>}>
+        onChange={({ checked }) => props.saved.set(checked)} class="flex-row items-center gap-2" style={below(15)}>
         <Text class="text-sm text-title">我已把恢复码保存在安全的地方</Text>
       </Checkbox>
-      <View class="flex-row justify-end" style={below(18)}>
+    </View>
+  );
+  return (
+    <View class="min-h-0 shrink">
+      <If when={props.scrollFields} else={fields()}>
+        <Scroll class="min-h-0 shrink">{fields()}</Scroll>
+      </If>
+      <View class="shrink-0 flex-row justify-end" style={below(18)}>
         <Button testID="enrollment-saved" label="继续" variant="primary" onPress={props.confirm}
           disabled={!props.saved() || exporting() || !!props.busy || !!props.confirmDisabled} />
       </View>

@@ -1,5 +1,8 @@
+import { readRuntimeSummaries } from "@bosun/identity";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { SqliteEventLog } from "../eventlog.ts";
+import { DaemonStore } from "../store.ts";
 import { ITEMS_SCHEMA } from "../submissions.ts";
 import { cliReadings, ReportedUsage } from "./reported-usage.ts";
 import type { RuntimeInventory } from "./types.ts";
@@ -24,8 +27,30 @@ test("a switched thread keeps its per-runtime counts, context compaction and day
       {runtime:"dsh",thread:"thread",day:"2026-12-10",at:at+1,input:35,output:3,cached:6},
     ]);
     expect(reports.turns().filter(row => !row.thread)).toHaveLength(3);
-    expect(reports.contexts()).toEqual([{runtime:"dsh",used:9,size:80,at:at+2}]);
+    expect(reports.contexts()).toEqual([{runtime:"dsh",threadId:"thread",used:9,size:80,at:at+2}]);
+    add("f","dsh",at+3,{context:{used:3,size:80}});
+    db.query("INSERT INTO items VALUES ('another','a','usage','completed','run',0,0,?)")
+      .run(JSON.stringify({native:{provider:"dsh"}, ts:at+4, data:{context:{used:31,size:100}}}));
+    expect(reports.contexts()).toEqual([
+      {runtime:"dsh",threadId:"another",used:31,size:100,at:at+4},
+      {runtime:"dsh",threadId:"thread",used:3,size:80,at:at+3},
+    ]);
   } finally {db.close();}
+});
+
+test("context readings round-trip scoped identities and reject malformed thread ids", () => {
+  const latest = { threadId: "thread_B", used: 20, size: 80, at: 2 };
+  const first = { threadId: "thread-A", used: 0, size: 80, at: 1 };
+  const legacy = { used: 40, size: 80, at: 3 };
+  const read = (contextUsage: unknown) => readRuntimeSummaries([{
+    id: "dsh", login: "logged_in", contextUsage, contextUsages: [
+      latest, first, legacy, { ...latest, threadId: "" }, { ...latest, threadId: "bad id" }, { ...first, size: 0 },
+    ],
+  }])![0]!;
+  expect(read(latest).contextUsage).toEqual(latest);
+  expect(read(latest).contextUsages).toEqual([latest, first]);
+  expect(read(legacy).contextUsage).toEqual(legacy);
+  expect(read({ ...latest, threadId: 1 }).contextUsage).toBeUndefined();
 });
 
 test("concurrent health refreshes and restarts share one CLI admission", async () => {
@@ -51,9 +76,9 @@ test("concurrent health refreshes and restarts share one CLI admission", async (
 test("HTTP usage rejects remote HTTP and redirects and keeps its previous measurement after a bad response", async () => {
   let calls=0, redirect=false;
   const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){calls++;return redirect?Response.redirect("https://example.invalid/"):Response.json({balance:17});}});
-  const db=new Database(":memory:");
+  const store = new DaemonStore(new SqliteEventLog(":memory:"));
   try {
-    const source=new HttpUsage(db,"machine",600000);
+    const source=new HttpUsage(store,"machine",600000);
     const config={runtime:"all",url:server.url.href,fields:{balance:"balance"},header:"",key:""};
     await expect(source.add("bad",{...config,url:"http://example.invalid"})).rejects.toThrow();
     await source.add("good",config);
@@ -64,7 +89,7 @@ test("HTTP usage rejects remote HTTP and redirects and keeps its previous measur
     await source.refresh(601000,[]);
     expect(source.reports()[0]).toMatchObject({error:"HTTP 302",at:1000,values:{balance:17}});
     expect(calls).toBe(2);
-  } finally {server.stop(true);db.close();}
+  } finally {server.stop(true);store.close();}
 });
 
 test("Antigravity CLI windows preserve the reported group, percentage and reset", () => {
@@ -73,4 +98,34 @@ test("Antigravity CLI windows preserve the reported group, percentage and reset"
   expect(cliReadings("agy", { command: { data } }, 1000)).toEqual([
     { label: "Standard · weekly 剩余", value: 76, unit: "%", at: 1000, resetAt: Date.parse(reset) },
   ]);
+});
+
+test("manual refresh and removal affect only the selected source in the current scope", async () => {
+  const store = new DaemonStore(new SqliteEventLog(":memory:"));
+  const calls: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    calls.push(new URL(request.url).pathname);
+    return Response.json({ balance: calls.length });
+  } });
+  try {
+    const first = new HttpUsage(store, "first", 600000);
+    const second = new HttpUsage(store, "second", 600000);
+    const config = { runtime: "codex", fields: { balance: "balance" }, header: "", key: "" };
+    for (const source of [first, second]) {
+      for (const id of ["a", "b"]) await source.add(id, { ...config, url: new URL(id, server.url).href });
+    }
+    expect(() => first.requestRefresh("a", ["codex"])).toThrow();
+    await first.refresh(100, []);
+    calls.length = 0;
+    first.requestRefresh("b", []);
+    await first.refresh(101, [], "b");
+    expect(calls).toEqual(["/b"]);
+    first.remove("a", () => {});
+    expect(first.reports().map(r => r.id)).toEqual(["b"]);
+    expect(second.reports().map(r => r.id)).toEqual(["a", "b"]);
+    expect(() => first.requestRefresh("a", [])).toThrow();
+  } finally {
+    server.stop(true);
+    store.close();
+  }
 });

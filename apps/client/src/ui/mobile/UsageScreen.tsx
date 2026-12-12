@@ -1,15 +1,15 @@
-// Mobile-Usage: a large header 用量 (with refresh, which re-reads the machines' reports), the 费用 / token / 限制 control
-// and the page of the chosen view. The view and the range live in the store's limit state, as on the desktop, so a deep link
-// to the limits (a limit notice's 详情) lands on 限制. The board shows 限制 first.
-import { computed, Scroll, signal, View } from "nsh";
+// Keep the filters in the same store as the report and the machine's usage links.
+import { computed, effect, Scroll, signal, Text, token, View } from "nsh";
 import { asGroup } from "../a11y";
+import { Icon } from "../kit";
+import { usageBarRuntimes } from "../../data/usage-history";
 import { USAGE_RANGES, type Metric, type UsageRange } from "../../data/usageModel";
 import type { UsageTab } from "../../limitStore";
 import { ChoiceSheet } from "./ChoiceSheet";
 import type { MobileEnv } from "./env";
-import { FilterPill, HeaderButton, LargeHeader } from "./kit";
+import { HeaderButton, TOUCH } from "./kit";
+import { touch } from "./touch";
 import { UsageCost, HitSegmented } from "./UsageCost";
-import { runtimeReadingSections, RuntimeUsageReadings } from "../usage/RuntimeUsageReadings";
 import { UsageLimits } from "./UsageLimits";
 
 const tabs: readonly { id: UsageTab; title: string }[] = [
@@ -18,35 +18,74 @@ const tabs: readonly { id: UsageTab; title: string }[] = [
   { id: "limits", title: "限制" },
 ];
 
-export function UsageScreen(props: { env: MobileEnv }) {
+type Filter = "machine" | "runtime" | "range";
+const titles = { machine: "环境", runtime: "提供方", range: "时间范围" };
+
+function FilterButton(props: { id: Filter; label: string; onPress: () => void }) {
+  const id = `usage-${props.id}`;
+  return (
+    <View testID={id} ref={touch(id)} role="button" accessibilityLabel={`${titles[props.id]}：${props.label}`}
+      onPress={props.onPress} class="shrink-0 justify-center" style={{ minHeight: TOUCH, minWidth: TOUCH }}>
+      <View class="h-7 shrink-0 flex-row items-center gap-1 rounded-[8px] bg-fill-weak px-2 active:bg-fill-medium">
+        <Text class="shrink-0 whitespace-nowrap text-xs font-medium text-title" style={{ fontVariant: ["tabular-nums"] }}>{props.label}</Text>
+        <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("description")} /></View>
+      </View>
+    </View>
+  );
+}
+
+export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   const { store } = props.env;
   const limits = store.limits;
   limits.usageTab.set("limits");
-  const sections = runtimeReadingSections(store);
-  const choosing = signal(false);
-  const rangeLabel = computed(() => USAGE_RANGES.find((r) => r.id === limits.usageRange())?.label ?? "");
-  const metric = (): Metric => (limits.usageTab() === "tokens" ? "tokens" : "cost");
+  const choosing = signal<Filter | null>(null);
+  const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
+  const providers = computed(() => [
+    { id: null, label: "所有提供方" },
+    ...usageBarRuntimes(store.machines(), limits.usageMachine(), limits.usageTab()),
+  ]);
+  const options = { machine: machines, runtime: providers, range: () => USAGE_RANGES };
+  const values = { machine: limits.usageMachine, runtime: limits.usageRuntime, range: limits.usageRange };
+  const label = (id: Filter) => options[id]().find(row => row.id === values[id]())?.label ?? options[id]()[0]!.label;
+  effect(() => {
+    if (!machines().some(row => row.id === limits.usageMachine())) limits.usageMachine.set(null);
+    if (!providers().some(row => row.id === limits.usageRuntime())) limits.usageRuntime.set(null);
+  });
+  const choose = (id: string | null) => {
+    if (choosing() === "range") limits.usageRange.set(id as UsageRange);
+    else {
+      limits.usageAccount.set(null);
+      if (choosing() === "machine") limits.usageMachine.set(id);
+      if (choosing() === "runtime") limits.usageRuntime.set(id);
+    }
+  };
+  const metric = (): Metric => limits.usageTab() === "tokens" ? "tokens" : "cost";
   return (
-    <View testID="usage-screen" class="min-h-0 flex-1">
-      <LargeHeader title="用量"
-        trailing={<HeaderButton icon="refresh" label="刷新" testID="usage-refresh" onPress={() => { limits.refreshUsage(); void store.reloadMachines(); void store.refreshQuota({ manual: true }); }} />} />
-      <View class="mt-2 px-5">
-        <HitSegmented testID="usage-tab" label="视图" items={tabs.map((t) => t.title)} selected={tabs.findIndex((t) => t.id === limits.usageTab())}
-          onChange={(i) => limits.usageTab.set(tabs[i]!.id)} />
+    <View testID="usage-screen" class="min-h-0 flex-1 bg-surface">
+      <View class="h-[52px] flex-row items-center gap-1 pl-4 pr-2">
+        <If when={!props.withHeader}><Text role="header" class="shrink-0 text-[21px] font-semibold text-title">用量</Text></If>
+        <Scroll horizontal scrollbar={false} class="min-w-0 flex-1" contentClass="grow flex-row items-center justify-end gap-1.5">
+          <FilterButton id="machine" label={label("machine")} onPress={() => choosing.set("machine")} />
+          <FilterButton id="runtime" label={label("runtime")} onPress={() => choosing.set("runtime")} />
+          <If when={limits.usageTab() !== "limits"}>
+            <FilterButton id="range" label={label("range")} onPress={() => choosing.set("range")} />
+          </If>
+        </Scroll>
+        <HeaderButton icon="refresh" label="刷新" testID="usage-refresh"
+          onPress={() => { limits.refreshUsage(); void store.reloadMachines(); void store.refreshQuota({ manual: true }); }} />
       </View>
-      <If when={limits.usageTab() !== "limits"}>
-        <View class="min-w-0 flex-row px-5">
-          <FilterPill testID="usage-range" label={rangeLabel()} onPress={() => choosing.set(true)} />
-        </View>
-      </If>
-      <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-5 pb-6 pt-2">
-        <RuntimeUsageReadings sections={sections} quota={limits.usageTab() === "limits"} />
-        <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} hasReadings={sections().length > 0} />}>
+      <View class="px-[18px]">
+        <HitSegmented testID="usage-tab" label="视图" items={tabs.map(t => t.title)} selected={tabs.findIndex(t => t.id === limits.usageTab())}
+          onChange={i => limits.usageTab.set(tabs[i]!.id)} />
+      </View>
+      <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-[18px] pt-2"
+        contentStyle={{ paddingBottom: Math.max(props.env.bottomInset(), 24) }}>
+        <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
           <UsageLimits env={props.env} />
         </If>
       </Scroll>
-      <ChoiceSheet open={choosing()} title="时间范围" choices={USAGE_RANGES.map((r) => ({ id: r.id, label: r.label }))} selected={limits.usageRange()}
-        onSelect={(id) => limits.usageRange.set(id as UsageRange)} onClose={() => choosing.set(false)} />
+      <ChoiceSheet open={choosing() !== null} title={titles[choosing() ?? "range"]} choices={options[choosing() ?? "range"]()}
+        selected={values[choosing() ?? "range"]()} onSelect={choose} onClose={() => choosing.set(null)} />
     </View>
   );
 }

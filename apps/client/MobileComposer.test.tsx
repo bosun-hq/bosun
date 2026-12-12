@@ -74,14 +74,14 @@ test("a hardware keyboard: ⌘↵ sends as a tap does", async () => {
   expect(app.value("id:composer") ?? "").toBe("");
 });
 
-test("the model button opens one sheet: the current model and runtime, the effort and fast output; no title, nothing stacked", async () => {
+test("the model button opens one sheet: the current model and runtime, the effort and fast output with a single list", async () => {
   const app = await start();
   await openSheet(app);
   const body = text(app);
   for (const s of ["GPT-6.2 Sol", "Codex", "思考强度", "快速输出", "更快，额度消耗更多"]) expect(body).toContain(s);
-  expect(app.shows("id:model-current")).toBe(true);
+  expect(app.shows("id:model-done")).toBe(true);
   expect(app.shows("id:model-fast")).toBe(true);
-  expect(app.shows("id:model-level-two")).toBe(false);
+  expect(app.shows("id:model-list")).toBe(true);
   // The sheet has a name for a screen reader and closes with the escape.
   expect(app.shows("label:模型")).toBe(true);
   await app.back();
@@ -139,8 +139,7 @@ test("no runtime switch is offered while a run is active: the list has only the 
   await app.press("id:send");
   await app.waitFor("id:interrupt");
   await app.press("id:model");
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(app.shows("id:model-group:Codex")).toBe(true);
   expect(app.shows("id:model-group:Claude")).toBe(false);
   // It says why, in one line (the same sentence the desktop's picker shows).
@@ -150,8 +149,7 @@ test("no runtime switch is offered while a run is active: the list has only the 
 test("the one gate removes 换 agent from the phone: the list has only the current runtime and no reason is given", async () => {
   const app = await start({ gate: "off" });
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(app.shows("id:model-group:Codex")).toBe(true);
   expect(app.shows("id:model-group:Claude")).toBe(false);
   expect(app.shows("id:model-switch-reason")).toBe(false);
@@ -180,7 +178,7 @@ test("a model with one effort has no slider, one with none has no row, one witho
   const neither = await start({ efforts: "none" }, "t-pay");
   await openSheet(neither);
   expect(neither.shows("id:model-settings")).toBe(false);
-  expect(neither.shows("id:model-current")).toBe(true);
+  expect(neither.shows("id:model-list")).toBe(true);
 });
 
 test("fast output is a switch that changes only that", async () => {
@@ -191,24 +189,26 @@ test("fast output is a switch that changes only that", async () => {
   expect(calls(app, "settings")[0]).toEqual({ fast: true });
 });
 
-test("the model row pushes the list inside the same sheet: a card per runtime, the current one checked, a back button", async () => {
+test("one sheet opens the current catalog and changes tabs without sending", async () => {
   const app = await start();
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
-  expect(app.shows("id:model-level-one")).toBe(false);
-  const body = text(app);
-  for (const s of ["选择模型", "Codex", "Claude", "GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6 Luna", "Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5"]) expect(body).toContain(s);
+  await app.waitFor("id:model-list");
+  for (const value of ["选择模型", "Codex", "Claude", "GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6 Luna"]) expect(text(app)).toContain(value);
   expect(app.shows("id:model-option:GPT-5")).toBe(true);
-  await app.press("id:model-back");
-  await app.waitFor("id:model-level-one");
-  expect(app.shows("id:model-sheet")).toBe(true);
+  expect(app.shows("id:model-option:Opus")).toBe(false);
+  await app.press("id:model-runtime:Claude Code");
+  for (const value of ["Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5"]) expect(text(app)).toContain(value);
+  expect(app.shows("id:model-option:GPT-5")).toBe(false);
+  expect(calls(app, "switch")).toEqual([]);
+  await app.press("id:model-runtime:Codex");
+  await app.waitFor("id:model-option:GPT-5");
+  await app.press("id:model-done");
+  await app.waitFor("id:model-sheet", { state: "gone" });
 });
 
-test("choosing a model of the same runtime applies it to the next message and returns to the first level", async () => {
+test("choosing a model of the same runtime applies it to the next message without leaving the sheet", async () => {
   const app = await start();
   await openSheet(app);
-  await app.press("id:model-current");
   await app.press("id:model-option:astra");
   await app.waitFor("id:model-level-one");
   expect(calls(app, "settings")).toEqual([{ model: "astra", effort: "high", fast: false }]);
@@ -219,39 +219,45 @@ test("choosing a model of the same runtime applies it to the next message and re
 test("a long catalog scrolls inside the list with the selected row revealed", async () => {
   const app = await start({ models: "long" }, "t-pay");
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   // 25 models, the thread's own last: it is the selected one and is reachable without scrolling by hand.
   expect(app.shows("id:model-list")).toBe(true);
   expect(app.shows("id:model-option:Opus")).toBe(true);
   expect(app.texts()).toContain("Opus 5.5");
 });
 
-test("a runtime that cannot take a turn stays listed with its reason and cannot be chosen", async () => {
+test("a failed probe hides the runtime entirely, including the signed selection's icon and label", async () => {
   const app = await start({ down: "dsh" });
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
-  expect(app.shows("id:model-group:DSH")).toBe(true);
-  expect(app.shows("id:model-unavailable:DSH")).toBe(true);
-  expect(app.texts()).toContain("DSH 暂不可用，请在目标机器检查运行时");
-  await expect(app.press("id:model-option:dsh-1")).rejects.toThrow("disabled");
-  expect(calls(app, "settings")).toEqual([]);
-  expect(calls(app, "switch")).toEqual([]);
+  expect(app.shows("id:model-runtime:DSH")).toBe(false);
+  expect(app.shows("id:model-option:dsh-1")).toBe(false);
+  const missing = await start({ down: "codex" });
+  expect(missing.shows("label:模型：选择模型")).toBe(true);
+  await openSheet(missing);
+  expect(missing.shows("id:model-runtime:Codex")).toBe(false);
+  expect(missing.shows("id:model-option:Opus")).toBe(true);
+  expect(calls(missing, "switch")).toEqual([]);
+});
+
+test("without any available runtime the composer leads to the thread's machine", async () => {
+  const app = await start({ only: "codex", down: "codex" });
+  expect(app.shows("id:model >> text:暂无可用运行时 · 查看机器")).toBe(true);
+  await app.press("id:model");
+  await app.waitFor("id:machine-screen");
+  expect(app.texts()).toContain("dev-vm");
+  expect(app.shows("id:machine-runtimes >> text:暂无可用运行时")).toBe(true);
 });
 
 test("where the machine cannot switch the runtime the list has only the current runtime's group", async () => {
   const app = await start({ switch: "0" });
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(app.shows("id:model-group:Codex")).toBe(true);
   expect(app.shows("id:model-group:Claude")).toBe(false);
   // The same while a request waits for the person (the writer would refuse a switch as busy).
   const waiting = await start({}, "t-pay");
   await openSheet(waiting);
-  await waiting.press("id:model-current");
-  await waiting.waitFor("id:model-level-two");
+  await waiting.waitFor("id:model-list");
   expect(waiting.shows("id:model-group:Claude")).toBe(true);
   expect(waiting.shows("id:model-group:Codex")).toBe(false);
   expect(waiting.texts()).toContain("这一轮结束后才能换 agent。");
@@ -260,8 +266,7 @@ test("where the machine cannot switch the runtime the list has only the current 
 test("a catalog without models keeps 使用默认模型, which a thread cannot use (it sends a patch, not a default)", async () => {
   const app = await start({ catalog: "none" }, "t-pay");
   await openSheet(app);
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(text(app)).toContain("这台机器尚未提供模型目录");
   expect(app.shows("id:model-use-default")).toBe(true);
   await expect(app.press("id:model-use-default")).rejects.toThrow("disabled");
@@ -270,7 +275,7 @@ test("a catalog without models keeps 使用默认模型, which a thread cannot u
 test("the verified target's default model switches only after confirmation", async () => {
   const app = await start({ catalog: "none" });
   await openSheet(app);
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:Claude Code");
   await app.press("id:model-use-default");
   await app.waitFor("id:model-switch");
   expect(calls(app, "switch")).toEqual([]);
@@ -283,15 +288,15 @@ test("the verified target's default model switches only after confirmation", asy
 test("another agent's model asks in the same sheet (换到 X); back cancels and nothing is sent, 交接 switches the runtime for the next message", async () => {
   const app = await start();
   await openSheet(app);
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:Claude Code");
   await app.press("id:model-option:Opus");
   await app.waitFor("id:model-switch");
-  expect(app.shows("id:model-level-two")).toBe(false);
+  expect(app.shows("id:model-list")).toBe(false);
   const body = text(app);
   for (const s of ["换到 Claude", "Opus 5.5", "Claude Code 会从下一条消息接手，收到对话文字和工作区状态的摘要（有长度上限），包括改过的文件名、未完成的计划步骤、命令的退出状态和工具名称。思考过程、工具输出和附件不会交过去。", "交接"]) expect(body).toContain(s);
   expect(calls(app, "switch")).toEqual([]);
   await app.press("id:model-back");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(calls(app, "switch")).toEqual([]);
   expect(calls(app, "settings")).toEqual([]);
   await app.press("id:model-option:Opus");
@@ -310,7 +315,7 @@ test("a refused change keeps the old choice and says so in the sheet", async () 
   expect(text(app)).toContain("无法切换模型，请重试。当前设置未改变。");
   // The slider is back on the effort the thread has.
   await app.waitUntil(() => app.texts().includes("高"));
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:Claude Code");
   await app.press("id:model-option:Opus");
   await app.press("id:model-switch-confirm");
   await app.waitUntil(() => text(app).includes("无法切换模型，请重试。当前设置未改变。") && app.shows("id:model-switch"));
@@ -321,9 +326,9 @@ test("a machine that is offline says why the model cannot change, and there is n
   const app = await start({}, "t-web");
   expect(app.shows("id:model-blocked")).toBe(true);
   expect(app.texts()).toContain("MacBook Pro 离线，上线后才能换模型。消息会在它上线后送达。");
-  // The mark names the model; it is not a button and the permission button is not drawn.
-  expect(app.shows("label:模型：GPT-5")).toBe(true);
-  await expect(app.press("id:model")).rejects.toThrow();
+  // No verified inventory: the old model name is private, but navigation to the machine still works.
+  expect(app.shows("label:模型：GPT-5")).toBe(false);
+  expect(app.shows("label:暂无可用运行时 · 查看机器")).toBe(true);
   await app.type("id:composer", "x");
   expect(app.shows("id:mode")).toBe(false);
   expect(app.shows("id:model-blocked")).toBe(true);
@@ -442,7 +447,7 @@ test("⌘. opens the model sheet; with it already up, it does not present it aga
   await app.type("id:composer", "x");
   await app.keyboard.press("mod+.");
   await app.waitFor("id:model-level-one");
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:Claude Code");
   await app.press("id:model-option:Opus");
   await app.waitFor("id:model-switch");
   // On level 3: the shortcut must not reset the sheet.
@@ -543,14 +548,13 @@ test("every control of the bar and of the sheets is at least 44pt, collapsed and
   const one = await fresh();
   await openSheet(one);
   const sheet = await touchTargets(one);
-  for (const id of ["model-current", "model-effort-slider", "model-fast"]) expect(sheet[id]).toBeDefined();
+  for (const id of ["model-done", "model-effort-slider", "model-fast"]) expect(sheet[id]).toBeDefined();
   expect(undersized(sheet)).toEqual([]);
   const two = await fresh();
   await openSheet(two);
-  await two.press("id:model-current");
-  await two.waitFor("id:model-level-two");
+  await two.waitFor("id:model-list");
   const list = await touchTargets(two);
-  for (const id of ["model-back", "model-option:Opus"]) expect(list[id]).toBeDefined();
+  for (const id of ["model-runtime:Claude Code", "model-option:Opus"]) expect(list[id]).toBeDefined();
   expect(undersized(list)).toEqual([]);
 });
 
@@ -576,19 +580,18 @@ test("dark mode draws the bar and the sheets", async () => {
   await app.setColorScheme("dark");
   await openSheet(app);
   expect(text(app)).toContain("思考强度");
-  await app.press("id:model-current");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(text(app)).toContain("选择模型");
 });
 
 test("a new runtime epoch closes the phone's DSH switch confirmation without sending", async () => {
   const app = await start({ dsh: "offered", epochChange: "1" });
   await openSheet(app);
-  await app.press("id:model-current");
+  await app.press("id:model-runtime:DSH");
   await app.press("id:model-option:dsh-1");
   await app.waitFor("id:model-switch-profile");
   await app.keyboard.press("alt+v");
-  await app.waitFor("id:model-level-two");
+  await app.waitFor("id:model-list");
   expect(app.shows("id:model-switch-profile")).toBe(false);
   expect(calls(app, "switch")).toEqual([]);
 });

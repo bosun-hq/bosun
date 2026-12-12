@@ -1,5 +1,6 @@
 // 通用, 外观, 通知与锁屏 and 关于 settings pages. They follow the board rows and show only what this client can do.
 import { expect, open, test } from "nsh/test";
+import manifest from "./nsh.json";
 
 const unwired = /未提供|尚未|未接入|未知|暂不|不可用/;
 const settings = (page: string, options: Parameters<typeof open>[1] = {}) =>
@@ -27,11 +28,10 @@ test("通用 lists the bound shortcuts as rows with keycaps and nothing unbound"
 });
 
 test("通用 shows the sending keys of the chosen send shortcut", async () => {
-  const app = await settings("chat");
+  const app = await settings("general");
   await app.waitFor("id:chat-setting:sendShortcut");
-  await app.press("id:chat-setting:sendShortcut");
   await app.press("id:chat-setting:sendShortcut:command_enter");
-  await app.press("id:settings-nav:general");
+  await app.waitFor("text:⌘↵ 发送，↵ 换行");
   await app.waitFor("id:settings-general-page");
   // ⌘↵ sends, Return breaks the line, and the other way of sending moves to ⇧⌘↵.
   expect(app.texts()).toContain("⌘ Enter");
@@ -61,13 +61,11 @@ test("外观 changes the colour scheme through Appearance and keeps it on the de
   const app = await settings("appearance");
   await app.waitFor("id:settings-appearance-page");
   expect(app.shows("id:appearance-mode >> text:跟随系统")).toBe(true);
-  await app.press("id:appearance-mode");
   expect(app.shows("id:appearance-mode:light")).toBe(true);
   expect(app.shows("id:appearance-mode:dark")).toBe(true);
   await app.press("id:appearance-mode:dark");
   await app.waitFor("id:appearance-mode >> text:深色");
   expect(app.storage()["bosun.appearance"]).toBe("dark");
-  await app.press("id:appearance-mode");
   await app.press("id:appearance-mode:light");
   await app.waitFor("id:appearance-mode >> text:浅色");
   expect(app.storage()["bosun.appearance"]).toBe("light");
@@ -125,5 +123,5 @@ test("关于 in settings reads this build's own facts", async () => {
   const app = await settings("about");
   await app.waitFor("id:settings-about-page");
   expect(app.shows("id:about-row:version >> text:版本")).toBe(true);
-  expect(app.shows("id:about-row:version >> text:0.1.0")).toBe(true);
+  expect(app.shows(`id:about-row:version >> text:${manifest.version}`)).toBe(true);
 });

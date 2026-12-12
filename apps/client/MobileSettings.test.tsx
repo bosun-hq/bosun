@@ -90,7 +90,11 @@ test("the machine page shows the runtimes as the machine reports them", async ()
   await app.waitFor("id:settings-runtime:mac-mini:claude");
   expect(app.shows("text:在线 · 刚刚")).toBe(true);
   expect(app.shows("id:settings-runtime:mac-mini:claude >> text:2.1.323")).toBe(true);
-  expect(app.shows("id:settings-runtime:mac-mini:claude >> text:已登录")).toBe(true);
+  expect(app.shows("id:machine-runtimes >> text:可用运行时")).toBe(true);
+  expect(app.shows("id:settings-runtime:mac-mini:claude >> text:/剩余 96%/")).toBe(true);
+  expect(app.shows("id:settings-runtime:mac-mini:opencode")).toBe(false);
+  expect(app.shows("id:machine-runtimes >> role:switch")).toBe(false);
+  expect(text(app)).toContain("运行时启停与用量来源请在该电脑的桌面端设置中管理。");
   expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
   await app.press("id:settings-runtime:mac-mini:claude");
   await app.waitFor("id:runtime-detail:claude");
@@ -101,6 +105,7 @@ test("the machine page shows the runtimes as the machine reports them", async ()
   expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
   await app.press("label:查看用量");
   await app.waitFor("id:usage-view");
+  await app.waitFor("id:usage-screen >> id:usage-tab:2");
   await app.press("id:mobile-back");
   await app.waitFor("id:runtime-detail:dsh");
   // Policy, auto-accept and removal have no client operation: none of the board's three groups is drawn.

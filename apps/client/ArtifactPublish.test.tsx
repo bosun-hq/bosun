@@ -63,7 +63,7 @@ test("publishing shows its phases, survives closing the dialog, and ends with a 
   await app.press("id:publish-confirm");
   await app.waitFor("text:/publishes=1 saves=0 deletes=0 digest=digest-art_dashboard-1/");
   await app.waitFor("text:正在创建站点…");
-  await app.press("id:probe-progress");
+  await app.host.send("progress");
   await app.waitFor("text:正在上传 3/25");
 
   // Hide the dialog mid-publish, then close the whole panel: reopening shows where it is.
@@ -77,7 +77,7 @@ test("publishing shows its phases, survives closing the dialog, and ends with a 
   await app.waitFor("text:正在上传 3/25");
   await app.waitFor("text:/previews=1 publishes=1/");
 
-  await app.press("id:probe-finish");
+  await app.host.send("finish");
   await app.waitFor("id:publish-url");
   await app.waitFor("text:https://synthetic-site.here.now/");
   await app.waitFor("id:publish-copy");
@@ -100,7 +100,7 @@ test("a changed manifest goes back to a fresh preview and a new confirmation", a
   const app = await openDashboard();
   await app.press("id:artifact-publish");
   await app.waitFor("id:publish-confirm");
-  await app.press("id:probe-change-manifest");
+  await app.host.send("change-manifest");
   await app.press("id:publish-confirm");
   await app.waitFor("id:publish-error:manifest_changed");
   expect(app.count("id:publish-retry")).toBe(0);

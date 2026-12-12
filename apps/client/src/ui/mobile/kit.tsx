@@ -2,7 +2,9 @@
 // large titles, 44pt touch targets, grouped lists on 14pt cards with a hairline ring, 51x31 switches,
 // 34pt filter pills and the four-tab bar. Colors and sizes come from theme.json's tokens; nothing
 // here is a raw color. Desktop's `ui/kit.tsx` stays the source for `Icon`, `Dot` and `Spinner`.
+import { segmentGlide, segmentLabel } from "../segments";
 import { Image, type JSX, Text, token, View, type ViewRef } from "nsh";
+import { Switch } from "nsh/base";
 import compose from "../../../assets/icons/mobile/compose.svg";
 import chevronUp from "../../../assets/icons/mobile/chevron-up.svg";
 import tabSettings from "../../../assets/icons/mobile/tab-settings.svg";
@@ -11,7 +13,7 @@ import tabThreads from "../../../assets/icons/mobile/tab-threads.svg";
 import tabUsage from "../../../assets/icons/mobile/tab-usage.svg";
 import type { CloseGuard } from "../closeGuard";
 import type { PressProps } from "../decisionGuard";
-import { Dot, Icon, type IconName, type Tone } from "../kit";
+import { buttonPress, Dot, Icon, type IconName, switchPosition, type Tone } from "../kit";
 import { projectInitials } from "./format";
 import { touch } from "./touch";
 
@@ -32,10 +34,12 @@ export function MIcon(props: { name: IconName | MobileIconName; size?: number; c
 
 /** A 44x44 header button with a 22pt glyph (the search and compose buttons of Mobile-Home, the back chevron). */
 export function HeaderButton(props: { icon: IconName | MobileIconName; label: string; onPress: () => void; testID?: string; disabled?: boolean }) {
+  const feedback = buttonPress();
   return (
     <View ref={touch(props.testID)} role="button" testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled}
+      onPressDown={feedback.onPressDown} onPressUp={feedback.onPressUp}
       onPress={() => { if (!props.disabled) props.onPress(); }}
-      class="items-center justify-center rounded-full active:bg-fill-weak" style={{ width: TOUCH, height: TOUCH }}>
+      class="items-center justify-center rounded-full active:bg-fill-weak" style={{ width: TOUCH, height: TOUCH, scale: feedback.scale }}>
       <MIcon name={props.icon} size={22} color={token("title")} />
     </View>
   );
@@ -146,36 +150,35 @@ export function GroupRow(props: {
 
 /** The 51x31 switch of the boards. `onChange` hears the value it asks for; the app owns `checked`. */
 export function ToggleSwitch(props: { checked: boolean; onChange: (next: boolean) => void; label: string; testID?: string; disabled?: boolean }) {
-  return (
-    <View ref={touch(props.testID)} role="switch" testID={props.testID} accessibilityLabel={props.label}
-      accessibilityState={{ checked: props.checked, disabled: !!props.disabled }}
-      onPress={() => { if (!props.disabled) props.onChange(!props.checked); }}
-      class="justify-center rounded-full p-0.5"
-      classList={{ "bg-primary": props.checked, "bg-fill-strong": !props.checked, "opacity-[.45]": !!props.disabled }}
-      style={{ width: 51, height: 31 }}>
-      <View class="rounded-full bg-primary-foreground shadow-sm"
-        style={{ width: 27, height: 27, alignSelf: props.checked ? "flex-end" : "flex-start" }} />
-    </View>
-  );
+  const translate = switchPosition(() => props.checked, 20);
+  return <Switch ref={touch(props.testID)} testID={props.testID} accessibilityLabel={props.label}
+    checked={props.checked} disabled={props.disabled} onChange={({ checked }) => props.onChange(checked)}
+    hitSlop={{ top: 7, bottom: 7 }}
+    trackClass="h-[31px] w-[51px] justify-center rounded-full bg-fill-strong p-0.5 checked:bg-primary disabled:opacity-[.45]"
+    thumbClass="h-[27px] w-[27px] origin-left rounded-full bg-subtitle checked:bg-primary-foreground shadow-sm checked:origin-right transition-transform duration-100 motion-reduce:transition-none motion-reduce:active:scale-x-100 active:scale-x-[1.0741]"
+    thumbStyle={{ translate }} />;
 }
 
 /** The 3-segment control of Mobile-Usage: 32pt tall, the chosen segment raised. */
 export function Segmented(props: { items: readonly string[]; selected: number; onChange: (index: number) => void; label: string; testID?: string }) {
+  const glide = segmentGlide(0, true);
   return (
     <View role="radiogroup" accessibilityLabel={props.label} testID={props.testID}
-      class="h-8 flex-row gap-0.5 rounded-[9px] bg-fill p-0.5">
+      class={`h-8 ${glide.railClass}`}>
+      <View class={glide.thumbClass} style={glide.style()} />
       <Each of={props.items.map((title, index) => ({ title, index }))} key={(item) => item.title}>
-        {(item) => (
-          <View ref={touch(props.testID && `${props.testID}:${item().index}`)} role="radio" testID={props.testID && `${props.testID}:${item().index}`} accessibilityLabel={item().title}
-            accessibilityState={{ checked: props.selected === item().index }}
+        {(item) => {
+          const selected = () => props.selected === item().index;
+          const binding = glide.item(selected);
+          return <View {...binding} ref={touch(props.testID && `${props.testID}:${item().index}`)} role="radio" testID={props.testID && `${props.testID}:${item().index}`} accessibilityLabel={item().title}
+            accessibilityState={{ checked: selected() }}
             onPress={() => props.onChange(item().index)}
-            class="flex-1 items-center justify-center rounded-[7px]"
-            classList={{ "bg-surface shadow-xs": props.selected === item().index }}>
-            <Text class="text-[13px] text-title" classList={{ "font-semibold": props.selected === item().index, "font-medium": props.selected !== item().index }}>
+            class="h-7 flex-1 items-center justify-center rounded-[8px]">
+            <Text class={`text-[13px] ${segmentLabel(selected())}`}>
               {item().title}
             </Text>
-          </View>
-        )}
+          </View>;
+        }}
       </Each>
     </View>
   );
@@ -222,8 +225,10 @@ export function PillButton(props: {
   leading?: JSX.Element;
 }) {
   const primary = () => (props.variant ?? "secondary") === "primary";
+  const feedback = buttonPress();
   return (
     <View ref={(view) => { touch(props.testID)?.(view); props.viewRef?.(view); }} onLayout={props.onLayout} role="button" testID={props.testID} accessibilityLabel={props.label} disabled={props.disabled}
+      onPressDown={feedback.onPressDown} onPressUp={feedback.onPressUp}
       onPress={(e) => { if (props.disabled) return; if (props.press) props.press.onPress(e); else props.onPress?.(); }}
       onTouchStart={() => props.press?.onTouchStart()}
       onTouchEnd={() => props.press?.onTouchEnd()}
@@ -235,7 +240,7 @@ export function PillButton(props: {
         "flex-1": !!props.grow,
         "opacity-[.45]": !!props.disabled || !!props.press?.dim(),
       }}
-      style={{ height: TOUCH }}>
+      style={{ height: TOUCH, scale: feedback.scale }}>
       {props.leading}
       <Text class="text-base font-semibold" classList={{ "text-primary-foreground": primary(), "text-title": !primary() }}>{props.label}</Text>
     </View>

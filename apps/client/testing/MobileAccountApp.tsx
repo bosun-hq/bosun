@@ -1,5 +1,5 @@
 // The iPhone account flow on fake enrollment adapters: no native modules, so it runs headless at 390x844 (`platform: "ios"`).
-// `mode` picks the account (first / existing / verified, with the failures the desktop fixtures have); `events` lists what the fake relay
+// `mode` picks the account (first / first-replace / existing / verified, with the failures the desktop fixtures have); `events` lists what the fake relay
 // and sponsor were asked to do, so a test can tell a press had its effect. The recovery code of the first account is `7KQ2 M9XD 3HF8 R5WB
 // 0NTY C6VE G4ZJ 2PSA`; the confirmation asks group 3.
 import { host, mount, signal, Text, View } from "nsh";
@@ -61,10 +61,27 @@ mount(() => {
     source: new FakeDataSource({ empty: host.params.empty === "1" }), pairing, close() {},
   });
   const adapter: EnrollmentAdapter = {
-    async resume() {
+    async resume(_signal, showCached) {
       if (mode === "splash") await new Promise(() => {});
+      if (mode === "unreadable") throw new EnrollmentFailure("local_unreadable");
+      if (mode === "cached") {
+        showCached?.(account().source);
+        await new Promise(() => {});
+      }
+      if (mode === "signed-in") return {
+        ...account(),
+        details: {
+          relayHost: "relay.example.test", relayEndpoint: "wss://relay.example.test/ws",
+          profile: () => ({ account: "test", email: "user@example.test", labels: {} }),
+          roster: () => [], subscribe: () => () => {}, securityCode: () => undefined,
+          async testRecovery() { return false; }, async rename() {}, async remember() {},
+          async removeDevice() { throw new Error("unexpected removal"); },
+          async signOut() { record("signout"); },
+        },
+      };
       return mode === "verified" || mode === "compare-fails" || mode === "commit-fails" ? account() : null;
     },
+    async discardLocal() { record("discard"); },
     ...(mode !== "welcome" && {
       async sendSignInCode(email: string) {
         record(`code:${email}`);
@@ -78,7 +95,14 @@ mount(() => {
     }),
     async signIn(_signal, credentials) {
       if (credentials && credentials.otp !== "123456") throw new EnrollmentFailure("failed");
-      if (mode === "first" || mode === "welcome") {
+      if (mode === "first") {
+        return {
+          kind: "first", close() {},
+          async completeAutomatically() { record("auto"); return account(); },
+          async prepare() { throw new Error("No prior owner"); },
+        };
+      }
+      if (mode === "first-replace" || mode === "welcome") {
         return {
           kind: "first", close() {},
           async prepare() {
@@ -89,7 +113,7 @@ mount(() => {
                 revealed = true;
                 return [...fixtureCode];
               },
-              challengeGroup: 3, close() {},
+              replacesLocalData: true, challengeGroup: 3, close() {},
               async confirm(group) {
                 if (group !== "3HF8") throw new EnrollmentFailure("recovery_group");
                 return account();
@@ -134,6 +158,7 @@ mount(() => {
   return (
     <View class="flex-1 bg-background">
       <MobileAccountGate adapter={adapter} relay={relay} methods={methods}
+        renderCached={() => <Text testID="fixture-cached">离线工作区</Text>}
         render={(verified, _local, signOut) => <MobileVerified account={verified} signOut={signOut} shell={Shell} />} />
       <If when={host.params.events !== "0"}>
         <Text testID="fixture-events" class="absolute bottom-0 left-0 text-[10px] text-description">{events().join(",")}</Text>

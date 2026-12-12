@@ -235,7 +235,7 @@ test("mobile iPhone composer supports @ files and `/` commands without /terminal
   expect(app.value("id:composer")).toBe("");
 });
 
-test("Settings -> 聊天 removes richInput and showSkills on desktop", async () => {
+test("Settings -> 通用与外观 removes richInput and showSkills on desktop", async () => {
   const app = await open("./testing/ComposerMenuApp.tsx", desktop);
   await app.waitFor("id:composer");
   await app.press("id:settings");
@@ -275,10 +275,9 @@ test("R5-H3: command_enter mod+enter routes through menu, and plain Enter insert
   const app = await open("./testing/ComposerMenuApp.tsx", desktop);
   await app.waitFor("id:composer");
 
-  // Enable command_enter shortcut in Settings -> 聊天
+  // Enable command_enter shortcut in Settings -> 通用与外观
   await app.press("id:settings");
-  await app.waitFor("id:chat-setting:sendShortcut");
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
   await app.press("id:chat-setting:sendShortcut:command_enter");
   await app.press("id:chat-settings-close");
   await app.waitFor("id:composer");
@@ -331,8 +330,7 @@ test("NewThread: Return breaks the line in command-Enter mode", async () => {
   await app.waitFor("id:composer");
   // With ⌘↵ chosen, Return breaks the line and nothing is sent.
   await app.press("id:settings");
-  await app.waitFor("id:chat-setting:sendShortcut");
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
   await app.press("id:chat-setting:sendShortcut:command_enter");
   await app.press("id:chat-settings-close");
   await app.press("id:new-thread");

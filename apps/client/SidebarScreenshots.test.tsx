@@ -48,9 +48,10 @@ test("long project names are cut only by the sidebar width", async () => {
   await shot(app, "4-long-names");
 });
 
-test("one project on two machines is one group per machine", async () => {
+test("one project on two machines shares a group with both machine names", async () => {
   const app = await start({ scenario: "twins" });
-  await app.waitFor("id:group:pay-gateway@dev-vm");
+  await app.waitFor("id:group:project:pay-gateway");
+  expect(app.shows("id:group-machine:project:pay-gateway >> text:/Mac mini.*dev-vm|dev-vm.*Mac mini/")).toBe(true);
   await shot(app, "5-same-project-two-machines");
 });
 

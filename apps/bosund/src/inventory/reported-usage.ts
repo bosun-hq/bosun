@@ -55,11 +55,19 @@ export class ReportedUsage {
   }
 
   contexts() {
-    return this.db.query<{runtime: string; used: number; size: number; at: number}, []>(
-      `SELECT body->>'$.native.provider' AS runtime, body->>'$.data.context.used' AS used,
-        body->>'$.data.context.size' AS size, max(body->>'$.ts') AS at FROM items
-        WHERE kind='usage' AND json_type(body,'$.data.context.used')='integer'
-          AND json_type(body,'$.data.context.size')='integer' GROUP BY runtime`).all();
+    return this.db.query<{runtime: string; threadId: string; used: number; size: number; at: number}, []>(
+      `WITH readings AS (
+        SELECT body->>'$.native.provider' AS runtime, thread AS threadId, body->>'$.data.context.used' AS used,
+          body->>'$.data.context.size' AS size, body->>'$.ts' AS at, epoch, seq, item
+        FROM items WHERE kind='usage' AND status='completed' AND json_type(body,'$.ts')='integer'
+          AND json_type(body,'$.data.context.used')='integer' AND json_type(body,'$.data.context.size')='integer'
+      ), latest AS (
+        SELECT *, row_number() OVER (PARTITION BY runtime, threadId ORDER BY at DESC, epoch DESC, seq DESC, item DESC) AS n
+        FROM readings WHERE used>=0 AND size>0 AND threadId<>''
+      ), ranked AS (
+        SELECT *, row_number() OVER (PARTITION BY runtime ORDER BY at DESC, threadId) AS position FROM latest WHERE n=1
+      )
+      SELECT runtime, threadId, used, size, at FROM ranked WHERE position<=128 ORDER BY at DESC, threadId`).all();
   }
 
   async refresh(rows: RuntimeInventory[], disabled: string[], env: Env, at: number, run: Runner = runArgv) {

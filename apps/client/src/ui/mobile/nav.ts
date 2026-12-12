@@ -2,9 +2,10 @@ import type { RuntimeId } from "../../data/runtime-registry";
 // Navigation of the iPhone shell: four tabs at the root, pages pushed over them (the tab bar leaves while
 // a page is up, as in Mobile-Thread / -NewThread / -Machine), and one sheet at a time over everything.
 import type { GitHubTarget } from "@bosun/protocol";
-import { batch, effect, signal } from "nsh";
+import { batch, effect, signal, untracked } from "nsh";
 import { createNavStack } from "nsh/base";
 import type { MachineId, ThreadId } from "../../data/types";
+import type { Store } from "../../store";
 
 export type MobileTab = "threads" | "subtasks" | "usage" | "settings";
 
@@ -62,6 +63,25 @@ export function createMobileNav() {
   };
 }
 export type MobileNav = ReturnType<typeof createMobileNav>;
+
+/** NavStack keeps the parent ThreadScreen mounted. Popping a child therefore
+ * does not run the parent's initial selection again. Listen to the route stack
+ * itself so the swipe-back gesture and the back button restore the same store. */
+export function restoreThreadOnPop(nav: MobileNav, store: Store) {
+  let previous = nav.stack.routes();
+  effect(() => {
+    const routes = nav.stack.routes();
+    const top = routes.at(-1);
+    const parent = previous[routes.length - 1];
+    const returning = routes.length < previous.length;
+    previous = routes;
+    if (returning && top?.kind === "thread" && parent?.kind === "thread" && parent.id === top.id) {
+      untracked(() => {
+        if (store.selectedId() !== top.id) void store.select(top.id);
+      });
+    }
+  });
+}
 
 /** Counts as covering the composer while `open()` holds (a sheet the page keeps in its own signal). */
 export function coverWhile(nav: MobileNav, open: () => boolean): void {

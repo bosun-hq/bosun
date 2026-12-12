@@ -67,9 +67,14 @@ describe("each dialog that holds input wires its dirtiness and its busy state", 
     });
   }
 
-  test("the relay, sign-out and recovery backup dialogs block Escape while their request is in flight", async () => {
+  test("the relay, rename, sign-out and recovery backup dialogs block Escape while their request is in flight", async () => {
     const source = await read("src/ui/settings/AccountPage.tsx");
-    expect(count(source, "dismissable={!busy()}")).toBe(5);
+    const protectedDialogs = ["relay", "rename", "passphrase", "passphrase-clear", "local-only", "signout"];
+    expect(count(source, "dismissable={!busy()}")).toBe(protectedDialogs.length);
+    for (const name of protectedDialogs) {
+      const opening = source.split(`<Modal id="settings-${name}-dialog"`)[1]?.split("footer=")[0];
+      expect(opening?.split("</Modal>")[0]).toContain("dismissable={!busy()}");
+    }
   });
 
   test("the sign-in flow's dirtiness reads the flow's own drafts and step, and its Escape is bound only while the dialog shows", async () => {

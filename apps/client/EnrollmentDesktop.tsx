@@ -10,6 +10,7 @@ import type { DataSource } from "./src/data/source";
 import type { Store } from "./src/store";
 import { AccountPanels } from "./src/ui/enrollment/AccountPanels";
 import { EnrollmentGate, type Onboarding } from "./src/ui/enrollment/Onboarding";
+import { OnboardingSetup } from "./src/ui/enrollment/OnboardingSetup";
 import type { DesktopSignInMethods } from "./src/ui/enrollment/OnboardingForms";
 import { Button, Spinner } from "./src/ui/kit";
 import { hostAccount, type RelaySwitch } from "./src/ui/settings/account-host";
@@ -18,16 +19,19 @@ import { localService, type LocalService } from "./src/ui/local-service/service"
 
 export type { RelaySwitch };
 
-function LocalDesktop(props: { session: LocalOnlySession; store: Store; onSignIn?: () => void; returnToAccount?: () => void }) {
+function LocalDesktop(props: { session: LocalOnlySession; store: Store; onSignIn?: () => void; returnToAccount?: () => void;
+  flow?: Onboarding; methods?: DesktopSignInMethods }) {
   const service = localService(props.session.localMachine);
   return (
-    <Desktop
-      source={props.session.source}
-      store={props.store}
-      localService={service}
-      onSignIn={props.onSignIn}
-      returnToAccount={props.returnToAccount}
-    />
+    <If when={props.flow?.setup() ? props.flow : undefined} else={
+      <Desktop
+        source={props.session.source}
+        store={props.store}
+        localService={service}
+        onSignIn={props.onSignIn}
+        returnToAccount={props.returnToAccount}
+      />
+    }>{flow => <OnboardingSetup flow={flow()} store={props.store} service={service} methods={props.methods} />}</If>
   );
 }
 
@@ -148,11 +152,17 @@ export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: R
       {...(props.methods && { methods: props.methods })}
       renderCached={source => <Desktop source={source} />}
       renderLocal={props.adapter.openLocalSession ? (session, openSignIn) => (
-        <If when={session()} else={
+        <If when={flow.checkingLaunch() ? null : session()} else={
           <If when={withoutLocalService} else={
             <View testID="local-mode-loading" class="flex-1 items-center justify-center gap-3 bg-background">
-              <Spinner size={18} />
-              <Text class="text-xs text-description">正在启动本机…</Text>
+              <If when={flow.localOpenFailed() || flow.localSessionAbsent()} else={<>
+                <Spinner size={18} />
+                <Text class="text-xs text-description">正在启动本机…</Text>
+              </>}>
+                <Text class="text-sm text-description">无法打开本机工作台</Text>
+                <Button testID="retry-local-session" label="重试" onPress={flow.retryLocalSession} />
+                <Button testID="reopen-sign-in" label="登录" variant="tertiary" onPress={openSignIn} />
+              </If>
             </View>
           }>
             <View testID="local-service-absent" class="flex-1 items-center justify-center gap-3 bg-background px-6">
@@ -161,7 +171,8 @@ export function EnrollmentDesktop(props: { adapter: EnrollmentAdapter; relay?: R
             </View>
           </If>
         }>
-          {current => <If when={localStore()}>{store => <LocalDesktop session={current()} store={store()} onSignIn={openSignIn} />}</If>}
+          {current => <If when={localStore()}>{store => <LocalDesktop session={current()} store={store()} onSignIn={openSignIn}
+            flow={flow} methods={props.methods} />}</If>}
         </If>
       ) : undefined}
       render={(account, signOut) => (

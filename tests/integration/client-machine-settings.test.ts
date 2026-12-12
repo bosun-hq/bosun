@@ -46,6 +46,15 @@ test("machine status, rename and policy go through signed, closed expiring comma
   await answer({ ...source, op: "machine_usage_source_add" });
   await added;
 
+  const refreshed = client.refreshUsageSource(mini.device, "cmd_test");
+  await answer({ op: "machine_usage_source_refresh", sourceId: "cmd_test" });
+  await refreshed;
+  const removed = client.removeUsageSource(mini.device, "cmd_test");
+  await answer({ op: "machine_usage_source_remove", sourceId: "cmd_test" });
+  await removed;
+  await expect(client.removeUsageSource(mini.device, "../other")).rejects.toThrow();
+  expect(sent).toEqual([]);
+
   const renamed = client.renameMachine(mini.device, "  小机器  ", 2);
   await answer({ op: "machine_rename", name: "小机器", ifRevision: 2 });
   await renamed;

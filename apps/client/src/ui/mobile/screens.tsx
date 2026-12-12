@@ -8,7 +8,6 @@ import { GitHubScreen } from "./GitHubScreen";
 import { IncomingTasksScreen } from "./IncomingTasksScreen";
 import { runtimeNames } from "../../data/runtime-registry";
 import { NavHeader } from "./kit";
-import { UsageView } from "../usage/UsageView";
 import { MachineScreen, RuntimeScreen } from "./MachineScreen";
 import { ModelSheet, ThreadModelSheet } from "./ModelSheet";
 import { ModeSheet } from "./ModeSheet";
@@ -32,9 +31,9 @@ export function routeScreen(route: Exclude<MobileRoute, { kind: "root" }>, env: 
   switch (route.kind) {
     case "thread": return <ThreadScreen env={env} id={route.id} />;
     case "new": return <NewThreadScreen env={env} />;
-    case "runtime-usage": return <View class="min-h-0 flex-1">
+    case "runtime-usage": return <View testID="usage-view" class="min-h-0 flex-1">
       <NavHeader title="用量" backLabel={runtimeNames[route.runtime]} onBack={env.nav.pop} />
-      <UsageView store={env.store} />
+      <UsageScreen env={env} withHeader />
     </View>;
     case "runtime": return <RuntimeScreen env={env} id={route.id} runtime={route.runtime} />;
     case "machine": return <MachineScreen env={env} id={route.id} />;

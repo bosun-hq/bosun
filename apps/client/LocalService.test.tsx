@@ -194,12 +194,17 @@ test("P3 Settings -> 这台 Mac supports disable/enable, newer_version_running, 
   expect(schema.shows("id:settings-local-service:restart")).toBe(false);
 });
 
-test("the first-launch sign-in popup can be dismissed and does not return on relaunch", async () => {
+test("first launch starts with runtimes, offers optional sign-in once and retains sidebar access on relaunch", async () => {
   const app = await open("./testing/LocalServiceApp.tsx", {
     platform: "macos", width: 1440, height: 900, host: { params: { firstLaunch: "1" } },
   });
-  await app.waitFor("id:sign-in-dialog");
-  await app.press("id:sign-in-close");
+  await app.waitFor("id:onboarding-setup");
+  await app.waitFor("id:onboarding-empty");
+  expect(app.enabled("id:onboarding-continue")).toBe(true);
+  expect(app.shows("id:sign-in-dialog")).toBe(false);
+  await app.press("id:onboarding-continue");
+  await app.waitFor("id:onboarding-sync");
+  await app.press("id:onboarding-skip");
   await app.waitFor("id:new-thread-view");
   expect(app.shows("id:sign-in-dialog")).toBe(false);
   await app.press("id:fixture-relaunch");

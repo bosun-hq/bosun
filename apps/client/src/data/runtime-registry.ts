@@ -115,6 +115,8 @@ type RuntimeSpec = {
   shortLabel: string;
   /** Offered as experimental: marked wherever the runtime is named for a choice. */
   experimental?: true;
+  /** Signed API-key authentication can enable dispatch without a subscription account. */
+  apiKeyAuth?: true;
   /** The mark in the model pickers. */
   mark: { icon: MarkGlyph; color: MarkColor; tile: string };
   series?: RuntimeSeries;
@@ -224,6 +226,7 @@ const ENTRIES = {
   codex: {
     label: "Codex",
     shortLabel: "Codex",
+    apiKeyAuth: true,
     mark: { icon: "hexagonDot", color: "series-codex", tile: "bg-series-codex/15" },
     series: { match: "Codex", precedence: 0, dot: "bg-series-codex", tile: "bg-series-codex/15", ink: "series-codex", chart: "fish-1",
       tileGlyph: "hexagonDot" },

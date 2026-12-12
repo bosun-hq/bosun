@@ -52,8 +52,9 @@ test("the sidebar and the home page have no import entry", async () => {
   expect(app.shows("id:import-view")).toBe(false);
   // The only way in is Settings.
   await app.press("id:settings");
-  expect(app.shows("id:settings-nav:import")).toBe(true);
-  await app.press("id:settings-nav:import");
+  await app.press("id:settings-nav:privacy");
+  expect(app.shows("id:settings-tab:import")).toBe(true);
+  await app.press("id:settings-tab:import");
   await app.waitFor("id:settings-import-page");
 });
 

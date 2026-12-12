@@ -47,7 +47,7 @@ for (const shortcut of ["enter", "mod+enter", "command_enter"] as const) {
     await app.press("id:project:none");
     if (shortcut === "command_enter") {
       await app.press("id:settings");
-      await app.press("id:chat-setting:sendShortcut");
+      await app.press("id:settings-nav:general");
       await app.press("id:chat-setting:sendShortcut:command_enter");
       await app.press("id:chat-settings-close");
     }

@@ -156,7 +156,7 @@ export function estimateUsageBucketUsd(
   model: string, bucket: { input: number; output: number; cacheRead: number; cacheWrite: number },
 ): number | null {
   return tierCost(model, false, {
-    input: bucket.input - bucket.cacheRead - bucket.cacheWrite,
+    input: Math.max(0, bucket.input - bucket.cacheRead - bucket.cacheWrite),
     output: bucket.output,
     cacheRead: bucket.cacheRead,
     cacheWrite5m: bucket.cacheWrite,

@@ -21,6 +21,9 @@ test("live: range buttons change the buckets, totals and the missing-data note",
   expect(app.shows("id:usage-col:29")).toBe(true);
   expect(app.shows("id:usage-col:30")).toBe(false);
   expect(app.shows("id:usage-chart-missing")).toBe(true);
+  await app.hover("id:usage-col:0");
+  await app.waitFor("id:usage-tooltip >> text:暂无数据");
+  expect(app.viewStyle("id:usage-bar:0:Claude Code")?.opacity).toBe(0);
   expect(app.shows("id:tile-total >> text:US$472.50")).toBe(true);
   expect(text(app)).toContain("每天费用");
   // 7 天: 7 columns, only reported days, the total of those days.
@@ -44,7 +47,7 @@ test("live: range buttons change the buckets, totals and the missing-data note",
   expect(text(app)).not.toContain("缺少价格的请求");
 });
 
-test("live: tooltip lists every runtime, view switch and detail tabs change the data", async () => {
+test("live: swimlane tooltips identify individual runtimes, view switch and detail tabs change the data", async () => {
   const app = await live();
   await app.press("id:usage-range:7d");
   await app.waitFor("id:usage-col:7", { state: "gone" });
@@ -52,9 +55,10 @@ test("live: tooltip lists every runtime, view switch and detail tabs change the 
   await app.waitFor("id:usage-tooltip");
   expect(app.shows("id:usage-tooltip >> text:Claude Code")).toBe(true);
   expect(app.shows("id:usage-tooltip >> text:US$49.00")).toBe(true);
+  await app.hover("id:usage-col:Codex:6");
   expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(true);
   expect(app.shows("id:usage-tooltip >> text:US$14.00")).toBe(true);
-  expect(app.shows("id:usage-chart-legend:Claude Code")).toBe(true);
+  expect(app.shows("id:by-runtime:Claude Code")).toBe(true);
   // 费用 → token.
   await app.press("id:usage-tab:tokens");
   await app.waitFor("id:usage-tokens");
@@ -64,6 +68,9 @@ test("live: tooltip lists every runtime, view switch and detail tabs change the 
   // 明细 opens on 模型 as the board does; the wire payload carries no model, so it says 暂无数据 and the other groups hold the rows.
   expect(app.shows("id:usage-detail:empty")).toBe(true);
   expect(app.shows("id:usage-detail:row:mini")).toBe(false);
+  expect(app.shows("id:usage-detail:project")).toBe(false);
+  expect(app.shows("id:usage-detail:project-note")).toBe(false);
+  expect(app.shows("id:usage-detail:day >> text:天")).toBe(true);
   await app.press("id:usage-detail:machine");
   expect(app.shows("id:usage-detail:row:mini")).toBe(true);
   expect(app.shows("id:usage-detail:row:peer")).toBe(true);
@@ -143,11 +150,13 @@ test("demo source: 24 小时 is 24 hourly columns with a tooltip per runtime; 7 
   expect(app.shows("id:usage-col:24")).toBe(false);
   expect(text(app)).toContain("每小时费用");
   expect(app.shows("id:usage-chart-missing")).toBe(false);
-  // The legend names the runtimes of the hours (the bar width itself is asserted in the fish geometry tests).
-  for (const rt of ["Claude Code", "Codex"]) expect(app.shows(`id:usage-chart-legend:${rt}`)).toBe(true);
+  // Each lane has its own hit area and value for the hour.
+  for (const rt of ["Claude Code", "Codex"]) expect(app.shows(`id:by-runtime:${rt}`)).toBe(true);
   await app.hover("id:usage-col:23");
   await app.waitFor("id:usage-tooltip");
-  for (const s of ["Claude Code", "Codex"]) expect(app.shows(`id:usage-tooltip >> text:${s}`)).toBe(true);
+  expect(app.shows("id:usage-tooltip >> text:Claude Code")).toBe(true);
+  await app.hover("id:usage-col:Codex:23");
+  expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(true);
   expect(app.shows("id:usage-tooltip >> text:/\\d\\d:00 – \\d\\d:00/")).toBe(true);
   // Machines still scope it.
   await app.press("id:usage-machine");
@@ -167,43 +176,75 @@ test("a runtime keeps its colour whatever the filter or the range leaves", async
   await app.waitFor("id:usage-col:29");
   const CLAUDE = "#ea580cff"; // fish-6
   const CODEX = "#2563ebff"; // fish-1
-  expect(app.viewStyle("id:usage-chart-legend:Claude Code:dot")?.backgroundColor).toBe(CLAUDE);
-  expect(app.viewStyle("id:usage-chart-legend:Codex:dot")?.backgroundColor).toBe(CODEX);
-  expect(app.viewStyle("id:by-runtime:Claude Code:dot")?.backgroundColor).toBe(CLAUDE);
-  expect(app.viewStyle("id:by-runtime:Codex:dot")?.backgroundColor).toBe(CODEX);
+  expect(app.viewStyle("id:usage-bar:24:Claude Code")?.backgroundColor).toBe(CLAUDE);
+  expect(app.viewStyle("id:usage-bar:24:Codex")?.backgroundColor).toBe(CODEX);
   // Codex alone is still blue, not the single-series ink.
   await app.press("id:usage-runtime");
   await app.press("id:usage-runtime:Codex");
   await app.waitFor("id:usage-runtime >> text:Codex");
-  expect(app.viewStyle("id:by-runtime:Codex:dot")?.backgroundColor).toBe(CODEX);
+  expect(app.viewStyle("id:usage-bar:24:Codex")?.backgroundColor).toBe(CODEX);
   // Another range and the token view keep it.
   await app.press("id:usage-range:7d");
   await app.press("id:usage-tab:tokens");
   await app.waitFor("id:usage-tokens");
-  expect(app.viewStyle("id:by-runtime:Codex:dot")?.backgroundColor).toBe(CODEX);
+  expect(app.viewStyle("id:usage-bar:6:Codex")?.backgroundColor).toBe(CODEX);
 });
 
-test("chart legend hides a runtime, the tooltip follows, and the last visible runtime stays", async () => {
-  const app = await open("./testing/UsageBoardApp.tsx", { platform: "macos", width: 1440, height: 980, clock: {}, reducedMotion: true });
+const styles = () => open("./testing/UsageBoardApp.tsx", {
+  platform: "macos", width: 1440, height: 980, clock: {}, reducedMotion: true, host: { params: { styles: "1" } },
+});
+
+test("stacked focus dims other series without dropping their exact figures or changing the totals", async () => {
+  const app = await styles();
   await app.waitFor("id:usage-col:29");
+  await app.press("id:fixture-style:stacked");
+  await app.waitFor("id:usage-stacked");
+  await app.press("id:by-runtime:Codex");
+  expect(Math.round(100 * app.viewStyle("id:by-runtime:Claude Code")!.opacity)).toBe(42);
+  expect(app.shows("id:by-runtime:Codex >> text:已聚焦")).toBe(true);
+  expect(app.shows("id:by-runtime:Claude Code >> text:已聚焦")).toBe(false);
   await app.hover("id:usage-col:24");
   await app.waitFor("id:usage-tooltip");
-  expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(true);
-  await app.press("id:usage-chart-legend:Codex");
+  for (const line of ["Claude Code", "Codex", "合计"]) expect(app.shows(`id:usage-tooltip >> text:${line}`)).toBe(true);
+  await app.press("id:by-runtime:Codex");
+  expect(app.viewStyle("id:by-runtime:Claude Code")?.opacity).toBe(1);
+  expect(app.shows("text:已聚焦")).toBe(false);
+  await app.press("id:usage-tab:tokens");
+  await app.press("id:usage-range:24h");
   await app.hover("id:usage-col:23");
-  await app.hover("id:usage-col:24");
-  expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(false);
-  expect(app.shows("id:usage-tooltip >> text:Claude Code")).toBe(true);
-  // A hidden runtime stays in the legend, unchecked; hiding the last visible one is refused.
-  expect(app.shows("id:usage-chart-legend:Codex")).toBe(true);
-  await app.press("id:usage-chart-legend:Claude Code");
-  await app.hover("id:usage-col:24");
   await app.waitFor("id:usage-tooltip");
-  expect(app.shows("id:usage-tooltip >> text:Claude Code")).toBe(true);
-  await app.press("id:usage-chart-legend:Codex");
-  await app.hover("id:usage-col:24");
+  expect(app.shows("id:usage-tooltip >> text:/ token$/")).toBe(true);
+  expect(app.shows("id:usage-tokens >> text:/US\\$|费用/")).toBe(false);
+  await app.setColorScheme("dark");
+  await app.setViewport(390, 844);
+  await app.press("id:by-runtime:Claude Code");
+  expect(Math.round(100 * app.viewStyle("id:by-runtime:Codex")!.opacity)).toBe(42);
+});
+
+test("the cumulative plot and matrix use the same range and switch live on narrow dark panels", async () => {
+  const app = await styles();
+  await app.waitFor("id:usage-col:29");
+  await app.press("id:fixture-style:cumulative_matrix");
+  await app.waitFor("id:usage-matrix");
+  expect(app.shows("id:usage-density-legend >> text:少")).toBe(true);
+  expect(app.shows("id:usage-density-legend >> text:多")).toBe(true);
+  await app.hover("id:usage-col:29");
   await app.waitFor("id:usage-tooltip");
+  expect(app.shows("id:usage-tooltip >> text:累计（部分）")).toBe(true);
+  expect(app.shows("id:usage-tooltip >> text:US$13,671.73")).toBe(true);
+  await app.hover("id:usage-cell:Codex:29");
   expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(true);
+  await app.setColorScheme("dark");
+  await app.setViewport(390, 844);
+  await app.press("id:usage-tab:tokens");
+  await app.press("id:usage-range:90d");
+  await app.waitFor("id:usage-cell:Codex:89");
+  await app.hover("id:usage-cell:Codex:89");
+  expect(app.shows("id:usage-tooltip >> text:/ token$/")).toBe(true);
+  expect(app.shows("id:usage-tokens >> text:/US\\$|费用/")).toBe(false);
+  await app.press("id:fixture-style:swimlanes");
+  await app.waitFor("id:usage-matrix", { state: "gone" });
+  expect(app.shows("id:usage-col:89")).toBe(true);
 });
 
 test("one runtime alone has no legend and shows its value as the tooltip's main figure", async () => {
@@ -221,23 +262,25 @@ test("one runtime alone has no legend and shows its value as the tooltip's main 
 test("native readings follow the selected tab and machine", async () => {
   const app = await live();
   expect(text(app)).not.toContain("Gemini Models");
-  expect(text(app)).not.toContain("72,513 tokens");
+  expect(app.shows("id:usage-readings:Antigravity")).toBe(false);
   await app.press("id:usage-tab:tokens");
-  await app.waitFor("text:72,513 tokens");
-  expect(text(app)).toContain("12.3K / 200K");
-  expect(text(app)).toContain("1,987 tokens");
+  await app.waitFor("id:usage-readings:Antigravity >> text:/72[.]5[Kk] token/");
+  expect(app.shows("id:usage-readings:Antigravity >> text:/12[.]3[Kk] .* 200[Kk]/")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> text:/1[.]99[Kk] token/")).toBe(true);
   expect(text(app)).not.toContain("fixture-thread");
-  expect(text(app)).toContain("4,002 tokens");
-  expect(text(app)).not.toContain("5,000 / 20,000");
+  expect(app.shows("id:usage-readings:所有运行时 >> text:/4[Kk] token/")).toBe(true);
+  expect(text(app)).not.toContain("$5,000.00 / $20,000.00");
   expect(text(app)).not.toContain("Gemini Models");
   await app.press("id:usage-tab:limits");
   await app.waitFor("text:Fixture Mini · Gemini Models");
   expect(text(app)).toContain("剩余 26% · 2 天后重置");
-  expect(text(app)).toContain("5,000 / 20,000");
-  expect(text(app)).toContain("11,234");
+  expect(app.shows("id:usage-readings:Antigravity >> role:progressbar")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> text:26%")).toBe(true);
+  expect(text(app)).toContain("$5,000.00 / $20,000.00");
+  expect(text(app)).toContain("11,234.00");
   expect(text(app)).toContain("最近刷新失败");
-  expect(text(app)).not.toContain("4,002 tokens");
-  expect(text(app)).not.toContain("72,513 tokens");
+  expect(app.shows("id:usage-readings:所有运行时 >> text:/4[Kk] token/")).toBe(false);
+  expect(app.shows("id:usage-readings:Antigravity >> text:/^72[.]5[Kk]$/")).toBe(true);
   await app.press("id:usage-machine");
   await app.press("id:usage-machine:peer");
   expect(text(app)).not.toContain("Gemini Models");

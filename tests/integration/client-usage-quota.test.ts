@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { shiftUsageDay, USAGE_HOUR_MS, USAGE_STALE_MS, type UsageSummary } from "@bosun/identity";
 import { usageHistory } from "../../apps/client/src/data/usage-history";
 import { usageQuota } from "../../apps/client/src/data/usage-quota";
-import { detailRows, niceTicks, totals } from "../../apps/client/src/data/usageModel";
+import { detailRows, niceTicks, tokenTypes, totals } from "../../apps/client/src/data/usageModel";
 import type { Machine } from "../../apps/client/src/data/types";
 
 test("usage quotas expire with their reset or observation and never aggregate across machines", () => {
@@ -85,6 +85,51 @@ test("past observations remain visible while missing hourly coverage stays unkno
   expect(month?.buckets).toHaveLength(30);
   expect(month?.days).toHaveLength(14);
   expect(month?.partial).toBe(true);
+});
+
+test("same-account and folded streams attach one model breakdown per machine, day or hour", () => {
+  const day = "2026-11-25";
+  const at = Date.parse(`${day}T09:00:00Z`);
+  for (const account of [null, "use_aaaaaaaaaaaaaaaaaaaaaaaaaa"]) {
+    const key = { runtime: "codex", account } as const;
+    const streams = [
+      { ...key, input: 70, output: 7, requests: 2, costUsd: 1, unpriced: 0, fastExtraUsd: 0.25 },
+      { ...key, input: 20, output: 2, requests: 1, costUsd: 0, unpriced: 1 },
+      { ...key, input: 10, output: 1, requests: 1, costUsd: 2, unpriced: 0, fastExtraUsd: 0.5 },
+    ];
+    const models = streams.map(({ input, output }, index) => ({
+      ...key, model: index === 2 ? "gpt-5.5" : "gpt-6.2-sol", input, output, cacheRead: input - 2, cacheWrite: 0,
+    }));
+    const days = streams.map(row => ({ ...row, day }));
+    const usage: UsageSummary = {
+      v: 1, accounts: account ? [{ id: account, runtime: "codex", windows: [] }] : [],
+      history: { at, from: shiftUsageDay(day, -13), through: day, foldedAccounts: !account, days },
+      extended: { from: shiftUsageDay(day, -89), days, hourFrom: at - 23 * USAGE_HOUR_MS, hourThrough: at,
+        hours: streams.map(row => ({ ...row, hour: at })) },
+      modelBreakdown: { days: models.map(row => ({ ...row, day })), hours: models.map(row => ({ ...row, hour: at })) },
+    };
+    const machines = ["a", "b"].map(id => ({ id, name: id, lastSeen: "", online: true, usage }));
+    const filter = { machineId: null, runtime: null, account };
+    for (const range of [undefined, "7d", "24h"] as const) {
+      const report = usageHistory(machines, filter, at, range)!;
+      expect(report.usage.map(row => row.machineId)).toEqual(["a", "b"]);
+      for (const row of report.usage) {
+        expect(row).toMatchObject({ inputTokens: 100, outputTokens: 10, requests: 4, unpriced: 1, costUsd: 3, fastExtraUsd: 0.75 });
+        expect(row.models).toHaveLength(2);
+        expect(row.models?.[0]).toMatchObject({ model: "gpt-6.2-sol", inputTokens: 90, outputTokens: 9, cacheReadTokens: 86 });
+      }
+      const total = totals(report.usage, filter);
+      const types = tokenTypes(report.usage, filter, report.buckets)!;
+      const read = types.find(row => row.key === "cacheRead")!.tokens;
+      const output = types.find(row => row.key === "output")!.tokens;
+      const detail = detailRows(report.usage, filter, "model", "tokens", id => id);
+      expect(read).toBe(188);
+      expect(read).toBeLessThanOrEqual(total.input);
+      expect(output).toBeLessThanOrEqual(total.output);
+      expect(detail.reduce((sum, row) => sum + row.tokens, 0)).toBeLessThanOrEqual(total.tokens);
+      expect(detail.map(row => row.tokens)).toEqual([198, 22]);
+    }
+  }
 });
 
 test("model details use requested buckets and filters without double-counting base or cached tokens", () => {

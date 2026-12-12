@@ -1,7 +1,10 @@
 // Mobile-Settings (the 设置 tab) and the pages its rows push. The account row, the machines, this iPhone's settings and the
 // two last rows are each drawn only when the data behind them exists: no Live Activity row until the preferences have the
 // setting, no 添加 without an enrollment, no import row on a source without import.
-import { computed, Scroll, Text, token, View } from "nsh";
+import { computed, signal, Scroll, Text, token, View } from "nsh";
+import { chartStyle } from "../../data/chatSettings";
+import { usageChartStyles } from "../../data/usageChartStyle";
+import { ChoiceSheet } from "./ChoiceSheet";
 import { Dot, Icon } from "../kit";
 import type { MobileEnv } from "./env";
 import { machineIcon } from "./format";
@@ -30,6 +33,10 @@ export function SettingsScreen(props: { env: MobileEnv }) {
   const account = liveAccount(props.env);
   const open = (page: MobileSettingsPage) => () => nav.push({ kind: "settings", page });
   const chat = () => chatSummary(store.preferences.state().value.account);
+  const { state, actions } = store.preferences;
+  const scope = actions?.hasAccount ? "account" : "device";
+  const choosingChart = signal(false);
+  const style = () => chartStyle(state().value);
   const hasImport = !!store.source.t3Imports;
   return (
     <View testID="settings-screen" class="min-h-0 flex-1">
@@ -77,6 +84,14 @@ export function SettingsScreen(props: { env: MobileEnv }) {
           </>}</If>
           <ValueRow label="聊天" value={chat()} testID="row:chat" onPress={open("chat")} />
         </Block>
+        <If when={actions && state().ready[scope]}>
+          <Block label="显示偏好">
+            <ValueRow label="用量图表样式" testID="row:usage-chart-style"
+              value={usageChartStyles.find(option => option.id === style())?.label}
+              onPress={() => { if (!state().busy[scope]) choosingChart.set(true); }} />
+            <If when={state().error}><Text class="px-4 pb-2 text-xs text-danger">无法保存偏好，请重试。</Text></If>
+          </Block>
+        </If>
         <Block>
           <ValueRow label="隐私与加密" value="端到端" testID="row:privacy" onPress={open("privacy")} />
           <If when={store.storage}>{(port) => (
@@ -91,6 +106,12 @@ export function SettingsScreen(props: { env: MobileEnv }) {
           </If>
         </Block>
       </Scroll>
+      <ChoiceSheet open={choosingChart()} title="用量图表样式" choices={usageChartStyles} selected={style()}
+        testID="usage-chart-style" onClose={() => choosingChart.set(false)}
+        onSelect={id => {
+          const option = usageChartStyles.find(item => item.id === id);
+          if (option) void actions?.setUsageChartStyle(option.id);
+        }} />
     </View>
   );
 }

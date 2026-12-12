@@ -15,12 +15,14 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   await app.waitFor("text:/剩余 75%/");
   expect(app.shows("text:2 个账号")).toBe(true);
   expect(app.shows("text:已达上限 · 剩余未知 · 重置时间未知")).toBe(true);
-  expect(app.shows("text:未登录")).toBe(true);
+  expect(app.shows("text:未登录")).toBe(false);
   // An observation time shows only for an old or undated figure; a fresh one has no line.
   expect(app.shows("text:更新时间未知")).toBe(true);
   expect(app.shows("text:/更新于/")).toBe(false);
-  expect(app.shows("id:quota:Codex >> text:25%")).toBe(true);
-  expect(app.shows("text:未能确认登录状态")).toBe(true);
+  // The weekly cap is binding even though the five-hour window has 75% left.
+  expect(app.shows("id:quota:Codex >> text:已达上限")).toBe(true);
+  expect(app.shows("id:quota-meter:Codex")).toBe(false);
+  expect(app.shows("text:未能确认登录状态")).toBe(false);
   expect(app.shows("text:登录状态未知")).toBe(false);
   expect(app.shows("text:当前额度未知")).toBe(false);
   expect(app.shows("text:机器离线，当前额度不可用")).toBe(true);
@@ -41,6 +43,49 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   await app.press("id:fixture-remove-machine");
   await app.waitFor("id:quota-machine:peer");
   expect(app.shows("id:usage-machine >> text:所有机器")).toBe(true);
+});
+
+test("signed-out, unhealthy and profile-blocked runtimes expose neither quotas nor native readings", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1200, height: 900 });
+  await app.press("id:nav-usage");
+  for (const tab of ["limits", "tokens"]) {
+    await app.press(`id:usage-tab:${tab}`);
+    await app.waitFor(tab === "limits" ? "id:quota-runtime:Codex" : "id:usage-history-unavailable");
+    expect(app.shows("text:不可见的读数")).toBe(false);
+    expect(app.shows("text:/剩余 9%/")).toBe(false);
+    await app.press("id:usage-runtime");
+    await app.waitFor("id:usage-runtime:Codex");
+    for (const runtime of ["Claude Code", "OpenCode", "Antigravity", "DSH"]) {
+      for (const section of ["quota-runtime", "usage-readings", "usage-runtime"]) {
+        expect(app.shows(`id:${section}:${runtime}`)).toBe(false);
+      }
+    }
+    await app.press("id:usage-runtime:all");
+  }
+});
+
+test("a signed-out machine keeps history but cannot leave an invisible account filter on live quotas", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1200, height: 900 });
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-history-unavailable");
+  await app.press("id:fixture-usage-history");
+  await app.waitFor("id:usage-account");
+  await app.press("id:usage-machine");
+  await app.press("id:usage-machine:mini");
+  await app.press("id:usage-runtime");
+  await app.press("id:usage-runtime:Codex");
+  await app.press("id:usage-account");
+  await app.press("id:usage-account:use_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+  await app.press("id:fixture-sign-out");
+  await app.waitFor("id:tile-total >> text:US$2.00");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("id:usage-limits");
+  expect(app.shows("id:usage-account")).toBe(false);
+  expect(app.shows("id:quota-runtime:Codex")).toBe(false);
+  await app.press("id:usage-tab:cost");
+  await app.waitFor("id:tile-total >> text:US$5.50");
+  expect(app.shows("id:usage-account >> text:所有账号")).toBe(true);
+  expect(app.shows("id:usage-runtime >> text:所有运行时")).toBe(true);
 });
 
 test("the shared usage page shows the current-account quota at phone width", async () => {
@@ -114,4 +159,24 @@ test("model details: the cost view shows cost and its share (未定价 for an un
   expect(app.shows(`${priced} >> text:31.3%`)).toBe(true);
   expect(app.shows(`${unpriced} >> text:68.8%`)).toBe(true);
   expect(app.shows("id:usage-tokens >> text:/US\\$|\\$|未定价|费用/")).toBe(false);
+});
+
+test("limited live windows and low native, relay and live readings rank together with amber bars", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: "macos", width: 1280, height: 1000, host: { params: { warnings: "1" } },
+  });
+  await app.press("id:nav-usage");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("id:usage-readings:所有运行时 >> text:$17.20 / $20.00");
+  const text = app.texts().join("\n");
+  const expected = ["有账号已达上限", "剩余 4%", "relay.example", "剩余 15%", "剩余 86%"];
+  for (const label of expected) expect(text).toContain(label);
+  for (let i = 1; i < expected.length; i++) expect(text.indexOf(expected[i - 1]!)).toBeLessThan(text.indexOf(expected[i]!));
+  const fill = (id: string) => app.viewStyle(`id:quota-fill:${id}`)?.backgroundColor;
+  expect(fill("weekly")).toBeDefined();
+  expect(fill("每周")).toEqual(fill("weekly"));
+  expect(fill("已用")).toEqual(fill("weekly"));
+  expect(fill("five_hour")).toBeDefined();
+  expect(fill("five_hour")).not.toEqual(fill("weekly"));
+  app.dispose();
 });

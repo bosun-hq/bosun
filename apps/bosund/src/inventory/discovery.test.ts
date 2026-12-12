@@ -84,10 +84,15 @@ const codexAccount = (type: string): CodexAccountReader => async () => ({
 test("a Codex API-key login is published as unknown, and list_targets reports it as not signed in", async () => {
   const apiKey = await published(() => ({ readCodexAccount: codexAccount("apiKey") }));
   expect(apiKey.row("codex")).toMatchObject({ login: "unknown", accountCount: null });
+  expect(apiKey.row("codex")).toHaveProperty("apiKeyAuth", true);
   expect(apiKey.loggedIn("codex")).toBe(false);
   const chatgpt = await published(() => ({ readCodexAccount: codexAccount("chatgpt") }));
   expect(chatgpt.row("codex")).toMatchObject({ login: "logged_in" });
+  expect(chatgpt.row("codex")).not.toHaveProperty("apiKeyAuth");
   expect(chatgpt.loggedIn("codex")).toBe(true);
+  const unavailable = await published(() => ({ readCodexAccount: async () => { throw new Error("unreachable"); } }));
+  expect(unavailable.row("codex")).toMatchObject({ login: "unknown" });
+  expect(unavailable.row("codex")).not.toHaveProperty("apiKeyAuth");
 });
 
 test("a Claude account in another home than the launch's is published as unknown, with no account", async () => {

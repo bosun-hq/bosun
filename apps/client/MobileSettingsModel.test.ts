@@ -12,8 +12,10 @@ const claude: RuntimeSummary = {
 };
 const dsh: RuntimeSummary = { id: "dsh", version: null, login: "logged_in", accountCount: 1, privacy: { sessionLogUpload: false, telemetry: false }, limits: [] };
 
-test("a machine row names presence and the installed runtimes, and how long an offline machine has been away", () => {
-  expect(machineRowText({ online: true, lastSeen: "刚刚", runtimes: [dsh, claude] })).toBe("在线 · Claude Code、DSH");
+test("a machine row names presence and only the usable runtimes, and how long an offline machine has been away", () => {
+  expect(machineRowText({ online: true, lastSeen: "刚刚", runtimes: [dsh, claude] })).toBe("在线 · Claude Code");
+  expect(machineRowText({ online: true, lastSeen: "", runtimes: [{ ...dsh, profiles: ["dsh_native_default"] }, claude] })).toBe("在线 · Claude Code、DSH");
+  expect(machineRowText({ online: true, lastSeen: "", runtimes: [{ ...claude, login: "unknown" }] })).toBe("在线");
   expect(machineRowText({ online: true, lastSeen: "刚刚", runtimes: null })).toBe("在线");
   expect(machineRowText({ online: false, lastSeen: "2 小时前" })).toBe("离线 2 小时");
   expect(machineRowText({ online: false, lastSeen: "3 天前" })).toBe("离线 3 天");

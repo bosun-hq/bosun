@@ -10,7 +10,7 @@ import {
 import { type TerminalCandidate, terminalCandidates, type TerminalContext } from "../data/terminal";
 import type { Machine } from "../data/types";
 import type { Store } from "../store";
-import { Button } from "./kit";
+import { Button, CopyButton } from "./kit";
 import { openExternalLink } from "./web-url";
 
 /** A runtime vendor's install or update documentation, from the client's own update table. */
@@ -64,7 +64,14 @@ function TerminalSheet(props: {
     leave();
     store.openSignInTerminal(destination.thread);
   };
-  return <Modal id="settings-runtime-terminal" title="打开终端" close={props.close} height={340}>
+  return <Modal id="settings-runtime-terminal" title="打开终端" close={props.close} height={340}
+    footer={request => (
+      <View class="flex-row flex-wrap justify-end gap-2">
+        <Button testID="settings-runtime-terminal-cancel" label="取消" variant="tertiary" compact onPress={request} />
+        <CopyButton testID="settings-runtime-terminal-copy" label="复制命令" compact text={props.command} />
+        <Button testID="settings-runtime-terminal-open" label="打开" variant="primary" compact disabled={changed()} onPress={confirm} />
+      </View>
+    )}>
     <Text testID="settings-runtime-terminal-machine" class="text-sm text-body">{`机器：${props.machine.name}`}</Text>
     <View class="flex-row items-center gap-2">
       <Text class="shrink-0 text-sm text-body">项目</Text>
@@ -75,11 +82,6 @@ function TerminalSheet(props: {
     <Text class="text-xs leading-4 text-description">终端使用这台机器的 shell，它找到的 npm 或 brew 可能和 Bosun 的不同。请先运行检查命令。</Text>
     <Text class="text-xs leading-4 text-description">命令会复制到剪贴板，由你自己粘贴和运行。</Text>
     <If when={changed()}><Text testID="settings-runtime-terminal-changed" class="text-sm text-danger">目标已变化。命令仍可复制。</Text></If>
-    <View class="flex-row justify-end gap-2">
-      <Button testID="settings-runtime-terminal-cancel" label="取消" variant="tertiary" compact onPress={props.close} />
-      <Button testID="settings-runtime-terminal-copy" label="复制命令" variant="secondary" compact onPress={copy} />
-      <Button testID="settings-runtime-terminal-open" label="打开" variant="primary" compact disabled={changed()} onPress={confirm} />
-    </View>
   </Modal>;
 }
 
@@ -88,7 +90,6 @@ export function RuntimeUpdateLines(props: {
   id: RuntimeSummary["id"]; machine: Machine; store?: Store | undefined; leave?: (() => void) | undefined; touch?: boolean;
 }) {
   const row = runtimeUpdateRowSignal(() => (props.machine.installedRuntimes ?? props.machine.runtimes)?.find(runtime => runtime.id === props.id));
-  const copied = signal(false);
   const sheet = signal<{ command: string; destinations: TerminalCandidate[] } | null>(null);
   let seenRow = `${props.machine.id}\0${props.id}\0${row()?.command?.text ?? ""}`;
   effect(() => {
@@ -97,7 +98,6 @@ export function RuntimeUpdateLines(props: {
     if (key !== seenRow) {
       seenRow = key;
       untracked(() => {
-        copied.set(false);
         sheet.set(null);
       });
     } else if (!command) {
@@ -112,7 +112,6 @@ export function RuntimeUpdateLines(props: {
     const machine = machineNow(props.machine.id, store);
     return machine ? terminalCandidates(machine, terminalContext(store)) : [];
   };
-  const copy = (command: string) => void Clipboard.writeText(command).then(() => copied.set(true), () => {});
   return <If when={row()}>
     <View testID={`runtime-update:${props.machine.id}:${props.id}`} class="gap-1 pt-0.5">
       <Text testID={`runtime-update-status:${props.machine.id}:${props.id}`} class={`${text()} text-description`}>{row()?.status}</Text>
@@ -128,8 +127,7 @@ export function RuntimeUpdateLines(props: {
           </View>
           <If when={row()?.command?.checkNote}><Text class={`${text()} text-description`}>{row()?.command?.checkNote}</Text></If>
           <View class="flex-row flex-wrap gap-2">
-            <Button testID={`runtime-update-copy:${props.machine.id}:${props.id}`} label={copied() ? "已复制" : "复制"}
-              variant="secondary" compact onPress={() => copy(row()!.command!.text)} />
+            <CopyButton testID={`runtime-update-copy:${props.machine.id}:${props.id}`} compact text={row()?.command?.text ?? ""} touch={props.touch} />
             <If when={destinations().length > 0}>
               <Button testID={`runtime-update-terminal:${props.machine.id}:${props.id}`} label="打开终端…" variant="tertiary" compact
                 onPress={() => sheet.set({ command: row()!.command!.text, destinations: destinations() })} />

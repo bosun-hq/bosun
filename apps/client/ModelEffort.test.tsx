@@ -2,9 +2,11 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
 const efforts = ["low", "medium", "high", "max"];
-/** The segment drawn as selected has the surface fill; the others have none. */
+/** A single visible thumb supplies the surface fill for the selected segment. */
 const selected = (app: App) => efforts.filter(id => {
-  const fill = app.viewStyle(`id:model-effort:${id}`)?.backgroundColor;
+  const thumb = app.viewStyle(`id:model-effort:${id}:thumb`);
+  if (!thumb || thumb.opacity !== 1) return false;
+  const fill = thumb.backgroundColor;
   return !!fill && fill !== "transparent" && !/^#[0-9a-f]{6}00$/i.test(fill);
 });
 
@@ -69,16 +71,19 @@ test("the live composer uses the writer's run boundary across delayed acknowledg
   await app.keyboard.press("alt+e");
   await app.waitFor("id:runtime >> text:Haiku 5.5 中");
   await app.keyboard.press("alt+o");
-  await app.waitFor("id:runtime >> text:GPT-5");
+  // The other thread has no verified runtime inventory. Its historical model stays hidden.
+  await app.waitFor("id:runtime >> text:启用或登录运行时 →");
+  expect(app.shows("id:runtime >> text:GPT-5")).toBe(false);
   await app.keyboard.press("alt+p");
   await app.waitFor("id:runtime >> text:Haiku 5.5 中");
 });
 
-test("the live composer keeps the writer's effort when inventory is empty or stale", async () => {
+test("the live composer hides an absent runtime and restores the signed effort when it returns", async () => {
   const app = await open("./testing/LiveModelEffortApp.tsx", { platform: "macos", width: 640, height: 614 });
   await app.waitFor("id:runtime >> text:Haiku 5.5 低");
   await app.keyboard.press("alt+i");
-  await app.waitFor("id:runtime >> text:haiku 低");
+  await app.waitFor("id:runtime >> text:启用或登录运行时 →");
+  expect(app.shows("id:runtime >> text:haiku 低")).toBe(false);
   await app.keyboard.press("alt+u");
   await app.waitFor("id:runtime >> text:Haiku 5.5 低");
   await app.keyboard.press("mod+.");

@@ -3,7 +3,7 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
 const start = async (): Promise<App> => {
-  const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  const app = await open("./testing/NewThreadPaletteApp.tsx", { host: { params: { catalog: "none" } }, platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("id:timeline");
   await app.keyboard.press("mod+n");
   await app.waitFor("id:new-thread-view");

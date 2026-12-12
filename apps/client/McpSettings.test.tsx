@@ -1,4 +1,4 @@
-// Settings → 机器 → MCP 服务器 and 权限规则 (Desktop-MCP, protocol §5.10) bound to the signed MCP commands, on a scripted source
+// Settings → 权限与 MCP → MCP 服务器 and 权限规则 (Desktop-MCP, protocol §5.10) bound to the signed MCP commands, on a scripted source
 // (testing/McpSettingsApp.tsx):
 //   nsh test McpSettings.test.tsx
 // The pure rules (which control is offered, bodies, confirmation text, every refusal's wording) are in tests/client-mcp, which CI's
@@ -15,16 +15,18 @@ const tool = (server: string, name: string, setting: string, extra: Record<strin
   JSON.stringify({ op: "mcp_tool_setting", machine, server, tool: name, setting, ...extra });
 const revokeCall = (rule: string, machine = "mac-mini") => JSON.stringify({ op: "mcp_rule_revoke", machine, rule });
 const seg = (server: string, name: string, value: string) => `id:mcp-set:${server}:${name}:${value}`;
-/** The raised segment is the one with a background of its own. */
+/** One shared, raised thumb now carries the selected background. */
 const raised = (app: App, id: string) => {
-  const color = app.viewStyle(`id:${id}`)?.backgroundColor;
+  const thumb = app.viewStyle(`id:${id}:thumb`);
+  if (!thumb || thumb.opacity !== 1) return false;
+  const color = thumb.backgroundColor;
   return color !== undefined && !/^#?0{6,8}$|transparent/.test(String(color));
 };
 const chosen = (app: App, server: string, name: string) =>
   (["ask", "always_allow", "deny"] as const).filter(value => raised(app, `mcp-set:${server}:${name}:${value}`));
 const ready = async (params: Record<string, string> = {}) => {
   const app = await launch(params);
-  await app.waitFor("id:settings-machine-page");
+  await app.waitFor("id:settings-tab:mcp");
   await app.waitFor("id:mcp-server:srv_berth");
   return app;
 };
@@ -89,8 +91,8 @@ test("a server can be closed and opened; a machine with many tools opens none by
 
 test("a machine that advertised no MCP inventory shows no MCP section; an empty list says so", async () => {
   const legacy = await launch({ machine: "legacy" });
-  await legacy.waitFor("id:settings-machine-page");
-  expect(legacy.texts()).not.toContain("MCP 服务器");
+  await legacy.waitFor("id:settings-tab:mcp");
+  expect(legacy.shows("id:mcp-server:srv_berth")).toBe(false);
   expect(legacy.texts()).not.toContain("权限规则");
   const bare = await launch({ machine: "bare" });
   await bare.waitFor("id:mcp-empty");

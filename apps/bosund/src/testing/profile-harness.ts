@@ -119,6 +119,9 @@ export function normalized(value: unknown, fixed: Record<string, string> = {}): 
       let s = v;
       for (const [raw, label] of names) if (raw.length > 8 && s.includes(raw)) s = s.split(raw).join(label);
       if (key && TIME.test(key)) return "<time>";
+      // Random SHA-256 digests can begin with "q_" or another generated ID prefix.
+      // Give known digest fields precedence, preserving distinct values and references.
+      if (key === "hash" && /^[A-Za-z0-9_-]{43}$/.test(s)) return name(s, "opaque");
       const id = /^(itm|run|thr|req|cmd|q|msg|evt|ses|tsk|att)_[A-Za-z0-9_-]{6,}$/.exec(s);
       if (id) return name(s, id[1]!);
       if (/^[A-Za-z0-9_-]{20,}$/.test(s) && !/^[a-z_]+$/.test(s)) return name(s, "opaque");

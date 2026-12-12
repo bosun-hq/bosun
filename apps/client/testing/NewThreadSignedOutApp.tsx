@@ -1,5 +1,5 @@
 // Headless: `nsh test NewThreadFirstRun.test.tsx`. One machine whose only runtime reports its CLI as signed out:
-// the runtime is still offered (a login probe never hides one, #788); a real auth failure surfaces from the run.
+// the composer links to settings and never offers this runtime.
 import { mount } from "nsh";
 import { FirstRun } from "./firstRun";
 import type { Machine } from "../src/data/types";

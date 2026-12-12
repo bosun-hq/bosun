@@ -81,7 +81,7 @@ mount(() => {
   void store.load().then(() => store.machines.set(machines()));
   cleanup(() => store.dispose());
   return <View class="flex-1 bg-background">
-    <SettingsPage store={store} close={() => {}} initialPage="machines"
+    <SettingsPage store={store} close={() => {}} initialPage="projects"
       initialMachine={typeof host.params.machine === "string" ? host.params.machine : "mac-mini"} />
     <If when={!host.params.quiet}><Text testID="scratch-log">{log()}</Text></If>
   </View>;

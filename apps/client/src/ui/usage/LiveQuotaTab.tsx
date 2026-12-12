@@ -9,8 +9,9 @@ import { quotaGapMessage } from "../../data/loading-copy";
 import { resetText } from "../settings/machine-model";
 import { quotaUpdatedText } from "../../data/status";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
-import { accountNumbers, quotaGroups, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
+import { accountNumbers, leastRemaining, LOW_REMAINING, quotaGroups, quotaPriority, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
 import { RUNTIMES } from "../../data/runtime-registry";
+import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import type { FishToken } from "../charts/fish/palette";
 import { fishColor } from "../charts/fish/style";
@@ -18,17 +19,11 @@ import { runtimeToken } from "../charts/fish/runtimes";
 import { Button } from "../kit";
 import { createLoadPhase, SkeletonBar, SkeletonRows } from "../loadState";
 import { measured } from "../measure";
+import { QuotaTrack } from "./QuotaTrack";
+import { readingPriority, RuntimeUsageReadings, type runtimeReadingSections } from "./RuntimeUsageReadings";
 import { notices, pace } from "./quotaPace";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
-
-export function QuotaTrack(props: { id: string; token: FishToken; percent: number }) {
-  return (
-    <View class="h-2 w-full overflow-hidden rounded-full bg-fill-weak">
-      <View ref={measured(`desk:live-quota-fill:${props.id}`)} class="h-2 rounded-full" style={{ backgroundColor: fishColor(props.token), width: `${props.percent}%` }} />
-    </View>
-  );
-}
 
 function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number }) {
   const limit = () => props.row.limit;
@@ -41,7 +36,7 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
     const at = limit().resetAt;
     return at === null ? "重置时间未知" : resetText(at, props.now());
   };
-  const low = () => limit().limited || (limit().remaining !== null && limit().remaining! < 0.15);
+  const low = () => quotaPriority(limit()) <= LOW_REMAINING;
   // The board has no observation line; one appears only when the figure is old or its age is unknown.
   const stale = () => limit().observedAt == null || props.now() - limit().observedAt! > USAGE_STALE_MS;
   const fillPct = () => Math.round(Math.max(0, Math.min(1, limit().remaining ?? 0)) * 100);
@@ -49,18 +44,14 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
   return (
     <View testID={props.row.key.startsWith("machine:") ? `quota-window:${props.row.window}` : `quota-account:${props.row.key}:${props.row.window}`} class="gap-2">
       <View class="flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <Text class="min-w-0 shrink text-sm text-subtitle">{props.row.label}</Text>
-        <Text class={`shrink-0 text-sm ${low() ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>
+        <Text class="min-w-0 shrink text-[13px] text-subtitle" style={num}>{props.row.label}</Text>
+        <Text class={`shrink-0 text-[13px] ${low() ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>
           {`${balance()} · ${reset()}`}
         </Text>
       </View>
       <If when={limit().remaining !== null}>
-        <View ref={measured(`desk:live-quota-track:${props.row.window}`)} role="progressbar" accessibilityLabel={`${windowLabel(limit().window)} · ${balance()}`} class="relative h-2">
-          <QuotaTrack id={props.row.window} token={props.token} percent={fillPct()} />
-          <If when={paceRatio() !== null}>
-            <View ref={measured(`desk:live-quota-pace:${props.row.window}`)} testID={`quota-pace:${limit().window}`} class="absolute h-4 w-0.5 rounded-[1px] bg-title"
-              style={{ left: `${Math.round((paceRatio() ?? 0) * 100)}%`, marginLeft: (paceRatio() ?? 0) >= 0.98 ? -2 : 0, top: -4 }} />
-          </If>
+        <View ref={measured(`desk:live-quota-track:${props.row.window}`)} role="progressbar" accessibilityLabel={`${windowLabel(limit().window)} · ${balance()}`} class="relative h-[7px]">
+          <QuotaTrack id={props.row.window} warning={low()} token={props.token} percent={fillPct()} marker={paceRatio()} />
         </View>
       </If>
       <If when={stale()}><Text class="text-xs text-description">{quotaUpdatedText(limit().observedAt, props.now())}</Text></If>
@@ -73,17 +64,17 @@ function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => n
   const label = () => windowLabel(props.block.key as Parameters<typeof windowLabel>[0]);
   return (
     <View class="flex-row flex-wrap gap-x-8 gap-y-4 py-5" classList={{ "border-t border-hairline": !props.first }}>
-      <View class="w-[200px] max-w-full shrink-0 gap-0.5 px-1">
-        <Text class="text-sm font-semibold text-title">{label()}</Text>
+      <View class="w-[200px] max-w-full shrink-0 gap-0.5">
+        <Text class="text-sm font-semibold text-title" style={num}>{label()}</Text>
         <If when={props.block.remaining !== null}>
           <View class="flex-row items-baseline gap-1.5">
-            <Text class="text-[32px] font-semibold leading-10 text-title" style={num}>{pct(props.block.remaining ?? 0)}</Text>
+            <Text class={`text-[30px] font-semibold leading-9 ${props.block.limited || (props.block.remaining ?? 1) <= LOW_REMAINING ? "text-warning-fg" : "text-title"}`} style={num}>{pct(props.block.remaining ?? 0)}</Text>
             <Text class="text-xs text-description">剩余</Text>
           </View>
         </If>
         <If when={props.block.limited}><Text testID={`quota-limited:${props.block.key}`} class="text-xs font-semibold text-warning-fg">有账号已达上限</Text></If>
       </View>
-      <View class="min-w-0 flex-1 justify-center gap-3.5">
+      <View class="min-w-[240px] flex-1 justify-center gap-3.5">
         <Each of={props.block.bars} key={(r) => `${r.key}:${r.window}`}>
           {(r) => <QuotaBar row={r()} token={props.token} now={props.now} />}
         </Each>
@@ -92,9 +83,11 @@ function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => n
   );
 }
 
-export function LiveQuotaTab(props: { store: Store; account: () => string | null }) {
+export function LiveQuotaTab(props: { store: Store; account: () => string | null; sections?: ReturnType<typeof runtimeReadingSections> }) {
   const store = props.store;
+  const sections = props.sections ?? (() => []);
   const limits = store.limits;
+  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
   // Opening the Usage limits view triggers a live quota probe only when an online logged-in runtime lacks current quota.
   let autoTriggered = false;
   effect(() => {
@@ -102,7 +95,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
       autoTriggered = false;
       return;
     }
-    if (!autoTriggered && hasMissingLiveQuota(store.machines(), limits.source.now())) {
+    if (!autoTriggered && hasMissingLiveQuota(active(), limits.source.now())) {
       autoTriggered = true;
       void store.refreshQuota();
     }
@@ -113,14 +106,36 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     limits.now();
     return limits.source.now();
   };
-  const machines = computed(() => usageQuota(store.machines(), store.connection(), {
+  const machines = computed(() => usageQuota(active(), store.connection(), {
     machineId: limits.usageMachine(),
     runtime: limits.usageRuntime(),
     account: props.account(),
   }, now()));
   const numbers = computed(() => accountNumbers(store.machines()));
   const groups = computed(() => quotaGroups(machines(), RUNTIMES.map(row => row.label), numbers()));
-  const paced = () => groups().some(group => group.windows.some(row => row.bars.some(bar => pace(bar.limit, now()) !== null)));
+  // Split mixed sections by severity so healthy windows never displace another source's warning.
+  const rows = computed(() => {
+    const tier = (remaining: number) => remaining < 0 ? 0 : remaining <= LOW_REMAINING ? 1 : 2;
+    const live = groups().flatMap(group => [0, 1, 2].flatMap(level => {
+      const windows = group.windows.filter(window => tier(leastRemaining(window)) === level);
+      const gaps = level === 2 ? group.gaps : [];
+      return windows.length || gaps.length ? [{
+        key: `live:${group.runtime}:${level}`, priority: leastRemaining(windows[0]),
+        live: { ...group, windows, gaps }, section: null,
+      }] : [];
+    }));
+    const reported = sections().flatMap(section => [1, 2].flatMap(level => {
+      const blocks = section.blocks.filter(block => tier(readingPriority(block)) === level)
+        .sort((a, b) => readingPriority(a) - readingPriority(b));
+      return blocks.length ? [{
+        key: `reported:${section.runtime}:${level}`, priority: readingPriority(blocks[0]!),
+        section: { ...section, blocks }, live: null,
+      }] : [];
+    }));
+    return [...live, ...reported].sort((a, b) => a.priority - b.priority);
+  });
+  const paced = () => sections().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null))) ||
+    groups().some(group => group.windows.some(row => row.bars.some(bar => pace(bar.limit, now()) !== null)));
   const line = "text-sm text-description";
   const unreachable = () => machines().filter(machine => machine.state !== "reported");
   const refresh = () => store.quotaRefresh();
@@ -138,7 +153,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
           <Text class="min-w-0 flex-1 text-sm text-description">竖线表示按时间均匀使用时，此刻应剩余的位置。条在竖线右边说明用得比节奏慢。</Text>
         </View>
       </If>
-      <If when={showQuotaSkeleton() && groups().every(g => g.windows.length === 0)}>
+      <If when={showQuotaSkeleton() && !sections().length && groups().every(g => g.windows.length === 0)}>
         <SkeletonRows
           testID="quota-loading"
           rows={3}
@@ -147,14 +162,15 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
           slowText="正在等待机器返回额度，已超过 10 秒…"
         />
       </If>
-      <Each of={groups()} key={group => group.runtime}>
-        {group => (
+      <Each of={rows()} key={row => row.key}>{row => <>
+        <If when={row().section}>{section => <RuntimeUsageReadings sections={() => [section()]} quota />}</If>
+        <If when={row().live}>{group => (
           <View testID={`quota-runtime:${group().runtime}`} class="gap-1">
-            <View class="flex-row flex-wrap items-center gap-2 px-1">
+            <View class="flex-row flex-wrap items-center gap-2">
               <View class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: fishColor(runtimeToken(group().runtime)) }} />
-              <Text class="text-[15px] font-semibold leading-5 text-title">{group().runtime}</Text>
+              <Text class="text-[14.5px] font-semibold leading-5 text-title">{group().runtime}</Text>
               <If when={group().accounts > 0}>
-                <Text class="text-[13px] text-description">
+                <Text class="text-[13px] text-description" style={num}>
                   {group().shared ? `${group().machines.length} 台机器共用 ${group().accounts} 个账号` : `${group().accounts} 个账号`}
                 </Text>
               </If>
@@ -187,12 +203,12 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
               }}
             </Each>
           </View>
-        )}
-      </Each>
+        )}</If>
+      </>}</Each>
       <Each of={unreachable()} key={machine => machine.id}>
         {machine => (
-          <View testID={`quota-machine:${machine().id}`} class="flex-row flex-wrap items-center gap-2 px-1">
-            <Text class="text-[15px] font-semibold leading-5 text-title">{machine().name}</Text>
+          <View testID={`quota-machine:${machine().id}`} class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-[14.5px] font-semibold leading-5 text-title">{machine().name}</Text>
             <Text class={line}>
               {machine().state === "inventory_unknown" && discoveryPhase() !== "idle"
                 ? discoveryPhase() === "slow" ? "正在等待机器同步运行时清单，已超过 10 秒…" : "正在读取运行时清单…"

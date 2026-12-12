@@ -1,4 +1,4 @@
-import { cleanup, signal } from "nsh";
+import { cleanup, signal, Storage } from "nsh";
 import { normalizeRecoveryGroup } from "@bosun/identity";
 import {
   enrollmentProblem, EnrollmentFailure, type AuthProviders, type EnrollmentAdapter, type EnrollmentError, type ExistingAccount, type FirstAccount,
@@ -29,6 +29,19 @@ type Screen =
   | { kind: "cached"; source: DataSource }
   | { kind: "verified"; account: VerifiedEnrollment; offerLocalMachine: boolean };
 
+const DESKTOP_ONBOARDING = "bosun.desktop.onboarding.v1";
+
+// The old first-launch claim is consumed when read. Remember an interrupted setup
+// separately, so a quit before Continue neither loses it nor re-prompts an upgrader.
+async function needsSetup(claim: () => Promise<boolean>) {
+  const state = await Storage.getItem(DESKTOP_ONBOARDING);
+  if (state === "done") return false;
+  if (state === "pending") return true;
+  if (!await claim()) return false;
+  await Storage.setItem(DESKTOP_ONBOARDING, "pending").catch(() => {});
+  return true;
+}
+
 export interface OnboardingOptions {
   /** Whether the sign-in dialog is required without a local workspace. */
   openDialogOnSignedOut?: boolean;
@@ -43,6 +56,13 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   const screen = signal<Screen>({ kind: "loading" });
   const localSession = signal<LocalOnlySession | null>(null);
   const localSessionAbsent = signal(false);
+  const localOpenFailed = signal(false);
+  const checkingLaunch = signal(!!options.claimFirstLaunchSignIn);
+  const setup = signal(false);
+  function completeSetup() {
+    // A storage failure must never keep someone out of their local workspace.
+    void Storage.setItem(DESKTOP_ONBOARDING, "done").catch(() => {});
+  }
   const localAttachmentError = signal<string | null>(null);
   const task = enrollmentTask();
   const recoveryRequired = signal(false);
@@ -85,7 +105,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       if (providersAbort === ac) providersAbort = undefined;
     });
   }
-  loadProviders();
+  if (openOnSignedOut) loadProviders();
   let reopenOAuthFn: (() => void) | undefined;
   let draft: PendingFirstDevice | undefined;
   let signedIn: FirstAccount | ExistingAccount | undefined;
@@ -139,6 +159,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   function startLocalSession(existingOnly = false) {
     if (!adapter.openLocalSession || localSession() || localOpening) return;
+    localOpenFailed.set(false);
     localSessionAbsent.set(false);
     const ac = new AbortController();
     localAbort = ac;
@@ -152,7 +173,10 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         attachLocalAccount();
       } else localSessionAbsent.set(true);
     }).catch(error => {
-      if (!ac.signal.aborted) logEnrollmentError("local.open", error);
+      if (!ac.signal.aborted) {
+        localOpenFailed.set(true);
+        logEnrollmentError("local.open", error);
+      }
       if (!ac.signal.aborted && verified?.localAttachment) localAttachmentError.set(localAttachmentProblem(error));
     }).finally(() => { localOpening = undefined; });
   }
@@ -199,6 +223,8 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     settle("finished");
     dialogOpen.set(false);
     screen.set({ kind: "verified", account, offerLocalMachine: local && account.pairing.canPairLocal !== false });
+    setup.set(false);
+    checkingLaunch.set(false);
     attachLocalAccount();
   }
 
@@ -212,14 +238,19 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         recoveryRequired.set(false);
         screen.set(initial());
         startLocalSession();
-        if (await options.claimFirstLaunchSignIn?.().catch(() => false) && !abort.aborted) dialogOpen.set(true);
+        if (options.claimFirstLaunchSignIn && checkingLaunch()) {
+          const show = await needsSetup(options.claimFirstLaunchSignIn).catch(() => false);
+          if (abort.aborted) return;
+          setup.set(show);
+          checkingLaunch.set(false);
+        }
       }
     }, code => {
       recoveryRequired.set(canRecover(code));
       screen.set(initial());
-      if (options.claimFirstLaunchSignIn) {
-        void options.claimFirstLaunchSignIn().then(show => { if (show) dialogOpen.set(true); }).catch(() => {});
-      } else dialogOpen.set(true);
+      // Existing-account recovery must stay accessible even on the very first launch.
+      checkingLaunch.set(false);
+      reopen();
       startLocalSession();
     });
   }
@@ -571,6 +602,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     settle("finished");
     screen.set(initial());
     dialogOpen.set(false);
+    setup.set(false);
     return true;
   }
 
@@ -787,6 +819,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     canSignInWithOAuth: adapter.signInWithOAuth !== undefined,
     providers,
     challengeGroups,
+    checkingLaunch, setup, completeSetup, loadProviders, localOpenFailed, retryLocalSession: () => startLocalSession(),
     screen, localSession, localSessionAbsent, localAttachmentError, attachLocalAccount, task, dialogOpen, saved, drafts, setDraft, dirty, signOut, dismiss, reopen, reviewRecovery, discardLocal,
     localRecovery, retryLocalDevice, requestLocalDeviceReset, cancelLocalDeviceReset, confirmLocalDeviceReset,
     signIn, signInWithPasskey, signInWithOAuth, reopenOAuth, cancelOAuth, openLegacyReset, startLegacyReset, resendLegacyResetCode, confirmLegacyReset,

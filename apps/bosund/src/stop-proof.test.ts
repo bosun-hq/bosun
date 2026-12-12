@@ -126,6 +126,9 @@ test("(B) an unknown delivery with no native end waits for a reboot, through dup
   await t.resume();
   await t.cancel();
   expect(await t.held()).toBe(true);
+  // held() observes the durable cancel. Closing the adapter is a subsequent
+  // asynchronous effect and is not itself proof that the turn ended.
+  await until(() => t.child.closes > 0, 3000, "cancel closes the adapter");
   expect(t.child.closes).toBeGreaterThan(0);
   // A repeated cancel is held behind the same stop.
   await t.cancel();

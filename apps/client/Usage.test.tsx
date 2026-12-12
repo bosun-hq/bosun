@@ -28,7 +28,7 @@ test("usage page shows reported totals, runtime bars and detail table", async ()
   for (const id of ["usage-machine", "usage-runtime", "usage-account", "usage-range:30d", "usage-tab:cost", "usage-refresh", "usage-close"]) {
     expect(app.shows(`id:${id}`)).toBe(true);
   }
-  for (const label of ["总费用", "处理的 token", "每天费用", "按运行时", "明细", "US$"]) expect(text(app)).toContain(label);
+  for (const label of ["总费用", "处理的 token", "每天费用", "运行时", "明细", "US$"]) expect(text(app)).toContain(label);
   expect(text(app)).toContain("部分请求缺少价格");
   expect(app.shows("id:by-runtime:Claude Code")).toBe(true);
   expect(app.shows("id:by-runtime:Codex")).toBe(true);
@@ -58,6 +58,9 @@ test("limits page shows sealed account quotas and their observation time", async
   await app.waitFor(weekly);
   expect(app.shows("id:usage-range:30d")).toBe(false);
   expect(app.shows(`${weekly} >> text:/剩余 7%/`)).toBe(true);
+  const labels = text(app);
+  expect(labels).toContain("剩余 96%");
+  expect(labels.indexOf("剩余 7%")).toBeLessThan(labels.indexOf("剩余 96%"));
   // The board has no observation line: it appears only for an old or undated figure.
   expect(app.shows(`${weekly} >> text:/更新于/`)).toBe(false);
   expect(app.shows("text:2 台机器共用 1 个账号")).toBe(true);

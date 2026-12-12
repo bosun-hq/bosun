@@ -41,6 +41,81 @@ test("desktop StatusBar at 960x600: long offline machine name and reconnecting c
   expect(fill.w).toBeLessThanOrEqual(track.w + EPS);
 });
 
+for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1], [460, 1], [360, 1]] as const) {
+  test(`status bar at ${width}pt keeps ${visible} readings inside one 32pt row`, async () => {
+    const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height: 600,
+      host: { params: { scene: "status", mode: "bar", conn: "reconnecting" } } });
+    await app.waitFor("id:status-quota-more");
+    const f = await readFrames(app, "desk:status-quota");
+    const bar = f["desk:statusbar"]!;
+    const quota = f["desk:status-quota"]!;
+    const conn = f["desk:status-connection"]!;
+    const rows = Object.entries(f).filter(([key]) => key.startsWith("desk:quota:"));
+    expect(bar.h).toBe(32);
+    expect(rows.length).toBe(visible);
+    expect(app.shows(`id:status-quota-more >> text:+${5 - visible}`)).toBe(true);
+    expect(app.shows("id:quota:Codex >> text:0%")).toBe(true);
+    for (const item of [quota, conn, f["desk:status-relay"]!, ...rows.map(([, rect]) => rect)]) {
+      expect(inside(item, bar)).toBe(true);
+      expect(item.y).toBeGreaterThanOrEqual(bar.y);
+      expect(bottom(item)).toBeLessThanOrEqual(bottom(bar));
+    }
+    expect(conn.x).toBeGreaterThanOrEqual(right(quota) - EPS);
+    expect(app.shows("id:status-running >> text:1 运行中")).toBe(width >= 720);
+    if (width === 960) {
+      expect(app.shows("id:quota:Antigravity >> text:27%")).toBe(true);
+      expect(app.shows("id:quota:Antigravity >> text:周")).toBe(true);
+      await app.press("id:status-quota");
+      await app.waitFor("id:quota-block:OpenCode");
+      expect(app.shows("id:quota-block:OpenCode >> text:72.5k")).toBe(true);
+      expect(app.shows("id:quota-block:Cursor")).toBe(false);
+      expect(app.texts().join(" ")).not.toContain("72513tokens");
+    }
+  });
+}
+
+for (const width of [360, 720, 960, 1280]) for (const wideReset of ["weekly", "unknown"]) {
+  test(`reconnecting status bar at ${width}pt reserves the entire system group with ${wideReset} Antigravity resets`, async () => {
+    const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height: 600,
+      host: { params: { scene: "status", mode: "bar", conn: "reconnecting", wideReset } } });
+    await app.waitFor("id:status-quota-more");
+    const f = await readFrames(app, "desk:status-quota");
+    const bar = f["desk:statusbar"]!;
+    const quota = f["desk:status-quota"]!;
+    const activity = f["desk:status-activity"]!;
+    const connection = f["desk:status-connection"]!;
+    const relay = f["desk:status-relay"]!;
+    expect(bar.h).toBe(32);
+    expect(bar.w).toBe(width);
+    expect(activity.x).toBeGreaterThanOrEqual(right(quota));
+    expect(connection.x).toBeGreaterThanOrEqual(right(activity));
+    expect(right(connection)).toBeLessThanOrEqual(right(bar) - 10);
+    expect(right(relay)).toBeLessThanOrEqual(right(connection));
+    for (const rect of [activity, connection, relay, quota]) {
+      expect(rect.w).toBeGreaterThan(0);
+      expect(rect.y).toBeGreaterThanOrEqual(bar.y);
+      expect(bottom(rect)).toBeLessThanOrEqual(bottom(bar));
+    }
+    const readings = Object.entries(f).filter(([key]) => key.startsWith("desk:quota:"));
+    for (const rect of [...readings.map(([, r]) => r), f["desk:status-quota-more"]!]) {
+      expect(inside(rect, quota)).toBe(true);
+    }
+    expect(app.shows(`id:status-quota-more >> text:+${5 - readings.length}`)).toBe(true);
+    // The 10th running task pushes two long reset labels over the 720pt
+    // budget. The shorter weekly labels still fit without a needless fold.
+    if (width === 720) expect(readings.length).toBe(wideReset === "unknown" ? 1 : 2);
+    if (width >= 720) {
+      expect(app.shows("id:status-relay >> text:中继断开 · 重连中")).toBe(true);
+      expect(app.shows("id:quota-reset:Antigravity")).toBe(true);
+      expect(app.shows(`id:quota:Antigravity >> text:${wideReset === "unknown" ? "重置时间未知" : "6d19h"}`)).toBe(true);
+    }
+    await app.press("id:status-quota");
+    await app.waitFor("id:quota-block:Antigravity");
+    expect(app.texts().some(t => t === `每周 · ${wideReset === "unknown" ? "重置时间未知" : "6d19h"}`)).toBe(true);
+    app.dispose();
+  });
+}
+
 test("desktop StatusBar TaskList popover: long machine name never crushes task title or overflows 328px popover", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600, host: { params: { scene: "status", mode: "bar", conn: "connected" } } });
   await app.waitFor("id:status-running");
@@ -48,6 +123,8 @@ test("desktop StatusBar TaskList popover: long machine name never crushes task t
   await app.waitFor("id:status-tasks");
   const f = await readFrames(app, "desk:status-tasks", true);
   const pop = f["desk:status-tasks"]!;
+  expect(f["desk:task-row:t-pay"]!.h).toBe(48);
+  expect(f["desk:task-row:a1"]!.h).toBe(48);
   const title = f["desk:task-title:t-pay"]!;
   const meta = f["desk:task-meta:t-pay"]!;
   expect(inside(title, pop)).toBe(true);
@@ -236,11 +313,14 @@ test("desktop Usage & FishCharts: overage quota clamped, 100% pace inside bar, F
 test("desktop Settings MachinePage at 960x600: sidebar machine name stays single-line inside nav and overage runtime bar is clamped", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600, host: { params: { scene: "settings", mode: "machine" } } });
   await app.waitFor("id:settings-machine-page");
-  const f = await readFrames(app, "desk:settings-rt-fill:claude:five_hour");
+  const f = await readFrames(app, "desk:settings-machine-label:mbp");
   const nav = f["desk:settings-nav"]!;
   const label = f["desk:settings-machine-label:mbp"]!;
-  const track = f["desk:settings-rt-track:claude:five_hour"]!;
-  const fill = f["desk:settings-rt-fill:claude:five_hour"]!;
+  await app.press("id:settings-nav:runtimes");
+  await app.press("id:settings-runtime:mac-mini:claude");
+  const runtime = await readFrames(app, "desk:settings-rt-fill:claude:five_hour");
+  const track = runtime["desk:settings-rt-track:claude:five_hour"]!;
+  const fill = runtime["desk:settings-rt-fill:claude:five_hour"]!;
   expect(inside(label, nav)).toBe(true);
   expect(label.h).toBeLessThanOrEqual(22 + EPS);
   expect(fill.w).toBeLessThanOrEqual(track.w + EPS);

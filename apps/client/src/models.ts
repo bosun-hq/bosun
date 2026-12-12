@@ -1,9 +1,9 @@
 // UI view models only. The pending discovery/switch contract must be adapted here;
 // these types are never serialized as commands or treated as a server capability.
+import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine, Runtime } from "./data/types";
-import { runtimeNames } from "./data/runtime-labels";
-import { profileOffer, runtimeWireId } from "./data/native-profiles";
-import { runtimeById, runtimeByLabel } from "./data/runtime-registry";
+import { runtimeById, runtimeNames } from "./data/runtime-registry";
+import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
 export type ModelOption = {
@@ -17,15 +17,37 @@ export type ModelCatalog = {
   loading?: boolean;
   /** A current healthy writer inventory verified the target runtime. */
   defaultSwitchVerified?: boolean;
-  /** Runtime cannot accept a turn (not installed, unhealthy, or not allowed here). Login state never disables it. */
+  /** Visible runtime that this project or thread cannot currently switch to. */
   disabled?: boolean;
 };
 
-/** The runtimes a machine's inventory reports as installed and not failing their probe: what a thread
- * can start with there. Login state is shown, never used to hide a runtime (T3 Code / Orca, #126): the
- * CLI owns its own sign-in, and a real auth failure surfaces from the run. `healthy: false` is not offered. */
-export function installedRuntimes(machine: Machine | null | undefined): Runtime[] {
-  return (machine?.runtimes ?? []).filter(r => r.healthy !== false).map(r => runtimeNames[r.id]);
+type Inventory = Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChildren"> & Partial<Pick<Machine, "name">>;
+
+/** Only a verified inventory can make a runtime visible. Settings and onboarding
+ * deliberately read the full installed inventory so people can fix these states. */
+export function runtimeAuthenticated(row: RuntimeSummary) {
+  return row.login === "logged_in" || (runtimeById(row.id)?.apiKeyAuth === true && row.login === "unknown" &&
+    row.healthy === true && row.apiKeyAuth === true);
+}
+
+export function runnableRuntimes(machine: Inventory | null | undefined) {
+  if (!machine?.runtimes) return [];
+  const host = { ...machine, name: machine.name ?? "" };
+  const disabled = machine.machineSettings?.runtimePreferences?.disabled;
+  // Signed summaries omit uninstalled entries. A richer local probe can also carry an explicit flag.
+  return machine.runtimes.filter(row => Object.hasOwn(runtimeNames, row.id) &&
+    (!("installed" in row) || row.installed === true) && runtimeAuthenticated(row) && row.healthy !== false &&
+    !disabled?.includes(row.id) && !runtimeRowBlock(row.id, row, host.name) &&
+    profileOffer(host, row.id)?.offered !== false);
+}
+
+/** Account usage and quota need a verified subscription login. An API key alone is insufficient. */
+export function visibleRuntimes(machine: Inventory | null | undefined) {
+  return runnableRuntimes(machine).filter(row => row.login === "logged_in");
+}
+
+export function installedRuntimes(machine: Inventory | null | undefined): Runtime[] {
+  return runnableRuntimes(machine).map(row => runtimeNames[row.id]);
 }
 
 /**
@@ -63,10 +85,9 @@ const effortLabel = (id: string) => Object.hasOwn(effortLabels, id) ? effortLabe
 /** Live machines offer their verified catalog, or the runtime default when it is absent. */
 export function runtimeCatalogs(machine: Machine | null | undefined, available: Runtime[], discoveryPending = false): ModelCatalog[] {
   const loading = modelCatalogLoading(machine, discoveryPending);
-  const names = [...new Set([...available, ...(machine?.runtimes ?? []).map(r => runtimeNames[r.id])])];
-  return names.filter(runtime => !machine?.machineSettings?.runtimePreferences?.disabled.includes(runtimeByLabel(runtime)?.id ?? "")).map(runtime => {
-    const inventory = machine?.runtimes?.find(r => runtimeNames[r.id] === runtime);
-    const reported = inventory?.models;
+  return runnableRuntimes(machine).map(inventory => {
+    const runtime = runtimeNames[inventory.id];
+    const reported = inventory.models;
     const catalog = {
       defaultModel: reported?.find(model => model.default)?.id,
       models: (reported ?? []).map(model => ({
@@ -77,13 +98,12 @@ export function runtimeCatalogs(machine: Machine | null | undefined, available: 
       })),
     };
     return {
-      runtime, ...(inventory?.version && { version: inventory.version }),
+      runtime, ...(inventory.version && { version: inventory.version }),
       models: catalog.models, ...(catalog.defaultModel && { defaultModel: catalog.defaultModel }),
-      disabled: !available.includes(runtime) || inventory?.healthy === false,
-      ...(catalog.models.length === 0 && inventory?.healthy === true && inventory.login !== "logged_out" &&
+      disabled: !available.includes(runtime),
+      ...(catalog.models.length === 0 && inventory.healthy === true &&
         { defaultSwitchVerified: true }),
       ...(loading && { loading: true }),
-      ...(inventory?.healthy === false ? { unavailable: `${runtime} 暂不可用，请在目标机器检查运行时` } : {}),
     };
   });
 }
@@ -182,19 +202,9 @@ export function choiceParts(choice: ModelChoice, catalogs: ModelCatalog[], prese
   return { name: model?.name ?? choice.model ?? `${choice.runtime} 默认模型`, ...(effort ? { effort } : {}) };
 }
 
-/**
- * The catalogs with every runtime that runs only under an execution profile checked against the writer's verified inventory (§5.3):
- * one whose profile the writer does not advertise stays listed, disabled, with the one line that says why. `keep` is the thread's own
- * runtime, which stays as it is (its marker says what its profile state is).
- */
-export function withProfileOffers(catalogs: ModelCatalog[], machine: Machine | null | undefined, keep?: Runtime): ModelCatalog[] {
-  if (!machine) return catalogs;
-  return catalogs.map(catalog => {
-    // The thread's own runtime keeps its state; a runtime that is already unusable keeps its own reason, except one whose row
-    // says more exactly why its CLI cannot run (too old, stopped by Bosun, signed out).
-    const wire = runtimeWireId(catalog.runtime);
-    if (catalog.runtime === keep || (catalog.disabled && !runtimeById(wire)?.cli)) return catalog;
-    const offer = profileOffer(machine, wire);
-    return offer && !offer.offered ? { ...catalog, disabled: true, unavailable: offer.reason } : catalog;
-  });
+/** Apply the same gate to externally supplied catalogs. Even an open thread
+ * must not re-introduce a runtime that disappeared from the writer inventory. */
+export function withProfileOffers(catalogs: ModelCatalog[], machine: Machine | null | undefined): ModelCatalog[] {
+  const visible = installedRuntimes(machine);
+  return catalogs.filter(catalog => visible.includes(catalog.runtime));
 }

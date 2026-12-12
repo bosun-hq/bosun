@@ -93,6 +93,13 @@ async function flows() {
   return snapshot;
 }
 
+test("a digest with a queue ID prefix keeps its hash identity and does not renumber queue IDs", () => {
+  const hash = "q_" + "A".repeat(41);
+  expect(normalized([{ hash }, { hash }, { hash: "B".repeat(42) + "A" }, { id: "q_abcdef12" }])).toEqual([
+    { hash: "<opaque1>" }, { hash: "<opaque1>" }, { hash: "<opaque2>" }, { id: "<q1>" },
+  ]);
+});
+
 test("profile-free and profile-carrying flows match the previous release byte for byte", async () => {
   const snapshot = JSON.stringify(await flows(), null, 2) + "\n";
   if (process.env.BOSUN_UPDATE_SNAPSHOT === "1") writeFileSync(SNAPSHOT, snapshot);

@@ -28,13 +28,14 @@ test("native store writes a projection, searches it and keeps local settings", a
   });
 
   const record = { threadId: id, epoch: 0, seq: 1, itemId: "first", item: { text: "你好世界" } };
-  expect(await localStore.timeline(id, null, 10)).toEqual([record]);
+  const timeline = { ...record, firstEpoch: 0, firstSeq: 1 };
+  expect(await localStore.timeline(id, null, 10)).toEqual([timeline]);
   expect(await localStore.search("界", 10)).toEqual([record]);
   expect(await localStore.search("世界", 10)).toEqual([record]);
   expect(await localStore.searchThread(id, "你好", 10)).toEqual([record]);
   expect(await localStore.searchThread("missing", "世界", 10)).toEqual([]);
-  expect(await localStore.timelineAfter(id, { epoch: 0, seq: 0 }, 10)).toEqual([record]);
-  expect(await localStore.timelineAround(id, "first", 10)).toEqual({ item: record, older: [], newer: [] });
+  expect(await localStore.timelineAfter(id, { epoch: 0, seq: 0 }, 10)).toEqual([timeline]);
+  expect(await localStore.timelineAround(id, "first", 10)).toEqual({ item: timeline, older: [], newer: [] });
   expect(await localStore.getSetting(null, id)).toEqual({ enabled: true });
 });
 

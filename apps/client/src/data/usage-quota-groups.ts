@@ -33,6 +33,16 @@ export type RuntimeQuotaGroup = {
 const WINDOW_ORDER = ["five_hour", "weekly", "primary", "secondary"];
 const rank = (window: string) => { const i = WINDOW_ORDER.indexOf(window); return i < 0 ? WINDOW_ORDER.length : i; };
 
+// A limited account always outranks a measured zero. Never let a mean hide an exhausted account.
+// Match the status bar when a source derives its remaining share from 85% used.
+export const LOW_REMAINING = 1 - 0.85;
+export function quotaPriority(row: Pick<RuntimeLimitSummary, "remaining" | "limited">): number {
+  return row.limited ? -1 : row.remaining ?? Infinity;
+}
+export function leastRemaining(window?: QuotaWindow): number {
+  return window ? Math.min(...window.bars.map(bar => quotaPriority(bar.limit))) : Infinity;
+}
+
 /** Per runtime, the synced account ids in sorted order: 账号 1 is the first. Built from every machine, filtered or not. */
 export function accountNumbers(machines: readonly Pick<Machine, "usage">[]): Map<string, { runtime: Runtime; n: number }> {
   const ids = new Map<Runtime, Set<string>>();
@@ -105,10 +115,14 @@ export function quotaGroups(machines: readonly MachineQuota[], order: readonly R
       const known = bars.flatMap(bar => bar.limit.limited ? [0] : bar.limit.remaining === null ? [] : [bar.limit.remaining]);
       return { key: window, bars, remaining: known.length ? known.reduce((a, b) => a + b, 0) / known.length : null, limited: bars.some(bar => bar.limit.limited) };
     });
+    // Ascending minimum puts every warning (<= 15%) ahead of healthy windows.
+    // Stable ties retain the board's window order and the runtime registry order.
+    rows.sort((a, b) => leastRemaining(a) - leastRemaining(b));
     const contributing = new Set([...reporters.values()].flatMap(set => [...set]));
     const accounts = Math.max(byMachine ? 0 : keys.length, ...counts);
     const shared = !byMachine && accounts === 1 && keys.length === 1 && (reporters.get(keys[0]!)?.size ?? 0) > 1;
     groups.push({ runtime, machines: [...contributing], accounts, shared, windows: rows, gaps });
   }
-  return groups.filter(group => group.windows.length > 0 || group.gaps.length > 0);
+  return groups.filter(group => group.windows.length > 0 || group.gaps.length > 0)
+    .sort((a, b) => leastRemaining(a.windows[0]) - leastRemaining(b.windows[0]));
 }

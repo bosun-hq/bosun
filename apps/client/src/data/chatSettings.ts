@@ -1,3 +1,4 @@
+import { readUsageChartStyle, type UsageChartStyle } from "./usageChartStyle";
 import type { ModelChoice } from "../models";
 import { isPermissionMode, type PermissionMode } from "./permissions";
 import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
@@ -8,6 +9,7 @@ import { readRememberedBases, type RememberedBases } from "./attach-workspace";
 export type DeviceChatSettings = {
   /** The board's 富文本输入框. The composer is still a plain input, so the switch is drawn disabled and off and nothing reads this. */
   richInput: boolean;
+  usageChartStyle: UsageChartStyle;
   sendShortcut: "enter" | "command_enter";
   showExecutionLocation: boolean;
   announceReplies: boolean;
@@ -20,6 +22,8 @@ export type ToolDisplay = "all" | "failures" | "focus";
 
 /** Account defaults, kept in a local account namespace until the #91 sync contract lands. */
 export type AccountChatSettings = {
+  /** Omitted until explicitly saved so existing device choices remain in force. */
+  usageChartStyle?: UsageChartStyle;
   syncDrafts: boolean;
   showSkills: boolean;
   duringRun: "steer" | "queue";
@@ -31,9 +35,12 @@ export type AccountChatSettings = {
 
 export type ChatSettings = { device: DeviceChatSettings; account: AccountChatSettings };
 
+export const chartStyle = (settings: ChatSettings) => settings.account.usageChartStyle ?? settings.device.usageChartStyle;
+
 const defaults: ChatSettings = {
   device: {
     richInput: false,
+    usageChartStyle: "swimlanes",
     sendShortcut: "enter",
     showExecutionLocation: true,
     announceReplies: true,
@@ -62,6 +69,7 @@ export function readChatSettings(deviceValue: unknown, accountValue: unknown): C
   const account = record(accountValue);
   return {
     device: {
+      usageChartStyle: readUsageChartStyle(device.usageChartStyle),
       richInput: readBool(device.richInput, defaults.device.richInput),
       sendShortcut: device.sendShortcut === "command_enter" ? "command_enter" : defaults.device.sendShortcut,
       showExecutionLocation: readBool(device.showExecutionLocation, defaults.device.showExecutionLocation),
@@ -69,6 +77,7 @@ export function readChatSettings(deviceValue: unknown, accountValue: unknown): C
       announceMessages: readBool(device.announceMessages, defaults.device.announceMessages),
     },
     account: {
+      ...(account.usageChartStyle !== undefined && { usageChartStyle: readUsageChartStyle(account.usageChartStyle) }),
       syncDrafts: readBool(account.syncDrafts, defaults.account.syncDrafts),
       showSkills: readBool(account.showSkills, defaults.account.showSkills),
       duringRun: account.duringRun === "queue" ? "queue" : defaults.account.duringRun,
@@ -258,6 +267,9 @@ export function manageChatSettings(repository: ChatSettingsRepository, change: (
   return {
     loaded,
     hasAccount: repository.hasAccount,
+    setUsageChartStyle: (usageChartStyle: UsageChartStyle) => repository.hasAccount
+      ? edit("account", { usageChartStyle }, repository.writeAccount)
+      : edit("device", { usageChartStyle }, repository.writeDevice),
     setDevice: (patch: Partial<DeviceChatSettings>) => edit("device", patch, repository.writeDevice),
     setAccount: (patch: Partial<AccountChatSettings>) => edit("account", patch, repository.writeAccount),
   };

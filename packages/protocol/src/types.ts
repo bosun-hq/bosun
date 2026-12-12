@@ -1,5 +1,7 @@
 // Types for docs/protocol.md v0. Every top-level wire object carries `v` and `t`.
 export const PROTOCOL_VERSION = 0 as const;
+/** Maximum command text length in UTF-16 code units, independent of transport byte limits. */
+export const MAX_COMMAND_TEXT_UNITS = 256 * 1024;
 
 export type ItemStatus = "pending" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted" | "declined";
 

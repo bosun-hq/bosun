@@ -8,7 +8,12 @@ import { hostPollDelay } from "../data/thisDevice";
 import { threadDisplayTitle } from "../data/threadTitle";
 import { revealLabel } from "../editors";
 import type { Store } from "../store";
-import type { ProjectScript, SubtaskState } from "../data/types";
+import { runtimeNames } from "../data/runtime-labels";
+import { quotaUpdatedText } from "../data/status";
+import { compact, grouped, percent } from "../data/usageModel";
+import { visibleRuntimes } from "../models";
+import { followValue, opacityTransition } from "./motion";
+import type { Machine, ProjectScript, Runtime, SubtaskState } from "../data/types";
 import { openArtifact } from "./artifact-opener";
 import { artifactIcon, artifactKindLabel } from "./cards/ArtifactCard";
 import { Badge, type Tone, Icon, IconButton, ink } from "./kit";
@@ -27,6 +32,73 @@ function Section(props: { title?: string; children: import("nsh").JSX.Element })
       <If when={props.title}>{(title) => <Text class="pb-1 text-xs text-description">{title()}</Text>}</If>
       {props.children}
     </View>
+  );
+}
+
+// A legacy runtime-wide reading has no thread attribution and belongs only on the usage page.
+export function RuntimeContext(props: { machine: Machine | null | undefined; runtime?: Runtime; threadId: string | null; now: number }) {
+  const reading = computed(() => {
+    if (!props.threadId) return;
+    const runtime = visibleRuntimes(props.machine).find(row => runtimeNames[row.id] === props.runtime);
+    const usage = runtime?.contextUsage?.threadId === props.threadId ? runtime.contextUsage :
+      runtime?.contextUsages?.find(row => row.threadId === props.threadId);
+    if (!usage || !Number.isFinite(usage.used) || usage.used < 0 || !Number.isFinite(usage.size) || usage.size <= 0) return;
+    return { ...usage, ratio: usage.used / usage.size, remaining: Math.max(0, usage.size - usage.used) };
+  });
+  const narrow = signal(!platform.desktop);
+  const focus = signal<"used" | "remaining" | null>(null);
+  const tones = { used: "bg-subtitle", remaining: "bg-fill-medium" };
+  const fade = (part: keyof typeof tones) => ({
+    ...opacityTransition(160), opacity: focus() && focus() !== part ? 0.22 : 1,
+  });
+  const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
+  const rows = [0, 1, 2, 3];
+  const columns = Array.from({ length: 10 }, (_, i) => i);
+  return (
+    <Each of={reading() ? [reading()!] : []} key={row => row.threadId!}>{data =>
+      <Section>
+        <View testID="runtime-context" class="gap-2" onMouseLeave={() => focus.set(null)}
+          onLayout={e => narrow.set(!platform.desktop || e.bounds.size.width < 224)}>
+          <View class="flex-row flex-wrap items-center justify-between gap-1">
+            <Text class="text-xs font-medium text-title">上下文占用</Text>
+            <Text class="text-xs text-subtitle" style={num} tooltip={`${grouped(data().used)} / ${grouped(data().size)} token`}>
+              {`${compact(data().used)} / ${compact(data().size)} · ${percent(data().ratio)}`}
+            </Text>
+          </View>
+          <View testID={narrow() ? "context-strip" : "context-grid"} class="gap-0.5"
+            accessible accessibilityLabel={`已用 ${grouped(data().used)}，剩余 ${grouped(data().remaining)} token`}>
+            <Each of={narrow() ? [0] : rows}>{row =>
+              <View class="flex-row gap-0.5">
+                <Each of={narrow() ? [0] : columns}>{col => {
+                  const index = row() * 10 + col();
+                  const used = () => Math.max(0, Math.min(1, data().ratio * (narrow() ? 1 : 40) - index));
+                  const scaleX = followValue(used, 220);
+                  const rest = followValue(() => 1 - used(), 220);
+                  return <View class={`relative flex-1 overflow-hidden ${narrow() ? "h-1.5 rounded-full" : "h-2 rounded-[2px]"}`}>
+                    <View class={`absolute inset-0 ${tones.used}`} testID={`context-used:${index}`}
+                      style={{ ...fade("used"), transformOrigin: "left center", transform: [{ scaleX }] }} />
+                    <View class={`absolute inset-0 ${tones.remaining}`} testID={`context-remaining:${index}`}
+                      style={{ ...fade("remaining"), transformOrigin: "right center", transform: [{ scaleX: rest }] }} />
+                  </View>;
+                }}</Each>
+              </View>
+            }</Each>
+          </View>
+          <View class="flex-row flex-wrap gap-x-3 gap-y-1">
+            <Each of={["used", "remaining"] as const}>{part => {
+              const label = () => part() === "used" ? "已用" : "剩余";
+              const amount = () => part() === "used" ? data().used : data().remaining;
+              return <View class="flex-row items-center gap-1" testID={`context-legend:${part()}`}
+                tooltip={`${label()} ${grouped(amount())} token`} onMouseEnter={() => focus.set(part())} onMouseLeave={() => focus.set(null)}>
+                <View class={`h-2 w-2 rounded-[2px] ${tones[part()]}`} />
+                <Text class="text-[11px] text-description" style={num}>{`${label()} ${compact(amount())}`}</Text>
+              </View>;
+            }}</Each>
+          </View>
+          <Text class="text-[11px] text-description">{`${props.runtime} 上报 · ${quotaUpdatedText(data().at, props.now)}`}</Text>
+        </View>
+      </Section>
+    }</Each>
   );
 }
 
@@ -225,6 +297,7 @@ export function DetailsPanel(props: {
               </If>
             </View>
             </If>
+            <RuntimeContext machine={machine()} threadId={s.loadedId()} runtime={s.summary()?.location.runtime} now={now()} />
             <If when={pullRequests().length > 0}>
               <Section>
                 <Each of={showAllPrs() ? pullRequests() : pullRequests().slice(0, 1)} key={(p) => `${p.repo}#${p.number}`}>

@@ -10,7 +10,7 @@ import { runtimeNames } from "./runtime-labels";
 import type { DataEvent, Machine } from "./types";
 
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
-type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" | "runtimeUpdateChecks" |
+type MachineSummary = Pick<Machine, "name" | "runtimes" | "runtimeScanPending" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" | "runtimeUpdateChecks" |
   "machineSettings" | "worktreeWorkspace" | "workspaceAttach" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "pauseActions" | "threadFork" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
   "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
@@ -180,6 +180,7 @@ export class MachineDirectory implements ProjectSource {
     }
     this.summaries.set(author, {
       seq, name: inventory.name.trim().slice(0, 128) || author, runtimes,
+      ...(inventory.runtimeScanPending === true && { runtimeScanPending: true as const }),
       ...(inventory.directLan && { directLan: inventory.directLan }),
       ...(permissionCaps && { permissionCaps }),
       ...(isSshHost(sshHost) && { sshHost }),
@@ -336,6 +337,7 @@ export class MachineDirectory implements ProjectSource {
         presenceUnknown: this.online === null, lastSeen: "", ...(lastSeenAt !== undefined && { lastSeenAt }),
         ...(summary && { inventorySeq: summary.seq }), ...(summary?.machineSettings && { machineSettings: summary.machineSettings }),
         ...(summary?.runtimes && { installedRuntimes: summary.runtimes }),
+        ...(summary?.runtimeScanPending && { runtimeScanPending: true as const }),
         runtimes: enabledRuntimes(summary),
         ...(summary?.directLan && { directLanEnabled: summary.directLan.enabled }),
         ...(summary?.sshHost && { sshHost: summary.sshHost }),

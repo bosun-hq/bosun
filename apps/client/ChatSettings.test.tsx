@@ -9,7 +9,7 @@ test("changes composer preferences and returns to the same thread and unsent dra
   await app.waitFor("id:chat-settings");
   expect(app.shows("id:statusbar")).toBe(false);
 
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
   await app.press("id:chat-setting:sendShortcut:command_enter");
   await app.press("id:chat-settings-close");
   expect(app.shows("id:composer-format")).toBe(false);
@@ -25,7 +25,6 @@ test("queues by default while streaming and keeps steer on the alternate shortcu
   const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("text:端到端加密");
   await app.press("id:settings");
-  await app.press("id:chat-setting:duringRun");
   await app.press("id:chat-setting:duringRun:queue");
   await app.press("id:chat-settings-close");
 
@@ -87,7 +86,7 @@ test("command-Return sends from the writable split when the main history is read
   const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("text:端到端加密");
   await app.press("id:settings");
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
   await app.press("id:chat-setting:sendShortcut:command_enter");
   await app.press("id:chat-settings-close");
   await app.press("id:thread:t-long");
@@ -108,10 +107,11 @@ test("Settings states the send keys for the chosen option, and the default-behav
   expect(app.texts().join("\n")).not.toContain("↵ 发送 · ⇧↵ 换行");
   await app.press("id:settings");
   await app.waitFor("id:chat-settings");
-  expect(app.shows("text:↵ 发送，⇧↵ 换行")).toBe(true);
   expect(app.texts().join("\n")).toContain("按 ⌘↵ 对单条消息用另一种。");
-  await app.press("id:chat-setting:sendShortcut");
+  await app.press("id:settings-nav:general");
+  expect(app.shows("text:↵ 发送，⇧↵ 换行")).toBe(true);
   await app.press("id:chat-setting:sendShortcut:command_enter");
   expect(app.shows("text:⌘↵ 发送，↵ 换行")).toBe(true);
+  await app.press("id:settings-nav:chat");
   expect(app.texts().join("\n")).toContain("按 ⇧⌘↵ 对单条消息用另一种。");
 });

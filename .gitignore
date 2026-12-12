@@ -9,3 +9,11 @@ apps/.bosun-release-client-*/
 .DS_Store
 
 # Screenshots written locally by the apps/client *Screenshots / *Shots tests; never committed
+/apps/client/screenshots/
+
+# Local UI design references
+/bosun-uxui/
+/bosun-motion-ui/
+
+# Local experiments and generated protocol files
+/spikes/

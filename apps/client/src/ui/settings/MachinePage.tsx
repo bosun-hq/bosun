@@ -1,21 +1,15 @@
-import { RuntimeRows } from "./RuntimeList";
-import { effect, signal, Text, View, windowSize } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import type { WorkspaceCleanupAfter } from "@bosun/protocol";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
-import { UsageSources } from "./UsageSources";
 import { Button, Dot } from "../kit";
 import { Glyph } from "./AccountPage";
 import { machineEditor } from "./machine-editor";
 import { cleanupOptions, machineStatus } from "./machine-model";
-import { McpSections } from "./McpSection";
 import { EditNote, IntakeSections, RenameDialog, type RemovalTarget, type RenameTarget } from "./MachineIntake";
 import { Choice, Section, SettingRow, Toggle } from "./parts";
 import type { LocalService } from "../local-service/service";
 import { LocalServiceSection } from "../local-service/SettingsSection";
-import { ScratchSection } from "./ScratchSection";
-import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
-import { RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
 /**
  * State of the automatic cleanup of this machine's isolated workspaces (#315). Offered only while the machine is reachable,
@@ -101,8 +95,8 @@ function PrivateNetworkRow(props: { machine: Machine; store: Store }) {
   </If>;
 }
 
-/** Header, runtimes, the board's intake and removal sections, and workspace cleanup. */
-export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void; leave?: () => void;
+/** Machine status, local service, intake and removal sections, and workspace cleanup. */
+export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void;
   /** Given only to the page of this Mac, and only where the host supplies the local-service port. */ localService?: LocalService }) {
   const status = () => machineStatus(props.machine);
   const editor = props.store ? machineEditor(() => props.machine, props.store) : undefined;
@@ -126,28 +120,9 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
       </View>
     </View>
     <If when={props.localService}>{service => <LocalServiceSection service={service()} />}</If>
-    <If when={props.machine.runtimes}>
-      <Section title="智能体">
-        <RuntimeRows machine={props.machine} store={props.store} leave={props.leave} />
-        <If when={props.store?.source.commandActions?.addUsageSource && props.machine.machineSettings?.usageSources}>
-          <UsageSources machine={props.machine} store={props.store!} />
-        </If>
-        <View class="px-1 pt-3"><Text testID="settings-runtimes-statement" class="text-xs leading-4 text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text></View>
-        <If when={props.store}>{store => <>
-          <RuntimeUpdateSuggestion machine={props.machine} store={store()} />
-          <RuntimeUpdateSettingRow machine={props.machine} store={store()} />
-        </>}</If>
-      </Section>
-    </If>
     <If when={props.store}>{store => <>
       <PrivateNetworkRow machine={props.machine} store={store()} />
       <WorkspaceCleanupRow machine={props.machine} store={store()} />
-      {/* Hidden unless this machine advertises §5.2.2 and this client can sign its commands: no dead control. */}
-      <If when={props.machine.scratchDirectoryManagement ? store().source.commandActions?.scratch : undefined}>
-        {source => <ScratchSection machine={props.machine} store={store()} source={source()} />}
-      </If>
-      {/* Hidden unless this machine advertised `mcpServers` in its signed inventory (§5.10): no dead control. */}
-      <McpSections machine={props.machine} store={store()} />
       <IntakeSections machine={props.machine} store={store()} editor={editor!}
         onRemove={props.onRemove} />
     </>}</If>

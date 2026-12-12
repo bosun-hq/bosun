@@ -1,6 +1,7 @@
 // The project palette (Desktop-Model-Picker 2, BOS-210): search, a machine filter, 无项目, one row
 // per project with a two-letter tile (a repository on several machines is one row that expands to
 // them), ⌘1…⌘9, 发现的项目 with 添加, ↑↓ and ↵, and 添加项目 by path on a machine.
+import { segmentGlide, segmentLabel } from "./segments";
 import { keymap, Scroll, Text, token, View, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Input } from "nsh/base";
@@ -190,8 +191,10 @@ function Found(props: { picker: Picker; found: DiscoveredProject; machine: strin
 
 /** The segmented machine filter, shared by the palette and the 新建项目 dialog. */
 export function MachineFilter(props: { value: () => string | null; onSelect: (id: string | null) => void; machines: { id: string; name: string }[] }) {
+  const glide = segmentGlide();
   const Seg = (s: { id: string | null; label: string }) => {
     const on = () => props.value() === s.id;
+    const binding = glide.item(on);
     return (
       <View
         role="radio"
@@ -199,33 +202,37 @@ export function MachineFilter(props: { value: () => string | null; onSelect: (id
         accessibilityLabel={s.label}
         accessibilityState={{ checked: on() }}
         onPress={() => props.onSelect(s.id)}
-        class="h-7 max-w-full justify-center rounded-full border px-2.5 focus:bg-fill"
-        classList={{ "border-border bg-surface-strong shadow-xs": on(), "border-transparent": !on() }}
+        {...binding} class="h-7 shrink-0 justify-center rounded-[6px] px-2.5 focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <Text class={`max-w-[200px] truncate text-[13px] ${on() ? "font-medium text-title" : "text-description"}`}>{s.label}</Text>
+        <Text class={`text-[13px] ${segmentLabel(on())}`}>{s.label}</Text>
       </View>
     );
   };
   return (
-    <View role="radiogroup" accessibilityLabel="机器" class="min-h-8 max-w-full flex-row flex-wrap gap-0.5 self-start rounded-2xl bg-fill-weak p-0.5">
+    <Scroll horizontal class="h-8 max-w-full shrink-0 self-start" contentClass={glide.railClass} role="radiogroup" accessibilityLabel="机器">
+      <View class={glide.thumbClass} style={glide.style()} />
       <Seg id={null} label="全部机器" />
       <Each of={props.machines} key={(m) => m.id}>
         {(m) => <Seg id={m().id} label={m().name} />}
       </Each>
-    </View>
+    </Scroll>
   );
 }
 
 function AddForm(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[] }) {
   const composition = compositionTracker();
+  const glide = segmentGlide();
   const p = props.picker;
   return (
     <View testID="add-project" class="gap-2 p-3">
       <Text class="text-sm font-medium text-title">添加项目</Text>
-      <View role="radiogroup" accessibilityLabel="机器" class="flex-row flex-wrap gap-1.5">
+      <Scroll horizontal role="radiogroup" accessibilityLabel="机器" class="h-8 max-w-full shrink-0 self-start" contentClass={glide.railClass}>
+        <View class={glide.thumbClass} style={glide.style()} />
         <Each of={props.machines} key={(m) => m.id}>
-          {(m) => (
-            <View
+          {(m) => {
+            const selected = () => p.addMachine() === m().id;
+            const binding = glide.item(selected);
+            return <View {...binding}
               role="radio"
               testID={`add-machine:${m().id}`}
               accessibilityLabel={m().online ? m().name : `${m().name}，离线`}
@@ -234,15 +241,14 @@ function AddForm(props: { picker: Picker; machines: { id: string; name: string; 
                 p.addMachine.set(m().id);
                 p.addError.set(null);
               }}
-              class="h-8 max-w-full flex-row items-center gap-1.5 rounded-full px-3 focus:border-2 focus:border-primary"
-              classList={{ "bg-fill-medium": p.addMachine() === m().id, "bg-fill-weak": p.addMachine() !== m().id }}
+              class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-3 focus-visible:ring-2 focus-visible:ring-ring"
             >
               <View class="shrink-0"><Dot color={m().online ? "bg-success" : "bg-fill-strong"} /></View>
-              <Text class={`min-w-0 shrink truncate text-xs font-medium ${p.addMachine() === m().id ? "text-title" : "text-description"}`}>{m().name}</Text>
-            </View>
-          )}
+              <Text class={`text-xs ${segmentLabel(selected())}`}>{m().name}</Text>
+            </View>;
+          }}
         </Each>
-      </View>
+      </Scroll>
       <View class="h-9 flex-row items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1">
         <View class="shrink-0"><Icon name="folder" size={14} color={token("helper")} /></View>
         <Input

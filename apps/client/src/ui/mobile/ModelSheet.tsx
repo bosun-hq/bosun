@@ -1,10 +1,10 @@
-// The model sheet of Mobile-Composer, ONE component for the open thread's composer and the new-thread page, so the two cannot diverge.
-// One sheet, three levels inside it (never stacked dialogs): 1 the current model, the effort stops and fast output; 2 选择模型, one card per
-// runtime, pushed with a back button; 3 换到 X, the runtime change's confirmation and handoff. What is offered, selected and refused is
-// `threadPicker.ts` (shared with the desktop, nsh-free); this file only draws it and holds the sheet's own state (level, busy, failure).
-import { effect, type JSX, safeArea, Scroll, type Signal, signal, Text, token, untracked, View } from "nsh";
+// A single mobile sheet for new threads and replies. The shared thread picker owns the
+// catalog, selection and handover rules. A confirmation replaces the list inside the same sheet.
+import { computed, effect, type JSX, safeArea, Scroll, type Signal, signal, Text, token, untracked, View } from "nsh";
 import { Sheet, Slider } from "nsh/base";
+import { modelHighlight } from "../ModelPicker";
 import { asGroup } from "../a11y";
+import { segmentGlide, segmentLabel } from "../segments";
 import { runtimeMark } from "../../data/runtime-registry";
 import type { ModelChoice } from "../../models";
 import {
@@ -29,45 +29,44 @@ export type ModelSheetProps = {
   onClose: () => void;
 };
 
-type Level = { kind: "one" } | { kind: "two" } | { kind: "three"; confirmation: SwitchConfirmation };
+type Level = { kind: "one" } | { kind: "confirm"; confirmation: SwitchConfirmation };
 
 /** The runtime's mark in its series colour (the desktop's `RuntimeMark` at the sheet's size). */
 export function RuntimeGlyph(props: { runtime: string; size?: number }) {
   return <Icon name={runtimeMark(props.runtime).icon} size={props.size ?? 20} color={token(runtimeMark(props.runtime).color)} />;
 }
 
-/** The effort as a discrete slider: exactly one stop per effort the catalog lists, drag snaps, a press on the track picks the stop under
- * it, and the choice is committed on release (not per stop). The draw is ours (the board's 28pt track, stops and knob); the nsh
- * `Slider` over it is the input and the screen reader's adjustable, with a 44pt touch height. */
+// Each stop is an equal-width segment. Keep the native adjustable gesture over the
+// entire 44pt target so drag previews and VoiceOver still work, committing only on release.
 function EffortSlider(props: { stops: { id: string; label: string }[]; index: number; disabled: boolean; live: Signal<number | null>; onCommit: (index: number) => Promise<void> }) {
   const width = signal(0);
-  const dragging = props.live;
-  const shown = () => dragging() ?? Math.max(0, props.index);
-  const last = () => Math.max(1, props.stops.length - 1);
-  const x = (i: number) => 14 + (i / last()) * Math.max(0, width() - 28);
+  const glide = segmentGlide(0, true);
+  const shown = () => props.live() ?? props.index;
+  const inset = () => 1 + (width() - 2) / (2 * props.stops.length);
   return (
-    <View ref={touch("model-effort-slider")} testID="model-effort-slider" class="relative" style={{ height: TOUCH }} onLayout={({ bounds }) => width.set(bounds.size.width)}>
-      <View class="absolute left-0 right-0 rounded-full bg-fill-medium" style={{ top: 8, height: 28 }} />
-      <View class="absolute left-0 rounded-full bg-primary" style={{ top: 8, height: 28, width: x(shown()) + 14 }} />
-      <Each of={props.stops.map((stop, i) => ({ id: stop.id, i }))} key={(stop) => stop.id}>
-        {(stop) => (
-          <View testID={`model-effort-stop:${stop().id}`} class="absolute rounded-full" classList={{ "bg-background opacity-[.55]": stop().i < shown(), "bg-description opacity-70": stop().i > shown(), "bg-transparent": stop().i === shown() }}
-            style={{ top: 20, left: x(stop().i) - 2, width: 4, height: 4 }} />
-        )}
-      </Each>
-      <View class="absolute rounded-full bg-surface shadow-md" style={{ top: 10, left: x(shown()) - 12, width: 24, height: 24 }} />
+    <View ref={touch("model-effort-slider")} testID="model-effort-slider" class="relative justify-center" style={{ height: TOUCH }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}>
+      <View class={`h-[34px] ${glide.railClass}`}>
+        <View class={glide.thumbClass} style={glide.style()} />
+        <Each of={props.stops} key={stop => stop.id}>{(stop, i) => {
+          const binding = glide.item(() => i() === shown(), () => props.disabled);
+          return <View testID={`model-effort-stop:${stop().id}`} onLayout={binding.onLayout} class="h-[30px] flex-1 items-center justify-center">
+            <Text class={`text-[13px] ${segmentLabel(i() === shown())}`}>{stop().label}</Text>
+          </View>;
+        }}</Each>
+      </View>
       <View class="absolute inset-0">
-        <Slider min={0} max={last()} step={1} value={shown()} disabled={props.disabled} accessibilityLabel={`思考强度：${props.stops[shown()]?.label ?? ""}`}
+        <Slider min={0} max={props.stops.length - 1} step={1} value={Math.max(0, shown())} disabled={props.disabled}
+          accessibilityLabel={`思考强度：${props.stops[shown()]?.label ?? ""}`}
           trackClass="justify-center" trackStyle={{ height: TOUCH, marginHorizontal: 0 }}
-          indicatorClass="bg-transparent" indicatorStyle={{ height: 28, marginHorizontal: 14 }}
-          rangeClass="bg-transparent" thumbClass="rounded-full bg-transparent" thumbStyle={{ width: 24, height: 24 }}
-          onChange={({ value }) => dragging.set(Array.isArray(value) ? value[0]! : value)}
+          indicatorClass="bg-transparent" indicatorStyle={{ height: 30, marginHorizontal: inset() }}
+          rangeClass="bg-transparent" thumbClass="bg-transparent" thumbStyle={{ width: 24, height: 24 }}
+          onChange={({ value }) => props.live.set(Array.isArray(value) ? value[0]! : value)}
           onChangeEnd={({ value }) => {
             const index = Math.round(Array.isArray(value) ? value[0]! : value);
-            if (index === props.index) { dragging.set(null); return; }
-            // The knob stays where it was released until the change is answered; a refused one puts it back.
-            dragging.set(index);
-            void props.onCommit(index).finally(() => dragging.set(null));
+            if (index === props.index) { props.live.set(null); return; }
+            props.live.set(index);
+            void props.onCommit(index).finally(() => props.live.set(null));
           }} />
       </View>
     </View>
@@ -91,11 +90,11 @@ function NavBar(props: { title: string; onBack: () => void }) {
   );
 }
 
-/** One level back; false at level 1. */
+/** Escape from a confirmation returns to the runtime tab that opened it. */
 function stepBack(level: Signal<Level>): boolean {
   const now = level();
   if (now.kind === "one") return false;
-  level.set({ kind: now.kind === "three" ? "two" : "one" });
+  level.set({ kind: "one" });
   return true;
 }
 
@@ -111,13 +110,13 @@ function ModelEffortSection(props: {
   onChoose: (choice: ModelChoice, explicitEffort?: boolean) => Promise<void>;
 }) {
   return (
-    <View class="px-4 pb-3.5 pt-3">
+    <View class="border-t border-hairline pb-1 pt-3">
       <View class="flex-row items-baseline justify-between gap-2">
-        <Text class="min-w-0 shrink text-[17px] text-title">思考强度</Text>
-        <Text testID="model-effort-value" class="shrink-0 text-[17px] text-description">{props.one().efforts[props.live() ?? props.one().effort]?.label ?? ""}</Text>
+        <Text class="min-w-0 shrink text-xs text-description">思考强度</Text>
+        <Text testID="model-effort-value" class="shrink-0 text-xs font-medium text-title">{props.one().efforts[props.live() ?? props.one().effort]?.label ?? ""}</Text>
       </View>
       <If when={props.one().efforts.length > 1}>
-        <View class="pt-2">
+        <View class="pt-0.5">
           <EffortSlider stops={props.one().efforts} index={props.one().effort} disabled={props.busy()} live={props.live}
             onCommit={async (index) => { const stop = props.one().efforts[index]; if (stop) await props.onChoose(withEffort(props.picker(), stop.id), true); }} />
         </View>
@@ -135,9 +134,9 @@ function ModelFastRow(props: {
   return (
     <View ref={touch("model-fast")} role="switch" testID="model-fast" accessibilityLabel="快速输出，更快，额度消耗更多" disabled={props.busy()}
       accessibilityState={{ checked: props.fast().on, disabled: props.busy() }} onPress={() => void props.onChoose(withFast(props.picker(), !props.fast().on), false, "fast")}
-      class="flex-row items-center gap-3 border-t border-hairline px-4 py-2.5" style={{ minHeight: 56 }}>
+      class="flex-row items-center gap-3 border-t border-hairline py-2.5" style={{ minHeight: 56 }}>
       <View class="min-w-0 flex-1 gap-0.5">
-        <Text class="text-[17px] text-title">快速输出</Text>
+        <Text class="text-sm font-medium text-title">快速输出</Text>
         <Text class="text-[13px] leading-[18px] text-description">更快，额度消耗更多</Text>
       </View>
       <View class="shrink-0"><ToggleSwitch label="快速输出" checked={props.fast().on} disabled={props.busy()} onChange={(on) => void props.onChoose(withFast(props.picker(), on), false, "fast")} /></View>
@@ -145,62 +144,30 @@ function ModelFastRow(props: {
   );
 }
 
-function ModelLevelOne(props: {
-  one: () => LevelOneView;
-  picker: () => ThreadPicker;
-  busy: () => boolean;
-  live: Signal<number | null>;
-  onOpenPicker: () => void;
-  onChoose: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast") => Promise<void>;
-}) {
-  return (
-    <Scroll testID="model-level-one" class="min-h-0 shrink">
-      <Card>
-        <View accessible ref={touch("model-current")} role={props.one().canPick ? "button" : undefined} testID="model-current"
-          accessibilityLabel={`${props.one().name}，${props.one().runtimeLabel}`} accessibilityHint={props.one().canPick ? "选择模型" : undefined}
-          onPress={props.one().canPick ? props.onOpenPicker : undefined}
-          class="flex-row items-center gap-3 px-4 py-2.5 active:bg-fill-weak" style={{ minHeight: 64 }}>
-          <View class="shrink-0 items-center justify-center rounded-xl bg-fill" style={{ width: 36, height: 36 }}><RuntimeGlyph runtime={props.one().runtime} size={18} /></View>
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-[17px] font-semibold text-title">{props.one().name}</Text>
-            <Text class="text-[13px] leading-[18px] text-description">{props.one().runtimeLabel}</Text>
-          </View>
-          <If when={props.one().canPick}><View class="shrink-0"><Icon name="chevronRight" size={16} color={ink.description} /></View></If>
-        </View>
-      </Card>
-      <If when={!props.one().empty}>
-        <Card testID="model-settings">
-          <If when={props.one().efforts.length > 0}>
-            <ModelEffortSection one={props.one} picker={props.picker} busy={props.busy} live={props.live} onChoose={props.onChoose} />
-          </If>
-          <If when={props.one().fast}>
-            {(fast) => <ModelFastRow fast={fast} picker={props.picker} busy={props.busy} onChoose={props.onChoose} />}
-          </If>
-        </Card>
-      </If>
-      <If when={props.one().footnote}>{(note) => <Text testID="model-footnote" class="px-4 pb-1 text-[13px] leading-[18px] text-description">{note()}</Text>}</If>
-    </Scroll>
-  );
-}
-
 function ModelOptionRow(props: {
   model: () => LevelTwoModel;
-  index: () => number;
+  highlight: ReturnType<typeof modelHighlight>;
+  description: () => string | undefined;
   groupDisabled: () => boolean;
   busy: () => boolean;
   onChoose: (choice: ModelChoice) => Promise<void>;
 }) {
   const id = `model-option:${props.model().id}`;
   const measure = touch(id);
+  const selected = () => props.model().selected;
+  const row = props.highlight.row(selected, selected);
   return (
     <View ref={(view) => { if (props.model().selected) view.reveal({ animated: false }); measure?.(view); }}
-      role="button" testID={id} accessibilityLabel={props.model().name} disabled={props.groupDisabled() || props.busy()}
+      onLayout={row.onLayout} role="button" testID={id} accessibilityLabel={props.model().name} disabled={props.groupDisabled() || props.busy()}
       accessibilityState={{ selected: props.model().selected, disabled: props.groupDisabled() }}
       onPress={() => void props.onChoose(props.model().choice)}
-      class="flex-row items-center gap-3 px-4 py-2.5 active:bg-fill-weak"
-      classList={{ "border-t border-hairline": props.index() > 0, "opacity-[.45]": props.groupDisabled() }} style={{ minHeight: TOUCH }}>
-      <Text class="min-w-0 flex-1 text-[17px] text-title" classList={{ "font-semibold": props.model().selected }}>{props.model().name}</Text>
-      <If when={props.model().selected}><View class="shrink-0"><Icon name="check" size={18} color={ink.title} /></View></If>
+      class="min-h-12 flex-row items-center gap-2 rounded-xl px-2.5 py-2 active:bg-fill-weak"
+      classList={{ "opacity-[.45]": props.groupDisabled() }}>
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Text class="text-sm font-medium text-title">{props.model().name}</Text>
+        <If when={props.description()}>{line => <Text class="text-xs text-description">{line()}</Text>}</If>
+      </View>
+      <View class="shrink-0" style={{ opacity: row.check }}><Icon name="check" size={18} color={ink.title} /></View>
     </View>
   );
 }
@@ -223,55 +190,86 @@ function ModelDefaultFallback(props: {
   );
 }
 
-function ModelGroupSection(props: {
-  group: () => LevelTwoGroup;
-  busy: () => boolean;
-  onChoose: (choice: ModelChoice) => Promise<void>;
-}) {
-  return (
-    <View testID={`model-group:${props.group().label}`}>
-      <Text role="header" class="px-4 pb-1.5 pt-0.5 text-[13px] leading-[18px] text-description">{props.group().label}</Text>
-      <If when={props.group().reason}>{(reason) => <Text testID={`model-unavailable:${props.group().label}`} class="px-4 pb-2 text-[13px] leading-[18px] text-description">{reason()}</Text>}</If>
-      <Card>
-        <View>
-          <If when={props.group().loading}>
-            <Text testID="model-loading" class="px-4 py-3 text-[15px] text-description">正在读取模型…</Text>
-          </If>
-          <Each of={props.group().models} key={(model) => model.id}>
-            {(model, i) => <ModelOptionRow model={model} index={i} groupDisabled={() => props.group().disabled} busy={props.busy} onChoose={props.onChoose} />}
-          </Each>
-          <If when={props.group().useDefault}>
-            {(fallback) => <ModelDefaultFallback fallback={fallback} busy={props.busy} onChoose={props.onChoose} />}
-          </If>
-        </View>
-      </Card>
-    </View>
-  );
-}
-
-function ModelLevelTwo(props: {
+function ModelList(props: {
   picker: () => ThreadPicker;
   busy: () => boolean;
-  onBack: () => void;
-  onChoose: (choice: ModelChoice) => Promise<void>;
+  tab: Signal<string>;
+  onClose: () => void;
+  onChoose: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast") => Promise<void>;
 }) {
+  const groups = computed(() => levelTwo(props.picker()));
+  const runtimes = segmentGlide(6, true);
+  const highlight = modelHighlight();
+  const active = () => groups().find(group => group.runtime === props.tab()) ?? groups()[0];
+  const one = () => levelOne(props.picker());
+  const live = signal<number | null>(null);
+  const descriptions = computed(() => new Map(props.picker().catalogs.find(c => c.runtime === active()?.runtime)?.models.map(m => [m.id, m.description])));
   return (
-    <View class="min-h-0 shrink" testID="model-level-two">
-      <NavBar title="选择模型" onBack={props.onBack} />
-      <If when={props.picker().switchReason}>{(why) => <Text testID="model-switch-reason" class="px-4 pb-2 text-[13px] leading-[18px] text-description">{why()}</Text>}</If>
-      <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" class="min-h-0 shrink">
-        <If when={props.picker().loading && props.picker().catalogs.length === 0}>
-          <Text testID="model-loading" class="px-4 py-3 text-[15px] text-description">正在读取模型…</Text>
-        </If>
-        <Each of={levelTwo(props.picker())} key={(group) => group.runtime}>
-          {(group) => <ModelGroupSection group={group} busy={props.busy} onChoose={props.onChoose} />}
-        </Each>
-      </Scroll>
+    <View testID="model-level-one" class="min-h-0 shrink">
+      <View class="flex-row items-center justify-between">
+        <Text role="header" class="text-[15px] font-semibold text-title">选择模型</Text>
+        <View ref={touch("model-done")} role="button" testID="model-done" accessibilityLabel="完成" onPress={props.onClose}
+          class="items-end justify-center active:opacity-60" style={{ minWidth: TOUCH, minHeight: TOUCH }}>
+          <Text class="text-[13px] font-medium text-description">完成</Text>
+        </View>
+      </View>
+      <If when={groups().length > 0} else={
+        <Text testID="model-loading" class="py-3 text-sm text-description">{props.picker().loading ? "正在读取模型…" : "暂无可用运行时"}</Text>
+      }>
+        <Scroll horizontal scrollbar={false} class="shrink-0" contentClass="flex-row">
+          <View role="radiogroup" accessibilityLabel="运行时" testID="model-runtimes" class="relative justify-center">
+            <View class={`absolute left-0 right-0 h-9 ${runtimes.railClass}`} style={{ top: 4 }} />
+            <View class="flex-row gap-0.5 px-0.5">
+              <View class={runtimes.thumbClass} style={runtimes.style()} />
+              <Each of={groups()} key={group => group.runtime}>{group => {
+                const on = () => active()?.runtime === group().runtime;
+                const id = `model-runtime:${group().runtime}`;
+                const register = touch(id);
+                const binding = runtimes.item(on);
+                return (
+                  <View ref={view => { if (on()) view.reveal({ animated: false }); register?.(view); }}
+                    {...binding} testID={id} role="radio" accessibilityLabel={group().label} accessibilityState={{ checked: on() }}
+                    onPress={() => { if (!on()) highlight.hide(); props.tab.set(group().runtime); }} class="shrink-0 justify-center" style={{ minWidth: TOUCH, height: TOUCH }}>
+                    <View class="h-8 shrink-0 flex-row items-center justify-center gap-1.5 px-[11px]">
+                      <RuntimeGlyph runtime={group().runtime} size={14} />
+                      <Text class={`shrink-0 text-[13px] ${segmentLabel(on())}`}>{group().label}</Text>
+                    </View>
+                  </View>
+                );
+              }}</Each>
+            </View>
+          </View>
+        </Scroll>
+        <If when={props.picker().switchReason}>{why => <Text testID="model-switch-reason" class="py-1 text-xs text-description">{why()}</Text>}</If>
+        <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" class="min-h-0 shrink" contentClass="gap-2 py-2">
+          <If when={active()}>{group => (
+            <View class="relative" testID={`model-group:${group().label}`}>
+              <View class="absolute top-0 rounded-xl bg-fill" style={highlight.style()} />
+              <If when={group().reason}>{reason => <Text class="px-2 py-1 text-[13px] text-description">{reason()}</Text>}</If>
+              <If when={group().loading}><Text testID="model-loading" class="px-2 py-3 text-sm text-description">正在读取模型…</Text></If>
+              <Each of={group().models} key={model => `${model.choice.runtime}:${model.id}`}>{model =>
+                <ModelOptionRow highlight={highlight} model={model} description={() => descriptions().get(model().id)} groupDisabled={() => group().disabled}
+                  busy={props.busy} onChoose={props.onChoose} />
+              }</Each>
+              <If when={group().useDefault}>{fallback => <ModelDefaultFallback fallback={fallback} busy={props.busy} onChoose={props.onChoose} />}</If>
+            </View>
+          )}</If>
+          <If when={active()?.runtime === one().runtime && !one().empty}>
+            <View testID="model-settings">
+              <If when={one().efforts.length > 0}>
+                <ModelEffortSection one={one} picker={props.picker} busy={props.busy} live={live} onChoose={props.onChoose} />
+              </If>
+              <If when={one().fast}>{fast => <ModelFastRow fast={fast} picker={props.picker} busy={props.busy} onChoose={props.onChoose} />}</If>
+            </View>
+          </If>
+          <If when={one().footnote}>{note => <Text testID="model-footnote" class="text-[13px] leading-[18px] text-description">{note()}</Text>}</If>
+        </Scroll>
+      </If>
     </View>
   );
 }
 
-function ModelLevelThree(props: {
+function Handover(props: {
   confirmation: () => SwitchConfirmation;
   busy: () => boolean;
   onBack: () => void;
@@ -327,16 +325,13 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
   const level = props.level;
   const busy = signal(false);
   const error = signal<string | null>(null);
-  /** The effort under the finger while it drags: shown at once, committed only on release. */
-  const live = signal<number | null>(null);
-  const one = () => levelOne(props.picker());
-  const three = () => { const now = level(); return now.kind === "three" ? now.confirmation : null; };
+  const tab = signal<string>(props.picker().shown.runtime);
+  const pending = () => { const now = level(); return now.kind === "confirm" ? now.confirmation : null; };
 
   effect(() => {
-    const confirmation = three(), picker = props.picker();
-    if (confirmation?.profile && !busy() &&
-        (confirmation.contextKey !== picker.contextKey || confirmation.from !== picker.current.runtime)) {
-      untracked(() => level.set({ kind: "two" }));
+    const confirmation = pending(), picker = props.picker();
+    if (confirmation && !busy() && !confirmationValid(confirmation, picker)) {
+      untracked(() => level.set({ kind: "one" }));
     }
   });
 
@@ -364,16 +359,16 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
     if (decision.kind === "refuse") return;
     if (decision.kind === "confirm") {
       error.set(null);
-      level.set({ kind: "three", confirmation: decision.confirmation });
+      level.set({ kind: "confirm", confirmation: decision.confirmation });
       return;
     }
-    if (await run(() => props.apply(choice, explicitEffort, field)) && level().kind === "two") level.set({ kind: "one" });
+    await run(() => props.apply(choice, explicitEffort, field));
   };
   const handOver = async (confirmation: SwitchConfirmation) => {
     if (!props.switchRuntime) return;
     if (!confirmationValid(confirmation, props.picker())) {
       error.set("目标或模型目录已改变，请重新选择");
-      level.set({ kind: "two" });
+      level.set({ kind: "one" });
       return;
     }
     // Built again from the current picker at the press: the consent shown must still be what the writer offers now.
@@ -386,27 +381,22 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
     <View testID="model-sheet" class="min-h-0 shrink">
       <If when={error()}>{(message) => <Text testID="model-error" role="alert" class="px-4 pb-2 pt-1 text-[15px] text-danger">{message()}</Text>}</If>
       <If when={level().kind === "one"}>
-        <ModelLevelOne one={one} picker={props.picker} busy={busy} live={live}
-          onOpenPicker={() => { error.set(null); level.set({ kind: "two" }); }} onChoose={choose} />
+        <ModelList picker={props.picker} busy={busy} tab={tab} onClose={props.onClose} onChoose={choose} />
       </If>
-      <If when={level().kind === "two"}>
-        <ModelLevelTwo picker={props.picker} busy={busy} onBack={back} onChoose={choose} />
-      </If>
-      <If when={three()}>
-        {(confirmation) => <ModelLevelThree confirmation={confirmation} busy={busy} onBack={back} onHandOver={handOver} />}
+      <If when={pending()}>
+        {(confirmation) => <Handover confirmation={confirmation} busy={busy} onBack={back} onHandOver={handOver} />}
       </If>
     </View>
   );
 }
 
-/** The bottom sheet around `ModelPanel`: a grabber, no title; swipe, the backdrop and the screen reader's escape close it (on a deeper
- * level the escape goes back one level first, as the back button does). */
+/** One native sheet. Back cancels a handover before dismissing the model list. */
 export function ModelSheetFrame(props: ModelSheetProps) {
   const level = signal<Level>({ kind: "one" });
   return (
     <Sheet open side="bottom" closeOnSwipe accessibilityLabel="模型" grabber grabberAccessibilityLabel="拖动关闭"
       grabberClass="mb-1 mt-1.5 h-[5px] w-9 self-center rounded-full bg-fill-strong"
-      popupClass="max-h-[85%] rounded-t-[20px] bg-background px-4"
+      popupClass="max-h-[85%] rounded-t-[22px] border-t border-hairline bg-surface px-4"
       popupStyle={{ paddingBottom: Math.max(safeArea().bottom, 20) }} backdropClass="bg-overlay"
       onOpenChange={(event) => {
         if (event.open) return;

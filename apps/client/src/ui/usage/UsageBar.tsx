@@ -2,13 +2,12 @@
 // breadcrumb 用量 / 所有机器 / 所有运行时 on the left; on the right the range (费用 and token only),
 // the view switch, refresh and close. When the bar's width (the window less the open sidebar) cannot
 // hold both, the range and the view switch move to a row of their own under the bar, in the page.
-import { platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
+import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
+import { context, effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
-import { usageAccounts } from "../../data/usage-history";
+import { usageAccounts, usageBarRuntimes } from "../../data/usage-history";
 import { accountLabels } from "../../data/usage-quota-groups";
-import { runtimeNames } from "../../data/runtime-labels";
-import { RUNTIMES } from "../../data/runtime-registry";
 import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
 import { ChromeBar } from "../WindowChrome";
@@ -17,8 +16,8 @@ import { SIDEBAR_WIDTH } from "../Sidebar";
 import { measured } from "../measure";
 import { availableWidth, toolbarLayout } from "./toolbarLayout";
 
-/** The content's narrow layout (padding, stacked panels): by the window's own width. */
-export const usageCompact = () => windowSize().width < 760;
+/** Narrow panels include desktop windows with the sidebar open. */
+export const usageCompact = (store: Store) => usageMainWidth(store) < 880;
 
 /** The main column's width: the window less the sidebar when it is open beside the content. */
 export const usageMainWidth = (store: Store) =>
@@ -27,25 +26,34 @@ export const usageMainWidth = (store: Store) =>
 /** The switches leave the top bar when its filters and its actions would not fit side by side. */
 export const usageStacked = (store: Store) => toolbarLayout(usageMainWidth(store), store.sidebarOpen()) === "stacked";
 
-/** One segment of a segmented control (the shell is `fill-weak`, the selected item a raised pill). */
+const Rail = context<ReturnType<typeof segmentGlide> | undefined>(undefined);
+
+/** One segment of a segmented control (the shell is `fill-weak`, the selected item a raised thumb). */
 export function Seg(props: { label: string; on: boolean; onPress: () => void; testID: string }) {
+  const glide = Rail();
+  const binding = glide?.item(() => props.on) ?? {};
   return (
     <View
+      {...binding}
       role="radio"
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={{ checked: props.on, selected: props.on }}
       onPress={props.onPress}
-      class="h-7 shrink-0 justify-center rounded-full px-2.5"
-      classList={{ "bg-surface shadow-xs": props.on }}
+      class={`h-7 shrink-0 justify-center px-2.5 ${segmentThumb(!glide && props.on)}`}
+      style={segmentShadow(!glide && props.on)}
     >
-      <Text class={`text-[13px] font-medium ${props.on ? "text-title" : "text-description"}`}>{props.label}</Text>
+      <Text class={`text-[13px] tabular-nums ${segmentLabel(props.on)}`}>{props.label}</Text>
     </View>
   );
 }
 
 export function SegGroup(props: { label: string; children: JSX.Element }) {
-  return <View role="radiogroup" accessibilityLabel={props.label} class="h-8 shrink-0 flex-row items-center gap-0.5 rounded-full bg-fill-weak p-0.5">{props.children}</View>;
+  const glide = segmentGlide();
+  return <View role="radiogroup" accessibilityLabel={props.label} class={`h-8 shrink-0 ${segmentRail}`}>
+    <View class={glide.thumbClass} style={glide.style()} />
+    <Rail.Provider value={glide}>{props.children}</Rail.Provider>
+  </View>;
 }
 
 function FilterMenu(props: {
@@ -111,16 +119,12 @@ export function UsageBar(props: { store: Store }) {
   const s = props.store;
   const l = s.limits;
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
-  const accounts = () => usageAccounts(s.machines(), scope());
-  const runtimes = () => {
-    const scoped = s.machines().filter(machine => !scope().machineId || scope().machineId === machine.id);
-    const seen = new Set(scoped.flatMap(machine => [
-      ...(machine.runtimes ?? []).map(row => row.id),
-      ...(machine.usage?.accounts ?? []).map(row => row.runtime),
-      ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
-    ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id))));
-    return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
-  };
+  const accounts = () => usageAccounts(s.machines(), scope(), l.usageTab() === "limits");
+  const runtimes = () => usageBarRuntimes(s.machines(), l.usageMachine(), l.usageTab());
+  effect(() => {
+    const selected = l.usageRuntime();
+    if (l.usageTab() === "limits" && selected && !runtimes().some(row => row.id === selected)) l.usageRuntime.set(null);
+  });
   return (
     <ChromeBar
       store={s}

@@ -6,7 +6,7 @@ for (const action of ["save", "print"] as const) {
     let calls = 0;
     const args: unknown[][] = [];
     const app = await open("./testing/EnrollmentTestApp.tsx", {
-      platform: "macos", width: 1200, height: 800, clock: {}, host: { params: { mode: "first" } },
+      platform: "macos", width: 1200, height: 800, clock: {}, host: { params: { mode: "first-replace" } },
       modules: { "bosun/attachment-export": {
         [action === "save" ? "attachmentExport.save" : "attachmentExport.printRecoveryCode"]: (...values: unknown[]) => {
           calls++;

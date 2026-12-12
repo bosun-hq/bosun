@@ -1,23 +1,26 @@
-import { cleanup, effect, type JSX, platform, Scroll, signal, Storage, Text, View } from "nsh";
-import { Popover, Switch } from "nsh/base";
+import { cleanup, computed, createAnimatedValue, effect, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
+import { Popover, Switch, Tooltip } from "nsh/base";
 import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
 import { statusBarQuotaFallback, type QuotaRefreshState } from "../data/loading-copy";
 import { resetText } from "../data/reset-time";
-import { runtimeByLabel, runtimeShort, runtimeNames } from "../data/runtime-registry";
+import { runtimeByLabel, runtimeShort, runtimeMark } from "../data/runtime-registry";
 import { DRAWER_BREAKPOINT } from "../data/split";
 import {
-  ageText, lastSeenText, limitedResetText, limitedRowText, limitedText, offlineFor, offlineNote, percent, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
-  quotaWindowRow, resetIn, runningOn, runtimeAccounts, statusDensity, type StatusAccount, type StatusTask, type StatusWindow,
+  ageText, limitedRowText, lowRemaining, offlineFor, offlineNote, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
+  quotaWindowRow, runningOn, runtimeAccounts, statusDensity, statusReadings, statusSlots, type StatusAccount, type StatusReading, type StatusTask, type StatusWindow,
 } from "../data/status";
-import type { ConnectionState, Runtime } from "../data/types";
+import { backgroundText, subagentText } from "../data/progress";
+import { subtaskStateText } from "../data/subtask-copy";
+import type { ConnectionState, Runtime, ToolKind } from "../data/types";
 import { type Store, waitingLabel } from "../store";
-import { Dot, Icon, ink, RuntimeTile, seriesColor } from "./kit";
-import { LimitIcon, limitInk, SmallButton } from "./limits/parts";
+import { Dot, Icon, ink, seriesColor, switchPosition } from "./kit";
+import { glidingHighlight } from "./glidingHighlight";
+import { SmallButton } from "./limits/parts";
+import { animateTo, EASE, MOTION, opacityTransition, popupMotion, tooltipWarmGroup } from "./motion";
 import { measured } from "./measure";
 
 export { KEEP_AWAKE_KEY };
-const tabular = { fontVariant: "tabular-nums" };
 const statusLabel: Record<ConnectionState, string> = {
   connected: "端到端加密",
   connecting: "正在连接",
@@ -41,8 +44,7 @@ function StatusText(props: { children: string; tone?: "normal" | "warning" | "mu
   return (
     <Text
       testID={props.testID}
-      class={`text-[11px] leading-4 ${props.tone === "warning" ? "font-medium text-warning-fg" : props.tone === "danger" ? "font-medium text-danger" : props.tone === "muted" ? "text-helper" : "text-subtitle"} ${props.class ?? ""}`}
-      style={tabular}
+      class={`text-[11px] leading-4 tabular-nums ${props.tone === "warning" ? "font-medium text-warning-fg" : props.tone === "danger" ? "font-medium text-danger" : props.tone === "muted" ? "text-helper" : "text-subtitle"} ${props.class ?? "shrink-0 whitespace-nowrap"}`}
     >
       {props.children}
     </Text>
@@ -57,96 +59,108 @@ function windowName(w: StatusWindow) {
   return w.window === "primary" ? "主窗口" : w.window === "secondary" ? "次窗口" : "用量";
 }
 
-function QuotaLine(props: { account: StatusAccount; width: number; now: number; refresh?: QuotaRefreshState }) {
-  const account = () => props.account;
-  const density = () => statusDensity(props.width);
-  const state = () => quotaState(account());
-  const meter = () => account().windows.find((w) => windowName(w) === "5 小时") ?? account().windows[0];
-  const weekly = () => account().windows.find((w) => windowName(w) === "每周" && w !== meter());
-  const shortName = () => runtimeShort(account().runtime);
-  const metered = () => account().billing === "metered";
-  // Desktop-Statusbar 2: a limited account has no meter. A gauge, "Claude 已达上限" and its reset take the
-  // place of the tile, with the count of continues scheduled for it. The narrowest width keeps the meter.
-  const limitedPill = () => state() === "limited" && !metered() && density() !== "numbers";
-  const scheduled = () => account().scheduledContinues?.length ?? 0;
+/** One timer and one visible tip for the whole strip. Keep click and Escape
+ * dismissal native, including while moving between the two trigger groups. */
+function statusTips(blocked: () => boolean, layout: () => string) {
+  const warm = tooltipWarmGroup();
+  const active = signal<string | null>(null);
+  let hovered: string | undefined;
+  // Width, folded readings or a panel can replace a trigger without mouseleave.
+  effect(() => {
+    layout();
+    blocked();
+    if (hovered) warm.leave(hovered);
+    hovered = undefined;
+    active.set(null);
+  });
+  return (id: string, content: () => string) => {
+    const show = () => { if (platform.desktop && !blocked()) active.set(id); };
+    const hide = () => {
+      if (hovered === id) hovered = undefined;
+      warm.leave(id);
+      if (active() === id) active.set(null);
+    };
+    cleanup(hide);
+    return {
+      onMouseEnter: () => {
+        if (blocked()) return;
+        hovered = id;
+        warm.enter(id, show);
+      },
+      onMouseLeave: hide, onPressDown: hide,
+      onFocus: show, onBlur: hide,
+      tooltip: <Tooltip delay={Infinity} placement="top" offset={6}
+        open={active() === id && !blocked()}
+        onOpenChange={event => { if (!event.open) hide(); }}
+        class="max-w-[300px] rounded-lg border border-hairline bg-popover px-2.5 py-1.5 shadow-md"
+        style={{ ...opacityTransition(MOTION.quick), transitionProperty: "opacity, transform" }}
+        startingStyle={reduceMotion() ? undefined : { opacity: 0, transform: [{ translateY: 3 }] }}>
+        <Text testID={`status-tip:${id}`} class="text-xs leading-[18px] tabular-nums text-body">{content()}</Text>
+      </Tooltip>,
+    };
+  };
+}
+
+function QuotaLine(props: {
+  reading: StatusReading; width: number; tip: ReturnType<typeof statusTips>;
+  onWidth: (row: StatusReading, width: number) => void;
+  accounts: StatusAccount[]; store: Store; now: number;
+}) {
+  const row = () => props.reading;
+  // Text changes need not fire onLayout (e.g. tabular digits). Keep the
+  // measurement associated with the live label even if its width is unchanged.
+  const intrinsic = signal(0);
+  effect(() => { if (intrinsic()) props.onWidth(row(), intrinsic()); });
+  const mark = () => runtimeMark(row().runtime);
+  const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
+  const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
+    row().limited && row().remaining == null ? "" : row().value, row().period].filter(Boolean).join(" ");
+  const tip = props.tip(row().runtime, () => {
+    const reading = row();
+    const lines = [description()];
+    if (reading.machine) {
+      const host = props.store.machines().find(m => m.id === reading.machine);
+      const rt = host?.runtimes?.find(candidate => candidate.id === runtimeByLabel(reading.runtime)?.id);
+      const sample = rt?.nativeUsage?.find(item => item.at === reading.at && item.label === reading.description);
+      lines.push([props.store.machineLabel(reading.machine), sample?.label].filter(Boolean).join(" · "));
+      const date = formatLimitReset(sample?.resetAt, props.now).date;
+      if (date) lines.push(`${date} 重置`);
+    } else {
+      const account = runtimeAccounts(props.accounts).find(a => a.runtime === reading.runtime);
+      if (account) {
+        lines.push(quotaRowLabel(account, props.store.machineLabel));
+        for (const window of account.windows) {
+          const date = formatLimitReset(window.resetAt, props.now).date;
+          if (date) lines.push(`${windowName(window)} · ${date} 重置`);
+        }
+      }
+    }
+    if (reading.stale) lines.push(quotaUpdatedText(reading.at || null, props.now));
+    return lines.filter(Boolean).join("\n");
+  });
   return (
-    <If when={!limitedPill()} else={
-      <View accessible testID={`quota:${account().runtime}`}
-        accessibilityLabel={[`${shortName()} 已达上限`, limitedResetText(account(), props.now), scheduled() > 0 ? `${scheduled()} 个排定继续` : ""].filter(Boolean).join("，")}
-        class="h-5 shrink-0 flex-row items-center gap-1.5 rounded-md bg-warning-bg px-1.5">
-        <View class="shrink-0"><LimitIcon name="gauge" size={12} color={limitInk.warningFg} /></View>
-        <StatusText tone="warning">{`${shortName()} 已达上限`}</StatusText>
-        <StatusText tone="warning">{limitedResetText(account(), props.now)}</StatusText>
-        <If when={scheduled() > 0}>
-          <View class="shrink-0"><LimitIcon name="clock" size={12} color={limitInk.warningFg} /></View>
-          <StatusText tone="warning">{`${scheduled()} 个排定继续`}</StatusText>
-        </If>
-      </View>
-    }>
-    <View testID={`quota:${account().runtime}`} class="shrink-0 flex-row items-center gap-1.5">
-      {/* Desktop-Statusbar: the runtime's tile, then its meter; only a metered account (DSH) is named. */}
-      <View class="shrink-0"><RuntimeTile runtime={account().runtime} size={14} brand label={shortName()} /></View>
-      <If when={metered() && density() !== "numbers"}><StatusText>{shortName()}</StatusText></If>
-      <If when={state() === "unknown"} else={
-        <If when={metered()} else={
-          <>
-            <If when={meter()}>
-              {(w) => (
-                <>
-                  <View ref={measured(`desk:quota-track:${account().runtime}`)} testID={`quota-meter:${account().runtime}`} class="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-fill-strong">
-                    <If when={w().used !== null}>
-                      <View
-                        ref={measured(`desk:quota-fill:${account().runtime}`)}
-                        class={`h-full rounded-full ${w().used! >= 0.8 ? "bg-warning" : seriesColor(account().runtime)}`}
-                        style={{ width: clampPct(w().used!) }}
-                      />
-                    </If>
-                  </View>
-                  <StatusText tone={(w().used ?? 0) >= 0.8 ? "warning" : w().used === null ? "muted" : "normal"}>{percent(w().used)}</StatusText>
-                  <If when={density() === "full" && state() !== "limited"}>
-                    <StatusText testID={`quota-reset:${account().runtime}`} tone="muted">{resetIn(w().resetAt, props.now)}</StatusText>
-                  </If>
-                </>
-              )}
-            </If>
-            <If when={density() === "full" ? weekly() : null}>
-              {(w) => (
-                <>
-                  <StatusText tone="muted">·</StatusText>
-                  <StatusText testID={`quota-weekly:${account().runtime}`} tone={(w().used ?? 0) >= 0.8 ? "warning" : "muted"}>
-                    {`周 ${percent(w().used)} ${resetIn(w().resetAt, props.now)}`}
-                  </StatusText>
-                </>
-              )}
-            </If>
-            <If when={state() === "limited" && (density() !== "numbers" || !meter())}>
-              <StatusText tone="warning">{density() === "full" ? limitedText(account(), props.now) : "已达上限"}</StatusText>
-            </If>
-          </>
-        }>
-          <StatusText>{`今天 ${account().spentToday}`}</StatusText>
-        </If>
-      }>
-        {/* Desktop-Statusbar 2: a grey bar and the last figure with when it was seen; with no figure at all, loading/error/unavailable wording (never 未知). */}
-        <If when={density() !== "numbers" && meter() && account().updatedAt != null} else={
-          <StatusText tone={props.refresh?.error ? "danger" : "muted"}>
-            {density() === "numbers" ? "—" : statusBarQuotaFallback(props.refresh, { compact: true, now: props.now })}
-          </StatusText>
-        }>
-          <View testID={`quota-meter:${account().runtime}`} class="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-fill-strong">
-            <If when={meter()?.used != null}>
-              <View class="h-full rounded-full bg-description" style={{ width: clampPct(meter()!.used!) }} />
-            </If>
-          </View>
-          <StatusText tone="muted">{`${percent(meter()?.used ?? null)} · ${lastSeenText(account().updatedAt!, props.now)}`}</StatusText>
-        </If>
+    <View {...tip} testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
+      onLayout={({ bounds }) => intrinsic.set(bounds.size.width)}
+      class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()}>
+      <View class="shrink-0"><Icon name={mark().icon} size={13} color={token(mark().color)} /></View>
+      <If when={props.width >= 360}><StatusText>{runtimeShort(row().runtime)}</StatusText></If>
+      <If when={row().remaining != null && props.width >= 360}>
+        <View ref={measured(`desk:quota-track:${row().runtime}`)} testID={`quota-meter:${row().runtime}`} class="h-1 w-[38px] shrink-0 overflow-hidden rounded-full bg-fill">
+          <View ref={measured(`desk:quota-fill:${row().runtime}`)}
+            class={`h-full rounded-full ${row().stale ? "bg-fill-strong" : lowRemaining(row()) ? "bg-warning" : seriesColor(row().runtime)}`}
+            style={{ width: clampPct(row().remaining!) }} />
+        </View>
+      </If>
+      <StatusText tone={tone()}>{row().limited && row().remaining == null ? "已达上限" : row().value}</StatusText>
+      <If when={row().period && props.width >= 440}>
+        <StatusText tone="muted" testID={`quota-reset:${row().runtime}`}>{row().period}</StatusText>
       </If>
     </View>
-    </If>
   );
 }
 
-function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean }) {
+function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean; navigating?: boolean }) {
+  const motion = computed(() => popupMotion("top", props.align));
   return (
     <Popover
       open={props.open}
@@ -154,7 +168,9 @@ function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; 
       placement="top"
       align={props.align}
       offset={5}
-      popupClass={`${props.wide ? "w-[352px]" : "w-[328px]"} rounded-xl border border-hairline bg-surface shadow-md`}
+      popupStyle={{ width: Math.min(props.wide ? 376 : 328, windowSize().width - 24), ...motion().style }}
+      popupStartingStyle={motion().start} popupEndingStyle={props.navigating ? undefined : motion().end}
+      popupClass="rounded-xl border border-hairline bg-popover shadow-md"
       trigger={props.trigger}
     >
       {props.children}
@@ -166,8 +182,8 @@ function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; 
 const Meter = (props: { used: number | null; runtime: Runtime; width: string }) => (
   <View class={`h-1 ${props.width} shrink-0 overflow-hidden rounded-full bg-fill-strong`}>
     <If when={props.used !== null}>
-      <View class={`h-full rounded-full ${props.used! >= 0.8 ? "bg-warning" : seriesColor(props.runtime)}`}
-        style={{ width: clampPct(props.used!) }} />
+      <View class={`h-full rounded-full ${props.used! >= 0.85 ? "bg-warning" : seriesColor(props.runtime)}`}
+        style={{ width: clampPct(1 - props.used!) }} />
     </If>
   </View>
 );
@@ -178,7 +194,7 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
   const a = () => props.account;
   const state = () => quotaState(a());
   const figures = () => a().billing !== "metered" && a().windows.length > 0;
-  const Label = (p: { text?: string }) => <Text class="w-[112px] shrink-0 truncate text-xs text-body">{p.text ?? ""}</Text>;
+  const Label = (p: { text?: string }) => <Text class="w-[112px] shrink-0 truncate text-xs tabular-nums text-body">{p.text ?? ""}</Text>;
   return (
     <View testID={`quota-account:${a().account}`} class="gap-1.5">
       {/* The last figures are drawn even when they are old (the age line says so); without figures, show loading/error/unavailable wording + retry. */}
@@ -209,7 +225,7 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
                 <Label text={index() === 0 ? props.label : ""} />
                 <Meter used={w().used} runtime={a().runtime} width="w-12" />
                 <View class="w-10 shrink-0 items-end">
-                  <StatusText tone={w().used === null ? "muted" : w().used! >= 0.8 ? "warning" : "normal"} testID={w().used === null ? `quota-unknown:${a().account}:${w().window}` : undefined}>{quotaWindowRow(w(), windowName(w()), props.now).percent}</StatusText>
+                  <StatusText tone={w().used === null ? "muted" : w().used! >= 0.85 ? "warning" : "normal"} testID={w().used === null ? `quota-unknown:${a().account}:${w().window}` : undefined}>{quotaWindowRow(w(), windowName(w()), props.now).percent}</StatusText>
                 </View>
                 <StatusText tone="muted" class="min-w-0 flex-1">{quotaWindowRow(w(), windowName(w()), props.now).reset}</StatusText>
               </View>
@@ -244,64 +260,138 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
   );
 }
 
-function QuotaDetail(props: { store: Store; now: number; openTask: (id: string) => void; usage: () => void }) {
+function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<typeof statusReadings>; openTask: (id: string) => void; usage: () => void }) {
+  const highlight = glidingHighlight();
   const name = (id: string) => props.store.machineLabel(id);
+  const retry = () => props.store.connection() === "connected" ? () => void props.store.refreshQuota({ manual: true }) : undefined;
   return (
     <View testID="quota-details" class="gap-3 p-3">
-      <If when={props.store.status().accounts.length === 0}>
-        <Text class="text-xs text-description">暂无额度数据</Text>
-      </If>
-      <Scroll class="max-h-[440px]" contentClass="gap-4">
-        <Each of={quotaBlocks(props.store.status().accounts)} key={(block) => block.runtime}>
-          {(block) => (
-            <View testID={`quota-block:${block().runtime}`} class="gap-2.5">
+      <View class="flex-row items-center justify-between">
+        <Text class="text-sm font-medium text-title">已启用运行时用量</Text>
+        <StatusText tone="muted">剩余额度</StatusText>
+      </View>
+      <Scroll style={{ maxHeight: Math.min(440, windowSize().height - 160) }} contentClass="relative gap-4" onMouseLeave={highlight.hide}>
+        <View testID="quota-highlight" class={highlight.class()} style={highlight.style()} />
+        <Each of={props.usageData.rows} key={r => r.runtime}>{row => {
+          const accounts = () => props.usageData.accounts.filter(a => a.runtime === row().runtime);
+          const updated = () => Math.max(row().at, ...accounts().map(a => a.updatedAt ?? 0));
+          const hover = highlight.item();
+          return (
+            <View {...hover} testID={`quota-block:${row().runtime}`} class="gap-2.5">
               <View class="flex-row items-center gap-2">
-                <Text class="min-w-0 flex-1 truncate text-sm font-medium text-title">{runtimeByLabel(block().runtime)?.usage.title}</Text>
-                <StatusText tone="muted" class="shrink-0">{quotaUpdatedText(block().updatedAt, props.now)}</StatusText>
+                <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">{runtimeByLabel(row().runtime)?.usage.title ?? runtimeShort(row().runtime)}</Text>
+                <StatusText tone="muted">{quotaUpdatedText(updated() || null, props.now)}</StatusText>
               </View>
-              <Each of={block().accounts} key={(a) => a.account}>
-                {(a) => <AccountRows account={a()} label={quotaRowLabel(a(), name)} now={props.now} openTask={props.openTask}
-                  refresh={props.store.quotaRefresh()} onRetry={props.store.connection() === "connected" ? () => void props.store.refreshQuota({ manual: true }) : undefined} />}
+              <If when={row().machine}>
+                {machine => <View class="min-h-5 flex-row items-center gap-2">
+                  <Text class="min-w-0 flex-1 truncate text-xs text-body">{[name(machine()), row().description].filter(Boolean).join(" · ")}</Text>
+                  <If when={row().value !== "—"} else={<>
+                    <StatusText tone="muted">{statusBarQuotaFallback(props.store.quotaRefresh(), { now: props.now })}</StatusText>
+                    <If when={!props.store.quotaRefresh().loading && retry()}>
+                      <SmallButton testID={`quota-retry:${row().runtime}`} label="重试" variant="secondary" onPress={() => retry()?.()} />
+                    </If>
+                  </>}>
+                    <StatusText tone={lowRemaining(row()) ? "warning" : "normal"}>{row().value}</StatusText>
+                    <StatusText tone="muted">{row().period}</StatusText>
+                  </If>
+                </View>}
+              </If>
+              <Each of={accounts()} key={a => a.account}>
+                {a => <AccountRows account={a()} label={quotaRowLabel(a(), name)} now={props.now} openTask={props.openTask}
+                  refresh={props.store.quotaRefresh()} onRetry={retry()} />}
               </Each>
             </View>
-          )}
-        </Each>
+          );
+        }}</Each>
       </Scroll>
-      {/* Bosun's own share of the week ("本周 Bosun 用掉 31%") has no data source yet: only the way to the usage page. */}
-      <View class="flex-row justify-end border-t border-hairline pt-2.5">
-        <SmallButton testID="quota-usage" label="用量页" variant="secondary" onPress={props.usage} />
+      <View class="flex-row items-center justify-between gap-2 border-t border-hairline pt-2.5">
+        <Text class="min-w-0 flex-1 text-xs text-description">未启用或未登录的运行时已隐藏</Text>
+        <SmallButton testID="quota-usage" label="打开用量页 →" variant="secondary" onPress={props.usage} />
       </View>
     </View>
   );
 }
 
-// Desktop-Statusbar 3, 运行中 / 等你: one line per task, waiting first, running after a hairline; the whole row jumps.
+// Tool summaries, descriptions and even step titles can include input arguments.
+// Keep the background surface on the verified operation kind and aggregate progress.
+const operation: Record<ToolKind, string> = {
+  read: "正在读取文件", search: "正在搜索", list: "正在查看目录", shell: "正在运行命令",
+  edit: "正在编辑文件", web: "正在访问网页", mcp: "正在调用工具", agent: "正在委派任务",
+  todo: "正在更新任务清单", step: "正在执行操作", other: "正在使用工具",
+};
+
+function taskStep(store: Store, task: StatusTask) {
+  if (task.waitingFor) return `等你${waitingText[task.waitingFor]}`;
+  if (!task.itemId && task.threadId === store.loadedId() && task.threadId === store.selectedId()) {
+    const last = store.items().at(-1);
+    if (last?.kind === "assistant" && last.streaming) return "正在回复";
+    if (last?.kind === "tools" || last?.kind === "worklog") {
+      const calls = last.kind === "tools" ? last.calls : last.calls ?? (last.call ? [last.call] : []);
+      const call = calls.find(item => !item.thought && item.status === "running");
+      if (call) return operation[call.kind ?? "other"];
+    }
+    const run = store.runProgress();
+    const progress = run && (backgroundText(run.background) || subagentText(run.subagents));
+    if (progress) return progress;
+  }
+  if (task.parentThreadId && task.subtaskItemId) {
+    const parent = store.threads().find(t => t.id === task.parentThreadId);
+    const child = parent?.subtasks.find(item => item.id === task.subtaskItemId);
+    if (child) return `${runtimeShort(task.runtime)} · ${subtaskStateText(child)}`;
+  }
+  return `${runtimeShort(task.runtime)} 运行中`;
+}
+
 function TaskList(props: { store: Store; now: number; open: (task: StatusTask) => void }) {
+  const highlight = glidingHighlight();
   const snapshot = props.store.status;
-  const Row = (p: { task: StatusTask }) => (
-    <View
-      role="button"
-      testID={`status-task:${p.task.itemId ?? p.task.threadId}`}
-      onPress={() => props.open(p.task)}
-      class="min-h-8 flex-row items-center gap-2 rounded-lg px-2 py-1 active:bg-fill"
-    >
-      <View class="shrink-0"><Dot color={seriesColor(p.task.runtime)} size={7} /></View>
-      <Text ref={measured(`desk:task-title:${p.task.itemId ?? p.task.threadId}`)} class="min-w-0 flex-1 truncate text-xs text-title">{p.task.title}</Text>
-      <View ref={measured(`desk:task-meta:${p.task.itemId ?? p.task.threadId}`)} class="min-w-0 max-w-[44%] shrink">
-        <StatusText tone="muted" class="truncate">
-          {p.task.waitingFor
-            ? `${waitingText[p.task.waitingFor]} · ${ageText(p.task.since, props.now)}`
-            : `${props.store.machineLabel(p.task.machineId)} ${ageText(p.task.since, props.now)}`}
-        </StatusText>
+  const pulse = createAnimatedValue(1);
+  const pulsing = computed(() => snapshot().waiting.length > 0 && !reduceMotion() && lifecycle() === "active");
+  effect(() => {
+    if (!pulsing()) return;
+    void pulse.keyframes([1, 0.52, 1], { duration: 1400, iterations: "infinite", easing: EASE.inOut });
+    return () => pulse.set(1);
+  });
+  const Row = (p: { task: StatusTask }) => {
+    const hover = highlight.item();
+    const id = p.task.itemId ?? p.task.threadId;
+    const step = computed(() => taskStep(props.store, p.task));
+    const opacity = createAnimatedValue(1);
+    let previous = step();
+    effect(() => {
+      const text = step();
+      if (text === previous) return;
+      previous = text;
+      opacity.set(0);
+      void animateTo(opacity, 1, MOTION.quick);
+    });
+    return (
+      <View {...hover} role="button" ref={measured(`desk:task-row:${id}`)} testID={`status-task:${id}`}
+        onPress={() => props.open(p.task)}
+        class="min-h-12 flex-row items-center gap-2 rounded-lg px-2 py-1.5 active:bg-fill">
+        <View class="w-2 shrink-0 items-center" style={{ opacity: p.task.waitingFor ? pulse : 1 }}>
+          <Dot color={p.task.waitingFor ? "bg-warning" : seriesColor(p.task.runtime)} size={6} />
+        </View>
+        <View class="min-w-0 flex-1">
+          <View class="h-5 flex-row items-center gap-2">
+            <Text ref={measured(`desk:task-title:${id}`)} class="min-w-0 flex-1 truncate text-xs font-medium text-title">{p.task.title}</Text>
+            <View ref={measured(`desk:task-meta:${id}`)} class="max-w-[44%] min-w-0 shrink flex-row items-center gap-1">
+              <StatusText tone="muted" class="min-w-0 shrink truncate">{props.store.machineLabel(p.task.machineId)}</StatusText>
+              <StatusText tone="muted">{ageText(p.task.since, props.now)}</StatusText>
+            </View>
+          </View>
+          <Text testID={`status-step:${id}`} style={{ opacity }} class="h-4 truncate text-[11px] leading-4 text-description">{step()}</Text>
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
   return (
     <View ref={measured("desk:status-tasks")} testID="status-tasks" class="p-1.5">
       <If when={snapshot().waiting.length + snapshot().running.length === 0}>
         <Text class="px-2 py-2 text-xs text-description">没有运行中或等你处理的任务</Text>
       </If>
-      <Scroll class="max-h-[360px]">
+      <Scroll class="max-h-[360px]" contentClass="relative" onMouseLeave={highlight.hide}>
+        <View testID="status-task-highlight" class={highlight.class()} style={highlight.style()} />
         <Each of={snapshot().waiting} key={(task) => task.itemId ?? task.threadId}>{(task) => <Row task={task()} />}</Each>
         <If when={snapshot().waiting.length > 0 && snapshot().running.length > 0}><View class="mx-2 my-1 h-px bg-hairline" /></If>
         <Each of={snapshot().running} key={(task) => task.itemId ?? task.threadId}>{(task) => <Row task={task()} />}</Each>
@@ -312,15 +402,19 @@ function TaskList(props: { store: Store; now: number; open: (task: StatusTask) =
 
 // Desktop-Statusbar 3, 机器与连接: each machine with what it is running, the relay, the keep-awake switch.
 function ConnectionDetail(props: { store: Store; now: number; awake: boolean; awakeStatus?: string; relayHost?: string; setAwake: (value: boolean) => void }) {
+  const highlight = glidingHighlight();
+  const translate = switchPosition(() => props.awake, 12);
   const connected = () => props.store.connection() === "connected";
   return (
     <View testID="connection-details" class="gap-1 p-3">
-      <Scroll class="max-h-[260px]" contentClass="gap-1">
+      <Scroll class="max-h-[260px]" contentClass="relative gap-1" onMouseLeave={highlight.hide}>
+        <View testID="connection-highlight" class={highlight.class()} style={highlight.style()} />
         <Each of={props.store.machines()} key={(m) => m.id}>
           {(m) => {
             const running = () => runningOn(props.store.status().running, m().id);
+            const hover = highlight.item();
             return (
-              <View testID={`connection-machine:${m().id}`} class="min-h-7 flex-row items-start gap-2 py-0.5">
+              <View {...hover} testID={`connection-machine:${m().id}`} class="min-h-7 flex-row items-start gap-2 py-0.5">
                 <View class="mt-1.5 shrink-0"><Dot color={m().online ? "bg-success" : "bg-fill-strong"} /></View>
                 <Text class="min-w-0 flex-1 text-xs leading-4 text-body">{m().name}</Text>
                 <StatusText tone={m().online && running() > 0 ? "normal" : "muted"} class="shrink-0">
@@ -350,7 +444,8 @@ function ConnectionDetail(props: { store: Store; now: number; awake: boolean; aw
           onChange={({ checked }) => props.setAwake(checked)}
           class="mt-1 min-h-8 flex-row-reverse items-center gap-2 border-t border-hairline pt-1.5"
           trackClass="h-4 w-7 shrink-0 justify-center rounded-full bg-fill-strong p-0.5 checked:bg-primary"
-          thumbClass="h-3 w-3 rounded-full bg-surface checked:translate-x-3"
+          thumbClass="h-3 w-3 origin-left rounded-full bg-subtitle checked:bg-primary-foreground checked:origin-right transition-transform duration-100 motion-reduce:transition-none motion-reduce:active:scale-x-100 active:scale-x-[1.1111]"
+          thumbStyle={{ translate }}
         >
           <View class="min-w-0 flex-1 gap-0.5">
             <Text class="text-xs text-body">这台机器有任务时不休眠</Text>
@@ -365,7 +460,12 @@ function ConnectionDetail(props: { store: Store; now: number; awake: boolean; aw
 export function StatusBar(props: { store: Store; width: number; relayHost?: string; localDeviceId?: string }) {
   const s = props.store;
   const panel = signal<"quota" | "tasks" | "connection" | null>(null);
+  // A route change owns the new page immediately. Don't leave a retiring
+  // popover over its controls. Ordinary dismissal keeps the native exit.
+  const navigating = signal(false);
+  const navigate = () => { navigating.set(true); panel.set(null); };
   const togglePanel = (name: "quota" | "tasks" | "connection", open: boolean) => {
+    if (open) navigating.set(false);
     if (open || panel() === name) panel.set(open ? name : null);
   };
   const awake = signal(true);
@@ -404,43 +504,37 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   });
   const density = () => statusDensity(props.width);
   const status = s.status;
-  const recentUsage = () => {
-    type Entry = { runtime: Runtime; at: number; account?: StatusAccount; text?: string };
-    const entries = new Map<Runtime, Entry>();
-    const remember = (row: Entry) => {
-      if ((entries.get(row.runtime)?.at ?? -1) < row.at) entries.set(row.runtime, row);
-    };
-    for (const account of runtimeAccounts(status().accounts)) {
-      if (account.windows.length || account.limited || account.spentToday) remember({runtime: account.runtime, at: account.updatedAt ?? 0, account});
-    }
-    for (const machine of s.machines()) for (const rt of machine.runtimes ?? []) {
-      const runtime = runtimeNames[rt.id];
-      const history = machine.usage?.extended?.days ?? machine.usage?.history?.days ?? [];
-      const days = history.filter(row => row.runtime === rt.id);
-      const lastDay = days.reduce((day, row) => row.day > day ? row.day : day, "");
-      if (lastDay) {
-        const tokens = days.filter(row => row.day === lastDay).reduce((sum, row) => sum + row.input + row.output, 0);
-        remember({runtime, at: Date.parse(lastDay), text: tokens.toLocaleString() + " tokens"});
-      }
-      const latest = rt.turnUsage?.[0];
-      if (latest) remember({runtime, at: latest.at, text: (latest.input + latest.output).toLocaleString() + " tokens"});
-      if (rt.contextUsage) remember({runtime, at: rt.contextUsage.at, text: "上下文 " + Math.round(100 * rt.contextUsage.used / rt.contextUsage.size) + "%"});
-      const native = rt.nativeUsage?.[0];
-      if (native) remember({runtime, at: native.at, text: native.label + " " + native.value + native.unit});
-      for (const source of machine.machineSettings?.usageSources ?? []) {
-        if (!source.at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
-        const {used, limit, tokens, balance} = source.values;
-        const text = used !== undefined && limit !== undefined ? used + "/" + limit :
-          tokens !== undefined ? tokens + " tokens" : balance !== undefined ? "余额 " + balance : used !== undefined ? "已用 " + used : undefined;
-        if (text) remember({runtime, at: source.at, text});
-      }
-    }
-    return [...entries.values()].filter(row => !runtimeByLabel(row.runtime)?.usage.hiddenWhenNarrow ||
-      density() === "full" || density() === "short").sort((a, b) => b.at - a.at).slice(0, 3);
+  const usage = computed(() => statusReadings(s.machines(), status().accounts, now()));
+  // Measure the unshrinkable controls, including wide host/offline labels and
+  // the reconnecting chip. A hidden reading keeps its last intrinsic width
+  // until its label changes, so folding it cannot start a layout feedback loop.
+  const activityWidth = signal(0);
+  const connectionWidth = signal(0);
+  const moreWidth = signal(0);
+  const measuredRows = signal(new Map<Runtime, { label: string; width: number }>());
+  const readingLabel = (row: StatusReading) => JSON.stringify([
+    row.value, row.limited, row.remaining != null, props.width >= 360, props.width >= 440 && row.period,
+  ]);
+  const onReadingWidth = (row: StatusReading, width: number) => {
+    const label = readingLabel(row);
+    measuredRows.update(rows => {
+      const saved = rows.get(row.runtime);
+      return saved?.label === label && saved.width === width ? rows : new Map(rows).set(row.runtime, { label, width });
+    });
   };
+  const slots = computed(() => statusSlots(props.width, {
+    system: activityWidth() + 1 + 2 * 6 + connectionWidth(),
+    more: moreWidth(),
+    readings: usage().rows.map(row => {
+      const saved = measuredRows().get(row.runtime);
+      return saved?.label === readingLabel(row) ? saved.width : 0;
+    }),
+  }));
+  const more = () => usage().rows.length - slots();
+  const wide = () => props.width >= 1280;
   const online = () => s.machines().filter((machine) => machine.online).length;
   const openTask = (task: StatusTask) => {
-    panel.set(null);
+    navigate();
     s.openThreadTab(task.threadId, task.itemId);
   };
   const jump = (task: StatusTask) => {
@@ -459,6 +553,13 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   const offline = () => offlineNote(s.machines(), now());
   const chip = () => relayChip[s.connection()];
   const relay = () => s.connection() === "connected";
+  const layout = computed(() => JSON.stringify([props.width, s.connection(), slots(), usage().rows.map(row => row.runtime)]));
+  const tip = statusTips(() => panel() !== null, layout);
+  const moreTip = tip("more", () => usage().rows.slice(slots()).map(row => `${runtimeShort(row.runtime)} · ${row.value} ${row.period}`).join("\n"));
+  const runningTip = tip("running", () => `运行中 ${status().running.length} · 查看运行与等待列表`);
+  const waitingTip = tip("waiting", () => oldest() ? `等你处理 ${status().waiting.length} · ${oldest()!.title}` : "没有等你处理的任务");
+  const machineTip = tip("machines", () => [unknown() ? `机器 ${counts()} 台，在线状态未知` : `机器在线 ${counts()}`, offline()].filter(Boolean).join("\n"));
+  const relayTip = tip("relay", () => [statusLabel[s.connection()], props.relayHost].filter(Boolean).join("\n"));
   const relayIcon = () => {
     const state = s.connection();
     if (state === "connected") return "lock";
@@ -467,36 +568,40 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   };
 
   return (
-    <View ref={measured("desk:statusbar")} testID="statusbar" class="h-[30px] shrink-0 flex-row items-center justify-between gap-2 border-t border-hairline bg-background px-2.5">
-      {/* Only accounts the source reported: with none there is no bar and no empty popup. */}
-      <If when={recentUsage().length > 0}>
+    <View ref={measured("desk:statusbar")} testID="statusbar" class="h-8 shrink-0 flex-row overflow-hidden items-center justify-between gap-1.5 border-t border-hairline bg-background px-2.5">
+      <If when={usage().rows.length > 0}>
         <StatusPopup
-          open={panel() === "quota"}
+          open={panel() === "quota"} navigating={navigating()}
           setOpen={(open) => togglePanel("quota", open)}
           align="start"
           wide
           trigger={
-            <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
-              <Each of={recentUsage()} key={row => row.runtime}>{row =>
-                <If when={row().account} else={<StatusText testID={`quota:${row().runtime}`}>{`${runtimeShort(row().runtime)} · ${row().text ?? ""}`}</StatusText>}>
-                  {account => <QuotaLine account={account()} width={props.width} now={now()} refresh={s.quotaRefresh()} />}
-                </If>
-              }</Each>
+            <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
+              <Each of={usage().rows.slice(0, slots())} key={row => row.runtime}>{(row, index) => <>
+                <If when={index() > 0}><View class="h-[11px] w-px shrink-0 bg-hairline" /></If>
+                <QuotaLine reading={row()} width={props.width} onWidth={onReadingWidth} tip={tip} accounts={usage().accounts} store={s} now={now()} />
+              </>}</Each>
+              <If when={more() > 0}>
+                <View {...moreTip} ref={measured("desk:status-quota-more")} testID="status-quota-more" onLayout={({ bounds }) => moreWidth.set(bounds.size.width)}
+                  class="h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5">
+                  <StatusText>{`+${more()}`}</StatusText>
+                </View>
+              </If>
             </View>
           }
         >
-          <QuotaDetail store={s} now={now()} openTask={(id) => { panel.set(null); s.openThreadTab(id) }}
-            usage={() => { panel.set(null); s.showUsageLimits() }} />
+          <QuotaDetail store={s} usageData={usage()} now={now()} openTask={(id) => { navigate(); s.openThreadTab(id) }}
+            usage={() => { navigate(); s.showUsageLimits() }} />
         </StatusPopup>
       </If>
       <View class="min-w-0 flex-1" />
-      <View class="shrink-0 flex-row items-center gap-1">
+      <View ref={measured("desk:status-activity")} onLayout={({ bounds }) => activityWidth.set(bounds.size.width)} class="shrink-0 flex-row items-center gap-1">
         <StatusPopup
-          open={panel() === "tasks"}
+          open={panel() === "tasks"} navigating={navigating()}
           setOpen={(open) => togglePanel("tasks", open)}
           align="end"
           trigger={
-            <View role="button" testID="status-running" accessibilityLabel={`运行中 ${status().running.length}，查看运行与等待列表`}
+            <View {...runningTip} role="button" testID="status-running" accessibilityLabel={`运行中 ${status().running.length}，查看运行与等待列表`}
               class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 active:bg-fill">
               <View class="shrink-0"><Icon name="spinner" size={12} color={ink.description} /></View>
               <StatusText>{`${status().running.length}${density() === "numbers" ? "" : " 运行中"}`}</StatusText>
@@ -505,7 +610,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
         >
           <TaskList store={s} now={now()} open={openTask} />
         </StatusPopup>
-        <View
+        <View {...waitingTip}
           role="button"
           testID="status-waiting"
           accessibilityLabel={`等你处理 ${status().waiting.length}，跳到最早一项`}
@@ -516,27 +621,28 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
           <StatusText tone={oldest() ? "warning" : "muted"}>{`${status().waiting.length}${density() === "numbers" ? "" : " 等你"}`}</StatusText>
         </View>
       </View>
-      <View class="h-3 w-px shrink-0 bg-hairline" />
+      <View class="h-[11px] w-px shrink-0 bg-hairline" />
       <StatusPopup
         open={panel() === "connection"}
         setOpen={(open) => togglePanel("connection", open)}
         align="end"
         trigger={
           <View ref={measured("desk:status-connection")} role="button" testID="status-connection" accessibilityLabel={`${unknown() ? `机器 ${counts()} 台，在线状态未知` : `机器在线 ${counts()}`}，${statusLabel[s.connection()]}${props.relayHost ? `，中继 ${props.relayHost}` : ""}`}
+            onLayout={({ bounds }) => connectionWidth.set(bounds.size.width)}
             class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
-            <View testID="status-machines" class="flex-row items-center gap-1">
+            <View {...machineTip} testID="status-machines" class="shrink-0 flex-row items-center gap-1">
               <View class="shrink-0"><Icon name="monitor" size={13} color={unknown() || online() === s.machines().length ? ink.description : ink.warningFg} /></View>
               <StatusText tone={unknown() || online() === s.machines().length ? "normal" : "warning"} class="shrink-0">{`${counts()}${density() === "numbers" ? "" : " 台"}`}</StatusText>
               {/* Desktop-Statusbar 2, 连接问题: which machine is away and for how long. */}
-              <If when={offline() && (density() === "full" || density() === "short")}>
+              <If when={offline() && wide()}>
                 <StatusText tone="warning" class="shrink-0">·</StatusText>
-                <View class="max-w-[160px] overflow-hidden">
+                <View class="max-w-[140px] shrink-0 overflow-hidden">
                   <StatusText testID="status-offline" tone="warning" class="truncate">{offline()!}</StatusText>
                 </View>
               </If>
             </View>
             <If when={chip()} else={
-              <View ref={measured("desk:status-relay")} testID="status-relay" class="shrink-0 flex-row items-center gap-1">
+              <View {...relayTip} ref={measured("desk:status-relay")} testID="status-relay" class="shrink-0 flex-row items-center gap-1">
                 <View class="shrink-0"><Icon name={relayIcon()} size={12} color={relay() ? ink.description : ink.warningFg} /></View>
                 <If when={relay()}><Dot color="bg-success" size={5} /></If>
                 <If when={!relay() && density() !== "numbers"}>
@@ -545,14 +651,16 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
               </View>
             }>
               {(text) => (
-                <View ref={measured("desk:status-relay")} testID="status-relay" class="h-5 shrink-0 flex-row items-center gap-1 rounded-md bg-danger-bg px-1.5">
+                <View {...relayTip} ref={measured("desk:status-relay")} testID="status-relay" class="h-5 shrink-0 flex-row items-center gap-1 rounded-md bg-danger-bg px-1.5">
                   <View class="shrink-0"><Icon name={relayIcon()} size={12} color={ink.danger} /></View>
                   <If when={density() !== "numbers"}><StatusText tone="danger">{text()}</StatusText></If>
                 </View>
               )}
             </If>
-            <If when={props.relayHost && density() === "full"}>
-              <Text testID="status-relay-host" class="max-w-[200px] truncate text-[11px] text-description">{props.relayHost}</Text>
+            <If when={props.relayHost && wide()}>
+              <View class="max-w-[172px] shrink-0 overflow-hidden">
+                <Text testID="status-relay-host" class="truncate text-[11px] tabular-nums text-description">{props.relayHost}</Text>
+              </View>
             </If>
           </View>
         }

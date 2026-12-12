@@ -1,8 +1,7 @@
 // "How to sign in" for one runtime on one machine: the runtime's own command as text with a copy button, and where §5.12
 // allows a terminal there, a shortcut that opens one. There is no input of any kind and Bosun types nothing: the person
 // signs in with the runtime's own tool.
-import { cleanup, Clipboard, platform, Scroll, signal, Text, token, View, windowSize } from "nsh";
-import { Dialog } from "nsh/base";
+import { cleanup, platform, signal, Text, View } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import { threadReadOnly } from "../data/child-approvals";
 import { runtimeNames } from "../data/runtime-labels";
@@ -10,9 +9,8 @@ import { signInCommands, type SignInCommand } from "../data/sign-in-commands";
 import { signInTerminalTarget, type SignInTerminalTarget } from "../data/terminal";
 import type { Machine, ThreadId } from "../data/types";
 import type { Store } from "../store";
-import { closeGuard } from "./closeGuard";
-import { guardedDialog } from "./closePolicy";
-import { Button, Icon } from "./kit";
+import { Modal } from "./settings/AccountPage";
+import { Button, CopyButton } from "./kit";
 
 export type SignInSubject = { machine: string; runtime: RuntimeSummary["id"] };
 
@@ -32,29 +30,14 @@ export function SignInButton(props: { machine: Machine; runtime: RuntimeSummary[
 }
 
 function CommandRow(props: { entry: SignInCommand; touch?: boolean }) {
-  const copied = signal<"copied" | "failed" | undefined>(undefined);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
-  const show = (state: "copied" | "failed") => {
-    copied.set(state);
-    clearTimeout(timer);
-    timer = setTimeout(() => copied.set(undefined), 1500);
-  };
   return <View class="gap-1">
     <If when={props.entry.note}><Text class="text-description" classList={{ "text-xs": !props.touch, "text-[13px]": props.touch }}>{props.entry.note}</Text></If>
     <View class="flex-row items-center gap-2 rounded-xl border border-hairline bg-fill-weak py-1.5 pl-3 pr-1.5">
       <View selectable class="min-w-0 flex-1">
         <Text testID={`sign-in-command:${props.entry.command}`} class="font-mono text-body" classList={{ "text-sm": !props.touch, "text-[15px]": props.touch }}>{props.entry.command}</Text>
       </View>
-      <View role="button" testID={`sign-in-copy:${props.entry.command}`} accessibilityLabel={`复制 ${props.entry.command}`}
-        onPress={() => void Clipboard.writeText(props.entry.command).then(() => show("copied"), () => show("failed"))}
-        class="shrink-0 items-center justify-center rounded-lg px-2.5 hover:bg-fill active:bg-fill-strong"
-        classList={{ "h-7": !props.touch, "h-11": props.touch }}
-        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}>
-        <Text class="font-medium text-title" classList={{ "text-xs": !props.touch, "text-[13px]": props.touch }}>
-          {copied() === "copied" ? "已复制" : copied() === "failed" ? "复制失败" : "复制"}
-        </Text>
-      </View>
+      <CopyButton inline touch={props.touch} text={props.entry.command}
+        testID={`sign-in-copy:${props.entry.command}`} accessibilityLabel={`复制 ${props.entry.command}`} />
     </View>
   </View>;
 }
@@ -100,23 +83,6 @@ export function SignInTerminal(props: { store: Store; machine: Machine; leave: (
   return <If when={target()}>{value => <TerminalShortcut target={value()} machineName={props.machine.name} open={open} />}</If>;
 }
 
-function SheetBody(props: { store: Store; machine: Machine; runtime: RuntimeSummary["id"]; close: () => void; leave: () => void }) {
-  const guard = closeGuard({ close: props.close });
-  return <View testID="sign-in-sheet" class="gap-4 rounded-2xl border border-hairline bg-popover p-4 shadow-lg">
-    <View class="flex-row items-center justify-between gap-3">
-      <Text role="header" class="min-w-0 flex-1 truncate text-base font-medium text-title">{`登录 ${runtimeNames[props.runtime]}`}</Text>
-      <View role="button" testID="sign-in-close" accessibilityLabel="关闭" onPress={() => guard.request("button")}
-        class="h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-fill active:bg-fill-strong">
-        <Icon name="x" size={14} color={token("description")} />
-      </View>
-    </View>
-    <Scroll style={{ maxHeight: Math.max(200, windowSize().height - 220) }} contentClass="gap-4">
-      <SignInSteps machineName={props.machine.name} runtime={props.runtime} />
-      <SignInTerminal machine={props.machine} store={props.store} leave={() => { props.close(); props.leave(); }} />
-    </Scroll>
-  </View>;
-}
-
 /** Mounted once by the desktop settings page. `leave` closes settings, so that an opened terminal is on screen. */
 export function SignInDialog(props: { store: Store; leave: () => void }) {
   // The sheet belongs to this visit to settings.
@@ -124,10 +90,9 @@ export function SignInDialog(props: { store: Store; leave: () => void }) {
   const machine = () => props.store.machines().find(entry => entry.id === asked()?.machine);
   const close = () => asked.set(null);
   return <If when={asked() && machine() ? asked() : undefined}>{subject =>
-    <Dialog open accessibilityLabel={`登录 ${runtimeNames[subject().runtime]}`} {...guardedDialog}
-      onOpenChange={({ open }) => { if (!open) close(); }} backdropClass="bg-overlay"
-      style={{ width: Math.min(480, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 480) / 2), marginTop: Math.max(24, (windowSize().height - 480) / 2) }}>
-      <SheetBody store={props.store} machine={machine()!} runtime={subject().runtime} close={close} leave={props.leave} />
-    </Dialog>}
+    <Modal id="sign-in-sheet" title={`登录 ${runtimeNames[subject().runtime]}`} close={close} closeID="sign-in-close" width={480}
+      footer={<SignInTerminal machine={machine()!} store={props.store} leave={() => { close(); props.leave(); }} />}>
+      <SignInSteps machineName={machine()!.name} runtime={subject().runtime} />
+    </Modal>}
   </If>;
 }

@@ -2,14 +2,15 @@
 // cannot see the page's locals). It composes the desktop's pieces: the project picker's choice, `runtimeCatalogs` /
 // `validChoice` for what the machine can run, `newThreadPreference` for what is remembered, and `store.startProjectThread`
 // for the first message, so the iPhone and the desktop start a thread the same way.
-import { effect, signal, untracked } from "nsh";
+import { cleanup, effect, signal, untracked } from "nsh";
 import type { NewThread } from "../../commands/types";
+import { createComposerPaste } from "../../data/composer-paste";
 import type { NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
 import { DEFAULT_RUNTIME } from "../../data/runtime-registry";
-import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, withProfileOffers, type ModelChoice } from "../../models";
+import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, type ModelChoice } from "../../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { imeComposing } from "../ime";
@@ -17,6 +18,7 @@ import { newThreadPicker } from "../../threadPicker";
 import { threadTarget } from "../../projects/picker";
 import { advertisesScratch, SCRATCH_LABEL } from "../../projects/scratch";
 import { createWorkspaceChoice } from "../newThreadWorkspace";
+import { newThreadDestination, newThreadUploadKey } from "../newThreadUpload";
 import type { Store } from "../../store";
 import { createNewThreadState } from "../NewThread";
 import type { MobileEnv } from "./env";
@@ -41,9 +43,7 @@ export function createNewThreadSession(env: MobileEnv) {
   /** 临时对话 on a machine that still advertises scratch threads. */
   const scratchPlaced = () => workspace.scratch() && advertisesScratch(machine());
   const runtimes = () => chosen()?.runtimes ?? (scratchPlaced() && machine() ? installedRuntimes(machine()!) : []);
-  // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
-  const catalogs = () => withProfileOffers(runtimeCatalogs(machine(), runtimes(), s.discoveryPending()), machine())
-    .map((c) => ({ ...c, disabled: c.disabled || !runtimes().includes(c.runtime) }));
+  const catalogs = () => runtimeCatalogs(machine(), runtimes(), s.discoveryPending());
   const remembered = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   const remember = (machineId: string, next: ModelChoice, explicitEffort?: boolean) => {
     const preference = newThreadPreference(next, remembered(machineId), explicitEffort);
@@ -67,12 +67,19 @@ export function createNewThreadSession(env: MobileEnv) {
   const mode = () => chosenMode(caps(), requestedMode());
   const modeLabel = () => mode() ? MODE_LABEL[mode()!] : "需审批";
 
-  const waitingUploadSend = signal<{ text: string; onStarted?: (id: string) => void } | null>(null);
+  const destination = () => newThreadDestination(picker?.choice() ?? null, workspace);
+  let clipboard: ReturnType<typeof createComposerPaste> | undefined;
+  const uploadKey = () => newThreadUploadKey({
+    machine: machine(), destination: destination(), selected: selection(), mode: mode(),
+    attachments: s.newThreadAttachments(),
+  });
+  const waitingUploadSend = signal<{ text: string; key: string; onStarted?: (id: string) => void } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   /** Where the thread goes can be sent: a project, or 临时对话 on a machine that advertises it. */
   const placed = () => !!chosen() || scratchPlaced();
-  const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine() && placed() && !!selection() && hasPayload() && !uploadsBlocked() && workspace.complete();
+  const ready = () => !clipboard?.pending() && s.canStartThread() && s.connection() === "connected"
+    && !!machine() && placed() && !!selection() && hasPayload() && !uploadsBlocked() && workspace.complete();
 
   /** The DSH consent shown before a creation is signed with the profile, and what it was opened for: a change closes it. */
   const consent = signal<{ key: string; profile: ProfileId; sheet: ProfileConsentSheet } | null>(null);
@@ -128,10 +135,8 @@ export function createNewThreadSession(env: MobileEnv) {
 
   const settleWaitingUpload = (): { id: string; done: Promise<void> } | null => {
     const held = waitingUploadSend();
-    const currentDraft = state.draft().trim();
-    const currentAttachments = s.newThreadAttachments();
     if (!held) return null;
-    if (s.failedNewThreadUploads() > 0 || currentAttachments.length === 0 || currentDraft !== held.text) {
+    if (clipboard?.pending() || uploadsBlocked() || state.draft().trim() !== held.text || held.key !== uploadKey()) {
       waitingUploadSend.set(null);
       return null;
     }
@@ -144,21 +149,25 @@ export function createNewThreadSession(env: MobileEnv) {
     return null;
   };
 
-  effect(() => {
-    void state.draft();
-    void s.newThreadAttachments();
-    void s.failedNewThreadUploads();
-    void s.newThreadUploadsOpen();
-    void ready();
-    settleWaitingUpload();
-  });
+  // The window keeps its draft across navigation. A pending clipboard read
+  // and the callback that replaces the page belong only to this visit.
+  const bindPage = () => {
+    if (clipboard) return;
+    clipboard = createComposerPaste(s, { draft: state.draft, machine: () => machine()?.id, identity: destination });
+    effect(() => { settleWaitingUpload(); });
+    cleanup(() => {
+      waitingUploadSend.set(null);
+      clipboard = undefined;
+    });
+  };
+  bindPage();
 
   /** Starts the thread and returns the id the thread page opens on, or null when nothing can be sent (or while waiting on uploads).
    * The store opens the thread before its first await and shows the message as pending there; delivery, queueing and failure belong to that page. */
   const submit = (onStarted?: (id: string) => void): { id: string; done: Promise<void> } | null => {
     if (!ready()) return null;
     if (s.newThreadUploadsOpen()) {
-      waitingUploadSend.set({ text: state.draft().trim(), onStarted });
+      waitingUploadSend.set({ text: state.draft().trim(), key: uploadKey(), onStarted });
       return null;
     }
     return dispatchNow();
@@ -175,7 +184,7 @@ export function createNewThreadSession(env: MobileEnv) {
   return { state, chosen, pickedProject, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode,
     workspace, workspaceChoice: (): NewThreadWorkspaceChoice | null => workspace.current(),
     setWorkspace: (next: NewThreadWorkspaceChoice) => workspace.set(next), placed, ready, waitingUploadSend, settleWaitingUpload, submit,
-    consent, confirmConsent };
+    bindPage, get paste() { return clipboard?.paste; }, consent, confirmConsent };
 }
 export type NewThreadSession = ReturnType<typeof createNewThreadSession>;
 
@@ -186,6 +195,6 @@ export function newThreadSession(env: MobileEnv): NewThreadSession {
   if (!session) {
     session = createNewThreadSession(env);
     sessions.set(env.store, session);
-  }
+  } else session.bindPage();
   return session;
 }

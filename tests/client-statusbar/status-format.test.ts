@@ -3,10 +3,12 @@
 // (bunfig.toml), so this file lives here, where CI collects it.
 import { describe, expect, test } from "bun:test";
 import { USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
+import type { UsageSourceReport } from "@bosun/protocol";
 import {
-  ageText, compactSpan, offlineFor, offlineNote, projectQuotaStatus, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, resetIn,
-  runningOn, staleObservation, statusDensity, type StatusAccount, type StatusTask,
+  ageText, compactSpan, lowRemaining, offlineFor, offlineNote, projectQuotaStatus, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, resetIn,
+  runningOn, runtimeRemaining, staleObservation, statusDensity, statusReadings, statusSlots, type StatusAccount, type StatusTask,
 } from "../../apps/client/src/data/status";
+import type { Machine } from "../../apps/client/src/data/types";
 import type { MachineQuota } from "../../apps/client/src/data/usage-quota";
 
 const MIN = 60_000;
@@ -201,13 +203,136 @@ describe("stale readings (#553)", () => {
   });
 });
 
-test("statusDensity follows the main area's width: the worst-case full bar needs about 1090pt, so full starts at 1120pt", () => {
-  expect(statusDensity(1160)).toBe("full");
-  expect(statusDensity(1120)).toBe("full");
-  expect(statusDensity(1119)).toBe("short");
-  expect(statusDensity(960)).toBe("short");
-  expect(statusDensity(959)).toBe("no-dsh");
-  expect(statusDensity(780)).toBe("no-dsh");
-  expect(statusDensity(779)).toBe("numbers");
-  expect(statusDensity(680)).toBe("numbers"); // a 960pt window with the sidebar open
+test("density and runtime count use the width of the main panel", () => {
+  for (const [width, density, count] of [[960, "full", 3], [959, "medium", 2], [720, "medium", 2], [719, "numbers", 1]] as const) {
+    expect(statusDensity(width)).toBe(density);
+    expect(statusSlots(width)).toBe(count);
+  }
+});
+
+test("turn counters use only the latest explicit UTC daily total, never a capped thread breakdown or cached tokens", () => {
+  const now = Date.UTC(2026, 11, 10, 12);
+  const latest = { day: "2026-12-10", at: now, cached: 10 };
+  // ReportedUsage.turns orders by at DESC, thread DESC. The most recent thread ties the daily total.
+  const turns = [
+    { ...latest, thread: "b", input: 32, output: 4 },
+    { ...latest, thread: "", input: 200, output: 25, cached: 50 },
+    { ...latest, thread: "a", at: now - MIN, input: 60, output: 8 },
+    { ...latest, thread: "", day: "2026-12-09", at: now - DAY, input: 400, output: 40 },
+  ];
+  const read = (turnUsage: typeof turns) => statusReadings([{
+    id: "mac", online: true, name: "Mac", lastSeen: "", runtimes: [
+      { id: "dsh", profiles: ["dsh_native_default"], login: "logged_in", version: null, accountCount: 1, limits: [], turnUsage },
+    ],
+  }], [], now).rows[0]!;
+  for (const order of [turns, [...turns].reverse()]) {
+    expect(read(order)).toMatchObject({ runtime: "DSH", at: now, value: "225", period: "12-10", description: "输入与输出" });
+  }
+  expect(read(turns.filter(row => row.thread))).toMatchObject({ value: "—", period: "" });
+});
+
+describe("status bar HTTP readings", () => {
+  const now = Date.UTC(2026, 11, 10, 12);
+  const source: UsageSourceReport = {
+    runtime: "codex", id: "relay", host: "relay.example", at: now, values: { used: 99, limit: 100 },
+  };
+  const quota = account("Codex", "active", { updatedAt: now - MIN,
+    windows: [{ window: "weekly", lengthMin: 10080, used: 0.25, resetAt: now + HOUR }] });
+  const read = (usageSources: UsageSourceReport[], accounts: StatusAccount[] = []) => statusReadings([{
+    id: "mac", online: true, name: "Mac", lastSeen: "",
+    runtimes: [{ id: "codex", version: null, accountCount: 1, limits: [], login: "logged_in" }],
+    machineSettings: { daemonVersion: "1", labelRevision: 1, registeredProjects: 0, usageSources },
+  }], accounts, now).rows[0]!;
+
+  test("a failed refresh, stale observation or elapsed reset cannot warn or displace a healthy reading", () => {
+    for (const stale of [
+      { ...source, error: "HTTP 503" },
+      { ...source, at: now - USAGE_STALE_MS - 1, values: { ...source.values, reset: now + HOUR } },
+      { ...source, at: now + USAGE_CLOCK_SKEW_MS + 1 },
+      { ...source, values: { ...source.values, reset: now } },
+      { ...source, values: { ...source.values, reset: (now - MIN) / 1000 } },
+    ]) {
+      const previous = read([stale]);
+      expect(previous).toMatchObject({ value: "1%", at: stale.at, stale: true, period: "上次" });
+      expect(lowRemaining(previous)).toBe(false);
+      expect(read([stale], [quota])).toMatchObject({ value: "75%", stale: false });
+      const healthy = { ...source, id: "healthy", at: now - MIN, values: { tokens: 341 } };
+      for (const runtime of ["codex", "all"]) {
+        expect(read([stale, { ...healthy, runtime }])).toMatchObject({ value: "341", period: "Token", stale: false });
+      }
+    }
+  });
+
+  test("fresh percentages still warn with seconds or milliseconds and at both clock boundaries", () => {
+    for (const reset of [now + MIN, (now + MIN) / 1000]) {
+      for (const at of [now - USAGE_STALE_MS, now + USAGE_CLOCK_SKEW_MS]) {
+        const current = read([{ ...source, at, values: { ...source.values, reset } }], [quota]);
+        expect(current).toMatchObject({ value: "1%", period: "剩余", stale: false });
+        expect(lowRemaining(current)).toBe(true);
+      }
+    }
+  });
+
+  test("machine-wide last successful token, balance and used figures also carry their stale marker", () => {
+    for (const [key, value] of [["tokens", "42"], ["balance", "$42.00"], ["used", "42"]] as const) {
+      const failed = { ...source, runtime: "all", values: { [key]: 42 }, error: "HTTP 503" };
+      expect(read([failed])).toMatchObject({ value, stale: true, period: "上次" });
+      expect(read([failed], [quota])).toMatchObject({ value: "75%", stale: false });
+    }
+  });
+});
+
+test("relay balances retain cents and all-runtime sources only fill missing readings", () => {
+  const now = Date.now();
+  const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };
+  const machine: Machine = { id: "mac", online: true, name: "Mac", lastSeen: "", runtimes: [
+    { ...base, id: "codex" }, { ...base, id: "claude" },
+    { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+      { label: "Gemini · weekly 剩余", unit: "%", value: 63, at: now - MIN },
+    ] },
+  ], machineSettings: { daemonVersion: "1", labelRevision: 1, registeredProjects: 0, usageSources: [
+    { id: "relay", host: "relay.example", runtime: "all", at: now, values: { balance: 42.8, used: 17.2 } },
+  ] } };
+  const quota = account("Codex", "active", { updatedAt: now - MIN,
+    windows: [{ window: "weekly", lengthMin: 10080, used: 0.25, resetAt: now + HOUR }] });
+  const readings = () => statusReadings([machine], [quota], now).rows;
+  expect(readings().find(r => r.runtime === "Claude Code")).toMatchObject({ value: "$42.80", period: "余额" });
+  const sources = machine.machineSettings!.usageSources!;
+  sources.push({ id: "urgent", host: "shared.example", runtime: "all", at: now, values: { used: 99, limit: 100 } });
+  expect(readings().find(r => r.runtime === "Codex")?.value).toBe("75%");
+  expect(readings().find(r => r.runtime === "Antigravity")?.value).toBe("63%");
+  expect(readings().find(r => r.runtime === "Claude Code")?.value).toBe("1%");
+  sources.push({ id: "dedicated", host: "claude.example", runtime: "claude", at: now - MIN, values: { balance: 42.8 } });
+  for (const order of [sources, [...sources].reverse()]) {
+    machine.machineSettings!.usageSources = order;
+    expect(readings().find(r => r.runtime === "Claude Code")).toMatchObject({ value: "$42.80", period: "余额" });
+  }
+});
+
+test("only verified logins on the reporting machine contribute account, native and model readings", () => {
+  const now = Date.now();
+  const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };
+  const machine: Machine = { id: "ok", online: true, name: "A", lastSeen: "", runtimes: [
+    { ...base, id: "claude", login: "logged_out" },
+    { ...base, id: "cursor", login: "unknown" },
+    { ...base, id: "codex", limits: [{ window: "primary", limited: false, remaining: 0.1, resetAt: now + HOUR }] },
+    { ...base, id: "dsh" },
+    { ...base, id: "grok", healthy: false },
+    { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+      { label: "Gemini Models · weekly 剩余", value: 27, unit: "%", at: now },
+    ] },
+    { ...base, id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+      { label: "今日输入", value: 72513, unit: "tokens", at: now },
+    ] },
+  ] };
+  const account: StatusAccount = { account: "active", runtime: "Codex", label: "当前账号", machines: ["ok", "hidden"],
+    billing: "window", limited: null, updatedAt: now, windows: [{ window: "primary", lengthMin: 300, used: 0.9, resetAt: now + HOUR }] };
+  const { rows, accounts } = statusReadings([machine], [account, { ...account, runtime: "Claude Code" }, { ...account, machines: ["hidden"] }], now);
+  expect(accounts.map(a => a.machines)).toEqual([["ok"]]);
+  expect(rows.map(({ runtime, value, period }) => [runtime, value, period])).toEqual([
+    ["Codex", "10%", "1h"], ["Antigravity", "27%", "周"], ["OpenCode", "72.5k", "今日"],
+  ]);
+  expect(runtimeRemaining(machine, "Codex", now)).toBe(0.1);
+  expect(runtimeRemaining(machine, "Codex", now + HOUR)).toBeNull();
+  expect(runtimeRemaining({ ...machine, online: false }, "Codex", now)).toBeNull();
 });

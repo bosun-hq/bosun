@@ -15,7 +15,7 @@ import type { ApprovalItem, ThreadId } from "../../data/types";
 import type { Store } from "../../store";
 import { DiffBlock } from "../Code";
 import { decisionGuard } from "../decisionGuard";
-import { Badge, Button, CodeLine, Icon, ink } from "../kit";
+import { Badge, Button, Checkbox, CodeLine, Icon, ink } from "../kit";
 import { ApprovalCommand } from "./ApprovalCommand";
 import { dwell } from "./approvalChoices";
 import { approvalProject, approvalSubject } from "./approvalView";
@@ -40,27 +40,10 @@ function outcomeText(r: RowOutcome): string {
 
 const entryKey = (entry: ReviewEntry<ReviewOwner>) => reviewPinKey(reviewPinOf(entry));
 
-function Checkbox(props: { checked: boolean; disabled: boolean; testID: string; label: string; onPress: () => void }) {
-  return (
-    <View
-      role="checkbox"
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      accessibilityState={{ checked: props.checked, disabled: props.disabled }}
-      disabled={props.disabled}
-      onPress={() => { if (!props.disabled) props.onPress(); }}
-      class="h-5 w-5 shrink-0 items-center justify-center rounded border"
-      classList={{
-        "border-primary bg-primary": props.checked && !props.disabled,
-        "border-border bg-surface": !props.checked || props.disabled,
-        "opacity-[.45]": props.disabled,
-      }}
-    >
-      <If when={props.checked}>
-        <Icon name="check" size={12} color={props.disabled ? ink.description : ink.onPrimary} />
-      </If>
-    </View>
-  );
+function ReviewCheckbox(props: { checked: boolean; disabled: boolean; testID: string; label: string; onPress: () => void }) {
+  return <Checkbox testID={props.testID} accessibilityLabel={props.label} checked={props.checked}
+    disabled={props.disabled} onChange={() => { if (!props.disabled) props.onPress(); }}
+    class="h-5 w-5 shrink-0 items-center justify-center disabled:opacity-[.45]" />;
 }
 
 function VerifiedFileDiffs(props: {
@@ -163,7 +146,7 @@ function ReviewRow(props: {
       class="gap-2 rounded-xl border border-hairline bg-surface p-3"
     >
       <View class="flex-row items-center gap-2">
-        <Checkbox
+        <ReviewCheckbox
           testID={`approval-review-check:${id}`}
           label={`选择 ${item.command || "审批请求"}`}
           checked={props.checked()}

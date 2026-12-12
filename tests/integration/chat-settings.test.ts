@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { initialChatSettings, manageChatSettings, readChatSettings, sqliteChatSettings } from "../../apps/client/src/data/chatSettings";
+import { chartStyle, initialChatSettings, manageChatSettings, readChatSettings, sqliteChatSettings } from "../../apps/client/src/data/chatSettings";
 
 test("loads supported preferences and retains defaults for invalid or absent fields", () => {
   const settings = readChatSettings(
@@ -84,4 +84,31 @@ test("applies only committed edits and preserves other fields through overlappin
   expect(state.error).toBe(false);
   expect(state.busy.device).toBe(false);
   expect(await repository.readDevice()).toMatchObject({ richInput: false, announceReplies: false, sendShortcut: "command_enter" });
+});
+
+test("usage chart style is validated and shared by accounts on the same device", async () => {
+  const bridge = settingBridge();
+  const device = sqliteChatSettings(bridge);
+  expect((await device.readDevice()).usageChartStyle).toBe("swimlanes");
+  expect(readChatSettings({ usageChartStyle: "invalid" }, null).device.usageChartStyle).toBe("swimlanes");
+  for (const usageChartStyle of ["stacked", "cumulative_matrix", "swimlanes"] as const) {
+    await device.writeDevice({ ...await device.readDevice(), usageChartStyle });
+    expect((await sqliteChatSettings(bridge, "a").readDevice()).usageChartStyle).toBe(usageChartStyle);
+  }
+});
+
+test("a signed-in chart preference survives a reopen and never leaks into another account", async () => {
+  const bridge = settingBridge();
+  const device = manageChatSettings(sqliteChatSettings(bridge), () => {});
+  await device.setUsageChartStyle("stacked");
+  const first = manageChatSettings(sqliteChatSettings(bridge, "a"), () => {});
+  await first.setUsageChartStyle("cumulative_matrix");
+  const reopen = async (id: string) => {
+    const repository = sqliteChatSettings(bridge, id);
+    return { account: await repository.readAccount(), device: await repository.readDevice() };
+  };
+  expect((await reopen("a")).account.usageChartStyle).toBe("cumulative_matrix");
+  expect(chartStyle(await reopen("a"))).toBe("cumulative_matrix");
+  expect((await reopen("b")).account.usageChartStyle).toBeUndefined();
+  expect(chartStyle(await reopen("b"))).toBe("stacked");
 });

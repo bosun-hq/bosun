@@ -21,8 +21,8 @@ test("token view: tokens are the headline and no money is drawn, on every tab", 
   expect(app.shows("id:tile-fast-extra")).toBe(false);
   expect(app.shows("id:tile-tokens >> text:处理的 token")).toBe(true);
   expect(app.shows("id:usage-chart-card >> text:每天 token")).toBe(true);
-  expect(app.shows("id:by-runtime:Claude Code >> text:/^占 token 的 [0-9.]+%$/")).toBe(true);
-  expect(app.shows("id:by-token-type")).toBe(false);
+  expect(app.shows("id:by-runtime:Claude Code >> text:/^[0-9.]+%$/")).toBe(true);
+  expect(app.shows("id:by-token-type >> text:按类型统计的 token")).toBe(true);
   expect(app.shows("id:by-speed")).toBe(false);
   expect(app.shows("id:usage-detail >> text:token")).toBe(true);
   expect(app.shows("id:usage-detail >> text:占比")).toBe(true);
@@ -56,7 +56,7 @@ test("cost view: money is the headline and the cost columns are there", async ()
   await app.waitFor("id:tile-total");
   expect(app.shows("id:tile-total >> text:/^US\\$/")).toBe(true);
   expect(app.shows("id:usage-chart-card >> text:每天费用")).toBe(true);
-  expect(app.shows("id:by-runtime:Claude Code >> text:/^占费用的 [0-9.]+% · /")).toBe(true);
+  expect(app.shows("id:by-runtime:Claude Code >> text:/^[0-9.]+%$/")).toBe(true);
   expect(app.shows("id:by-runtime:Claude Code >> text:/^US\\$/")).toBe(true);
   expect(app.shows("id:by-token-type")).toBe(true);
   expect(app.shows("id:usage-detail >> text:费用")).toBe(true);

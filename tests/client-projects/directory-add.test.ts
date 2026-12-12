@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { ProtocolError } from "@bosun/protocol";
 import { MachineDirectory } from "../../apps/client/src/data/machine-directory";
-import { runtimeCatalogs } from "../../apps/client/src/models";
+import { modelCatalogLoading, runtimeCatalogs } from "../../apps/client/src/models";
 
 const machine = `dev_${"a".repeat(26)}`;
 const candidate = `cand_${"b".repeat(26)}`;
@@ -23,15 +23,13 @@ test("model catalogs stop loading when discovery finishes without a machine inve
   const dir = new MachineDirectory();
   const states: unknown[] = [];
   dir.subscribe(event => {
-    if (event.type === "machines") states.push(runtimeCatalogs(event.machines[0], ["Codex"], event.discoveryPending));
+    if (event.type === "machines") states.push([modelCatalogLoading(event.machines[0], !!event.discoveryPending), runtimeCatalogs(event.machines[0], ["Codex"], event.discoveryPending)]);
   });
   dir.welcome([]);
   dir.finishDiscovery();
   dir.welcome([]);
   dir.disconnect();
-  const missing = { runtime: "Codex", models: [], disabled: false };
-  const pending = [{ ...missing, loading: true }];
-  expect(states).toEqual([pending, [missing], pending, [missing]]);
+  expect(states).toEqual([[true, []], [false, []], [true, []], [false, []]]);
 });
 
 describe("addDiscovered", () => {

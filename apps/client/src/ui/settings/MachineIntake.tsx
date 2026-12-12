@@ -50,19 +50,21 @@ export function RenameDialog(props: { editor: MachineEditor; target: RenameTarge
     if (await props.editor.run("rename", (id, revision) => send(id, name, revision), { machine: props.target.id })) props.close();
   };
   return <Modal id="settings-rename-dialog" title="重命名" close={props.close} height={240} dismissable={!sending()}
-    dirty={() => renameDirty(value(), props.target.name)} discardTitle="放弃修改?">{(request) => <>
+    dirty={() => renameDirty(value(), props.target.name)} discardTitle="放弃修改?"
+    footer={request => (
+      <Actions>
+        <View class="flex-1" />
+        <Button testID="settings-rename-cancel" label="取消" variant="tertiary" onPress={request} disabled={sending()} />
+        <Button testID="settings-rename-save" label={sending() ? "正在保存…" : "保存"} variant="primary"
+          disabled={sending() || !canSaveName(value(), props.target.name) || !props.editor.controls().rename.enabled}
+          onPress={() => void save()} />
+      </Actions>
+    )}>
     <SecretField id="settings-rename-input" label="名称" autoFocus value={value()} set={value.set} submit={() => void save()}
       disabled={sending()} masked={false}
       placeholder={props.target.name === "" ? UNNAMED_MACHINE : undefined} />
     <EditNote editor={props.editor} edit="rename" />
-    <Actions>
-      <View class="flex-1" />
-      <Button testID="settings-rename-cancel" label="取消" variant="tertiary" onPress={request} disabled={sending()} />
-      <Button testID="settings-rename-save" label={sending() ? "正在保存…" : "保存"} variant="primary"
-        disabled={sending() || !canSaveName(value(), props.target.name) || !props.editor.controls().rename.enabled}
-        onPress={() => void save()} />
-    </Actions>
-  </>}</Modal>;
+  </Modal>;
 }
 
 /** The machine the person confirmed. Kept apart from the page's current machine: once the revoke is verified the row is gone. */
@@ -90,27 +92,32 @@ export function RemoveDialog(props: {
   };
   const action = () => busy() ? "正在移除…" : !props.enabled() ? "未连接" : retry() ? "重试移除" : `移除 ${props.target.name}`;
   return <Modal id="settings-machine-remove-dialog" title={done() ? "已移除" : `移除 ${props.target.name}？`} close={props.close}
-    height={done() ? 200 : props.last ? 600 : 540} dismissable={!busy()}>
+    height={done() ? 200 : props.last ? 600 : 540} dismissable={!busy()}
+    footer={request => (
+      <If when={done()} else={
+        <View class="mt-1.5 flex-row items-center justify-end gap-2">
+          <View class="shrink-0">
+            <Button testID="settings-machine-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary"
+              onPress={request} disabled={busy()} />
+          </View>
+          <If when={!failure() || retry()}>
+            <DangerButton id="settings-machine-remove-confirm" label={`移除 ${props.target.name}`} text={action()}
+              busy={busy() || !props.enabled()} onPress={() => void confirm()} />
+          </If>
+        </View>
+      }>
+        <View class="mt-1.5 flex-row justify-end">
+          <Button testID="settings-machine-remove-done" label="完成" variant="primary" onPress={request} />
+        </View>
+      </If>
+    )}>
     <If when={done()} else={<>
       <Bullets lines={removeLines(props.target.name, props.last)} />
       <If when={props.note?.()}>{text => <Text testID="settings-machine-remove-note" class="text-sm text-warning-fg">{text()}</Text>}</If>
       <If when={failure()}>{miss =>
         <Text testID="settings-machine-remove-error" class="text-sm text-danger">{removeFailureMessages[miss().kind]}</Text>}</If>
-      <View class="mt-1.5 flex-row items-center justify-end gap-2">
-        <View class="shrink-0">
-          <Button testID="settings-machine-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary"
-            onPress={props.close} disabled={busy()} />
-        </View>
-        <If when={!failure() || retry()}>
-          <DangerButton id="settings-machine-remove-confirm" label={`移除 ${props.target.name}`} text={action()}
-            busy={busy() || !props.enabled()} onPress={() => void confirm()} />
-        </If>
-      </View>
     </>}>{rotation => <>
       <Text testID="settings-machine-removed" class="text-sm leading-[22px] text-subtitle">{removedText(props.target.name, rotation())}</Text>
-      <View class="mt-1.5 flex-row justify-end">
-        <Button testID="settings-machine-remove-done" label="完成" variant="primary" onPress={props.close} />
-      </View>
     </>}</If>
   </Modal>;
 }
@@ -261,15 +268,17 @@ function ProfilePolicySection(props: { machine: Machine; editor: MachineEditor; 
         const now = control(target);
         if (target.revision === revision() && now?.enabled && !now.on) send(target, true);
       };
-      return <Modal id="settings-intake-profile-dialog" title={view.title} close={() => confirming.set(null)} height={560} constrainHeight>
+      return <Modal id="settings-intake-profile-dialog" title={view.title} close={() => confirming.set(null)} height={560} constrainHeight
+        footer={request => (
+          <View class="mt-1.5 flex-row justify-end gap-2">
+            <Button testID="settings-intake-profile-cancel" label={view.cancel} variant="tertiary" onPress={request} />
+            <Button testID="settings-intake-profile-confirm" label={view.confirm} variant="primary" onPress={confirm} />
+          </View>
+        )}>
         <Bullets lines={view.lines} />
         <View class="gap-1.5">
           <Text class="text-xs font-medium leading-4 text-subtitle">{SUBTASK_PROFILE_MEANING}</Text>
           <Bullets lines={view.statement} />
-        </View>
-        <View class="mt-1.5 flex-row justify-end gap-2">
-          <Button testID="settings-intake-profile-cancel" label={view.cancel} variant="tertiary" onPress={() => confirming.set(null)} />
-          <Button testID="settings-intake-profile-confirm" label={view.confirm} variant="primary" onPress={confirm} />
         </View>
       </Modal>;
     }}</If>

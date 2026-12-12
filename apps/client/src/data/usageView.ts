@@ -132,7 +132,8 @@ export function runtimeLines(mode: Metric, usage: LiveUsageHistory["usage"], fil
   buckets = [...new Set(usage.map(row => row.day))],
 ): RuntimeLine[] {
   return byRuntime(usage, filter, mode).map((share) => {
-    const rows = usage.filter((row) => row.runtime === share.key);
+    const rows = usage.filter(row => row.runtime === share.key && (!filter.machineId || row.machineId === filter.machineId) &&
+      (!filter.account || row.account === filter.account));
     const priced = rows.some((row) => row.requests > row.unpriced);
     const flex = share.value;
     if (mode === "tokens") {

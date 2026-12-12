@@ -1,6 +1,7 @@
 // The iPhone new-thread page on the fake source: a start action that records the input it was given (shown in `created-input`),
 // the fake machines' modes and project inventory. `caps=none|read_only`, `projects=none`, `bare=1` (no project inventory at all),
 // `workspace=1` (the Mac mini advertises worktrees and scratch threads, for the 工作区 sheet's three rows).
+// `firstThread=unpaired|ready|offline|pending` opens the empty thread list before the first task.
 import { host, mount, signal, Text, View } from "nsh";
 import { NavPage, NavStack } from "nsh/base";
 import type { CommandActions } from "../src/commands/types";
@@ -34,14 +35,25 @@ mount(() => {
       return { thread: "fixture-thread", message: "unconfirmed" };
     },
   };
-  const models = new ProjectModelSource({ permissions, connectDelayMs: 0 });
+  const first = host.params.firstThread;
+  const models = new ProjectModelSource({ permissions, connectDelayMs: 0, empty: !!first });
+  if (first === "unpaired" || first === "pending") models.machines = async () => [];
+  if (first === "offline") {
+    const machines = models.machines.bind(models);
+    models.machines = async () => (await machines()).map(m => ({ ...m, online: false }));
+  }
   if (host.params.workspace) {
     const machines = models.machines.bind(models);
     models.machines = async () => (await machines()).map(m => m.id === "mac-mini" ? { ...m, worktreeWorkspace: true as const, scratchThreads: true as const } : m);
   }
   const source: DataSource = Object.assign(models, { commandActions });
+  if (first === "pending") Object.assign(source, { projectSource: { projects: async () => [], discoveryPending: () => true } });
   const store = createStore(source);
-  void store.load();
+  void store.load().then(() => {
+    if (host.params.noRuntime) store.machines.update(machines => machines.map(m => ({
+      ...m, runtimes: m.runtimes?.map(rt => ({ ...rt, login: "logged_out" as const })) ?? null,
+    })));
+  });
   const projects: ProjectSource | undefined = host.params.bare ? undefined
     : host.params.projects === "none" ? { async projects() { return []; } } : new FakeProjectSource();
   const record = <Text testID="created-input" class="absolute opacity-0">{created()}</Text>;
@@ -56,5 +68,6 @@ mount(() => {
       </View>
     );
   }
-  return <><MobileShell store={store} projectSource={projects} /><TouchProbe />{record}</>;
+  return <><MobileShell store={store} projectSource={projects}
+    settingsAccount={first ? { name: "demo", email: "us***@example.test" } : undefined} /><TouchProbe />{record}</>;
 });

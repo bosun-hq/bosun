@@ -6,6 +6,8 @@
 import { Animated, createAnimatedValue, computed, effect, reduceMotion, untracked } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D } from "nsh";
 import { barLeft, barRadius, barWidth, foldTipRows, hatchLines, HATCH, segmentOpacity, stackSegments, TIP_OTHER_KEY, tooltipRowBudget, type BarMode } from "./geometry";
+import { chartTargets } from "./chartTargets";
+import { animateTo } from "../../motion";
 import { barDelay, MOTION } from "./motion";
 import { OTHER_TOKEN, type FishToken } from "./palette";
 import { createReveal } from "./reveal";
@@ -51,11 +53,16 @@ export type BarChartProps = {
   rowLabel?: (row: BarRow) => string;
   /** Fixed Y ticks (percentages: 0, 25, 50, 75, 100) in place of rounded steps. */
   ticks?: number[];
+  /** A separate set of focus controls replaces the legend without excluding data from totals. */
+  focusedSeries?: () => string | null;
+  /** Live reports start at their actual values and only animate updates. */
+  transitionMs?: number;
 };
 
 export function BarChart(props: BarChartProps) {
   const state = createPlotState();
   const reveal = createReveal();
+  if (props.transitionMs != null) reveal.start();
   const rows = () => props.rows();
   const series = () => props.series();
   const visible = computed(() => series().map((_, i) => i).filter((i) => !state.hidden().has(series()[i]!.key)));
@@ -63,15 +70,18 @@ export function BarChart(props: BarChartProps) {
   const total = (r: BarRow) => visible().reduce((sum, s) => sum + (r.values[s] ?? 0), 0);
   const top = computed(() => Math.max(0, ...rows().map((r) => (mode() === "grouped" ? Math.max(0, ...visible().map((s) => r.values[s] ?? 0)) : total(r)))));
   const ticks = () => props.ticks ?? yTicks(top());
-  const focusIndex = () => series().findIndex((s) => s.key === state.focus());
+  const focusIndex = () => series().findIndex((s) => s.key === (props.focusedSeries?.() ?? state.focus()));
 
   // One animated value per column for its growth, one per segment for its opacity, both by the row's key. A new row
   // set (7, 30, 90 天, a filter) drops what the old one left behind.
   const progress = new Map<string, AnimatedValue>();
   type Dim = { column: number; nodes: Map<number, AnimatedValue>; targets: Map<number, number> };
   const alpha = new Map<string, Dim>();
-  const targetOf = (column: number, s: number) =>
-    segmentOpacity({ column, series: s, hover: state.hover(), focus: focusIndex() < 0 ? null : focusIndex() });
+  const targetOf = (column: number, s: number) => {
+    const focus = focusIndex();
+    if (props.focusedSeries && focus >= 0 && s !== focus) return 0.14;
+    return segmentOpacity({ column, series: s, hover: state.hover(), focus: focus < 0 ? null : focus });
+  };
   const progressOf = (key: string) => {
     let v = progress.get(key);
     if (!v) progress.set(key, (v = createAnimatedValue(reveal.started() ? 1 : 0)));
@@ -97,21 +107,24 @@ export function BarChart(props: BarChartProps) {
     });
   });
   effect(() => {
-    // The pointer and the legend change which segments are dimmed: each moves to its opacity in 200ms.
+    // The pointer and legend control the opacity without filtering the data.
+    const reduced = reduceMotion();
     state.hover();
     state.focus();
+    props.focusedSeries?.();
     for (const dim of alpha.values()) {
       for (const [s, node] of dim.nodes) {
         const t = targetOf(dim.column, s);
-        if (dim.targets.get(s) === t) continue;
+        if (!reduced && dim.targets.get(s) === t) continue;
         dim.targets.set(s, t);
-        glide(node, t, MOTION.highlight);
+        if (props.transitionMs != null) void animateTo(node, t, props.transitionMs);
+        else glide(node, t, MOTION.highlight);
       }
     }
   });
   effect(() => {
     // Once the chart is in view the columns grow in, each starting 22ms after the one before.
-    if (!reveal.started()) return;
+    if (props.transitionMs != null || !reveal.started()) return;
     untracked(() => {
       const n = rows().length;
       for (const [key, node] of progress) {
@@ -122,21 +135,23 @@ export function BarChart(props: BarChartProps) {
     });
   });
 
+  const coordinates = chartTargets();
   const marks = (cx: CanvasRenderingContext2D, g: PlotGeometry) => {
+    const target = props.transitionMs == null ? null : coordinates(props.transitionMs);
     const list = rows();
     const all = series();
     const vis = visible();
     const m = mode();
     list.forEach((row, i) => {
       if (row.missing) return;
-      const p = progressOf(row.key);
+      const p = target ? null : progressOf(row.key);
       const slotX = g.x0 + i * g.slot;
       const fill = (s: number, x: number, w: number, y: number, h: number, round: number | number[]) => {
         const color = fishColor(all[s]!.token);
         const a = alphaOf(row.key, i, s);
-        const dist = g.baseline - y;
-        const yN = Animated.add(Animated.multiply(p, -dist), g.baseline);
-        const hN = Animated.multiply(p, h);
+        const key = `${i}:${all[s]!.key}`;
+        const yN = target ? target(`y:${key}`, y) : Animated.add(Animated.multiply(p!, y - g.baseline), g.baseline);
+        const hN = target ? target(`height:${key}`, h) : Animated.multiply(p!, h);
         cx.globalAlpha = a;
         cx.beginPath();
         cx.roundRect(x, yN, w, hN, round);
@@ -218,7 +233,7 @@ export function BarChart(props: BarChartProps) {
       ticks={ticks}
       tickLabel={props.tickLabel}
       height={props.height}
-      legend={() => series().map((s) => ({ key: s.key, label: s.label, token: s.token }))}
+      legend={() => props.focusedSeries ? [] : series().map((s) => ({ key: s.key, label: s.label, token: s.token }))}
       tip={tip}
       rowTestID={props.rowTestID}
       rowLabel={(i) => props.rowLabel?.(rows()[i]!)}

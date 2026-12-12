@@ -27,6 +27,7 @@ test("the list, the row menus and the confirmation in a native window", async ()
   await app.waitFor("id:scratch-remove-error");
   await shot(app, "confirm-uncertain");
   await app.press("id:scratch-remove-cancel");
+  await app.waitFor("id:scratch-remove-dialog", { state: "gone", timeout: 250 });
   await app.press("id:scratch-menu:t-release");
   await app.waitFor("id:scratch-remove:t-release");
   await shot(app, "menu-busy");
@@ -47,7 +48,7 @@ test("an empty list and a machine without the capability", async () => {
   await empty.waitFor("id:scratch-empty");
   await shot(empty, "empty");
   const plain = await start({ machine: "dev-vm" });
-  await plain.waitFor("id:settings-machine-page");
+  await plain.waitFor("id:settings-projects-page");
   await plain.wait(300);
   await shot(plain, "unsupported-machine");
 });

@@ -17,6 +17,7 @@ import { Button } from "../src/ui/kit";
 import { ModePicker } from "../src/ui/ModePicker";
 import { createNewThreadState, NewThreadView } from "../src/ui/NewThread";
 import { FakeDataSource } from "./fixtures/fake";
+import { ProjectModelSource } from "./fixtures/projectModels";
 import { FakeProjectSource } from "./fixtures/projects";
 
 const params = host.params as Record<string, string | undefined>;
@@ -80,7 +81,7 @@ mount(() => {
       },
     ];
     const projectSource = { projects: async () => projectList };
-    const baseSource = new FakeDataSource({ connectDelayMs: 0 });
+    const baseSource = new ProjectModelSource({ connectDelayMs: 0 });
     const origDirtyMachines = baseSource.machines.bind(baseSource);
     baseSource.machines = async () => {
       const list = await origDirtyMachines();

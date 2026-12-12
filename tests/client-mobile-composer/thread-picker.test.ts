@@ -116,7 +116,7 @@ test("the choices a slider stop or the fast switch make keep the model and chang
   expect(withFast(p, true)).toEqual({ runtime: "Codex", model: "sol", effort: "high", fast: true });
 });
 
-test("level 2: one group per runtime, the selected model marked, an unusable runtime listed with its reason and not choosable", () => {
+test("level 2: one group per runtime, the selected model marked, unusable runtimes omitted even with multiple usable choices", () => {
   // Codex failed its probe, so only the thread's own group lists (no usable second runtime to switch to).
   const lonely = threadPicker(input({ machine: mac({ runtimes: [claude, { ...codex, healthy: false }] }) }));
   expect(levelTwo(lonely).map((g) => g.label)).toEqual(["Claude"]);
@@ -125,11 +125,10 @@ test("level 2: one group per runtime, the selected model marked, an unusable run
   expect(both[0]!.models.map((m) => [m.name, m.selected])).toEqual([["Opus 5.5", true], ["Sonnet 5.5", false], ["Plain", false]]);
   expect(both[0]!.disabled).toBe(false);
   expect(both[1]!.models.every((m) => !m.selected)).toBe(true);
-  // A runtime that cannot take a turn stays listed (here: the thread's machine switch is on and another runtime is usable) with its reason.
+  // A failed runtime stays hidden even when switching is allowed.
   const withDown = levelTwo(threadPicker(input({ machine: mac({ runtimes: [claude, codex, runtime("dsh", [{ id: "x", label: "X" }], false)] }) })));
   const down = withDown.find((g) => g.runtime === "DSH");
-  expect(down?.disabled).toBe(true);
-  expect(down?.reason).toBe("DSH 暂不可用，请在目标机器检查运行时");
+  expect(down).toBeUndefined();
 });
 
 test("level 2 lists only the thread's own runtime where the runtime cannot be switched", () => {
@@ -193,24 +192,26 @@ test("an empty catalog offers the default for new threads and verified runtime s
   const { healthy: _, ...unprobed } = runtime("codex", []);
   for (const target of [unprobed, { ...runtime("codex", []), login: "logged_out" as const }]) {
     const unverified = threadPicker(input({ machine: mac({ runtimes: [claude, target] }) }));
-    expect(levelTwo(unverified).find(g => g.runtime === "Codex")?.useDefault?.allowed).toBe(false);
+    const group = levelTwo(unverified).find(g => g.runtime === "Codex");
+    if (target.login !== "logged_in") expect(group).toBeUndefined();
+    else expect(group?.useDefault?.allowed).toBe(false);
     expect(decideSelection(unverified, choice)).toEqual({ kind: "refuse" });
   }
 });
 
 test("model sheets wait for the writer inventory and never substitute hard-coded options", () => {
   const pending = threadPicker(input({ machine: null, discoveryPending: true }));
-  expect(levelOne(pending).name).toBe("opus");
-  expect(levelTwo(pending)[0]).toMatchObject({ models: [], loading: true, useDefault: null });
+  expect(levelOne(pending).name).toBe("正在读取模型…");
+  expect(pending.loading).toBe(true);
+  expect(levelTwo(pending)).toEqual([]);
   const settled = threadPicker(input({ machine: null }));
-  expect(levelTwo(settled)[0]).toMatchObject({
-    models: [], useDefault: { choice: { runtime: "Claude Code" }, allowed: false },
-  });
+  expect(settled.loading).toBe(false);
+  expect(levelTwo(settled)).toEqual([]);
 
   const catalogs = runtimeCatalogs(null, ["Codex"], true);
   const newThread = newThreadPicker({ catalogs, choice: { runtime: "Codex" }, machineName: "Mac mini", loading: true });
   expect(levelOne(newThread).name).toBe("正在读取模型…");
-  expect(levelTwo(newThread)[0]).toMatchObject({ models: [], loading: true, useDefault: null });
+  expect(levelTwo(newThread)).toEqual([]);
   expect(decideSelection(newThread, { runtime: "Codex" })).toEqual({ kind: "refuse" });
 });
 
@@ -316,8 +317,13 @@ test("signed thread effort is preserved when inventory is empty or stale, and fa
   const signed: ModelChoice = { runtime: "Claude Code", model: "opus", effort: "low", fast: false };
   const empty = threadPicker(input({ machine: mac({ runtimes: [] }), settings: { value: signed } }));
   expect(empty.current).toEqual(signed);
-  expect(pickerLabel(empty)).toBe("opus 低");
-  expect(pickerParts(empty)).toEqual({ name: "opus", effort: "低" });
+  expect(pickerLabel(empty)).toBe("选择模型");
+  expect(pickerParts(empty)).toEqual({ name: "选择模型" });
+  expect(levelOne(empty).runtimeLabel).toBe("");
+  const loggedOut = threadPicker(input({ machine: mac({ runtimes: [{ ...claude, login: "logged_out" }, codex] }), settings: { value: signed } }));
+  expect(loggedOut.current).toEqual(signed);
+  expect(pickerLabel(loggedOut)).toBe("选择模型");
+  expect(levelTwo(loggedOut).map(x => x.runtime)).toEqual(["Codex"]);
 
   const staleMachine = mac({ runtimes: [runtime("claude", [{ id: "opus", label: "Opus 5.5", efforts: ["medium", "high"], defaultEffort: "medium", fast: true }])] });
   const stale = threadPicker(input({ machine: staleMachine, settings: { value: signed } }));

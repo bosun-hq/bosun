@@ -56,6 +56,8 @@ export type Machine = {
   presenceUnknown?: boolean;
   /** Private listener state from signed, sealed machine inventory. Omission means unsupported. */
   directLanEnabled?: boolean;
+  /** Early CLI rows are usable, but setup must wait for the complete installed list. */
+  runtimeScanPending?: true;
   installedRuntimes?: RuntimeSummary[];
   runtimes?: RuntimeSummary[] | null;
   usage?: UsageSummary;
@@ -312,6 +314,7 @@ export type FileRef = {
 
 /** A file in the composer, before the message is sent (one 56pt chip each). */
 export type PendingAttachment = {
+  pastedText?: true;
   id: string;
   name: string;
   bytes: number;

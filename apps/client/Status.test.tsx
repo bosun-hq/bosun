@@ -7,9 +7,9 @@ import { KEEP_AWAKE_KEY } from "./src/data/keep-awake-key";
 const start = (width = 1440, entry = "./DemoApp.tsx", storage?: Record<string, string>) =>
   open(entry, { platform: "macos", width, height: 900, clock: { time: new Date(2026, 10, 25, 16, 25) }, storage });
 
-test("the runtime quota turns amber at 80% and the most limited account drives the summary", () => {
+test("the runtime quota turns amber at 15% remaining and the most limited account drives the summary", () => {
   const [claude, codex, stale, dsh] = fakeStatusAccounts(Date.now());
-  for (const [used, expected] of [[0.799, "normal"], [0.8, "warning"]] as const) {
+  for (const [used, expected] of [[0.849, "normal"], [0.85, "warning"]] as const) {
     expect(quotaState({ ...claude!, windows: [{ ...claude!.windows[0]!, used }] })).toBe(expected);
   }
   expect(quotaState(codex!)).toBe("limited");
@@ -22,18 +22,14 @@ test("the runtime quota turns amber at 80% and the most limited account drives t
 test("quota summary and detail show resets, limits, scheduled continues and stale accounts", async () => {
   const app = await start(1600, "./probe/StatusProbe.tsx"); // the bar is full width from 1300pt: window minus the 280pt sidebar
   await app.waitFor("id:quota:Claude Code");
-  // A limited account draws no meter (Desktop-Statusbar 2): a gauge, the limit and its reset instead.
-  expect(app.shows("id:quota-meter:Claude Code")).toBe(false);
-  expect(app.shows("id:quota-weekly:Claude Code")).toBe(false);
-  expect(app.shows("id:quota:Claude Code >> text:Claude 已达上限")).toBe(true);
-  expect(app.shows("id:quota:Claude Code >> text:18:00 重置")).toBe(true);
+  // A limit stays visible as an empty meter. Its reset, account and scheduled continues are available in the detail.
+  expect(app.shows("id:quota-meter:Claude Code")).toBe(true);
+  expect(app.shows("id:quota:Claude Code >> text:Claude")).toBe(true);
+  expect(app.shows("id:quota:Claude Code >> text:0%")).toBe(true);
+  expect(app.shows("id:quota:Claude Code >> text:1h20m")).toBe(true);
   expect(app.shows("id:quota-meter:Codex")).toBe(true);
-  expect(app.shows("id:quota-reset:Codex")).toBe(true);
-  expect(app.shows("id:quota:DSH >> text:今天 ¥3.20")).toBe(true);
-  // The bar speaks the compact units (Desktop-Statusbar): `周 64% 2d1h`, never `2天1时`.
-  const weekly = app.texts().filter((t) => /^周 \d+% /.test(t));
-  expect(weekly.length).toBeGreaterThan(0);
-  for (const t of weekly) expect(t).toMatch(/^周 \d+% (?:\d+d(?:\d+h)?|\d+h(?:\d+m)?|\d+m|待更新|重置时间未知)$/);
+  expect(app.shows("id:quota:Codex >> text:64%")).toBe(true);
+  expect(app.shows("id:quota:DSH >> text:¥3.20")).toBe(true);
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
   for (const value of ["Mac mini · 账号 1", "dev-vm · 账号 3", "MacBook Pro · 上次登录", "周五 18:00 自动继续 · 重构 relay 分页"]) {
@@ -72,10 +68,10 @@ test("quota summary and detail show resets, limits, scheduled continues and stal
 });
 
 test("the quota popover dates each window's reset, and nothing without one", async () => {
-  const app = await start();
+  const app = await start(1440, "./probe/StatusProbe.tsx");
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
-  // DemoApp's accounts (limitFixtures), on the Wednesday 2026-11-25 16:25 clock: within 24 hours the day is said, further away the date.
+  // The probe's accounts (limitFixtures), on the Wednesday 2026-11-25 16:25 clock: within 24 hours the day is said, further away the date.
   expect(app.shows("id:quota-reset-date:cl-1:five_hour >> text:今天 19:10")).toBe(true);
   expect(app.shows("id:quota-reset-date:cl-1:weekly >> text:11月30日 周一 09:00")).toBe(true);
   expect(app.shows("id:quota-reset-date:cx-1:secondary >> text:明天 08:00")).toBe(true);
@@ -84,35 +80,28 @@ test("the quota popover dates each window's reset, and nothing without one", asy
 });
 
 test("the quota popover's 用量页 button opens the usage page", async () => {
-  const app = await start();
+  const app = await start(1440, "./probe/StatusProbe.tsx");
   await app.press("id:status-quota");
   await app.press("id:quota-usage");
   await app.waitFor("id:usage-view");
   expect(app.shows("id:quota-details")).toBe(false);
 });
 
-test("the status bar collapses weekly and resets, DSH, then labels while preserving quota and waiting", async () => {
-  // The bar sits under the main area, so its density follows the window minus the 280pt sidebar.
-  const app = await start(1600);
+test("folded readings remain in the detail popover, and a limited account remains in the bar", async () => {
+  const app = await start(1600, "./probe/StatusProbe.tsx");
   await app.waitFor("id:quota-reset:Codex");
-  // The weekly part and resets stay to a 1120pt bar (a 1400pt window); weekly and reset go first, then DSH.
-  await app.setViewport(1400, 900);
-  expect(app.shows("id:quota-reset:Codex")).toBe(true);
-  expect(app.shows("id:quota-weekly:Codex")).toBe(true);
-  await app.setViewport(1300, 900);
-  expect(app.shows("id:quota-reset:Codex")).toBe(false);
   expect(app.shows("id:quota:DSH")).toBe(true);
   await app.setViewport(1100, 900);
   expect(app.shows("id:quota:DSH")).toBe(false);
-  // The runtime is its tile (Desktop-Statusbar): no name beside the meter, at any width.
-  expect(app.shows("label:/^Claude/")).toBe(true);
-  expect(app.shows("id:quota:Claude Code >> text:Claude")).toBe(false);
-  await app.setViewport(740, 900);
+  expect(app.shows("id:status-quota-more >> text:+1")).toBe(true);
+  await app.setViewport(960, 900);
   expect(app.shows("id:quota:Claude Code >> id:quota-meter:Claude Code")).toBe(true);
-  expect(app.shows("id:quota:Claude Code >> text:100%")).toBe(true);
+  expect(app.shows("id:quota:Claude Code >> text:0%")).toBe(true);
+  expect(app.shows("id:status-quota-more >> text:+2")).toBe(true);
   expect(app.shows("id:status-waiting")).toBe(true);
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
+  expect(app.shows("id:quota-details >> text:已启用运行时用量")).toBe(true);
   expect(app.shows("id:quota-details >> text:dev-vm · 账号 1")).toBe(true);
 });
 

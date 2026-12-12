@@ -1,66 +1,225 @@
-import { signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
-import type { Machine } from "../../data/types";
-import { runtimeNames } from "../../data/runtime-registry";
-import type { Store } from "../../store";
-import { Button } from "../kit";
-import { SecretField } from "../enrollment/parts";
-import { Choice, Section } from "./parts";
+import { cleanup, signal, Text, View } from "nsh";
 import type { UsageSourceReport } from "@bosun/protocol";
+import type { Machine } from "../../data/types";
+import { runtimeById, runtimeNames } from "../../data/runtime-registry";
+import { updateAgo } from "../../data/runtime-updates";
+import { sourceBalance } from "../../data/usageModel";
+import { chartStyle } from "../../data/chatSettings";
+import { usageChartStyles } from "../../data/usageChartStyle";
+import { visibleRuntimes } from "../../models";
+import type { Store } from "../../store";
+import { compactNumber } from "../charts/fish/scale";
+import { SecretField } from "../enrollment/parts";
+import { Button, Icon, ink, RuntimeTile } from "../kit";
+import { holdModal } from "../modalGuard";
+import { Modal } from "./AccountPage";
+import { Choice, MachineTabs, Section, Segments, SettingRow, Unavailable } from "./parts";
 
-const labels: Record<string,string> = { used: "已用", limit: "上限", reset: "重置", tokens: "Tokens", balance: "余额" };
+type Context = { machine: Machine; store: Store };
+type Kind = "relay" | "http";
+const labels: Record<string, string> = { balance: "余额", used: "已用", limit: "上限", tokens: "Tokens", reset: "重置" };
+const defaults: Record<Kind, Record<string, string>> = { relay: { balance: "balance" }, http: { used: "used", limit: "limit" } };
+const reachable = (machine: Machine) => machine.online && !machine.presenceUnknown;
 
-export function UsageReading(props: { report: UsageSourceReport }) {
-  return <View class="gap-1">
-    <Text class="text-sm text-title">{props.report.host} · {props.report.runtime === "all" ? "所有运行时" : props.report.runtime}</Text>
-    <Text class="text-xs text-description">{Object.entries(props.report.values).map(([k,v]) => labels[k] + " " + (k === "reset" ? new Date(v < 1e12 ? v * 1000 : v).toLocaleString() : v)).join(" · ") || "等待用量数据"}</Text>
-    <If when={props.report.error}><Text class="text-xs text-danger">{props.report.error}</Text></If>
+function reading(report: UsageSourceReport, now: number) {
+  const parts = Object.entries(report.values).map(([name, value]) => {
+    const display = name === "reset" ? new Date(value < 1e12 ? value * 1000 : value).toLocaleString()
+      : report.values.balance !== undefined && ["balance", "used", "limit"].includes(name)
+        ? sourceBalance(value) : compactNumber(value);
+    return `${labels[name] ?? name} ${display}`;
+  });
+  if (report.at) parts.push(`${updateAgo(report.at, now)}刷新`);
+  return parts.join(" · ") || "等待用量数据";
+}
+
+function AddSource(props: Context & { close: () => void }) {
+  const machineId = props.machine.id;
+  const kind = signal<Kind>("relay");
+  const url = signal(""), header = signal("Authorization"), key = signal(""), runtime = signal("all");
+  const fields = signal(defaults);
+  const advanced = signal(false), busy = signal(false), error = signal("");
+  const options = () => [{ value: "all", label: "所有运行时" },
+    ...visibleRuntimes(props.machine).map(rt => ({ value: rt.id, label: runtimeNames[rt.id] }))];
+  const dirty = () => !!(key() || url() || header() !== "Authorization" || fields() !== defaults);
+  const valid = () => machineId === props.machine.id && reachable(props.machine) && !!props.machine.machineSettings?.usageSources &&
+    options().some(option => option.value === runtime()) && !!url().trim() && Object.values(fields()[kind()]).some(v => v.trim());
+  cleanup(holdModal());
+  cleanup(() => { key.set(""); url.set(""); });
+  const save = async () => {
+    const add = props.store.source.commandActions?.addUsageSource;
+    if (!add || busy() || !valid()) return;
+    error.set("");
+    busy.set(true);
+    try {
+      const target = new URL(url().trim());
+      if (!(target.protocol === "https:" || (target.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname))) ||
+          target.username || target.password || target.hash) throw new Error();
+      const name = header().trim() || "Authorization";
+      const bearer = kind() === "relay" && name.toLowerCase() === "authorization" && key() && !key().includes(" ");
+      const mapping = Object.entries(fields()[kind()]).filter(([, path]) => path.trim()).map(([id, path]) => [id, path.trim()]);
+      await add(machineId, { url: target.href, header: name, key: bearer ? `Bearer ${key()}` : key(),
+        runtime: runtime(), fields: Object.fromEntries(mapping) });
+      key.set("");
+      props.close();
+      void props.store.reloadMachines().catch(() => {});
+    } catch {
+      error.set("未能保存，请检查 HTTPS 地址、字段映射和机器连接。");
+    } finally { busy.set(false); }
+  };
+  return <Modal id="usage-source-dialog" title="添加用量来源" close={props.close} width={440} height={advanced() ? 840 : 504}
+    dirty={dirty} dismissable={!busy()} discardTitle="放弃添加用量来源？"
+    footer={request => (
+      <View class="flex-row items-center justify-end gap-2">
+        <Button testID="usage-source-cancel" label="取消" variant="tertiary" disabled={busy()} onPress={request} />
+        <Button testID="usage-source-save" label="保存来源" variant="primary" disabled={busy() || !valid()} onPress={() => void save()} />
+      </View>
+    )}>
+    <Segments id="usage-source-kind" label="来源类型" value={kind()} disabled={busy()}
+      options={[{ value: "relay", label: "中转站" }, { value: "http", label: "HTTP JSON" }]}
+      onChange={value => { kind.set(value); error.set(""); }} />
+    <SecretField id="usage-source-url" label="接口地址" placeholder="https://example.com/api/usage" masked={false}
+      value={url()} set={url.set} disabled={busy()} submit={() => void save()} />
+    <View class="gap-1.5">
+      <Text class="text-xs font-medium text-subtitle">关联运行时</Text>
+      <Choice fullWidth id="usage-source-runtime" label="关联运行时" value={runtime()} options={options()} disabled={busy()}
+        empty="请重新选择" onChange={runtime.set} />
+    </View>
+    <SecretField id="usage-source-key" label="API Key（可选）" placeholder={kind() === "relay" ? "自动添加 Bearer 前缀" : "请求头的完整值"}
+      masked value={key()} set={key.set} disabled={busy()} submit={() => void save()} />
+    <View testID="usage-source-advanced" role="button" accessibilityLabel="高级字段映射（可选）"
+      class="h-8 flex-row items-center gap-1.5 rounded-lg hover:bg-fill-weak focus-visible:ring-2 focus-visible:ring-ring"
+      onPress={() => advanced.update(v => !v)}>
+      <Icon name={advanced() ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
+      <Text class="text-[13px] font-medium text-subtitle">高级字段映射（可选）</Text>
+    </View>
+    <If when={advanced()}>
+      <SecretField id="usage-source-header" label="请求头名称" value={header()} masked={false} set={header.set} disabled={busy()} submit={() => void save()} />
+      <Each of={Object.keys(labels)}>{name =>
+        <SecretField id={`usage-source-field:${name()}`} label={`${labels[name()]}字段路径`} placeholder={`如 data.${name()}`} masked={false}
+          value={fields()[kind()][name()] ?? ""} disabled={busy()} submit={() => void save()}
+          set={value => fields.update(current => ({ ...current, [kind()]: { ...current[kind()], [name()]: value } }))} />
+      }</Each>
+    </If>
+    <If when={error()}><Text testID="usage-source-error" class="text-xs text-danger">{error()}</Text></If>
+  </Modal>;
+}
+
+function SourceRow(props: Context & { report: UsageSourceReport; now: number }) {
+  const { id, host } = props.report;
+  const machine = props.machine.id;
+  const commands = props.store.source.commandActions;
+  const supported = () => props.machine.machineSettings?.usageSourceActions === true;
+  const remove = signal(false), busy = signal(false), error = signal("");
+  const enabled = () => !busy() && supported() && reachable(props.machine) && machine === props.machine.id &&
+    props.machine.machineSettings?.usageSources?.some(row => row.id === id && row.host === host);
+  const run = async (action: "refresh" | "remove") => {
+    const send = action === "remove" ? commands?.removeUsageSource : commands?.refreshUsageSource;
+    if (!send || !enabled() || (action === "remove" && !remove())) return;
+    busy.set(true);
+    error.set("");
+    try {
+      await send(machine, id);
+      remove.set(false);
+      await props.store.reloadMachines().catch(() => {});
+    } catch { error.set(action === "remove" ? "移除失败，请重试。" : "刷新失败，请重试。"); }
+    finally { busy.set(false); }
+  };
+  return <View testID={`usage-source:${id}`} class="flex-row flex-wrap items-center gap-2 border-b border-hairline py-[15px]">
+    <View class="min-w-[170px] flex-1 gap-1">
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class="min-w-0 shrink truncate text-sm font-medium text-title">{props.report.host}</Text>
+        <Text class="rounded-md bg-fill-weak px-1.5 py-0.5 text-[11.5px] text-description">
+          {props.report.runtime === "all" ? "所有运行时" : runtimeById(props.report.runtime)?.label ?? "未知运行时"}
+        </Text>
+      </View>
+      <Text class="text-[12.5px] tabular-nums leading-[18px] text-description">{reading(props.report, props.now)}</Text>
+      <If when={props.report.error || error()}><Text class="text-[12.5px] text-danger">{error() || props.report.error}</Text></If>
+    </View>
+    <If when={supported()}>
+      <View class="flex-row items-center gap-1">
+        <If when={commands?.refreshUsageSource}>
+          <Button testID={`usage-source-refresh:${id}`} label="刷新" variant="tertiary" compact disabled={!enabled()}
+            onPress={() => void run("refresh")} />
+        </If>
+        <If when={commands?.removeUsageSource}>
+          <Button testID={`usage-source-remove:${id}`} label="移除" variant="tertiary" compact disabled={!enabled()}
+            onPress={() => { error.set(""); remove.set(true); }} />
+        </If>
+      </View>
+    </If>
+    <If when={remove()}>
+      <Modal id="usage-source-remove-dialog" title="移除用量来源？" close={() => remove.set(false)} dismissable={!busy()}
+        footer={request => (
+          <View class="flex-row justify-end gap-2">
+            <Button testID="usage-source-remove-cancel" label="取消" variant="tertiary" disabled={busy()} onPress={request} />
+            <Button testID="usage-source-remove-confirm" label="移除" variant="danger" disabled={!enabled()} onPress={() => void run("remove")} />
+          </View>
+        )}>
+        <Text class="text-sm leading-5 text-subtitle">{`将从 ${props.machine.name} 移除 ${host} 及已保存的密钥。`}</Text>
+        <If when={error()}><Text class="text-sm text-danger">{error()}</Text></If>
+      </Modal>
+    </If>
   </View>;
 }
 
-export function UsageSources(props: { machine: Machine; store: Store }) {
-  const editing = signal<"relay" | "http" | null>(null);
-  const url = signal(""), endpoint = signal(""), header = signal("Authorization"), key = signal(""), runtime = signal("all");
-  const fields = signal<Record<string,string>>({});
-  const busy = signal(false), error = signal("");
-  const start = (kind: "relay" | "http") => {
-    key.set(""); url.set(""); endpoint.set(""); header.set("Authorization"); runtime.set("all"); error.set("");
-    fields.set(kind === "relay" ? { balance: "balance" } : { used: "used", limit: "limit" }); editing.set(kind);
-  };
-  const save = async () => {
-    if (busy()) return;
-    busy.set(true); error.set("");
-    try {
-      const base = new URL(url());
-      const target = editing() === "relay" ? new URL(endpoint(), base) : base;
-      if (target.origin !== base.origin || editing() === "relay" && !endpoint().trim()) throw new Error();
-      await props.store.source.commandActions!.addUsageSource!(props.machine.id, { url: target.href, header: header(), key: editing() === "relay" && header().toLowerCase() === "authorization" && key() && !key().includes(" ") ? `Bearer ${key()}` : key(),
-        runtime: runtime(), fields: Object.fromEntries(Object.entries(fields()).filter(([,v]) => v.trim())) });
-      key.set(""); editing.set(null);
-    } catch { error.set("未能保存，请检查地址、字段映射和机器连接。"); }
-    finally { busy.set(false); }
-  };
-  return <Section title="用量数据提供方">
-    <If when={props.machine.machineSettings?.usageSources?.length} else={<Text class="text-sm text-description">未配置用量来源。</Text>}>
-      <Each of={props.machine.machineSettings?.usageSources ?? []}>{r => <UsageReading report={r()} />}</Each>
+/** Shared with the machine screen on phones. Only signed inventories expose the source manager. */
+export function UsageSources(props: Context) {
+  const adding = signal<string | null>(null);
+  const now = signal(Date.now());
+  const timer = setInterval(() => now.set(Date.now()), 60_000);
+  cleanup(() => clearInterval(timer));
+  const reports = () => props.machine.machineSettings?.usageSources ?? [];
+  return <Section title="自定义来源" action={
+    <If when={props.machine.machineSettings?.usageSources && props.store.source.commandActions?.addUsageSource}>
+      <Button testID="usage-source-add" label="添加来源" compact disabled={!reachable(props.machine) || reports().length >= 16}
+        onPress={() => adding.set(props.machine.id)} />
     </If>
-    <If when={!editing()} else={<View class="gap-2 py-2">
-      <Input testID="usage-source-url" accessibilityLabel="地址" placeholder={editing() === "relay" ? "中转站基础地址" : "HTTPS JSON 地址"} value={url()} onChange={({value}) => url.set(value)} />
-      <If when={editing() === "relay"}><Input accessibilityLabel="用量接口路径" placeholder="用量或余额接口路径" value={endpoint()} onChange={({value}) => endpoint.set(value)} /></If>
-      <Choice id="usage-source-runtime" label="关联运行时" value={runtime()} onChange={v => runtime.set(v)}
-        options={[{value:"all",label:"所有运行时"}, ...(props.machine.runtimes ?? []).map(rt => ({value:rt.id,label:runtimeNames[rt.id]}))]} />
-      <Input accessibilityLabel="请求头名称" value={header()} onChange={({value}) => header.set(value)} />
-      <SecretField id="usage-source-key" label="请求头的值（可选）" masked value={key()} set={v => key.set(v)} disabled={busy()} submit={() => void save()} />
-      <Each of={Object.entries(labels)}>{pair => <Input accessibilityLabel={pair()[1] + "字段路径"} placeholder={pair()[1] + "字段路径，如 data." + pair()[0]}
-        value={fields()[pair()[0]] ?? ""} onChange={({value}) => fields.set({...fields(), [pair()[0]]: value})} />}</Each>
-      <Text class="text-xs text-danger">{error()}</Text>
-      <Button label="保存来源" disabled={busy()} onPress={() => void save()} />
-      <Button label="取消" disabled={busy()} onPress={() => { key.set(""); editing.set(null); }} />
-    </View>}>
-      <View class="flex-row gap-2 py-2">
-        <Button label="添加中转站" disabled={!props.machine.online} onPress={() => start("relay")} />
-        <Button label="添加 HTTP 来源" disabled={!props.machine.online} onPress={() => start("http")} />
-      </View>
+  }>
+    <If when={!reports().length}><Unavailable>还没有添加用量来源。</Unavailable></If>
+    <Each of={reports()} key={row => `${props.machine.id}:${row.id}`}>{report =>
+      <SourceRow machine={props.machine} store={props.store} report={report()} now={now()} />
+    }</Each>
+    <If when={adding() === props.machine.id}>
+      <AddSource machine={props.machine} store={props.store} close={() => adding.set(null)} />
     </If>
   </Section>;
+}
+
+export function UsageSourcesPage(props: { store: Store; machine: string; selectMachine: (id: string) => void }) {
+  const { state, actions } = props.store.preferences;
+  const scope = actions?.hasAccount ? "account" : "device";
+  const machines = () => props.store.machines().filter(m => m.machineSettings?.usageSources || visibleRuntimes(m).length);
+  const current = () => machines().find(m => m.id === props.machine) ?? machines()[0];
+  return <View testID="settings-usage-sources-page" class="gap-8">
+    <Section title="显示偏好">
+      <SettingRow label="用量图表样式" last>
+        <Segments id="usage-chart-style" label="用量图表样式" value={chartStyle(state().value)}
+          options={usageChartStyles.map(style => ({ value: style.id, label: style.label }))}
+          disabled={!actions || !state().ready[scope] || state().busy[scope]}
+          onChange={usageChartStyle => void actions?.setUsageChartStyle(usageChartStyle)} />
+      </SettingRow>
+      <If when={state().error}><Text class="text-xs text-danger">无法读取或保存图表偏好，请重试。</Text></If>
+    </Section>
+    <If when={current()} else={<Unavailable>连接支持用量上报的机器后，可在这里管理来源。</Unavailable>}>
+      {machine => <>
+        <If when={machines().length > 1}>
+          <MachineTabs id="usage-source-machine" machines={machines()} value={machine().id} onChange={props.selectMachine} />
+        </If>
+        <If when={machine().machineSettings?.usageSources}>
+          <UsageSources machine={machine()} store={props.store} />
+        </If>
+        <If when={visibleRuntimes(machine()).length}>
+          <Section title="运行时来源">
+            <Each of={visibleRuntimes(machine())}>{rt =>
+              <View class="flex-row items-center gap-3 border-b border-hairline py-[15px]">
+                <RuntimeTile runtime={runtimeNames[rt().id]} size={24} brand />
+                <Text class="min-w-0 flex-1 text-sm font-medium text-title">{runtimeNames[rt().id]}</Text>
+                <Text class="text-[12.5px] text-description">{machine().name}</Text>
+              </View>
+            }</Each>
+          </Section>
+        </If>
+      </>}
+    </If>
+  </View>;
 }

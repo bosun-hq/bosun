@@ -326,8 +326,8 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
             {/* Only the main area: the sidebar runs the full window height beside it. */}
             <If when={!settings()}><StatusBar store={store} width={mainWidth()} relayHost={props.settingsAccount?.relay} localDeviceId={props.localService?.device()} /></If>
             <If when={open() && narrow()}>
-              {/* The drawer stops above the 30pt status bar: that bar belongs to the main area and stays usable. */}
-              <View class="absolute inset-x-0 bottom-[30px] top-12 flex-row justify-end">
+              {/* The drawer stops above the 32pt status bar: that bar belongs to the main area and stays usable. */}
+              <View class="absolute inset-x-0 bottom-8 top-12 flex-row justify-end">
                 <View testID="split-scrim" role="button" accessibilityLabel="关闭右栏抽屉" class="flex-1 bg-black/20" onPress={store.split.hide} />
                 <View class="border-l border-hairline shadow-md" style={{ width: drawerWidth() }}>
                   <SplitPane main={store} right={right} drawer composerCovered={rightComposerCovered} />

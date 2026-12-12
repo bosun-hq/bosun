@@ -20,8 +20,8 @@ test("the scripted demo opens and changes its title preference without native se
   });
   await app.waitFor("id:timeline");
   await app.press("id:settings");
-  await app.press("id:settings-nav:chat");
-  await app.scroll("id:chat-settings-scroll", 700);
+  await app.press("id:settings-nav:general");
+  await app.waitFor("id:chat-setting:windowTitle");
   await app.press("id:chat-setting:windowTitle");
   expect(nativeCalls).toEqual([]);
 

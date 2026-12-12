@@ -1,6 +1,8 @@
 import { shiftUsageDay, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOUR_MS, USAGE_HOURS, type RuntimeSummary, type UsageSummary, type UsageSummaryDay } from "@bosun/identity";
+import { estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
 import type { UsageDay } from "../../src/data/limits";
 import type { Machine } from "../../src/data/types";
+import { mergeUsageBuckets } from "../../src/data/usage-history";
 import { localDay } from "../../src/data/usageModel";
 import { seedUsage, seedUsageHours } from "./limitFixtures";
 // Values from Usage-Limits.png for deterministic comparison of the production view.
@@ -56,26 +58,31 @@ export function usageBoardMachines(machines: readonly Machine[], now: number): M
       if (row.machineId !== machine.id || !runtime) return;
       return { runtime, account: accounts.find(account => account.runtime === runtime)?.id ?? null,
         input: row.inputTokens, output: row.outputTokens, requests: row.requests, unpriced: row.unpriced,
-        costUsd: row.costUsd };
+        costUsd: row.costUsd, ...(row.fastExtraUsd !== undefined && { fastExtraUsd: row.fastExtraUsd }) };
     };
-    const days = daily.flatMap(row => {
+    const days = [...mergeUsageBuckets(daily.flatMap(row => {
       const counts = bucket(row);
       return counts ? [{ day: row.day, ...counts }] : [];
-    });
-    const hours = hourly.flatMap(row => {
+    })).values()];
+    const hours = [...mergeUsageBuckets(hourly.flatMap(row => {
       const counts = bucket(row);
       return counts ? [{ hour: row.at, ...counts }] : [];
-    });
+    })).values()];
     // Each bucket is split over two models of its runtime with most input read from the cache. Claude's are both priced;
     // of Codex's, only the first is (codex-auto-review has no price).
-    const split = (row: { runtime: "claude" | "codex"; account: string | null; input: number; output: number }) => {
+    const split = (row: { runtime: "claude" | "codex"; account: string | null; input: number; output: number; costUsd: number }) => {
       const [main, other] = row.runtime === "claude" ? ["claude-opus-5-5", "claude-fable-5-2"] : ["gpt-6-astra", "codex-auto-review"];
-      const part = (model: string, share: number) => {
-        const input = Math.round(row.input * share);
-        return { runtime: row.runtime, account: row.account, model, input, output: Math.round(row.output * share),
-          cacheRead: Math.round(input * 0.85), cacheWrite: row.runtime === "claude" ? Math.round(input * 0.03) : 0 };
-      };
-      return [part(main, 0.7), part(other, 0.3)];
+      const part = (model: string, input: number, output: number) => ({
+        runtime: row.runtime, account: row.account, model, input, output,
+        cacheRead: Math.round(input * 0.85), cacheWrite: row.runtime === "claude" ? Math.round(input * 0.03) : 0,
+      });
+      // Preserve the seeded total and token counts. Assign only the share the actual
+      // Codex price covers to its priced model, and the remaining tokens to the unpriced model.
+      const full = row.runtime === "codex" ? estimateUsageBucketUsd(main, part(main, row.input, row.output)) : null;
+      const share = full ? Math.min(1, row.costUsd / full) : 0.7;
+      const input = Math.round(row.input * share);
+      const output = Math.round(row.output * share);
+      return [part(main, input, output), part(other, row.input - input, row.output - output)];
     };
     return { ...machine, runtimes, usage: {
       v: 1, accounts, history: { at: now, from, through, foldedAccounts: false, days: days.filter(row => row.day >= from) },

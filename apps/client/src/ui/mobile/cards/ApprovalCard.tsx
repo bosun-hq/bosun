@@ -3,6 +3,7 @@
 // server's read-only tools) is offered only when the signed request lists it, and first shows the exact bound action
 // and waits for 确认. Every decision goes through the desktop card's own path (`ui/cards/approvalChoices`): the store signs
 // it with this device's key, and nothing here decides for the user.
+import { CardSegments } from "../../cards/CardSegments";
 import { effect, signal, Text, token, View, type ViewRef } from "nsh";
 import { asGroup } from "../../a11y";
 import { STOP_TURN_LABEL, confirmText, SCOPE_LABEL } from "../../../data/approval-confirm";
@@ -18,11 +19,14 @@ import {
 } from "../../cards/approvalChoices";
 import {
   allowItemText, approvalDecidedLine, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, canRevokeApproval,
-  profileApprovalView, revokeApproval, scopeText,
+  approvalReceipt, profileApprovalView, revokeApproval, scopeText, wholeSummary,
 } from "../../cards/approvalView";
 import { FullAccessConfirmDialog } from "../../cards/FullAccessConfirmDialog";
 import { approvalGuardKey, reviewedFrame } from "../../cards/reviewedFrame";
 import { decisionGuard } from "../../decisionGuard";
+import { ExactAction } from "../../cards/ApprovalReceipt";
+import { DecisionFold, disclosure, DisclosureArrow } from "../../cards/CardMotion";
+import { MeasuredCommand } from "../../cards/MeasuredCommand";
 import { ApprovalCommand } from "../../cards/ApprovalCommand";
 import { createCommandLock } from "../../cards/commandLock";
 import { DiffBlock } from "../../Code";
@@ -68,7 +72,7 @@ function MobileApprovalCmdBox(props: {
   boxClass: string;
 }) {
   const { id, command, unfolded, cmd, boxClass } = props;
-  const { showFoldedPreview, previewText, stateKey, setWrapped, onRenderedFor, cue, clamped, toggle } = cmd;
+  const { showFoldedPreview, previewText, cue, clamped, toggle } = cmd;
   let boxRef: ViewRef | undefined;
   const viewportRef = () => boxRef;
   return (
@@ -77,21 +81,7 @@ function MobileApprovalCmdBox(props: {
         <If when={!showFoldedPreview()} else={
           <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{previewText()}</Text>
         }>
-          <Each of={[stateKey()]} key={(k) => k}>
-            {(k) => {
-              const onRendered = onRenderedFor(k());
-              return (
-                <ApprovalCommand
-                  text={command()}
-                  testID={`full-command:${id()}`}
-                  clampLines={unfolded() ? undefined : 3}
-                  onClamp={unfolded() ? undefined : setWrapped}
-                  onRendered={onRendered}
-                  viewportRef={viewportRef}
-                />
-              );
-            }}
-          </Each>
+          <MeasuredCommand id={id} command={command} unfolded={unfolded} cmd={cmd} viewportRef={viewportRef} />
         </If>
       </View>
       <If when={cue()}><Caption testID={`command-hidden:${id()}`}>{cue()}</Caption></If>
@@ -114,26 +104,41 @@ function MobileDecidedApproval(props: {
   const { id, item, store, approved, revoked, revokeFailed, revoke } = props;
   const { rowRef, onLayout } = revoke;
   const revokePress = revoke.press("revoke", () => void revokeApproval(store, item()));
+  const open = () => store.card<boolean>(id(), "receiptOpen", false);
+  const details = disclosure(open, () => `${store.loadedId()}:${id()}`);
+  const time = () => approvalReceipt(store, item()).at;
+  const line = () => approvalDecidedLine(store, item());
   return (
-    <View {...asGroup} testID={`approval:${id()}`} accessibilityLabel={[approvalDecidedLine(store, item()), item().cancellation].filter(Boolean).join(" · ")}
-      class="gap-0.5 px-1 py-1.5">
-      <View class="flex-row items-center gap-2">
-        <Icon name={approved() ? "check" : "x"} size={14} color={approved() ? token("success-fg") : token("description")} />
-        <Text class="min-w-0 flex-1 text-[13px] leading-[18px] text-subtitle">{approvalDecidedLine(store, item())}</Text>
-      </View>
-      <View class="pl-[22px]">
-        <Text testID={`approval-result:${id()}`} class="text-[13px] leading-[18px]" classList={{ "text-subtitle": !!item().cancellation, "text-helper": !item().cancellation }}>
-          {approvalResult(store, item())}
-        </Text>
+    <View {...asGroup} ref={details.ref} testID={`approval:${id()}`} class="gap-0.5 px-1"
+      accessibilityLabel={[line(), item().cancellation].filter(Boolean).join(" · ")}>
+      <View class="min-h-11 flex-row items-center gap-2">
+        <View ref={touch(`receipt-toggle:${id()}`)} testID={`receipt-toggle:${id()}`} role="button"
+          accessibilityLabel={open() ? "收起审批详情" : "展开审批详情"} accessibilityState={{ expanded: open() }}
+          onPress={() => store.setCard(id(), { receiptOpen: !open() })}
+          class="min-h-11 min-w-0 flex-1 flex-row items-center gap-2">
+          <Icon name={approved() ? "check" : "x"} size={14}
+            color={approved() ? token("success-fg") : item().state === "declined" ? token("danger") : token("description")} />
+          <Text testID={`approval-result:${id()}`} class="min-w-0 flex-1 text-[13px] leading-[18px] text-subtitle"
+            classList={{ truncate: !wholeSummary(item()) }}>{line()}</Text>
+          <If when={time()}>{at => <Text class="shrink-0 text-xs tabular-nums text-helper">{at()}</Text>}</If>
+          <DisclosureArrow open={open()} />
+        </View>
         <If when={canRevokeApproval(store, item())}>
-          <View ref={rowRef} onLayout={onLayout} class="self-start">
+          <View ref={rowRef} onLayout={onLayout}>
             <CardButton testID={`revoke:${id()}`} label="撤销" variant="plain" disabled={revoke.locked()} press={revokePress} />
           </View>
         </If>
-        <If when={revoked()}><Caption testID={`revoked:${id()}`}>已撤销</Caption></If>
-        <If when={revokeFailed()}><Caption tone="danger">没能撤销</Caption></If>
-        <If when={item().feedback}>{(f) => <Text class="text-[13px] leading-[18px] text-subtitle">{`你的回复：${f()}`}</Text>}</If>
       </View>
+      <If when={revoked()}><Caption testID={`revoked:${id()}`}>已撤销</Caption></If>
+      <If when={revokeFailed()}><Caption tone="danger">没能撤销</Caption></If>
+      <If when={item().feedback}>{(f) => <Text class="text-[13px] leading-[18px] text-subtitle">{`你的回复：${f()}`}</Text>}</If>
+      <If when={open()}>
+        <View testID={`receipt-details:${id()}`} class="gap-1.5 pl-[22px]" style={{ opacity: details.opacity }}>
+          <Text class="text-[13px] leading-[18px] text-description">{approvalResult(store, item())}</Text>
+          <If when={item().reason && !item().cancellation}><Caption>{`原因：${item().reason}`}</Caption></If>
+          <ExactAction item={item()} mobile />
+        </View>
+      </If>
     </View>
   );
 }
@@ -299,19 +304,19 @@ function MobileAllowMorePanel(props: {
 }) {
   const { id, item, scopes, fa, locked, onCloseMore, onOpenFullAccess, compact } = props;
   const panelClass = `gap-1.5 rounded-xl border border-hairline p-2.5 ${compact ? "bg-surface" : "bg-fill-weak"}`;
-  const rowClass = `rounded-lg px-3 py-2 active:bg-fill ${compact ? "bg-fill-weak" : "bg-surface"}`;
+  const rowClass = `min-h-11 justify-center rounded-lg px-3 py-2 active:bg-fill ${compact ? "bg-fill-weak" : "bg-surface"}`;
   return (
     <View testID={`allow-more-panel:${id()}`} class={panelClass}>
       <Each of={scopes()} key={(x) => x.scope}>
         {(x) => (
-          <View role="button" testID={`scope:${id()}:${x().scope}`} disabled={locked()}
+          <View ref={touch(`scope:${id()}:${x().scope}`)} role="button" testID={`scope:${id()}:${x().scope}`} disabled={locked()}
             onPress={() => { onCloseMore(); x().open(); }} class={rowClass}>
             <Text class="text-[15px] font-medium text-title">{allowItemText[x().scope].title(item())}</Text>
             <If when={allowItemText[x().scope].note}>{(note) => <Caption>{note()}</Caption>}</If>
           </View>
         )}
       </Each>
-      <View role="button" testID={`allow-full-access:${id()}`} disabled={locked() || !fa().allowed}
+      <View ref={touch(`allow-full-access:${id()}`)} role="button" testID={`allow-full-access:${id()}`} disabled={locked() || !fa().allowed}
         onPress={() => { if (locked() || !fa().allowed) return; onCloseMore(); onOpenFullAccess(); }}
         class={rowClass} classList={{ "opacity-[.45]": locked() || !fa().allowed }}>
         <Text class="text-[15px] font-medium text-title">本线程不再询问</Text>
@@ -348,23 +353,9 @@ function MobileApprovalRememberBox(props: {
         </Each>
       </If>
       <If when={pin() && (pin()!.scope === "project" || pin()!.scope === "machine") && choices().remember.length > 1}>
-        <View role="radiogroup" class="flex-row gap-2">
-          <Each of={choices().remember} key={(x) => x}>
-            {(scope) => {
-              const sc = scope();
-              return (
-                <View ref={touch(`remember-scope:${id()}:${sc}`)} role="radio" testID={`remember-scope:${id()}:${sc}`}
-                  accessibilityLabel={SCOPE_LABEL[sc]} accessibilityState={{ selected: pin()?.scope === sc }}
-                  onPress={() => chooseScope(store, item(), sc)} class="items-center justify-center" style={{ minHeight: 44 }}>
-                  <View class="h-[34px] items-center justify-center rounded-full px-3.5"
-                    classList={{ "bg-primary": pin()?.scope === sc, "bg-fill": pin()?.scope !== sc }}>
-                    <Text class={`text-[15px] ${pin()?.scope === sc ? "text-primary-foreground" : "text-subtitle"}`}>{SCOPE_LABEL[sc]}</Text>
-                  </View>
-                </View>
-              );
-            }}
-          </Each>
-        </View>
+        <CardSegments phone items={choices().remember} label={scope => SCOPE_LABEL[scope]}
+          id={scope => `remember-scope:${id()}:${scope}`} selected={scope => pin()?.scope === scope}
+          disabled={locked()} select={scope => { if (!locked()) chooseScope(store, item(), scope); }} />
       </If>
       <If when={longPreview()}>
         <LinkRow testID={`remember-expand:${id()}`} label={expanded() ? "收起" : "展开完整内容"} onPress={togglePreview} />
@@ -429,6 +420,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
   const badge = <CardBadge large text={historical() ? "历史审批" : "等你批准"} tone={historical() ? "muted" : "warning"} />;
 
   return (
+    <DecisionFold identity={() => `${s.loadedId()}:${id()}`} pending={pending() && !historical()} resolved={!pending()}>
     <If when={pending()} else={
       <MobileDecidedApproval id={id} item={item} store={s} approved={approved} revoked={revoked} revokeFailed={revokeFailed} revoke={revoke} />
     }>
@@ -482,7 +474,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
               <CardButton testID={`approve:${id()}`} variant="primary" label={profileApprovalView(s, item())?.view?.approve ?? "批准一次"} grow disabled={locked() || commandLocked()} press={approvePress} />
             </If>
             <If when={!s.readOnlyChild() && !item().profile && !item().onceOnly}>
-              <CardButton testID={`allow-menu:${id()}`} label="允许更多" disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
+              <CardButton testID={`allow-menu:${id()}`} label="允许更多" grow disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
             </If>
             <If when={reject() === "decline"}>
               <CardButton testID={`decline:${id()}`} label="拒绝" grow disabled={locked()} press={declinePress} />
@@ -514,6 +506,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
         </If>
       </PhoneCard>
     </If>
+    </DecisionFold>
   );
 }
 
@@ -561,6 +554,7 @@ export function MobileCompactApproval(props: {
   const stopPress = reviewed.press("stop", () => void stopApprovalTurn(s, item(), getReviewed()), { narrow: true });
   // What the one-line subject leaves out of a command, in words (as the desktop row says it).
   return (
+    <DecisionFold identity={() => `${s.loadedId()}:${id()}`} pending={state() === "pending" && !historical()} resolved={state() !== "pending"}>
     <If when={state() === "pending" && !historical()} else={
       <View testID={`subagent-approval:${id()}`} class="flex-row items-center gap-2">
         <Icon name={approved() ? "check" : "x"} size={14} color={approved() ? token("success-fg") : token("description")} />
@@ -609,7 +603,7 @@ export function MobileCompactApproval(props: {
         <View ref={rowRef} onLayout={onLayout} class="flex-row flex-wrap gap-2">
           <CardButton testID={`subagent-approve:${id()}`} variant="primary" label="批准一次" grow disabled={locked() || commandLocked()} press={approvePress} />
           <If when={!s.readOnlyChild() && !item().onceOnly}>
-            <CardButton testID={`allow-menu:${id()}`} label="允许更多" disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
+            <CardButton testID={`allow-menu:${id()}`} label="允许更多" grow disabled={locked()} onPress={() => moreOpen.update((v) => !v)} />
           </If>
           <If when={rejectDecision(item()) === "decline"}>
             <CardButton testID={`subagent-decline:${id()}`} label="拒绝" grow disabled={locked()} press={declinePress} />
@@ -631,5 +625,6 @@ export function MobileCompactApproval(props: {
         <If when={notice()}><Caption testID={`subagent-approval-notice:${id()}`} tone="warning">{notice()}</Caption></If>
       </View>
     </If>
+    </DecisionFold>
   );
 }

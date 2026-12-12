@@ -1,16 +1,22 @@
 import { Scroll, signal, Text, token, View } from "nsh";
-import { installed, RuntimeDetail, RuntimeRows } from "../settings/RuntimeList";
+import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
+import { RuntimeDetail } from "../settings/RuntimeList";
+import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
+import { runnableRuntimes } from "../../models";
+import { compact } from "../../data/usageModel";
+import { windowLabel, pct } from "../../data/limits";
+import { runtimeNames, EXPERIMENTAL_TAG } from "../../data/runtime-labels";
+import { measured } from "../measure";
+import { touch } from "./touch";
 import { runtimeById, type RuntimeId } from "../../data/runtime-registry";
 import { cleanupOptions } from "../settings/machine-model";
-import { UsageSources } from "../settings/UsageSources";
 import { privateNetworkControl, workspaceCleanupControl } from "../settings/MachinePage";
 import { RuntimeUpdateSuggestion, updateChecksControl } from "../RuntimeUpdate";
-import { Dot, Icon } from "../kit";
+import { Dot, Icon, RuntimeTile } from "../kit";
 import type { MobileEnv } from "./env";
 import { machineIcon } from "./format";
 import { NavHeader } from "./kit";
 import { Block, PickerRow, SwitchRow } from "./settings/parts";
-import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
 import { machineIsOnline, machinePresenceText, presenceKnown } from "./settings/settingsModel";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
@@ -56,6 +62,52 @@ function PrivateNetworkGroup(props: { machine: () => Machine; store: Store }) {
   </If>;
 }
 
+const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
+
+function runtimeStatus(rt: RuntimeSummary, now: number) {
+  if (rt.apiKeyAuth) return "API 密钥授权";
+  const window = rt.limits.find(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining != null));
+  if (window) return `${windowLabel(window.window)} ${window.limited ? "已达上限" : `剩余 ${pct(window.remaining!)}`}`;
+  const reading = rt.nativeUsage?.find(r => r.unit === "%" || r.unit === "tokens");
+  if (reading) return `${reading.label} ${compact(reading.value)}${reading.unit === "%" ? "%" : " token"}`;
+  return "就绪";
+}
+
+// Read-only inventory. Details keep version, privacy and update information reachable.
+function AvailableRuntimes(props: { env: MobileEnv; machine: Machine }) {
+  const rows = () => runnableRuntimes(props.machine);
+  return (
+    <Block label="可用运行时" testID="machine-runtimes" footnote="运行时启停与用量来源请在该电脑的桌面端设置中管理。">
+      <Each of={rows()} key={rt => rt.id}>{(rt, i) => {
+        const label = runtimeNames[rt().id];
+        const id = `settings-runtime:${props.machine.id}:${rt().id}`;
+        const status = () => runtimeStatus(rt(), props.env.now());
+        return (
+          <View ref={touch(id)} testID={id} role="button" accessibilityLabel={[label, rt().version, status(), "详情"].filter(Boolean).join("，")}
+            onPress={() => props.env.nav.push({ kind: "runtime", id: props.machine.id, runtime: rt().id })}
+            class="min-h-[58px] flex-row items-center gap-3 px-3.5 py-2.5 active:bg-fill-weak" classList={{ "border-t border-hairline": i() > 0 }}>
+            <RuntimeTile runtime={label} size={32} brand />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="text-[15px] font-medium text-title">{label}</Text>
+                <If when={runtimeById(rt().id)?.experimental}><Text class="rounded bg-fill-weak px-1 text-[11px] text-description">{EXPERIMENTAL_TAG}</Text></If>
+                <If when={rt().version}>{version =>
+                  <Text ref={measured(`row:runtime:${rt().id}:version`)} class="min-w-0 grow text-right font-mono text-xs text-description" style={num}>{version()}</Text>
+                }</If>
+              </View>
+              <View ref={measured(`row:runtime:${rt().id}:login`)} class="flex-row items-center gap-1.5">
+                <Dot color="bg-success" size={6} />
+                <Text class="min-w-0 shrink text-[12.5px] text-description" style={num}>{status()}</Text>
+              </View>
+            </View>
+          </View>
+        );
+      }}</Each>
+      <If when={!rows().length}><Text class="px-3.5 py-4 text-sm text-description">暂无可用运行时</Text></If>
+    </Block>
+  );
+}
+
 export function MachineScreen(props: { env: MobileEnv; id: string }) {
   const { store, nav } = props.env;
   const machine = () => store.machine(props.id);
@@ -77,12 +129,7 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
                 </View>
               </If>
             </View>
-            <If when={current().runtimes}>
-              <Block label="智能体" testID="machine-runtimes" footnote={RUNTIME_CREDENTIAL_STATEMENT}>
-                <RuntimeRows machine={current()} store={store} push={runtime => nav.push({ kind: "runtime", id: current().id, runtime })} />
-              </Block>
-            </If>
-            <If when={current().machineSettings?.usageSources && store.source.commandActions?.addUsageSource}><UsageSources machine={current()} store={store} /></If>
+            <If when={current().runtimes}><AvailableRuntimes env={props.env} machine={current()} /></If>
             <RuntimeUpdateSuggestion machine={current()} store={store} />
             <UpdateChecksGroup machine={current} store={store} />
             <CleanupGroup machine={current} store={store} />
@@ -96,12 +143,15 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
 
 export function RuntimeScreen(props: { env: MobileEnv; id: string; runtime: RuntimeId }) {
   const machine = () => props.env.store.machine(props.id);
-  const runtime = () => machine() && installed(machine()!).find(rt => rt.id === props.runtime);
+  const runtime = () => runnableRuntimes(machine()).find(rt => rt.id === props.runtime);
   return <View class="min-h-0 flex-1">
-    <NavHeader title={runtimeById(props.runtime)?.label ?? ""} backLabel={machine()?.name ?? "机器"} onBack={props.env.nav.pop} />
+    <NavHeader title={runtime() ? runtimeNames[props.runtime] : "运行时"} backLabel={machine()?.name ?? "机器"} onBack={props.env.nav.pop} />
     <Scroll class="min-h-0 flex-1" contentClass="p-4">
-      <If when={runtime()} else={<Text class="text-description">机器未上报这个智能体</Text>}>{rt =>
-        <RuntimeDetail machine={machine()!} runtime={rt()} store={props.env.store} now={props.env.now} usage={() => props.env.nav.push({kind: "runtime-usage", runtime: props.runtime})} />
+      <If when={runtime()} else={<Text class="text-description">此运行时暂不可用</Text>}>{rt =>
+        <View class="gap-4">
+          <Text class="text-[13px] leading-[18px] text-description">{RUNTIME_CREDENTIAL_STATEMENT}</Text>
+          <RuntimeDetail machine={machine()!} runtime={rt()} store={props.env.store} now={props.env.now} usage={() => props.env.nav.push({kind: "runtime-usage", runtime: props.runtime})} />
+        </View>
       }</If>
     </Scroll>
   </View>;

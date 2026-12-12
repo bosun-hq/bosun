@@ -26,9 +26,9 @@ export function ShieldGlyph(props: { tone: ShieldTone; size?: number }) {
 /** The tool of an approval, as a quiet chip inside a sentence ("你批准了 [运行 git log]"). */
 export function ToolChip(props: { text: string; testID?: string; /** A host: it wraps, never cut (data/network-host.ts). */ whole?: boolean }) {
   return (
-    <View testID={props.testID} class="max-w-[320px] shrink flex-row items-center gap-1 rounded-md bg-fill px-1.5 py-px">
+    <View testID={props.testID} class="min-w-0 max-w-[320px] shrink flex-row items-center gap-1 rounded-md bg-fill px-1.5 py-px">
       <Icon name="terminal" size={12} color={ink.title} />
-      <Text class="shrink text-xs text-title" classList={{ truncate: !props.whole }}>{props.text}</Text>
+      <Text class="min-w-0 shrink text-xs text-title" classList={{ truncate: !props.whole }}>{props.text}</Text>
     </View>
   );
 }
@@ -40,7 +40,7 @@ export function BusyRing(props: { onPrimary?: boolean; size?: number; testID?: s
   return (
     <View testID={props.testID} style={{ width: size(), height: size() }}>
       <View class="opacity-30"><Icon name="spinnerTrack" size={size()} color={color()} /></View>
-      <View class="absolute left-0 top-0 animate-spin" style={{ width: size(), height: size() }}>
+      <View class="absolute left-0 top-0 animate-spin motion-reduce:animate-none" style={{ width: size(), height: size() }}>
         <Icon name="spinnerArc" size={size()} color={color()} />
       </View>
     </View>
@@ -150,6 +150,7 @@ export function Indicator(props: { checked: boolean; multi: boolean }) {
 
 /** `.opt`: an option row; checked ones get a surface and a 2pt ring. */
 export function OptionRow(props: {
+  rowRef?: (node: ViewRef | null | undefined) => void;
   testID?: string;
   checked: boolean;
   multi: boolean;
@@ -161,7 +162,9 @@ export function OptionRow(props: {
 }) {
   return (
     <View
+      ref={props.rowRef}
       role={props.multi ? "checkbox" : "radio"}
+      focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={{ checked: props.checked }}

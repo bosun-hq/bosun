@@ -419,6 +419,7 @@ async function probeCodex(
   // An API-key login is not a subscription sign-in: it reads as unknown, which blocks nothing (dispatch stops only on
   // logged_out). Another login without a verified identity is still a sign-in.
   if (!id) return { login: type === "apiKey" ? "unknown" as const : "logged_in" as const, accounts: [], rateLimits: [],
+    ...(type === "apiKey" && { apiKeyAuth: true as const }),
     problem: null, models, catalogProblem: modelProblem };
   const probed: ProbedAccount = {
     id,
@@ -509,7 +510,8 @@ export async function probeCodexRow({ binary, env, timeoutMs, now, options, rate
     options.skipQuota ? "inventory" : "both");
   rateLimits.push(...codex.rateLimits);
   if (codex.runtimeQuota) runtimeQuota.codex = codex.runtimeQuota;
-  return { login: codex.login, accounts: codex.accounts, models: codex.models, catalogProblem: codex.catalogProblem };
+  return { login: codex.login, accounts: codex.accounts, models: codex.models, catalogProblem: codex.catalogProblem,
+    ...("apiKeyAuth" in codex && codex.apiKeyAuth && { apiKeyAuth: true as const }) };
 }
 
 /** The Antigravity CLI: its version gate, then the cached or fresh sign-in check over ACP. */
@@ -634,10 +636,11 @@ export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row:
     let accounts: ProbedAccount[] = [];
     let models: RuntimeModel[] | undefined;
     let catalogProblem: ModelCatalogProblem | undefined;
+    let apiKeyAuth: true | undefined;
     let finalVersion = version;
     if (spec.probe) {
       const probed = await spec.probe({ ...context, parsedVersion: version }) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] };
-      ({ login, accounts, models, catalogProblem } = probed);
+      ({ login, accounts, models, catalogProblem, apiKeyAuth } = probed);
       if (probed.version !== undefined) finalVersion = probed.version;
     } else {
       const info = await spec
@@ -649,7 +652,7 @@ export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row:
     // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
     const health: HealthCheck = healthy(at);
     return { ...base, installed: true, path: binary, version: finalVersion, login, accounts, health,
-      ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
+      ...(apiKeyAuth && { apiKeyAuth }), ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
   });
   const runtimes = await Promise.all(probes.map(async probe => {
     const row = await probe;

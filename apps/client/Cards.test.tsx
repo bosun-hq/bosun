@@ -51,12 +51,14 @@ test("question: several questions, recommended option, number keys, other, then 
 
 test("question: answered and skipped states, raw data only on demand", async () => {
   const app = await start("t-release");
+  await app.scroll("id:timeline", -2_000); // Earlier answers are above the pinned question.
   await app.waitFor("id:question:rel-q0");
   expect(app.shows("id:question:rel-q0 >> text:已回答")).toBe(true);
   expect(app.shows("id:question:rel-q0 >> text:fix/agent-update")).toBe(true);
   expect(text(app)).not.toContain("AskUserQuestion");
   await app.press("id:raw:rel-q0");
   expect(text(app)).toContain("AskUserQuestion");
+  await app.scroll("id:timeline", 420); // The opened raw payload pushes the next card down.
   expect(app.shows("id:question:rel-q1 >> text:已跳过")).toBe(true);
   expect(text(app)).toContain("10 分钟没有回答，Claude 按推荐项「自动回滚到上一版」继续了。");
 });
@@ -200,6 +202,7 @@ test("approvals: decline an MCP tool with feedback", async () => {
 
 test("tool calls: failed ones open, others open on press", async () => {
   const app = await start("t-release");
+  await app.scroll("id:timeline", -2_000);
   await app.waitFor("id:tools:rel-t1");
   expect(app.shows("id:call-output:rel-t1:c3 >> text:curl: (7) Failed to connect to pay.example port 443")).toBe(true);
   expect(app.shows("id:call-output:rel-t1:c1")).toBe(false);
@@ -248,8 +251,10 @@ test("notices: 取消排队 appears with queued messages and drops them", async 
 
 test("raw JSON stays behind 查看原始数据: question, plan, tool calls", async () => {
   const app = await start("t-release");
-  await app.waitFor("id:question:rel-q0");
   await app.waitFor("id:plan-review:rel-pr1");
+  expect(looksLikeJson(app)).toBe(false);
+  await app.scroll("id:timeline", -2_000); // Earlier answers are above the pinned question.
+  await app.waitFor("id:question:rel-q0");
   await app.waitFor("id:tools:rel-t1");
   expect(looksLikeJson(app)).toBe(false);
   expect(text(app)).toContain("查看原始数据");
