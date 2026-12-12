@@ -121,6 +121,7 @@ Expose these as semantic tokens (CSS variables or utility classes) and consume o
 ## Components
 
 - **Button**: pill, 40px high (32px small). Primary is near-black in light and near-white in dark, not brand color. Secondary uses `fill`, tertiary is text-only with a hover fill.
+- **Tabs & Segmented Control (unified)**: soft-rounded `fill-weak` track (`8px` radius, `2px` padding, `28–32px` high; `10px` radius for `36–40px`) with raised `surface-strong` active thumb (`6px` radius, `0 1px 2px rgba(0,0,0,.06)`, `text-title` 500; inactive `text-description` 500). Use this one style consistently for all horizontal tabs and segmented switchers across desktop and mobile.
 - **Status**: a 6px colored dot plus a neutral label. Color lives only on the dot. In-progress states pulse the dot.
 - **Badge**: only for states that need attention. Tinted `-bg`, `-border`, `-fg` of one status color, short text, optional 12px icon.
 - **Chip**: neutral `fill` background for categories, repos and tags. Dashed border for fallback or inherited values. Monospace for IDs.

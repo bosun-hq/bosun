@@ -14,19 +14,19 @@ Picks one value from 2–5 short, visible peer options (a mode, period, view or 
 
 ## Anatomy
 
-1. **Shell**: pill track with `fill-weak` and a 1px inset `border-light`.
-2. **Items**: equal-height pills inside the shell; text, icon plus text, or icon only.
-3. **Selected indicator**: a raised pill behind the selected item, sliding between items.
+1. **Shell**: soft-rounded track (`8px` radius for compact 28–32px; `10px` for 36–40px) with `fill-weak` background and `2px` padding.
+2. **Items**: equal-height soft-rounded segments (`6px` radius inside `8px` shell; `8px` inside `10px` shell); text, icon plus text, or icon only.
+3. **Selected indicator**: a raised `surface-strong` segment (`0 1px 2px rgba(0, 0, 0, .06)`) behind the selected item.
 4. **Count** (optional): a plain number after the label.
 
 ## Sizes
 
-| Size | Shell height | Shell padding | Item gap | Item height | Item padding x | Radius | Font | Icon | Icon ↔ text |
+| Size | Shell height | Shell padding | Item gap | Item height | Item padding x | Shell / Item Radius | Font | Icon | Icon ↔ text |
 |---|---|---|---|---|---|---|---|---|---|
-| 32 | 32px | 2px | 2px | 28px | 8px | pill | Body 12/16, 500 | 14px | 4px |
-| 36 | 36px | 2px | 2px | 32px | 12px | pill | Body 14/20, 500 | 14px | 6px |
-| 40 (default) | 40px | 2px | 2px | 36px | 12px | pill | Body 14/20, 500 | 14px | 6px |
-| 48 | 48px | 2px | 2px | 44px | 16px | pill | Body 16/24, 500 | 16px | 6px |
+| 28 (compact toolbar) | 28px | 2px | 2px | 24px | 10px | 8px / 6px | Body 12/16, 500 | 13px | 4px |
+| 32 (default dense) | 32px | 2px | 2px | 28px | 10px | 8px / 6px | Body 12/16, 500 | 14px | 5px |
+| 36 | 36px | 2px | 2px | 32px | 12px | 10px / 8px | Body 14/20, 500 | 14px | 6px |
+| 40 (mobile / touch) | 40px | 2px | 2px | 36px | 12px | 10px / 8px | Body 14/20, 500 | 16px | 6px |
 
 - Icon-only items are square (min width = item height) and need an accessible name.
 - Count: Body 12/16, 500, `text-description`, tabular figures, 6px after the label.
@@ -89,14 +89,14 @@ Motion: text color 100ms ease-out. The indicator slides to the new item over 150
 </div>
 
 <style>
-.seg { display: inline-flex; align-items: center; gap: 2px; height: 40px; padding: 2px;
-  border-radius: 9999px; background: var(--fill-weak); box-shadow: inset 0 0 0 1px var(--border-light); }
-.seg__item { display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  height: 36px; min-width: 36px; padding: 0 12px; border: 0; border-radius: 9999px; background: transparent;
-  font: 500 14px/20px var(--font-body); color: var(--text-description); white-space: nowrap; cursor: pointer;
+.seg { display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 2px;
+  border-radius: 8px; background: var(--fill-weak); }
+.seg__item { display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  height: 24px; min-width: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent;
+  font: 500 12px/16px var(--font-body); color: var(--text-description); white-space: nowrap; cursor: pointer;
   transition: color 100ms ease-out, background-color 150ms ease-out; }
 .seg__item:hover { color: var(--text-title); }
-.seg__item[aria-checked="true"] { color: var(--text-title); background: var(--surface-strong); box-shadow: var(--shadow-default); }
+.seg__item[aria-checked="true"] { color: var(--text-title); background: var(--surface-strong); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
 .seg__item:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--focus); }
 .seg__item:disabled { color: var(--text-disabled); cursor: default; }
 .seg__count { font: 500 12px/16px var(--font-body); color: var(--text-description); font-variant-numeric: tabular-nums; }

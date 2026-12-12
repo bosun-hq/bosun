@@ -6,19 +6,17 @@ Choose by behavior: tabs swap panels or routes. A control that filters one list 
 
 ## Anatomy
 
-1. **Tab list**: a row of triggers; scrolls horizontally when it overflows.
-2. **Trigger**: label, optional 16px leading icon, optional count in `text-description`.
-3. **Indicator**: underline (navigation tabs) or filled pill (section tabs).
+1. **Tab list**: a compact soft-rounded segmented rail (`fill-weak`, `8px` radius, `2px` padding); scrolls horizontally when it overflows.
+2. **Trigger**: label (`font-weight: 500`), optional 14px leading icon, optional count in `text-description`.
+3. **Indicator**: raised `surface-strong` soft-rounded thumb (`6px` radius, `0 1px 2px rgba(0, 0, 0, .06)`) — **unified across all horizontal tabs and segmented controls** (do not mix full-pill tabs and underline tabs on product screens).
 4. **Panel**: the content for the selected trigger.
 
 ## Variants and sizes
 
 | Variant | Row height | Trigger padding | Gap | Typography | Indicator | Container |
 |---|---|---|---|---|---|---|
-| Underline (navigation) | 48px (44px dense) | 0 2px | 24px (20px below 768px) | Body 16/24, 500 (15/24 dense) | 20×2px bar, `primary`, 2px radius, centered under label, overlapping the 1px row border | Transparent; 1px `border-light` bottom on the row |
-| Pill (section) | 40px group, 32px triggers | 0 12px | 4px, group padding 4px | Body 14/20, 500 | Selected trigger `fill` background | `fill-weak` group, pill radius |
-| Fill (compact panels, code languages) | 36px triggers | 8px 12px | 12px | Body 14/20, 500 | Selected trigger `fill` background | Transparent |
-| Vertical (settings) | 36px items | 8px 12px | 2px | Body 14/20, 500 | Selected item `fill`; optional 2px `primary` bar on the leading edge | Transparent, 200–240px column |
+| **Segmented Tabs (default horizontal)** | 28px compact / 32px standard (36px mobile) | 0 10px (0 12px standard) | 2px, shell padding 2px | Body 12/16 or 13/18, 500 | Raised `surface-strong`, `6px` radius (`8px` for 36px), `0 1px 2px rgba(0,0,0,.06)` | `fill-weak`, `8px` radius (`10px` for 36px) |
+| Vertical (settings sidebar only) | 34–36px items | 0 10px | 2px | Body 13.5/20, 400 / 500 selected | Selected item `fill`, `9px` radius | Transparent, 220–248px column |
 
 - Count after a label: Body 12/16, 500, `text-description`, `tabular-nums`, 6px after the label. Plain number, no pill.
 - Leading icon: 16px, `currentColor`, 6px gap.
@@ -74,24 +72,17 @@ Selected labels do not change weight; only color and indicator change, so widths
 <div class="panel" role="tabpanel" id="p-ov" aria-labelledby="t-ov" tabindex="0">…</div>
 
 <style>
-.tabs { display: flex; gap: 24px; height: 48px; border-bottom: 1px solid var(--border-light);
-  overflow-x: auto; scrollbar-width: none; }
-.tab { position: relative; display: inline-flex; align-items: center; gap: 6px; flex: none;
-  padding: 0 2px; border: 0; background: none; cursor: pointer;
-  font: 500 16px/24px var(--font-body); color: var(--text-description); transition: color 100ms ease-out; }
+.tabs { display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 2px;
+  border-radius: 8px; background: var(--fill-weak); overflow-x: auto; scrollbar-width: none; }
+.tab { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: none;
+  height: 24px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; cursor: pointer;
+  font: 500 12px/16px var(--font-body); color: var(--text-description); white-space: nowrap;
+  transition: color 100ms ease-out, background-color 150ms ease-out; }
 .tab:hover { color: var(--text-title); }
-.tab[aria-selected="true"] { color: var(--text-title); }
-.tab[aria-selected="true"]::after { content: ""; position: absolute; left: 50%; bottom: -1px;
-  width: 20px; height: 2px; margin-left: -10px; border-radius: 2px; background: var(--primary); }
+.tab[aria-selected="true"] { color: var(--text-title); background: var(--surface-strong); box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
 .tab:disabled { color: var(--text-disabled); cursor: default; }
-.tab:focus-visible { outline: none; border-radius: 8px;
+.tab:focus-visible { outline: none;
   box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--focus); }
 .tab__n { font: 500 12px/16px var(--font-body); color: var(--text-description); font-variant-numeric: tabular-nums; }
-
-.pills { display: inline-flex; gap: 4px; padding: 4px; border-radius: 9999px; background: var(--fill-weak); }
-.pill { height: 32px; padding: 0 12px; border: 0; border-radius: 9999px; background: none;
-  font: 500 14px/20px var(--font-body); color: var(--text-subtitle); }
-.pill:hover { background: var(--fill-weak); color: var(--text-title); }
-.pill[aria-selected="true"] { background: var(--fill); color: var(--text-title); }
 </style>
 ```

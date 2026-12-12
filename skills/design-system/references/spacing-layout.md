@@ -33,11 +33,11 @@ Odd values (2, 6, 10, 14px) exist only inside components to optically align text
 | Radius | Use |
 |---|---|
 | 4–6px | Inline code, keyboard hints, tiny focus outlines |
-| 8px | Tooltips, small controls |
-| 12px | Menus and menu items, alerts, code blocks, row hover |
+| 6–8px | Segmented tabs active thumb (`6px`), segmented tabs rail (`8px`), tooltips, small controls |
+| 10–12px | Touch segmented tabs (`10px` rail / `8px` thumb), menus and menu items, alerts, code blocks, row hover |
 | 16px | Cards, dialogs |
 | 20–24px | Large panels, workspace surfaces, toasts, mobile sections |
-| pill | Buttons, inputs, chips, badges, status, segmented controls, table header |
+| pill | Buttons, chips, badges, status |
 
 ## Page shell
 
