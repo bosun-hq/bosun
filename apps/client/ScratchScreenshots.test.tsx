@@ -27,6 +27,7 @@ test("the list, the row menus and the confirmation in a native window", async ()
   await app.waitFor("id:scratch-remove-error");
   await shot(app, "confirm-uncertain");
   await app.press("id:scratch-remove-cancel");
+  await app.waitFor("id:scratch-remove-dialog", { state: "gone", timeout: 250 });
   await app.press("id:scratch-menu:t-release");
   await app.waitFor("id:scratch-remove:t-release");
   await shot(app, "menu-busy");
