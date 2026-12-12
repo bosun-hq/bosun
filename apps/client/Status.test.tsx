@@ -94,6 +94,12 @@ test("folded readings remain in the detail popover, and a limited account remain
   await app.setViewport(1100, 900);
   expect(app.shows("id:quota:DSH")).toBe(false);
   expect(app.shows("id:status-quota-more >> text:+1")).toBe(true);
+  for (const target of ["id:quota-logo:Codex", "id:quota:Codex >> text:Codex", "id:status-quota-more >> text:+1"]) {
+    await app.drag(target, { x: 0, y: 0 });
+    await app.waitFor("id:quota-block:DSH");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:quota-details", { state: "gone" });
+  }
   await app.setViewport(960, 900);
   expect(app.shows("id:quota:Claude Code >> id:quota-meter:Claude Code")).toBe(true);
   expect(app.shows("id:quota:Claude Code >> text:0%")).toBe(true);

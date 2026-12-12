@@ -117,6 +117,8 @@ type RuntimeSpec = {
   experimental?: true;
   /** Signed API-key authentication can enable dispatch without a subscription account. */
   apiKeyAuth?: true;
+  /** Status bar brand asset. Other runtimes keep their registry glyph. */
+  statusLogo?: "antigravityLogo" | "claudeLogo" | "codexLogo" | "cursorLogo" | "openCodeLogo";
   /** The mark in the model pickers. */
   mark: { icon: MarkGlyph; color: MarkColor; tile: string };
   series?: RuntimeSeries;
@@ -195,6 +197,7 @@ function experimentalStatement(name: string, machine: string): string[] {
 const ENTRIES = {
   claude: {
     label: "Claude Code",
+    statusLogo: "claudeLogo",
     shortLabel: "Claude",
     mark: { icon: "asterisk", color: "series-claude", tile: "bg-series-claude/15" },
     series: { match: "Claude", precedence: 1, dot: "bg-series-claude", tile: "bg-series-claude/15", ink: "series-claude", chart: "fish-6",
@@ -225,6 +228,7 @@ const ENTRIES = {
   },
   codex: {
     label: "Codex",
+    statusLogo: "codexLogo",
     shortLabel: "Codex",
     apiKeyAuth: true,
     mark: { icon: "hexagonDot", color: "series-codex", tile: "bg-series-codex/15" },
@@ -287,6 +291,7 @@ const ENTRIES = {
   },
   agy: {
     label: "Antigravity",
+    statusLogo: "antigravityLogo",
     shortLabel: "Antigravity",
     experimental: true,
     mark: { icon: "arrowUp", color: "fish-1", tile: "bg-fish-1/15" },
@@ -346,6 +351,7 @@ const ENTRIES = {
   },
   cursor: {
     label: "Cursor",
+    statusLogo: "cursorLogo",
     shortLabel: "Cursor",
     experimental: true,
     mark: { icon: "play", color: "fish-2", tile: "bg-fish-2/15" },
@@ -364,6 +370,7 @@ const ENTRIES = {
   },
   opencode: {
     label: "OpenCode",
+    statusLogo: "openCodeLogo",
     shortLabel: "OpenCode",
     experimental: true,
     mark: { icon: "terminal", color: "fish-3", tile: "bg-fish-3/15" },

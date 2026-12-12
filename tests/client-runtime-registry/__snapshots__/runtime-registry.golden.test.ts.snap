@@ -20581,7 +20581,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20599,7 +20599,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20654,7 +20654,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20672,7 +20672,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20727,7 +20727,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20745,7 +20745,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20782,7 +20782,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",

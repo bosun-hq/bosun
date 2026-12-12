@@ -1,4 +1,4 @@
-import { cleanup, computed, createAnimatedValue, effect, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, Image, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
 import { Popover, Switch, Tooltip } from "nsh/base";
 import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
@@ -19,6 +19,19 @@ import { glidingHighlight } from "./glidingHighlight";
 import { SmallButton } from "./limits/parts";
 import { animateTo, EASE, MOTION, opacityTransition, popupMotion, tooltipWarmGroup } from "./motion";
 import { measured } from "./measure";
+import antigravityLogo from "../../assets/brand/runtimes/antigravity-color.svg";
+import claudeLogo from "../../assets/brand/runtimes/claude-color.svg";
+import codexLogo from "../../assets/brand/runtimes/codex-color.svg";
+import cursorLogo from "../../assets/brand/runtimes/cursor.svg";
+import openCodeLogo from "../../assets/brand/runtimes/opencode.svg";
+
+const statusLogos = {
+  antigravityLogo: { src: antigravityLogo, mono: false },
+  claudeLogo: { src: claudeLogo, mono: false },
+  codexLogo: { src: codexLogo, mono: false },
+  cursorLogo: { src: cursorLogo, mono: true },
+  openCodeLogo: { src: openCodeLogo, mono: true },
+};
 
 export { KEEP_AWAKE_KEY };
 const statusLabel: Record<ConnectionState, string> = {
@@ -87,7 +100,9 @@ function statusTips(blocked: () => boolean, layout: () => string) {
         hovered = id;
         warm.enter(id, show);
       },
-      onMouseLeave: hide, onPressDown: hide,
+      // A press-down handler makes each nested tip the native click target.
+      // Cancel the pending hint without claiming the enclosing popover's press.
+      onMouseLeave: hide, onTouchStart: hide,
       onFocus: show, onBlur: hide,
       tooltip: <Tooltip delay={Infinity} placement="top" offset={6}
         open={active() === id && !blocked()}
@@ -112,6 +127,10 @@ function QuotaLine(props: {
   const intrinsic = signal(0);
   effect(() => { if (intrinsic()) props.onWidth(row(), intrinsic()); });
   const mark = () => runtimeMark(row().runtime);
+  const logo = () => {
+    const key = runtimeByLabel(row().runtime)?.statusLogo;
+    return key && statusLogos[key];
+  };
   const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
   const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
     row().limited && row().remaining == null ? "" : row().value, row().period].filter(Boolean).join(" ");
@@ -142,7 +161,12 @@ function QuotaLine(props: {
     <View {...tip} testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
       onLayout={({ bounds }) => intrinsic.set(bounds.size.width)}
       class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()}>
-      <View class="shrink-0"><Icon name={mark().icon} size={13} color={token(mark().color)} /></View>
+      <View class="shrink-0">
+        <If when={logo()} else={<Icon decorative name={mark().icon} size={13} color={token(mark().color)} />}>
+          {asset => <Image testID={`quota-logo:${row().runtime}`} accessibilityElementsHidden importantForAccessibility="no"
+            src={asset().src} style={{ width: 13, height: 13, tintColor: asset().mono ? token("body") : undefined }} />}
+        </If>
+      </View>
       <If when={props.width >= 360}><StatusText>{runtimeShort(row().runtime)}</StatusText></If>
       <If when={row().remaining != null && props.width >= 360}>
         <View ref={measured(`desk:quota-track:${row().runtime}`)} testID={`quota-meter:${row().runtime}`} class="h-1 w-[38px] shrink-0 overflow-hidden rounded-full bg-fill">
