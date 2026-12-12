@@ -1,6 +1,7 @@
-import { computed, effect, signal, Text, View, type JSX } from "nsh";
+import { batch, computed, effect, signal, Text, View, type JSX } from "nsh";
 import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
-import { runnableRuntimes, runtimeAuthenticated } from "../../models";
+import { runnableRuntimes, runtimeAuthenticated, visibleRuntimes } from "../../models";
+import { usageHistory } from "../../data/usage-history";
 import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
 import { runtimeLoginLabel, runtimeNames, windowLabels } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
@@ -112,14 +113,32 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
     return [[p?.sessionLogUpload, "会话日志上传"], [p?.telemetry, "遥测"]].flatMap(([on, label]) =>
       typeof on === "boolean" ? [String(label) + (on ? "已开启" : "已关闭")] : []).join("，");
   };
+  // A key-only or signed-out runtime is absent from the live quota filter.
+  // Opening that tab would silently widen the selection to every provider.
+  const destination = computed(() => {
+    const { store, machine } = props;
+    if (!store) return null;
+    const id = rt().id;
+    if (visibleRuntimes(machine).some(row => row.id === id)) return { tab: "limits" } as const;
+    if (!machine.usage?.history) return null;
+    const filter = { machineId: machine.id, runtime: runtimeNames[id] };
+    const ranges = [store.limits.usageRange(), "90d", "24h"] as const;
+    const range = ranges.find(range => usageHistory([machine], filter, store.limits.source.now(), range)?.usage.length);
+    return range ? { tab: "cost", range } as const : null;
+  });
   const usage = () => {
     const store = props.store;
-    if (!store) return;
-    store.limits.usageMachine.set(props.machine.id);
-    store.limits.usageRuntime.set(runtimeNames[rt().id]);
-    store.limits.usageAccount.set(null);
-    if (props.usage) props.usage();
-    else { props.leave?.(); store.showUsageLimits(); }
+    const target = destination();
+    if (!store || !target) return;
+    batch(() => {
+      store.limits.usageMachine.set(props.machine.id);
+      store.limits.usageRuntime.set(runtimeNames[rt().id]);
+      store.limits.usageAccount.set(null);
+      store.limits.usageTab.set(target.tab);
+      if (target.tab === "cost") store.limits.usageRange.set(target.range);
+      if (props.usage) props.usage();
+      else { props.leave?.(); store.view.set("usage"); }
+    });
   };
   return <View testID={`runtime-detail:${rt().id}`} class="mb-3 min-w-0 gap-5 rounded-[12px] bg-fill-weak p-4">
     <View class="flex-row flex-wrap items-center gap-2">
@@ -153,7 +172,7 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
       <If when={entry()?.profile}>{profile => <Text class="text-sm leading-5 text-description">{profile().summary ?? profile().statement(props.machine.name, rt().relaysQuestions).join("\n")}</Text>}</If>
     </Section></If>
     <If when={rt().version || rt().update || entry()?.updates?.docs}>{updateSection()}</If>
-    <If when={props.store}><Section title="用量"><Button label="查看用量" compact variant="secondary" onPress={usage} /></Section></If>
+    <If when={destination()}><Section title="用量"><Button label="查看用量" compact variant="secondary" onPress={usage} /></Section></If>
   </View>;
 }
 

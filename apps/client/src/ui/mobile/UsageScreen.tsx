@@ -37,7 +37,8 @@ function FilterButton(props: { id: Filter; label: string; onPress: () => void })
 export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   const { store } = props.env;
   const limits = store.limits;
-  limits.usageTab.set("limits");
+  // A pushed runtime detail has already selected the appropriate tab and filters.
+  if (!props.withHeader) limits.usageTab.set("limits");
   const choosing = signal<Filter | null>(null);
   const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
   const providers = computed(() => [

@@ -180,3 +180,36 @@ test("limited live windows and low native, relay and live readings rank together
   expect(fill("five_hour")).not.toEqual(fill("weekly"));
   app.dispose();
 });
+
+for (const platform of ["macos", "ios"] as const) {
+  const phone = platform === "ios";
+  const detail = async (apiKey: string) => {
+    const app = await open("./testing/LiveUsageApp.tsx", {
+      platform, width: phone ? 390 : 1440, height: phone ? 844 : 1100, host: { params: { apiKey } },
+    });
+    await app.press(phone ? "id:tab:settings" : "id:settings");
+    const page = phone ? "id:machine-row:mini" : "id:settings-nav:runtimes";
+    await app.waitFor(page);
+    await app.press(page);
+    await app.waitFor("id:settings-runtime:mini:codex");
+    await app.press("id:settings-runtime:mini:codex");
+    await app.waitFor("id:runtime-detail:codex");
+    expect(app.texts().join(" ")).toContain("API 密钥授权");
+    return app;
+  };
+
+  test(`${platform}: a key-only runtime without history cannot link to other providers' limits`, async () => {
+    const app = await detail("accounts");
+    expect(app.shows("label:查看用量")).toBe(false);
+  });
+
+  test(`${platform}: a key-only runtime with history opens its own usage, not subscription limits`, async () => {
+    const app = await detail("history");
+    await app.press("label:查看用量");
+    await app.waitFor("id:usage-view");
+    await app.waitFor("id:usage-runtime >> text:Codex");
+    expect(app.shows("id:usage-machine >> text:Fixture Mini")).toBe(true);
+    await app.waitFor(phone ? "id:usage-total-value >> text:US$5.50" : "id:tile-total >> text:US$5.50");
+    expect(app.shows("id:usage-limits")).toBe(false);
+  });
+}

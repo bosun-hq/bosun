@@ -1,6 +1,7 @@
 import { shiftUsageDay, USAGE_DAYS, type UsageSummary } from "@bosun/identity";
 import { host, mount, platform, View } from "nsh";
 import { AppShell } from "../src/AppShell";
+import { MobileShell } from "../src/ui/mobile/MobileShell";
 import { FakeDataSource } from "./fixtures/fake";
 import type { Machine } from "../src/data/types";
 import { createStore } from "../src/store";
@@ -41,6 +42,19 @@ class UsageFixtureSource extends FakeDataSource {
 
   override async machines(): Promise<Machine[]> {
     const now = Date.now();
+    if (host.params.apiKey) {
+      const { accounts, history } = historyFixture();
+      return [{
+        id: "mini", name: "Fixture Mini", online: true, lastSeen: "",
+        runtimes: [
+          { id: "codex", version: null, login: "unknown", accountCount: null, healthy: true, apiKeyAuth: true, limits: [] },
+          { id: "claude", version: null, login: "logged_in", accountCount: 1, limits: [
+            { window: "five_hour", remaining: 0.96, resetAt: null, observedAt: now, limited: false },
+          ] },
+        ],
+        usage: { v: 1, accounts, ...(host.params.apiKey === "history" && history && { history }) },
+      }];
+    }
     if (host.params.warnings) return [{
       id: "mini", name: "Fixture Mini", online: true, lastSeen: "",
       machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 1, usageSources: [
@@ -95,6 +109,7 @@ mount(() => {
     store.sidebarOpen.set(false);
   }
   void store.load();
+  if (platform.os === "ios" && host.params.apiKey) return <MobileShell store={store} />;
   return (
     <View class="flex-1">
       <Seg testID="fixture-disconnect" label="Disconnect" on={false} onPress={() => source.setConnection("reconnecting")} />
