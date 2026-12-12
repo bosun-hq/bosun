@@ -289,6 +289,7 @@ const clampShare = (share: number) => Math.min(1, Math.max(0, share));
 export function runtimeRemaining(machine: Machine | null | undefined, runtime: Runtime | undefined, now: number): number | null {
   const row = visibleRuntimes(machine).find(rt => runtimeNames[rt.id] === runtime);
   if (!row || !machine?.online || machine.presenceUnknown) return null;
+  if (row.limits.some(limit => limit.limited && limit.remaining === null && runtimeLimitIsCurrent(limit, now))) return null;
   const limits = row.limits.flatMap(limit =>
     (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now) && limit.remaining !== null
       ? [limit.remaining] : []);
@@ -316,7 +317,7 @@ export function lowRemaining(row: StatusReading) {
 }
 
 function accountReading(account: StatusAccount, now: number): StatusReading {
-  const { runtime, updatedAt, limited, windows, stale, spentToday } = account;
+  const { runtime, updatedAt, limited, windows, stale = false, spentToday } = account;
   const at = updatedAt ?? 0;
   if (account.billing === "metered") return { runtime, at, stale, value: spentToday || "—", period: "今日" };
   const window = limited ? windows.find(w => w.window === limited.window) :
@@ -328,7 +329,7 @@ function accountReading(account: StatusAccount, now: number): StatusReading {
   return { runtime, at, stale, limited: !!limited, remaining, value: percent(remaining), period };
 }
 
-const compactCount = (value: number) => compactNumber(value).replace(/K$/, "k");
+const compactCount = compactNumber;
 const shortPeriod = (label: string) => /周|weekly/i.test(label) ? "周" :
   /5h|five_hour/i.test(label) ? "5h" : /今日|今天|today/i.test(label) ? "今日" : "";
 

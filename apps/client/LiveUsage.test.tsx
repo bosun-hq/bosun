@@ -19,7 +19,9 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   // An observation time shows only for an old or undated figure; a fresh one has no line.
   expect(app.shows("text:更新时间未知")).toBe(true);
   expect(app.shows("text:/更新于/")).toBe(false);
-  expect(app.shows("id:quota:Codex >> text:25%")).toBe(true);
+  // The weekly cap is binding even though the five-hour window has 75% left.
+  expect(app.shows("id:quota:Codex >> text:已达上限")).toBe(true);
+  expect(app.shows("id:quota-meter:Codex")).toBe(false);
   expect(app.shows("text:未能确认登录状态")).toBe(true);
   expect(app.shows("text:登录状态未知")).toBe(false);
   expect(app.shows("text:当前额度未知")).toBe(false);

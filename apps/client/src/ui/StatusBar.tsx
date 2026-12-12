@@ -60,7 +60,7 @@ function QuotaLine(props: { reading: StatusReading; width: number }) {
   const mark = () => runtimeMark(row().runtime);
   const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
   const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
-    row().value, row().period].filter(Boolean).join(" ");
+    row().limited && row().remaining == null ? "" : row().value, row().period].filter(Boolean).join(" ");
   return (
     <View testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
       class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()} tooltip={description()}>
@@ -73,7 +73,7 @@ function QuotaLine(props: { reading: StatusReading; width: number }) {
             style={{ width: clampPct(row().remaining!) }} />
         </View>
       </If>
-      <StatusText tone={tone()}>{row().value}</StatusText>
+      <StatusText tone={tone()}>{row().limited && row().remaining == null ? "已达上限" : row().value}</StatusText>
       <If when={row().period && props.width >= 440}>
         <StatusText tone="muted" testID={`quota-reset:${row().runtime}`}>{row().period}</StatusText>
       </If>

@@ -12,6 +12,7 @@ import { runtimeToken } from "../charts/fish/runtimes";
 import { compactNumber, thinLabels, yTicks } from "../charts/fish/scale";
 import { tooltipShadow } from "../charts/fish/style";
 import { RuntimeMark } from "../ModelPicker";
+import { measured } from "../measure";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 const tick = "text-[11px] text-description";
@@ -59,7 +60,7 @@ function TimeScale(props: { data: Chart; short?: boolean }) {
   const ticks = computed(() => thinLabels(d.rows().length, props.short || d.compact() ? 3 : 5));
   return (
     <View class="min-w-0 flex-1 flex-row justify-between">
-      <Each of={ticks()}>{i => <Text class={tick} style={num}>{d.rows()[i()]?.label}</Text>}</Each>
+      <Each of={ticks()}>{i => <Text ref={measured(`row:usage-xlabel:${i()}`)} class={tick} style={num}>{d.rows()[i()]?.label}</Text>}</Each>
     </View>
   );
 }
@@ -133,7 +134,7 @@ function Swimlanes(props: { data: Chart }) {
   const right = () => d.compact() ? 96 : 110;
   const gap = () => d.compact() ? 10 : 20;
   return (
-    <View testID="usage-chart" accessibilityLabel={d.summary()}>
+    <View ref={measured("row:usage-chart")} testID="usage-chart" accessibilityLabel={d.summary()}>
       <If when={!d.phone()}>
         <View class="flex-row items-center pb-2" style={{ gap: gap() }}>
           <Text class={tick} style={{ width: left() }}>运行时</Text>

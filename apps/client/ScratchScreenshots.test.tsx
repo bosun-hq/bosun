@@ -47,7 +47,7 @@ test("an empty list and a machine without the capability", async () => {
   await empty.waitFor("id:scratch-empty");
   await shot(empty, "empty");
   const plain = await start({ machine: "dev-vm" });
-  await plain.waitFor("id:settings-machine-page");
+  await plain.waitFor("id:settings-projects-page");
   await plain.wait(300);
   await shot(plain, "unsupported-machine");
 });
