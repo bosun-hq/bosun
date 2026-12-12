@@ -1,4 +1,4 @@
-import { createAnimatedValue, effect, type JSX, reduceMotion, ShaderTransition, View, type ViewRef } from "nsh";
+import { createAnimatedValue, effect, type JSX, reduceMotion, signal, ShaderTransition, View, type ViewRef } from "nsh";
 import { Icon, ink } from "../kit";
 import { animateTo, EASE, followValue } from "../motion";
 
@@ -8,18 +8,39 @@ export function foldLayout(panel: ViewRef | undefined, duration = 220) {
   if (!reduceMotion()) panel?.animateLayout({ type: "bezier", bezier: [0.22, 1, 0.36, 1], duration });
 }
 
-/** A decision replaces its entire interactive subtree immediately. NSH's built-in
- * opacity crossfade has just the previous pixels, with no old press or key handlers. */
+// Only the previous pixels survive the swap. The old controls and their
+// handlers retire at once. Drive the native crossfade with the exit curve.
+const decisionFade = `
+  struct Uniforms { opacity: f32, }
+  fn shade(uv: vec2f) -> vec4f {
+    return mix(sample_from(uv), sample_to(uv), uniforms.opacity);
+  }
+`;
+
 export function DecisionFold(props: { pending: boolean; children: JSX.Element }) {
   let panel: ViewRef | undefined;
   let pending = props.pending;
+  const opacity = createAnimatedValue(0);
+  const fading = signal(false);
   effect(() => {
-    if (pending && !props.pending) foldLayout(panel, 240);
-    pending = props.pending;
+    const next = props.pending;
+    if (pending && !next && !reduceMotion()) {
+      foldLayout(panel, 240);
+      fading.set(true);
+      opacity.set(0);
+      void animateTo(opacity, 1, 140, EASE.in).then(({ finished }) => {
+        if (finished) fading.set(false);
+      });
+    } else if (next || reduceMotion()) {
+      fading.set(false);
+      opacity.set(next ? 0 : 1);
+    }
+    pending = next;
   });
   return (
     <View ref={node => { panel = node ?? undefined; }} class="min-w-0 overflow-hidden">
-      <ShaderTransition value={props.pending} fallback={reduceMotion() ? "none" : "fade"} duration={reduceMotion() ? 0 : 140}>
+      <ShaderTransition value={props.pending} duration={reduceMotion() ? 0 : 140}
+        source={!reduceMotion() && (props.pending || fading()) ? decisionFade : undefined} uniforms={{ opacity }} fallback="none">
         {props.children}
       </ShaderTransition>
     </View>
