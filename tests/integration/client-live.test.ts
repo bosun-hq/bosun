@@ -3886,8 +3886,11 @@ test("live machine inventory crosses the relay encrypted and survives key rotati
       ...(scratchThreads && { scratchThreads }),
       ...(scratchDirectoryManagement && { scratchDirectoryManagement }),
       directLan: { v: 1, enabled: false, endpoints: [] },
+      // Runtime switches and usage sources: the writer's own copy, and the copy in the signed machine settings.
+      runtimePreferences: { disabled: [], revision: 0 }, usageSources: [],
       machineSettings: {
         daemonVersion: VERSION, labelRevision: 0, registeredProjects: 0,
+        runtimePreferences: { disabled: [], revision: 0 }, usageSources: [],
         taskPolicy: {
           revision: 0, default: { decision: "ask", maxMode: "approval_required", projects: "all", runtimes: "all" },
           cap: null, localCap: null, peers: [],

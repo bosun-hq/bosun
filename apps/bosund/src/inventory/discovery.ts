@@ -89,7 +89,6 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
     const models = readRuntimeModels(runtime.models);
     const executable = profiles?.(runtime);
     return {
-      ...(runtime.path && { path: runtime.path }),
       id, version: runtimeVersion(runtime.version), login,
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
