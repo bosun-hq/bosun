@@ -47,11 +47,21 @@ const interruptionReasons: Record<string, string> = {
 };
 const interruptedFailures = new Set(["transport_error", "runtime_unavailable", "runtime_crashed", "machine_offline", "connection_lost", "runtime_restarted"]);
 
+// Cancelling an approval can end the turn without a separate interrupt_requested
+// notice. A withdrawn request alone is not a user decision.
+export function isApprovalStop(body: RecordBody): boolean {
+  if (body.kind !== "approval_request" || body.status !== "cancelled" || !body.run) return false;
+  const resolution = body.data.resolution;
+  return !!resolution && typeof resolution === "object" && !Array.isArray(resolution) &&
+    "decision" in resolution && resolution.decision === "cancel" && "by" in resolution && !!word(resolution.by);
+}
+
 type Row = TimelineRecord["position"] & { item: RecordBody };
 export function threadEvents(headers: HeaderEvent[], records: Iterable<Row>, permissions: unknown): ThreadEvent[] {
   const events = permissionRows(permissions);
   const settings: Row[] = [], runs: Row[] = [];
   const stops = new Map<string, string>();
+  const approvalStops = new Set<string>();
   const snapshotEnds = new Map<string, LogPoint>();
   for (const row of records) {
     const { kind, data, run, status } = row.item;
@@ -62,6 +72,8 @@ export function threadEvents(headers: HeaderEvent[], records: Iterable<Row>, per
       if (!last || comparePoints(point, last) > 0) snapshotEnds.set(run, point);
     }
     if (kind === "notice" && data.code === "interrupt_requested" && run) stops.set(run, row.item.item);
+    // Keep the approval receipt in the timeline. Only the transient interrupt notice is replaced.
+    if (run && isApprovalStop(row.item)) approvalStops.add(run);
     if (kind === "notice" && data.code === "settings_changed" && status === "completed") settings.push(row);
     if (kind === "run" && ["failed", "cancelled", "interrupted"].includes(status)) runs.push(row);
   }
@@ -98,7 +110,9 @@ export function threadEvents(headers: HeaderEvent[], records: Iterable<Row>, per
     const failure = data.failure as { class?: string } | undefined;
     const reason = word(data.reason) ?? failure?.class;
     if (status === "failed" && !interruptedFailures.has(reason ?? "")) continue;
-    const user = reason === "user" || reason === "user_requested" || reason === "user_cancelled" || (!reason && stops.has(row.item.run ?? id));
+    const run = row.item.run ?? id;
+    const user = reason === "user" || reason === "user_requested" || reason === "user_cancelled" ||
+      (!reason && (stops.has(run) || approvalStops.has(run)));
     const end = typeof data.endedAt === "number" ? data.endedAt : ts;
     const seconds = typeof data.startedAt === "number" && end >= data.startedAt ? Math.round((end - data.startedAt) / 1000) : undefined;
     const position: LogPoint = { epoch: row.epoch, seq: row.seq, ...(row.seedOrder !== undefined && { seedOrder: row.seedOrder }) };

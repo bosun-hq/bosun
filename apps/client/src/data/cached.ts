@@ -1,4 +1,4 @@
-import { threadEvents } from "./thread-events";
+import { isApprovalStop, threadEvents } from "./thread-events";
 import { firstPoint, labelAt, runLabelsOf, type RunLabels } from "./run-labels";
 import { isProjectId } from "@bosun/identity";
 import type { LimitSource } from "./limits";
@@ -186,7 +186,7 @@ export class CachedHistory {
         if (matched.has(row.itemId)) continue;
         try {
           const body = parseRecordBody(row.item);
-          if (body.kind === "run" || body.kind === "notice") activity.push({ ...row, item: body });
+          if (body.kind === "run" || body.kind === "notice" || isApprovalStop(body)) activity.push({ ...row, item: body });
           if (body.kind === "user_message" && (body.status === "pending" || body.status === "waiting")) {
             matched.set(row.itemId, { row, body });
           }

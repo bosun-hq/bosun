@@ -1842,3 +1842,32 @@ test("a settings change made before a 换 agent does not reach the first run aft
   expect(await labelOfRun("run3")).toEqual({ runtime: "Codex", model: "gpt-6.2-luna", effort: "low" });
   expect(await labelOfRun("run2")).toEqual({ runtime: "Codex", model: "gpt-6.2-sol", effort: "high" });
 });
+
+test("Stop this turn on an approval is a user stop live and offline, without hiding the receipt or masking failures", async () => {
+  const f = fixture();
+  const disk = new Store();
+  const live = new RecordProjection(disk);
+  const resolution = { decision: "cancel", by: phone.device, at: 4 };
+  const cases = [
+    { id: "choice", approval: { resolution }, expected: "stopped" },
+    { id: "expired", approval: { reason: "turn_ended" }, expected: "interrupted" },
+    { id: "unsigned", approval: { resolution: { decision: "cancel" } }, expected: "interrupted" },
+    { id: "other_run", approval: {}, expected: "interrupted" },
+    { id: "child", approval: { resolution, subagent: "child-agent" }, expected: "interrupted" },
+    { id: "declined", approval: { resolution: { ...resolution, decision: "decline" } }, expected: "interrupted" },
+    { id: "offline", approval: { resolution }, reason: "machine_offline", expected: "interrupted" },
+  ];
+  const records = cases.flatMap(({ id, approval, reason }) => [
+    { ...body("req_" + id, "approval_request", "cancelled", { type: "command", choices: ["cancel"], ...approval }), run: id },
+    { ...body(id, "run", "interrupted", { startedAt: 1000, endedAt: 6000, ...(reason && { reason }) }), run: id },
+  ]);
+  await live.applyHistory([f.header, ...records].map(row => f.rec(row).envelope), f.context);
+  for (const source of [live, new RecordProjection(disk), await CachedDataSource.open(disk)]) {
+    const events = (await source.thread(f.id)).summary.threadEvents!;
+    expect(events.map(event => [event.id, event.event])).toEqual(cases.map(row => [row.id, row.expected]));
+    expect(events[0]).toMatchObject({ label: "你停止了这一轮", note: "已运行 5 秒" });
+    expect(events[0]?.replaces).toBeUndefined();
+    expect(events.at(-1)?.note).toBe("机器已离线");
+    expect((await source.timeline(f.id, 30)).some(row => row.item.id === "req_choice")).toBe(true);
+  }
+});
