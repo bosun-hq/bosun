@@ -320,6 +320,51 @@ function diffFixture() {
 }
 
 describe("signed client commands", () => {
+  test("workspace listings and cleanup sign the project or workspace directly without a thread field", async () => {
+    const f = fixture();
+    const actions = f.source.commandActions!;
+    try {
+      const project = "prj_bosun-qa27";
+      const head = "a".repeat(40);
+      const branch = "refs/heads/main";
+      const listing = {
+        checkout: { branch, head, dirty: false, threads: [], threadCount: 0 },
+        branches: [{ ref: branch, head, at: 1000 }], commits: [{ commit: head, subject: "Initial README", at: 1000 }],
+        worktrees: [], retained: [], truncated: { worktrees: false, branches: false, commits: false, retained: false },
+      };
+      const pending = actions.projectWorkspaces!(mini.device, project);
+      void pending.catch(() => {});
+      const { envelope, body } = await f.take();
+      expect(body).toEqual({ op: "project_workspaces", project });
+      expect(await f.client.receiveResult(f.result(envelope, { projectWorkspaces: listing }))).toBe("handled");
+      expect(await pending).toEqual(listing);
+      expect((await f.completes(actions.workspaceCleanupSettings!(mini.device, "2h"))).body)
+        .toEqual({ op: "workspace_cleanup_settings", after: "2h" });
+      expect((await f.completes(actions.workspaceAction!(mini.device, { action: "pin", workspace: THREAD }))).body)
+        .toEqual({ op: "workspace_action", action: "pin", workspace: THREAD });
+      expect((await f.completes(actions.workspaceAction!(mini.device, { action: "clean_completed" }))).body)
+        .toEqual({ op: "workspace_action", action: "clean_completed" });
+      await expect(actions.projectWorkspaces!(mini.device, "../other")).rejects.toMatchObject({ code: "invalid" });
+      await expect(actions.workspaceAction!(vm.device, { action: "pin", workspace: THREAD })).rejects.toMatchObject({ code: "not_target" });
+      expect(f.sent).toHaveLength(4);
+    } finally { f.client.close(); }
+  });
+
+  test("runtime and quota refresh sign machine commands while approvals still require a thread", async () => {
+    const f = fixture();
+    try {
+      const runtime = await f.completes(f.source.commandActions!.refreshRuntimes!(vm.device));
+      expect(runtime.target.device).toBe(vm.device);
+      expect(runtime.body).toEqual({ op: "runtime_refresh" });
+      const quota = await f.completes(f.source.refreshQuota!(vm.device));
+      expect(quota.target.device).toBe(vm.device);
+      expect(quota.body).toEqual({ op: "quota_refresh" });
+      await expect(f.client.approve(vm.device, "", { request: "req_1", bind: BIND }, "approve_once", {}))
+        .rejects.toMatchObject({ code: "invalid" });
+      expect(f.sent).toHaveLength(2);
+    } finally { f.client.close(); }
+  });
+
   test("runtime billing follows verified discovery and accepts only closed signed results", async () => {
     const directory = new MachineDirectory();
     const f = fixture(undefined, undefined, true, directory);
