@@ -160,3 +160,23 @@ test("model details: the cost view shows cost and its share (未定价 for an un
   expect(app.shows(`${unpriced} >> text:68.8%`)).toBe(true);
   expect(app.shows("id:usage-tokens >> text:/US\\$|\\$|未定价|费用/")).toBe(false);
 });
+
+test("limited live windows and low native, relay and live readings rank together with amber bars", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: "macos", width: 1280, height: 1000, host: { params: { warnings: "1" } },
+  });
+  await app.press("id:nav-usage");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("id:usage-readings:所有运行时 >> text:$17.20 / $20.00");
+  const text = app.texts().join("\n");
+  const expected = ["有账号已达上限", "剩余 4%", "relay.example", "剩余 15%", "剩余 86%"];
+  for (const label of expected) expect(text).toContain(label);
+  for (let i = 1; i < expected.length; i++) expect(text.indexOf(expected[i - 1]!)).toBeLessThan(text.indexOf(expected[i]!));
+  const fill = (id: string) => app.viewStyle(`id:quota-fill:${id}`)?.backgroundColor;
+  expect(fill("weekly")).toBeDefined();
+  expect(fill("每周")).toEqual(fill("weekly"));
+  expect(fill("已用")).toEqual(fill("weekly"));
+  expect(fill("five_hour")).toBeDefined();
+  expect(fill("five_hour")).not.toEqual(fill("weekly"));
+  app.dispose();
+});

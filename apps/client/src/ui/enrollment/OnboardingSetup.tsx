@@ -53,9 +53,9 @@ function ProgressStep(props: {
   index: number; title: string; description: string; current: boolean; done?: boolean; disabled?: boolean; go: () => void;
 }) {
   return <View role="button" testID={`onboarding-step:${props.index}`} disabled={props.disabled || props.current}
-    accessibilityState={{ current: props.current ? "step" : false }} accessibilityLabel={props.title}
-    onPress={props.go} focusVisibleStyle={focus()} class="flex-row items-start gap-3 rounded-xl p-3"
-    classList={{ "border border-hairline bg-surface shadow-xs": props.current, "hover:bg-fill-weak": !props.current }}>
+    accessibilityState={{ current: props.current ? "step" : false, disabled: !!props.disabled || props.current }} accessibilityLabel={props.title}
+    onPress={() => { if (!props.disabled && !props.current) props.go(); }} focusVisibleStyle={focus()} class="flex-row items-start gap-3 rounded-xl p-3"
+    classList={{ "border border-hairline bg-surface shadow-xs": props.current, "hover:bg-fill-weak": !props.current && !props.disabled, "opacity-50": !props.current && !!props.disabled }}>
     <View class="mt-px h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full" classList={{
       "bg-primary": props.current, "bg-success-bg": !!props.done, "border border-input": !props.current && !props.done,
     }}>
@@ -125,12 +125,15 @@ export function OnboardingSetup(props: {
     if (initial()) step(false);
     else flow.back();
   };
+  const cannotContinue = model.cannotContinue;
+  const empty = () => !cannotContinue() && !model.rows().length;
+  const allowSkip = () => model.slow() || empty() || !!model.localError() || !!model.failed() || model.refreshFailed();
   const skip = () => {
-    if (sync()) guard.request("button");
-    else if (!model.saving()) { flow.completeSetup(); flow.dismiss(); }
+    if (sync()) return guard.request("button");
+    if (model.saving() || !allowSkip()) return;
+    if (empty()) flow.completeSetup();
+    flow.dismiss();
   };
-  const cannotContinue = () => model.scanning() || model.saving() || model.refreshing();
-  const allowSkip = () => model.scanning() || !model.rows().length || !!model.localError() || !!model.failed();
   return <View testID="onboarding-setup" class="min-h-0 flex-1 bg-background" classList={{ "flex-row": wide() }}>
     <If when={wide()}>
       <Scroll testID="onboarding-rail" class="shrink-0 border-r border-hairline bg-background-medium"
@@ -195,11 +198,11 @@ export function OnboardingSetup(props: {
             <View class="flex-row flex-wrap items-center justify-between gap-3 pt-6">
               <If when={sync()} else={<>
                 <If when={allowSkip()} else={
-                  <Action id="onboarding-refresh" label="重新检测" disabled={model.saving()} onPress={model.refresh} />
+                  <Action id="onboarding-refresh" label="重新检测" disabled={model.saving() || model.refreshing() || service.busy()} onPress={model.refresh} />
                 }>
                   <Action id="onboarding-skip-local" label={model.failed() ? "放弃未保存的更改并进入" : "先进入工作台"} onPress={skip} />
                 </If>
-                <If when={model.localError() || model.failed() || (model.scanning() && !service.busy())}>
+                <If when={allowSkip() && !empty() && !service.busy()}>
                   <Action id="onboarding-refresh" label={service.state().status === "disabled" ? "启用本机服务" : "重新检测"}
                     disabled={model.refreshing() || model.saving()} onPress={model.refresh} />
                 </If>

@@ -56,7 +56,8 @@ class Source extends FakeDataSource {
         turnUsage: ["", "fixture-thread"].map(thread => ({
           day: new Date().toISOString().slice(0, 10), at: Date.now(), thread, input: 1987, output: 10, cached: 20,
         })),
-        contextUsage: { used: 12300, size: 200000, at: Date.now() },
+        contextUsage: { threadId: "fixture-thread", used: 12300, size: 200000, at: Date.now() },
+        contextUsages: [{ threadId: "previous", used: 20000, size: 200000, at: Date.now() - 1000 }],
       }], machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
         usageSources: [{ id: "example", host: "meter.example", runtime: "all",
           values: { used: 5000, limit: 20000, balance: 11234, tokens: 4002 }, error: "最近刷新失败" }],
@@ -75,9 +76,9 @@ mount(() => {
   if (host.params.context) {
     const selection = signal("mini");
     return <View class="flex-1 bg-surface">
-      <RuntimeContext machine={store.machine(selection() === "peer" ? "peer" : "mini")}
+      <RuntimeContext threadId={selection() === "fresh" || selection() === "previous" ? selection() : "fixture-thread"} machine={store.machine(selection() === "peer" ? "peer" : "mini")}
         runtime={selection() === "other" ? "Codex" : "Antigravity"} now={Date.now()} />
-      <Each of={["mini", "peer", "other"]}>{id =>
+      <Each of={["mini", "peer", "other", "fresh", "previous"]}>{id =>
         <View testID={id()} onPress={() => selection.set(id())}><Text>{id()}</Text></View>
       }</Each>
     </View>;

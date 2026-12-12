@@ -14,7 +14,8 @@ import { backgroundText, subagentText } from "../data/progress";
 import { subtaskStateText } from "../data/subtask-copy";
 import type { ConnectionState, Runtime, ToolKind } from "../data/types";
 import { type Store, waitingLabel } from "../store";
-import { Dot, Icon, ink, seriesColor } from "./kit";
+import { Dot, Icon, ink, seriesColor, switchPosition } from "./kit";
+import { glidingHighlight } from "./glidingHighlight";
 import { SmallButton } from "./limits/parts";
 import { animateTo, EASE, MOTION, opacityTransition, popupMotion, tooltipWarmGroup } from "./motion";
 import { measured } from "./measure";
@@ -102,9 +103,14 @@ function statusTips(blocked: () => boolean, layout: () => string) {
 
 function QuotaLine(props: {
   reading: StatusReading; width: number; tip: ReturnType<typeof statusTips>;
+  onWidth: (row: StatusReading, width: number) => void;
   accounts: StatusAccount[]; store: Store; now: number;
 }) {
   const row = () => props.reading;
+  // Text changes need not fire onLayout (e.g. tabular digits). Keep the
+  // measurement associated with the live label even if its width is unchanged.
+  const intrinsic = signal(0);
+  effect(() => { if (intrinsic()) props.onWidth(row(), intrinsic()); });
   const mark = () => runtimeMark(row().runtime);
   const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
   const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
@@ -134,6 +140,7 @@ function QuotaLine(props: {
   });
   return (
     <View {...tip} testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
+      onLayout={({ bounds }) => intrinsic.set(bounds.size.width)}
       class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()}>
       <View class="shrink-0"><Icon name={mark().icon} size={13} color={token(mark().color)} /></View>
       <If when={props.width >= 360}><StatusText>{runtimeShort(row().runtime)}</StatusText></If>
@@ -152,8 +159,8 @@ function QuotaLine(props: {
   );
 }
 
-function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean; tasks?: boolean }) {
-  const motion = computed(() => props.tasks ? popupMotion("top", props.align) : undefined);
+function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean; navigating?: boolean }) {
+  const motion = computed(() => popupMotion("top", props.align));
   return (
     <Popover
       open={props.open}
@@ -161,8 +168,8 @@ function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; 
       placement="top"
       align={props.align}
       offset={5}
-      popupStyle={{ width: Math.min(props.wide ? 376 : 328, windowSize().width - 24), ...motion()?.style }}
-      popupStartingStyle={motion()?.start} popupEndingStyle={motion()?.end}
+      popupStyle={{ width: Math.min(props.wide ? 376 : 328, windowSize().width - 24), ...motion().style }}
+      popupStartingStyle={motion().start} popupEndingStyle={props.navigating ? undefined : motion().end}
       popupClass="rounded-xl border border-hairline bg-popover shadow-md"
       trigger={props.trigger}
     >
@@ -254,6 +261,7 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
 }
 
 function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<typeof statusReadings>; openTask: (id: string) => void; usage: () => void }) {
+  const highlight = glidingHighlight();
   const name = (id: string) => props.store.machineLabel(id);
   const retry = () => props.store.connection() === "connected" ? () => void props.store.refreshQuota({ manual: true }) : undefined;
   return (
@@ -262,12 +270,14 @@ function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<t
         <Text class="text-sm font-medium text-title">已启用运行时用量</Text>
         <StatusText tone="muted">剩余额度</StatusText>
       </View>
-      <Scroll style={{ maxHeight: Math.min(440, windowSize().height - 160) }} contentClass="gap-4">
+      <Scroll style={{ maxHeight: Math.min(440, windowSize().height - 160) }} contentClass="relative gap-4" onMouseLeave={highlight.hide}>
+        <View testID="quota-highlight" class={highlight.class()} style={highlight.style()} />
         <Each of={props.usageData.rows} key={r => r.runtime}>{row => {
           const accounts = () => props.usageData.accounts.filter(a => a.runtime === row().runtime);
           const updated = () => Math.max(row().at, ...accounts().map(a => a.updatedAt ?? 0));
+          const hover = highlight.item();
           return (
-            <View testID={`quota-block:${row().runtime}`} class="gap-2.5">
+            <View {...hover} testID={`quota-block:${row().runtime}`} class="gap-2.5">
               <View class="flex-row items-center gap-2">
                 <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">{runtimeByLabel(row().runtime)?.usage.title ?? runtimeShort(row().runtime)}</Text>
                 <StatusText tone="muted">{quotaUpdatedText(updated() || null, props.now)}</StatusText>
@@ -333,6 +343,7 @@ function taskStep(store: Store, task: StatusTask) {
 }
 
 function TaskList(props: { store: Store; now: number; open: (task: StatusTask) => void }) {
+  const highlight = glidingHighlight();
   const snapshot = props.store.status;
   const pulse = createAnimatedValue(1);
   const pulsing = computed(() => snapshot().waiting.length > 0 && !reduceMotion() && lifecycle() === "active");
@@ -342,6 +353,7 @@ function TaskList(props: { store: Store; now: number; open: (task: StatusTask) =
     return () => pulse.set(1);
   });
   const Row = (p: { task: StatusTask }) => {
+    const hover = highlight.item();
     const id = p.task.itemId ?? p.task.threadId;
     const step = computed(() => taskStep(props.store, p.task));
     const opacity = createAnimatedValue(1);
@@ -354,9 +366,9 @@ function TaskList(props: { store: Store; now: number; open: (task: StatusTask) =
       void animateTo(opacity, 1, MOTION.quick);
     });
     return (
-      <View role="button" ref={measured(`desk:task-row:${id}`)} testID={`status-task:${id}`}
+      <View {...hover} role="button" ref={measured(`desk:task-row:${id}`)} testID={`status-task:${id}`}
         onPress={() => props.open(p.task)}
-        class="min-h-12 flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-fill-weak active:bg-fill">
+        class="min-h-12 flex-row items-center gap-2 rounded-lg px-2 py-1.5 active:bg-fill">
         <View class="w-2 shrink-0 items-center" style={{ opacity: p.task.waitingFor ? pulse : 1 }}>
           <Dot color={p.task.waitingFor ? "bg-warning" : seriesColor(p.task.runtime)} size={6} />
         </View>
@@ -378,7 +390,8 @@ function TaskList(props: { store: Store; now: number; open: (task: StatusTask) =
       <If when={snapshot().waiting.length + snapshot().running.length === 0}>
         <Text class="px-2 py-2 text-xs text-description">没有运行中或等你处理的任务</Text>
       </If>
-      <Scroll class="max-h-[360px]">
+      <Scroll class="max-h-[360px]" contentClass="relative" onMouseLeave={highlight.hide}>
+        <View testID="status-task-highlight" class={highlight.class()} style={highlight.style()} />
         <Each of={snapshot().waiting} key={(task) => task.itemId ?? task.threadId}>{(task) => <Row task={task()} />}</Each>
         <If when={snapshot().waiting.length > 0 && snapshot().running.length > 0}><View class="mx-2 my-1 h-px bg-hairline" /></If>
         <Each of={snapshot().running} key={(task) => task.itemId ?? task.threadId}>{(task) => <Row task={task()} />}</Each>
@@ -389,15 +402,19 @@ function TaskList(props: { store: Store; now: number; open: (task: StatusTask) =
 
 // Desktop-Statusbar 3, 机器与连接: each machine with what it is running, the relay, the keep-awake switch.
 function ConnectionDetail(props: { store: Store; now: number; awake: boolean; awakeStatus?: string; relayHost?: string; setAwake: (value: boolean) => void }) {
+  const highlight = glidingHighlight();
+  const translate = switchPosition(() => props.awake, 12);
   const connected = () => props.store.connection() === "connected";
   return (
     <View testID="connection-details" class="gap-1 p-3">
-      <Scroll class="max-h-[260px]" contentClass="gap-1">
+      <Scroll class="max-h-[260px]" contentClass="relative gap-1" onMouseLeave={highlight.hide}>
+        <View testID="connection-highlight" class={highlight.class()} style={highlight.style()} />
         <Each of={props.store.machines()} key={(m) => m.id}>
           {(m) => {
             const running = () => runningOn(props.store.status().running, m().id);
+            const hover = highlight.item();
             return (
-              <View testID={`connection-machine:${m().id}`} class="min-h-7 flex-row items-start gap-2 py-0.5">
+              <View {...hover} testID={`connection-machine:${m().id}`} class="min-h-7 flex-row items-start gap-2 py-0.5">
                 <View class="mt-1.5 shrink-0"><Dot color={m().online ? "bg-success" : "bg-fill-strong"} /></View>
                 <Text class="min-w-0 flex-1 text-xs leading-4 text-body">{m().name}</Text>
                 <StatusText tone={m().online && running() > 0 ? "normal" : "muted"} class="shrink-0">
@@ -427,7 +444,8 @@ function ConnectionDetail(props: { store: Store; now: number; awake: boolean; aw
           onChange={({ checked }) => props.setAwake(checked)}
           class="mt-1 min-h-8 flex-row-reverse items-center gap-2 border-t border-hairline pt-1.5"
           trackClass="h-4 w-7 shrink-0 justify-center rounded-full bg-fill-strong p-0.5 checked:bg-primary"
-          thumbClass="h-3 w-3 rounded-full bg-surface checked:translate-x-3"
+          thumbClass="h-3 w-3 origin-left rounded-full bg-subtitle checked:bg-primary-foreground checked:origin-right transition-transform duration-100 motion-reduce:transition-none motion-reduce:active:scale-x-100 active:scale-x-[1.1111]"
+          thumbStyle={{ translate }}
         >
           <View class="min-w-0 flex-1 gap-0.5">
             <Text class="text-xs text-body">这台机器有任务时不休眠</Text>
@@ -442,7 +460,12 @@ function ConnectionDetail(props: { store: Store; now: number; awake: boolean; aw
 export function StatusBar(props: { store: Store; width: number; relayHost?: string; localDeviceId?: string }) {
   const s = props.store;
   const panel = signal<"quota" | "tasks" | "connection" | null>(null);
+  // A route change owns the new page immediately. Don't leave a retiring
+  // popover over its controls. Ordinary dismissal keeps the native exit.
+  const navigating = signal(false);
+  const navigate = () => { navigating.set(true); panel.set(null); };
   const togglePanel = (name: "quota" | "tasks" | "connection", open: boolean) => {
+    if (open) navigating.set(false);
     if (open || panel() === name) panel.set(open ? name : null);
   };
   const awake = signal(true);
@@ -482,12 +505,36 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   const density = () => statusDensity(props.width);
   const status = s.status;
   const usage = computed(() => statusReadings(s.machines(), status().accounts, now()));
-  const slots = () => statusSlots(props.width);
+  // Measure the unshrinkable controls, including wide host/offline labels and
+  // the reconnecting chip. A hidden reading keeps its last intrinsic width
+  // until its label changes, so folding it cannot start a layout feedback loop.
+  const activityWidth = signal(0);
+  const connectionWidth = signal(0);
+  const moreWidth = signal(0);
+  const measuredRows = signal(new Map<Runtime, { label: string; width: number }>());
+  const readingLabel = (row: StatusReading) => JSON.stringify([
+    row.value, row.limited, row.remaining != null, props.width >= 360, props.width >= 440 && row.period,
+  ]);
+  const onReadingWidth = (row: StatusReading, width: number) => {
+    const label = readingLabel(row);
+    measuredRows.update(rows => {
+      const saved = rows.get(row.runtime);
+      return saved?.label === label && saved.width === width ? rows : new Map(rows).set(row.runtime, { label, width });
+    });
+  };
+  const slots = computed(() => statusSlots(props.width, {
+    system: activityWidth() + 1 + 2 * 6 + connectionWidth(),
+    more: moreWidth(),
+    readings: usage().rows.map(row => {
+      const saved = measuredRows().get(row.runtime);
+      return saved?.label === readingLabel(row) ? saved.width : 0;
+    }),
+  }));
   const more = () => usage().rows.length - slots();
   const wide = () => props.width >= 1280;
   const online = () => s.machines().filter((machine) => machine.online).length;
   const openTask = (task: StatusTask) => {
-    panel.set(null);
+    navigate();
     s.openThreadTab(task.threadId, task.itemId);
   };
   const jump = (task: StatusTask) => {
@@ -506,7 +553,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   const offline = () => offlineNote(s.machines(), now());
   const chip = () => relayChip[s.connection()];
   const relay = () => s.connection() === "connected";
-  const layout = computed(() => JSON.stringify([props.width, s.connection(), usage().rows.map(row => row.runtime)]));
+  const layout = computed(() => JSON.stringify([props.width, s.connection(), slots(), usage().rows.map(row => row.runtime)]));
   const tip = statusTips(() => panel() !== null, layout);
   const moreTip = tip("more", () => usage().rows.slice(slots()).map(row => `${runtimeShort(row.runtime)} · ${row.value} ${row.period}`).join("\n"));
   const runningTip = tip("running", () => `运行中 ${status().running.length} · 查看运行与等待列表`);
@@ -524,32 +571,33 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
     <View ref={measured("desk:statusbar")} testID="statusbar" class="h-8 shrink-0 flex-row overflow-hidden items-center justify-between gap-1.5 border-t border-hairline bg-background px-2.5">
       <If when={usage().rows.length > 0}>
         <StatusPopup
-          open={panel() === "quota"}
+          open={panel() === "quota"} navigating={navigating()}
           setOpen={(open) => togglePanel("quota", open)}
           align="start"
           wide
           trigger={
-            <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
+            <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
               <Each of={usage().rows.slice(0, slots())} key={row => row.runtime}>{(row, index) => <>
                 <If when={index() > 0}><View class="h-[11px] w-px shrink-0 bg-hairline" /></If>
-                <QuotaLine reading={row()} width={props.width} tip={tip} accounts={usage().accounts} store={s} now={now()} />
+                <QuotaLine reading={row()} width={props.width} onWidth={onReadingWidth} tip={tip} accounts={usage().accounts} store={s} now={now()} />
               </>}</Each>
               <If when={more() > 0}>
-                <View {...moreTip} testID="status-quota-more" class="h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5">
+                <View {...moreTip} ref={measured("desk:status-quota-more")} testID="status-quota-more" onLayout={({ bounds }) => moreWidth.set(bounds.size.width)}
+                  class="h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5">
                   <StatusText>{`+${more()}`}</StatusText>
                 </View>
               </If>
             </View>
           }
         >
-          <QuotaDetail store={s} usageData={usage()} now={now()} openTask={(id) => { panel.set(null); s.openThreadTab(id) }}
-            usage={() => { panel.set(null); s.showUsageLimits() }} />
+          <QuotaDetail store={s} usageData={usage()} now={now()} openTask={(id) => { navigate(); s.openThreadTab(id) }}
+            usage={() => { navigate(); s.showUsageLimits() }} />
         </StatusPopup>
       </If>
       <View class="min-w-0 flex-1" />
-      <View class="shrink-0 flex-row items-center gap-1">
+      <View ref={measured("desk:status-activity")} onLayout={({ bounds }) => activityWidth.set(bounds.size.width)} class="shrink-0 flex-row items-center gap-1">
         <StatusPopup
-          tasks open={panel() === "tasks"}
+          open={panel() === "tasks"} navigating={navigating()}
           setOpen={(open) => togglePanel("tasks", open)}
           align="end"
           trigger={
@@ -580,6 +628,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
         align="end"
         trigger={
           <View ref={measured("desk:status-connection")} role="button" testID="status-connection" accessibilityLabel={`${unknown() ? `机器 ${counts()} 台，在线状态未知` : `机器在线 ${counts()}`}，${statusLabel[s.connection()]}${props.relayHost ? `，中继 ${props.relayHost}` : ""}`}
+            onLayout={({ bounds }) => connectionWidth.set(bounds.size.width)}
             class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
             <View {...machineTip} testID="status-machines" class="shrink-0 flex-row items-center gap-1">
               <View class="shrink-0"><Icon name="monitor" size={13} color={unknown() || online() === s.machines().length ? ink.description : ink.warningFg} /></View>

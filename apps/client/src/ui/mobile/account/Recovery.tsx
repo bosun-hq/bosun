@@ -2,11 +2,10 @@
 // shown on this page only, copied or handed to the password manager only on a press, never logged, never in an accessibility
 // label, and the page keeps no copy of them (the flow clears its own when the account is created, as on the desktop).
 import { cleanup, Clipboard, Image, Share, signal, Text, token, View } from "nsh";
-import { Checkbox } from "nsh/base";
 import copyGlyph from "../../../../assets/icons/copy.svg";
 import { describeError } from "../../../enrollment/diagnostics";
 import type { onboarding } from "../../../enrollment/onboarding";
-import { Icon, ink } from "../../kit";
+import { Checkbox, Icon } from "../../kit";
 import { PillButton, TOUCH } from "../kit";
 import { touch } from "../touch";
 import { cleanGroup, recoveryText } from "./model";
@@ -85,10 +84,7 @@ export function RecoveryPage(props: { form: Flow; groups: readonly string[] }) {
           <Text class="font-semibold">这是找回账号的唯一方式。</Text>所有设备都丢失且没有恢复码时，任何人（包括我们）都无法恢复你的数据。
         </WarningCard>
         <Checkbox ref={touch("recovery-saved-checkbox")} testID="recovery-saved-checkbox" accessibilityLabel="我已妥善保存" checked={props.form.saved()} disabled={working()}
-          onChange={({ checked }) => props.form.saved.set(checked)} class="flex-row items-center gap-3" style={{ minHeight: TOUCH }}
-          focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
-          indicatorClass="h-[22px] w-[22px] items-center justify-center rounded-md border border-input checked:border-primary checked:bg-primary"
-          indicator={<If when={props.form.saved()}><Icon name="check" size={16} color={ink.onPrimary} /></If>}>
+          onChange={({ checked }) => props.form.saved.set(checked)} class="flex-row items-center gap-3" style={{ minHeight: TOUCH }}>
           <Text class="text-base text-title">我已妥善保存</Text>
         </Checkbox>
         <View class="flex-row justify-end">

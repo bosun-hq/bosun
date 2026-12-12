@@ -77,7 +77,7 @@ export function ApprovalReceipt(props: {
   const ids = () => props.ids ?? { root: "approval", result: "approval-result" };
   const receipt = () => approvalReceipt(s, props.item());
   const open = () => s.card<boolean>(id(), "receiptOpen", false);
-  const details = disclosure(open);
+  const details = disclosure(open, () => `${s.loadedId()}:${id()}`);
   const toggle = () => s.setCard(id(), { receiptOpen: !open() });
   const revoked = () => s.card<boolean>(id(), "revoked", false);
   const revokeFailed = () => s.card<boolean>(id(), "revokeFailed", false);

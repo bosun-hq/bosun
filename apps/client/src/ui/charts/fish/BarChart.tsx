@@ -6,6 +6,7 @@
 import { Animated, createAnimatedValue, computed, effect, reduceMotion, untracked } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D } from "nsh";
 import { barLeft, barRadius, barWidth, foldTipRows, hatchLines, HATCH, segmentOpacity, stackSegments, TIP_OTHER_KEY, tooltipRowBudget, type BarMode } from "./geometry";
+import { chartTargets } from "./chartTargets";
 import { animateTo } from "../../motion";
 import { barDelay, MOTION } from "./motion";
 import { OTHER_TOKEN, type FishToken } from "./palette";
@@ -134,21 +135,23 @@ export function BarChart(props: BarChartProps) {
     });
   });
 
+  const coordinates = chartTargets();
   const marks = (cx: CanvasRenderingContext2D, g: PlotGeometry) => {
+    const target = props.transitionMs == null ? null : coordinates(props.transitionMs);
     const list = rows();
     const all = series();
     const vis = visible();
     const m = mode();
     list.forEach((row, i) => {
       if (row.missing) return;
-      const p = progressOf(row.key);
+      const p = target ? null : progressOf(row.key);
       const slotX = g.x0 + i * g.slot;
       const fill = (s: number, x: number, w: number, y: number, h: number, round: number | number[]) => {
         const color = fishColor(all[s]!.token);
         const a = alphaOf(row.key, i, s);
-        const dist = g.baseline - y;
-        const yN = Animated.add(Animated.multiply(p, -dist), g.baseline);
-        const hN = Animated.multiply(p, h);
+        const key = `${i}:${all[s]!.key}`;
+        const yN = target ? target(`y:${key}`, y) : Animated.add(Animated.multiply(p!, y - g.baseline), g.baseline);
+        const hN = target ? target(`height:${key}`, h) : Animated.multiply(p!, h);
         cx.globalAlpha = a;
         cx.beginPath();
         cx.roundRect(x, yN, w, hN, round);

@@ -269,14 +269,14 @@ test("native readings follow the selected tab and machine", async () => {
   expect(app.shows("id:usage-readings:Antigravity >> text:/1[.]99[Kk] token/")).toBe(true);
   expect(text(app)).not.toContain("fixture-thread");
   expect(app.shows("id:usage-readings:所有运行时 >> text:/4[Kk] token/")).toBe(true);
-  expect(text(app)).not.toContain("5,000 / 20,000");
+  expect(text(app)).not.toContain("$5,000.00 / $20,000.00");
   expect(text(app)).not.toContain("Gemini Models");
   await app.press("id:usage-tab:limits");
   await app.waitFor("text:Fixture Mini · Gemini Models");
   expect(text(app)).toContain("剩余 26% · 2 天后重置");
   expect(app.shows("id:usage-readings:Antigravity >> role:progressbar")).toBe(true);
   expect(app.shows("id:usage-readings:Antigravity >> text:26%")).toBe(true);
-  expect(text(app)).toContain("5,000 / 20,000");
+  expect(text(app)).toContain("$5,000.00 / $20,000.00");
   expect(text(app)).toContain("11,234.00");
   expect(text(app)).toContain("最近刷新失败");
   expect(app.shows("id:usage-readings:所有运行时 >> text:/4[Kk] token/")).toBe(false);

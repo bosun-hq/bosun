@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, computed, signal, Text, token, View, windowSize } from "nsh";
+import { cleanup, computed, effect, signal, Text, token, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
 import type { RuntimeSummary } from "@bosun/identity";
 import { machineReachable } from "../../data/machine-settings";
@@ -7,7 +7,7 @@ import { RUNTIMES, runtimeById, type ClientRuntime, type RuntimeId } from "../..
 import { signInCommands } from "../../data/sign-in-commands";
 import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
-import { Button, Dot, Icon, ink } from "../kit";
+import { Button, CopyButton, Dot, Icon, ink, switchPosition } from "../kit";
 import type { LocalService } from "../local-service/service";
 import { SignInSteps } from "../SignInSheet";
 import { openRuntimeDocs } from "../RuntimeUpdate";
@@ -28,9 +28,16 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
   const refreshFailed = signal(false);
   const localError = () => {
     const state = service.state();
-    return state.status !== "ready" && state.status !== "starting" && state.status !== "restarting" ? service.banner()?.text : undefined;
+    return state.status !== "ready" && state.status !== "starting" && state.status !== "restarting" ? service.banner()?.text ?? "本地服务暂不可用，请重试。" : undefined;
   };
   const scanning = computed(() => !localError() && (refreshing() || inventory() == null || service.state().status !== "ready"));
+  const slow = signal(false);
+  effect(() => {
+    slow.set(false);
+    if (!scanning()) return;
+    const timer = setTimeout(() => slow.set(true), 2000);
+    return () => clearTimeout(timer);
+  });
   const choices = signal<Record<string, boolean>>({});
   const edited = new Set<string>();
   const key = (id: RuntimeId, device = service.device()) => `${device}:${id}`;
@@ -67,7 +74,10 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
         const id = service.device();
         if (id && store.source.commandActions?.refreshRuntimes) await store.source.commandActions.refreshRuntimes(id);
       }
-      if (!disposed) await store.reloadMachines();
+      if (!disposed) {
+        await store.reloadMachines();
+        if (!disposed && inventory()?.length === 0 && !localError()) failed.set(null);
+      }
     } catch {
       if (!disposed) refreshFailed.set(true);
     } finally {
@@ -79,11 +89,14 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
   // accepted command. Inventory publication may lag the signed result. Keep only
   // this batch's acknowledgements for retries, never mutate the store's inventory.
   let accepted: { machine: string; revision: number; disabled: Set<string> } | undefined;
+  const cannotContinue = () => scanning() || saving() || refreshing() || !!localError() ||
+    (!rows().length && (!!failed() || refreshFailed()));
   async function save() {
-    if (scanning() || saving() || refreshing()) return;
+    if (cannotContinue()) return;
     const target = machine();
     const desired = rows().map(rt => ({ id: rt.id, on: enabled(rt) }));
-    if (!target || !desired.length || localError()) return next();
+    if (!target) return;
+    if (!desired.length) return next();
     saving.set(true);
     failed.set(null);
     for (const { id, on } of desired) {
@@ -118,10 +131,11 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
     if (!disposed) await store.reloadMachines().catch(() => {});
     if (!disposed) {
       saving.set(false);
-      next();
+      if (machine()?.id !== target.id || localError() || scanning()) failed.set(desired[0]!.id);
+      else next();
     }
   }
-  return { machine, rows, choose, enabled, ready, blocked, scanning, refreshing, refreshFailed, refresh, saving, failed, save, localError };
+  return { machine, rows, choose, enabled, ready, blocked, scanning, slow, refreshing, refreshFailed, refresh, saving, failed, cannotContinue, save, localError };
 }
 type Setup = ReturnType<typeof runtimeSetup>;
 
@@ -130,6 +144,7 @@ function RuntimeRow(props: { rt: RuntimeSummary; model: Setup; first: boolean })
   const entry = () => runtimeById(props.rt.id)!;
   const name = () => entry().label;
   const checked = () => model.enabled(props.rt);
+  const translate = switchPosition(checked, 16);
   const loggedIn = () => props.rt.login === "logged_in";
   const hasCommand = () => signInCommands(props.rt.id).length > 0;
   const expanded = signal(false);
@@ -170,7 +185,7 @@ function RuntimeRow(props: { rt: RuntimeSummary; model: Setup; first: boolean })
       <Switch testID={`onboarding-toggle:${props.rt.id}`} accessibilityLabel={`启用 ${name()}`} checked={checked()}
         disabled={model.saving()} onChange={({ checked }) => model.choose(props.rt.id, checked)}
         trackClass="h-[22px] w-[38px] shrink-0 justify-center rounded-full border border-hairline bg-fill-medium checked:border-primary checked:bg-primary disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-ring"
-        thumbClass="ml-0.5 h-4 w-4 rounded-full bg-surface shadow-xs checked:translate-x-4 checked:bg-primary-foreground" />
+        thumbStyle={{ translate }} thumbClass="ml-0.5 h-4 w-4 rounded-full bg-subtitle shadow-xs checked:bg-primary-foreground transition-transform duration-100 active:scale-x-[1.1] motion-reduce:transition-none motion-reduce:active:scale-x-100" />
     </View>
     <If when={checked() ? profile() : undefined}>{p =>
       <View testID={`onboarding-profile:${props.rt.id}`} class="gap-2 rounded-xl border border-hairline bg-fill-weak p-3">
@@ -213,10 +228,7 @@ function Group(props: { model: Setup; experimental: boolean }) {
   </If>;
 }
 
-function Scanning() {
-  const slow = signal(false);
-  const timer = setTimeout(() => slow.set(true), 2000);
-  cleanup(() => clearTimeout(timer));
+function Scanning(props: { slow: boolean }) {
   return <View role="group" testID="onboarding-scanning" accessibilityLabel="正在检测本机运行时" class="mt-6 gap-3">
     <View class={listClass}>
       <Each of={[120, 96, 140]}>{(width, index) =>
@@ -231,7 +243,7 @@ function Scanning() {
         </View>
       }</Each>
     </View>
-    <If when={slow()}><Text role="summary" class="text-[13px] text-description">正在检测本机已安装的 CLI…</Text></If>
+    <If when={props.slow}><Text role="summary" class="text-[13px] text-description">正在检测本机已安装的 CLI…</Text></If>
   </View>;
 }
 
@@ -241,18 +253,9 @@ function installCommand(entry: ClientRuntime) {
 }
 
 function InstallCommand(props: { command: string }) {
-  const feedback = signal<string | null>(null);
-  let timer: ReturnType<typeof setTimeout>;
-  cleanup(() => clearTimeout(timer));
-  const copy = async () => {
-    try { await Clipboard.writeText(props.command); feedback.set("已复制"); }
-    catch { feedback.set("复制失败"); }
-    clearTimeout(timer);
-    timer = setTimeout(() => feedback.set(null), 1400);
-  };
   return <View class="flex-row items-center gap-2 rounded-[9px] border border-hairline bg-surface px-2.5 py-[7px]">
     <View selectable class="min-w-0 flex-1"><Text class="font-mono text-[12.5px] tabular-nums text-title">{props.command}</Text></View>
-    <Button compact label={feedback() ?? "复制"} testID={`onboarding-copy:${props.command}`} onPress={copy} />
+    <CopyButton compact text={props.command} testID={`onboarding-copy:${props.command}`} />
   </View>;
 }
 
@@ -291,7 +294,7 @@ export function OnboardingRuntimes(props: { model: Setup }) {
     <If when={model.localError()}>{error =>
       <Text role="alert" class="mt-6 text-sm leading-5 text-danger">{error()}</Text>
     }</If>
-    <If when={model.scanning()}><Scanning /></If>
+    <If when={model.scanning()}><Scanning slow={model.slow()} /></If>
     <If when={!model.localError() && !model.scanning()}>
       <If when={model.rows().length > 0} else={
         <View testID="onboarding-empty" class="mt-6 gap-3.5 rounded-2xl border border-hairline bg-surface px-6 py-7">

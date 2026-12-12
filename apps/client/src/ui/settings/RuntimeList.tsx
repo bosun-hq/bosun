@@ -1,4 +1,4 @@
-import { Clipboard, computed, effect, signal, Text, View, type JSX } from "nsh";
+import { computed, effect, signal, Text, View, type JSX } from "nsh";
 import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
 import { visibleRuntimes } from "../../models";
 import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
@@ -8,7 +8,7 @@ import { signInCommands } from "../../data/sign-in-commands";
 import { runtimeUpdateRow, updateAgo } from "../../data/runtime-updates";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
-import { Button, Dot, Icon, ink, RuntimeTile } from "../kit";
+import { Button, CopyButton, Dot, Icon, ink, RuntimeTile } from "../kit";
 import { openRuntimeDocs, RuntimeUpdateLines } from "../RuntimeUpdate";
 import { SignInTerminal, SignInSteps } from "../SignInSheet";
 import { measured } from "../measure";
@@ -101,13 +101,6 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
     return value && typeof value === "object" ? value : undefined;
   };
   const offer = computed(() => newer(rt(), now()) ? runtimeUpdateRow(rt(), now()) : undefined);
-  const copiedCommand = signal("");
-  const copyUpdate = async () => {
-    const command = offer()?.command?.text;
-    if (!command) return;
-    try { await Clipboard.writeText(command); copiedCommand.set(command); }
-    catch { copiedCommand.set(""); }
-  };
   const updateSection = () => <Section title="更新">
       <If when={rt().version}><Text class="text-sm text-body">{`当前版本 ${rt().version}`}</Text></If>
       <If when={rt().update?.source && rt().update?.source !== "none"}><Text class="text-xs text-description">{`更新源 · ${rt().update?.source}`}</Text></If>
@@ -134,7 +127,7 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
       <Text role="header" class="text-lg font-semibold text-title">{runtimeNames[rt().id]}</Text>
       <Text class="font-mono text-xs tabular-nums text-description">{rt().version}</Text>
       <If when={entry()?.experimental}><Text class="text-xs text-description">实验性</Text></If>
-      <If when={offer()?.command}><Button label={copiedCommand() === offer()?.command?.text ? "已复制" : "复制更新命令"} compact variant="secondary" onPress={copyUpdate} /></If>
+      <If when={offer()?.command}>{command => <CopyButton label="复制更新命令" compact text={command().text} />}</If>
       <If when={offer()?.docs && !offer()?.command}><Button label="更新说明" compact variant="secondary" onPress={() => openRuntimeDocs(offer()!.docs!)} /></If>
     </View>
     <Section title="状态">

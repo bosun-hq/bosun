@@ -2,7 +2,7 @@ import { cleanup, createAnimatedValue, Easing, effect, platform, reduceMotion, u
 
 export const MOTION = { instant: 100, quick: 150, standard: 200, structural: 260 } as const;
 const move = Easing.bezier(0.22, 1, 0.36, 1);
-export const EASE = { out: move, in: Easing.bezier(0.4, 0, 1, 1), inOut: move } as const;
+export const EASE = { out: move, in: Easing.bezier(0.4, 0, 1, 1), inOut: Easing.bezier(0.4, 0, 0.2, 1) } as const;
 
 /** A new target interrupts the current native animation. Check finished before unmounting an exit. */
 export function animateTo(value: AnimatedValue, to: number, duration: number, easing: Easing = EASE.out) {

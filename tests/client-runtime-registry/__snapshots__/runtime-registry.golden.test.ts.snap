@@ -15290,6 +15290,118 @@ exports[`usageQuota 1`] = `
           }
         ],
         "silent": []
+      },
+      {
+        "runtime": "Antigravity",
+        "title": "Antigravity",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "Cursor",
+        "title": "Cursor",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "OpenCode",
+        "title": "OpenCode",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "Grok",
+        "title": "Grok",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "Kiro",
+        "title": "Kiro",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "Pi",
+        "title": "Pi",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "Muse Code",
+        "title": "Muse Code",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
+      },
+      {
+        "runtime": "fx",
+        "title": "fx",
+        "blocks": [
+          {
+            "key": "five_hour",
+            "label": "会话（5 小时）",
+            "headline": {"kind":"remaining","share":0.5,"text":"50%","low":false},
+            "rows": [{"entry":"m:dev_a","label":"Mac mini","remaining":0.5,"limited":false,"low":false,"pace":0.2,"resetAt":1796907600000,"value":"50%"}],
+            "reset": "1 小时后重置 · 今天 13:00"
+          }
+        ],
+        "silent": []
       }
     ],
     "machines": [],
@@ -20460,7 +20572,7 @@ exports[`statusBar 1`] = `
       {
         "tag": "View",
         "testID": "status-quota",
-        "class": "h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
+        "class": "h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
         "accessibilityLabel": "查看运行时用量",
         "children": [
           {
@@ -20533,7 +20645,7 @@ exports[`statusBar 1`] = `
       {
         "tag": "View",
         "testID": "status-quota",
-        "class": "h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
+        "class": "h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
         "accessibilityLabel": "查看运行时用量",
         "children": [
           {
@@ -20606,7 +20718,7 @@ exports[`statusBar 1`] = `
       {
         "tag": "View",
         "testID": "status-quota",
-        "class": "h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
+        "class": "h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
         "accessibilityLabel": "查看运行时用量",
         "children": [
           {
@@ -20661,7 +20773,7 @@ exports[`statusBar 1`] = `
       {
         "tag": "View",
         "testID": "status-quota",
-        "class": "h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
+        "class": "h-7 min-w-0 shrink overflow-hidden flex-row items-center gap-2 rounded-md px-1 active:bg-fill",
         "accessibilityLabel": "查看运行时用量",
         "children": [
           {

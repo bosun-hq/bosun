@@ -180,7 +180,7 @@ export function LegacyResetOtpPage(props: { form: Flow; email: string; resendAt:
           onComplete={({ value }) => { if (!busy()) props.form.confirmLegacyReset(value); }} />
         <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <Wide testID="enrollment-legacy-reset-confirm" label={busy() ? "正在重置并同步…" : "确认重置并立即进入"} primary disabled={busy() || !ready()} onPress={submit}
-          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" /> : undefined} />
+          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor={ink.onPrimary} /> : undefined} />
         <View class="flex-row items-center justify-center gap-1">
           <Text class="text-[13px] text-description">没收到验证码？</Text>
           <TextButton testID="enrollment-reset-resend" label={left() ? `重新发送 (${left()}s)` : "重新发送"} disabled={busy() || left() > 0} onPress={props.form.resendLegacyResetCode} />

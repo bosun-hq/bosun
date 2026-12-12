@@ -22,6 +22,7 @@ for (const reducedMotion of [false, true]) {
     await app.press("id:touch:0");
     await app.press("id:switch");
     await app.press("id:busy");
+    expect(app.shows("text:等待")).toBe(true);
     expect(app.enabled("id:busy")).toBe(false);
     expect(app.enabled("id:icon")).toBe(false);
     await app.wait(220);
@@ -38,7 +39,8 @@ for (const [platform, width, sheet] of [["macos", 560, false], ["macos", 559, tr
     });
     await app.press("id:open");
     await app.wait(280);
-    expect(app.shows("id:dialog:grabber")).toBe(sheet);
+    expect(app.shows("id:dialog:grabber")).toBe(false);
+    expect(app.shows("id:dialog:close")).toBe(sheet);
     const { panel, footer, scroll } = await read(app, "measure", "panel:");
     expect(panel.width).toBe(sheet ? width : 420);
     expect(panel.x).toBe((width - panel.width) / 2);
@@ -65,5 +67,59 @@ test("repeated Escape while a clean dialog is leaving commits the close once", a
   await app.keyboard.press("escape");
   await app.waitFor("id:dialog", { state: "gone", timeout: 250 });
   expect(app.shows("text:closes:1")).toBe(true);
+  app.dispose();
+});
+
+test("device menu uses the danger background only for the destructive row", async () => {
+  const app = await open("./testing/MotionControlsApp.tsx", { platform: "macos", clock: {}, host: { params: { menu: "1" } } });
+  await app.hover("id:rename");
+  expect(app.texts().join(" ")).toContain("bg-fill-weak");
+  await app.hover("id:remove");
+  expect(app.texts().join(" ")).toContain("bg-danger-bg");
+  await app.hover("id:rename");
+  expect(app.texts().join(" ")).not.toContain("bg-danger-bg");
+  await app.press("id:check");
+  expect(app.shows("text:全部选中")).toBe(true);
+  await app.press("id:check");
+  expect(app.shows("text:未选中")).toBe(true);
+  await app.press("id:copy");
+  await app.waitFor("text:已复制");
+  await app.clock!.fastForward(1200);
+  expect(app.shows("text:已复制")).toBe(true);
+  await app.clock!.fastForward(200);
+  expect(app.shows("text:复制")).toBe(true);
+  app.dispose();
+});
+
+test("real AddSource sheet keeps Cancel and Save above the safe area while advanced fields scroll", async () => {
+  const app = await open("./testing/UsageSourcesTestApp.tsx", {
+    platform: "macos", width: 480, height: 540, clock: {}, safeArea: { top: 24, bottom: 34 },
+  });
+  await app.waitFor("id:usage-source-add");
+  await app.press("id:usage-source-add");
+  await app.waitFor("id:usage-source-advanced");
+  await app.press("id:usage-source-advanced");
+  let measurement = 0;
+  const measure = async () => {
+    measurement++;
+    await app.keyboard.press("alt+m");
+    await app.waitUntil(() => JSON.parse(app.storage()["source-geometry"] ?? "{}").measurement === measurement);
+    const frames = JSON.parse(app.storage()["source-geometry"]!);
+    const panel = frames[":usage-source-dialog"];
+    const scroll = frames["-scroll:usage-source-dialog"];
+    const footer = frames["-footer:usage-source-dialog"];
+    expect(panel.width).toBe(480);
+    expect(scroll.height).toBeGreaterThan(0);
+    expect(scroll.y + scroll.height).toBeLessThanOrEqual(footer.y);
+    expect(footer.height).toBeGreaterThanOrEqual(32);
+    expect(footer.y + footer.height).toBeLessThanOrEqual(540 - 34);
+    return footer;
+  };
+  const before = await measure();
+  await app.scroll("id:usage-source-dialog:scroll", 240);
+  expect(await measure()).toEqual(before);
+  expect(app.shows("id:usage-source-save")).toBe(true);
+  await app.press("id:usage-source-cancel");
+  await app.waitFor("id:usage-source-dialog", { state: "gone", timeout: 250 });
   app.dispose();
 });

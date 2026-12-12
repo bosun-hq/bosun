@@ -1,3 +1,4 @@
+import { readRuntimeSummaries } from "@bosun/identity";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { ITEMS_SCHEMA } from "../submissions.ts";
@@ -24,8 +25,30 @@ test("a switched thread keeps its per-runtime counts, context compaction and day
       {runtime:"dsh",thread:"thread",day:"2026-12-10",at:at+1,input:35,output:3,cached:6},
     ]);
     expect(reports.turns().filter(row => !row.thread)).toHaveLength(3);
-    expect(reports.contexts()).toEqual([{runtime:"dsh",used:9,size:80,at:at+2}]);
+    expect(reports.contexts()).toEqual([{runtime:"dsh",threadId:"thread",used:9,size:80,at:at+2}]);
+    add("f","dsh",at+3,{context:{used:3,size:80}});
+    db.query("INSERT INTO items VALUES ('another','a','usage','completed','run',0,0,?)")
+      .run(JSON.stringify({native:{provider:"dsh"}, ts:at+4, data:{context:{used:31,size:100}}}));
+    expect(reports.contexts()).toEqual([
+      {runtime:"dsh",threadId:"another",used:31,size:100,at:at+4},
+      {runtime:"dsh",threadId:"thread",used:3,size:80,at:at+3},
+    ]);
   } finally {db.close();}
+});
+
+test("context readings round-trip scoped identities and reject malformed thread ids", () => {
+  const latest = { threadId: "thread_B", used: 20, size: 80, at: 2 };
+  const first = { threadId: "thread-A", used: 0, size: 80, at: 1 };
+  const legacy = { used: 40, size: 80, at: 3 };
+  const read = (contextUsage: unknown) => readRuntimeSummaries([{
+    id: "dsh", login: "logged_in", contextUsage, contextUsages: [
+      latest, first, legacy, { ...latest, threadId: "" }, { ...latest, threadId: "bad id" }, { ...first, size: 0 },
+    ],
+  }])![0]!;
+  expect(read(latest).contextUsage).toEqual(latest);
+  expect(read(latest).contextUsages).toEqual([latest, first]);
+  expect(read(legacy).contextUsage).toEqual(legacy);
+  expect(read({ ...latest, threadId: 1 }).contextUsage).toBeUndefined();
 });
 
 test("concurrent health refreshes and restarts share one CLI admission", async () => {

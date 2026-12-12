@@ -27,7 +27,7 @@ test("a signed Codex new-file approval projects the exact proposed line before t
   const f = await bosunFixture();
   try {
     const server = join(import.meta.dir, "../../apps/bosund/src/adapters/codex/fake-app-server.ts");
-    await f.bosund({ openAdapter: runtimeAdapterFactory({ codex: { argv: [process.execPath, server, "add-approval"] } }) });
+    await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], codex: { argv: [process.execPath, server, "add-approval"] } }) });
     const thread = await f.createThread("codex");
     expect(await f.client.call({ op: "send", thread, text: "propose a file", delivery: "new" })).toMatchObject({ outcome: "accepted" });
     const offer = await f.client.waitFor(thread, b => b.kind === "approval_request" && b.status === "waiting", "new-file approval");
@@ -57,7 +57,7 @@ test.each(["mixed", "two"])("a signed %s-file Codex approval includes each avail
   const f = await bosunFixture();
   try {
     const server = join(import.meta.dir, "../../apps/bosund/src/adapters/codex/fake-app-server.ts");
-    await f.bosund({ openAdapter: runtimeAdapterFactory({ codex: { argv: [process.execPath, server, "add-approval", variant] } }) });
+    await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], codex: { argv: [process.execPath, server, "add-approval", variant] } }) });
     const thread = await f.createThread("codex");
     await f.client.call({ op: "send", thread, text: "propose fixture changes", delivery: "new" });
     const offer = await f.client.waitFor(thread, b => b.kind === "approval_request" && b.status === "waiting", "file approval");
@@ -87,7 +87,7 @@ test.each(["oversize", "near-cap"])("a refused %s file approval declines the nat
   try {
     const server = join(import.meta.dir, "../../apps/bosund/src/adapters/codex/fake-app-server.ts");
     await f.bosund({
-      openAdapter: runtimeAdapterFactory({ codex: { argv: [process.execPath, server, "add-approval", variant] } }),
+      openAdapter: runtimeAdapterFactory({ discover: async () => [], codex: { argv: [process.execPath, server, "add-approval", variant] } }),
       ...(variant === "near-cap" && { maxRecordBytes: 1671 }),
     });
     const thread = await f.createThread("codex");
@@ -106,7 +106,7 @@ test("a signed Codex addition without a final newline keeps its marker and line 
   const f = await bosunFixture();
   try {
     const server = join(import.meta.dir, "../../apps/bosund/src/adapters/codex/fake-app-server.ts");
-    await f.bosund({ openAdapter: runtimeAdapterFactory({ codex: { argv: [process.execPath, server, "add-approval", "no-eol"] } }) });
+    await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], codex: { argv: [process.execPath, server, "add-approval", "no-eol"] } }) });
     const thread = await f.createThread("codex");
     await f.client.call({ op: "send", thread, text: "propose an addition without a newline", delivery: "new" });
     const offer = await f.client.waitFor(thread, b => b.kind === "approval_request" && b.status === "waiting", "file approval");

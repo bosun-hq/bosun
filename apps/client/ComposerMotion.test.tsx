@@ -1,4 +1,5 @@
 import { type App, expect, open, test } from "nsh/test";
+import { finishQueueExit } from "./src/ui/QueuedBubbles";
 
 type Frame = { x: number; y: number; width: number; height: number };
 async function frames(app: App, revision: number) {
@@ -54,6 +55,63 @@ for (const reducedMotion of [false, true]) {
     app.dispose();
   });
 }
+
+test("an interrupted queue exit removes its visual row unless the exit was reversed", async () => {
+  const rows = new Set(["leaving", "restored"]);
+  const interrupted = Promise.resolve({ finished: false });
+  finishQueueExit(interrupted, () => rows.delete("leaving"));
+  const reverse = finishQueueExit(interrupted, () => rows.delete("restored"));
+  reverse();
+  await interrupted;
+  expect([...rows]).toEqual(["restored"]);
+});
+
+test("external removal discards the queue editor and its error before a row returns", async () => {
+  const app = await open("./testing/WorkingApp.tsx", {
+    platform: "macos", width: 1312, height: 800, clock: {}, host: { params: { queueMotion: "1" } },
+  });
+  await app.waitFor("id:composer");
+  await app.keyboard.press("f6");
+  await app.waitFor("id:queued-summary");
+  await app.press("id:queued-edit:0");
+  await app.type("id:queued-input:0", "修改未保存");
+  await app.press("id:queued-save:0");
+  await app.waitFor("id:queued-error:0");
+  await app.keyboard.press("f7");
+  await app.waitFor("id:queued-input:0", { state: "gone" });
+  await app.waitFor("id:queued-row:leaving-msg_app_queue", { state: "gone" });
+  expect(app.shows("id:queued-summary")).toBe(false);
+  expect(app.shows("id:queued-bubble:0 >> text:另一条")).toBe(true);
+  await app.keyboard.press("f6");
+  await app.waitFor("id:queued-summary");
+  expect(app.shows("id:queued-bubble:0 >> text:队列原文")).toBe(true);
+  expect(app.shows("id:queued-input:0")).toBe(false);
+  expect(app.shows("id:queued-error:0")).toBe(false);
+  app.dispose();
+});
+
+test("composing in the real composer protects the picker from arrows and Escape", async () => {
+  const app = await open("./testing/ThreadComposerApp.tsx", {
+    platform: "macos", width: 1312, height: 800, clock: {},
+  });
+  await app.waitFor("id:thread:t-sync");
+  await app.press("id:thread:t-sync");
+  await app.waitFor("id:runtime");
+  await app.press("id:runtime");
+  await app.waitFor("id:model-effort:high:thumb");
+  await app.compose("id:composer", "pin");
+  for (const key of ["left", "right", "down", "escape"]) {
+    await app.keyboard.press(key);
+    expect(app.shows("id:model-effort:high:thumb")).toBe(true);
+    expect(app.texts().some(t => t.startsWith("settings:"))).toBe(false);
+  }
+  await app.compose("id:composer", "");
+  await app.keyboard.press("left");
+  await app.waitFor("id:model-effort:medium:thumb");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:model-picker", { state: "gone" });
+  app.dispose();
+});
 
 test("status tips share hover warmth across the whole strip and yield to the task popup", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600,

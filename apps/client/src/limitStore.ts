@@ -27,7 +27,8 @@ import { knownWindows, projectQuotaStatus } from "./data/status";
 import type { UsageLimitSettingsSource } from "./data/usage-limit-settings";
 import { usageQuota } from "./data/usage-quota";
 import type { ConnectionState, Machine, SubtaskItem, ThreadId, ThreadSummary, TimelineItem } from "./data/types";
-import type { DetailMode, UsageRange } from "./data/usageModel";
+import type { DetailMode, UsageRange, UsageTab } from "./data/usageModel";
+export type { UsageTab } from "./data/usageModel";
 
 type Deps = {
   selectedId: () => ThreadId | null;
@@ -40,8 +41,6 @@ type Deps = {
 
 /** The reassign picker (C6): what it reassigns (one attempt, a group's attempts, or the thread's
  * run for 换个运行时) and which control opened it. */
-export type UsageTab = "cost" | "tokens" | "limits";
-
 export type PickerState = { thread: ThreadId; targets: ResumeTarget[]; anchor: string };
 
 export type SidebarIndicator = { kind: "limit"; text: string; label: string } | { kind: "paused"; count: number; label: string } | null;

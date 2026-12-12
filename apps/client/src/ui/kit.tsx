@@ -1,6 +1,7 @@
 // The design's shared vocabulary (Desktop-Thread / Desktop-Subtask-States boards, canvas v25):
 // `.btn`, `.icon-btn`, `.badge`, `.task`, `.task-foot` and `.chip`, in theme.json's tokens.
-import { createAnimatedValue, effect, Image, type JSX, reduceMotion, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
+import { Checkbox as NativeCheckbox, type CheckboxProps } from "nsh/base";
+import { cleanup, Clipboard, createAnimatedValue, effect, Image, type JSX, reduceMotion, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
 import { asGroup } from "./a11y";
 import { animateTo, followValue, MOTION } from "./motion";
 import { runtimeByLabel, seriesOf, tileClasses, tileGlyph } from "../data/runtime-registry";
@@ -161,7 +162,9 @@ export function Spinner(props: { size?: number; color?: string; trackColor?: str
   const size = props.size ?? 18;
   return (
     <View style={{ width: size, height: size }}>
-      <Icon name="spinnerTrack" size={size} color={props.trackColor ?? token("border")} />
+      <View style={{ opacity: props.trackColor ? 0.28 : 1 }}>
+        <Icon name="spinnerTrack" size={size} color={props.trackColor ?? token("border")} />
+      </View>
       <View class="absolute left-0 top-0" classList={{ "animate-spin": !reduceMotion() }} style={{ width: size, height: size }}>
         <Icon name="spinnerArc" size={size} color={props.color ?? token("title")} />
       </View>
@@ -260,6 +263,9 @@ export function Button(props: {
   label: string;
   onPress?: () => void;
   variant?: ButtonVariant;
+  touch?: boolean;
+  minWidth?: number;
+  accessibilityLabel?: string;
   /** 28pt tall, for inline forms. */
   compact?: boolean;
   leading?: JSX.Element;
@@ -276,23 +282,25 @@ export function Button(props: {
   /** The button's own view and layout event, for a guard that measures it (`decisionGuard().rowRef` / `.onLayout`). */
   viewRef?: (view: ViewRef | null | undefined) => void;
   onLayout?: () => void;
+  onMeasure?: (width: number) => void;
   onFocus?: () => void;
   onBlur?: () => void;
 }) {
   const v = () => props.variant ?? "secondary";
   const feedback = buttonPress();
   const blocked = () => !!props.disabled || !!props.busy;
-  let idleWidth: number | undefined;
+  const idleWidth = signal<number | undefined>(undefined);
   return (
     <View
       ref={props.viewRef}
-      onLayout={props.busy === undefined ? props.onLayout : ({ bounds }) => {
-        if (!props.busy && bounds.size.width) idleWidth = bounds.size.width;
+      onLayout={props.busy === undefined && !props.onMeasure ? props.onLayout : ({ bounds }) => {
+        props.onMeasure?.(bounds.size.width);
+        if ((!props.busy || idleWidth() === undefined) && bounds.size.width) idleWidth.set(bounds.size.width);
         props.onLayout?.();
       }}
       role="button"
       testID={props.testID}
-      accessibilityLabel={props.label}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
       disabled={blocked()}
       accessibilityState={{ disabled: blocked(), busy: !!props.busy }}
       onFocus={props.onFocus}
@@ -303,21 +311,107 @@ export function Button(props: {
       onTouchStart={() => props.press?.onTouchStart()}
       onTouchEnd={() => props.press?.onTouchEnd()}
       onTouchCancel={() => props.press?.onTouchCancel()}
-      class={`flex-row items-center justify-center gap-1.5 rounded-full ${props.compact ? "h-7 px-3" : "h-8 px-3.5"} ${props.wide ? "self-stretch" : ""} ${btnClass[v()]}`}
+      class={`flex-row items-center justify-center gap-1.5 rounded-full ${props.touch ? "h-11 px-3" : props.compact ? "h-7 px-3" : "h-8 px-3.5"} ${props.wide ? "self-stretch" : ""} ${btnClass[v()]}`}
       classList={{ "opacity-[.45]": (!!props.disabled && !props.busy) || !!props.press?.dim() }}
-      style={{ width: props.busy && !props.wide ? idleWidth : undefined, scale: feedback.scale }}
+      style={{ minWidth: props.busy && !props.wide ? idleWidth() ?? props.minWidth : props.minWidth, scale: feedback.scale }}
       focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
     >
-      <If when={props.busy} else={<>
-        {props.leading}
-        <Text class={`text-sm font-medium ${btnText[v()]}`}>{props.label}</Text>
+      <If when={props.busy} else={props.leading}>
+        <Spinner size={16} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "title")} />
+      </If>
+      <Text class={`text-sm font-medium ${btnText[v()]}`}>{props.label}</Text>
+      <If when={!props.busy}>
         <If when={props.hint}>{(hint) => <Text testID={props.testID && `${props.testID}:hint`} class={`font-mono text-[11px] opacity-60 ${btnText[v()]}`}>{hint()}</Text>}</If>
         <If when={props.trailing}>{(t) => <Icon name={t()} size={14} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "subtitle")} />}</If>
-      </>}>
-        <Spinner size={16} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "title")} />
       </If>
     </View>
   );
+}
+
+/** Keep native keyboard and mixed-state accessibility semantics. */
+export function Checkbox(props: CheckboxProps) {
+  const opacity = followValue(() => props.indeterminate || props.checked ? 1 : 0, 140);
+  cleanup(() => opacity.stop());
+  return <NativeCheckbox {...props}
+    focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
+    indicatorClass="h-4 w-4 items-center justify-center rounded-[4px] border border-input checked:border-primary checked:bg-primary indeterminate:border-primary indeterminate:bg-primary"
+    indicator={<View class="items-center justify-center" style={{ opacity }}>
+      <If when={props.indeterminate} else={<Icon name="check" size={12} color={ink.onPrimary} />}>
+        <View class="h-0.5 w-2.5 rounded-full bg-primary-foreground" />
+      </If>
+    </View>} />;
+}
+
+/** Read sensitive drafts only on press. Never carry feedback over to a recycled row. */
+export function CopyButton(props: {
+  text: string | (() => Promise<string | undefined>);
+  inline?: boolean;
+  label?: string;
+  accessibilityLabel?: string;
+  testID?: string;
+  variant?: ButtonVariant;
+  compact?: boolean;
+  touch?: boolean;
+  disabled?: boolean;
+  onCopying?: (busy: boolean) => void;
+}) {
+  const feedback = signal<"copied" | "failed" | undefined>(undefined);
+  const pending = signal(false);
+  const width = signal(0);
+  let disposed = false;
+  cleanup(() => { disposed = true; });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  effect(() => {
+    void props.testID;
+    void props.text;
+    feedback.set(undefined);
+    cleanup(() => {
+      generation++;
+      clearTimeout(timer);
+    });
+  });
+  const copy = async () => {
+    if (pending() || props.disabled) return;
+    const attempt = generation;
+    pending.set(true);
+    props.onCopying?.(true);
+    try {
+      const text = typeof props.text === "string" ? props.text : await props.text();
+      if (attempt !== generation || text === undefined) return;
+      await Clipboard.writeText(text);
+      if (attempt === generation) feedback.set("copied");
+    } catch {
+      if (attempt === generation) feedback.set("failed");
+    } finally {
+      if (!disposed) pending.set(false);
+      props.onCopying?.(false);
+      if (attempt === generation) {
+        clearTimeout(timer);
+        timer = setTimeout(() => feedback.set(undefined), 1400);
+      }
+    }
+  };
+  const label = () => feedback() === "copied" ? "已复制" : feedback() === "failed" ? "复制失败" : props.label ?? "复制";
+  const accessible = () => feedback() ? label() : props.accessibilityLabel ?? label();
+  // Inline command rows use a smaller type size and a quiet touch target.
+  if (props.inline) return <View role="button" testID={props.testID} accessibilityLabel={accessible()}
+    onPress={copy} disabled={props.disabled || pending()}
+    class="shrink-0 items-center justify-center rounded-lg px-2.5 hover:bg-fill active:bg-fill-strong"
+    classList={{ "h-7": !props.touch, "h-11": props.touch, "flex-row gap-1": feedback() === "copied" }}
+    onLayout={({ bounds }) => { if (!feedback()) width.set(Math.max(bounds.size.width, props.touch ? 78 : 76)); }}
+    style={width() ? { minWidth: width() } : undefined}
+    focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}>
+    <If when={feedback() === "copied"}><Icon name="check" size={12} color={ink.title} /></If>
+    <Text class="font-medium text-title" classList={{ "text-xs": !props.touch, "text-[13px]": props.touch }}>{label()}</Text>
+  </View>;
+  return <Button testID={props.testID} variant={props.variant} compact={props.compact} touch={props.touch}
+    disabled={props.disabled || pending()} onPress={copy}
+    minWidth={Math.max(props.compact || props.touch ? 88 : 92, width())}
+    onMeasure={size => { if (!feedback()) width.set(size); }}
+    accessibilityLabel={accessible()}
+    leading={<If when={feedback() === "copied"}><Icon name="check" size={14} color={ink.subtitle} /></If>}
+    label={label()} />;
 }
 
 /** `.icon-btn`: a 32pt circle (or a 28pt rounded square for toolbar toggles) with a label. */

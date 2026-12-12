@@ -33,7 +33,7 @@ export function Toggle(props: { id: string; label: string; value: boolean; disab
   return <Switch testID={props.id} accessibilityLabel={props.label} checked={props.value}
     disabled={props.disabled} onChange={({ checked }) => props.onChange(checked)}
     trackClass="h-[22px] w-[38px] justify-center rounded-full bg-fill-strong checked:bg-primary disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring"
-    thumbClass="ml-0.5 h-[18px] w-[18px] origin-left rounded-full bg-surface shadow-xs checked:origin-right active:scale-x-[1.1111]"
+    thumbClass="ml-0.5 h-[18px] w-[18px] origin-left rounded-full bg-subtitle checked:bg-primary-foreground shadow-xs checked:origin-right transition-transform duration-100 motion-reduce:transition-none motion-reduce:active:scale-x-100 active:scale-x-[1.1111]"
     thumbStyle={{ translate }} />;
 }
 

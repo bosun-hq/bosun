@@ -5,8 +5,24 @@ import { visibleRuntimes } from "../models";
 import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine } from "./types";
-import { hourKey, lastHours, rangeLength, type UsageFilter, type UsageRange } from "./usageModel";
-import { runtimeByLabel } from "./runtime-registry";
+import { hourKey, lastHours, rangeLength, type UsageFilter, type UsageRange, type UsageTab } from "./usageModel";
+import { RUNTIMES, runtimeByLabel } from "./runtime-registry";
+
+/** Historical providers remain selectable after sign-out. Explicitly disabled runtimes stay hidden. */
+export function usageBarRuntimes(machines: readonly Machine[], machineId: string | null, tab: UsageTab) {
+  const scoped = machines.filter(machine => !machineId || machineId === machine.id);
+  const seen = new Set(scoped.flatMap(machine => {
+    const active = visibleRuntimes(machine).map(row => row.id);
+    if (tab === "limits") return active;
+    return [
+      ...active,
+      ...(machine.usage?.accounts ?? []).map(row => row.runtime),
+      ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
+      ...(machine.usage?.extended?.hours ?? []).map(row => row.runtime),
+    ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id));
+  }));
+  return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
+}
 
 export function usageAccounts(machines: readonly Machine[], filter: UsageFilter, liveOnly = false): string[] {
   const ids = machines.filter(machine => !filter.machineId || machine.id === filter.machineId)

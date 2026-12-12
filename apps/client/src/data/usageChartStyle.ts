@@ -1,4 +1,4 @@
-/** Stored on the device, independent of account and the current usage filters. */
+/** Account preference with a fallback to the existing device setting. */
 export const usageChartStyles = [
   { id: "swimlanes", label: "多 Agent 泳道" },
   { id: "stacked", label: "交互堆叠细柱" },

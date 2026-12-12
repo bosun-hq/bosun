@@ -27,7 +27,7 @@ mount(() => {
   };
   const list = (): RuntimeSummary[] | null => {
     if (!scanned && mode === "scanning") return null;
-    if (!scanned && mode === "empty") return [];
+    if (!scanned && (mode === "empty" || mode === "empty-rescan-failed")) return [];
     const direct = [row("claude", "2.1.332"), row("codex", "0.174.0", !scanned && mode === "login" ? "logged_out" : "logged_in")];
     if (mode === "stable") return direct;
     return [...direct, { ...row("opencode", "0.4.12"), profiles: ["opencode_native_default"] },
@@ -63,7 +63,7 @@ mount(() => {
     async refreshRuntimes(id) {
       if (id !== local) throw new Error("wrong target");
       await log("refresh");
-      if (mode === "refresh-failed" && !scanned) {
+      if ((mode === "refresh-failed" || mode === "empty-rescan-failed") && !scanned) {
         scanned = true;
         throw new Error("offline");
       }
@@ -99,7 +99,11 @@ mount(() => {
     async signIn(_abort, credentials) {
       if (credentials?.otp !== "123456") throw new Error("unexpected code");
       await log("verified");
-      return signedIn();
+      return {
+        kind: "first", close() {},
+        async completeAutomatically() { await log("auto"); return signedIn(); },
+        async prepare() { throw new Error("Clean enrollment must not ask for a recovery code"); },
+      };
     },
     async signInWithPasskey() { await log("passkey"); return signedIn(); },
     async signInWithOAuth(provider, abort, options) {

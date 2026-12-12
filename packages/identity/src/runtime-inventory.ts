@@ -35,7 +35,10 @@ export interface RuntimeSummary {
   version: string | null;
   login: "logged_in" | "logged_out" | "unknown";
   nativeUsage?: { label: string; value: number; unit: "%" | "tokens" | "次"; at: number; resetAt?: number }[];
-  contextUsage?: { used: number; size: number; at: number };
+  /** Latest runtime reading. Older senders omit the thread and cannot populate thread details. */
+  contextUsage?: { threadId?: string; used: number; size: number; at: number };
+  /** Latest reading per thread, most recent first. */
+  contextUsages?: { threadId: string; used: number; size: number; at: number }[];
   /** Empty thread denotes the daily total across all threads. */
   turnUsage?: { thread: string; day: string; at: number; input: number; output: number; cached: number }[];
   accountCount: number | null;
@@ -138,13 +141,22 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     const buildState = id === "agy" && (AGY_BUILD_STATES as readonly unknown[]).includes(row.buildState)
       ? row.buildState as AgyBuildState : undefined;
     const version = runtimeVersion(row.version);
-    const context = object(row.contextUsage);
     const validCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-    const contextUsage = context && validCount(context.used) && validCount(context.size) && context.size && validCount(context.at)
-      ? {used: context.used, size: context.size, at: context.at} : undefined;
+    const readContext = (value: unknown) => {
+      const context = object(value);
+      if (!context || !validCount(context.used) || !validCount(context.size) || !context.size || !validCount(context.at)) return;
+      const threadId = context.threadId;
+      if (threadId !== undefined && (typeof threadId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(threadId))) return;
+      return {used: context.used, size: context.size, at: context.at, ...(threadId && {threadId})};
+    };
+    const contextUsage = readContext(row.contextUsage);
     const update = readRuntimeUpdate(row.update, { id, version }, at);
     return [{ id, version, login, accountCount: count, limits,
       ...(contextUsage && { contextUsage }),
+      ...(Array.isArray(row.contextUsages) && {contextUsages: row.contextUsages.slice(0, 128).flatMap(entry => {
+        const context = readContext(entry);
+        return context?.threadId ? [{ ...context, threadId: context.threadId }] : [];
+      })}),
       ...(Array.isArray(row.nativeUsage) && {nativeUsage: row.nativeUsage.slice(0,64).flatMap(entry => {
         const v = object(entry);
         if (!v || typeof v.label !== "string" || v.label.length > 100 || typeof v.value !== "number" || !Number.isFinite(v.value) ||

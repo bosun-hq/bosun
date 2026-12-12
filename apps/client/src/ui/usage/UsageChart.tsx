@@ -1,4 +1,5 @@
 import { computed, effect, signal, Text, token, View, type CanvasRenderingContext2D } from "nsh";
+import { chartStyle } from "../../data/chatSettings";
 import type { Runtime } from "../../data/types";
 import type { LiveUsageHistory } from "../../data/usage-history";
 import { grouped, isHourKey, money, perDay, percent, rangeText, type DayRow, type Metric } from "../../data/usageModel";
@@ -7,7 +8,7 @@ import type { Store } from "../../store";
 import { BarChart } from "../charts/fish/BarChart";
 import { runtimeColor } from "../charts/fish/color";
 import { createPlotState, FishPlot, type PlotGeometry } from "../charts/fish/FishPlot";
-import { createReveal } from "../charts/fish/reveal";
+import { chartTargets } from "../charts/fish/chartTargets";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { compactNumber, thinLabels, yTicks } from "../charts/fish/scale";
 import { tooltipShadow } from "../charts/fish/style";
@@ -250,7 +251,9 @@ function Cumulative(props: { data: Chart }) {
     });
   });
   const total = () => series().at(-1)?.amount ?? 0;
+  const coordinates = chartTargets();
   const draw = (cx: CanvasRenderingContext2D, g: PlotGeometry) => {
+    const target = coordinates(chartDuration);
     const rise = g.y(total());
     cx.strokeStyle = token("helper");
     cx.lineWidth = 1;
@@ -268,13 +271,13 @@ function Cumulative(props: { data: Chart }) {
     const points = series();
     let startX = g.x0;
     for (const [i, point] of points.entries()) {
-      const y = g.baseline - g.y(point.amount);
-      const x = g.x0 + g.slot * i;
       if (point.row.missing) continue;
+      const y = target(`step:${i}`, g.baseline - g.y(point.amount));
+      const x = g.x0 + g.slot * i;
       if (i === 0 || points[i - 1]!.row.missing) {
         startX = x;
         cx.beginPath();
-        cx.moveTo(x, g.baseline - g.y(point.amount - point.row.total));
+        cx.moveTo(x, target(`start:${i}`, g.baseline - g.y(point.amount - point.row.total)));
       }
       cx.lineTo(x, y);
       cx.lineTo(x + g.slot, y);
@@ -296,7 +299,7 @@ function Cumulative(props: { data: Chart }) {
           <Text class={tick}>虚线表示均匀速率</Text>
         </View>
         <FishPlot testID="usage-chart" tooltipTestID="usage-tooltip" summary={d.summary}
-          state={createPlotState()} reveal={createReveal()} kind="line" height={178}
+          state={createPlotState()} kind="line" height={178}
           count={() => series().length} labels={() => d.rows().map(r => r.label)}
           ticks={() => yTicks(total())} tickLabel={compactNumber} legend={() => []}
           rowTestID={i => `usage-col:${i}`} rowLabel={i => d.rows()[i]?.title} marks={draw}
@@ -337,7 +340,7 @@ function Cumulative(props: { data: Chart }) {
 
 export function UsageChart(props: Inputs) {
   const data = chartData(props);
-  const style = () => props.store.preferences.state().value.device.usageChartStyle;
+  const style = () => chartStyle(props.store.preferences.state().value);
   return (
     <If when={data.title().visible && data.lines().length > 0}>
       <View testID="usage-chart-card" class="gap-3" onLayout={e => data.width.set(e.bounds.size.width)}>

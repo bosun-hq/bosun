@@ -57,6 +57,11 @@ for (const reducedMotion of [false, true]) {
     await app.setViewport(212, 500);
     await app.waitFor("id:context-strip");
     expect(app.count("id:context-used:1")).toBe(0);
+    await app.press("id:fresh");
+    expect(app.shows("id:runtime-context")).toBe(false);
+    await app.press("id:previous");
+    await app.waitFor("id:runtime-context >> text:20k / 200k · 10.0%");
+    expect(app.shows("id:runtime-context >> text:/12.3[Kk]/")).toBe(false);
     await app.press("id:peer");
     expect(app.shows("id:runtime-context")).toBe(false);
     await app.press("id:other");
@@ -83,6 +88,13 @@ for (const reducedMotion of [false, true]) {
     expect(app.shows("id:usage-tooltip >> text:/\\d\\d:00 – \\d\\d:00/")).toBe(true);
     await app.press("id:fixture-style:stacked");
     await app.waitFor("id:usage-stacked");
+    await app.press("id:usage-range:7d");
+    await app.waitFor("id:usage-col:6");
+    expect(app.count("id:usage-col:7")).toBe(0);
+    await app.press("id:usage-tab:tokens");
+    await app.waitFor("id:usage-tokens");
+    await app.hover("id:usage-col:6");
+    expect(app.shows("id:usage-tooltip >> text:/ token$/")).toBe(true);
     await app.press("id:by-runtime:Codex");
     await app.press("id:by-runtime:Claude Code");
     expect(app.shows("id:by-runtime:Claude Code >> text:已聚焦")).toBe(true);

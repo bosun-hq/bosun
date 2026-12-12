@@ -1,13 +1,32 @@
-import { mount, signal, Text, View, type AnimatedValue } from "nsh";
-import { Button, IconButton } from "../src/ui/kit";
+import { host, mount, signal, Text, View, type AnimatedValue } from "nsh";
+import { glidingHighlight } from "../src/ui/glidingHighlight";
+import { Button, Checkbox, CopyButton, IconButton } from "../src/ui/kit";
 import { frameOf, measured } from "../src/ui/measure";
 import { Segmented, ToggleSwitch } from "../src/ui/mobile/kit";
 import { segmentGlide, segmentRail } from "../src/ui/segments";
-import { Modal } from "../src/ui/settings/AccountPage";
+import { MenuItem, Modal } from "../src/ui/settings/AccountPage";
 import { Segments, Toggle } from "../src/ui/settings/parts";
 import { Seg, SegGroup } from "../src/ui/usage/UsageBar";
 
 mount(() => {
+  if (host.params.menu) {
+    const highlight = glidingHighlight();
+    const mixed = signal(true);
+    const checked = signal(false);
+    return <View class="items-start gap-3 p-4">
+      <View class="relative w-[184px]" onMouseLeave={highlight.hide}>
+        <View class={highlight.class()} style={highlight.style()} />
+        <MenuItem highlight={highlight} id="rename" label="重命名" onPress={() => {}} />
+        <MenuItem highlight={highlight} id="remove" danger label="移除" onPress={() => {}} />
+      </View>
+      <Text>{highlight.class()}</Text>
+      <Checkbox testID="check" indeterminate={mixed()} checked={checked()} class="flex-row gap-2"
+        onChange={e => { checked.set(e.checked); mixed.set(false); }}>
+        <Text>{mixed() ? "部分选中" : checked() ? "全部选中" : "未选中"}</Text>
+      </Checkbox>
+      <CopyButton testID="copy" text="sample" compact />
+    </View>;
+  }
   const active = signal("a");
   const checked = signal(false);
   const busy = signal(false);

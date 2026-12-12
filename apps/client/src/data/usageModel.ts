@@ -8,6 +8,7 @@ import { RUNTIMES, USAGE_RUNTIMES } from "./runtime-registry";
 
 export type UsageFilter = { machineId: string | null; runtime: string | null; account?: string | null };
 export type Metric = "cost" | "tokens";
+export type UsageTab = Metric | "limits";
 
 /** Stack order of the charts: Claude, Codex, DSH (fixed, never by rank). The colours are the theme's
  * `series-*` tokens (see `seriesColor` in the kit), never values written here. */
@@ -384,7 +385,7 @@ export const grouped = (n: number) => group(String(Math.round(n)));
 
 // The custom source's balance field uses the same dollar display in settings and on both usage surfaces.
 // Provider-native credits and price estimates have their own units and formatters.
-const balanceAmount = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+const balanceAmount = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const sourceBalance = (amount: number) => `$${balanceAmount.format(amount)}`;
 
 /** "12.9M", "840k", "512": the charts' axis units, so a figure reads the same in a tile, a list and an axis. */

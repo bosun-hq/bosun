@@ -10,6 +10,7 @@
 import { host, mount, View } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine } from "../src/data/types";
+import { localDay } from "../src/data/usageModel";
 import { readChatSettings } from "../src/data/chatSettings";
 import { createStore } from "../src/store";
 import { MobileShell } from "../src/ui/mobile/MobileShell";
@@ -30,6 +31,24 @@ class Source extends FakeDataSource {
     const variant = host.params.variant ?? "board";
     const minute = 60_000;
     switch (variant) {
+      case "history": return usageBoardMachines(online, now).map(machine => ({
+        ...machine, runtimes: machine.runtimes?.map(rt => rt.id === "codex" ? { ...rt, login: "logged_out", limits: [] } : rt),
+      }));
+      case "negative": {
+        const day = localDay(now);
+        const usage = usageBoardMachines(online, now)[0]!.usage!;
+        const row = { day, account: null, runtime: "claude" as const, input: 500000, output: 0 };
+        return [{ ...online[0]!, runtimes: [claude([])], usage: {
+          v: 1, accounts: [], history: { ...usage.history!, days: [{ ...row, requests: 1, unpriced: 0, costUsd: 2.5 }] },
+          modelBreakdown: { days: [{ ...row, model: "claude-opus-5-5", cacheRead: 0, cacheWrite: 500000 }], hours: [] },
+        } }];
+      }
+      case "priority": return [{ ...online[0]!, runtimes: [
+        claude([{ window: "five_hour", remaining: 1 - 0.85, resetAt: null, observedAt: now, limited: false }]),
+        { ...codex([]), id: "agy", profiles: ["agy_native_default"], limits: [
+          { window: "weekly", remaining: 0.05, resetAt: null, observedAt: now, limited: false }] },
+        codex([{ window: "weekly", remaining: null, resetAt: null, observedAt: now, limited: true }]),
+      ] }];
       case "native": return [{ ...online[0]!, machineSettings: {
         daemonVersion: "test", registeredProjects: 0, labelRevision: 0, runtimePreferences: { revision: 1, disabled: ["opencode"] },
       }, runtimes: [

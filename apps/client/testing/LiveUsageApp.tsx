@@ -1,5 +1,5 @@
 import { shiftUsageDay, USAGE_DAYS, type UsageSummary } from "@bosun/identity";
-import { mount, platform, View } from "nsh";
+import { host, mount, platform, View } from "nsh";
 import { AppShell } from "../src/AppShell";
 import { FakeDataSource } from "./fixtures/fake";
 import type { Machine } from "../src/data/types";
@@ -41,6 +41,23 @@ class UsageFixtureSource extends FakeDataSource {
 
   override async machines(): Promise<Machine[]> {
     const now = Date.now();
+    if (host.params.warnings) return [{
+      id: "mini", name: "Fixture Mini", online: true, lastSeen: "",
+      machineSettings: { daemonVersion: "test", registeredProjects: 0, labelRevision: 1, usageSources: [
+        { id: "relay", host: "relay.example", runtime: "all", at: now, values: { balance: 42.8, used: 17.2, limit: 20 } },
+      ] },
+      runtimes: [
+        { id: "claude", version: null, login: "logged_in", accountCount: 1, limits: [
+          { window: "five_hour", remaining: 0.86, resetAt: null, observedAt: now, limited: false },
+          { window: "weekly", remaining: null, resetAt: null, observedAt: now, limited: true },
+        ] },
+        { id: "codex", version: null, login: "logged_in", accountCount: 1, limits: [
+          { window: "weekly", remaining: 0.15, resetAt: null, observedAt: now, limited: false },
+        ] },
+        { id: "agy", version: null, login: "logged_in", accountCount: null, profiles: ["agy_native_default"], limits: [],
+          nativeUsage: [{ label: "Gemini · weekly 剩余", value: 4, unit: "%", at: now }] },
+      ],
+    }];
     const unavailable = {
       version: null, accountCount: 0,
       limits: [{ window: "weekly" as const, remaining: 0.09, resetAt: now + 60_000, limited: false }],

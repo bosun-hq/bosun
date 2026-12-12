@@ -5,6 +5,7 @@ import type { RuntimeLimitSummary } from "@bosun/identity";
 import type { MachineQuota, RuntimeQuota } from "./src/data/usage-quota";
 import type { UsageDay } from "./src/data/limits";
 import type { LiveUsageHistory } from "./src/data/usage-history";
+import { RUNTIMES } from "./src/data/runtime-registry";
 import { limitsView } from "./src/ui/mobile/usageLimitsModel";
 import { chartOf, detailLines, labelledColumns, reportNotes, runtimeRows, summaryOf } from "./src/ui/mobile/usageCostModel";
 
@@ -15,6 +16,16 @@ const win = (window: RuntimeLimitSummary["window"], remaining: number | null, mi
 const reported = (id: string, name: string, runtimes: RuntimeQuota[]): MachineQuota => ({ id, name, state: "reported", runtimes });
 const claude = (accounts: { id: string; windows: RuntimeLimitSummary[] }[]): RuntimeQuota =>
   ({ runtime: "Claude Code", accountCount: accounts.length, login: "logged_in", windows: [], accounts });
+
+test("each registered provider with a quota appears in registry order, including providers without usage history", () => {
+  const entries = [...RUNTIMES].reverse().map(({ label }): RuntimeQuota => ({
+    runtime: label, login: "logged_in", accountCount: 1, windows: [win("five_hour", 0.5, 60)],
+  }));
+  const view = limitsView([reported("mini", "Mac mini", entries)], "connected", NOW);
+  expect(view.sections.map(section => [section.runtime, section.blocks[0]!.headline.text])).toEqual(
+    RUNTIMES.map(({ label }) => [label, "50%"]));
+  expect(view.sections.some(section => section.runtime === "Antigravity")).toBe(true);
+});
 
 test("two Claude accounts and one Codex account on three machines are the board's numbers", () => {
   const codex = (): RuntimeQuota => ({ runtime: "Codex", accountCount: 1, login: "logged_in", windows: [],

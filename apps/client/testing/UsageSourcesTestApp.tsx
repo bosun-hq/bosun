@@ -1,16 +1,21 @@
-import { cleanup, host, mount, signal, Text, View } from "nsh";
+import { cleanup, host, keymap, mount, signal, Storage, Text, View } from "nsh";
 import type { UsageSourceReport } from "@bosun/protocol";
 import type { CommandActions } from "../src/commands/types";
 import { memoryChatSettings } from "../src/data/chatSettings";
 import type { Machine } from "../src/data/types";
 import { createStore } from "../src/store";
+import { rectsOf } from "../src/ui/measure";
 import { SettingsPage } from "../src/ui/settings/SettingsPage";
 import { FakeDataSource } from "./fixtures/fake";
 
 const unavailable = async () => { throw new Error("Unexpected operation"); };
 mount(() => {
+  let measurement = 0;
+  cleanup(keymap.bind("alt+m", () => {
+    void rectsOf("desk:modal").then(frames => Storage.setItem("source-geometry", JSON.stringify({ ...frames, measurement: ++measurement })));
+  }));
   const reports: UsageSourceReport[] = [
-    { id: "existing", host: "example.test", runtime: "all", values: { balance: 42.8, tokens: 72500 }, at: Date.now() - 120_000 },
+    { id: "existing", host: "example.test", runtime: "all", values: host.params.money ? { balance: 42.8, used: 17.2, limit: 20 } : { balance: 42.8, tokens: 72500 }, at: Date.now() - 120_000 },
   ];
   const source = new FakeDataSource();
   source.machines = async (): Promise<Machine[]> => [{
@@ -39,7 +44,10 @@ mount(() => {
   Object.assign(source, { commandActions });
   const settings = memoryChatSettings();
   const chart = signal("");
-  const store = createStore(source, undefined, undefined, {...settings, async writeDevice(value) {
+  const store = createStore(source, undefined, undefined, {...settings, async writeAccount(value) {
+    await settings.writeAccount(value);
+    chart.set((await settings.readAccount()).usageChartStyle ?? "");
+  }, async writeDevice(value) {
     await settings.writeDevice(value);
     chart.set((await settings.readDevice()).usageChartStyle);
   }});

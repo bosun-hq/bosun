@@ -1,5 +1,5 @@
 // Desktop-Model-Picker: one anchored popover; only a runtime change asks for confirmation.
-import { type Bounds, cleanup, computed, createAnimatedValue, effect, keymap, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, keymap, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Dialog, Popover, Sheet } from "nsh/base";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
@@ -13,6 +13,7 @@ import { runtimeRemaining } from "../data/status";
 import type { Machine } from "../data/types";
 import { segmentGlide, segmentLabel, segmentRail } from "./segments";
 import { animateTo, followValue, MOTION, popupMotion } from "./motion";
+import { glidingHighlight } from "./glidingHighlight";
 import { measured } from "./measure";
 import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
@@ -59,38 +60,13 @@ export const modelListMaxHeight = (windowHeight: number) =>
 /** A single highlight in list coordinates, including rows with a second line.
  * Scroll carries it along. Only the highlight scales, never the text. */
 export function modelHighlight() {
-  const y = createAnimatedValue(0);
-  const scale = createAnimatedValue(1);
-  const visible = signal(false);
-  let owner: (() => boolean) | undefined;
-  let placed = false;
-  function row(active: () => boolean, selected: () => boolean) {
-    const check = followValue(() => selected() ? 1 : 0, MOTION.quick);
-    let frame: Bounds | undefined;
-    const hide = () => {
-      if (owner !== active) return;
-      visible.set(false);
-      owner = undefined;
-    };
-    const update = (layout: boolean) => {
-      if (!active()) return hide();
-      if (!frame?.size.height) return;
-      owner = active;
-      const duration = placed && !layout ? 160 : 0;
-      void animateTo(y, frame.origin.y + (frame.size.height - 36) / 2, duration);
-      void animateTo(scale, frame.size.height / 36, duration);
-      placed = true;
-      visible.set(true);
-    };
-    effect(() => update(false));
-    cleanup(hide);
-    return { check, onLayout: ({ bounds }: { bounds: Bounds }) => { frame = bounds; update(true); } };
-  }
+  const highlight = glidingHighlight();
   return {
-    row,
-    style: () => ({
-      pointerEvents: "none" as const, opacity: visible() ? 1 : 0, height: 36,
-      transform: [{ translateY: y }, { scaleY: scale }],
+    hide: highlight.hide,
+    style: highlight.style,
+    row: (active: () => boolean, selected: () => boolean) => ({
+      check: followValue(() => selected() ? 1 : 0, MOTION.quick),
+      onLayout: highlight.selected(active),
     }),
   };
 }
@@ -183,6 +159,7 @@ export function ModelPicker(props: ModelPickerProps) {
     } else select(choice);
   };
   const stepEffort = (step: number) => {
+    if (imeComposing()) return;
     const model = selectedModel();
     if (!model?.efforts?.length) return;
     const choice = value();
@@ -238,9 +215,11 @@ export function ModelPicker(props: ModelPickerProps) {
     effect(() => {
       if (!open()) return;
       return keymap.bind({
-        escape: () => open.set(false), left: () => stepEffort(-1), right: () => stepEffort(1),
+        escape: () => { if (!imeComposing()) open.set(false); },
+        left: () => stepEffort(-1), right: () => stepEffort(1),
         up: () => move(-1), down: () => move(1),
         ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`alt+${i + 1}`, () => {
+          if (imeComposing()) return;
           cursor.set(undefined);
           pick(catalog()?.models[i]?.id);
         }])),
@@ -256,7 +235,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </View>}
           </If>
         }>
-          <Scroll horizontal role="radiogroup" testID="model-runtimes" class="h-8 shrink-0 rounded-[8px] bg-fill-weak"
+          <Scroll horizontal role="radiogroup" testID="model-runtimes" class="h-8 shrink-0 rounded-[8px]"
             contentClass={segmentRail} accessibilityLabel="运行时">
             <View class={runtimes.thumbClass} style={runtimes.style()} />
             <Each of={catalogs()} key={c => c.runtime}>{c => {
@@ -266,7 +245,7 @@ export function ModelPicker(props: ModelPickerProps) {
               return <View role="radio" testID={`model-runtime:${c().runtime}`}
                 ref={v => { measure(v); if (active()) v?.reveal({ animated: false }); }}
                 accessibilityLabel={c().runtime} accessibilityState={{ checked: active() }}
-                {...binding} onPress={() => { cursor.set(undefined); tab.set(c().runtime); }}
+                {...binding} onPress={() => { if (!active()) highlight.hide(); cursor.set(undefined); tab.set(c().runtime); }}
                 class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5 focus:bg-fill">
                 <RuntimeMark runtime={c().runtime} size={13} />
                 <Text class={`shrink-0 text-[12.5px] ${segmentLabel(active())}`}>{runtimeShort(c().runtime)}</Text>
@@ -296,11 +275,12 @@ export function ModelPicker(props: ModelPickerProps) {
       </View>
       <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="gap-0.5 px-2 py-1.5">
         <View class="relative gap-0.5" onMouseLeave={() => cursor.set(undefined)}>
-          <View class="absolute left-0 right-0 top-0 rounded-lg bg-fill-weak" style={highlight.style()} />
-          <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => {
+          <View class="absolute top-0 rounded-lg bg-fill-weak" style={highlight.style()} />
+          <Each of={catalog()?.models ?? []} key={m => `${catalog()?.runtime}:${m.id}`}>{(m, i) => {
             const id = m().id;
             const selected = () => selectedModel()?.id === id;
             const row = highlight.row(() => highlighted() === id, selected);
+            const shortcut = row.check.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
             cleanup(() => views.delete(id));
             return <View role="button" testID={`model-option:${m().id}`}
               ref={view => { if (view) { views.set(id, view); if (selected()) view.reveal({ animated: false }); } }}
@@ -317,9 +297,12 @@ export function ModelPicker(props: ModelPickerProps) {
                   <Text class="truncate text-xs leading-4 text-description">{description()}</Text>}
                 </If>
               </View>
-              <If when={selected()} else={<Text class="shrink-0 text-xs tabular-nums text-helper">{i() < 4 ? `⌥${i() + 1}` : ""}</Text>}>
-                <View class="shrink-0" style={{ opacity: row.check }}><Icon name="check" size={16} color={token("title")} /></View>
-              </If>
+              <View class="h-5 w-6 shrink-0 items-end justify-center">
+                <If when={!selected() && i() < 4}>
+                  <Text class="text-xs tabular-nums text-helper" style={{ opacity: shortcut }}>{`⌥${i() + 1}`}</Text>
+                </If>
+                <View class="absolute right-0" style={{ opacity: row.check }}><Icon name="check" size={16} color={token("title")} /></View>
+              </View>
             </View>;
           }}</Each>
         </View>
@@ -344,7 +327,7 @@ export function ModelPicker(props: ModelPickerProps) {
               <View testID={`model-effort:${value().effort}:thumb`} class={efforts.thumbClass} style={efforts.style()} />
               <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => {
                 const active = () => value().effort === e().id;
-                const binding = efforts.item(active);
+                const binding = efforts.item(active, disabled);
                 return <View {...binding} role="radio" testID={`model-effort:${e().id}`}
                   accessibilityLabel={e().label} disabled={disabled()} tooltip={props.disabledReason ?? catalog()?.unavailable}
                   accessibilityState={{ checked: active(), disabled: disabled() }}
@@ -383,7 +366,7 @@ export function ModelPicker(props: ModelPickerProps) {
     <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If><Text class="min-w-0 shrink truncate text-sm text-description">{label()}</Text>
   </View>;
   return <If when={noOptions()} else={<If when={props.inThread && !props.onSelect} else={<>
-    <If when={narrow()} else={<Popover placement={props.inThread ? "top" : "bottom"} align="end" offset={8} open={open()}
+    <If when={narrow()} else={<Popover closeOnEscape={!imeComposing()} placement={props.inThread ? "top" : "bottom"} align="end" offset={8} open={open()}
       onOpenChange={({ open: next }) => {
         if (pending()) return;
         if (next) tab.set(value().runtime);
@@ -395,7 +378,7 @@ export function ModelPicker(props: ModelPickerProps) {
       <Contents />
     </Popover>}>
       <Trigger />
-      <Sheet open={open()} side="bottom" closeOnSwipe accessibilityLabel="选择模型"
+      <Sheet open={open()} closeOnEscape={!imeComposing()} side="bottom" closeOnSwipe accessibilityLabel="选择模型"
         popupClass="rounded-t-2xl border border-hairline bg-surface pb-4" backdropClass="bg-overlay"
         onOpenChange={({ open: next }) => { if (!next) open.set(false); }}>
         <If when={open()}>{() => <Contents />}</If>

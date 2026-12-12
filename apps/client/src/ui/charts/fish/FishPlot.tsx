@@ -64,7 +64,7 @@ export type FishPlotProps = {
   tooltipTestID?: string;
   summary: () => string;
   state: PlotState;
-  reveal: ReturnType<typeof createReveal>;
+  reveal?: ReturnType<typeof createReveal>;
   kind: LabelKind;
   count: () => number;
   /** The label under each column. */
@@ -254,7 +254,7 @@ export function FishPlot(props: FishPlotProps) {
         accessible
         testID={props.testID}
         accessibilityLabel={props.summary()}
-        ref={(v: ViewRef) => { props.reveal.bind(v); measured(`desk:fish-plot:${props.testID}`)(v); }}
+        ref={(v: ViewRef) => { props.reveal?.bind(v); measured(`desk:fish-plot:${props.testID}`)(v); }}
         class="w-full"
         style={{ height: PLOT_TOP + plotH() + LABEL_ROW }}
         onLayout={(e) => width.set(e.bounds.size.width)}

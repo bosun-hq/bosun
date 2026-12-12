@@ -359,6 +359,7 @@ test("account menu removes a device only when revocation is available", async ()
   expect(dialog).not.toContain("•");
   expect(app.shows("id:settings-remove-confirm >> text:移除 demo-linux")).toBe(true);
   await app.press("id:settings-remove-cancel");
+  await app.waitFor("id:settings-remove-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:settings-remove-dialog")).toBe(false);
   await app.press("id:settings-device-menu:demo-linux");
   await app.press("id:settings-device-remove:demo-linux");

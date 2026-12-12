@@ -123,22 +123,20 @@ export function PublishPage(props: { store: Store; port?: ArtifactPublishPort })
       </If>
 
       <If when={deleteOpen()}>
-        <Modal id="publish-key-delete-dialog" title="删除 here.now API 密钥？" close={() => deleteOpen.set(false)} dismissable={!deleting()} height={300}>
-          {(request) => (
-            <>
-              <Bullets lines={[
-                "只删除这台 Mac 上的密钥配置",
-                "已发布的页面仍在 here.now 上，撤下或删除需要在 here.now 上操作",
-                "之后再发布网站，需要先重新配置密钥",
-              ]} />
-              <If when={deleteError()}>{message => <Text testID="publish-key-delete-error" class="text-sm text-danger">{message()}</Text>}</If>
-              <View class="mt-1.5 flex-row items-center justify-end gap-2">
-                <Button testID="publish-key-delete-cancel" label="取消" variant="tertiary" disabled={deleting()} onPress={request} />
-                <DangerButton id="publish-key-delete-confirm" label="删除密钥" text={deleting() ? "正在删除…" : "删除密钥"}
-                  busy={deleting()} onPress={() => void remove()} />
-              </View>
-            </>
-          )}
+        <Modal id="publish-key-delete-dialog" title="删除 here.now API 密钥？" close={() => deleteOpen.set(false)} dismissable={!deleting()} height={300}
+          footer={request => (
+            <View class="mt-1.5 flex-row items-center justify-end gap-2">
+              <Button testID="publish-key-delete-cancel" label="取消" variant="tertiary" disabled={deleting()} onPress={request} />
+              <DangerButton id="publish-key-delete-confirm" label="删除密钥" text={deleting() ? "正在删除…" : "删除密钥"}
+                busy={deleting()} onPress={() => void remove()} />
+            </View>
+          )}>
+          <Bullets lines={[
+            "只删除这台 Mac 上的密钥配置",
+            "已发布的页面仍在 here.now 上，撤下或删除需要在 here.now 上操作",
+            "之后再发布网站，需要先重新配置密钥",
+          ]} />
+          <If when={deleteError()}>{message => <Text testID="publish-key-delete-error" class="text-sm text-danger">{message()}</Text>}</If>
         </Modal>
       </If>
     </View>

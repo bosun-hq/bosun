@@ -7,7 +7,8 @@ import { SkeletonRows } from "../loadState";
 import { measured } from "../measure";
 import type { MobileEnv } from "./env";
 import { PillButton } from "./kit";
-import { runtimeReadingSections } from "../usage/RuntimeUsageReadings";
+import { quotaPriority } from "../../data/usage-quota-groups";
+import { lowLine, lowReading, readingPriority, runtimeReadingSections } from "../usage/RuntimeUsageReadings";
 import { visibleRuntimes } from "../../models";
 import { type Headline, type LimitBlock, type LimitRow, limitsView } from "./usageLimitsModel";
 
@@ -100,8 +101,6 @@ function SilentRow(props: { name: string; text: string; testID: string; error?: 
 }
 
 type Reading = ReturnType<ReturnType<typeof runtimeReadingSections>>[number]["blocks"][number];
-const lowReading = (block: Reading) => block.lines.some(line => line.percent !== undefined &&
-  (line.remaining ? line.percent <= 15 : line.percent >= 85));
 
 /** Native percentages, token counters and relay balances use the same report parsing
  * as the desktop. Only the layout changes: the label and headline share one row. */
@@ -121,9 +120,9 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
           <If when={b().title && !balance()}><Text class="text-xs text-description" style={num}>{b().title}</Text></If>
         </View>
         <If when={b().headline}>
-          <View class="shrink-0 items-end gap-0.5">
-            <Text class={`text-lg font-semibold ${lowReading(b()) ? "text-warning-fg" : "text-title"}`} style={num}>{b().headline}</Text>
-            <Text class="text-xs text-description">{b().unit}</Text>
+          <View class="shrink-0 flex-row items-baseline gap-1.5">
+            <Text class={`text-xl leading-6 font-semibold ${lowReading(b()) ? "text-warning-fg" : "text-title"}`} style={num}>{b().headline}</Text>
+            <Text class="text-[13px] text-description">{b().unit}</Text>
           </View>
         </If>
       </View>
@@ -135,7 +134,7 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
         <View class="gap-1.5">
           <View class="flex-row items-center justify-between gap-2">
             <If when={!line().remaining}><Text class="min-w-0 flex-1 text-xs text-subtitle">{line().label}</Text></If>
-            <Text class="min-w-0 shrink text-xs text-description" style={num}>{line().value}</Text>
+            <Text class={`min-w-0 shrink text-xs ${lowLine(line()) ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>{line().value}</Text>
           </View>
           <If when={!line().remaining && line().percent !== undefined}>
             <View role="progressbar" accessibilityLabel={`${line().label} ${line().value}`} class="h-[7px] rounded-[3.5px] bg-fill">
@@ -145,6 +144,7 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
           </If>
         </View>
       }</Each>
+      <If when={b().updated}><Text class="text-xs text-description" style={num}>{b().updated}</Text></If>
       <If when={b().error}><Text class="text-xs text-danger">{b().error}</Text></If>
     </View>
   );
@@ -179,13 +179,13 @@ export function UsageLimits(props: { env: MobileEnv }) {
   const rows = computed(() => [
     ...view().sections.flatMap(s => s.blocks.map(block => ({
       key: `${s.runtime}:${block.key}`, runtime: s.runtime, title: s.title, block, reading: null,
-      low: block.rows.some(row => row.low),
+      priority: Math.min(...block.rows.map(quotaPriority)),
     }))),
     ...readings().flatMap(s => s.blocks.map((reading, i) => ({
       key: `usage-readings:${s.runtime}:${i}`, runtime: s.runtime, title: s.runtime, block: null, reading,
-      low: lowReading(reading),
+      priority: readingPriority(reading),
     }))),
-  ].sort((a, b) => Number(b.low) - Number(a.low)));
+  ].sort((a, b) => a.priority - b.priority));
   const paced = () => view().paced || readings().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null)));
   const retry = () => {
     if (store.connection() !== "connected" || refresh().loading) return;
@@ -193,7 +193,7 @@ export function UsageLimits(props: { env: MobileEnv }) {
     void store.refreshQuota({ manual: true });
   };
   const showSkeleton = () => refresh().loading && (refresh().phase === "loading" || refresh().phase === "slow")
-    && view().sections.every((s) => s.blocks.length === 0);
+    && !readings().length && view().sections.every((s) => s.blocks.length === 0);
   return (
     <View testID="usage-limits" class="gap-0.5">
       <If when={showSkeleton()}>

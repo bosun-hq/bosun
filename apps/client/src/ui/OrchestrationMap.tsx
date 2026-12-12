@@ -10,7 +10,7 @@
 // nothing on the path runs, while the window is not the active one, or when the system asks for less motion.
 import { Animated, announce, Canvas, computed, createAnimatedValue, effect, keymap, lifecycle, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { CanvasRenderingContext2D, Signal, ViewRef } from "nsh";
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
+import { segmentGlide, segmentLabel } from "./segments";
 import { asGroup } from "./a11y";
 import { profileName, threadProfileChip } from "../data/native-profiles";
 import {
@@ -59,6 +59,7 @@ export function OrchestrationMapView(props: { store: Store; now: () => number; b
     props.board();
     return { threads: s.threads(), incoming: s.incomingTasks?.entries() ?? [], machines: s.machines(), now: props.now() };
   });
+  const glide = segmentGlide();
   const roots = computed(() => rootsOf(input()));
   const chosenRoot = signal<string | null>(null);
   const chosen = signal<string | null>(null);
@@ -139,21 +140,22 @@ export function OrchestrationMapView(props: { store: Store; now: () => number; b
           <Text testID="task-board-readonly" class="text-sm text-description">当前为只读，任务只能查看。</Text>
         </If>
         <If when={roots().length > 1}>
-          <Scroll horizontal role="radiogroup" accessibilityLabel="编排" testID="task-map-roots" class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail}>
+          <Scroll horizontal role="radiogroup" accessibilityLabel="编排" testID="task-map-roots" class="h-8 max-w-full shrink-0 self-start" contentClass={glide.railClass}>
+            <View class={glide.thumbClass} style={glide.style()} />
             <Each of={roots()} key={(root) => root.threadId}>
-              {(root) => (
-                <View role="radio" testID={`task-map-root:${root().threadId}`}
+              {(root) => {
+                const binding = glide.item(() => root().threadId === rootId());
+                return <View {...binding} role="radio" testID={`task-map-root:${root().threadId}`}
                   accessibilityLabel={[root().title, root().needsYou ? "需要你" : root().running ? "运行中" : ""].filter(Boolean).join("，")}
                   accessibilityState={{ checked: root().threadId === rootId(), selected: root().threadId === rootId() }}
                   onPress={() => pickRoot(root().threadId)}
-                  class={`h-7 shrink-0 flex-row items-center gap-1.5 px-2.5 ${segmentThumb(root().threadId === rootId())}`}
-                  style={segmentShadow(root().threadId === rootId())}>
+                  class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5 focus-visible:ring-2 focus-visible:ring-ring">
                   <If when={root().needsYou || root().running}>
                     <Dot color={root().needsYou ? "bg-warning" : "bg-success"} size={6} />
                   </If>
                   <Text class={`text-[13px] ${segmentLabel(root().threadId === rootId())}`}>{root().title}</Text>
-                </View>
-              )}
+                </View>;
+              }}
             </Each>
           </Scroll>
         </If>

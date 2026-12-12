@@ -151,7 +151,7 @@ mount(() => {
       if (input.transport === "local" && mode === "transport") {
         return { name: "Test Mac", platform: "macOS", role: "machine", device: "fixture-machine", transport: "remote", close() {}, async confirm() {} };
       }
-      if (input.transport === "local" && mode === "first") throw new EnrollmentFailure("local_unavailable");
+      if (input.transport === "local" && (mode === "first" || mode === "first-replace")) throw new EnrollmentFailure("local_unavailable");
       if (mode === "slow-local") await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
       return {
         name: "Test Mac", platform: "macOS", role: "machine", device: "fixture-machine", transport: input.transport,
@@ -244,7 +244,7 @@ mount(() => {
         return null;
       },
     }),
-    ...(mode === "otp" && {
+    ...((mode === "otp" || mode === "otp-replace") && {
       async sendSignInCode(email: string) {
         // The native network layer's denial of a host this build may not contact (capabilities.network.hosts).
         if (email === "blocked@example.test") throw Object.assign(new Error("network request is not granted"), { code: "ERR_ACCESS_DENIED" });
@@ -259,10 +259,17 @@ mount(() => {
       },
     }),
     async signIn(_signal, credentials) {
-      if (mode === "otp" && (credentials?.email !== "first@example.test" || credentials.otp !== "123456")) {
+      if ((mode === "otp" || mode === "otp-replace") && (credentials?.email !== "first@example.test" || credentials.otp !== "123456")) {
         throw new EnrollmentFailure("invalid_code");
       }
-      if (mode === "first" || mode === "otp" || mode === "ready-success" || mode === "ready-retry") {
+      if (mode === "first" || mode === "otp") {
+        return {
+          kind: "first", close() {},
+          async completeAutomatically() { return account(); },
+          async prepare() { throw new Error("No prior owner"); },
+        };
+      }
+      if (mode === "first-replace" || mode === "otp-replace" || mode === "ready-success" || mode === "ready-retry") {
         return {
           kind: "first", close() {},
           async prepare() {
@@ -273,7 +280,7 @@ mount(() => {
                 revealed = true;
                 return ["7QK4", "M2XD", testGroup, "H3VN", "B8ZE", "T6WC", "J1YF", "5GLS"];
               },
-              challengeGroup: 3,
+              replacesLocalData: true, challengeGroup: 3,
               close() {},
               async confirm(group) {
                 if (group !== testGroup) throw new EnrollmentFailure("recovery_group");

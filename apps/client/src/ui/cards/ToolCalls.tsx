@@ -8,7 +8,7 @@
 // line is its one-line title (data/tool-steps.ts) and its detail starts with its arguments as readable rows. A list of more
 // than eight rows sits in a scroll area of its own with faded edges where there is more, and follows its end while the run
 // goes on, unless the reader scrolled away from it.
-import { computed, effect, Scroll, type ScrollEvent, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
+import { computed, effect, platform, Scroll, type ScrollEvent, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { asGroup } from "../a11y";
 import {
   followTail, holdTail, lineLabel, lineText, pinsLabel, pinsText, reveal, revealPins, revealStep, showAll, windowLabel, windowOf, type WindowLine, type WindowState, type WindowStep,
@@ -23,7 +23,7 @@ import { measured } from "../measure";
 import { pathInProject } from "../links";
 import { Button, Icon, type IconName, ink } from "../kit";
 import { TimelineAttachmentThumbnails } from "../media/ResourceImages";
-import { disclosure, DisclosureArrow, foldLayout, stepArrival } from "./CardMotion";
+import { disclosure, DisclosureArrow, foldLayout, stepArrivals } from "./CardMotion";
 import { CopyToolText, readGroups, ToolCallGroup } from "./ToolCallGroup";
 import { runLife } from "./runLive";
 
@@ -212,9 +212,40 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
     return () => cancelAnimationFrame(frameId);
   });
 
+  const marked = (id: string) => s.highlight() === id || s.match()?.itemId === id;
+  const groups = computed(() => readGroups(shownRows(), id => lineBefore().has(id),
+    !!props.onClose && shownRows().length === rows().length));
+  const groupKey = (id: string) => `read-group:${id}`;
+  // Revealing older steps moves a group's first visible id. Retain the
+  // reader's choice on the members, without joining across a hidden gap.
+  const expanded = computed(() => {
+    const result = new Set<string>();
+    for (const group of new Set(groups().values())) {
+      const saved = group.calls.map(call => s.card<boolean | undefined>(runId(), groupKey(call.id), undefined))
+        .find(choice => choice !== undefined);
+      if (group.calls.some(call => marked(call.id)) || (saved ?? group.calls.some(open))) result.add(group.id);
+    }
+    return result;
+  });
+  const groupOpen = (id: string) => {
+    const group = groups().get(id);
+    return !group || expanded().has(group.id);
+  };
+  let listPanel: ViewRef | undefined;
+  const toggleGroup = (id: string) => {
+    const group = groups().get(id);
+    if (!group) return;
+    foldLayout(listPanel);
+    const next = !groupOpen(id);
+    s.setCard(runId(), Object.fromEntries(group.calls.map(call => [groupKey(call.id), next])));
+  };
+  const visible = computed(() => shownRows().filter(c => groups().get(c.id)?.id === c.id || groupOpen(c.id)));
+  const arrivalFor = stepArrivals(() => `${s.loadedId()}:${runId()}`, rows);
+  // Desktop workspace-panel is a surface. NavPage uses the window background.
+  const backdrop = () => token(platform.desktop ? "surface" : "background");
   // A long list scrolls in an area of its own. Its edges fade where there is more behind them, and the end is followed while
   // the run goes on unless the reader scrolled away from it.
-  const scrolls = computed(() => listScrolls(shownRows().length));
+  const scrolls = computed(() => listScrolls(visible().length));
   const edges = signal(START_EDGES);
   let area: ScrollRef | undefined;
   let following = true;
@@ -271,29 +302,14 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
     following = false;
     patch(holdTail(here, revealPins(untracked(windowState))));
   };
-  const marked = (id: string) => s.highlight() === id || s.match()?.itemId === id;
-  const groups = computed(() => readGroups(shownRows(), id => lineBefore().has(id),
-    !!props.onClose && shownRows().length === rows().length));
-  const groupKey = (first: string) => `read-group:${first}`;
-  const groupOpen = (id: string) => {
-    const group = groups().get(id);
-    return !group || group.calls.some(call => marked(call.id)) ||
-      s.card<boolean>(runId(), groupKey(group.id), group.calls.some(open));
-  };
-  let listPanel: ViewRef | undefined;
-  const toggleGroup = (id: string) => {
-    foldLayout(listPanel);
-    s.setCard(runId(), { [groupKey(id)]: !groupOpen(id) });
-  };
-  const visible = computed(() => shownRows().filter(c => groups().get(c.id)?.id === c.id || groupOpen(c.id)));
   const list = () => (
     <Each of={visible()} key={(c) => c.id}>
       {(c) => {
         const measure = measured(`call-row:${props.item().id}:${c().id}`);
         const here = place(c().id);
         const group = () => groups().get(c().id);
-        const details = disclosure(() => open(c()));
-        const arrival = stepArrival();
+        const details = disclosure(() => open(c()), () => `${s.loadedId()}:${runId()}:${c().id}`);
+        const arrival = live() ? arrivalFor(c().id) : undefined;
         return (
         <>
           <If when={lineBefore().get(c().id)}>
@@ -452,11 +468,11 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
         {/* The edges that have more behind them fade into the card; touches go through the strips. */}
         <If when={scrolls() && edges().top}>
           <View testID={`fade-top:${props.item().id}`} ref={measured(`fade-top:${props.item().id}`)} class="pointer-events-none absolute left-0 right-0 top-0"
-            style={{ height: STEP_FADE, pointerEvents: "none", backgroundImage: fadeGradient("top", token("surface")) }} />
+            style={{ height: STEP_FADE, pointerEvents: "none", backgroundImage: fadeGradient("top", backdrop()) }} />
         </If>
         <If when={scrolls() && edges().bottom}>
           <View testID={`fade-bottom:${props.item().id}`} ref={measured(`fade-bottom:${props.item().id}`)} class="pointer-events-none absolute bottom-0 left-0 right-0"
-            style={{ height: STEP_FADE, pointerEvents: "none", backgroundImage: fadeGradient("bottom", token("surface")) }} />
+            style={{ height: STEP_FADE, pointerEvents: "none", backgroundImage: fadeGradient("bottom", backdrop()) }} />
         </If>
       </View>
       {/* The end of an opened run: the list is a box of at most eight rows, so this is never far from the header. */}

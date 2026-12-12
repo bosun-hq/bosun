@@ -33,19 +33,21 @@ function RemoveDialog(props: {
   };
   const retry = () => { const outcome = failure(); return !!outcome && canRetryRemoval(outcome.kind); };
   const action = () => props.busy() ? "正在移除…" : !props.online() ? "机器离线" : retry() ? "重试移除" : "移除文件";
-  return <Modal id="scratch-remove-dialog" title={`永久移除“${props.name}”的临时目录？`} close={props.close} height={330} dismissable={!props.busy()}>
+  return <Modal id="scratch-remove-dialog" title={`永久移除“${props.name}”的临时目录？`} close={props.close} height={330} dismissable={!props.busy()}
+    footer={request => (
+      <View class="mt-1.5 flex-row items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="scratch-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={request} disabled={props.busy()} /></View>
+        <If when={!failure() || retry()}>
+          <DangerButton id="scratch-remove-confirm" label={props.resume ? "继续移除文件" : "移除文件"} text={action()} busy={props.busy() || !props.online()}
+            onPress={() => { if (!props.busy() && props.online()) props.confirm(); }} />
+        </If>
+      </View>
+    )}>
     <Bullets lines={[
       `这会永久删除 ${props.machine} 上该线程临时目录里的所有文件，无法恢复`,
       "线程和聊天记录会保留，但不能再向它派新任务",
     ]} />
     <If when={failure()}>{outcome => <Text testID="scratch-remove-error" class="text-sm text-danger">{scratchRemoveMessages[outcome().kind as Exclude<ScratchRemoveOutcome["kind"], "removed">]}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="scratch-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={props.close} disabled={props.busy()} /></View>
-      <If when={!failure() || retry()}>
-        <DangerButton id="scratch-remove-confirm" label={props.resume ? "继续移除文件" : "移除文件"} text={action()} busy={props.busy() || !props.online()}
-          onPress={() => { if (!props.busy() && props.online()) props.confirm(); }} />
-      </If>
-    </View>
   </Modal>;
 }
 

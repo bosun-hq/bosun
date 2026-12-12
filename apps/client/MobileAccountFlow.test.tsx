@@ -29,6 +29,7 @@ async function toShell(app: App) {
   await app.press("id:recovery-saved-checkbox");
   await app.press("id:enrollment-saved");
   await app.waitFor("id:recovery-group-3");
+  expect(app.shows("id:enrollment-replace-data")).toBe(true);
   await app.type("id:recovery-group-3", "3hf8");
   await app.type("id:recovery-group-6", "c6ve");
   await app.press("id:enrollment-confirm-secret");
@@ -36,13 +37,24 @@ async function toShell(app: App) {
 }
 const noSmall = async (app: App) => expect(undersized(await touchTargets(app))).toEqual([]);
 
+test("clean email enrollment reaches mobile home without a recovery challenge", async () => {
+  const app = await start("first");
+  await signIn(app);
+  await app.waitFor("id:mobile-shell");
+  expect(text(app)).toContain("auto");
+  expect(app.shows("id:recovery-code")).toBe(false);
+  expect(app.shows("id:enrollment-confirm-secret")).toBe(false);
+  for (const group of CODE) expect(text(app)).not.toContain(group);
+  app.dispose();
+});
+
 // ---- Device-local first run ----
 
 const launch = (mode = "first", storage: Record<string, string> = {}) =>
   open("./testing/MobileAccountApp.tsx", { ...phone, clock: {}, storage, host: { params: { mode, methods: "1" } } });
 
 test("first launch previews all four scenes, supports back, then uses the real email and recovery flow", async () => {
-  const app = await launch();
+  const app = await launch("first-replace");
   await app.waitFor("id:mobile-onboarding");
   for (const step of [0, 1, 2, 3]) {
     await app.waitFor(`id:intro-step:${step}`);
@@ -180,7 +192,7 @@ test("an existing installation resumes and signs out directly to sign-in without
 test("standalone verification keeps all six code boxes inside the page at 320 and 390 points", async () => {
   for (const width of [320, 390]) {
     const app = await open("./testing/MobileAccountApp.tsx", {
-      ...phone, width, clock: {}, storage: returning, host: { params: { mode: "first", measureCode: "1" } },
+      ...phone, width, clock: {}, storage: returning, host: { params: { mode: "first-replace", measureCode: "1" } },
     });
     await app.waitFor("id:enrollment-email");
     await app.type("id:enrollment-email", "tester@example.test");
@@ -338,7 +350,7 @@ test("the launch shows only the logo until the saved account is read", async () 
 // ---- the six-digit code ----
 
 test("the sixth digit submits; a wrong code is reported and stays typed, and a corrected one signs in", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await app.waitFor("id:enrollment-email");
   await app.type("id:enrollment-email", "user@example.test");
   await app.press("id:enrollment-submit-sign-in");
@@ -383,7 +395,7 @@ test("resend waits out its countdown, and 换个邮箱 returns to the address", 
 // ---- 2 恢复码 ----
 
 test("恢复码 shows the eight groups with their numbers, the two ways to keep it, the warning, and 继续 behind the checkbox", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   expect(text(app)).toContain("保存你的恢复码");
   expect(text(app)).toContain("只会显示这一次。用于在所有设备都不可用时找回账号。");
@@ -405,7 +417,7 @@ test("恢复码 shows the eight groups with their numbers, the two ways to keep 
 });
 
 test("复制 puts the code on the clipboard and says so on the button; 存到密码管理器 hands it to the share sheet", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await app.onShare({ action: "shared" });
   await toRecovery(app);
   await app.waitFor("id:recovery-share");
@@ -421,7 +433,7 @@ test("复制 puts the code on the clipboard and says so on the button; 存到密
 });
 
 test("the code is in no accessibility label and in no text once the account exists", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   for (const group of CODE) expect(app.shows(`label:/${group}/`)).toBe(false);
   await app.press("id:recovery-saved-checkbox");
@@ -454,7 +466,7 @@ test("the code is in no accessibility label and in no text once the account exis
 });
 
 test("the confirmation keeps its controls at 44pt and the code pages render in dark mode", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   await app.setColorScheme("dark");
   expect(app.shows("id:recovery-code")).toBe(true);
@@ -771,7 +783,7 @@ test("the address typed on the sign-in page is still there after the code step, 
 });
 
 test("the confirm groups typed before 返回查看 are still there when the page comes back", async () => {
-  const app = await start("first");
+  const app = await start("first-replace");
   await toRecovery(app);
   await app.press("id:recovery-saved-checkbox");
   await app.press("id:enrollment-saved");

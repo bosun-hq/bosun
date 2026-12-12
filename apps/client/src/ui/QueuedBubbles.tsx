@@ -27,6 +27,14 @@ export const QUEUED_ACTION_HIT_HEIGHT = ACTIONS + QUEUED_ACTION_HIT_SLOP.top + Q
 
 type VisualRow = QueuedMessage & { position: number; leaving?: boolean; acknowledged?: boolean };
 
+/** Only a reversal or unmount cancels removal. An interrupted native timing
+ * still releases the inert row, just like a completed fade. */
+export function finishQueueExit(fade: ReturnType<typeof animateTo>, onGone: () => void) {
+  let cancelled = false;
+  void fade.then(() => { if (!cancelled) onGone(); });
+  return () => { cancelled = true; };
+}
+
 /** Keep a departed row only as an inert visual. A thread change, a limit or
  * reduced motion discards it immediately. Only the store supplies live rows. */
 function queuePresentation(store: Store) {
@@ -77,12 +85,8 @@ function Bubble(props: { leaving?: boolean; onGone?: () => void; acknowledged?: 
       void animateTo(opacity, 1, entering ? 180 : 0);
       return;
     }
-    let cancelled = false;
     void animateTo(y, -4, MOTION.quick, EASE.in);
-    void animateTo(opacity, 0, MOTION.quick, EASE.in).then(({ finished }) => {
-      if (finished && !cancelled) props.onGone?.();
-    });
-    return () => { cancelled = true; };
+    return finishQueueExit(animateTo(opacity, 0, MOTION.quick, EASE.in), () => props.onGone?.());
   });
   const open = signal(false);
   const lines = signal(0);
@@ -137,8 +141,21 @@ export function QueuedBubbles(props: { store: Store }) {
   const s = props.store;
   const presentation = queuePresentation(s);
   const editing = signal<{ id: string; text: string } | null>(null);
-  const pending = signal<ReadonlySet<string>>(new Set());
+  const pending = signal<ReadonlyMap<string, object>>(new Map());
   const itemErrors = signal<Readonly<Record<string, string>>>({});
+  let thread = s.selectedId();
+  effect(() => {
+    const current = s.selectedId();
+    const live = new Set(s.queued().filter(q => !q.taskResult).map(q => q.id));
+    const keep = (id: string) => current === thread && live.has(id);
+    const editor = untracked(editing);
+    if (editor && !keep(editor.id)) editing.set(null);
+    const errors = untracked(itemErrors);
+    if (Object.keys(errors).some(id => !keep(id))) itemErrors.set(Object.fromEntries(Object.entries(errors).filter(([id]) => keep(id))));
+    const actions = untracked(pending);
+    if ([...actions.keys()].some(id => !keep(id))) pending.set(new Map([...actions].filter(([id]) => keep(id))));
+    thread = current;
+  });
   const isPending = (id: string) => pending().has(id);
   const hasPayload = (q: QueuedMessage) => Boolean(q.files?.length || q.refs?.length);
   const setItemError = (id: string, message: string | null) => {
@@ -153,18 +170,19 @@ export function QueuedBubbles(props: { store: Store }) {
   };
   const runAction = (id: string, work: () => Promise<void>, action: QueueAction): Promise<boolean> => {
     if (pending().has(id)) return Promise.resolve(false);
-    pending.update((cur) => new Set([...cur, id]));
+    const request = {};
+    pending.update((cur) => new Map(cur).set(id, request));
     setItemError(id, null);
     return work().then(
-      () => true,
+      () => pending().get(id) === request,
       (error: unknown) => {
-        setItemError(id, queueActionError(action, error));
+        if (pending().get(id) === request) setItemError(id, queueActionError(action, error));
         return false;
       },
     ).finally(() => {
       pending.update((cur) => {
-        if (!cur.has(id)) return cur;
-        const next = new Set(cur);
+        if (cur.get(id) !== request) return cur;
+        const next = new Map(cur);
         next.delete(id);
         return next;
       });
@@ -185,11 +203,16 @@ export function QueuedBubbles(props: { store: Store }) {
   };
   // A waiting subtask result is not one of the user's messages: the summary counts only those.
   const count = () => s.queued().filter((q) => !q.taskResult).length + s.queuedEchoes().length;
+  const summarySpace = () => presentation.rows().filter(row => !row.taskResult).length + s.queuedEchoes().length > 1;
   return (
     <If when={(!s.limits.gated() || s.readOnly()) && presentation.rows().length + s.queuedEchoes().length > 0}>
       <View testID="queued" class="w-full max-w-[808px] self-center px-6">
-        <If when={count() > 1}>
-          <Text testID="queued-summary" class="pt-1 text-right text-xs text-description">{`排队 ${count()} 条，这一轮结束后依次发送`}</Text>
+        <If when={summarySpace()}>
+          <View class="h-5 pt-1">
+            <If when={count() > 1}>
+              <Text testID="queued-summary" class="text-right text-xs leading-4 text-description">{`排队 ${count()} 条，这一轮结束后依次发送`}</Text>
+            </If>
+          </View>
         </If>
         <Each of={presentation.rows()} key={(q) => q.id}>
           {q => {

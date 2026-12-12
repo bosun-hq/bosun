@@ -22,7 +22,7 @@ import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../pro
 import type { Store } from "../store";
 import { ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
 import { Button, Icon } from "./kit";
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
+import { segmentGlide, segmentLabel } from "./segments";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { AttachmentListTray, StorageUnavailableBanner } from "./media/Attachments";
@@ -564,23 +564,26 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
  * checkout and warns when some run: information only, sending is never blocked. */
 function WorkspaceSegments(props: { ws: WorkspaceChoiceModel }) {
   const ws = props.ws;
+  const glide = segmentGlide();
   const others = () => ws.sharers().length;
   const running = () => ws.running().length;
   const label = (id: string) => id === "shared" ? sharedLabel(others()) : WORKSPACE_CHOICE_LABEL[id as keyof typeof WORKSPACE_CHOICE_LABEL];
   return (
     <View class="gap-1.5 px-3">
       <View testID="new-thread-workspace" role="radiogroup" accessibilityLabel="工作区" class="flex-row flex-wrap items-center gap-2">
-        <Scroll horizontal class="max-w-full shrink" contentClass={segmentRail}>
+        <Scroll horizontal class="max-w-full shrink" contentClass={glide.railClass}>
+          <View class={glide.thumbClass} style={glide.style()} />
           <Each of={ws.options()} key={(option) => option.id}>
             {(option) => {
               const selected = () => ws.current() === option().id;
+              const binding = glide.item(selected, () => !!option().disabled);
               return (
                 <View role="radio" testID={`new-thread-workspace:${option().id}`} accessibilityLabel={`工作区：${label(option().id)}`}
                   accessibilityState={{ checked: selected(), selected: selected(), disabled: option().disabled }} disabled={option().disabled}
                   tooltip={option().reason ?? (option().id === "shared" && others() > 0 ? SHARING_LIMITS : undefined)}
                   onPress={() => { if (!option().disabled) ws.set(option().id); }}
                   focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}
-                  class={`h-6 shrink-0 flex-row items-center gap-1.5 px-2.5 ${segmentThumb(selected())}`} style={segmentShadow(selected())}
+                  {...binding} class="h-6 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5"
                   classList={{ "hover:bg-fill": !selected() && !option().disabled, "opacity-40": option().disabled }}>
                   <If when={option().id === "worktree"}><Icon name="branch" size={12} color={token(selected() ? "title" : "subtitle")} /></If>
                   <Text class={`shrink-0 text-xs tabular-nums ${segmentLabel(selected())}`}>{label(option().id)}</Text>

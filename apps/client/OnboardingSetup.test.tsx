@@ -101,12 +101,49 @@ test("onboarding shows a delayed scan hint without blocking the local workspace"
   await app.waitFor("id:onboarding-scanning");
   expect(app.shows("id:onboarding-empty")).toBe(false);
   expect(app.shows("text:正在检测本机已安装的 CLI…")).toBe(false);
+  expect(app.shows("id:onboarding-skip-local")).toBe(false);
   await app.wait(2050);
   await app.waitFor("text:正在检测本机已安装的 CLI…");
   await app.press("id:onboarding-skip-local");
   await app.waitFor("id:new-thread-view");
-  expect(app.storage()[key]).toBe("done");
+  expect(app.storage()[key]).toBe("pending");
   expect(actions(app)).toBeUndefined();
+});
+
+test("only a confirmed empty inventory can permanently skip setup without saving preferences", async () => {
+  for (const mode of ["empty", "failed", "retry"]) {
+    const app = await start(mode);
+    if (mode === "failed") {
+      await app.waitFor("text:本机服务未就绪");
+      for (const id of ["onboarding-continue", "onboarding-step:2"]) {
+        await expect(app.press("id:" + id)).rejects.toThrow(/disabled/);
+        expect(app.storage()[key]).toBe("pending");
+      }
+    } else if (mode === "retry") {
+      await app.waitFor("id:onboarding-ready");
+      await app.press("id:onboarding-toggle:opencode");
+      await app.press("id:onboarding-continue");
+      await app.waitFor("id:onboarding-save-retry");
+    } else await app.waitFor("id:onboarding-empty");
+    await app.press("id:onboarding-skip-local");
+    await app.waitFor("id:new-thread-view");
+    expect(app.storage()[key]).toBe(mode === "empty" ? "done" : "pending");
+    app.dispose();
+  }
+});
+
+test("a failed rescan of an empty inventory cannot permanently finish setup", async () => {
+  const app = await start("empty-rescan-failed");
+  await app.waitFor("id:onboarding-empty");
+  await app.press("id:onboarding-rescan");
+  await app.waitFor("text:重新检测失败，请稍后重试。");
+  for (const id of ["onboarding-continue", "onboarding-step:2"]) {
+    expect(app.enabled("id:" + id)).toBe(false);
+  }
+  await app.press("id:onboarding-skip-local");
+  await app.waitFor("id:new-thread-view");
+  expect(app.storage()[key]).toBe("pending");
+  app.dispose();
 });
 
 test("empty inventory offers real install commands, a rescan and a separate list of supported runtimes", async () => {
@@ -163,7 +200,9 @@ test("optional account step shares OAuth cancellation, passkey and the email ver
   await email.waitFor("id:enrollment-otp");
   await email.type("id:enrollment-otp", "123456");
   await email.waitFor("id:new-thread-view");
-  expect(actions(email)).toBe("providers,code:user@example.test,verified");
+  expect(actions(email)).toBe("providers,code:user@example.test,verified,auto");
+  expect(email.shows("id:recovery-code")).toBe(false);
+  expect(email.shows("id:enrollment-confirm-secret")).toBe(false);
 });
 
 test("onboarding keeps a centered 560pt stage and collapses below 860pt in both themes", async () => {

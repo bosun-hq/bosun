@@ -30,7 +30,7 @@ for (const scenario of scenarios) {
   });
 
   test(`board states 2-6: sign-in dialogs ${scenario.name}`, async () => {
-    const app = await start("otp", scenario);
+    const app = await start("otp-replace", scenario);
     await app.waitFor("id:enrollment-email");
     await app.type("id:enrollment-email", "first@example.test");
     await capture(app, "02-email", scenario);

@@ -7,9 +7,9 @@ import {
 } from "../../data/usageModel";
 import { runtimeColor } from "../charts/fish/color";
 import { RatioStrip, tokenSegments } from "../usage/TokenTypeCard";
-import { segmentGlide, segmentLabel, segmentRail } from "../segments";
+import { segmentGlide, segmentLabel } from "../segments";
 import { UsageChart } from "../usage/UsageChart";
-import { runtimeReadingSections, RuntimeUsageReadings } from "../usage/RuntimeUsageReadings";
+import { runtimeReadingSections } from "../usage/RuntimeUsageReadings";
 import type { MobileEnv } from "./env";
 import { TOUCH } from "./kit";
 import { touch } from "./touch";
@@ -19,16 +19,19 @@ const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 const all = { machineId: null, runtime: null };
 const heading = "text-[13px] font-medium text-title";
 const typeLabels: Record<TokenTypeKey, string> = { input: "输入", cacheRead: "缓存读", cacheWrite: "缓存写", output: "输出" };
-const shortMoney = (n: number) => Math.abs(n) >= 1000 ? `US$${compact(n)}` : money(n);
+const shortMoney = (n: number) => {
+  const amount = Math.abs(n);
+  return (n < 0 ? "−" : "") + (amount >= 1000 ? `US$${compact(amount)}` : money(amount));
+};
 
 type BodyProps = { env: MobileEnv; report: () => LiveUsageHistory; metric: () => Metric };
 
 /** 34pt visible track, 44pt hit areas. */
 export function HitSegmented(props: { items: readonly string[]; selected: number; onChange: (index: number) => void; label: string; testID: string }) {
-  const glide = segmentGlide(7);
+  const glide = segmentGlide(7, true);
   return (
     <View role="radiogroup" accessibilityLabel={props.label} testID={props.testID} class="relative" style={{ height: TOUCH }}>
-      <View class={`absolute left-0 right-0 h-[34px] ${segmentRail}`} style={{ top: 5 }} />
+      <View class={`absolute left-0 right-0 h-[34px] ${glide.railClass}`} style={{ top: 5 }} />
       <View class="relative flex-row gap-0.5 px-0.5">
         <View class={glide.thumbClass} style={glide.style()} />
         <Each of={props.items}>{(title, i) => {
@@ -187,7 +190,29 @@ export function UsageCost(props: { env: MobileEnv; metric: () => Metric }) {
       <Each of={history() ? reportNotes(history()!) : []}>{note =>
         <Text testID="usage-note" class="text-xs leading-4 text-description">{note()}</Text>
       }</Each>
-      <If when={props.metric() === "tokens"}><RuntimeUsageReadings sections={readings} quota={false} /></If>
+      <If when={props.metric() === "tokens"}>
+        <Each of={readings()} key={section => section.runtime}>{section =>
+          <View testID={`usage-readings:${section().runtime}`} class="gap-2 py-2">
+            <View class="flex-row items-center gap-1.5">
+              <View class="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: runtimeColor(section().runtime) }} />
+              <Text role="header" class="min-w-0 flex-1 text-sm font-medium text-title">{section().runtime}</Text>
+              <Text class="text-xs text-description">来源单独上报</Text>
+            </View>
+            <Each of={section().blocks}>{block =>
+              <View class="gap-1.5 border-b border-hairline py-2">
+                <If when={block().title}><Text class={heading}>{block().title}</Text></If>
+                <Each of={block().lines}>{line =>
+                  <View class="flex-row flex-wrap items-baseline justify-between gap-1.5">
+                    <Text class="text-[13px] text-subtitle">{line().label}</Text>
+                    <Text class="text-[13px] font-medium text-title" style={num} accessibilityLabel={line().exact}>{line().value}</Text>
+                  </View>
+                }</Each>
+                <If when={block().updated}><Text class="text-xs text-description" style={num}>{block().updated}</Text></If>
+              </View>
+            }</Each>
+          </View>
+        }</Each>
+      </If>
     </View>
   );
 }

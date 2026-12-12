@@ -112,7 +112,7 @@ test("Mobile-Account-Flow 1: 登录 and the code step", async () => {
 });
 
 test("Mobile-Account-Flow 2: 恢复码", async () => {
-  const app = await account("first");
+  const app = await account("first-replace");
   await app.waitFor("id:enrollment-email");
   await app.type("id:enrollment-email", "user@example.test");
   await app.press("id:enrollment-submit-sign-in");

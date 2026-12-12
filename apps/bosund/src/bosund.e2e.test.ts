@@ -184,7 +184,7 @@ test("Claude exact scoped approval resolves in place, is reused, then can be rev
       q.emit(sdk.result({ text: answer?.behavior ?? "missing", session }));
     }
   });
-  await f.bosund({ openAdapter: runtimeAdapterFactory({ claude: { query: fn } }) });
+  await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], claude: { query: fn } }) });
   const thread = await f.createThread("claude");
   const send = (text: string) => f.client.call({ op: "send", thread, text, delivery: "new" });
   await send("first");
@@ -234,7 +234,7 @@ test("a remembered approval from the card stores the exact bound action: neither
     const answer = await q.canUseTool("Write", input, { toolUseID: `write_${calls}` });
     q.emit(sdk.result({ text: answer?.behavior ?? "missing", session }));
   });
-  await f.bosund({ openAdapter: runtimeAdapterFactory({ claude: { query: fn } }) });
+  await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], claude: { query: fn } }) });
   const thread = await f.createThread("claude");
   const send = (text: string) => f.client.call({ op: "send", thread, text, delivery: "new" });
   await send("first");
@@ -792,7 +792,7 @@ for (const runtime of ["claude", "codex"] as const) {
         sdk.result({ text: "Hi there", session: "sess_e2e" }));
     });
     const argv = [process.execPath, join(import.meta.dir, "adapters/codex/fake-app-server.ts"), "live-stream", tokenFile];
-    const factory = runtimeAdapterFactory({ claude: { query: fn }, codex: { argv } });
+    const factory = runtimeAdapterFactory({ discover: async () => [], claude: { query: fn }, codex: { argv } });
     let openMs = 0;
     await f.bosund({ openAdapter: async (...args) => {
       const start = performance.now();
@@ -928,7 +928,7 @@ test("idle Codex threads unsubscribe and resume while a sibling still uses the a
 test("the Codex adapter runs through bosund: signed session approvals and an answered question", async () => {
   f = await fixture();
   const argv = [process.execPath, join(import.meta.dir, "adapters/codex/fake-app-server.ts"), "approvals", "session-patch"];
-  const { bosund, store } = await f.bosund({ openAdapter: runtimeAdapterFactory({ codex: { argv } }) });
+  const { bosund, store } = await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], codex: { argv } }) });
 
   const thr_cx = await f.createThread("codex");
   await f.client.call({ op: "send", thread: thr_cx, text: "hello", delivery: "queue" });
@@ -1508,7 +1508,7 @@ test("Claude and Codex progress travels from adapter observations through the se
     );
   });
   const argv = [process.execPath, join(import.meta.dir, "adapters/codex/fake-app-server.ts"), "progress"];
-  await f.bosund({ openAdapter: runtimeAdapterFactory({ claude: { query: fn }, codex: { argv } }) });
+  await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], claude: { query: fn }, codex: { argv } }) });
   for (const runtime of ["claude", "codex"] as const) {
     const thread = await f.createThread(runtime);
     const command = await f.client.call({ op: "send", thread, text: "hi", delivery: "new" });

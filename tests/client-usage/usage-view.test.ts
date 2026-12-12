@@ -6,7 +6,7 @@ import type { LiveUsageHistory } from "../../apps/client/src/data/usage-history"
 import { detailColumns } from "../../apps/client/src/ui/usage/detailColumns";
 import { chartOf, detailLines, runtimeRows, summaryOf } from "../../apps/client/src/ui/mobile/usageCostModel";
 import { perDay, type DetailMode } from "../../apps/client/src/data/usageModel";
-import { tipText, usageViewFor } from "../../apps/client/src/data/usageView";
+import { runtimeLines, tipText, usageViewFor } from "../../apps/client/src/data/usageView";
 
 const NOW = Date.parse("2026-11-25T16:40:00Z");
 const DAYS = ["2026-11-23", "2026-11-24", "2026-11-25"];
@@ -327,4 +327,17 @@ test("the token view has no 按 token 类型 and no money", () => {
   ])));
   expect("tokenTypes" in view).toBe(false);
   expect(view.breakdowns).toBe(false);
+});
+
+test("runtime pricing, token facts and premiums respect machine and account together", () => {
+  const rows = [
+    { ...day(DAYS[0]!, "mini", "Codex", 0, 500, 2), account: "a" },
+    { ...day(DAYS[0]!, "mini", "Codex", 20, 2000000, 0), account: "b", fastExtraUsd: 5 },
+    { ...day(DAYS[0]!, "peer", "Codex", 10, 1000000, 0), account: "a", fastExtraUsd: 2 },
+  ];
+  const scope = { machineId: "mini", runtime: "Codex", account: "a" };
+  expect(runtimeLines("cost", rows, scope)[0]).toMatchObject({ amount: "未定价", facts: "500 token", fastExtraUsd: null });
+  expect(runtimeLines("cost", rows, { ...scope, account: "b" })[0]).toMatchObject({
+    amount: "US$20.00", facts: "占费用的 100.0% · 2M token · 快速模式额外 US$5.00", fastExtraUsd: 5,
+  });
 });

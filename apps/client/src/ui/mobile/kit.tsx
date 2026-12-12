@@ -2,7 +2,7 @@
 // large titles, 44pt touch targets, grouped lists on 14pt cards with a hairline ring, 51x31 switches,
 // 34pt filter pills and the four-tab bar. Colors and sizes come from theme.json's tokens; nothing
 // here is a raw color. Desktop's `ui/kit.tsx` stays the source for `Icon`, `Dot` and `Spinner`.
-import { segmentGlide, segmentLabel, segmentRail } from "../segments";
+import { segmentGlide, segmentLabel } from "../segments";
 import { Image, type JSX, Text, token, View, type ViewRef } from "nsh";
 import { Switch } from "nsh/base";
 import compose from "../../../assets/icons/mobile/compose.svg";
@@ -155,16 +155,16 @@ export function ToggleSwitch(props: { checked: boolean; onChange: (next: boolean
     checked={props.checked} disabled={props.disabled} onChange={({ checked }) => props.onChange(checked)}
     hitSlop={{ top: 7, bottom: 7 }}
     trackClass="h-[31px] w-[51px] justify-center rounded-full bg-fill-strong p-0.5 checked:bg-primary disabled:opacity-[.45]"
-    thumbClass="h-[27px] w-[27px] origin-left rounded-full bg-primary-foreground shadow-sm checked:origin-right active:scale-x-[1.0741]"
+    thumbClass="h-[27px] w-[27px] origin-left rounded-full bg-subtitle checked:bg-primary-foreground shadow-sm checked:origin-right transition-transform duration-100 motion-reduce:transition-none motion-reduce:active:scale-x-100 active:scale-x-[1.0741]"
     thumbStyle={{ translate }} />;
 }
 
 /** The 3-segment control of Mobile-Usage: 32pt tall, the chosen segment raised. */
 export function Segmented(props: { items: readonly string[]; selected: number; onChange: (index: number) => void; label: string; testID?: string }) {
-  const glide = segmentGlide();
+  const glide = segmentGlide(0, true);
   return (
     <View role="radiogroup" accessibilityLabel={props.label} testID={props.testID}
-      class={`h-8 ${segmentRail}`}>
+      class={`h-8 ${glide.railClass}`}>
       <View class={glide.thumbClass} style={glide.style()} />
       <Each of={props.items.map((title, index) => ({ title, index }))} key={(item) => item.title}>
         {(item) => {
@@ -173,7 +173,7 @@ export function Segmented(props: { items: readonly string[]; selected: number; o
           return <View {...binding} ref={touch(props.testID && `${props.testID}:${item().index}`)} role="radio" testID={props.testID && `${props.testID}:${item().index}`} accessibilityLabel={item().title}
             accessibilityState={{ checked: selected() }}
             onPress={() => props.onChange(item().index)}
-            class="h-7 flex-1 items-center justify-center rounded-[6px]">
+            class="h-7 flex-1 items-center justify-center rounded-[8px]">
             <Text class={`text-[13px] ${segmentLabel(selected())}`}>
               {item().title}
             </Text>

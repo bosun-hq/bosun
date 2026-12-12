@@ -112,19 +112,21 @@ function ConfirmDialog(props: {
     if (outcome.ok) props.close();
     else attempt.set(outcome.kind);
   };
-  return <Modal id={`${props.prefix}-dialog`} title={props.title} close={props.close} height={dialogHeight(props.title, gone() ? [mcpFailureMessages[gone()!]] : props.lines)} dismissable={!sending()}>
+  return <Modal id={`${props.prefix}-dialog`} title={props.title} close={props.close} height={dialogHeight(props.title, gone() ? [mcpFailureMessages[gone()!]] : props.lines)} dismissable={!sending()}
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap justify-end gap-2">
+        <View class="shrink-0"><Button testID={`${props.prefix}-cancel`} label={kind() !== undefined && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={request} disabled={sending()} /></View>
+        <If when={retry()}>
+          <View class="shrink-0"><Button testID={`${props.prefix}-confirm`} label={sending() ? "正在发送…" : props.confirm} variant="primary" onPress={() => void confirm()} disabled={sending()} /></View>
+        </If>
+      </View>
+    )}>
     <If when={gone() === undefined} else={<Text testID={`${props.prefix}-gone`} class="text-sm leading-[22px] text-danger">{mcpFailureMessages[gone()!]}</Text>}>
       <Bullets lines={props.lines} />
     </If>
     <If when={gone() === undefined && attempt() !== undefined}>
       <Text testID={`${props.prefix}-error`} class="text-sm text-danger">{mcpFailureMessages[attempt()!]}</Text>
     </If>
-    <View class="mt-1.5 flex-row flex-wrap justify-end gap-2">
-      <View class="shrink-0"><Button testID={`${props.prefix}-cancel`} label={kind() !== undefined && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={props.close} disabled={sending()} /></View>
-      <If when={retry()}>
-        <View class="shrink-0"><Button testID={`${props.prefix}-confirm`} label={sending() ? "正在发送…" : props.confirm} variant="primary" onPress={() => void confirm()} disabled={sending()} /></View>
-      </If>
-    </View>
   </Modal>;
 }
 

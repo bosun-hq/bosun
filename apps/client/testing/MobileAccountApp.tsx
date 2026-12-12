@@ -1,5 +1,5 @@
 // The iPhone account flow on fake enrollment adapters: no native modules, so it runs headless at 390x844 (`platform: "ios"`).
-// `mode` picks the account (first / existing / verified, with the failures the desktop fixtures have); `events` lists what the fake relay
+// `mode` picks the account (first / first-replace / existing / verified, with the failures the desktop fixtures have); `events` lists what the fake relay
 // and sponsor were asked to do, so a test can tell a press had its effect. The recovery code of the first account is `7KQ2 M9XD 3HF8 R5WB
 // 0NTY C6VE G4ZJ 2PSA`; the confirmation asks group 3.
 import { host, mount, signal, Text, View } from "nsh";
@@ -95,7 +95,14 @@ mount(() => {
     }),
     async signIn(_signal, credentials) {
       if (credentials && credentials.otp !== "123456") throw new EnrollmentFailure("failed");
-      if (mode === "first" || mode === "welcome") {
+      if (mode === "first") {
+        return {
+          kind: "first", close() {},
+          async completeAutomatically() { record("auto"); return account(); },
+          async prepare() { throw new Error("No prior owner"); },
+        };
+      }
+      if (mode === "first-replace" || mode === "welcome") {
         return {
           kind: "first", close() {},
           async prepare() {
@@ -106,7 +113,7 @@ mount(() => {
                 revealed = true;
                 return [...fixtureCode];
               },
-              challengeGroup: 3, close() {},
+              replacesLocalData: true, challengeGroup: 3, close() {},
               async confirm(group) {
                 if (group !== "3HF8") throw new EnrollmentFailure("recovery_group");
                 return account();

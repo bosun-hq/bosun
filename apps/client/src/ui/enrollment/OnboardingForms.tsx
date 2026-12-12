@@ -1,6 +1,6 @@
 import { EmailReset } from "./EmailReset";
-import { cleanup, Clipboard, Image, signal, Text, token, View, windowSize, type JSX } from "nsh";
-import { Checkbox, Input, OtpInput } from "nsh/base";
+import { cleanup, Clipboard, Image, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
+import { Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
 import githubMark from "../../../assets/icons/mobile/github-mark.svg";
 import googleIcon from "../../../assets/icons/mobile/google.svg";
@@ -8,7 +8,7 @@ import { describeError } from "../../enrollment/diagnostics";
 import type { OAuthProvider } from "../../enrollment/adapter";
 import { recoveryGroupInput } from "../../enrollment/recovery-group";
 import type { Onboarding } from "./Onboarding";
-import { Button, Icon, ink, Spinner } from "../kit";
+import { Checkbox, Button, Icon, ink, Spinner } from "../kit";
 import { Actions, DialogTitle, ErrorText, LogoTile, SecretField } from "./parts";
 
 const below = (marginTop: number) => ({ marginTop });
@@ -44,7 +44,7 @@ export function AuthPrimaryButton(props: {
         <Text class="text-[13.5px] font-medium text-primary-foreground">{props.label}</Text>
         <Icon name="chevronRight" size={14} color={ink.onPrimary} />
       </>}>
-        <Spinner size={15} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" />
+        <Spinner size={15} color={ink.onPrimary} trackColor={ink.onPrimary} />
         <Text class="text-[13.5px] font-medium text-primary-foreground">{props.busyLabel ?? props.label}</Text>
       </If>
     </View>
@@ -595,6 +595,7 @@ export function RecoveryCodePanel(props: {
   confirm: () => void;
   busy?: boolean;
   hideTitle?: boolean;
+  scrollFields?: boolean;
   extra?: JSX.Element;
   confirmDisabled?: boolean;
 }) {
@@ -629,7 +630,7 @@ export function RecoveryCodePanel(props: {
     }
     finally { if (alive) { exporting.set(false); props.exporting?.(false); } }
   };
-  return (
+  const fields = () => (
     <View>
       <If when={!props.hideTitle}><DialogTitle>保存你的恢复码</DialogTitle></If>
       <Body top={props.hideTitle ? 0 : 17}>设备全部丢失时，只能用它找回对话。</Body>
@@ -657,13 +658,17 @@ export function RecoveryCodePanel(props: {
       <If when={status()}><Text testID="recovery-export-status" class="text-xs text-warning-fg" style={below(8)}>{status()}</Text></If>
       <If when={props.extra}><View style={below(15)}>{props.extra}</View></If>
       <Checkbox testID="recovery-saved-checkbox" checked={props.saved()} disabled={exporting()}
-        onChange={({ checked }) => props.saved.set(checked)} class="flex-row items-center gap-2" style={below(15)}
-        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
-        indicatorClass="h-[17px] w-[17px] items-center justify-center rounded-[3px] border border-input checked:border-primary checked:bg-primary"
-        indicator={<If when={props.saved()}><Icon name="check" size={13} color={ink.onPrimary} /></If>}>
+        onChange={({ checked }) => props.saved.set(checked)} class="flex-row items-center gap-2" style={below(15)}>
         <Text class="text-sm text-title">我已把恢复码保存在安全的地方</Text>
       </Checkbox>
-      <View class="flex-row justify-end" style={below(18)}>
+    </View>
+  );
+  return (
+    <View class="min-h-0 shrink">
+      <If when={props.scrollFields} else={fields()}>
+        <Scroll class="min-h-0 shrink">{fields()}</Scroll>
+      </If>
+      <View class="shrink-0 flex-row justify-end" style={below(18)}>
         <Button testID="enrollment-saved" label="继续" variant="primary" onPress={props.confirm}
           disabled={!props.saved() || exporting() || !!props.busy || !!props.confirmDisabled} />
       </View>

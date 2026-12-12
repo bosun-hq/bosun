@@ -6,10 +6,8 @@ import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } 
 import { context, effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
-import { usageAccounts } from "../../data/usage-history";
+import { usageAccounts, usageBarRuntimes } from "../../data/usage-history";
 import { accountLabels } from "../../data/usage-quota-groups";
-import { visibleRuntimes } from "../../models";
-import { RUNTIMES } from "../../data/runtime-registry";
 import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
 import { ChromeBar } from "../WindowChrome";
@@ -122,20 +120,7 @@ export function UsageBar(props: { store: Store }) {
   const l = s.limits;
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
   const accounts = () => usageAccounts(s.machines(), scope(), l.usageTab() === "limits");
-  const runtimes = () => {
-    const scoped = s.machines().filter(machine => !scope().machineId || scope().machineId === machine.id);
-    const seen = new Set(scoped.flatMap(machine => {
-      const active = visibleRuntimes(machine).map(row => row.id);
-      if (l.usageTab() === "limits") return active;
-      // Historical reports remain selectable even when their CLI is no longer active.
-      return [
-        ...active,
-        ...(machine.usage?.accounts ?? []).map(row => row.runtime),
-        ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
-      ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id));
-    }));
-    return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
-  };
+  const runtimes = () => usageBarRuntimes(s.machines(), l.usageMachine(), l.usageTab());
   effect(() => {
     const selected = l.usageRuntime();
     if (l.usageTab() === "limits" && selected && !runtimes().some(row => row.id === selected)) l.usageRuntime.set(null);

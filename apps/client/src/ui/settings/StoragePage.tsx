@@ -608,21 +608,19 @@ export function StoragePage(props: { store: Store; port?: UserS3StoragePort }) {
       </If>
 
       <If when={deleteDialogOpen()}>
-        <Modal id="storage-delete-dialog" title="删除个人 S3 配置？" close={() => deleteDialogOpen.set(false)} dismissable={!deleting()} height={290}>
-          {(request) => (
-            <>
-              <Bullets lines={[
-                "删除配置后，之前存放在该存储桶的附件将无法下载",
-                "新上传的附件将回退到服务器默认存储",
-                "存储桶内已有的加密对象不会被自动删除",
-              ]} />
-              <View class="mt-1.5 flex-row items-center justify-end gap-2">
-                <Button testID="storage-delete-cancel" label="取消" variant="tertiary" disabled={deleting()} onPress={request} />
-                <DangerButton id="storage-delete-confirm" label="删除配置" text={deleting() ? "正在删除…" : "删除配置"}
-                  busy={deleting()} onPress={() => void confirmDelete()} />
-              </View>
-            </>
-          )}
+        <Modal id="storage-delete-dialog" title="删除个人 S3 配置？" close={() => deleteDialogOpen.set(false)} dismissable={!deleting()} height={290}
+          footer={request => (
+            <View class="mt-1.5 flex-row items-center justify-end gap-2">
+              <Button testID="storage-delete-cancel" label="取消" variant="tertiary" disabled={deleting()} onPress={request} />
+              <DangerButton id="storage-delete-confirm" label="删除配置" text={deleting() ? "正在删除…" : "删除配置"}
+                busy={deleting()} onPress={() => void confirmDelete()} />
+            </View>
+          )}>
+          <Bullets lines={[
+            "删除配置后，之前存放在该存储桶的附件将无法下载",
+            "新上传的附件将回退到服务器默认存储",
+            "存储桶内已有的加密对象不会被自动删除",
+          ]} />
         </Modal>
       </If>
     </View>

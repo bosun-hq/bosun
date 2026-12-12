@@ -1,22 +1,47 @@
-import { cleanup, signal } from "nsh";
+import { cleanup, signal, type Signal, untracked } from "nsh";
 import type { Store } from "../../store";
+import { imeComposing } from "../ime";
 
-// A split pane has its own store and composer. Never hand focus to another thread's input.
-const composers = new WeakMap<Store, () => void>();
-export function registerQuestionFocus(store: Store, focus: () => void) {
-  composers.set(store, focus);
-  cleanup(() => { if (composers.get(store) === focus) composers.delete(store); });
+// NSH keeps the covered screens of a NavStack mounted. A registration owns
+// exactly one entry, even when an older page unmounts before its successor.
+function owners<T>() {
+  const entries = new WeakMap<Store, Signal<T[]>>();
+  function stack(store: Store) {
+    let value = entries.get(store);
+    if (!value) entries.set(store, value = signal<T[]>([]));
+    return value;
+  }
+  return {
+    push(store: Store, item: T) {
+      const list = stack(store);
+      list.set([...untracked(list), item]);
+      cleanup(() => list.set(untracked(list).filter(entry => entry !== item)));
+    },
+    top: (store: Store) => stack(store)().at(-1),
+  };
 }
 
-export function returnQuestionFocus(store: Store) {
-  composers.get(store)?.();
+const composers = owners<{ focus: () => void; covered?: () => boolean }>();
+export function registerQuestionFocus(store: Store, focus: () => void, covered?: () => boolean) {
+  composers.push(store, { focus, covered });
 }
 
-// A stand-alone transcript (review, history, or a card harness) has no dock.
-// The dock publishes just the item it owns, leaving all other rows in place.
-const docked = new WeakMap<Store, ReturnType<typeof signal<string | undefined>>>();
+export function returnQuestionFocus(s: Store) {
+  const composer = composers.top(s);
+  if (!composer || composer.covered?.() || imeComposing() || s.readOnly() ||
+      s.searchOpen() || s.findOpen() || s.approvalReviewOpen() || s.chatSettingsOpen() ||
+      s.lightbox() || s.preview() || s.chartFullscreen() || s.threadDeleteRequest() || s.taskRetryRequest()) return;
+  composer.focus();
+}
+
+// A transcript, review or history without a dock keeps its own questions.
+// A covered dock can neither render a second card nor erase the active id.
+const docks = owners<() => string | undefined>();
+export function registerQuestionDock(store: Store, id: () => string | undefined) {
+  docks.push(store, id);
+  return () => docks.top(store) === id;
+}
+
 export function questionInDock(store: Store) {
-  let current = docked.get(store);
-  if (!current) docked.set(store, current = signal<string | undefined>(undefined));
-  return current;
+  return () => docks.top(store)?.();
 }

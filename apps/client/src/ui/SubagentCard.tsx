@@ -4,7 +4,7 @@
 // "打开子会话" footer that shows its transcript in the right panel. That transcript is not in the thread:
 // those items carry `subagent` and stay out of the rows (store.displayItems). Subagents one run started
 // together are one group row (./SubagentGroup) whose children are these cards.
-import { Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import { reviewEligible } from "../data/approval-review";
 import { elapsedLabel, settledSubagent } from "../data/subagent";
 import { activityLine, resultNeedsClamp, subagentFacts } from "../data/subagentGroup";
@@ -31,6 +31,31 @@ export const subagentLook: Record<SubagentState, { label: string; tone: Tone }> 
 
 /** The decided approvals one card lists; the panel has them all. */
 const RESOLVED_SHOWN = 3;
+
+/** Retain the displayed pending row for its last decision, even if a
+ * newer request resolved out of order. Historical receipts still share
+ * the same limit and a recycled row forgets the previous subagent. */
+export function subagentApprovals(store: Store, id: () => string) {
+  const approvals = computed(() => store.subagentItems(id()).filter(
+    (entry): entry is ApprovalItem & { subagent?: string } => entry.kind === "approval"));
+  const pending = computed(() => approvals().filter(entry => entry.state === "pending"));
+  let owner: string | undefined;
+  let shown: string | undefined;
+  const featured = computed(() => {
+    const current = `${store.loadedId()}:${id()}`;
+    const first = pending()[0];
+    if (current !== owner || first) shown = first?.id;
+    owner = current;
+    return first ?? approvals().find(entry => entry.id === shown);
+  });
+  const resolved = computed(() => {
+    const retained = featured();
+    const limit = RESOLVED_SHOWN - (retained && retained.state !== "pending" ? 1 : 0);
+    return approvals().filter(entry => entry.state !== "pending" && entry.id !== retained?.id).slice(-limit);
+  });
+  return { pending, featured, resolved };
+}
+
 /** Where a subagent runs: the thread's machine, and the record's own runtime when it names one, else the one in force where it began. */
 export function subagentWhere(store: Store, item: SubagentItem) {
   const location = store.summary()?.location;
@@ -88,14 +113,12 @@ function Result(props: { id: string; markdown: string; store: Store }) {
 
 export function SubagentCard(props: { item: () => SubagentItem; store: Store; receipt?: () => ApprovalItem | undefined; covered?: () => boolean }) {
   const { store } = props;
-  const id = () => props.item().id;
+  const id = () => props.item()?.id ?? "";
   const where = () => subagentWhere(store, props.item());
   const waiting = () => subagentWaits(store, props.item());
   const look = () => subagentLook[props.item().state];
-  const approvals = () => store.subagentItems(id()).filter((entry): entry is ApprovalItem & { subagent?: string } => entry.kind === "approval");
-  const pending = () => approvals().filter(entry => entry.state === "pending");
+  const { pending, featured, resolved } = subagentApprovals(store, id);
   const reviewCount = () => store.allDecidableApprovals().filter(reviewEligible).length;
-  const resolved = () => approvals().filter(entry => entry.state !== "pending").slice(-RESOLVED_SHOWN);
   const questions = () => store.subagentItems(id()).filter((entry): entry is QuestionItem & { subagent?: string } =>
     entry.kind === "question" && entry.state === "waiting");
   const plans = () => store.subagentItems(id()).filter((entry): entry is PlanReviewItem & { subagent?: string } =>
@@ -158,7 +181,7 @@ export function SubagentCard(props: { item: () => SubagentItem; store: Store; re
         {(entry) => <CompactApproval item={entry} store={store} />}
       </If>
       <If when={inRightPane() && pending().length > 0 && !store.approvalReadOnly()} else={
-        <If when={pending()[0]}>
+        <If when={featured()}>
           {(first) => (
             <CompactApproval
               item={first}

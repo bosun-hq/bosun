@@ -3,6 +3,7 @@ import { animateTo, MOTION } from "./motion";
 
 /** Keep the visible rail independent from the 44pt hit areas on touch screens. */
 export const segmentRail = "flex-row items-center gap-0.5 rounded-[8px] bg-fill-weak p-0.5";
+export const mobileSegmentRail = "flex-row items-center gap-0.5 rounded-[10px] bg-fill-weak p-0.5";
 export const segmentThumb = (selected: boolean) =>
   selected ? "rounded-[6px] bg-surface-strong" : "rounded-[6px]";
 export const segmentLabel = (selected: boolean) =>
@@ -12,7 +13,7 @@ export const segmentShadow = (selected: boolean) =>
 
 /** One raised thumb behind all the buttons. Measure the hit areas in their parent's
  * coordinates, leaving the visible rail independent of any extra touch padding. */
-export function segmentGlide(insetY = 0) {
+export function segmentGlide(insetY = 0, mobile = false) {
   const x = createAnimatedValue(0);
   const stretch = createAnimatedValue(1);
   const press = createAnimatedValue(1);
@@ -21,10 +22,11 @@ export function segmentGlide(insetY = 0) {
   let baseWidth = 0;
   let owner: (() => boolean) | undefined;
 
-  function item(selected: () => boolean) {
+  function item(selected: () => boolean, disabled: () => boolean = () => false) {
     let bounds: Bounds | undefined;
     const hide = () => {
       if (owner !== selected) return;
+      press.set(1);
       owner = undefined;
       visible.set(false);
     };
@@ -33,6 +35,7 @@ export function segmentGlide(insetY = 0) {
       if (!bounds || !bounds.size.width) return;
       const target = bounds;
       const { size, origin } = target;
+      if (owner !== selected) press.set(1);
       owner = selected;
       const settle = () => {
         baseWidth = size.width;
@@ -50,16 +53,18 @@ export function segmentGlide(insetY = 0) {
       });
     }
     effect(() => place(false));
+    effect(() => { if (disabled() && owner === selected) press.set(1); });
     cleanup(hide);
     return {
       onLayout: (e: { bounds: Bounds }) => { bounds = e.bounds; place(true); },
-      onPressDown: () => { void animateTo(press, 0.97, MOTION.instant); },
-      onPressUp: () => { void animateTo(press, 1, MOTION.instant); },
+      onPressDown: () => { if (owner === selected && !disabled()) void animateTo(press, 0.97, MOTION.instant); },
+      onPressUp: () => { if (owner === selected) void animateTo(press, 1, MOTION.instant); },
     };
   }
   return {
     item,
-    thumbClass: "absolute left-0 rounded-[6px] bg-surface-strong",
+    railClass: mobile ? mobileSegmentRail : segmentRail,
+    thumbClass: mobile ? "absolute left-0 rounded-[8px] bg-surface-strong" : "absolute left-0 rounded-[6px] bg-surface-strong",
     style: (): ViewStyle => ({
       ...segmentShadow(true), ...frame(), pointerEvents: "none", opacity: visible() ? 1 : 0,
       transform: [{ translateX: x }, { scaleX: stretch }, { scale: press }],

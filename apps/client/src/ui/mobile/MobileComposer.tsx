@@ -116,7 +116,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   const { store: s, nav } = props.env;
   const draft = s.draft;
   let input: InputRef | undefined;
-  registerQuestionFocus(s, () => input?.focus());
+  registerQuestionFocus(s, () => input?.focus(), () => nav.covers(props.thread));
   let barRef: ViewRef | undefined;
   const barWidth = signal(0);
   const settings = () => s.preferences.state().value;

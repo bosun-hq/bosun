@@ -105,6 +105,7 @@ test("the machine page shows the runtimes as the machine reports them", async ()
   expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
   await app.press("label:查看用量");
   await app.waitFor("id:usage-view");
+  await app.waitFor("id:usage-screen >> id:usage-tab:2");
   await app.press("id:mobile-back");
   await app.waitFor("id:runtime-detail:dsh");
   // Policy, auto-accept and removal have no client operation: none of the board's three groups is drawn.

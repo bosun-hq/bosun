@@ -57,8 +57,26 @@ test("the local recovery controller retries a locked key without offering reset"
   await app.waitFor("text:reads 2 resets 0");
 });
 
-test("the first device reveals recovery once, gates the desktop, and offers local pairing", async () => {
-  const app = await fixture("first");
+for (const mode of ["first", "otp"]) {
+  test("a new account without a local owner opens the workspace with no recovery challenge: " + mode, async () => {
+    const app = await fixture(mode);
+    if (mode === "otp") {
+      await app.waitFor("id:enrollment-email");
+      await app.type("id:enrollment-email", "first@example.test");
+      await app.press("id:enrollment-submit-sign-in");
+      await app.waitFor("id:enrollment-otp");
+      await app.type("id:enrollment-otp", "123456");
+    } else await app.press("id:enrollment-sign-in");
+    await app.waitFor("id:timeline");
+    for (const id of ["recovery-code", "recovery-group-3", "enrollment-confirm-secret", "enrollment-replace-data"]) {
+      expect(app.shows("id:" + id)).toBe(false);
+    }
+    app.dispose();
+  });
+}
+
+test("replacing the local owner reveals recovery once and gates the desktop", async () => {
+  const app = await fixture("first-replace");
   await app.press("id:enrollment-sign-in");
   await app.waitFor("id:recovery-code");
   expect(app.shows("id:timeline")).toBe(false);
@@ -66,6 +84,7 @@ test("the first device reveals recovery once, gates the desktop, and offers loca
   expect(app.shows("id:recovery-code")).toBe(true);
   await app.press("id:recovery-saved-checkbox");
   await app.press("id:enrollment-saved");
+  await app.waitFor("id:enrollment-replace-data");
   await app.waitFor("id:recovery-group-3");
   expect(app.shows("id:recovery-code")).toBe(false);
 
@@ -88,7 +107,7 @@ test("the first device reveals recovery once, gates the desktop, and offers loca
 });
 
 test("email sign-in keeps recovery and the desktop gated until the relay accepts the OTP", async () => {
-  const app = await fixture("otp");
+  const app = await fixture("otp-replace");
   await app.waitFor("id:enrollment-email");
   await app.type("id:enrollment-email", "first@example.test");
   await app.press("id:enrollment-submit-sign-in");
@@ -413,7 +432,7 @@ test("sign-in opens over the workspace, dismisses, and reopens without enrolling
 });
 
 test("copy does not check saved and returning to recovery preserves the same groups", async () => {
-  const app = await fixture("first");
+  const app = await fixture("first-replace");
   await app.press("id:enrollment-sign-in");
   await app.waitFor("id:recovery-code");
   await app.press("id:recovery-copy");
@@ -442,7 +461,7 @@ test("copy does not check saved and returning to recovery preserves the same gro
 });
 
 test("recovery groups survive input methods: full-width typing, a composition, and the whole code pasted", async () => {
-  const app = await fixture("first");
+  const app = await fixture("first-replace");
   await app.press("id:enrollment-sign-in");
   await app.waitFor("id:recovery-code");
   await app.press("id:recovery-saved-checkbox");
@@ -467,7 +486,7 @@ test("recovery groups survive input methods: full-width typing, a composition, a
 });
 
 test("six-digit paste auto-submits and resend is gated by the cooldown", async () => {
-  const app = await fixture("otp");
+  const app = await fixture("otp-replace");
   await app.waitFor("id:enrollment-email");
   await app.type("id:enrollment-email", "first@example.test");
   await app.press("id:enrollment-submit-sign-in");
@@ -481,7 +500,7 @@ test("six-digit paste auto-submits and resend is gated by the cooldown", async (
   await app.waitFor("id:recovery-code");
 });
 
-test("first-device sign-in automatically attaches this Mac silently without onboarding-ready modal", async () => {
+test("replacing a local account automatically attaches this Mac silently without onboarding-ready modal", async () => {
   const app = await fixture("ready-success");
   await app.press("id:enrollment-sign-in");
   await app.waitFor("id:recovery-code");
@@ -588,7 +607,7 @@ test("the code step asks before it is closed, and the address survives going bac
 });
 
 test("the recovery steps ask before they are closed, and the confirm groups survive 返回查看", async () => {
-  const app = await fixture("first");
+  const app = await fixture("first-replace");
   await app.press("id:enrollment-sign-in");
   await app.waitFor("id:recovery-code");
   await app.keyboard.press("escape");

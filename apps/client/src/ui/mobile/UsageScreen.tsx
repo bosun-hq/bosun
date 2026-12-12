@@ -2,7 +2,7 @@
 import { computed, effect, Scroll, signal, Text, token, View } from "nsh";
 import { asGroup } from "../a11y";
 import { Icon } from "../kit";
-import { installedRuntimes } from "../../models";
+import { usageBarRuntimes } from "../../data/usage-history";
 import { USAGE_RANGES, type Metric, type UsageRange } from "../../data/usageModel";
 import type { UsageTab } from "../../limitStore";
 import { ChoiceSheet } from "./ChoiceSheet";
@@ -34,16 +34,16 @@ function FilterButton(props: { id: Filter; label: string; onPress: () => void })
   );
 }
 
-export function UsageScreen(props: { env: MobileEnv }) {
+export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   const { store } = props.env;
   const limits = store.limits;
   limits.usageTab.set("limits");
   const choosing = signal<Filter | null>(null);
   const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
-  const providers = computed(() => {
-    const hosts = store.machines().filter(m => !limits.usageMachine() || m.id === limits.usageMachine());
-    return [{ id: null, label: "所有提供方" }, ...[...new Set(hosts.flatMap(installedRuntimes))].map(label => ({ id: label, label }))];
-  });
+  const providers = computed(() => [
+    { id: null, label: "所有提供方" },
+    ...usageBarRuntimes(store.machines(), limits.usageMachine(), limits.usageTab()),
+  ]);
   const options = { machine: machines, runtime: providers, range: () => USAGE_RANGES };
   const values = { machine: limits.usageMachine, runtime: limits.usageRuntime, range: limits.usageRange };
   const label = (id: Filter) => options[id]().find(row => row.id === values[id]())?.label ?? options[id]()[0]!.label;
@@ -63,7 +63,7 @@ export function UsageScreen(props: { env: MobileEnv }) {
   return (
     <View testID="usage-screen" class="min-h-0 flex-1 bg-surface">
       <View class="h-[52px] flex-row items-center gap-1 pl-4 pr-2">
-        <Text role="header" class="shrink-0 text-[21px] font-semibold text-title">用量</Text>
+        <If when={!props.withHeader}><Text role="header" class="shrink-0 text-[21px] font-semibold text-title">用量</Text></If>
         <Scroll horizontal scrollbar={false} class="min-w-0 flex-1" contentClass="grow flex-row items-center justify-end gap-1.5">
           <FilterButton id="machine" label={label("machine")} onPress={() => choosing.set("machine")} />
           <FilterButton id="runtime" label={label("runtime")} onPress={() => choosing.set("runtime")} />

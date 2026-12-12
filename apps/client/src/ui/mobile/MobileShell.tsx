@@ -22,7 +22,7 @@ import { MobileProfileSheet } from "./ProfileSheet";
 import { MobileForkSheet } from "../ForkSheet";
 import type { MobileEnv } from "./env";
 import { MobileTabBar, type TabSpec } from "./kit";
-import { createMobileNav, type MobileTab } from "./nav";
+import { createMobileNav, type MobileTab, restoreThreadOnPop } from "./nav";
 import { routeScreen, sheetScreen, tabScreens } from "./screens";
 
 const tabs: readonly (TabSpec & { id: MobileTab })[] = [
@@ -52,6 +52,7 @@ export function MobileShell(props: {
   if (picker) cleanup(picker.observe());
   effect(() => { if (picker) store.registeredProjects.set(picker.projects()); });
   const nav = createMobileNav();
+  restoreThreadOnPop(nav, store);
   effect(() => {
     const link = notifier?.openedRoute();
     if (!link) return;

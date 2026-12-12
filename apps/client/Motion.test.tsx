@@ -2,11 +2,17 @@ import { expect, open, test } from "nsh/test";
 
 for (const reducedMotion of [false, true]) {
   test(`native motion respects reduced motion = ${reducedMotion}`, async () => {
-    const app = await open("./testing/MotionApp.tsx", { platform: "macos", clock: {}, reducedMotion });
+    const app = await open("./testing/MotionApp.tsx", { platform: "macos", reducedMotion });
     await app.press("id:go");
     await app.waitFor(reducedMotion ? "text:immediate" : "text:interrupted");
     await app.wait(220);
     expect(app.shows("text:finished")).toBe(true);
+    const sample = Number(app.texts().find(t => t.startsWith("frame:"))?.slice(6));
+    if (reducedMotion) expect(sample).toBe(1);
+    else {
+      expect(sample).toBeGreaterThan(0);
+      expect(sample).toBeLessThan(1);
+    }
     app.dispose();
   });
 }

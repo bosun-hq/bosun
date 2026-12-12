@@ -1,7 +1,7 @@
 // For WorkingIndicator.test.tsx: the app shell on a fake source whose send waits for a probe button,
 // the way a relay round trip does, plus probes that deliver the accepted record, the run and the first
 // token. No native `bosun/*` module, so it runs headless.
-import { mount, platform, signal, Text, View } from "nsh";
+import { host, keymap, mount, platform, signal, Text, View } from "nsh";
 import { FakeDataSource } from "./fixtures/fake";
 import { FakeProjectSource } from "./fixtures/projects";
 import type { DataEvent, PendingAttachment, ReferenceLink, ReplyTarget } from "../src/data/types";
@@ -40,6 +40,10 @@ class Source extends FakeDataSource {
     prepared?.(item);
     return new Promise<void>(resolve => { this.confirmQueue = resolve; });
   }
+  override async editQueued(thread: string, id: string, text: string) {
+    if (host.params.queueMotion) throw new Error("refused");
+    return super.editQueued(thread, id, text);
+  }
   async readAttachment(thread: string, message: string, id: string) {
     if (thread !== "t-sync" || message !== item) throw new Error("Unknown queued attachment");
     if (id === "queue-note") return { name: files[0]!.name, mime: "text/plain", bytes: new TextEncoder().encode("Verified queue text") };
@@ -58,6 +62,16 @@ function Probes() {
   // A thread with nothing waiting on the person (the default one has approvals pending).
   void store.load().then(() => store.select("t-sync"));
   let seq = 5000;
+  if (host.params.queueMotion) {
+    const change = (show: boolean) => {
+      const threadId = store.selectedId()!;
+      if (!store.working()) source.notify({ type: "turn", threadId, run: "run_app_queue", seq: ++seq });
+      source.notify({ type: "queue", threadId, seq: ++seq, queued: [
+        ...(show ? [{ id: item, text: "队列原文" }] : []), { id: "second", text: "另一条" },
+      ] });
+    };
+    keymap.bind({ f6: () => change(true), f7: () => change(false) }, { when: "always" });
+  }
   const emit = async (build: (thread: string) => DataEvent["type"] extends never ? never : object) => {
     const thread = store.selectedId()!;
     const [latest] = await source.timeline(thread, 1);

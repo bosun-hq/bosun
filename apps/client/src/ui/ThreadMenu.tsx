@@ -8,7 +8,7 @@
 // The delete confirmation is NOT a child of the menu: a sidebar row hides its "…" when the pointer or focus leaves it,
 // and a dialog that belonged to it would vanish with it. `ThreadDeleteDialog` is mounted once by the app shell and
 // opened through `store.requestThreadDelete`.
-import { type Signal, signal, Text, token, View } from "nsh";
+import { computed, type Signal, signal, Text, token, View } from "nsh";
 import { Input, Popover } from "nsh/base";
 import { ticketEdit } from "../data/sidebar-tasks";
 import {
@@ -18,12 +18,16 @@ import {
 import type { Store } from "../store";
 import { Button } from "./kit";
 import { compositionTracker } from "./ime";
+import { glidingHighlight } from "./glidingHighlight";
+import { popupMotion } from "./motion";
 import { Bullets, DangerButton, Glyph, Modal } from "./settings/AccountPage";
 
-export function Entry(props: { id: string; label: string; danger?: boolean; disabled?: boolean; onPress: () => void }) {
-  return <View testID={props.id} role="button" accessibilityLabel={props.label} disabled={props.disabled}
+export function Entry(props: { id: string; label: string; danger?: boolean; disabled?: boolean; onPress: () => void; highlight?: ReturnType<typeof glidingHighlight> }) {
+  const hover = props.highlight?.item(!!props.danger, () => !!props.disabled);
+  return <View {...hover} testID={props.id} role="button" accessibilityLabel={props.label} disabled={props.disabled}
     onPress={() => { if (!props.disabled) props.onPress(); }}
-    class="h-8 justify-center rounded-lg px-2.5 hover:bg-fill-weak active:bg-fill-weak" classList={{ "opacity-40": !!props.disabled }}>
+    class="h-8 justify-center rounded-lg px-2.5" classList={{ "opacity-40": !!props.disabled,
+      "hover:bg-fill-weak": !hover, "active:bg-fill-weak": !props.danger, "active:bg-danger-bg": !!props.danger }}>
     <Text class="text-sm" classList={{ "text-title": !props.danger, "text-danger": !!props.danger }}>{props.label}</Text>
   </View>;
 }
@@ -181,17 +185,26 @@ export function ThreadMenu(props: {
     const archiving = busy() && (pressed() === "archive" || pressed() === "unarchive");
     return archiving || target !== undefined ? threadMenuProgress(target === false ? "unarchive" : entry.id) : entry.label;
   };
+  const motion = computed(() => popupMotion("bottom", "end"));
+  const Rows = () => {
+    const highlight = glidingHighlight();
+    return <View class="relative gap-0.5" onMouseLeave={highlight.hide}>
+      <View testID="thread-menu-highlight" class={highlight.class()} style={highlight.style()} />
+      <Each of={entries()} key={(entry) => entry.id}>{(entry) =>
+        <Entry highlight={highlight} id={`${props.idPrefix}-${entry().id}:${props.id}`} danger={!!entry().danger}
+          disabled={!!entry().disabled || (!entry().danger && (busy() || waiting()))}
+          label={label(entry())} onPress={() => void run(entry())} />}</Each>
+    </View>;
+  };
   return <If when={entries().length > 0}>
     <Popover open={menu()} onOpenChange={({ open }) => menu.set(open)} placement="bottom" align="end"
+      popupStyle={motion().style} popupStartingStyle={motion().start} popupEndingStyle={motion().end}
       trigger={<View testID={`${props.idPrefix}:${props.id}`} role="button" accessibilityLabel={`${props.name} 的更多操作`} focusable
         onFocus={() => props.onFocusChange?.(true)} onBlur={() => props.onFocusChange?.(false)}
         class={`shrink-0 items-center justify-center hover:bg-fill-weak active:bg-fill ${props.variant === "row" ? "h-6 w-6 rounded-md" : "h-7 w-7 rounded-lg"}`}
         classList={{ "bg-fill": menu() }}><Glyph name="more" size={props.variant === "row" ? 16 : 18} tint="subtitle" /></View>}
       popupClass="w-[220px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md">
-      <Each of={entries()} key={(entry) => entry.id}>{(entry) =>
-        <Entry id={`${props.idPrefix}-${entry().id}:${props.id}`} danger={!!entry().danger}
-          disabled={!!entry().disabled || (!entry().danger && (busy() || waiting()))}
-          label={label(entry())} onPress={() => void run(entry())} />}</Each>
+      <Rows />
       <If when={failure()}>{message => <Text testID={`${props.idPrefix}-error:${props.id}`} class="px-2.5 pb-1.5 pt-1 text-xs text-danger">{message()}</Text>}</If>
     </Popover>
   </If>;

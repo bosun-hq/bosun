@@ -282,7 +282,21 @@ export function offlineNote(machines: readonly Pick<Machine, "name" | "online" |
 
 /** The status bar sits under the main panel, excluding the sidebar. */
 export const statusDensity = (width: number) => width >= 960 ? "full" : width >= 720 ? "medium" : "numbers";
-export const statusSlots = (width: number) => ({ full: 3, medium: 2, numbers: 1 })[statusDensity(width)];
+/** The breakpoints are upper bounds. Reserve the measured system controls,
+ * both 10pt outer and 4pt quota insets and the two gaps around the spacer.
+ * Each separator needs two 8pt gaps plus its hairline. */
+export function statusSlots(width: number, sizes?: { system: number; readings: number[]; more: number }) {
+  const cap = ({ full: 3, medium: 2, numbers: 1 })[statusDensity(width)];
+  if (!sizes) return cap;
+  const available = width - sizes.system - 2 * (10 + 4 + 6);
+  let taken = 0;
+  for (let i = 0; i < Math.min(cap, sizes.readings.length); i++) {
+    taken += sizes.readings[i]! + (i ? 17 : 0);
+    const extra = i + 1 < sizes.readings.length ? 8 + sizes.more : 0;
+    if (taken + extra > available) return i;
+  }
+  return Math.min(cap, sizes.readings.length);
+}
 
 const clampShare = (share: number) => Math.min(1, Math.max(0, share));
 
@@ -325,7 +339,7 @@ function accountReading(account: StatusAccount, now: number): StatusReading {
     windows.reduce<StatusWindow | undefined>((a, b) => !a || (b.used ?? -1) > (a.used ?? -1) ? b : a, undefined);
   const remaining = window?.used == null ? null : clampShare(1 - window.used);
   const reset = limited ? limitedResetAt(limited) : window?.resetAt;
-  const period = stale ? "上次" : reset != null ? resetIn(reset, now) :
+  const period = stale ? "上次" : limited || reset != null ? resetIn(reset ?? null, now) :
     window?.window === "weekly" || window?.lengthMin === 10080 ? "周" : window?.lengthMin === 300 ? "5h" : "";
   return { runtime, at, stale, limited: !!limited, remaining, value: percent(remaining), period };
 }

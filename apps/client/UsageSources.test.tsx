@@ -3,6 +3,13 @@ import { expect, open, test } from "nsh/test";
 const launch = (params: Record<string, string> = {}) =>
   open("./testing/UsageSourcesTestApp.tsx", { platform: "macos", width: 1260, height: 940, host: { params } });
 
+test("relay used and limit preserve dollar precision alongside its balance", async () => {
+  const app = await launch({ money: "1" });
+  await app.waitFor("id:usage-source-add");
+  expect(app.texts().join(" ")).toContain("余额 $42.80 · 已用 $17.20 · 上限 $20.00");
+  app.dispose();
+});
+
 test("the usage page persists chart style independently of conversation reset and links to usage", async () => {
   const app = await launch();
   await app.waitFor("id:usage-source-add");

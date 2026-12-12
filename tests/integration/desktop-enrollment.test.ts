@@ -385,6 +385,7 @@ test("offline cold start refuses cached history while confirmed account replacem
     const nextEmail = "replacement-offline-cold@example.test";
     const attempt = await phone.signIn(nextEmail);
     if (attempt.kind !== "first") throw new Error("Expected a new account");
+    expect(attempt.completeAutomatically).toBeUndefined();
     const draft = await attempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();
@@ -522,6 +523,7 @@ test("confirming account replacement invalidates an active offline cached cold-s
     await activeAdapter.sendSignInCode!(nextEmail, signal());
     const replacementAttempt = await activeAdapter.signIn(signal(), { email: nextEmail, otp: f.auth.sent.get(nextEmail)! });
     if (replacementAttempt.kind !== "first") throw new Error("Expected a new account");
+    expect(replacementAttempt.completeAutomatically).toBeUndefined();
     const draft = await replacementAttempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();
@@ -563,6 +565,25 @@ function compareOnFirst(account: VerifiedEnrollment) {
     finally { stop(); }
   };
 }
+
+test("a first owner completes enrollment directly and can resume without a recovery challenge", async () => {
+  const f = fixture();
+  try {
+    const machine = f.desktop();
+    const attempt = await machine.signIn();
+    if (attempt.kind !== "first" || !attempt.completeAutomatically) throw new Error("Expected automatic enrollment");
+    const account = await attempt.completeAutomatically(signal());
+    attempt.close();
+    await until(() => machine.mounted[0]?.status === "ready");
+    expect(await account.readRelayHealth!(signal())).toBe("ready");
+    const { accountLabel, deviceLabel } = account;
+    account.close();
+    const resumed = await machine.adapter().resume(signal());
+    expect(resumed?.accountLabel).toBe(accountLabel);
+    expect(resumed?.deviceLabel).toBe(deviceLabel);
+    resumed?.close();
+  } finally { await f.close(); }
+});
 
 test("a desktop without the lost keys resets via email and mounts its newly signed account", async () => {
   const f = fixture(true, undefined, { untouched: true });
@@ -972,8 +993,9 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
     await verified.details!.signOut();
     const switchSignIn = await device.signIn("local-upgrade-other@example.test");
     if (switchSignIn.kind !== "first") throw new Error("expected a second account enrollment");
-    const nextSetup = await switchSignIn.prepare(signal());
-    const nextAccount = account = await nextSetup.confirm(nextSetup.revealRecoveryCode()[nextSetup.challengeGroup - 1]!, signal());
+    // Signing out cleared the client owner. A daemon attachment alone is not an owner.
+    if (!switchSignIn.completeAutomatically) throw new Error("Expected automatic enrollment after sign out");
+    const nextAccount = account = await switchSignIn.completeAutomatically(signal());
     switchSignIn.close();
     expect(nextAccount.accountLabel).not.toBe(verified.accountLabel);
     const stopsBeforeSwitch = stoppedAccounts.length;
@@ -1565,6 +1587,7 @@ test("a confirmed account replacement cannot open either account with an incompl
     first.account.close();
     const attempt = await first.device.signIn("replacement-restart@example.test");
     if (attempt.kind !== "first") throw new Error("Expected a new account");
+    expect(attempt.completeAutomatically).toBeUndefined();
     const draft = await attempt.prepare(signal());
     expect(draft.replacesLocalData).toBe(true);
     const groups = draft.revealRecoveryCode();

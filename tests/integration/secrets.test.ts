@@ -241,7 +241,7 @@ test("Claude cancels native secret prompts and gives the agent the Bosun tool na
       responses.resolve([denied, cancelled]);
       query.emit(sdk.result());
     });
-    await f.bosund({ openAdapter: runtimeAdapterFactory({ claude: { query: fn } }) });
+    await f.bosund({ openAdapter: runtimeAdapterFactory({ discover: async () => [], claude: { query: fn } }) });
     const thread = await f.createThread("claude");
     expect(await f.client.call({ op: "send", thread, text: "Prompt fixture", delivery: "new" }))
       .toMatchObject({ outcome: "accepted" });

@@ -2177,16 +2177,17 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       case "queue": {
         // An entry that was not queued before replaces the echo of the message that queued it.
         const before = new Set((ledger.metadata(e.threadId, "queued") ?? []).map(entry => entry.id));
-        for (const entry of e.queued) {
-          if (before.has(entry.id)) continue;
-          // A send the machine held back (older messages wait ahead of it) is queued too: the list owns it now.
-          const found = echoes().find(echo => echo.thread === e.threadId && echo.status !== "failed" &&
-            (echo.item ? echo.item === entry.id : echo.md === entry.text));
-          if (found) dropEcho(found.id);
-        }
-        if (ledger.updateMetadata(e.threadId, "queued", e.queued, e.seq) && e.threadId === selectedId()) {
-          queued.set(e.queued);
-        }
+        batch(() => {
+          if (!ledger.updateMetadata(e.threadId, "queued", e.queued, e.seq)) return;
+          for (const entry of e.queued) {
+            if (before.has(entry.id)) continue;
+            // A send the machine held back (older messages wait ahead of it) is queued too: the list owns it now.
+            const found = echoes().find(echo => echo.thread === e.threadId && echo.status !== "failed" &&
+              (echo.item ? echo.item === entry.id : echo.md === entry.text));
+            if (found) dropEcho(found.id);
+          }
+          if (e.threadId === selectedId()) queued.set(e.queued);
+        });
         break;
       }
       case "details":

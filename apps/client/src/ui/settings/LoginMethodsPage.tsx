@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, Text, token, View, type JSX, type Signal } from "nsh";
+import { cleanup, effect, Scroll, signal, Text, token, View, type JSX, type Signal } from "nsh";
 import { Input, OtpInput, Popover } from "nsh/base";
 import {
   back, classifyLoginMethodsError, confirmBlocked, confirmed, confirmFailed, confirming, editAddress, editCode, emailChangeDirty, emailChangeStart,
@@ -46,10 +46,14 @@ function Danger(props: { id: string; label: string; text?: string; busy?: boolea
   </If>;
 }
 
-/** Dialog/sheet footer actions: right-aligned row on desktop; full-width vertical stack (primary/danger on top) on mobile per design-system/button.md. */
+/** Each step changes its fields and controls together. Only its fields scroll. */
+function Fields(props: { children: JSX.Element }) {
+  return <Scroll class="min-h-0 shrink" contentClass={onSheet() ? "gap-3 pb-1" : "gap-3.5"}>{props.children}</Scroll>;
+}
+
 function Actions(props: { desktop: JSX.Element; mobile: JSX.Element }) {
-  return <If when={onSheet()} else={<View class="mt-1.5 flex-row items-center justify-end gap-2">{props.desktop}</View>}>
-    <View class="mt-2 gap-2">{props.mobile}</View>
+  return <If when={onSheet()} else={<View class="mt-1.5 shrink-0 flex-row flex-wrap items-center justify-end gap-2">{props.desktop}</View>}>
+    <View class="mt-2 shrink-0 gap-2">{props.mobile}</View>
   </If>;
 }
 
@@ -73,10 +77,10 @@ function Dlg(props: {
   id: string; title: string; close: () => void; children: JSX.Element | ((request: () => void) => JSX.Element);
   height?: number; dismissable?: boolean; dirty?: () => boolean; discardTitle?: string;
 }) {
-  return <If when={onSheet()} else={<Modal id={props.id} title={props.title} close={props.close} height={props.height} dismissable={props.dismissable}
+  return <If when={onSheet()} else={<Modal stepLayout id={props.id} title={props.title} close={props.close} height={props.height} dismissable={props.dismissable}
     dirty={props.dirty} discardTitle={props.discardTitle}>{props.children}</Modal>}>
-    <SheetFrame open title={props.title} onClose={props.close} testID={props.id} discardTitle={props.discardTitle}
-      dirty={() => props.dismissable === false || (props.dirty?.() ?? false)}>{props.children}</SheetFrame>
+    <SheetFrame stepLayout open title={props.title} onClose={props.close} testID={props.id} discardTitle={props.discardTitle}
+      busy={() => props.dismissable === false} dirty={() => props.dirty?.() ?? false}>{props.children}</SheetFrame>
   </If>;
 }
 
@@ -158,16 +162,18 @@ function ChangeEmailAddressStep(props: {
   onCancel: () => void;
 }) {
   return <>
-    <Text class="text-sm leading-[22px] text-subtitle">验证码会发到新邮箱。验证通过前，旧邮箱仍然可以登录。</Text>
-    <View style={{ gap: 6 }}>
-      <FieldLabel>新邮箱</FieldLabel>
-      <Input testID="login-email-input" accessibilityLabel="新邮箱" autoFocus value={props.address().address} disabled={props.address().busy}
-        onChange={({ value }) => props.onEdit(value)} onSubmit={props.onSend}
-        placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
-        focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
-        class={fieldClass()} />
-    </View>
-    <If when={props.address().error}>{text => <ErrorLine id="login-email-error" text={text()} />}</If>
+    <Fields>
+      <Text class="text-sm leading-[22px] text-subtitle">验证码会发到新邮箱。验证通过前，旧邮箱仍然可以登录。</Text>
+      <View style={{ gap: 6 }}>
+        <FieldLabel>新邮箱</FieldLabel>
+        <Input testID="login-email-input" accessibilityLabel="新邮箱" autoFocus value={props.address().address} disabled={props.address().busy}
+          onChange={({ value }) => props.onEdit(value)} onSubmit={props.onSend}
+          placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
+          focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
+          class={fieldClass()} />
+      </View>
+      <If when={props.address().error}>{text => <ErrorLine id="login-email-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-email-cancel" label="取消" variant="tertiary" onPress={props.onCancel} disabled={props.address().busy} />
@@ -190,11 +196,13 @@ function ChangeEmailCodeStep(props: {
   onConfirm: () => void;
 }) {
   return <>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${props.code().address}。`}</Text>
-    <CodeBoxes id="login-email-otp" measure="row:login-email-otp" ref={props.onOtpRef} value={props.code().code} disabled={props.code().busy}
-      onChange={props.onEdit} />
-    <ResendCodeRow resendId="login-email-resend" waitId="login-email-wait" code={props.code} now={props.now} onResend={props.onResend} />
-    <If when={props.code().error}>{text => <ErrorLine id="login-email-error" text={text()} />}</If>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${props.code().address}。`}</Text>
+      <CodeBoxes id="login-email-otp" measure="row:login-email-otp" ref={props.onOtpRef} value={props.code().code} disabled={props.code().busy}
+        onChange={props.onEdit} />
+      <ResendCodeRow resendId="login-email-resend" waitId="login-email-wait" code={props.code} now={props.now} onResend={props.onResend} />
+      <If when={props.code().error}>{text => <ErrorLine id="login-email-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-email-back" label="上一步" variant="tertiary" disabled={props.code().busy} onPress={props.onBack} />
@@ -219,18 +227,20 @@ function VerifyAddressStep(props: {
   onCancel: () => void;
 }) {
   return <>
-    <Text class="text-sm leading-[22px] text-subtitle">{props.known ? `验证码会发到 ${maskEmail(props.known)}。` : "验证码会发到你当前的登录邮箱。"}</Text>
-    <If when={!props.known}>
-      <View style={{ gap: 6 }}>
-        <FieldLabel>登录邮箱</FieldLabel>
-        <Input testID="login-verify-email" accessibilityLabel="登录邮箱" autoFocus value={props.address().address} disabled={props.address().busy}
-          onChange={({ value }) => props.onEdit(value)} onSubmit={props.onSend}
-          placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
-          focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
-          class={fieldClass()} />
-      </View>
-    </If>
-    <If when={props.address().error}>{text => <ErrorLine id="login-verify-error" text={text()} />}</If>
+    <Fields>
+      <Text class="text-sm leading-[22px] text-subtitle">{props.known ? `验证码会发到 ${maskEmail(props.known)}。` : "验证码会发到你当前的登录邮箱。"}</Text>
+      <If when={!props.known}>
+        <View style={{ gap: 6 }}>
+          <FieldLabel>登录邮箱</FieldLabel>
+          <Input testID="login-verify-email" accessibilityLabel="登录邮箱" autoFocus value={props.address().address} disabled={props.address().busy}
+            onChange={({ value }) => props.onEdit(value)} onSubmit={props.onSend}
+            placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
+            focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
+            class={fieldClass()} />
+        </View>
+      </If>
+      <If when={props.address().error}>{text => <ErrorLine id="login-verify-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <If when={props.hasPasskey}>
@@ -259,11 +269,13 @@ function VerifyCodeStep(props: {
   onConfirm: () => void;
 }) {
   return <>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.code().address)}。`}</Text>
-    <CodeBoxes id="login-verify-otp" ref={props.onOtpRef} value={props.code().code} disabled={props.code().busy}
-      onChange={props.onEdit} />
-    <ResendCodeRow resendId="login-verify-resend" waitId="login-verify-wait" code={props.code} now={props.now} onResend={props.onResend} />
-    <If when={props.code().error}>{text => <ErrorLine id="login-verify-error" text={text()} />}</If>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.code().address)}。`}</Text>
+      <CodeBoxes id="login-verify-otp" ref={props.onOtpRef} value={props.code().code} disabled={props.code().busy}
+        onChange={props.onEdit} />
+      <ResendCodeRow resendId="login-verify-resend" waitId="login-verify-wait" code={props.code} now={props.now} onResend={props.onResend} />
+      <If when={props.code().error}>{text => <ErrorLine id="login-verify-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-verify-back" label="上一步" variant="tertiary" disabled={props.code().busy} onPress={props.onBack} />
@@ -462,19 +474,21 @@ function DeletePasskeyDialog(props: {
       busy.set(false);
     }
   };
-  return <Dlg id="login-delete-dialog" title={`删除通行密钥「${props.name}」?`} close={props.close} height={238} dismissable={!busy()}>
-    <Bullets lines={["之后不能再用它登录 Bosun", "密码管理器里的那条记录需要你自己删除", "已经登录的设备不受影响"]} />
-    <If when={error()}>{text => <ErrorLine id="login-delete-error" text={text()} />}</If>
+  return <Dlg id="login-delete-dialog" title={`删除通行密钥「${props.name}」?`} close={props.close} height={238} dismissable={!busy()}>{request => <>
+    <Fields>
+      <Bullets lines={["之后不能再用它登录 Bosun", "密码管理器里的那条记录需要你自己删除", "已经登录的设备不受影响"]} />
+      <If when={error()}>{text => <ErrorLine id="login-delete-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
-        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} />
+        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
         <Danger id="login-delete-confirm" label="删除" text={busy() ? "正在删除…" : "删除"} busy={busy()} onPress={() => void confirm()} />
       </>}
       mobile={<>
         <Danger id="login-delete-confirm" label="删除" text={busy() ? "正在删除…" : "删除"} busy={busy()} onPress={() => void confirm()} />
-        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} />
+        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
       </>} />
-  </Dlg>;
+  </>}</Dlg>;
 }
 
 function BlockedDialog(props: { what: "passkey" | "github"; name: string; canAddPasskey: boolean; close: () => void }) {
@@ -483,12 +497,14 @@ function BlockedDialog(props: { what: "passkey" | "github"; name: string; canAdd
     : props.canAddPasskey
       ? `「${props.name}」是你唯一的登录方式。请先添加另一个通行密钥，或者关联 GitHub，再删除它。`
       : `「${props.name}」是你唯一的登录方式。请先在另一台设备上添加通行密钥，或者关联 GitHub，再删除它。`;
-  return <Dlg id="login-blocked-dialog" title={props.what === "github" ? "无法取消关联" : "无法删除"} close={props.close} height={176}>
-    <Text testID="login-blocked-body" class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{body()}</Text>
+  return <Dlg id="login-blocked-dialog" title={props.what === "github" ? "无法取消关联" : "无法删除"} close={props.close} height={176}>{request => <>
+    <Fields>
+      <Text testID="login-blocked-body" class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{body()}</Text>
+    </Fields>
     <Actions
-      desktop={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={props.close} />}
-      mobile={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={props.close} />} />
-  </Dlg>;
+      desktop={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={request} />}
+      mobile={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={request} />} />
+  </>}</Dlg>;
 }
 
 function RegenerateShowStep(props: {
@@ -502,7 +518,7 @@ function RegenerateShowStep(props: {
   onLeave: () => void;
 }) {
   return <>
-    <RecoveryCodePanel hideTitle groups={props.issued()?.groups ?? []} saved={props.saved} confirm={props.onFinish} busy={props.phase() === "saving"}
+    <RecoveryCodePanel scrollFields hideTitle groups={props.issued()?.groups ?? []} saved={props.saved} confirm={props.onFinish} busy={props.phase() === "saving"}
       confirmDisabled={!!props.issued()?.requiresReentry && !props.reentered().trim()}
       extra={<If when={props.issued()?.requiresReentry}>
         <SecretField tall={onSheet()} id="login-recovery-reenter" label="再输入一遍新恢复码" value={props.reentered()} set={props.reentered.set}
@@ -526,10 +542,12 @@ function RegenerateVerifyStep(props: {
   onGenerate: () => void;
 }) {
   return <>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.address())}。`}</Text>
-    <CodeBoxes id="login-recovery-otp" ref={input => { input.focus(); }} value={props.otp()} disabled={props.phase() !== "verify"}
-      onChange={(value) => props.otp.set(value.replace(/\D/g, "").slice(0, 6))} />
-    <If when={props.error()}>{text => <ErrorLine id="login-recovery-error" text={text()} />}</If>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.address())}。`}</Text>
+      <CodeBoxes id="login-recovery-otp" ref={input => { input.focus(); }} value={props.otp()} disabled={props.phase() !== "verify"}
+        onChange={(value) => props.otp.set(value.replace(/\D/g, "").slice(0, 6))} />
+      <If when={props.error()}>{text => <ErrorLine id="login-recovery-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-recovery-back" label="上一步" variant="tertiary" disabled={props.phase() !== "verify"} onPress={props.onBack} />
@@ -558,25 +576,27 @@ function RegenerateConfirmStep(props: {
 }) {
   const stepUp = props.stepUp;
   return <>
-    <View class="flex-row gap-2.5 rounded-xl border border-warning-border bg-warning-bg px-3.5 py-2.5">
-      <Text class={"min-w-0 flex-1 text-warning-fg " + (onSheet() ? "text-[13px] leading-5" : "text-xs leading-5")}>旧的恢复码会立即失效。请准备好保存新码的地方。</Text>
-    </View>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>生成后只显示一次，需要确认已保存才能关闭。</Text>
-    <If when={stepUp}>
-      <SecretField tall={onSheet()} id="login-recovery-current" label="当前恢复码" autoFocus value={props.current()} set={props.current.set}
-        submit={props.onSend} disabled={props.sendBusy()} />
-      <If when={!stepUp?.email}>
-        <View style={{ gap: 6 }}>
-          <FieldLabel>登录邮箱</FieldLabel>
-          <Input testID="login-recovery-email" accessibilityLabel="登录邮箱" value={props.email()} disabled={props.sendBusy()}
-            onChange={({ value }) => props.email.set(value)} onSubmit={props.onSend}
-            placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
-            focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
-            class={fieldClass()} />
-        </View>
+    <Fields>
+      <View class="flex-row gap-2.5 rounded-xl border border-warning-border bg-warning-bg px-3.5 py-2.5">
+        <Text class={"min-w-0 flex-1 text-warning-fg " + (onSheet() ? "text-[13px] leading-5" : "text-xs leading-5")}>旧的恢复码会立即失效。请准备好保存新码的地方。</Text>
+      </View>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>生成后只显示一次，需要确认已保存才能关闭。</Text>
+      <If when={stepUp}>
+        <SecretField tall={onSheet()} id="login-recovery-current" label="当前恢复码" autoFocus value={props.current()} set={props.current.set}
+          submit={props.onSend} disabled={props.sendBusy()} />
+        <If when={!stepUp?.email}>
+          <View style={{ gap: 6 }}>
+            <FieldLabel>登录邮箱</FieldLabel>
+            <Input testID="login-recovery-email" accessibilityLabel="登录邮箱" value={props.email()} disabled={props.sendBusy()}
+              onChange={({ value }) => props.email.set(value)} onSubmit={props.onSend}
+              placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
+              focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
+              class={fieldClass()} />
+          </View>
+        </If>
       </If>
-    </If>
-    <If when={props.error()}>{text => <ErrorLine id="login-recovery-error" text={text()} />}</If>
+      <If when={props.error()}>{text => <ErrorLine id="login-recovery-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-recovery-cancel" label="取消" variant="tertiary" onPress={props.onCancel} disabled={props.phase() !== "confirm" || props.sendBusy()} />
@@ -711,10 +731,12 @@ function ResumeVerifyStep(props: {
   onFinish: () => void;
 }) {
   return <>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.address())}。`}</Text>
-    <CodeBoxes id="login-resume-otp" ref={input => { input.focus(); }} value={props.otp()} disabled={props.phase() === "busy"}
-      onChange={(value) => props.otp.set(value.replace(/\D/g, "").slice(0, 6))} />
-    <If when={props.error()}>{text => <ErrorLine id="login-resume-error" text={text()} />}</If>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{`已发送到 ${maskEmail(props.address())}。`}</Text>
+      <CodeBoxes id="login-resume-otp" ref={input => { input.focus(); }} value={props.otp()} disabled={props.phase() === "busy"}
+        onChange={(value) => props.otp.set(value.replace(/\D/g, "").slice(0, 6))} />
+      <If when={props.error()}>{text => <ErrorLine id="login-resume-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-resume-back" label="上一步" variant="tertiary" disabled={props.phase() === "busy"} onPress={props.onBack} />
@@ -745,25 +767,27 @@ function ResumeConfirmStep(props: {
 }) {
   const pending = props.pending;
   return <>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{pending
-      ? "新恢复码目前没有生效，旧恢复码目前有效。输入旧恢复码和你保存的新恢复码，完成这次更换。"
-      : "新恢复码已经生效，旧恢复码已失效。输入你保存的新恢复码，确认它是对的。"}</Text>
-    <If when={pending}>
-      <SecretField tall={onSheet()} id="login-resume-current" label="当前恢复码" autoFocus value={props.current()} set={props.current.set} submit={props.onSend} disabled={props.sendBusy()} />
-    </If>
-    <SecretField tall={onSheet()} id="login-resume-new" label="新恢复码" autoFocus={!pending} value={props.next()} set={props.next.set}
-      submit={() => (pending ? props.onSend() : props.onFinish())} disabled={props.sendBusy() || props.phase() === "busy"} />
-    <If when={pending && !props.stepUp?.email}>
-      <View style={{ gap: 6 }}>
-        <FieldLabel>登录邮箱</FieldLabel>
-        <Input testID="login-resume-email" accessibilityLabel="登录邮箱" value={props.email()} disabled={props.sendBusy()}
-          onChange={({ value }) => props.email.set(value)} onSubmit={props.onSend}
-          placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
-          focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
-          class={fieldClass()} />
-      </View>
-    </If>
-    <If when={props.error()}>{text => <ErrorLine id="login-resume-error" text={text()} />}</If>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{pending
+        ? "新恢复码目前没有生效，旧恢复码目前有效。输入旧恢复码和你保存的新恢复码，完成这次更换。"
+        : "新恢复码已经生效，旧恢复码已失效。输入你保存的新恢复码，确认它是对的。"}</Text>
+      <If when={pending}>
+        <SecretField tall={onSheet()} id="login-resume-current" label="当前恢复码" autoFocus value={props.current()} set={props.current.set} submit={props.onSend} disabled={props.sendBusy()} />
+      </If>
+      <SecretField tall={onSheet()} id="login-resume-new" label="新恢复码" autoFocus={!pending} value={props.next()} set={props.next.set}
+        submit={() => (pending ? props.onSend() : props.onFinish())} disabled={props.sendBusy() || props.phase() === "busy"} />
+      <If when={pending && !props.stepUp?.email}>
+        <View style={{ gap: 6 }}>
+          <FieldLabel>登录邮箱</FieldLabel>
+          <Input testID="login-resume-email" accessibilityLabel="登录邮箱" value={props.email()} disabled={props.sendBusy()}
+            onChange={({ value }) => props.email.set(value)} onSubmit={props.onSend}
+            placeholder="you@example.com" autoCorrect={false} autoCapitalize="none"
+            focusStyle={{ borderColor: token("focus"), borderWidth: 2 }}
+            class={fieldClass()} />
+        </View>
+      </If>
+      <If when={props.error()}>{text => <ErrorLine id="login-resume-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
         <Btn testID="login-resume-cancel" label="取消" variant="tertiary" onPress={props.onCancel} disabled={props.sendBusy() || props.phase() === "busy"} />
@@ -855,19 +879,21 @@ function AbandonDialog(props: { port: LoginMethodsPort; close: () => void; done:
       busy.set(false);
     }
   };
-  return <Dlg id="login-abandon-dialog" title="放弃这次更换？" close={props.close} height={290} dismissable={!busy()}>
-    <Bullets lines={["服务器可能还会收到这次更换，所以现在还不能确定新恢复码不会生效", "在确认哪一份有效之前，旧恢复码和新恢复码都请保管好", "之后可以随时重新检查"]} />
-    <If when={error()}>{text => <ErrorLine id="login-abandon-error" text={text()} />}</If>
+  return <Dlg id="login-abandon-dialog" title="放弃这次更换？" close={props.close} height={290} dismissable={!busy()}>{request => <>
+    <Fields>
+      <Bullets lines={["服务器可能还会收到这次更换，所以现在还不能确定新恢复码不会生效", "在确认哪一份有效之前，旧恢复码和新恢复码都请保管好", "之后可以随时重新检查"]} />
+      <If when={error()}>{text => <ErrorLine id="login-abandon-error" text={text()} />}</If>
+    </Fields>
     <Actions
       desktop={<>
-        <Btn testID="login-abandon-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} />
+        <Btn testID="login-abandon-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
         <Danger id="login-abandon-confirm" label="放弃" text={busy() ? "正在检查…" : "放弃"} busy={busy()} onPress={() => void confirm()} />
       </>}
       mobile={<>
         <Danger id="login-abandon-confirm" label="放弃" text={busy() ? "正在检查…" : "放弃"} busy={busy()} onPress={() => void confirm()} />
-        <Btn testID="login-abandon-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} />
+        <Btn testID="login-abandon-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
       </>} />
-  </Dlg>;
+  </>}</Dlg>;
 }
 
 function AddPasskeyDialog(props: { port: LoginMethodsPort; close: () => void; refresh: () => Promise<boolean>; onReauth?: () => void }) {
@@ -891,16 +917,18 @@ function AddPasskeyDialog(props: { port: LoginMethodsPort; close: () => void; re
       error.set(loginMethodsErrorText(kind, "add"));
     }
   })();
-  return <Dlg id="login-add-dialog" title="添加通行密钥" close={props.close} height={212} dismissable>
-    <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>接下来会弹出系统的通行密钥窗口，按提示用 Touch ID 或密码管理器保存。</Text>
-    <If when={error()} else={<View class="flex-row items-center gap-2.5">
-      <View class="shrink-0"><Spinner size={14} /></View>
-      <Text testID="login-add-waiting" class={"min-w-0 flex-1 text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>等待系统窗口…</Text>
-    </View>}>{text => <ErrorLine id="login-add-error" text={text()} />}</If>
+  return <Dlg id="login-add-dialog" title="添加通行密钥" close={props.close} height={212} dismissable>{request => <>
+    <Fields>
+      <Text class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>接下来会弹出系统的通行密钥窗口，按提示用 Touch ID 或密码管理器保存。</Text>
+      <If when={error()} else={<View class="flex-row items-center gap-2.5">
+        <View class="shrink-0"><Spinner size={14} /></View>
+        <Text testID="login-add-waiting" class={"min-w-0 flex-1 text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>等待系统窗口…</Text>
+      </View>}>{text => <ErrorLine id="login-add-error" text={text()} />}</If>
+    </Fields>
     <Actions
-      desktop={<Btn testID="login-add-cancel" label="取消" variant="tertiary" onPress={props.close} />}
-      mobile={<Btn testID="login-add-cancel" label="取消" variant="tertiary" onPress={props.close} />} />
-  </Dlg>;
+      desktop={<Btn testID="login-add-cancel" label="取消" variant="tertiary" onPress={request} />}
+      mobile={<Btn testID="login-add-cancel" label="取消" variant="tertiary" onPress={request} />} />
+  </>}</Dlg>;
 }
 
 function PasskeyRow(props: { method: Extract<LoginMethod, { kind: "passkey" }>; first: boolean; last: boolean; onDelete: () => void }) {

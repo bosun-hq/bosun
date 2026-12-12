@@ -2,7 +2,7 @@
 // target, quoted snapshots), the input and a toolbar; a quiet meta row below it.
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
 import { CarryOnChip } from "./PausedActions";
-import { batch, cleanup, Clipboard, computed, effect, type InputRef, keymap, Picker, platform, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { batch, cleanup, computed, effect, type InputRef, keymap, Picker, platform, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { handleComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
@@ -15,7 +15,7 @@ import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
 import { ComposerMentionChips, ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
 import { createDispatchPicker, DispatchPickerPopup } from "./DispatchPicker";
-import { Button, Chip, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
+import { Button, Chip, CopyButton, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
 import { LimitIcon } from "./limits/parts";
 import { LimitQueueChips, LimitStrip, limitPlaceholder } from "./limits/Strip";
 import { AttachmentTray, StorageUnavailableBanner } from "./media/Attachments";
@@ -81,20 +81,6 @@ export function DraftRecovery(props: { store: Store }) {
   const retrying = signal<string | null>(null);
   const dismissing = signal<string | null>(null);
   const dismissFailed = signal<string | null>(null);
-  const feedback = signal<{ receipt: string; label: string } | null>(null);
-  async function copy(receipt: string) {
-    copying.set(receipt);
-    try {
-      const text = await s.unresolvedDraftText(receipt);
-      if (text === undefined) return;
-      await Clipboard.writeText(text);
-      feedback.set({ receipt, label: "已复制" });
-    } catch {
-      feedback.set({ receipt, label: "复制失败，重试" });
-    } finally {
-      copying.set(null);
-    }
-  }
   async function retry(receipt: string) {
     retrying.set(receipt);
     try { await s.retryUnresolvedDraft(receipt); }
@@ -153,10 +139,10 @@ export function DraftRecovery(props: { store: Store }) {
                   <Button variant="tertiary" testID={`retry-unresolved-draft:${receipt()}`} disabled={retrying() !== null || dismissing() !== null}
                     label={retrying() === receipt() ? "正在重试…" : "重试发送"} onPress={() => void retry(receipt())} />
                 </If>
-                <Button variant="tertiary" testID={`copy-unresolved-draft:${receipt()}`} disabled={copying() !== null}
-                  label={feedback()?.receipt === receipt() ? feedback()!.label : s.unresolvedDrafts().length === 1
+                <CopyButton variant="tertiary" testID={`copy-unresolved-draft:${receipt()}`} disabled={copying() !== null}
+                  label={s.unresolvedDrafts().length === 1
                     ? "复制原文" : `复制第 ${s.unresolvedDrafts().indexOf(receipt()) + 1} 条原文`}
-                  onPress={() => void copy(receipt())} />
+                  text={() => s.unresolvedDraftText(receipt())} onCopying={active => copying.set(active ? receipt() : null)} />
                 <If when={s.canDismissUnresolvedDraft()}>
                   <Button variant="tertiary" testID={`dismiss-unresolved-draft:${receipt()}`}
                     disabled={retrying() !== null || dismissing() !== null || copying() !== null}
@@ -191,7 +177,6 @@ export function Composer(props: {
   const commandEnter = () => platform.desktop && settings().device.sendShortcut === "command_enter";
   const queuesByDefault = () => settings().account.duringRun === "queue";
   let input: InputRef | undefined;
-  registerQuestionFocus(s, () => input?.focus());
   const measureInput = measured(props.secondary ? "desk:split-composer-input" : "desk:composer-input");
   let cardRef: ViewRef | undefined;
   const cardWidth = signal(0);
@@ -308,6 +293,7 @@ export function Composer(props: {
     s.taskRetryRequest() !== null ||
     (!props.secondary && s.split.layout().open && s.split.expanded()) ||
     modalHeld();
+  registerQuestionFocus(s, () => input?.focus(), covered);
   const menu = createComposerMenu({
     draft,
     setDraft: (value) => draft.set(value),

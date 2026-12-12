@@ -22,6 +22,8 @@ export type ToolDisplay = "all" | "failures" | "focus";
 
 /** Account defaults, kept in a local account namespace until the #91 sync contract lands. */
 export type AccountChatSettings = {
+  /** Omitted until explicitly saved so existing device choices remain in force. */
+  usageChartStyle?: UsageChartStyle;
   syncDrafts: boolean;
   showSkills: boolean;
   duringRun: "steer" | "queue";
@@ -32,6 +34,8 @@ export type AccountChatSettings = {
 };
 
 export type ChatSettings = { device: DeviceChatSettings; account: AccountChatSettings };
+
+export const chartStyle = (settings: ChatSettings) => settings.account.usageChartStyle ?? settings.device.usageChartStyle;
 
 const defaults: ChatSettings = {
   device: {
@@ -73,6 +77,7 @@ export function readChatSettings(deviceValue: unknown, accountValue: unknown): C
       announceMessages: readBool(device.announceMessages, defaults.device.announceMessages),
     },
     account: {
+      ...(account.usageChartStyle !== undefined && { usageChartStyle: readUsageChartStyle(account.usageChartStyle) }),
       syncDrafts: readBool(account.syncDrafts, defaults.account.syncDrafts),
       showSkills: readBool(account.showSkills, defaults.account.showSkills),
       duringRun: account.duringRun === "queue" ? "queue" : defaults.account.duringRun,
@@ -262,6 +267,9 @@ export function manageChatSettings(repository: ChatSettingsRepository, change: (
   return {
     loaded,
     hasAccount: repository.hasAccount,
+    setUsageChartStyle: (usageChartStyle: UsageChartStyle) => repository.hasAccount
+      ? edit("account", { usageChartStyle }, repository.writeAccount)
+      : edit("device", { usageChartStyle }, repository.writeDevice),
     setDevice: (patch: Partial<DeviceChatSettings>) => edit("device", patch, repository.writeDevice),
     setAccount: (patch: Partial<AccountChatSettings>) => edit("account", patch, repository.writeAccount),
   };

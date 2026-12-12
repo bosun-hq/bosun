@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 import { signal } from "nsh";
 import { handleComposerPaste, PASTE_TEXT_LIMIT } from "./src/data/composer-paste";
+import { ATTACHMENT_MAX_FILE_BYTES, MAX_ATTACHMENTS } from "./src/data/attachment-storage";
 import type { PendingAttachment } from "./src/data/types";
 
 function setup() {
@@ -15,8 +16,8 @@ function setup() {
   };
   let inserted = "";
   const input = { insertText(value: string) { inserted += value; } };
-  const paste = (text: string, files: File[] = [], newThread = false) =>
-    handleComposerPaste({ text, files, uris: [] }, input, store, newThread ? () => "machine" : undefined);
+  const paste = (text: string, files: File[] = [], newThread = false, uris: string[] = []) =>
+    handleComposerPaste({ text, files, uris }, input, store, newThread ? () => "machine" : undefined);
   return { paste, attachments, home, inserted: () => inserted };
 }
 
@@ -45,4 +46,21 @@ test("one new thread paste accepts images and local files without inserting thei
   expect(example.home.map(a => a.kind)).toEqual(["image", "file"]);
   expect(example.inserted()).toBe("");
   expect(example.attachments.length).toBe(0);
+});
+
+test("file and URL clipboard formats share one attachment slot, before enforcing the cap", async () => {
+  const example = setup();
+  const files = Array.from({ length: MAX_ATTACHMENTS }, (_, i) => new File(["note"], `note ${i}.txt`));
+  await example.paste("note", files, false, files.map(file => `file:///tmp/${encodeURIComponent(file.name)}`));
+  expect(example.attachments.length).toBe(MAX_ATTACHMENTS);
+  expect(example.attachments.every(item => !!item.picked)).toBe(true);
+  expect(example.inserted()).toBe("");
+});
+
+test("oversize plain text is a failed attachment without pasted-text affordances", async () => {
+  const example = setup();
+  await example.paste("a".repeat(ATTACHMENT_MAX_FILE_BYTES + 1));
+  expect(example.attachments[0]?.status).toBe("failed");
+  expect(!!example.attachments[0]?.pastedText).toBe(false);
+  expect(example.inserted()).toBe("");
 });

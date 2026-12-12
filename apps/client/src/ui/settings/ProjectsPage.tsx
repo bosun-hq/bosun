@@ -146,17 +146,19 @@ function RemoveDialog(props: {
   };
   const retry = () => { const outcome = failure(); return !!outcome && canRetryRemoval(outcome.kind); };
   const text = () => props.busy() ? "正在移除…" : !props.online() ? "机器离线" : retry() ? "重试移除" : "移除项目";
-  return <Modal id="project-remove-dialog" title={`移除项目“${props.name}”？`} close={props.close} height={400} dismissable={!props.busy()}>
+  return <Modal id="project-remove-dialog" title={`移除项目“${props.name}”？`} close={props.close} height={400} dismissable={!props.busy()}
+    footer={request => (
+      <View class="mt-1.5 flex-row items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="project-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={request} disabled={props.busy()} /></View>
+        <If when={!failure() || retry()}>
+          <DangerButton id="project-remove-confirm" label="移除项目" text={text()} busy={props.busy() || !props.online()}
+            onPress={() => { if (!props.busy() && props.online()) props.confirm(); }} />
+        </If>
+      </View>
+    )}>
     <Bullets lines={removeProjectLines(props.where)} />
     <If when={failure()}>{outcome => <Text testID="project-remove-error" class="text-sm text-danger">
       {removeProjectMessages[outcome().kind as Exclude<RemoveProjectOutcome["kind"], "removed">]}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="project-remove-cancel" label={failure() && !retry() ? "关闭" : "取消"} variant="tertiary" onPress={props.close} disabled={props.busy()} /></View>
-      <If when={!failure() || retry()}>
-        <DangerButton id="project-remove-confirm" label="移除项目" text={text()} busy={props.busy() || !props.online()}
-          onPress={() => { if (!props.busy() && props.online()) props.confirm(); }} />
-      </If>
-    </View>
   </Modal>;
 }
 

@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, platform, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, platform, signal, Text, token, View } from "nsh";
 import type { ToolCall } from "../../data/types";
 import { Glyph } from "../glyphs";
 import { Icon, ink } from "../kit";
@@ -34,6 +34,7 @@ export function readGroups(calls: ToolCall[], gap: (id: string) => boolean, full
 export function ToolCallGroup(props: { run: string; group: ReadGroup; open: boolean; onPress: () => void }) {
   return (
     <View role="button" testID={`read-group:${props.run}:${props.group.id}`} onPress={props.onPress}
+      focusVisibleStyle={{ outlineWidth: 2, outlineOffset: -1, outlineColor: token("ring") }}
       accessibilityLabel={props.group.title} accessibilityState={{ expanded: props.open }}
       class="min-w-0 flex-row items-center gap-2 rounded-lg px-2.5 hover:bg-fill-weak active:bg-fill"
       style={{ minHeight: platform.desktop ? 30 : 44 }}>
@@ -63,6 +64,7 @@ export function CopyToolText(props: { id: string; text: string; label: string })
   const label = () => result() === "copied" ? "已复制" : result() === "failed" ? "无法复制" : "复制";
   return (
     <View testID={props.id} role="button" accessibilityLabel={result() ? label() : props.label}
+      focusVisibleStyle={{ outlineWidth: 2, outlineOffset: -1, outlineColor: token("ring") }}
       onPress={() => void copy()} class="w-[78px] shrink-0 flex-row items-center justify-center gap-1 rounded-md hover:bg-fill-weak active:bg-fill"
       style={{ height: platform.desktop ? 26 : 44 }}>
       <If when={result() === "copied"} else={<Glyph name="copy" size={13} />}>

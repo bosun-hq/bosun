@@ -22,7 +22,7 @@ import { QuestionCard } from "./cards/QuestionCard";
 import { SecretCard } from "./cards/SecretCard";
 import { GeneratedImage } from "./cards/GeneratedImage";
 import { ToolCalls } from "./cards/ToolCalls";
-import { disclosure, DisclosureArrow, stepArrival } from "./cards/CardMotion";
+import { disclosure, DisclosureArrow, stepArrivals } from "./cards/CardMotion";
 import { ToolRun } from "./cards/ToolRun";
 import { Glyph } from "./glyphs";
 import { Button, Chip, Icon, ink } from "./kit";
@@ -712,7 +712,9 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
   const run = runOpening(props.store, () => props.item().id, () => props.item().calls ?? []);
   const isRun = () => !!props.item().calls;
   const open = () => isRun() ? run.open() : props.store.expanded().has(props.item().id);
-  const details = disclosure(open);
+  const identity = () => `${props.store.loadedId()}:${props.item().id}`;
+  const details = disclosure(open, identity);
+  const arrivalFor = stepArrivals(identity, () => props.item().steps);
   const toggle = () => {
     if (isRun()) void run.toggle();
     else void holdFor(props.store, props.item().id, () => props.store.toggleWorkLog(props.item().id));
@@ -791,7 +793,7 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
         <View class="gap-1 border-l border-hairline pl-3" style={{ opacity: details.opacity }}>
           <Each of={props.item().steps} key={(s) => s.id}>
             {(step) => {
-              const arrival = stepArrival();
+              const arrival = arrivalFor(step().id);
               return <View style={arrival} class="flex-row gap-2">
                 <Text class="text-[13px] text-body">{step().title}</Text>
                 <If when={step().detail}>{(d) => <Text class="font-mono text-xs text-description">{d()}</Text>}</If>

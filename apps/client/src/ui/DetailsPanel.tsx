@@ -35,11 +35,13 @@ function Section(props: { title?: string; children: import("nsh").JSX.Element })
   );
 }
 
-// Inventory reports one context reading per runtime, not per thread. There is
-// no attribution to messages, tools or files, nor a manual compaction command.
-export function RuntimeContext(props: { machine: Machine | null | undefined; runtime?: Runtime; now: number }) {
+// A legacy runtime-wide reading has no thread attribution and belongs only on the usage page.
+export function RuntimeContext(props: { machine: Machine | null | undefined; runtime?: Runtime; threadId: string | null; now: number }) {
   const reading = computed(() => {
-    const usage = visibleRuntimes(props.machine).find(row => runtimeNames[row.id] === props.runtime)?.contextUsage;
+    if (!props.threadId) return;
+    const runtime = visibleRuntimes(props.machine).find(row => runtimeNames[row.id] === props.runtime);
+    const usage = runtime?.contextUsage?.threadId === props.threadId ? runtime.contextUsage :
+      runtime?.contextUsages?.find(row => row.threadId === props.threadId);
     if (!usage || !Number.isFinite(usage.used) || usage.used < 0 || !Number.isFinite(usage.size) || usage.size <= 0) return;
     return { ...usage, ratio: usage.used / usage.size, remaining: Math.max(0, usage.size - usage.used) };
   });
@@ -53,7 +55,7 @@ export function RuntimeContext(props: { machine: Machine | null | undefined; run
   const rows = [0, 1, 2, 3];
   const columns = Array.from({ length: 10 }, (_, i) => i);
   return (
-    <If when={reading()}>{data =>
+    <Each of={reading() ? [reading()!] : []} key={row => row.threadId!}>{data =>
       <Section>
         <View testID="runtime-context" class="gap-2" onMouseLeave={() => focus.set(null)}
           onLayout={e => narrow.set(!platform.desktop || e.bounds.size.width < 224)}>
@@ -96,7 +98,7 @@ export function RuntimeContext(props: { machine: Machine | null | undefined; run
           <Text class="text-[11px] text-description">{`${props.runtime} 上报 · ${quotaUpdatedText(data().at, props.now)}`}</Text>
         </View>
       </Section>
-    }</If>
+    }</Each>
   );
 }
 
@@ -295,7 +297,7 @@ export function DetailsPanel(props: {
               </If>
             </View>
             </If>
-            <RuntimeContext machine={machine()} runtime={s.summary()?.location.runtime} now={now()} />
+            <RuntimeContext machine={machine()} threadId={s.loadedId()} runtime={s.summary()?.location.runtime} now={now()} />
             <If when={pullRequests().length > 0}>
               <Section>
                 <Each of={showAllPrs() ? pullRequests() : pullRequests().slice(0, 1)} key={(p) => `${p.repo}#${p.number}`}>

@@ -1,7 +1,7 @@
 import { computed, Text, View } from "nsh";
-import type { RuntimeSummary } from "@bosun/identity";
+import { shiftUsageDay, type RuntimeSummary } from "@bosun/identity";
 import type { UsageSourceReport } from "@bosun/protocol";
-import { compact, rangeLength, sourceBalance } from "../../data/usageModel";
+import { compact, localDay, rangeLength, sourceBalance } from "../../data/usageModel";
 import { runtimeNames } from "../../data/runtime-registry";
 import { windowLabel } from "../../data/limits";
 import { quotaUpdatedText } from "../../data/status";
@@ -11,13 +11,19 @@ import { asGroup } from "../a11y";
 import { runtimeColor } from "../charts/fish/color";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { resetText } from "../settings/machine-model";
-import { QuotaTrack } from "./LiveQuotaTab";
+import { LOW_REMAINING } from "../../data/usage-quota-groups";
+import { QuotaTrack } from "./QuotaTrack";
 import { pace } from "./quotaPace";
 
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 6 });
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 type Line = { label: string; value: string; exact?: string; percent?: number; marker?: number | null; remaining?: boolean };
 type Block = { title: string; lines: Line[]; error?: string; headline?: string; unit?: string; caption?: string; updated?: string; exact?: string };
+const remaining = (line: Line) => line.percent === undefined ? Infinity :
+  Math.max(0, line.remaining ? line.percent : 100 - line.percent) / 100;
+export const readingPriority = (block: Block) => Math.min(...block.lines.map(remaining));
+export const lowReading = (block: Block) => readingPriority(block) <= LOW_REMAINING;
+export const lowLine = (line: Line) => remaining(line) <= LOW_REMAINING;
 const tokenLine = (label: string, value: number): Line => ({
   label, value: `${compact(value)} token`, exact: `${number.format(value)} token`,
 });
@@ -46,6 +52,7 @@ function quotaBlocks(runtime: RuntimeSummary, now: number): Block[] {
     const marker = window ? pace({ window, remaining: item.value / 100, resetAt: item.resetAt ?? null, limited: false }, now) : null;
     const value = [`剩余 ${item.value}%`, item.resetAt && resetText(item.resetAt, now)].filter(Boolean).join(" · ");
     blocks.push({
+      updated: quotaUpdatedText(item.at, now),
       title: match?.[1] ?? "额度", caption: label, headline: `${item.value}%`, unit: "剩余",
       lines: [{ label, value, percent: item.value, marker, remaining: true }],
     });
@@ -78,8 +85,8 @@ function sourceBlock(report: UsageSourceReport, quota: boolean, now: number): Bl
   if (quota) {
     if (used !== undefined || limit !== undefined) lines.push({
       label: used === undefined ? "上限" : "已用",
-      value: balance !== undefined && limit === undefined && used !== undefined ? sourceBalance(used) :
-        [used, limit].filter((v): v is number => v !== undefined).map(v => number.format(v)).join(" / "),
+      value: [used, limit].filter((v): v is number => v !== undefined)
+        .map(v => balance !== undefined ? sourceBalance(v) : number.format(v)).join(" / "),
       percent: used !== undefined && limit && limit > 0 ? used / limit * 100 : undefined,
     });
     if (reset !== undefined) lines.push({ label: "重置", value: resetText(reset < 1e12 ? reset * 1000 : reset, now) });
@@ -98,7 +105,7 @@ export function runtimeReadingSections(store: Store) {
     if (tab === "cost" || limits.usageAccount()) return [];
     limits.now();
     const now = limits.source.now();
-    const firstDay = new Date(now - (rangeLength(limits.usageRange()) - 1) * 86_400_000).toISOString().slice(0, 10);
+    const firstDay = shiftUsageDay(localDay(now), 1 - rangeLength(limits.usageRange()));
     const machines = store.machines().filter(m => !limits.usageMachine() || limits.usageMachine() === m.id);
     const result = new Map<string, Block[]>();
     for (const m of machines) {
@@ -121,7 +128,7 @@ export function runtimeReadingSections(store: Store) {
   });
 }
 
-export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtimeReadingSections>; quota: boolean }) {
+export function RuntimeUsageReadings(props: { sections: () => ReturnType<ReturnType<typeof runtimeReadingSections>>; quota: boolean }) {
   return <Each of={props.sections()} key={s => s.runtime}>{s =>
     <View {...asGroup} testID={`usage-readings:${s().runtime}`} accessibilityLabel={s().runtime} class="gap-1">
       <View class="flex-row items-center gap-2">
@@ -135,7 +142,7 @@ export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtim
             <Text class="text-[13px] font-medium text-title" style={num}>{block().caption || block().title || "用量"}</Text>
             <If when={block().headline}>
               <View class="flex-row flex-wrap items-baseline gap-1.5" tooltip={block().exact}>
-                <Text class="text-[30px] font-semibold leading-9 text-title" style={num}>{block().headline}</Text>
+                <Text class={`text-[30px] font-semibold leading-9 ${lowReading(block()) ? "text-warning-fg" : "text-title"}`} style={num}>{block().headline}</Text>
                 <Text class="text-xs text-description">{block().unit}</Text>
               </View>
             </If>
@@ -143,7 +150,7 @@ export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtim
           <View class="min-w-[240px] flex-1 gap-3">
             <If when={block().updated}>
               <View class="flex-row flex-wrap justify-between gap-2">
-                <If when={block().caption && block().title}><Text class="text-[13px] text-subtitle" style={num}>{block().title}</Text></If>
+                <If when={block().caption && block().title && !block().lines.some(line => line.remaining)}><Text class="text-[13px] text-subtitle" style={num}>{block().title}</Text></If>
                 <Text class="text-xs text-description" style={num}>{block().updated}</Text>
               </View>
             </If>
@@ -151,12 +158,12 @@ export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtim
               <View class="gap-2" tooltip={line().exact}>
                 <View class="flex-row flex-wrap items-baseline justify-between gap-2">
                   <Text class="text-[13px] text-subtitle" style={num}>{line().remaining && block().title ? block().title : line().label}</Text>
-                  <Text class={`text-[13px] ${line().remaining && (line().percent ?? 100) <= 15 ? "font-semibold text-warning-fg" : "text-description"}`}
+                  <Text class={`text-[13px] ${lowLine(line()) ? "font-semibold text-warning-fg" : "text-description"}`}
                     style={num}>{line().value}</Text>
                 </View>
                 <If when={line().percent !== undefined}>
                   <View role="progressbar" accessibilityLabel={`${line().label} · ${line().value}`}>
-                    <QuotaTrack id={line().label} token={runtimeToken(s().runtime)} marker={line().marker}
+                    <QuotaTrack id={line().label} warning={lowLine(line())} token={runtimeToken(s().runtime)} marker={line().marker}
                       percent={Math.max(0, Math.min(100, line().percent ?? 0))} />
                   </View>
                 </If>

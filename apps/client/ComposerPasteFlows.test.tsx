@@ -2,6 +2,32 @@
 import { expect, open, test } from "nsh/test";
 import { PASTE_TEXT_LIMIT } from "./src/data/composer-paste";
 
+test("mixed clipboard formats consume one matching URL and preserve a failed folder name", async () => {
+  const grants: string[] = [];
+  const folder = "file:///tmp/Project%20folder/";
+  const other = "file:///second/callback-checklist.png";
+  const app = await open("./DemoApp.tsx", {
+    platform: "macos", width: 1440, height: 900, clock: {},
+    modules: { "bosun/attachment-export": {
+      "attachmentExport.readPastedFile": (url: string) => {
+        grants.push(url);
+        throw new Error("unreadable");
+      },
+    } },
+  });
+  await app.waitFor("id:timeline");
+  await app.press("id:thread:t-media");
+  await app.waitFor("id:composer");
+  await app.paste("id:composer", {
+    files: ["./testing/fixtures/callback-checklist.png"],
+    uris: ["file:///first/callback-checklist.png", other, folder],
+  });
+  await app.waitFor("text:Project folder");
+  expect(grants).toEqual([other, folder]);
+  expect(app.texts().filter(t => t === "callback-checklist.png").length).toBe(2);
+  app.dispose();
+});
+
 for (const home of [true, false]) {
   test(`${home ? "new thread" : "thread"} accepts Finder URLs and keeps oversized text out of the draft`, async () => {
     const uri = "file:///tmp/Bosun%20notes.txt";

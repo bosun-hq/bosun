@@ -81,10 +81,25 @@ class StressSource extends FakeDataSource {
     const accounts = fakeStatusAccounts(now).map((a) => a.runtime === "Codex"
       ? { ...a, limited: null, windows: a.windows.map((w, idx) => idx === 0 ? { ...w, used: 1.4 } : w) }
       : a);
+    const reset = param("wideReset", "");
+    if (reset) {
+      const resetAt = reset === "unknown" ? null : now + (6 * 24 + 19) * 3_600_000;
+      for (const runtime of ["Antigravity", "Claude Code", "Codex"] as const) {
+        accounts.unshift({
+          runtime, account: `limited-${runtime}`, label: "账号 2", machines: ["mac-mini"],
+          billing: "window", limited: { window: "weekly", resetAt },
+          windows: [{ window: "weekly", lengthMin: 10080, used: 1, resetAt }],
+          updatedAt: runtime === "Antigravity" ? now : now - 1,
+        });
+      }
+    }
     return {
       ...snap,
       accounts,
-      running: [{ threadId: "t-pay", title: "定位回调签名偶发失败并补全回归测试", runtime: "Codex" as const, machineId: "dev-vm", since: now - 300_000 }],
+      running: Array.from({ length: reset ? 10 : 1 }, (_, index) => ({
+        threadId: index === 0 ? "t-pay" : `running-${index}`, title: "定位回调签名偶发失败并补全回归测试",
+        runtime: "Codex" as const, machineId: "dev-vm", since: now - 300_000,
+      })),
       waiting: [{ threadId: "t-pay", itemId: "a1", title: "批准在生产环境执行数据库迁移脚本", runtime: "Claude Code" as const, machineId: "mbp", waitingFor: "permission" as const, since: now - 120_000 }],
     };
   }

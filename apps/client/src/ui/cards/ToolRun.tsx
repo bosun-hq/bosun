@@ -74,7 +74,7 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
   const { open, byItself, toggle, close } = runOpening(s, () => props.item().id, calls);
   // The newest step while the run is live; a run with none (only a thought streams) has nothing to tick.
   const latest = computed(() => header().live ? calls().filter(call => !call.thought).at(-1)?.id ?? null : null);
-  const details = disclosure(open);
+  const details = disclosure(open, () => `${s.loadedId()}:${props.item().id}`);
   const marks = () => runMarks(header());
   const description = () => [header().sentence, marks(), header().succeeded ? "已完成" : ""].filter(Boolean).join("，");
   return (

@@ -266,6 +266,9 @@ test("a quota at exactly 15% leads healthy windows, native counters and relay ba
   expect(app.shows("id:usage-readings:所有运行时:0 >> text:$17.20")).toBe(true);
   expect(app.shows("text:Antigravity · 每周")).toBe(true);
   expect(app.shows("text:OpenCode · 今日输入")).toBe(true);
+  expect(app.shows("id:usage-readings:OpenCode:0 >> text:/更新于/")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity:0 >> text:/更新于/")).toBe(true);
+  expect(app.shows("id:limit-silent:OpenCode:Mac mini")).toBe(false);
 });
 
 test("environment and provider filters scope quotas, chart and ranking together", async () => {
@@ -299,3 +302,56 @@ for (const [chart, id] of [["stacked", "usage-stacked"], ["cumulative_matrix", "
     expect(app.shows(`id:${id}`)).toBe(true);
   });
 }
+
+test("the mobile cache write premium puts the minus sign before the currency", async () => {
+  const app = await start({ variant: "negative" });
+  await app.press("id:usage-tab:0");
+  await app.waitFor("text:−US$0.50");
+  expect(text(app)).not.toContain("US$-0.50");
+  app.dispose();
+});
+
+test("history filters include signed-out providers for cost and tokens only", async () => {
+  const app = await start({ variant: "history" });
+  await app.press("id:usage-runtime");
+  await app.waitFor("id:choice:Claude Code");
+  expect(app.shows("id:choice:Codex")).toBe(false);
+  await app.press("id:choice-close");
+  await app.press("id:usage-tab:0");
+  await app.press("id:usage-runtime");
+  await app.press("id:choice:Codex");
+  await app.waitFor("id:by-runtime:Codex");
+  expect(app.shows("id:by-runtime:Claude Code")).toBe(false);
+  await app.press("id:usage-tab:1");
+  await app.waitFor("id:usage-runtime >> text:Codex");
+  expect(app.shows("id:by-runtime:Codex")).toBe(true);
+  await app.press("id:usage-tab:2");
+  await app.waitFor("id:usage-runtime >> text:所有提供方");
+  app.dispose();
+});
+
+test("a limited provider precedes non-series quotas and other low windows ordered by remaining share", async () => {
+  const app = await start({ variant: "priority" });
+  await app.waitFor("id:limit:Antigravity:weekly:headline:low >> text:5%");
+  expect(app.shows("id:limit:Codex:weekly:headline:low >> text:已达上限")).toBe(true);
+  expect(app.shows("id:limit:Claude Code:five_hour:headline:low >> text:15%")).toBe(true);
+  const body = text(app);
+  expect(body.indexOf("已达上限")).toBeLessThan(body.indexOf("Antigravity · 每周"));
+  expect(body.indexOf("Antigravity · 每周")).toBeLessThan(body.indexOf("Claude Code · 会话"));
+  app.dispose();
+});
+
+test("phone settings can override the legacy local chart style for both metrics", async () => {
+  const app = await start({ chart: "stacked" });
+  await app.press("id:tab:settings");
+  await app.waitFor("id:row:usage-chart-style >> text:交互堆叠细柱");
+  await app.press("id:row:usage-chart-style");
+  await app.press("id:choice:cumulative_matrix");
+  await app.waitFor("id:row:usage-chart-style >> text:累计与矩阵");
+  await app.press("id:tab:usage");
+  await app.press("id:usage-tab:0");
+  await app.waitFor("id:usage-matrix");
+  await app.press("id:usage-tab:1");
+  expect(app.shows("id:usage-matrix")).toBe(true);
+  app.dispose();
+});

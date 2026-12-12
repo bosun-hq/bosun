@@ -2,7 +2,7 @@
 // the turn's subagents ("2 个运行中 · 3 个已完成") and, on desktop, its background tasks. Tapping it
 // lists them. It is hidden while idle and whenever the source publishes no start time. Only names,
 // states and durations are shown, never content.
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text, token, View } from "nsh";
 import { Popover } from "nsh/base";
 import { backgroundText, clockText, type ProgressItem, progressItemLabel, progressItemTime, subagentText } from "../data/progress";
 import type { Store } from "../store";
@@ -41,6 +41,7 @@ function Row(props: { item: ProgressItem; onPress?: () => void }) {
       testID={`progress-item:${props.item.id}`}
       accessibilityLabel={`${props.item.title}，${progressItemLabel(props.item)}`}
       onPress={props.onPress}
+      focusVisibleStyle={props.onPress ? { outlineWidth: 2, outlineOffset: -1, outlineColor: token("ring") } : undefined}
       class="min-h-8 flex-row items-center gap-2 rounded-lg px-2"
       classList={{ "active:bg-fill-weak": !!props.onPress }}
     >
@@ -80,6 +81,7 @@ function Pill(props: { store: Store }) {
     <View
       role={listed() ? "button" : undefined}
       testID="run-progress"
+      focusVisibleStyle={listed() ? { outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") } : undefined}
       class="h-8 max-w-full min-w-0 flex-row items-center gap-2 rounded-md px-2"
       classList={{ "active:bg-fill-weak": listed() }}
     >
@@ -128,7 +130,7 @@ function Pill(props: { store: Store }) {
           placement="top"
           align="center"
           offset={6}
-          popupClass="w-[320px] rounded-xl border border-hairline bg-surface p-2 shadow-md"
+          popupClass="w-[320px] max-w-full rounded-xl border border-hairline bg-popover p-2 shadow-md"
           popupStyle={opacityTransition(220)} popupStartingStyle={{ opacity: 0 }} popupEndingStyle={{ opacity: 0 }}
           trigger={face()}
         >

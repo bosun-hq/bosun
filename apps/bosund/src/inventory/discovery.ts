@@ -56,7 +56,7 @@ export type DiscoveryOptions = {
   developmentPortPreviews?: true;
   permissionModeCap?(runtime: string): PermissionMode | undefined;
   nativeUsage?(rows: RuntimeInventory[]): Promise<Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>>;
-  contextUsage?(): (NonNullable<RuntimeSummary["contextUsage"]> & {runtime: string})[];
+  contextUsage?(): (NonNullable<RuntimeSummary["contextUsages"]>[number] & {runtime: string})[];
   turnUsage?(): (NonNullable<RuntimeSummary["turnUsage"]>[number] & { runtime: string })[];
   machineSettings?(): MachineSettings & { name?: string };
   scratchThreads?(): boolean;
@@ -583,8 +583,11 @@ export class InventoryPublisher {
       const rows = this.turnUsage.filter(row => row.runtime === rt.id).map(({runtime, ...row}) => row);
       const nativeUsage = this.nativeUsage.get(rt.id);
       if (nativeUsage?.length) rt.nativeUsage = nativeUsage;
-      const context = this.contexts.find(c => c.runtime === rt.id);
-      if (context) rt.contextUsage = {used: context.used, size: context.size, at: context.at};
+      const contexts = this.contexts.filter(c => c.runtime === rt.id).map(({runtime, ...context}) => context);
+      if (contexts[0]) {
+        rt.contextUsage = contexts[0];
+        rt.contextUsages = contexts;
+      }
       if (rows.length) rt.turnUsage = rows;
     }
     const projects = this.options.projects?.();

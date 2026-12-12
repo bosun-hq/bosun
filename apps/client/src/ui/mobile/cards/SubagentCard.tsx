@@ -14,26 +14,21 @@ import { phoneCardMarkdown } from "../../markdown";
 import { PlainCodeBlock } from "../../Code";
 import { openMessageLink } from "../../links";
 import { SafeMarkdown } from "../../SafeMarkdown";
-import { subagentLook, subagentWaits, subagentWhere, waitingBadge } from "../../SubagentCard";
+import { subagentApprovals, subagentLook, subagentWaits, subagentWhere, waitingBadge } from "../../SubagentCard";
 import { MobileCompactApproval } from "./ApprovalCard";
 import { CardBadge, PhoneCard } from "./kit";
 import { MobilePlanReviewCard } from "./PlanReviewCard";
 import { MobileWaitingQuestion } from "./QuestionCard";
 import type { MobileCardOptions } from "./SubtaskCard";
 
-/** The decided approvals one card lists; the full list is in the child session. */
-const RESOLVED_SHOWN = 3;
-
 export function MobileSubagentCard(props: { item: () => SubagentItem; store: Store; options?: MobileCardOptions; receipt?: () => ApprovalItem | undefined }) {
   const { store } = props;
-  const id = () => props.item().id;
+  const id = () => props.item()?.id ?? "";
   const where = () => subagentWhere(store, props.item());
   const waiting = () => subagentWaits(store, props.item());
   const look = () => subagentLook[props.item().state];
-  const approvals = () => store.subagentItems(id()).filter((entry): entry is ApprovalItem & { subagent?: string } => entry.kind === "approval");
-  const pending = () => approvals().filter((entry) => entry.state === "pending");
+  const { pending, featured, resolved } = subagentApprovals(store, id);
   const reviewCount = () => store.allDecidableApprovals().filter(reviewEligible).length;
-  const resolved = () => approvals().filter((entry) => entry.state !== "pending").slice(-RESOLVED_SHOWN);
   const questions = () => store.subagentItems(id()).filter((entry): entry is QuestionItem & { subagent?: string } =>
     entry.kind === "question" && entry.state === "waiting");
   const plans = () => store.subagentItems(id()).filter((entry): entry is PlanReviewItem & { subagent?: string } =>
@@ -71,7 +66,7 @@ export function MobileSubagentCard(props: { item: () => SubagentItem; store: Sto
       <If when={props.receipt?.()}>
         {(entry) => <MobileCompactApproval item={entry} store={store} />}
       </If>
-      <If when={pending()[0]}>
+      <If when={featured()}>
         {(first) => (
           <MobileCompactApproval
             item={first}

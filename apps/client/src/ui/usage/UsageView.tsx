@@ -69,11 +69,10 @@ export function UsageView(props: { store: Store }) {
               )}
             </If>
           }>
-            <LiveQuotaTab store={s} account={l.usageAccount}
-              nativePaced={() => sections().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null)))} />
+            <LiveQuotaTab store={s} account={l.usageAccount} sections={sections} />
           </If>
-          <If when={l.usageTab() !== "cost" && sections().length}>
-            <RuntimeUsageReadings sections={sections} quota={l.usageTab() === "limits"} />
+          <If when={l.usageTab() === "tokens" && sections().length}>
+            <RuntimeUsageReadings sections={sections} quota={false} />
           </If>
         </View>
       </Scroll>

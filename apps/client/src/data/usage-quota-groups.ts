@@ -33,11 +33,14 @@ export type RuntimeQuotaGroup = {
 const WINDOW_ORDER = ["five_hour", "weekly", "primary", "secondary"];
 const rank = (window: string) => { const i = WINDOW_ORDER.indexOf(window); return i < 0 ? WINDOW_ORDER.length : i; };
 
-// The mean can hide one nearly exhausted account. A binding window ranks as zero
-// even when the runtime reports no percentage. Unknown non-binding windows sort last.
-function leastRemaining(window?: QuotaWindow): number {
-  if (!window) return Infinity;
-  return window.limited ? 0 : Math.min(...window.bars.map(bar => bar.limit.remaining ?? Infinity));
+// A limited account always outranks a measured zero. Never let a mean hide an exhausted account.
+// Match the status bar when a source derives its remaining share from 85% used.
+export const LOW_REMAINING = 1 - 0.85;
+export function quotaPriority(row: Pick<RuntimeLimitSummary, "remaining" | "limited">): number {
+  return row.limited ? -1 : row.remaining ?? Infinity;
+}
+export function leastRemaining(window?: QuotaWindow): number {
+  return window ? Math.min(...window.bars.map(bar => quotaPriority(bar.limit))) : Infinity;
 }
 
 /** Per runtime, the synced account ids in sorted order: 账号 1 is the first. Built from every machine, filtered or not. */

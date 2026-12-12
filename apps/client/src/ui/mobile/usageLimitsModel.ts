@@ -8,14 +8,15 @@ import { pct, untilText, windowLabel } from "../../data/limits";
 import { quotaGapMessage, type QuotaRefreshState } from "../../data/loading-copy";
 import type { MachineQuota } from "../../data/usage-quota";
 import type { ConnectionState, Runtime } from "../../data/types";
-import { SERIES } from "../../data/usageModel";
+import { RUNTIMES } from "../../data/runtime-registry";
+import { LOW_REMAINING } from "../../data/usage-quota-groups";
 import { notices, pace } from "../usage/quotaPace";
 
 /** A reported window; `model` is for the per-model weekly windows (the board's 每周 · Fable) once a machine reports them. */
 export type ReportedWindow = RuntimeLimitSummary & { model?: string };
 
 /** At or below this share left a bar is amber (the desktop's threshold). */
-export const LOW_REMAINING = 0.15;
+export { LOW_REMAINING };
 
 export type LimitRow = {
   /** The account (or, without account ids, the machine) this row is. */
@@ -182,7 +183,7 @@ export function limitsView(
       }
     }
   }
-  const sections = SERIES.flatMap(({ runtime }) => {
+  const sections = RUNTIMES.flatMap(({ label: runtime }) => {
     const slot = byRuntime.get(runtime);
     if (!slot) return [];
     const identified = [...slot.entries.values()].filter((e) => e.id !== null).sort((a, b) => a.id!.localeCompare(b.id!));

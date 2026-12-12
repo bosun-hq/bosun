@@ -14,3 +14,6 @@ apps/.bosun-release-client-*/
 # Local UI design references
 /bosun-uxui/
 /bosun-motion-ui/
+
+# Local experiments and generated protocol files
+/spikes/

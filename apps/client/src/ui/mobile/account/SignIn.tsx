@@ -236,7 +236,7 @@ export function VerificationPage(props: { form: Flow; email: string; resendAt: n
           primary
           disabled={busy() || !ready()}
           onPress={submit}
-          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" /> : undefined}
+          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor={ink.onPrimary} /> : undefined}
         />
         <View class="flex-row flex-wrap items-center justify-center gap-1">
           <Text class="text-[13px] text-description">没收到验证码？</Text>

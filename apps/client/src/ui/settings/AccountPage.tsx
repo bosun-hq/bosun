@@ -1,7 +1,7 @@
 import { generateRecoveryPassphrase } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
-import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
-import { Checkbox, Dialog, Popover } from "nsh/base";
+import { cleanup, computed, createAnimatedValue, effect, Image, platform, reduceMotion, safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
+import { Dialog, Popover } from "nsh/base";
 import type { ConnectionState } from "../../data/types";
 import type { RecoveryBackupPort, RecoveryBackupState, SignOutOptions } from "../../enrollment/account";
 import { enrollmentError } from "../../enrollment/adapter";
@@ -12,9 +12,10 @@ import { recoveryTestDirty, relayDirty, renameDirty } from "../../enrollment/dir
 import { LocalAccountDetachError } from "../../enrollment/local-mode";
 import { guardedDialog } from "../closePolicy";
 import { Actions, SecretField } from "../enrollment/parts";
-import { Button, buttonPress, Dot, Icon, ink } from "../kit";
+import { Checkbox, Button, buttonPress, Dot, Icon, ink } from "../kit";
 import { measured } from "../measure";
-import { animateTo, EASE, MOTION } from "../motion";
+import { glidingHighlight } from "../glidingHighlight";
+import { animateTo, EASE, MOTION, popupMotion } from "../motion";
 import circleCheck from "./assets/circle-check.svg";
 import github from "./assets/github.svg";
 import key from "./assets/key.svg";
@@ -48,7 +49,10 @@ export function Glyph(props: { name: GlyphName; size?: number; tint?: "descripti
  */
 export function Modal(props: {
   id: string; title: string; close: () => void; children: JSX.Element | ((request: () => void) => JSX.Element);
-  footer?: JSX.Element;
+  footer?: JSX.Element | ((request: () => void) => JSX.Element);
+  closeID?: string;
+  /** Multi-step forms own their individual scroll regions and action rows. */
+  stepLayout?: boolean;
   width?: number;
   height?: number; constrainHeight?: boolean; dismissable?: boolean;
   /** Whether closing now loses a typed value. Absent: the dialog holds nothing. */
@@ -72,17 +76,27 @@ export function Modal(props: {
   effect(() => {
     const exit = !!leaving();
     const easing = exit ? EASE.in : EASE.out;
-    const duration = exit ? 130 : sheet() ? MOTION.structural : MOTION.standard;
+    const duration = exit ? (sheet() ? 140 : 130) : sheet() ? MOTION.structural : MOTION.standard;
     let active = true;
     void animateTo(backdrop, exit ? 0 : 1, exit ? 130 : 180, easing);
-    void animateTo(panel, exit ? 0 : 1, duration, easing).then(({ finished }) => {
-      if (active && exit && finished) props.close();
+    void animateTo(panel, exit ? 0 : 1, duration, easing).then(() => {
+      // A superseding effect or unmount clears active. An interrupted exit
+      // without a successor must still retire the disabled surface.
+      if (active && exit) props.close();
     });
     return () => { active = false; };
   });
   const request = () => guard.request("button");
   // Read once: a child that is an element is made on each read of `props.children`.
   const body = () => { const children = props.children; return typeof children === "function" ? children(request) : children; };
+  const footer = () => {
+    const slot = props.footer;
+    if (slot === undefined) return;
+    return <View class="shrink-0" ref={measured(`desk:modal-footer:${props.id}`)} testID={`${props.id}:footer`}>
+      {typeof slot === "function" ? slot(request) : slot}
+    </View>;
+  };
+  cleanup(() => { void panel.stop(); void backdrop.stop(); });
   const maxH = () => windowSize().height - (sheet() ? safeArea().top + 16 : 48);
   const contentHeight = () => props.constrainHeight ? Math.min(props.height ?? 240, maxH()) : maxH();
   return <Dialog open testID={props.id} animation="none" accessibilityLabel={props.title}
@@ -92,22 +106,30 @@ export function Modal(props: {
     style={{ width: windowSize().width, height: windowSize().height }}>
     <View ref={measured(`desk:modal:${props.id}`)} testID={`${props.id}:panel`}
       disabled={!!leaving()} accessibilityElementsHidden={!!leaving()} captureKeys={leaving() ? "all" : "none"}
-      class={`min-h-0 shrink gap-3.5 bg-surface shadow-lg ${sheet() ? "rounded-t-[20px] px-5 pt-3.5" : "rounded-2xl px-6 pt-5"}`}
+      class={`min-h-0 shrink gap-3.5 border-hairline bg-surface shadow-lg ${sheet() ? "rounded-t-[20px] border-t px-5 pt-3.5" : "rounded-2xl border px-6 pt-5"}`}
       style={{
         width: sheet() ? windowSize().width : Math.min(props.width ?? 420, windowSize().width - 32),
         maxHeight: contentHeight(), paddingBottom: sheet() ? Math.max(20, safeArea().bottom) : 20,
         pointerEvents: leaving() ? "none" : "auto", opacity: panel,
         transform: sheet() ? [{ translateY: slide }] : [{ translateY: lift }, { scale }],
       }}>
-      <If when={sheet()}>
-        <View testID={`${props.id}:grabber`} class="h-1 w-9 shrink-0 self-center rounded-full bg-fill-strong" />
-      </If>
       <If when={leaving() ? leaving() === "confirm" : guard.confirming()} else={<>
-        <Text class="shrink-0 text-lg font-medium leading-[26px] text-title">{props.title}</Text>
-        <Scroll ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">
-          {body()}
-        </Scroll>
-        {props.footer}
+        <View class="shrink-0 flex-row items-center gap-3">
+          <Text role="header" class="min-w-0 flex-1 text-lg font-medium leading-[26px] text-title">{props.title}</Text>
+          <If when={sheet() || !!props.closeID}>
+            <View testID={props.closeID ?? `${props.id}:close`} role="button" accessibilityLabel="关闭" disabled={props.dismissable === false}
+              class="h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-fill active:bg-fill-strong disabled:opacity-[.45]"
+              hitSlop={6} onPress={request} focusVisibleStyle={{ outlineWidth: 2, outlineColor: token("ring") }}>
+              <Icon name="x" size={16} color={ink.subtitle} />
+            </View>
+          </If>
+        </View>
+        <If when={props.stepLayout} else={
+          <Scroll testID={props.id + ":scroll"} ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">
+            {body()}
+          </Scroll>
+        }>{body()}</If>
+        {footer()}
       </>}><DiscardConfirm guard={guard} title={props.discardTitle} /></If>
     </View>
   </Dialog>;
@@ -158,17 +180,19 @@ function RelayDialog(props: { change: (address: string) => Promise<void>; close:
     }
   };
   return <Modal id="settings-relay-dialog" title="更改服务器？" close={props.close} height={380} dismissable={!busy()}
-    dirty={() => relayDirty(value())} discardTitle="放弃服务器地址?">{(request) => <>
+    dirty={() => relayDirty(value())} discardTitle="放弃服务器地址?"
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="settings-relay-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} /></View>
+        <DangerButton id="settings-relay-confirm" label="更改并退出登录" text={busy() ? "正在检查…" : "更改并退出登录"} busy={busy() || !value().trim()}
+          onPress={() => { if (!busy()) void confirm(); }} />
+      </View>
+    )}>
     <SecretField id="settings-relay-input" label="服务器地址" autoFocus value={value()} masked={false}
       set={next => { value.set(next); if (error()) error.set(null); }} submit={() => void confirm()} disabled={busy()} />
     <Bullets lines={["这台设备上的登录信息和密钥会被清除", "之后用新服务器重新登录；原服务器上的账号不受影响"]} />
     <If when={error()}>{message => <Text testID="settings-relay-error" class="text-sm text-danger">{message()}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="settings-relay-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} /></View>
-      <DangerButton id="settings-relay-confirm" label="更改并退出登录" text={busy() ? "正在检查…" : "更改并退出登录"} busy={busy() || !value().trim()}
-        onPress={() => { if (!busy()) void confirm(); }} />
-    </View>
-  </>}</Modal>;
+  </Modal>;
 }
 
 function RenameDialog(props: { device: SettingsDevice; rename: (name: string) => Promise<void>; close: () => void }) {
@@ -176,31 +200,45 @@ function RenameDialog(props: { device: SettingsDevice; rename: (name: string) =>
   const start = isPlaceholderName(props.device.name) ? "" : props.device.name;
   const value = signal(start);
   const failed = signal(false);
-  const canSave = () => { const name = value().trim(); return name !== "" && name !== props.device.name; };
+  const busy = signal(false);
+  let active = true;
+  cleanup(() => { active = false; });
+  const canSave = () => { const name = value().trim(); return !busy() && name !== "" && name !== props.device.name; };
   const save = async () => {
     if (!canSave()) return;
-    try { await props.rename(value()); props.close(); } catch { failed.set(true); }
+    busy.set(true);
+    failed.set(false);
+    try {
+      await props.rename(value());
+      if (active) props.close();
+    } catch {
+      if (active) { failed.set(true); busy.set(false); }
+    }
   };
-  return <Modal id="settings-rename-dialog" title="重命名" close={props.close} height={220}
-    dirty={() => renameDirty(value(), start)} discardTitle="放弃修改?">{(request) => <>
-    <SecretField id="settings-rename-input" label="名称" autoFocus value={value()} set={value.set} submit={() => void save()} disabled={false} masked={false}
+  return <Modal id="settings-rename-dialog" title="重命名" close={props.close} height={220} dismissable={!busy()}
+    dirty={() => renameDirty(value(), start)} discardTitle="放弃修改?"
+    footer={request => (
+      <Actions>
+        <View class="flex-1" />
+        <Button testID="settings-rename-cancel" disabled={busy()} label="取消" variant="tertiary" onPress={request} />
+        <Button testID="settings-rename-save" busy={busy()} label={busy() ? "正在保存…" : "保存"} variant="primary" disabled={!canSave()} onPress={() => void save()} />
+      </Actions>
+    )}>
+    <SecretField id="settings-rename-input" label="名称" autoFocus value={value()} set={value.set} submit={() => void save()} disabled={busy()} masked={false}
       placeholder={start === "" ? UNNAMED_MACHINE : undefined} />
     <If when={failed()}><Text class="text-sm text-danger">名称未能保存，请重试。</Text></If>
-    <Actions>
-      <View class="flex-1" />
-      <Button testID="settings-rename-cancel" label="取消" variant="tertiary" onPress={request} />
-      <Button testID="settings-rename-save" label="保存" variant="primary" disabled={!canSave()} onPress={() => void save()} />
-    </Actions>
-  </>}</Modal>;
+  </Modal>;
 }
 
 function SecurityCodeDialog(props: { device: SettingsDevice; code: string[]; close: () => void }) {
-  return <Modal id="settings-security-dialog" title={`${props.device.name} 的安全码`} close={props.close} height={240}>
+  return <Modal id="settings-security-dialog" title={`${props.device.name} 的安全码`} close={props.close} height={240}
+    footer={request => (
+      <Actions><View class="flex-1" /><Button testID="settings-security-close" label="完成" variant="primary" onPress={request} /></Actions>
+    )}>
     <View testID="settings-security-code" class="self-start rounded-xl bg-fill-weak px-5 py-3">
       <Text class="font-mono text-base font-semibold text-title">{props.code.slice(0, 4).join(" ")}</Text>
       <Text class="font-mono text-base font-semibold text-title">{props.code.slice(4).join(" ")}</Text>
     </View>
-    <Actions><View class="flex-1" /><Button testID="settings-security-close" label="完成" variant="primary" onPress={props.close} /></Actions>
   </Modal>;
 }
 
@@ -290,7 +328,15 @@ function PassphraseVaultDialog(props: { backup: RecoveryBackupPort; close: () =>
   return <Modal id="settings-passphrase-dialog" title={props.backup.state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"}
     close={props.close} height={needsCode() ? 420 : 340} dismissable={!busy()}
     dirty={() => recoveryCode().trim() !== "" || passphrase().trim() !== "" || confirm().trim() !== ""}
-    discardTitle="放弃恢复口令?">{(request) => <>
+    discardTitle="放弃恢复口令?"
+    footer={request => (
+      <Actions>
+        <View class="flex-1" />
+        <Button testID="settings-passphrase-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
+        <Button testID="settings-passphrase-save" label={busy() ? "正在加密并保存…" : "保存"} variant="primary" busy={busy()}
+          disabled={busy() || !passphrase().trim() || !confirm().trim()} onPress={() => void submit()} />
+      </Actions>
+    )}>
     <Text class="text-xs leading-[18px] text-description">恢复口令会在本机加密你的恢复密钥后上传密文，服务器无法看到口令或记录内容。</Text>
     <If when={needsCode()}>
       <SecretField id="settings-passphrase-recovery-input" label="当前恢复码" autoFocus value={recoveryCode()}
@@ -301,18 +347,12 @@ function PassphraseVaultDialog(props: { backup: RecoveryBackupPort; close: () =>
       set={next => { passphrase.set(next); if (error()) error.set(null); }} submit={() => void submit()} disabled={busy()} />
     <SecretField id="settings-passphrase-confirm" label="确认恢复口令" value={confirm()} masked={!reveal()}
       set={next => { confirm.set(next); if (error()) error.set(null); }} submit={() => void submit()} disabled={busy()} />
-    <View class="flex-row items-center gap-2">
+    <View class="flex-row flex-wrap items-center gap-2">
       <Button testID="settings-passphrase-generate" compact label="随机生成 4 词口令" disabled={busy()} onPress={generate} />
       <Button testID="settings-passphrase-reveal" compact variant="tertiary" label={reveal() ? "隐藏口令" : "显示口令"} disabled={busy()} onPress={() => reveal.update(v => !v)} />
     </View>
     <If when={error()}>{message => <Text testID="settings-passphrase-error" class="text-sm text-danger">{message()}</Text>}</If>
-    <Actions>
-      <View class="flex-1" />
-      <Button testID="settings-passphrase-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
-      <Button testID="settings-passphrase-save" label={busy() ? "正在加密并保存…" : "保存"} variant="primary" busy={busy()}
-        disabled={busy() || !passphrase().trim() || !confirm().trim()} onPress={() => void submit()} />
-    </Actions>
-  </>}</Modal>;
+  </Modal>;
 }
 
 function ClearPassphraseDialog(props: { backup: RecoveryBackupPort; close: () => void }) {
@@ -330,14 +370,16 @@ function ClearPassphraseDialog(props: { backup: RecoveryBackupPort; close: () =>
       busy.set(false);
     }
   };
-  return <Modal id="settings-passphrase-clear-dialog" title="删除恢复口令？" close={props.close} height={260} dismissable={!busy()}>
+  return <Modal id="settings-passphrase-clear-dialog" title="删除恢复口令？" close={props.close} height={260} dismissable={!busy()}
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="settings-passphrase-clear-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} /></View>
+        <DangerButton id="settings-passphrase-clear-confirm" label="删除恢复口令" text={busy() ? "正在删除…" : "删除恢复口令"} busy={busy()}
+          onPress={() => { if (!busy()) void confirm(); }} />
+      </View>
+    )}>
     <Bullets lines={["服务器上的加密恢复口令备份将被立即删除", "不会影响当前已登录设备，但所有设备离线时只能使用恢复码"]} />
     <If when={error()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="settings-passphrase-clear-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
-      <DangerButton id="settings-passphrase-clear-confirm" label="删除恢复口令" text={busy() ? "正在删除…" : "删除恢复口令"} busy={busy()}
-        onPress={() => { if (!busy()) void confirm(); }} />
-    </View>
   </Modal>;
 }
 
@@ -356,14 +398,16 @@ function LocalOnlyDialog(props: { backup: RecoveryBackupPort; close: () => void 
       busy.set(false);
     }
   };
-  return <Modal id="settings-local-only-dialog" title="切换为仅本地保管恢复密钥？" close={props.close} height={300} dismissable={!busy()}>
+  return <Modal id="settings-local-only-dialog" title="切换为仅本地保管恢复密钥？" close={props.close} height={300} dismissable={!busy()}
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="settings-local-only-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} /></View>
+        <DangerButton id="settings-local-only-confirm" label="确认仅本地保管" text={busy() ? "正在处理…" : "确认仅本地保管"} busy={busy()}
+          onPress={() => { if (!busy()) void confirm(); }} />
+      </View>
+    )}>
     <Bullets lines={["立即删除服务器上的所有恢复口令备份，并清除系统钥匙串同步副本", "此后新设备加入仅能由已登录设备批准，或手动输入离线恢复码", "请确认你已离线保存好恢复码，否则丢失全部设备后记录无法找回"]} />
     <If when={error()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="settings-local-only-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
-      <DangerButton id="settings-local-only-confirm" label="确认仅本地保管" text={busy() ? "正在处理…" : "确认仅本地保管"} busy={busy()}
-        onPress={() => { if (!busy()) void confirm(); }} />
-    </View>
   </Modal>;
 }
 
@@ -382,20 +426,22 @@ function RecoveryTestDialog(props: { test: (code: string) => Promise<boolean>; c
     } catch { state.set("no"); }
   };
   return <Modal id="settings-recovery-dialog" title="测试恢复码" close={props.close} height={260}
-    dirty={() => recoveryTestDirty(value(), state())} discardTitle="放弃恢复码?">{(request) => <>
+    dirty={() => recoveryTestDirty(value(), state())} discardTitle="放弃恢复码?"
+    footer={request => (
+      <Actions>
+        <View class="flex-1" />
+        <If when={state() !== "ok"} else={<Button testID="settings-recovery-close" label="完成" variant="primary" onPress={request} />}>
+          <Button testID="settings-recovery-cancel" label="取消" variant="tertiary" onPress={request} />
+          <Button testID="settings-recovery-submit" label={state() === "busy" ? "正在检查…" : "测试"} variant="primary" busy={state() === "busy"}
+            disabled={state() === "busy" || !value().trim()} onPress={() => void submit()} />
+        </If>
+      </Actions>
+    )}>
     <SecretField id="settings-recovery-input" label="恢复码" autoFocus value={value()} set={next => { value.set(next); if (state() === "no") state.set("idle"); }}
       submit={() => void submit()} disabled={state() === "busy" || state() === "ok"} />
     <If when={state() === "ok"}><Text testID="settings-recovery-ok" class="text-sm font-medium text-success-fg">恢复码有效</Text></If>
     <If when={state() === "no"}><Text testID="settings-recovery-mismatch" class="text-sm text-danger">恢复码不匹配，请检查你保存的那份。</Text></If>
-    <Actions>
-      <View class="flex-1" />
-      <If when={state() !== "ok"} else={<Button testID="settings-recovery-close" label="完成" variant="primary" onPress={props.close} />}>
-        <Button testID="settings-recovery-cancel" label="取消" variant="tertiary" onPress={request} />
-        <Button testID="settings-recovery-submit" label={state() === "busy" ? "正在检查…" : "测试"} variant="primary" busy={state() === "busy"}
-          disabled={state() === "busy" || !value().trim()} onPress={() => void submit()} />
-      </If>
-    </Actions>
-  </>}</Modal>;
+  </Modal>;
 }
 
 function SignOutDialog(props: { signOut: (options?: SignOutOptions) => Promise<void>; hasOtherClient: boolean; close: () => void }) {
@@ -423,41 +469,42 @@ function SignOutDialog(props: { signOut: (options?: SignOutOptions) => Promise<v
       busy.set(false);
     }
   };
-  return <Modal id="settings-signout-dialog" title="退出登录？" close={props.close} height={props.hasOtherClient ? 300 : 260} dismissable={!busy()}>
+  return <Modal id="settings-signout-dialog" title="退出登录？" close={props.close} height={props.hasOtherClient ? 300 : 260} dismissable={!busy()}
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="settings-signout-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} /></View>
+        <If when={canForceOffline()}>
+          <DangerButton id="settings-signout-force" label="仍要退出" text={busy() ? "正在退出…" : "仍要退出"} busy={busy()}
+            onPress={() => { if (!busy()) void confirm(true); }} />
+        </If>
+        <If when={!canForceOffline()}>
+          <DangerButton id="settings-signout-confirm" label="退出登录" text={busy() ? "正在退出…" : "退出登录"} busy={busy()}
+            onPress={() => { if (!busy()) void confirm(false); }} />
+        </If>
+      </View>
+    )}>
     <Bullets lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "下次只需使用邮箱、GitHub 或 Google 登录即可自动同步工作区"]} />
     <If when={props.hasOtherClient}>
       <Checkbox testID="settings-signout-revoke" checked={effectiveRevoke()} disabled={busy()}
-        onChange={({ checked }) => revokeDevice.set(checked)} class="mt-2 flex-row items-center gap-2"
-        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}
-        indicatorClass="h-[17px] w-[17px] items-center justify-center rounded-[3px] border border-input checked:border-primary checked:bg-primary"
-        indicator={<If when={effectiveRevoke()}><Icon name="check" size={13} color={ink.onPrimary} /></If>}>
+        onChange={({ checked }) => revokeDevice.set(checked)} class="mt-2 flex-row items-center gap-2">
         <Text class="text-xs text-subtitle">同时从账号设备列表移除这台设备</Text>
       </Checkbox>
     </If>
     <If when={failed()}>{message => <Text class="text-sm text-danger">{message()}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="settings-signout-cancel" label="取消" variant="tertiary" onPress={props.close} disabled={busy()} /></View>
-      <If when={canForceOffline()}>
-        <DangerButton id="settings-signout-force" label="仍要退出" text={busy() ? "正在退出…" : "仍要退出"} busy={busy()}
-          onPress={() => { if (!busy()) void confirm(true); }} />
-      </If>
-      <If when={!canForceOffline()}>
-        <DangerButton id="settings-signout-confirm" label="退出登录" text={busy() ? "正在退出…" : "退出登录"} busy={busy()}
-          onPress={() => { if (!busy()) void confirm(false); }} />
-      </If>
-    </View>
   </Modal>;
 }
 
 function RemoveDialog(props: { device: SettingsDevice; remove: () => void; close: () => void; note?: string | undefined }) {
   const name = () => props.device.name;
-  return <Modal id="settings-remove-dialog" title={`移除 ${name()}？`} close={props.close} height={320}>
+  return <Modal id="settings-remove-dialog" title={`移除 ${name()}？`} close={props.close} height={320}
+    footer={request => (
+      <View class="mt-1.5 flex-row flex-wrap items-center justify-end gap-2">
+        <View class="shrink-0"><Button testID="settings-remove-cancel" label="取消" variant="tertiary" onPress={request} /></View>
+        <DangerButton id="settings-remove-confirm" label={`移除 ${name()}`} onPress={props.remove} />
+      </View>
+    )}>
     <Bullets lines={removalLines(props.device)} />
     <If when={props.note}>{(text) => <Text testID="settings-remove-note" class="text-sm text-warning-fg">{text()}</Text>}</If>
-    <View class="mt-1.5 flex-row items-center justify-end gap-2">
-      <View class="shrink-0"><Button testID="settings-remove-cancel" label="取消" variant="tertiary" onPress={props.close} /></View>
-      <DangerButton id="settings-remove-confirm" label={`移除 ${name()}`} onPress={props.remove} />
-    </View>
   </Modal>;
 }
 
@@ -467,9 +514,13 @@ function glyphOf(device: SettingsDevice): GlyphName {
   return /mini/i.test(device.name) ? "mini" : "notebook";
 }
 
-export function MenuItem(props: { id: string; label: string; danger?: boolean; onPress: () => void }) {
-  return <View testID={props.id} role="button" accessibilityLabel={props.label} onPress={props.onPress}
-    class="h-8 justify-center rounded-lg px-2.5 hover:bg-fill-weak active:bg-fill-weak">
+export function MenuItem(props: {
+  id: string; label: string; danger?: boolean; onPress: () => void; highlight?: ReturnType<typeof glidingHighlight>;
+}) {
+  const hover = props.highlight?.item(!!props.danger);
+  return <View {...hover} testID={props.id} role="button" accessibilityLabel={props.label} onPress={props.onPress}
+    focusVisibleStyle={{ outlineWidth: 2, outlineColor: token("ring") }}
+    class="h-8 justify-center rounded-lg px-2.5" classList={{ "hover:bg-danger-bg": !hover && !!props.danger }}>
     <Text class="text-sm" classList={{ "text-title": !props.danger, "text-danger": !!props.danger }}>{props.label}</Text>
   </View>;
 }
@@ -479,6 +530,7 @@ function DeviceRow(props: {
   removal?: RemovalState;
 }) {
   const menu = signal(false);
+  const motion = computed(() => popupMotion("bottom", "end"));
   const choose = (action?: () => void) => () => { menu.set(false); action?.(); };
   const removed = () => !!props.device.removed;
   const detail = () => [props.device.kind === "machine" ? "机器" : props.device.machine ? "客户端 · 机器" : "客户端",
@@ -489,6 +541,21 @@ function DeviceRow(props: {
   const status = () => removed() ? "已移除" : pending() ? REMOVING : props.device.online === true ? "在线" : props.device.online === false ? (props.device.lastSeen ? `${props.device.lastSeen}在线` : "离线") : undefined;
   const failure = () => { const r = removal(); return r?.state === "failed" ? r.text : undefined; };
   const retry = () => { const r = removal(); return r?.state === "failed" && r.retry; };
+  const MenuRows = () => {
+    const highlight = glidingHighlight();
+    return <View class="relative" onMouseLeave={highlight.hide}>
+      <View testID="device-menu-highlight" class={highlight.class()} style={highlight.style()} />
+      <If when={props.rename}>
+        <MenuItem highlight={highlight} id={`settings-device-rename:${props.device.id}`} label="重命名" onPress={choose(props.rename)} />
+      </If>
+      <If when={props.securityCode}>
+        <MenuItem highlight={highlight} id={`settings-device-security:${props.device.id}`} label="查看安全码" onPress={choose(props.securityCode)} />
+      </If>
+      <If when={props.remove}>
+        <MenuItem highlight={highlight} id={`settings-device-remove:${props.device.id}`} label="移除设备" danger onPress={choose(props.remove)} />
+      </If>
+    </View>;
+  };
   const hasMenu = () => !removed() && !pending() && !!(props.rename || props.securityCode || props.remove);
   return <View testID={`settings-device:${props.device.id}`} class="min-h-[58px] flex-row items-center gap-3.5 px-1 py-2.5"
     classList={{ "border-t border-hairline": !props.first }}>
@@ -509,19 +576,12 @@ function DeviceRow(props: {
       <Text class="text-xs text-description">{text()}</Text>
     </View>}</If>
     <If when={hasMenu()} else={<If when={removed() || pending()}><View class="w-8 shrink-0" /></If>}>
-      <Popover open={menu()} onOpenChange={({ open }) => menu.set(open)} placement="bottom" align="end"
+      <Popover popupStyle={motion().style} popupStartingStyle={motion().start} popupEndingStyle={motion().end}
+        open={menu()} onOpenChange={({ open }) => menu.set(open)} placement="bottom" align="end"
         trigger={<View testID={`settings-device-menu:${props.device.id}`} role="button" accessibilityLabel={`${props.device.name} 的更多操作`}
           class="h-8 w-8 shrink-0 items-center justify-center rounded-full hover:bg-fill-weak active:bg-fill"><Glyph name="more" size={18} tint="subtitle" /></View>}
         popupClass="w-[184px] rounded-xl border border-hairline bg-popover p-1 shadow-md">
-        <If when={props.rename}>
-          <MenuItem id={`settings-device-rename:${props.device.id}`} label="重命名" onPress={choose(props.rename)} />
-        </If>
-        <If when={props.securityCode}>
-          <MenuItem id={`settings-device-security:${props.device.id}`} label="查看安全码" onPress={choose(props.securityCode)} />
-        </If>
-        <If when={props.remove}>
-          <MenuItem id={`settings-device-remove:${props.device.id}`} label="移除设备" danger onPress={choose(props.remove)} />
-        </If>
+        <MenuRows />
       </Popover>
     </If>
   </View>;

@@ -18,12 +18,31 @@ function textFile(text: string, date: Date): PickedFileEntry {
   return { name, type: file.type, size: file.size, file };
 }
 
+function clipboardName(uri: string) {
+  const component = uri.replace(/\/+$/, "").split("/").at(-1) ?? "";
+  try { return decodeURIComponent(component); }
+  catch { return component; }
+}
+
+/** Some platforms report the same selection in both formats. Consume one
+ * matching URL per File, preserving distinct paths that share a basename. */
+function unmatchedUris(files: readonly File[], uris: readonly string[]) {
+  const counts = new Map<string, number>();
+  for (const file of files) counts.set(file.name, (counts.get(file.name) ?? 0) + 1);
+  return [...new Set(uris)].filter(uri => {
+    const name = clipboardName(uri);
+    const remaining = counts.get(name);
+    if (!remaining) return true;
+    counts.set(name, remaining - 1);
+    return false;
+  });
+}
+
 /** File-manager pastes carry file URLs, never read a path out of the pasted text.
  * The native side verifies that the URL is still on the clipboard before opening it. */
 async function localEntry(uri: string): Promise<PickedFileEntry> {
-  let name = "文件";
+  const name = clipboardName(uri) || "文件";
   try {
-    name = decodeURIComponent(uri.split("/").at(-1) ?? "") || name;
     const { bytes, mime, size } = await attachmentExport.readPastedFile(uri);
     return { name, type: mime, size, file: new File([new Uint8Array(bytes)], name, { type: mime }) };
   } catch {
@@ -39,7 +58,8 @@ export async function handleComposerPaste(
   event: Payload, input: { insertText(text: string): void } | undefined, store: PasteStore,
   newThreadMachine?: () => string | undefined,
 ) {
-  const { files, uris, text } = event;
+  const { files, text } = event;
+  const uris = unmatchedUris(files, event.uris);
   const plain = !files.length && !uris.length;
   if (plain && new TextEncoder().encode(text).byteLength <= PASTE_TEXT_LIMIT) {
     if (text) input?.insertText(text);
@@ -71,7 +91,7 @@ export async function handleComposerPaste(
       if (target() === id) limit();
       return;
     }
-    if (plain && pending[0]) pending[0].pastedText = true;
+    if (plain && pending[0]?.picked) pending[0].pastedText = true;
     if (newThreadMachine) await store.addNewThreadAttachments(pending, id ?? undefined);
     else await store.addAttachments(pending);
   } catch {

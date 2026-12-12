@@ -40,7 +40,7 @@ export function usageQuota(
       const windows = login === "logged_in" && !filter.account && !accounts.some(account => account.windows.length)
         ? limits.filter(limit => (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now)) : [];
       if (!activeOnly && !filter.account && !windows.length && !accounts.some(a => a.windows.length) &&
-          nativeUsage?.some(reading => reading.unit === "%")) {
+          nativeUsage?.length) {
         hasNativeQuota = true;
         return [];
       }
