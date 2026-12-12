@@ -2,7 +2,7 @@ import { computed, effect, signal, Text, View, type JSX } from "nsh";
 import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
 import { runnableRuntimes, runtimeAuthenticated } from "../../models";
 import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
-import { runtimeNames, windowLabels } from "../../data/runtime-labels";
+import { runtimeLoginLabel, runtimeNames, windowLabels } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
 import { signInCommands } from "../../data/sign-in-commands";
 import { runtimeUpdateRow, updateAgo } from "../../data/runtime-updates";
@@ -18,7 +18,7 @@ import { Section, Toggle } from "./parts";
 type Context = { machine: Machine; store?: Store | undefined; leave?: (() => void) | undefined };
 export const installed = (machine: Machine) => machine.installedRuntimes ?? machine.runtimes ?? [];
 const disabled = (m: Machine, id: RuntimeId) => !!m.machineSettings?.runtimePreferences?.disabled.includes(id);
-const login = (rt: RuntimeSummary) => rt.apiKeyAuth ? "API 密钥授权" : rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
+const login = (rt: RuntimeSummary) => runtimeLoginLabel(rt) ?? "登录状态未知";
 const accounts = (props: Context, rt: RuntimeSummary) => props.store?.limits?.accounts().filter(account =>
   account.runtime === runtimeNames[rt.id] && account.machines.includes(props.machine.id)) ?? [];
 const newer = (rt: RuntimeSummary, now: number) => rt.update && runtimeUpdateView(rt.update, rt.id, now).update.status === "newer";

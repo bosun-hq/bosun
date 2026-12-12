@@ -1,5 +1,7 @@
 import { expect, test } from "nsh/test";
 import { readRuntimeSummaries } from "@bosun/identity";
+import { runtimeDetails } from "./src/data/runtime-labels";
+import { runtimeFacts } from "./src/ui/mobile/settings/settingsModel";
 import type { Machine } from "./src/data/types";
 import { carriedChoice, choiceLabel, choiceParts, isValidChoice, installedRuntimes, previewMachine, runtimeCatalogs, validChoice, visibleRuntimes } from "./src/models";
 import { modelCatalogs } from "./testing/modelCatalogs";
@@ -87,6 +89,8 @@ test("only explicit healthy Codex API-key sign-in unlocks model selection withou
   expect(validChoice(runtimeCatalogs(machine, ["Codex"]))).toEqual({ runtime: "Codex" });
   expect(visibleRuntimes(machine)).toEqual([]);
   expect(machine.runtimes?.[0]?.accountCount).toBeNull();
+  expect(runtimeDetails(machine.runtimes![0]!)).toContain("API 密钥授权");
+  expect(runtimeFacts(machine, "codex", 0).login).toBe("API 密钥授权");
   for (const change of [{ apiKeyAuth: false }, { apiKeyAuth: "true" }, { login: "logged_out" },
     { login: undefined }, { healthy: false }, { id: "claude" }]) {
     machine.runtimes = readRuntimeSummaries([{ ...row, ...change }]);

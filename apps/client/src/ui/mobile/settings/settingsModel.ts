@@ -4,7 +4,7 @@ import { runnableRuntimes } from "../../../models";
 // empty list and the page does not draw that piece: nothing here is made up.
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
 import type { Machine } from "../../../data/types";
-import { EXPERIMENTAL_TAG, runtimeNames } from "../../../data/runtime-labels";
+import { EXPERIMENTAL_TAG, runtimeLoginLabel, runtimeNames } from "../../../data/runtime-labels";
 import { runtimeRowBlock } from "../../../data/native-profiles";
 import { reportedRuntimes, runtimeById, settingsRuntimes } from "../../../data/runtime-registry";
 import type { AccountChatSettings } from "../../../data/chatSettings";
@@ -47,7 +47,7 @@ export type RuntimeFacts = {
   /** False when a non-null inventory has no entry for it: the row says 未安装. */
   installed: boolean;
   version?: string;
-  login?: "已登录" | "未登录";
+  login?: NonNullable<ReturnType<typeof runtimeLoginLabel>>;
   /** DSH only: what the machine reports about log upload and telemetry. */
   privacy?: string;
   /** Antigravity: "实验性". */
@@ -76,11 +76,12 @@ export function runtimeFacts(machine: Pick<Machine, "runtimes">, id: RuntimeSumm
   if (!runtime) return { id, name, installed: false, ...tag };
   const blocked = runtimeRowBlock(id, runtime, "");
   const dshPrivacy = privacyText(runtime.privacy);
+  const login = runtimeLoginLabel(runtime);
   const limit = runtime.limits.find(entry => entry.remaining !== null && runtimeLimitIsCurrent(entry, now));
   return {
     id, name, installed: true, ...tag, ...(blocked && { blocked }),
     ...(runtime.version && { version: runtime.version }),
-    ...(runtime.login !== "unknown" && { login: runtime.login === "logged_in" ? "已登录" as const : "未登录" as const }),
+    ...(login && { login }),
     ...(runtimeById(id)?.settings.privacy && dshPrivacy && { privacy: dshPrivacy }),
     ...(limit && {
       quota: {

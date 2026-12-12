@@ -6,9 +6,12 @@ export { EXPERIMENTAL_RUNTIMES, EXPERIMENTAL_TAG, runtimeNames };
 /** A runtime label with its experimental tag where it has one ("Antigravity · 实验性"). */
 export const runtimeTitle = (label: string): string => EXPERIMENTAL_RUNTIMES.has(label) ? `${label} · ${EXPERIMENTAL_TAG}` : label;
 
-const loginLabels: Record<RuntimeSummary["login"], string> = {
-  logged_in: "已登录", logged_out: "未登录", unknown: "登录状态未知",
-};
+const loginLabels = {
+  logged_in: "已登录", logged_out: "未登录", unknown: undefined,
+} as const satisfies Record<RuntimeSummary["login"], string | undefined>;
+
+export const runtimeLoginLabel = (runtime: RuntimeSummary) =>
+  runtime.apiKeyAuth ? "API 密钥授权" : loginLabels[runtime.login];
 
 export const windowLabels: Record<RuntimeLimitSummary["window"], string> = {
   five_hour: "5 小时额度", weekly: "每周额度", primary: "主要额度", secondary: "次要额度", unknown: "额度",
@@ -17,7 +20,7 @@ export const windowLabels: Record<RuntimeLimitSummary["window"], string> = {
 export function runtimeDetails(runtime: RuntimeSummary): string {
   const version = runtime.version ?? "版本未知";
   const accounts = runtime.accountCount === null ? "账号数未知" : `${runtime.accountCount} 个账号`;
-  return `${version} · ${loginLabels[runtime.login]} · ${accounts}`;
+  return `${version} · ${runtimeLoginLabel(runtime) ?? "登录状态未知"} · ${accounts}`;
 }
 
 export function runtimeHealth(runtime: RuntimeSummary): string {

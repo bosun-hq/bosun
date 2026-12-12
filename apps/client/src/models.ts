@@ -2,7 +2,7 @@
 // these types are never serialized as commands or treated as a server capability.
 import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine, Runtime } from "./data/types";
-import { runtimeNames } from "./data/runtime-labels";
+import { runtimeById, runtimeNames } from "./data/runtime-registry";
 import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
@@ -26,7 +26,7 @@ type Inventory = Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChil
 /** Only a verified inventory can make a runtime visible. Settings and onboarding
  * deliberately read the full installed inventory so people can fix these states. */
 export function runtimeAuthenticated(row: RuntimeSummary) {
-  return row.login === "logged_in" || (row.id === "codex" && row.login === "unknown" &&
+  return row.login === "logged_in" || (runtimeById(row.id)?.apiKeyAuth === true && row.login === "unknown" &&
     row.healthy === true && row.apiKeyAuth === true);
 }
 
