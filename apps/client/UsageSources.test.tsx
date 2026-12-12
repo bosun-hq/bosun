@@ -85,6 +85,7 @@ test("refresh and removal target the chosen machine and removal requires confirm
   await app.waitFor("text:refresh:mac-mini:existing");
   await app.press("id:usage-source-remove:existing");
   await app.press("id:usage-source-remove-cancel");
+  await app.waitFor("id:usage-source-remove-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:usage-source:existing")).toBe(true);
   await app.press("id:usage-source-remove:existing");
   await app.press("id:usage-source-remove-confirm");

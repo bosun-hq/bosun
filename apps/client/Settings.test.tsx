@@ -161,6 +161,7 @@ test("account page shows the verified facts and wires its actions", async () => 
   await app.waitFor("id:settings-security-code");
   expect(app.texts().join("\n")).toContain("1A2B 3C4D 5E6F 7A8B");
   await app.press("id:settings-security-close");
+  await app.waitFor("id:settings-security-dialog", { state: "gone", timeout: 250 });
   await app.press("id:settings-add-device");
   await app.waitFor("id:settings-add-requested");
   await app.press("id:settings-signout");
