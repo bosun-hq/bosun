@@ -478,7 +478,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
           trigger={
             <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
               <Each of={recentUsage()} key={row => row.runtime}>{row =>
-                <If when={row().account} else={<StatusText testID={`quota:${row().runtime}`}>{runtimeShort(row().runtime)} · {row().text}</StatusText>}>
+                <If when={row().account} else={<StatusText testID={`quota:${row().runtime}`}>{`${runtimeShort(row().runtime)} · ${row().text ?? ""}`}</StatusText>}>
                   {account => <QuotaLine account={account()} width={props.width} now={now()} refresh={s.quotaRefresh()} />}
                 </If>
               }</Each>
