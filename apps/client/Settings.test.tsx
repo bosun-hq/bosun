@@ -45,7 +45,7 @@ test("sidebar follows the board: groups, machine sub-list and 权限 only when i
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000, host: { params: { page: "machines" } } });
   await app.waitFor("id:settings-machine:mac-mini");
   const nav = app.texts().join("\n");
-  for (const label of ["执行", "账号", "通用", "外观", "通知与锁屏", "聊天", "机器", "项目", "运行时", "账号与设备", "隐私与加密", "从 T3 导入", "关于"]) {
+  for (const label of ["执行", "账号", "通用", "外观", "通知与锁屏", "聊天", "机器", "项目", "智能体", "账号与设备", "隐私与加密", "从 T3 导入", "关于"]) {
     expect(nav).toContain(label);
   }
   expect(app.shows("id:settings-nav:permissions")).toBe(false);

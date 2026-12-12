@@ -41,49 +41,40 @@ test("the phone's runtimes group carries the same sentence", async () => {
 
 test("Claude Code and Codex rows offer their commands with copy buttons and no input", async () => {
   const app = await desktop();
-  expect(app.shows("id:sign-in:mac-mini:claude")).toBe(true);
-  // DSH has no known command, and Antigravity is not on this machine.
-  expect(app.shows("id:sign-in:mac-mini:dsh")).toBe(false);
-  expect(app.shows("id:sign-in:mac-mini:agy")).toBe(false);
-  // An unknown login (an API key) draws no signed-in mark.
-  expect(app.shows("id:settings-runtime:mac-mini:codex >> text:已登录")).toBe(false);
-
-  await app.press("id:sign-in:mac-mini:claude");
-  await app.waitFor("id:sign-in-sheet");
+  await app.press("id:settings-runtime:mac-mini:claude");
   expect(app.shows("id:sign-in-command:claude")).toBe(true);
   expect(app.shows("id:sign-in-command:/login")).toBe(true);
   await app.press("id:sign-in-copy:/login");
   expect(app.clipboard()).toBe("/login");
   await app.waitFor("id:sign-in-copy:/login >> text:已复制");
-  await expect(app.type("id:sign-in-sheet", "x")).rejects.toThrow();
-  await app.press("id:sign-in-close");
-  await app.waitFor("id:sign-in-sheet", { state: "gone" });
+  await expect(app.type("id:sign-in-where", "x")).rejects.toThrow();
 
-  await app.press("id:sign-in:mac-mini:codex");
-  await app.waitFor("id:sign-in-sheet");
+
+  await app.press("id:settings-runtime:mac-mini:codex");
+  await app.waitFor("id:runtime-detail:codex");
   await app.press("id:sign-in-copy:codex login --device-auth");
   expect(app.clipboard()).toBe("codex login --device-auth");
-  await expect(app.type("id:sign-in-sheet", "x")).rejects.toThrow();
+  await expect(app.type("id:sign-in-where", "x")).rejects.toThrow();
 });
 
 test("the phone's sheet shows the same commands, with no input and no terminal", async () => {
   const app = await phone();
   expect(app.shows("id:sign-in:dsh")).toBe(false);
-  await app.press("id:sign-in:codex");
-  await app.waitFor("id:sign-in-sheet");
+  await app.press("id:settings-runtime:mac-mini:codex");
+  await app.waitFor("id:runtime-detail:codex");
   await app.press("id:sign-in-copy:codex login");
   expect(app.clipboard()).toBe("codex login");
   expect(app.shows("id:sign-in-terminal")).toBe(false);
-  await expect(app.type("id:sign-in-sheet", "x")).rejects.toThrow();
-  await app.press("id:choice-close");
-  await app.waitFor("id:sign-in-sheet", { state: "gone" });
+  await expect(app.type("id:sign-in-where", "x")).rejects.toThrow();
+  await app.press("id:mobile-back");
+  await app.waitFor("id:runtime-detail:codex", { state: "gone" });
 });
 
 test("no terminal is offered where the machine allows none", async () => {
   for (const terminal of ["none", "disabled"]) {
     const app = await desktop({ terminal });
-    await app.press("id:sign-in:mac-mini:codex");
-    await app.waitFor("id:sign-in-sheet");
+    await app.press("id:settings-runtime:mac-mini:codex");
+    await app.waitFor("id:runtime-detail:codex");
     expect(app.shows("id:sign-in-terminal")).toBe(false);
     app.dispose();
   }
@@ -91,7 +82,7 @@ test("no terminal is offered where the machine allows none", async () => {
 
 test("the terminal shortcut closes settings, opens one terminal in the latest thread and types nothing", async () => {
   const app = await desktop();
-  await app.press("id:sign-in:mac-mini:codex");
+  await app.press("id:settings-runtime:mac-mini:codex");
   await app.press("id:sign-in-terminal-open");
   await app.waitFor("id:terminal-dock >> id:terminal-view");
   await app.waitFor("id:terminal-tab:tab_1");
@@ -104,7 +95,7 @@ test("the terminal shortcut closes settings, opens one terminal in the latest th
 
 test("with two projects the shortcut asks which one", async () => {
   const app = await desktop({ projects: "2" });
-  await app.press("id:sign-in:mac-mini:claude");
+  await app.press("id:settings-runtime:mac-mini:claude");
   await app.waitFor("id:sign-in-terminal");
   expect(app.shows("id:sign-in-terminal-open")).toBe(false);
   expect(app.shows("id:sign-in-terminal:prj_pay-gateway")).toBe(true);

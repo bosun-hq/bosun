@@ -85,8 +85,7 @@ function TerminalShortcut(props: { target: SignInTerminalTarget; machineName: st
   </View>;
 }
 
-function SheetBody(props: { store: Store; machine: Machine; runtime: RuntimeSummary["id"]; close: () => void; leave: () => void }) {
-  const guard = closeGuard({ close: props.close });
+export function SignInTerminal(props: { store: Store; machine: Machine; leave: () => void }) {
   // The thread terminal exists on the desktop only.
   const target = () => platform.os === "ios" || props.store.source.readOnly || !props.store.source.terminalTransport
     ? undefined : signInTerminalTarget(props.machine, {
@@ -95,10 +94,14 @@ function SheetBody(props: { store: Store; machine: Machine; runtime: RuntimeSumm
     });
   const open = (thread: ThreadId) => {
     const store = props.store;
-    props.close();
     props.leave();
     store.openSignInTerminal(thread);
   };
+  return <If when={target()}>{value => <TerminalShortcut target={value()} machineName={props.machine.name} open={open} />}</If>;
+}
+
+function SheetBody(props: { store: Store; machine: Machine; runtime: RuntimeSummary["id"]; close: () => void; leave: () => void }) {
+  const guard = closeGuard({ close: props.close });
   return <View testID="sign-in-sheet" class="gap-4 rounded-2xl border border-hairline bg-popover p-4 shadow-lg">
     <View class="flex-row items-center justify-between gap-3">
       <Text role="header" class="min-w-0 flex-1 truncate text-base font-medium text-title">{`登录 ${runtimeNames[props.runtime]}`}</Text>
@@ -109,7 +112,7 @@ function SheetBody(props: { store: Store; machine: Machine; runtime: RuntimeSumm
     </View>
     <Scroll style={{ maxHeight: Math.max(200, windowSize().height - 220) }} contentClass="gap-4">
       <SignInSteps machineName={props.machine.name} runtime={props.runtime} />
-      <If when={target()}>{value => <TerminalShortcut target={value()} machineName={props.machine.name} open={open} />}</If>
+      <SignInTerminal machine={props.machine} store={props.store} leave={() => { props.close(); props.leave(); }} />
     </Scroll>
   </View>;
 }

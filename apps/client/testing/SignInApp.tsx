@@ -11,7 +11,8 @@ import type { TerminalTransport } from "../src/data/terminal";
 import type { Machine, ThreadSummary } from "../src/data/types";
 import { createStore } from "../src/store";
 import type { MobileEnv } from "../src/ui/mobile/env";
-import { MachineScreen } from "../src/ui/mobile/MachineScreen";
+import { createMobileNav } from "../src/ui/mobile/nav";
+import { MachineScreen, RuntimeScreen } from "../src/ui/mobile/MachineScreen";
 import { FakeDataSource } from "./fixtures/fake";
 import { FakeProjectSource } from "./fixtures/projects";
 
@@ -54,10 +55,16 @@ mount(() => {
   const store = createStore(source());
   void store.load();
   const projectSource = new FakeProjectSource();
-  const env = { store, nav: { pop() {} }, now: Date.now, bottomInset: () => 0 } as unknown as MobileEnv;
+  const nav = createMobileNav();
+  const selectedRuntime = () => {
+    const route = nav.stack.routes().at(-1);
+    return route?.kind === "runtime" ? route.runtime : undefined;
+  };
+  const env = { store, nav, now: Date.now, bottomInset: () => 0 } as unknown as MobileEnv;
   return <View class="flex-1 bg-background">
     <If when={host.params.phone} else={<AppShell store={store} projectSource={projectSource} />}>
-      <MachineScreen env={env} id="mac-mini" />
+      <If when={selectedRuntime()} else={<MachineScreen env={env} id="mac-mini" />}>{runtime =>
+          <RuntimeScreen env={env} id="mac-mini" runtime={runtime()} />}</If>
     </If>
     <Text testID="fixture-calls" class="absolute bottom-0 left-0 text-[10px]">{calls().join("|")}</Text>
   </View>;

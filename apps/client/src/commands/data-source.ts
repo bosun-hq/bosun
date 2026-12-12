@@ -667,6 +667,8 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
 
   readonly addUsageSource: CommandClient["addUsageSource"] = (target, source) => this.client.addUsageSource(target, source);
 
+  readonly refreshRuntimes = (target: string) => this.client.refreshRuntimes(target);
+
   readonly setRuntimeEnabled: CommandClient["setRuntimeEnabled"] = (target, runtime, enabled, revision) =>
     this.client.setRuntimeEnabled(target, runtime, enabled, revision);
 

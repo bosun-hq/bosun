@@ -475,3 +475,16 @@ test("a machine that is not the last one gets no last-machine line", async () =>
 // The switches are controlled by the machine's inventory (`checked` is a pure function of it), and a native capture showed a
 // switch stays put while an edit waits. nsh's headless API cannot read a Switch's checked state, so no test asserts it after a
 // refusal, while an edit waits, or after an uncertain result.
+
+test("installed runtimes keep selection and enablement independent", async () => {
+  const app = await ready({ runtimes: "1" });
+  await app.waitFor("id:runtime-detail:codex");
+  expect(app.shows("id:settings-runtime:mac-mini:claude >> text:已停用")).toBe(true);
+  await app.press("id:runtime-enabled:mac-mini:claude");
+  expect(app.shows("id:runtime-detail:codex")).toBe(true);
+  expect(sent(app)).toContain(JSON.stringify({ id: "mac-mini", runtime: "claude", enabled: true, revision: 4 }));
+  await app.press("id:settings-runtime:mac-mini:claude");
+  await app.waitFor("id:runtime-detail:claude");
+  await app.press("label:刷新运行时信息");
+  await app.waitFor("text:检查时间：刚刚");
+});

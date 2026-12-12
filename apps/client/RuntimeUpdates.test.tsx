@@ -26,6 +26,18 @@ for (const page of ["machines", "runtimes"]) test(`the ${page} page shows the of
   await app.waitFor("id:runtime-update-terminal:mac-mini:claude");
 });
 
+test("reviewing all updates and the selected agent retains the validated update command", async () => {
+  const app = await ready({ page: "runtimes" });
+  await app.press("label:全部更新");
+  expect(app.shows("id:runtime-detail:claude")).toBe(false);
+  await app.press("id:runtime-update-copy:mac-mini:claude");
+  expect(app.clipboard()).toBe(command);
+  await app.press("label:返回智能体");
+  await app.press("label:复制更新命令");
+  await app.waitFor("id:runtime-detail:claude >> text:已复制");
+  expect(app.clipboard()).toBe(command);
+});
+
 test("a held release never shows a command", async () => {
   const app = await ready({ row: "held" });
   await app.waitFor("id:runtime-update-status:mac-mini:claude");
@@ -158,6 +170,7 @@ for (const params of nowhere) test(`with no destination (${JSON.stringify(params
 
 test("the phone shows the same lines and offers Copy only", async () => {
   const app = await open("./testing/RuntimeUpdatesApp.tsx", { platform: "ios", width: 390, height: 844, host: { params: { page: "mobile" } }, clock: {} });
+  await app.press("id:settings-runtime:mac-mini:claude");
   await app.waitFor("id:runtime-update-command:mac-mini:claude");
   expect(app.shows("id:runtime-update-copy:mac-mini:claude")).toBe(true);
   expect(app.shows("id:runtime-update-terminal:mac-mini:claude")).toBe(false);

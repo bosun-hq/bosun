@@ -14,9 +14,9 @@ import type { FishToken } from "../ui/charts/fish/palette";
 export type RuntimeId = RuntimeSummary["id"];
 
 /** The glyphs a runtime is drawn with: names of the kit's icons (named here, so this module imports no UI). */
-export type MarkGlyph = "asterisk" | "hexagonDot" | "prompt";
+export type MarkGlyph = "asterisk" | "hexagonDot" | "prompt" | "diff" | "arrowUp" | "play" | "terminal" | "x" | "branch" | "cpu" | "bulb" | "sliders";
 /** A theme colour a runtime is drawn in; "description" is the neutral grey. */
-export type MarkColor = "series-claude" | "series-codex" | "series-dsh" | "description";
+export type MarkColor = "series-claude" | "series-codex" | "series-dsh" | FishToken | "description";
 
 /** A runtime with a colour of its own. Any label that contains `match` takes it. */
 export type RuntimeSeries = {
@@ -116,7 +116,7 @@ type RuntimeSpec = {
   /** Offered as experimental: marked wherever the runtime is named for a choice. */
   experimental?: true;
   /** The mark in the model pickers. */
-  mark: { icon: MarkGlyph; color: MarkColor };
+  mark: { icon: MarkGlyph; color: MarkColor; tile: string };
   series?: RuntimeSeries;
   settings: {
     /** Position in the settings lists. */
@@ -194,7 +194,7 @@ const ENTRIES = {
   claude: {
     label: "Claude Code",
     shortLabel: "Claude",
-    mark: { icon: "asterisk", color: "series-claude" },
+    mark: { icon: "asterisk", color: "series-claude", tile: "bg-series-claude/15" },
     series: { match: "Claude", precedence: 1, dot: "bg-series-claude", tile: "bg-series-claude/15", ink: "series-claude", chart: "fish-6",
       tileGlyph: "asterisk" },
     settings: { rank: 0 },
@@ -224,7 +224,7 @@ const ENTRIES = {
   codex: {
     label: "Codex",
     shortLabel: "Codex",
-    mark: { icon: "hexagonDot", color: "series-codex" },
+    mark: { icon: "hexagonDot", color: "series-codex", tile: "bg-series-codex/15" },
     series: { match: "Codex", precedence: 0, dot: "bg-series-codex", tile: "bg-series-codex/15", ink: "series-codex", chart: "fish-1",
       tileGlyph: "hexagonDot" },
     settings: { rank: 2 },
@@ -258,7 +258,7 @@ const ENTRIES = {
   dsh: {
     label: "DSH",
     shortLabel: "DSH",
-    mark: { icon: "asterisk", color: "series-dsh" },
+    mark: { icon: "diff", color: "series-dsh", tile: "bg-series-dsh/15" },
     series: { match: "DSH", precedence: 2, dot: "bg-series-dsh", tile: "bg-series-dsh/15", ink: "series-dsh", chart: "fish-3" },
     settings: { rank: 1, dot: "bg-helper", privacy: true },
     updates: { updatedBy: "由 DeepSeek Harness 应用更新" },
@@ -284,8 +284,7 @@ const ENTRIES = {
     label: "Antigravity",
     shortLabel: "Antigravity",
     experimental: true,
-    // Antigravity has no series colour or mark of its own: the neutral prompt glyph.
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "arrowUp", color: "fish-1", tile: "bg-fish-1/15" },
     // An experimental runtime is not shown as missing everywhere.
     settings: { rank: 3, onlyWhenReported: true },
     usage: { title: "Antigravity 用量" },
@@ -344,7 +343,7 @@ const ENTRIES = {
     label: "Cursor",
     shortLabel: "Cursor",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "play", color: "fish-2", tile: "bg-fish-2/15" },
     settings: { rank: 4, onlyWhenReported: true },
     usage: { title: "Cursor 用量" },
     subtaskTarget: false,
@@ -362,7 +361,7 @@ const ENTRIES = {
     label: "OpenCode",
     shortLabel: "OpenCode",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "terminal", color: "fish-3", tile: "bg-fish-3/15" },
     settings: { rank: 5, onlyWhenReported: true },
     usage: { title: "OpenCode 用量" },
     subtaskTarget: false,
@@ -388,7 +387,7 @@ const ENTRIES = {
     label: "Grok",
     shortLabel: "Grok",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "x", color: "fish-4", tile: "bg-fish-4/15" },
     settings: { rank: 6, onlyWhenReported: true },
     usage: { title: "Grok 用量" },
     subtaskTarget: false,
@@ -413,7 +412,7 @@ const ENTRIES = {
     label: "Kiro",
     shortLabel: "Kiro",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "branch", color: "fish-5", tile: "bg-fish-5/15" },
     settings: { rank: 7, onlyWhenReported: true },
     usage: { title: "Kiro 用量" },
     subtaskTarget: false,
@@ -435,7 +434,7 @@ const ENTRIES = {
     label: "Pi",
     shortLabel: "Pi",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "cpu", color: "fish-6", tile: "bg-fish-6/15" },
     settings: { rank: 8, onlyWhenReported: true },
     usage: { title: "Pi 用量" },
     subtaskTarget: false,
@@ -468,7 +467,7 @@ const ENTRIES = {
     label: "Muse Code",
     shortLabel: "Muse",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "bulb", color: "fish-7", tile: "bg-fish-7/15" },
     settings: { rank: 9, onlyWhenReported: true },
     usage: { title: "Muse Code 用量" },
     subtaskTarget: false,
@@ -486,7 +485,7 @@ const ENTRIES = {
     label: "fx",
     shortLabel: "fx",
     experimental: true,
-    mark: { icon: "prompt", color: "description" },
+    mark: { icon: "sliders", color: "fish-8", tile: "bg-fish-8/15" },
     settings: { rank: 10, onlyWhenReported: true },
     usage: { title: "fx 用量" },
     subtaskTarget: false,
@@ -557,7 +556,7 @@ export const tileClasses = (label: string): Record<string, boolean> => Object.fr
   ...byPrecedence.map(runtime => [runtime.series.tile, label.includes(runtime.series.match)]), ["bg-fill-weak", !seriesOf(label)]]);
 /** The glyph of a branded tile: of the first runtime in list order that has one and is named in the label. */
 export const tileGlyph = (label: string): MarkGlyph =>
-  coloured.find(runtime => runtime.series.tileGlyph && label.includes(runtime.series.match))?.series.tileGlyph ?? "prompt";
+  runtimeByLabel(label)?.mark.icon ?? coloured.find(runtime => runtime.series.tileGlyph && label.includes(runtime.series.match))?.series.tileGlyph ?? "prompt";
 /** The chart slot of the runtime a label names, null for one with no colour of its own. */
 export const chartToken = (label: string): FishToken | null => coloured.find(runtime => label.includes(runtime.series.match))?.series.chart ?? null;
 export const CHART_TOKENS: ReadonlySet<FishToken> = new Set(coloured.map(runtime => runtime.series.chart));

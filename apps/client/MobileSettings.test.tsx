@@ -87,13 +87,22 @@ test("添加 hands over to the add-machine flow", async () => {
 test("the machine page shows the runtimes as the machine reports them", async () => {
   const app = await start();
   await app.press("id:machine-row:mac-mini");
-  await app.waitFor("id:runtime:claude");
+  await app.waitFor("id:settings-runtime:mac-mini:claude");
   expect(app.shows("text:在线 · 刚刚")).toBe(true);
-  expect(app.shows("id:runtime:claude >> text:2.1.323")).toBe(true);
-  expect(app.shows("id:runtime:claude >> text:已登录")).toBe(true);
-  expect(app.shows("id:runtime:claude >> text:剩余 96%，3 小时 52 分钟后重置")).toBe(true);
-  expect(app.shows("id:runtime:dsh >> text:日志上传和遥测已关闭")).toBe(true);
-  expect(app.shows("id:runtime:codex >> text:未安装")).toBe(true);
+  expect(app.shows("id:settings-runtime:mac-mini:claude >> text:2.1.323")).toBe(true);
+  expect(app.shows("id:settings-runtime:mac-mini:claude >> text:已登录")).toBe(true);
+  expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
+  await app.press("id:settings-runtime:mac-mini:claude");
+  await app.waitFor("id:runtime-detail:claude");
+  expect(app.texts().join(" ")).toContain("剩余 96%");
+  await app.press("id:mobile-back");
+  await app.press("id:settings-runtime:mac-mini:dsh");
+  await app.waitFor("id:runtime-detail:dsh");
+  expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
+  await app.press("label:查看用量");
+  await app.waitFor("id:usage-view");
+  await app.press("id:mobile-back");
+  await app.waitFor("id:runtime-detail:dsh");
   // Policy, auto-accept and removal have no client operation: none of the board's three groups is drawn.
   for (const absent of ["接单权限", "自动接受来自", "移除这台机器", "子任务最高模式"]) expect(text(app)).not.toContain(absent);
 });
@@ -130,7 +139,7 @@ test("a rejected cleanup says so and keeps the old value; without the operation 
   expect(failing.shows("id:workspace-cleanup >> text:1 小时后")).toBe(true);
   const none = await start({ ops: "none" });
   await none.press("id:machine-row:mac-mini");
-  await none.waitFor("id:runtime:claude");
+  await none.waitFor("id:settings-runtime:mac-mini:claude");
   expect(none.shows("id:machine-workspace")).toBe(false);
 });
 

@@ -448,7 +448,7 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
   };
   out.settingsSections = each(Object.keys(settingsHosts), key => ({
     phone: settingsModel.runtimeSection(settingsHosts[key], NOW),
-    desktop: draw(runtimesPage.RuntimesPage, { store: { machines: () => [settingsHosts[key]] } }),
+    desktop: draw(runtimesPage.RuntimesPage, { store: machineStore(settingsHosts[key]) }),
     // The machine page draws the same rows as above; which ones, and in what order, is its own choice.
     machinePage: byTestID(draw(machinePage.MachinePage, { machine: settingsHosts[key] }), "settings-runtime:").map(row => row.testID),
     privacy: texts(draw(privacyPage.PrivacyPage, { store: privacyStore(settingsHosts[key]) })),
@@ -456,8 +456,9 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
     phoneMachine: byTestID(draw(machineScreen.MachineScreen, { id: "dev_a",
       env: { store: machineStore(settingsHosts[key]), nav: { pop: () => {} }, now: () => NOW, bottomInset: () => 0 } }), "runtime"),
   }));
-  out.runtimeRows = each(IDS, id => draw(machinePage.RuntimeRow, { id, machine: everything({}, { healthy: false, buildState: "outdated",
-    privacy: { sessionLogUpload: false, telemetry: true } }) }));
+  const { RuntimeDetail } = await import("../../apps/client/src/ui/settings/RuntimeList");
+  out.runtimeDetails = each(IDS.slice(0, -1), id => draw(RuntimeDetail, { runtime: runtime(id, { healthy: false,
+    privacy: { sessionLogUpload: false, telemetry: true } }), machine: everything() }));
 
   // ---- status bar and dialogs ----------------------------------------------------------------------------------------
   out.statusBar = (() => {

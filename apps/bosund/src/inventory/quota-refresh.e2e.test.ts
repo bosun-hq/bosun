@@ -14,6 +14,7 @@ test("quota_refresh is client-only, runs off the serial command chain, coalesces
   const f = await fixture({ signedRelay: true, activatedAccountKey: true });
   const peer = new TestClient(f.peer, () => f.relay.port!, f.machine, f.client.list, true);
   let now = Date.now();
+  let runtimeChecks = 0;
   let probeCalls = 0;
   let probeGate = Promise.withResolvers<QuotaProbeOutcome>();
   const runtime = (): RuntimeInventory => ({
@@ -27,7 +28,7 @@ test("quota_refresh is client-only, runs off the serial command chain, coalesces
     health: { ok: true, checkedAt: now, failure: null },
   });
   const inventory: DiscoveryInventory = {
-    refreshRuntimes: async () => [runtime()],
+    refreshRuntimes: async () => { runtimeChecks++; return [runtime()]; },
     inventory: () => [runtime()],
     rateLimits: () => [],
     quotaSink: () => () => {},
@@ -62,6 +63,11 @@ test("quota_refresh is client-only, runs off the serial command chain, coalesces
       outcome: "rejected",
       reason: "not_client",
     });
+
+    expect(await peer.call({ op: "runtime_refresh" })).toMatchObject({ outcome: "rejected", reason: "not_client" });
+    const before = runtimeChecks;
+    expect(await f.client.call({ op: "runtime_refresh" })).toMatchObject({ outcome: "accepted", disposition: "applied" });
+    expect(runtimeChecks).toBeGreaterThan(before);
 
     // Send manual quota_refresh while startup probe is still in-flight: must NOT block subsequent commands on this.chain!
     const refreshId = await f.client.command({ op: "quota_refresh" });

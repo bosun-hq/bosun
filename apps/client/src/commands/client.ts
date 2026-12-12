@@ -188,6 +188,11 @@ export class CommandClient {
   }
 
   /** Requests a rate-limited live quota probe on `target` (`bosund` enforces 429/Retry-After and cooldown). */
+  async refreshRuntimes(target: string): Promise<void> {
+    if (!isDeviceId(target)) throw new ProtocolError("invalid", "Invalid runtime refresh target");
+    await this.sendTo(target, { op: "runtime_refresh" }, Math.min(30_000, this.resultTimeoutMs));
+  }
+
   async refreshQuota(target: string): Promise<void> {
     if (!isDeviceId(target)) throw new ProtocolError("invalid", "Invalid quota refresh target");
     await this.sendTo(target, { op: "quota_refresh" }, Math.min(20_000, this.resultTimeoutMs));
