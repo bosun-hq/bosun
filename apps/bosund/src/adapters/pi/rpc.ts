@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Env } from "../../config.ts";
+import { spawnProject } from "../../project-spawn.ts";
 import { runtimeEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
 import { PI_APPROVAL_GATE_EXTENSION } from "./extension.ts";
 
@@ -69,13 +70,16 @@ export class PiRpcPeer {
       argv.push("-e", extPath);
     }
     try {
-      const proc = Bun.spawn(argv, {
+      // Through project-spawn: Pi starts in the project directory without the daemon changing its own cwd.
+      const proc = spawnProject({
+        cmd: argv,
         cwd: options.cwd,
         env: piLaunchEnv(options.env),
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
       });
+      await proc.launched;
       // Drain stderr silently so diagnostics never block the child process.
       void (async () => {
         if (!proc.stderr || typeof proc.stderr === "number") return;

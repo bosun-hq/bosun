@@ -66,6 +66,9 @@ export const DYNAMIC: readonly { file: string; proof: RegExp; codes: readonly st
     codes: ["plan_unavailable", "record_too_large"] },
   // The size-limit notice of a snapshot: `code: snapshot.notice`.
   { file: "packages/protocol/src/snapshot.ts", proof: /notice\?: "snapshot_too_large"/, codes: ["snapshot_too_large"] },
+  // The standard managed-ACP dialect names its notices after the runtime: `${id}_mode_changed` and the rest.
+  { file: "apps/bosund/src/adapters/managed-acp/standard-dialect.ts", proof: /modeChanged: { notice: `\$\{id\}_mode_changed` }/,
+    codes: ["cursor_permission_unavailable", "cursor_config_changed", "cursor_mode_changed", "cursor_rules_changed", "cursor_unmediated_action", "cursor_quarantined", "grok_permission_unavailable", "grok_config_changed", "grok_mode_changed", "grok_rules_changed", "grok_unmediated_action", "grok_quarantined", "kiro_permission_unavailable", "kiro_config_changed", "kiro_mode_changed", "kiro_rules_changed", "kiro_unmediated_action", "kiro_quarantined", "muse_permission_unavailable", "muse_config_changed", "muse_mode_changed", "muse_rules_changed", "muse_unmediated_action", "muse_quarantined", "fx_permission_unavailable", "fx_config_changed", "fx_mode_changed", "fx_rules_changed", "fx_unmediated_action", "fx_quarantined"] },
 ];
 
 export async function emittedNoticeCodes(): Promise<Emitted> {

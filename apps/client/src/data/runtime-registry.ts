@@ -376,7 +376,8 @@ const ENTRIES = {
       docs: "https://opencode.ai/docs",
     },
     approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
-    notices: managedAcpNotices("opencode", "OpenCode"),
+    // Not a managed-ACP dialect: its adapter emits only the rules notice.
+    notices: managedAcpNotices("opencode", "OpenCode").filter(notice => notice.code === "opencode_rules_changed"),
     profile: {
       id: "opencode_native_default",
       name: "OpenCode 执行配置",
