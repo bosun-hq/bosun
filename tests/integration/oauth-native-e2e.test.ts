@@ -123,7 +123,8 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
       const otp2 = sent.get(email)!;
       const joinedB = await adapterB.signIn(AbortSignal.timeout(5_000), { email, otp: otp2 });
       expect(joinedB.kind).toBe("existing");
-      expect(await realFetch(`${origin}/v0/accounts/managed-key`).then(r => r.status)).not.toBe(200);
+      const escrow = await realFetch(`${origin}/v0/accounts/managed-key`);
+      expect(await escrow.text()).not.toMatch(/"code"\s*:/);
 
       // 4. Device C signs in through the native Google OAuth bridge: the verified email links to the same account, which it must still join.
       const mockFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {

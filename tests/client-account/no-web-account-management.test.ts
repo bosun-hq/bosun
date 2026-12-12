@@ -28,6 +28,7 @@ async function sources() {
 const allowedOpeners: Record<string, string> = {
   "src/editors.ts": "opens the person's chosen external editor",
   "src/ui/web-url.ts": "the one validated opener of web links (http/https only)",
+  "src/oauth-browser.ts": "the GitHub or Google consent page of sign-in, only through the account service's /v0/auth/oauth/start",
   "src/ui/RuntimeUpdate.tsx": "a runtime vendor's install and update documentation, from the client's own table",
   "src/ui/links.ts": "links in thread text the person clicked",
   "src/ui/PullRequests.tsx": "pull-request links on GitHub",

@@ -48,7 +48,8 @@ describe("the phone's cards and sign-in, as written", () => {
     expect(await source("cards/ApprovalCard.tsx")).not.toContain('onLayout={reviewed.onLayout} class="flex-row gap-2"');
     expect(await source("cards/QuestionCard.tsx")).toContain("flex-row flex-wrap gap-2");
     const signIn = await source("account/SignIn.tsx");
-    expect(signIn).toContain("秒后) ·");
+    // The redesigned code step counts the resend down inside its own button.
+    expect(signIn).toContain("重新发送 (${left()}s)");
     // The relay sheet's content is NOT in a Scroll: in an auto-height sheet it collapsed to nothing, a blank panel over the keyboard (#988 → rc6).
     expect(signIn).not.toContain("<Scroll");
   });

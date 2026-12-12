@@ -4,7 +4,8 @@ import { liveActivity } from "bosun/live-activity";
 import { localStore } from "bosun/local-store";
 import { nativePublishPlatform } from "./native-publish";
 import { accountHttp, localPair, secureStore } from "bosun/native";
-import { host, Notifications, openUrl, platform, UrlScheme } from "nsh";
+import { host, Notifications, platform, UrlScheme } from "nsh";
+import { openOAuthSignIn } from "../oauth-browser";
 import { Application, currentWindow } from "nsh/desktop";
 import { LiveSession } from "../data/live-session";
 import { ANDROID_ACTIVITY_CHANNEL, bindAndroidActivity } from "../notify/android-activity";
@@ -96,7 +97,7 @@ export function nativeEnrollment(
       });
       signal.addEventListener("abort", onAbort, { once: true });
       const launch = () => {
-        void openUrl(startUrl).then(result => {
+        void openOAuthSignIn(startUrl).then(result => {
           if (!result.opened) finish(() => reject(new EnrollmentFailure("oauth_failed")));
         }).catch(() => finish(() => reject(new EnrollmentFailure("oauth_failed"))));
       };

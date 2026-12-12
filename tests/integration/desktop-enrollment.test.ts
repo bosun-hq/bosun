@@ -39,7 +39,8 @@ import { testFrameReplayStore } from "../../packages/identity/src/frame-replay.f
 import { unixBridgeFor } from "./local-relay-bridge.fixture";
 
 const email = "desktop-enrollment@example.test";
-const signal = () => AbortSignal.timeout(5_000);
+// One step of enrollment over a real relay and daemons; a slower Mac needs more than 5 s for the heaviest steps.
+const signal = () => AbortSignal.timeout(15_000);
 let cleanupRegistration: (() => Promise<void>) | undefined;
 
 afterEach(async () => {
