@@ -4,7 +4,7 @@
 // and waits for 确认. Every decision goes through the desktop card's own path (`ui/cards/approvalChoices`): the store signs
 // it with this device's key, and nothing here decides for the user.
 import { CardSegments } from "../../cards/CardSegments";
-import { effect, signal, Text, token, View, type ViewRef } from "nsh";
+import { cleanup, effect, signal, Text, token, View, type ViewRef } from "nsh";
 import { asGroup } from "../../a11y";
 import { STOP_TURN_LABEL, confirmText, SCOPE_LABEL } from "../../../data/approval-confirm";
 import { fullAccessContext } from "../../../data/approval-full-access";
@@ -82,14 +82,22 @@ function MobileApprovalCmdBox(props: {
         }>
           <Each of={[stateKey()]} key={(k) => k}>
             {(k) => {
-              const onRendered = onRenderedFor(k());
+              // A late native text layout belongs to this exact keyed rendering.
+              // Keep its measurements away from a successor's command lock.
+              const key = k();
+              const text = command();
+              const itemId = id();
+              const folded = !unfolded();
+              const onRendered = onRenderedFor(key);
+              let mounted = true;
+              cleanup(() => { mounted = false; });
               return (
                 <ApprovalCommand
-                  text={command()}
-                  testID={`full-command:${id()}`}
-                  clampLines={unfolded() ? undefined : 3}
-                  onClamp={unfolded() ? undefined : setWrapped}
-                  onRendered={onRendered}
+                  text={text}
+                  testID={`full-command:${itemId}`}
+                  clampLines={folded ? 3 : undefined}
+                  onClamp={folded ? wrapped => { if (mounted && stateKey() === key) setWrapped(wrapped); } : undefined}
+                  onRendered={verified => { if (verified === null || mounted) onRendered(verified); }}
                   viewportRef={viewportRef}
                 />
               );
