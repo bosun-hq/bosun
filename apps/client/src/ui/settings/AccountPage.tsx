@@ -48,6 +48,7 @@ export function Glyph(props: { name: GlyphName; size?: number; tint?: "descripti
 export function Modal(props: {
   id: string; title: string; close: () => void; children: JSX.Element | ((request: () => void) => JSX.Element);
   footer?: JSX.Element;
+  width?: number;
   height?: number; constrainHeight?: boolean; dismissable?: boolean;
   /** Whether closing now loses a typed value. Absent: the dialog holds nothing. */
   dirty?: () => boolean;
@@ -57,7 +58,7 @@ export function Modal(props: {
   const request = () => guard.request("button");
   // Read once: a child that is an element is made on each read of `props.children`.
   const body = () => { const children = props.children; return typeof children === "function" ? children(request) : children; };
-  const dialogW = () => Math.min(420, Math.max(280, windowSize().width - 32));
+  const dialogW = () => Math.min(props.width ?? 420, Math.max(280, windowSize().width - 32));
   const maxH = () => Math.max(200, windowSize().height - 48);
   const estH = () => Math.min(props.height ?? 240, maxH());
   const contentHeight = () => props.constrainHeight ? estH() : maxH();
@@ -543,7 +544,7 @@ export function AccountPage(props: { account?: SettingsAccount; addDevice?: () =
       </View>
     </Section>}</If>
     <Section title="云端同步">
-      <View testID="settings-sync-card" class="min-h-[64px] flex-row items-center gap-3.5 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
+      <View testID="settings-sync-card" class="min-h-[64px] flex-row items-center gap-3.5 border-b border-hairline py-3.5">
         <Glyph name="circleCheck" tint="success-fg" />
         <View class="min-w-0 flex-1">
           <Text testID="settings-sync-status" class="text-sm font-medium leading-[22px] text-title">已开启云端加密同步</Text>

@@ -34,7 +34,7 @@ const finishSubtaskElsewhere = async (app: App) => {
 test("settings: 通知中显示内容, mute this thread, saved on the device", async () => {
   const app = await start();
   await app.press("id:settings");
-  await app.press("id:settings-nav:notifications");
+  await app.press("id:settings-tab:notifications");
   await app.waitFor("id:notification-settings");
   const t = text(app);
   for (const s of ["桌面通知", "通知中显示内容", "静音", "静音这个线程", "支付回调偶发 500"]) {
@@ -64,7 +64,7 @@ test("settings: 通知中显示内容, mute this thread, saved on the device", a
 test("settings: the desktop switch is saved, and the content switch is inert while notifications are off", async () => {
   const app = await start();
   await app.press("id:settings");
-  await app.press("id:settings-nav:notifications");
+  await app.press("id:settings-tab:notifications");
   await app.waitFor("id:notify-enabled");
   await app.press("id:notify-enabled");
   expect(saved(app)).toEqual({ enabled: false, showContent: true, muted: [] });
@@ -80,7 +80,7 @@ test("settings: the desktop switch is saved, and the content switch is inert whi
 test("settings: muted threads are listed as rows and can be unmuted", async () => {
   const app = await start({ storage: { "bosun.notifications.v1": JSON.stringify({ enabled: true, showContent: true, muted: ["t-pay"] }) } });
   await app.press("id:settings");
-  await app.press("id:settings-nav:notifications");
+  await app.press("id:settings-tab:notifications");
   await app.waitFor("id:muted:t-pay");
   expect(app.shows("id:muted:t-pay >> text:支付回调偶发 500")).toBe(true);
   await app.press("id:unmute:t-pay");
@@ -107,13 +107,12 @@ test("chat settings update the #54 device title field independently of notificat
       },
     }, "./DesktopHostTestApp.tsx");
     await app.press("id:settings");
-    await app.press("id:settings-nav:notifications");
+    await app.press("id:settings-tab:notifications");
     if (platform === "linux") {
       expect(app.shows("text:桌面通知服务不可用，提醒显示在窗口里。")).toBe(true);
       expect(app.shows("text:重新检查桌面通知")).toBe(true);
     }
-    await app.press("id:settings-nav:chat");
-    await app.scroll("id:chat-settings-scroll", 700);
+    await app.press("id:settings-nav:general");
     await app.press("id:chat-setting:windowTitle");
     await app.waitUntil(() => (deviceChat as { windowTitle: string }).windowTitle === "thread");
     expect(deviceChat).toEqual({ windowTitle: "thread", richInput: false });

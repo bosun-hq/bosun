@@ -16,9 +16,9 @@ test("machine and runtime pages in a native window", async () => {
   await shot(app, "machines-mac-mini-cleanup-menu");
   await app.press("id:settings-workspace-cleanup:2h");
   await app.press("id:settings-machine:macbook");
-  await app.waitFor("id:settings-runtime:macbook:codex");
+  await app.waitFor("text:离线 · 最后通信2 小时前 · macOS");
   await shot(app, "machines-offline");
   await app.press("id:settings-nav:runtimes");
-  await app.waitFor("id:settings-runtimes-page");
+  await app.waitFor("id:settings-runtime:macbook:codex");
   await shot(app, "runtimes");
 });

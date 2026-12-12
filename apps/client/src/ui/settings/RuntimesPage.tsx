@@ -1,27 +1,35 @@
-import { signal, Text, View } from "nsh";
+import { Text, View } from "nsh";
 import { RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES } from "../../data/sign-in-commands";
+import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import { RuntimeRows } from "./RuntimeList";
-import { UsageSources } from "./UsageSources";
-import { Choice } from "./parts";
-import { RuntimeUpdateSuggestion } from "../RuntimeUpdate";
+import { MachineTabs } from "./parts";
+import { RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
-/** Settings → 智能体 opens the selected machine’s installed runtime inventory. */
-export function RuntimesPage(props: { store: Store; leave?: () => void }) {
-  const machines = () => props.store.machines().filter(machine => machine.runtimes);
-  const chosen = signal<string | undefined>(undefined);
-  const current = () => machines().find(m => m.id === chosen()) ?? machines()[0];
-  return <View testID="settings-runtimes-page" class="gap-3">
-    <Text role="header" class="text-2xl font-semibold text-title">智能体</Text>
-    <Text testID="settings-runtimes-statement" class="px-1 text-sm leading-5 text-description">{RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES}</Text>
-    <If when={current()} else={<Text class="px-1 text-sm text-description">还没有机器上报运行时</Text>}>
-      {machine => <View class="gap-3">
+export function RuntimesPage(props: { store: Store; machine: string; selectMachine: (id: string) => void; leave: () => void }) {
+  const machines = () => props.store.machines().filter(machine => machine.installedRuntimes || machine.runtimes);
+  const current = () => machines().find(m => m.id === props.machine) ?? machines()[0];
+  return <View testID="settings-runtimes-page" class="gap-8">
+    <View class="gap-4">
+      <Text class="text-[13.5px] leading-5 text-description">只有已开启且已登录的运行时，才会出现在首页和模型选择器中。</Text>
+      <If when={current()}>{machine =>
+        <MachineTabs id="runtime-machine" machines={machines()} value={machine().id} onChange={props.selectMachine} />
+      }</If>
+    </View>
+    <If when={current()} else={<Text class="text-sm text-description">还没有机器上报运行时</Text>}>
+      {machine => <>
         <RuntimeRows machine={machine()} store={props.store} leave={props.leave} header={
-          <Choice id="runtime-machine" label="选择机器" value={machine().id} options={machines().map(m => ({value: m.id, label: m.name}))} onChange={id => chosen.set(id)} />
+          <View class="flex-row items-center gap-2">
+            <Text class="text-[15px] font-medium text-title">已检测运行时</Text>
+            <Text class="text-xs tabular-nums text-description">{`${visibleRuntimes(machine()).length} 个已就绪`}</Text>
+          </View>
         } />
-        <If when={machine().machineSettings?.usageSources && props.store.source.commandActions?.addUsageSource}><UsageSources machine={machine()} store={props.store} /></If>
-        <RuntimeUpdateSuggestion machine={machine()} store={props.store} />
-      </View>}
+        <View class="gap-3 border-t border-hairline pt-4">
+          <RuntimeUpdateSuggestion machine={machine()} store={props.store} />
+          <RuntimeUpdateSettingRow machine={machine()} store={props.store} />
+          <Text testID="settings-runtimes-statement" class="text-[12.5px] leading-[18px] text-description">{RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES}</Text>
+        </View>
+      </>}
     </If>
   </View>;
 }

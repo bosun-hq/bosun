@@ -1,13 +1,14 @@
-import { Clipboard, computed, effect, signal, Text, View, windowSize, type JSX } from "nsh";
+import { Clipboard, computed, effect, signal, Text, View, type JSX } from "nsh";
 import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
-import { runtimeById, type RuntimeId } from "../../data/runtime-registry";
+import { visibleRuntimes } from "../../models";
+import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
 import { runtimeNames, windowLabels } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
 import { signInCommands } from "../../data/sign-in-commands";
 import { runtimeUpdateRow, updateAgo } from "../../data/runtime-updates";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
-import { Button, IconButton, RuntimeTile } from "../kit";
+import { Button, Dot, Icon, ink, RuntimeTile } from "../kit";
 import { openRuntimeDocs, RuntimeUpdateLines } from "../RuntimeUpdate";
 import { SignInTerminal, SignInSteps } from "../SignInSheet";
 import { measured } from "../measure";
@@ -39,42 +40,52 @@ export function RuntimeRow(props: Context & { runtime: RuntimeSummary; selected:
   const rt = () => props.runtime;
   const name = () => runtimeNames[rt().id];
   const off = () => disabled(props.machine, rt().id);
+  const ready = () => visibleRuntimes(props.machine).some(row => row.id === rt().id);
   const status = () => {
     if (off()) return "已停用";
     const known = accounts(props, rt());
     const plan = rt().login === "logged_in" && known.length === 1 ? known[0]?.plan : undefined;
-    return [login(rt()), plan].filter(Boolean).join(" · ");
+    const limit = rt().limits.find(item => item.remaining !== null && runtimeLimitIsCurrent(item, props.now));
+    const quota = limit ? `${windowLabels[limit.window]} 剩余 ${Math.round(limit.remaining! * 100)}%` : undefined;
+    return [login(rt()), plan, quota].filter(Boolean).join(" · ");
   };
   const busy = signal(false);
   const failed = signal(false);
   const save = async (enabled: boolean) => {
     const prefs = props.machine.machineSettings?.runtimePreferences;
     const send = props.store?.source.commandActions?.setRuntimeEnabled;
-    if (!prefs || !send || busy()) return;
+    if (!prefs || !send || busy() || !props.machine.online || props.machine.presenceUnknown) return;
     busy.set(true);
     failed.set(false);
     try { await send(props.machine.id, rt().id, enabled, prefs.revision); }
     catch { failed.set(true); }
     finally { busy.set(false); }
   };
-  return <View class="rounded-xl px-2" classList={{ "bg-fill": props.selected }}>
+  return <View class="py-1">
     <View class="flex-row items-center gap-2">
       <View role="button" testID={`settings-runtime:${props.machine.id}:${rt().id}`}
         accessibilityState={{selected: props.selected}} accessibilityLabel={`${name()}，${rt().version ?? ""}，${status()}，详情`} onPress={props.open}
-        class="min-h-[62px] min-w-0 flex-1 flex-row items-center gap-3 rounded-lg px-1 focus-visible:ring-2 focus-visible:ring-ring" classList={{ "opacity-50": off() }}>
-        <RuntimeTile runtime={name()} size={30} brand />
+        class="min-h-[62px] min-w-0 flex-1 flex-row items-center gap-3 rounded-lg hover:bg-fill-weak focus-visible:ring-2 focus-visible:ring-ring" classList={{ "opacity-50": off() }}>
+        <RuntimeTile runtime={name()} size={32} brand />
         <View class="min-w-0 flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Text class="text-sm font-medium text-title">{name()}</Text>
-            <If when={rt().version}><Text ref={measured(`row:runtime:${rt().id}:version`)} class="min-w-0 shrink truncate font-mono text-xs text-description">{rt().version}</Text></If>
+            <If when={rt().version}><Text ref={measured(`row:runtime:${rt().id}:version`)} class="min-w-0 shrink truncate font-mono text-xs tabular-nums text-description">{rt().version}</Text></If>
             <If when={newer(rt(), props.now)}><Text class="rounded bg-fill px-1 text-xs text-primary">可更新</Text></If>
           </View>
-          <Text ref={measured(`row:runtime:${rt().id}:login`)} class="truncate text-xs text-description">{status()}</Text>
+          <View class="flex-row items-center gap-1.5">
+            <Dot color={ready() ? "bg-success" : off() ? "bg-fill-strong" : "bg-warning"} />
+            <Text ref={measured(`row:runtime:${rt().id}:login`)} class="min-w-0 flex-1 truncate text-[12.5px] tabular-nums text-description">{status()}</Text>
+          </View>
         </View>
+        <Text class="shrink-0 text-[13px] font-medium text-subtitle">
+          {props.selected ? "收起" : rt().login !== "logged_in" && signInCommands(rt().id).length ? "登录命令" : "详情"}
+        </Text>
+        <Icon name={props.selected ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
       </View>
       <If when={props.machine.machineSettings?.runtimePreferences && props.store?.source.commandActions?.setRuntimeEnabled}>
         <Toggle id={`runtime-enabled:${props.machine.id}:${rt().id}`} label={`启用 ${name()}`} value={!off()}
-          disabled={busy() || !props.machine.online} onChange={save} />
+          disabled={busy() || !props.machine.online || props.machine.presenceUnknown} onChange={save} />
       </If>
     </View>
     <If when={failed()}><Text class="text-xs text-danger">未能保存，请重试。</Text></If>
@@ -117,11 +128,11 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
     if (props.usage) props.usage();
     else { props.leave?.(); store.showUsageLimits(); }
   };
-  return <View testID={`runtime-detail:${rt().id}`} class="min-w-0 gap-5 rounded-2xl border border-hairline bg-surface p-4">
+  return <View testID={`runtime-detail:${rt().id}`} class="mb-3 min-w-0 gap-5 rounded-[12px] bg-fill-weak p-4">
     <View class="flex-row flex-wrap items-center gap-2">
       <RuntimeTile runtime={runtimeNames[rt().id]} size={36} brand />
       <Text role="header" class="text-lg font-semibold text-title">{runtimeNames[rt().id]}</Text>
-      <Text class="font-mono text-xs text-description">{rt().version}</Text>
+      <Text class="font-mono text-xs tabular-nums text-description">{rt().version}</Text>
       <If when={entry()?.experimental}><Text class="text-xs text-description">实验性</Text></If>
       <If when={offer()?.command}><Button label={copiedCommand() === offer()?.command?.text ? "已复制" : "复制更新命令"} compact variant="secondary" onPress={copyUpdate} /></If>
       <If when={offer()?.docs && !offer()?.command}><Button label="更新说明" compact variant="secondary" onPress={() => openRuntimeDocs(offer()!.docs!)} /></If>
@@ -158,7 +169,8 @@ export function RuntimeRows(props: Context & { header?: JSX.Element; push?: (id:
   const selected = signal<RuntimeId | undefined>(undefined);
   const rows = computed(() => [...installed(props.machine)].sort((a, b) => rank(props.machine, a) - rank(props.machine, b) ||
     (runtimeById(a.id)?.settings.rank ?? 99) - (runtimeById(b.id)?.settings.rank ?? 99)));
-  const current = computed(() => rows().find(row => row.id === selected()) ?? rows()[0]);
+  const showMissing = signal(false);
+  const missing = () => props.machine.installedRuntimes ? RUNTIMES.filter(rt => !rows().some(row => row.id === rt.id)) : [];
   const updates = () => rows().filter(row => newer(row, now()));
   const lastCheck = signal<{machine: string; at: number} | undefined>(undefined);
   const checked = () => Math.max(lastCheck()?.machine === props.machine.id ? lastCheck()!.at : 0, ...rows().map(rt => rt.update?.checkedAt ?? 0));
@@ -168,7 +180,7 @@ export function RuntimeRows(props: Context & { header?: JSX.Element; push?: (id:
   const refresh = async () => {
     const check = props.store?.source.commandActions?.refreshRuntimes;
     const id = props.machine.id;
-    if (!check || refreshing()) return;
+    if (!check || refreshing() || !props.machine.online || props.machine.presenceUnknown) return;
     refreshing.set(true);
     try {
       await check(id);
@@ -178,28 +190,55 @@ export function RuntimeRows(props: Context & { header?: JSX.Element; push?: (id:
     } catch { failed.set(true); }
     finally { refreshing.set(false); }
   };
-  const side = () => !props.push && windowSize().width >= 900;
+  let previous = props.machine.id;
+  effect(() => {
+    if (previous === props.machine.id) return;
+    previous = props.machine.id;
+    selected.set(undefined);
+    all.set(false);
+    failed.set(false);
+    showMissing.set(false);
+  });
   return <View class="gap-3">
     <View class="flex-row flex-wrap items-center justify-end gap-2">
-      <If when={props.header}><View class="flex-1 items-start">{props.header}</View></If>
-      <If when={updates().length}><Button label={all() ? "返回智能体" : "全部更新"} compact variant="secondary" onPress={() => all.set(!all())} /></If>
+      <If when={props.header}><View class="min-w-[160px] flex-1 items-start">{props.header}</View></If>
+      <If when={updates().length}><Button label={all() ? "返回列表" : "全部更新"} compact variant="secondary" onPress={() => all.set(!all())} /></If>
       <If when={checked()} else={<Text class="text-xs text-description">尚无检查时间</Text>}><Text class="text-xs text-description">{`检查时间：${updateAgo(checked(), now())}`}</Text></If>
-      <If when={props.store?.source.commandActions?.refreshRuntimes}><IconButton icon="refresh" label="刷新运行时信息" disabled={refreshing() || !props.machine.online} onPress={refresh} /></If>
+      <If when={props.store?.source.commandActions?.refreshRuntimes}><Button testID="runtime-refresh" label={refreshing() ? "检测中…" : "重新检测"} compact variant="tertiary" disabled={refreshing() || !props.machine.online || props.machine.presenceUnknown} onPress={refresh} /></If>
       <If when={failed()}><Text class="text-xs text-danger">刷新失败，请重试。</Text></If>
     </View>
     <If when={all() && updates().length}><Section title="可用更新"><Each of={updates()}>{rt => <View class="gap-1 py-2">
       <Text class="text-sm font-medium text-title">{runtimeNames[rt().id]}</Text>
       <RuntimeUpdateLines id={rt().id} machine={props.machine} store={props.store} leave={props.leave} />
     </View>}</Each></Section></If>
-    <If when={!all() || !updates().length}><View class="gap-4" classList={{"flex-row": side(), "items-start": side()}}>
-      <View class="gap-1 rounded-2xl border border-hairline bg-surface p-1.5" style={side() ? {width: 296} : {}}>
-        <Each of={rows()} key={rt => rt.id}>{rt => <RuntimeRow machine={props.machine} store={props.store} runtime={rt()} now={now()} selected={!props.push && current()?.id === rt().id}
-          open={() => props.push ? props.push(rt().id) : selected.set(rt().id)} />}</Each>
-        <If when={!rows().length}><Text class="p-3 text-sm text-description">未检测到已安装的智能体</Text></If>
+    <If when={!all() || !updates().length}>
+      <View>
+        <Each of={rows()} key={rt => rt.id}>{rt => {
+          const expanded = () => !props.push && selected() === rt().id;
+          return <View class="border-b border-hairline">
+            <RuntimeRow machine={props.machine} store={props.store} runtime={rt()} now={now()} selected={expanded()}
+              open={() => props.push ? props.push(rt().id) : selected.set(expanded() ? undefined : rt().id)} />
+            <If when={expanded()}>
+              <RuntimeDetail machine={props.machine} store={props.store} leave={props.leave} runtime={rt()} now={now} />
+            </If>
+          </View>;
+        }}</Each>
+        <If when={!rows().length}><Text class="py-3 text-sm text-description">未检测到已安装的运行时</Text></If>
       </View>
-      <If when={props.push ? undefined : current()}>{rt => <View class="min-w-0" classList={{"flex-1":side()}}>
-        <RuntimeDetail machine={props.machine} store={props.store} leave={props.leave} runtime={rt()} now={now} />
-      </View>}</If>
-    </View></If>
+      <If when={!props.push && missing().length}>
+        <View testID="runtime-missing" role="button" accessibilityLabel="未安装" onPress={() => showMissing.update(value => !value)}
+          class="h-9 flex-row items-center gap-2 rounded-lg hover:bg-fill-weak focus-visible:ring-2 focus-visible:ring-ring">
+          <Icon name={showMissing() ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
+          <Text class="text-[13px] font-medium tabular-nums text-description">{`未安装（${missing().length}）`}</Text>
+        </View>
+        <If when={showMissing()}>
+          <Each of={missing()}>{entry => <View class="min-h-10 flex-row items-center gap-3 border-b border-hairline">
+            <RuntimeTile runtime={entry().label} size={24} brand />
+            <Text class="min-w-0 flex-1 text-sm text-subtitle">{entry().label}</Text>
+            <If when={entry().updates?.docs}>{url => <Button label="查看厂商说明" compact variant="tertiary" onPress={() => openRuntimeDocs(url())} />}</If>
+          </View>}</Each>
+        </If>
+      </If>
+    </If>
   </View>;
 }

@@ -9,7 +9,13 @@ const launch = (params: Record<string, string> = {}) =>
   open("./testing/RuntimeUpdatesApp.tsx", { platform: "macos", width: 1440, height: 1100, host: { params }, clock: {} });
 const ready = async (params: Record<string, string> = {}) => {
   const app = await launch(params);
+  if (params.page !== "runtimes") {
+    await app.waitFor("id:settings-machine-page");
+    expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(false);
+    await app.press("id:settings-nav:runtimes");
+  }
   await app.waitFor("id:settings-runtime:mac-mini:claude");
+  await app.press("id:settings-runtime:mac-mini:claude");
   // The scripted connection finishes shortly after the first paint; before it nothing can be offered, so "absent" proves nothing.
   await app.wait(500);
   return app;
@@ -17,7 +23,7 @@ const ready = async (params: Record<string, string> = {}) => {
 const sent = (app: App) => app.texts().filter(text => text.startsWith("call "));
 const command = "npm install --global @anthropic-ai/claude-code@2.1.0";
 
-for (const page of ["machines", "runtimes"]) test(`the ${page} page shows the offer, the command, its check line and Copy`, async () => {
+for (const page of ["machines", "runtimes"]) test(`starting from ${page}, runtime details show the offer, the command, its check line and Copy`, async () => {
   const app = await ready({ page });
   await app.waitFor("id:runtime-update-command:mac-mini:claude");
   expect(app.texts()).toContain(command);
@@ -32,7 +38,7 @@ test("reviewing all updates and the selected agent retains the validated update 
   expect(app.shows("id:runtime-detail:claude")).toBe(false);
   await app.press("id:runtime-update-copy:mac-mini:claude");
   expect(app.clipboard()).toBe(command);
-  await app.press("label:返回智能体");
+  await app.press("label:返回列表");
   await app.press("label:复制更新命令");
   await app.waitFor("id:runtime-detail:claude >> text:已复制");
   expect(app.clipboard()).toBe(command);
@@ -67,7 +73,7 @@ test("toggling one machine does not carry its unsaved switch state to another ma
   const app = await ready({ checks: "off", second: "1" });
   await app.press("id:settings-runtime-updates");
   await app.waitUntil(() => sent(app).length === 1);
-  await app.press("id:settings-machine:dev-vm");
+  await app.press("id:runtime-machine:dev-vm");
   await app.waitFor("id:settings-runtime:dev-vm:claude");
   await app.press("id:settings-runtime-updates");
   await app.waitUntil(() => sent(app).length === 2);
@@ -122,6 +128,8 @@ test("a thread that already has a terminal gets exactly one more", async () => {
   await app.press("id:settings-runtime-terminal-open");
   await app.waitFor("id:terminal-tab:tab_1");
   await app.keyboard.press("alt+s");
+  await app.press("id:settings-nav:runtimes");
+  await app.press("id:settings-runtime:mac-mini:claude");
   await app.waitFor("id:runtime-update-terminal:mac-mini:claude");
   await openSheet(app);
   await app.press("id:settings-runtime-terminal-open");

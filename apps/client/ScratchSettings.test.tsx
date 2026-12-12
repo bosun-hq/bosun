@@ -1,4 +1,4 @@
-// Settings → 机器 → 临时目录 (#586, protocol §5.2.2), on a scripted scratch source (testing/ScratchSettingsApp.tsx):
+// Settings → 项目与工作区 → 临时目录 (#586, protocol §5.2.2), on a scripted scratch source (testing/ScratchSettingsApp.tsx):
 //   nsh test ScratchSettings.test.tsx
 // The pure rules (sizes, states, deadlines, outcome mapping) are in tests/client-scratch, which CI's `bun test` runs.
 import { expect, open, test } from "nsh/test";
@@ -134,14 +134,14 @@ test("a reply the client cannot read, after the command was signed, is uncertain
 test("choosing another machine never shows the first machine's rows under it", async () => {
   const app = await launch({ slow: "studio" });
   await app.waitFor("id:scratch-row:t-pay");
-  await app.press("id:settings-machine:studio");
+  await app.press("id:scratch-machine:studio");
   // The page is not remounted: the old rows must be gone while the new machine is still being read.
   await app.waitFor("id:scratch-loading");
   expect(app.shows("id:scratch-row:t-pay")).toBe(false);
   expect(app.shows("id:scratch-row:t-berth")).toBe(false);
   await app.waitFor("id:scratch-row:thr_studio");
   expect(app.shows("id:scratch-row:t-pay")).toBe(false);
-  await app.press("id:settings-machine:mac-mini");
+  await app.press("id:scratch-machine:mac-mini");
   await app.waitFor("id:scratch-row:t-pay");
   expect(app.shows("id:scratch-row:thr_studio")).toBe(false);
 });
@@ -208,12 +208,12 @@ test("a failed read says so and can be retried", async () => {
 
 test("the section is not drawn for a machine without the capability or a client that cannot sign", async () => {
   const plain = await launch({ machine: "dev-vm" });
-  await plain.waitFor("id:settings-machine-page");
+  await plain.waitFor("id:settings-projects-page");
   await plain.wait(300);
   expect(plain.shows("text:临时目录")).toBe(false);
   expect(count(log(plain), "list:")).toBe(0);
   const unsigned = await launch({ ops: "none" });
-  await unsigned.waitFor("id:settings-machine-page");
+  await unsigned.waitFor("id:settings-projects-page");
   await unsigned.wait(300);
   expect(unsigned.shows("text:临时目录")).toBe(false);
   expect(unsigned.shows("id:scratch-row:t-pay")).toBe(false);
