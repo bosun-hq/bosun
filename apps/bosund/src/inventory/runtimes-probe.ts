@@ -16,7 +16,6 @@ import { join } from "node:path";
 import { claudeConfigFile, claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
 import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
-import { dshCatalog } from "../adapters/dsh/catalog.ts";
 import { probeCatalog } from "../adapters/managed-acp/catalog-probe.ts";
 import { type Env, userHome } from "../config.ts";
 import { type Runner, runArgv } from "../exec.ts";
@@ -647,9 +646,6 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
           .login({ env, home: userHome(env), binary, run, timeoutMs })
           .catch(() => ({ state: "unknown" as const }));
         login = info.state;
-        if (spec.catalog === "acp_probe" && version && login === "logged_in") {
-          models = await probeCatalog(dshCatalog(env), version, binary, env, options.timeoutMs ?? 45_000).catch(() => undefined);
-        }
       }
 
       // Health means the installed CLI runs (`--version` answered above). Login and account reads are

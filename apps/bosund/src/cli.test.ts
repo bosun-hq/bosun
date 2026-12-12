@@ -163,6 +163,13 @@ test("status --json", async () => {
     ["codex", false],
     ["dsh", false],
     ["agy", false],
+    ["cursor", false],
+    ["opencode", false],
+    ["grok", false],
+    ["kiro", false],
+    ["pi", false],
+    ["muse", false],
+    ["fx", false],
   ]);
   expect(parsed.daemon).toEqual({ running: false, pid: null });
   expect(parsed.eventLog).toEqual({ threads: 0, records: 0, journalMode: "wal" });

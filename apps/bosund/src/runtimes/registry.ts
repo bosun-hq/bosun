@@ -98,8 +98,9 @@ export interface RuntimeDescriptor {
   statusLogin?(ctx: StatusLoginContext): Promise<{ state: LoginState; detail: string } | undefined>;
   /** The inventory probe after `--version`: login, accounts, catalog and quota. Without it, `login` alone. */
   probe?(ctx: ProbeContext): Promise<ProbeRow>;
-  /** Where the model catalog comes from. */
-  readonly catalog: "sdk_init" | "app_server_list" | "acp_probe" | "none";
+  /** Where the model catalog comes from. `observed`: what the runtime reported to Bosun, from its upfront inventory probe
+   * (a prompt-free discovery before the first thread, cached per version) and from real sessions. */
+  readonly catalog: "sdk_init" | "app_server_list" | "observed" | "none";
   /** The privacy launch policy the discovery row publishes. */
   readonly privacy?: { readonly sessionLogUpload: false; readonly telemetry: false };
   /** The execution profile this runtime runs only under. */

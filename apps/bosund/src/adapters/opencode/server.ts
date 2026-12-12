@@ -2,6 +2,7 @@
 // Binds strictly to 127.0.0.1 with an ephemeral per-process Basic Auth password; never reads credential files.
 import { createServer } from "node:net";
 import type { Env } from "../../config.ts";
+import { spawnProject } from "../../project-spawn.ts";
 import { runtimeEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
 
 type Json = Record<string, unknown>;
@@ -90,16 +91,16 @@ export class OpenCodeServerClient {
       ...opencodeLaunchEnv(options.env),
       OPENCODE_SERVER_PASSWORD: password,
     };
-    const proc = Bun.spawn(
-      [options.binary, "serve", "--hostname", "127.0.0.1", "--port", String(port)],
-      {
-        cwd: options.cwd,
-        env,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    // Through project-spawn: the server starts in the project directory without the daemon changing its own cwd.
+    const proc = spawnProject({
+      cmd: [options.binary, "serve", "--hostname", "127.0.0.1", "--port", String(port)],
+      cwd: options.cwd,
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await proc.launched;
 
     // Drain stderr silently so diagnostics never block child output.
     void (async () => {

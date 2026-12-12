@@ -44,6 +44,13 @@ test("reports nothing installed on an empty PATH", async () => {
     ["codex", false, null],
     ["dsh", false, null],
     ["agy", false, null],
+    ["cursor", false, null],
+    ["opencode", false, null],
+    ["grok", false, null],
+    ["kiro", false, null],
+    ["pi", false, null],
+    ["muse", false, null],
+    ["fx", false, null],
   ]);
 });
 
@@ -125,7 +132,8 @@ test("login states: logged out, credential files, env overrides", async () => {
   const byId = Object.fromEntries(result.map((r) => [r.id, r.login.state]));
   // No recorded claude.ai sign-in and no credentials file: unknown, never a Bosun-made "logged out".
   // The Antigravity CLI's sign-in is never read from files: discovery leaves it unknown for the inventory's ACP check.
-  expect(byId).toEqual({ claude: "unknown", codex: "logged_out", dsh: "logged_in", agy: "unknown" });
+  expect(byId).toEqual({ claude: "unknown", codex: "logged_out", dsh: "logged_in", agy: "unknown",
+    cursor: "unknown", opencode: "unknown", grok: "unknown", kiro: "unknown", pi: "unknown", muse: "unknown", fx: "unknown" });
 });
 
 test("claude without `auth status` falls back to the credentials file", async () => {
