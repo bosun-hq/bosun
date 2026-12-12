@@ -4,7 +4,7 @@ import mark from "../../../assets/brand/bosun-mark-on-dark.svg";
 import { enrollmentMessage, type EnrollmentError } from "../../enrollment/adapter";
 import { closeGuard, DiscardConfirm } from "../closeGuard";
 import { guardedDialog } from "../closePolicy";
-import { IconButton } from "../kit";
+import { Icon, IconButton, ink } from "../kit";
 
 /** The brand tile of Desktop-Onboarding: the signal flag on a dark tile (Logo-Final, "字标与侧边栏"). */
 export function LogoTile(props: { size: number }) {
@@ -29,9 +29,14 @@ export function Body(props: { children: JSX.Element }) {
 
 export function ErrorText(props: { code: EnrollmentError; afterMs?: number; host?: string }) {
   return (
-    <Text testID="enrollment-error" class="rounded-lg bg-warning-bg px-3 py-2 text-sm leading-5 text-warning-fg">
-      {enrollmentMessage(props.code, props.afterMs, props.host)}
-    </Text>
+    <View class="flex-row items-start gap-2 rounded-[10px] border border-danger-border bg-danger-bg px-3 py-2.5">
+      <View class="mt-0.5 shrink-0">
+        <Icon name="alert" size={14} color={ink.danger} />
+      </View>
+      <Text testID="enrollment-error" class="min-w-0 flex-1 text-xs leading-[18px] text-danger">
+        {enrollmentMessage(props.code, props.afterMs, props.host)}
+      </Text>
+    </View>
   );
 }
 

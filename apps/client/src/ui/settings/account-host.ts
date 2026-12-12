@@ -33,9 +33,14 @@ export function hostAccount(details: AccountDetails, host: {
   removals?: RemovalTracker;
   /** The platform's WebAuthn, where there is one. The app has none on any platform today, so no host passes it. */
   passkeys?: PasskeyPlatform;
+  /** Hides the manual recovery-code section in 登录方式 UI while keeping the port's underlying capabilities intact. */
+  hideRecoveryUi?: boolean;
 }): HostAccount {
   // Built once per account: the settings object below is rebuilt on every change and must not make a new port (and a new session) each time.
-  const loginMethodsPort: ProductionLoginMethodsPort | undefined = accountLoginMethodsPort(details, host.passkeys ?? details.passkeys);
+  const basePort: ProductionLoginMethodsPort | undefined = accountLoginMethodsPort(details, host.passkeys ?? details.passkeys);
+  const loginMethodsPort: ProductionLoginMethodsPort | undefined = basePort && host.hideRecoveryUi
+    ? { ...basePort, hideRecoveryUi: true }
+    : basePort;
   const relaySwitch = host.relay;
   return {
     settings: () => ({

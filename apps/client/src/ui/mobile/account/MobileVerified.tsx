@@ -31,7 +31,7 @@ export function MobileVerified(props: {
   cleanup(() => unsubscribe?.());
   // The same composition as the desktop's (src/ui/settings/account-host.ts), here with the phone's platform. The phone has no native
   // WebAuthn module either, so 管理登录方式 offers no passkey action; it never opens a web page.
-  const account = details && hostAccount(details, { os: platform.os, signOut: props.signOut, relay: props.relay, removals, allowInsecureLoopback: platform.os !== "android" });
+  const account = details && hostAccount(details, { os: platform.os, signOut: props.signOut, relay: props.relay, removals, allowInsecureLoopback: platform.os !== "android", hideRecoveryUi: true });
   cleanup(() => account?.close());
   const settingsAccount = (): SettingsAccount | undefined => {
     version();

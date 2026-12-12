@@ -2,8 +2,9 @@
 // desktop's `onboarding()` flow: the same state machine, the same adapter calls, a different view.
 import { cleanup, Image, keyboardFrame, safeArea, signal, Text, token, View, windowSize, type ImageAsset } from "nsh";
 import { OtpInput, Sheet } from "nsh/base";
-import { Icon } from "../../kit";
-import githubGlyph from "../../../../assets/icons/mobile/github.svg";
+import { Icon, ink, Spinner } from "../../kit";
+import githubMark from "../../../../assets/icons/mobile/github-mark.svg";
+import googleIcon from "../../../../assets/icons/mobile/google.svg";
 import type { onboarding } from "../../../enrollment/onboarding";
 import { relayChangeFailureText } from "../../../enrollment/relay-choice";
 import { HeaderButton, MobileDiscardConfirm, PillButton, TOUCH } from "../kit";
@@ -23,10 +24,10 @@ type Flow = ReturnType<typeof onboarding>;
 export type MobileRelay = { host: string; change(entered: string): Promise<void> };
 
 /** The other ways in. A method the adapter does not have is not given, and its button is not drawn. */
-export type SignInMethods = { github?: () => void; passkey?: () => void };
+export type SignInMethods = { github?: () => void; google?: () => void; passkey?: () => void };
 
-function Glyph(props: { src: ImageAsset }) {
-  return <Image src={props.src} style={{ width: 20, height: 20, tintColor: token("title") }} />;
+function Glyph(props: { src: ImageAsset; untinted?: boolean }) {
+  return <Image src={props.src} style={{ width: 19, height: 19, ...(props.untinted ? {} : { tintColor: token("title") }) }} />;
 }
 
 export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRelay; methods?: SignInMethods }) {
@@ -36,44 +37,52 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
   const valid = () => isEmail(email());
   const submit = () => { if (!busy() && valid()) props.form.sendSignInCode(email().trim()); };
   const passkeyAction = () => props.methods?.passkey ?? (props.form.canSignInWithPasskey ? props.form.signInWithPasskey : undefined);
-  const methods = () => props.methods?.github || passkeyAction();
+  const githubAction = () => props.methods?.github ?? (props.form.canSignInWithOAuth && props.form.providers().github ? () => props.form.signInWithOAuth("github") : undefined);
+  const googleAction = () => props.methods?.google ?? (props.form.canSignInWithOAuth && props.form.providers().google ? () => props.form.signInWithOAuth("google") : undefined);
+  const hasSocial = () => !!(githubAction() || googleAction());
+  const methods = () => !!(hasSocial() || passkeyAction());
   const relayOpen = signal(false);
   return (
     <AccountPage testID="account-signin" center>
-      <View class="items-center gap-3.5 pt-[76px]">
+      <View class="items-center gap-3.5 pt-[64px]">
         <LogoTile />
-        <Text role="header" class="mt-1 text-[28px] font-semibold leading-[34px] text-title">登录 Bosun</Text>
-        <Text class="max-w-[300px] text-center text-[15px] leading-[22px] text-subtitle">在你的所有机器上运行和管理 Agent，内容端到端加密</Text>
+        <Text role="header" class="mt-1 text-[26px] font-semibold leading-[32px] text-title">登录 Bosun</Text>
+        <Text class="max-w-[300px] text-center text-[14px] leading-[20px] text-subtitle">登录或注册，跨设备同步你的工作区</Text>
         <View class="mt-3 w-full gap-3.5">
+          <If when={methods()}>
+            <View class="gap-2.5">
+              <If when={githubAction()}>{(open) => (
+                <Wide testID="enrollment-github" label="使用 GitHub 登录" disabled={busy()} onPress={open()} leading={<Glyph src={githubMark} />} />
+              )}</If>
+              <If when={googleAction()}>{(open) => (
+                <Wide testID="enrollment-google" label="使用 Google 登录" disabled={busy()} onPress={open()} leading={<Glyph src={googleIcon} untinted />} />
+              )}</If>
+              <If when={passkeyAction()}>{(open) => (
+                <Wide testID="enrollment-passkey" label="使用通行密钥登录" disabled={busy()} onPress={open()}
+                  leading={<Icon name="key" size={20} color={token("title")} />} />
+              )}</If>
+            </View>
+            <View class="flex-row items-center gap-3">
+              <View class="h-px flex-1 bg-hairline" />
+              <Text class="text-[13px] text-description">或使用邮箱</Text>
+              <View class="h-px flex-1 bg-hairline" />
+            </View>
+          </If>
           <If when={props.email}>
-            <Field testID="enrollment-email" label="邮箱" value={email()} onChange={(next) => props.form.setDraft("email", next)} onSubmit={submit} autoFocus
+            <Field testID="enrollment-email" label="邮箱地址" value={email()} onChange={(next) => {
+              props.form.setDraft("email", next);
+              if (props.form.task.error()) props.form.task.error.set(null);
+            }} onSubmit={submit} autoFocus
               placeholder="you@example.com" keyboardType="email-address" autoComplete="email" disabled={busy()} />
           </If>
           <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
           <If when={props.email} else={
             <Wide testID="enrollment-sign-in" label={busy() ? "正在登录…" : "登录"} primary disabled={busy()} onPress={() => props.form.signIn()} />
           }>
-            <Wide testID="enrollment-submit-sign-in" label={busy() ? "正在发送…" : "发送验证码"} primary disabled={busy() || !valid()} onPress={submit} />
+            <Wide testID="enrollment-submit-sign-in" label={busy() ? "正在发送验证码…" : "继续"} primary disabled={busy() || !valid()} onPress={submit} />
           </If>
           <If when={props.form.task.error() === "local_unreadable"}>
             <Wide testID="enrollment-discard-local" label="清除并继续" onPress={props.form.discardLocal} />
-          </If>
-          <If when={props.form.canRecoverDirectly}>
-            <TextButton testID="enrollment-direct-recovery" label="无法登录？使用恢复码找回" disabled={busy()} onPress={props.form.openDirectRecovery} />
-          </If>
-          <If when={methods()}>
-            <View class="flex-row items-center gap-3">
-              <View class="h-px flex-1 bg-hairline" />
-              <Text class="text-[13px] text-description">或</Text>
-              <View class="h-px flex-1 bg-hairline" />
-            </View>
-            <If when={props.methods?.github}>{(open) => (
-              <Wide testID="enrollment-github" label="使用 GitHub 登录" disabled={busy()} onPress={open()} leading={<Glyph src={githubGlyph} />} />
-            )}</If>
-            <If when={passkeyAction()}>{(open) => (
-              <Wide testID="enrollment-passkey" label="使用通行密钥登录" disabled={busy()} onPress={open()}
-                leading={<Icon name="key" size={20} color={token("title")} />} />
-            )}</If>
           </If>
         </View>
         <If when={props.relay}>{(relay) => (
@@ -86,7 +95,7 @@ export function SignInPage(props: { form: Flow; email: boolean; relay?: MobileRe
             <Text class="text-[13px] font-semibold text-title">更改</Text>
           </View>
         )}</If>
-        <Text class="max-w-[300px] text-center text-[13px] leading-[18px] text-description">登录只用来使用中继服务，看不到你的对话内容</Text>
+        <Text class="max-w-[300px] text-center text-[13px] leading-[18px] text-description">新邮箱将自动创建账号并开启云端加密同步</Text>
       </View>
       <If when={relayOpen() ? props.relay : undefined}>{(relay) => <RelaySheet change={relay().change} close={() => relayOpen.set(false)} />}</If>
     </AccountPage>
@@ -158,9 +167,8 @@ const CODE_LENGTH = 6;
 const CODE_CELL_MAX = 50;
 const CODE_GAP_MIN = 4;
 
-/** 输入验证码: six cells, filled by typing, pasting or the system's code autofill; the sixth digit submits. */
+/** 验证你的邮箱: six cells, editable email pill, explicit submit button with inline loading state. */
 export function VerificationPage(props: { form: Flow; email: string; resendAt: number }) {
-  // The digits live in the flow, so a wrong or expired code keeps what was typed; sending a new code clears them.
   const code = () => props.form.drafts().otp;
   const now = signal(Date.now());
   const timer = setInterval(() => now.set(Date.now()), 1_000);
@@ -170,33 +178,59 @@ export function VerificationPage(props: { form: Flow; email: string; resendAt: n
   const width = signal(0);
   const gap = () => Math.max(CODE_GAP_MIN, (width() - CODE_LENGTH * CODE_CELL_MAX) / (CODE_LENGTH - 1));
   const cellWidth = () => Math.min(CODE_CELL_MAX, Math.max(0, (width() - (CODE_LENGTH - 1) * gap()) / CODE_LENGTH));
+  const ready = () => code().trim().length === CODE_LENGTH;
+  const submit = () => {
+    const trimmed = code().trim();
+    if (!busy() && trimmed.length === CODE_LENGTH) props.form.signIn(trimmed);
+  };
   return (
     <AccountPage testID="account-code" header={
       <View class="h-[52px] flex-row items-center px-2">
         <HeaderButton icon="chevronLeft" label="换个邮箱" testID="enrollment-back-email" disabled={busy()} onPress={props.form.changeEmail} />
       </View>
     }>
-      <View class="gap-3.5">
-        <PageTitle>输入验证码</PageTitle>
-        <Lead testID="otp-sent">{`已发送到 ${props.email}。`}</Lead>
+      <View class="gap-4">
+        <PageTitle>验证你的邮箱</PageTitle>
+        <Lead testID="otp-sent">{`请输入发送至以下邮箱的 6 位验证码`}</Lead>
+        <View
+          role="button"
+          testID="enrollment-change-email"
+          accessibilityLabel={`修改邮箱 ${props.email}`}
+          disabled={busy()}
+          onPress={() => { if (!busy()) props.form.changeEmail(); }}
+          style={{ minHeight: TOUCH }}
+          class="self-start flex-row items-center gap-1.5 rounded-full border border-hairline bg-fill-weak px-3.5 py-2 active:bg-fill"
+        >
+          <Text class="text-[13px] font-medium text-title">{props.email}</Text>
+          <Icon name="edit" size={13} color={ink.description} />
+        </View>
         <View class="mt-1" onLayout={({ bounds }) => width.set(bounds.size.width)}>
           <View ref={measured("account-code:digits")} class="self-start flex-row">
             <OtpInput testID="enrollment-otp" accessibilityLabel="6 位验证码" length={CODE_LENGTH}
               ref={(input) => input.focus()} value={code()} disabled={busy()}
               class="flex-row shrink-0" groupClass="h-14 flex-row items-center" groupStyle={{ columnGap: gap() }}
-              cellClass="h-14 shrink-0 items-center justify-center rounded-[10px] border border-input bg-surface font-mono text-[24px] font-semibold text-title focus:border-2 focus:border-focus"
+              cellClass={`h-14 shrink-0 items-center justify-center rounded-[10px] border ${props.form.task.error() ? "border-danger" : "border-input"} bg-surface font-mono text-[24px] font-semibold text-title focus:border-2 focus:border-focus`}
               cellStyle={{ width: cellWidth() }}
-              onChange={({ value }) => props.form.setDraft("otp", value)}
+              onChange={({ value }) => {
+                props.form.setDraft("otp", value);
+                if (props.form.task.error()) props.form.task.error.set(null);
+              }}
               onComplete={({ value }) => { if (!busy()) props.form.signIn(value); }} />
           </View>
         </View>
         <If when={busy()}><Lead testID="otp-progress">正在登录…</Lead></If>
         <If when={props.form.task.error()}>{(error) => <ErrorCard code={error()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
-        <View class="flex-row flex-wrap items-center justify-center">
-          <Text class="text-[13px] text-description">没收到?</Text>
-          <TextButton testID="enrollment-resend" label="重新发送" disabled={busy() || left() > 0} onPress={props.form.resendSignInCode} />
-          <Text class="text-[13px] text-description">{left() ? `(${left()} 秒后) ·` : "·"}</Text>
-          <TextButton testID="enrollment-change-email" label="换个邮箱" disabled={busy()} onPress={props.form.changeEmail} />
+        <Wide
+          testID="enrollment-verify-otp"
+          label={busy() ? "正在验证并同步…" : "验证并登录"}
+          primary
+          disabled={busy() || !ready()}
+          onPress={submit}
+          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" /> : undefined}
+        />
+        <View class="flex-row flex-wrap items-center justify-center gap-1">
+          <Text class="text-[13px] text-description">没收到验证码？</Text>
+          <TextButton testID="enrollment-resend" label={left() ? `重新发送 (${left()}s)` : "重新发送"} disabled={busy() || left() > 0} onPress={props.form.resendSignInCode} />
         </View>
       </View>
     </AccountPage>

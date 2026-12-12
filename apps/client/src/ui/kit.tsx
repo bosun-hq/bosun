@@ -156,13 +156,13 @@ export function Icon(props: { name: IconName; size?: number; color?: string; dec
 }
 
 /** The launch spinner: a faint ring with a quarter arc turning on it. */
-export function Spinner(props: { size?: number }) {
+export function Spinner(props: { size?: number; color?: string; trackColor?: string }) {
   const size = props.size ?? 18;
   return (
     <View style={{ width: size, height: size }}>
-      <Icon name="spinnerTrack" size={size} color={token("border")} />
+      <Icon name="spinnerTrack" size={size} color={props.trackColor ?? token("border")} />
       <View class="absolute left-0 top-0 animate-spin" style={{ width: size, height: size }}>
-        <Icon name="spinnerArc" size={size} color={token("title")} />
+        <Icon name="spinnerArc" size={size} color={props.color ?? token("title")} />
       </View>
     </View>
   );

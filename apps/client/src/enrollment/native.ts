@@ -4,8 +4,8 @@ import { liveActivity } from "bosun/live-activity";
 import { localStore } from "bosun/local-store";
 import { nativePublishPlatform } from "./native-publish";
 import { accountHttp, localPair, secureStore } from "bosun/native";
-import { host, Notifications, platform } from "nsh";
-import { Application } from "nsh/desktop";
+import { host, Notifications, openUrl, platform, UrlScheme } from "nsh";
+import { Application, currentWindow } from "nsh/desktop";
 import { LiveSession } from "../data/live-session";
 import { ANDROID_ACTIVITY_CHANNEL, bindAndroidActivity } from "../notify/android-activity";
 import { ANDROID_FCM_CHANNEL, bindAndroidFcm } from "../notify/android-fcm";
@@ -59,8 +59,64 @@ export function nativeEnrollment(
         delete: (slot: string) => slot.startsWith("recovery-sync-v1:") ? secureStore.delete(slot) : Promise.resolve(),
       }
     : undefined;
+  async function openNativeOAuth(
+    startUrl: string,
+    expectedState: string,
+    signal: AbortSignal,
+    onReopenReady?: (reopen: () => void) => void,
+  ): Promise<{ code: string; state: string }> {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        stop();
+        signal.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const onAbort = () => finish(() => reject(signal.reason ?? new EnrollmentFailure("oauth_cancelled")));
+      const stop = UrlScheme.on("open", ({ url }) => {
+        if (!url.startsWith("bosun://auth/callback")) return;
+        const parsed = URL.parse(url);
+        if (!parsed) return;
+        const returnedState = parsed.searchParams.get("state");
+        if (returnedState !== expectedState) return;
+        const error = parsed.searchParams.get("error");
+        if (error) {
+          finish(() => reject(new EnrollmentFailure(error === "account_disabled" ? "account_disabled" : "oauth_failed")));
+          return;
+        }
+        const code = parsed.searchParams.get("code");
+        if (!code) {
+          finish(() => reject(new EnrollmentFailure("oauth_failed")));
+          return;
+        }
+        finish(() => resolve({ code, state: returnedState }));
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+      const launch = () => {
+        void openUrl(startUrl).then(result => {
+          if (!result.opened) finish(() => reject(new EnrollmentFailure("oauth_failed")));
+        }).catch(() => finish(() => reject(new EnrollmentFailure("oauth_failed"))));
+      };
+      onReopenReady?.(launch);
+      launch();
+    });
+  }
+
   const adapter = desktopEnrollment({
     relay, cache: localStore, stores: { secureStore, localStore }, localUpgrade,
+    openOAuth: openNativeOAuth,
+    ...(desktop && {
+      onOAuthComplete() {
+        try {
+          const win = currentWindow();
+          win.show();
+          win.focus();
+        } catch { /* Non-windowed test host or unsupported platform */ }
+      },
+    }),
     ...(appleSync && { recoverySync: appleSync }),
     ...(desktop && { clearDesktopNotifications }),
     clearArtifactCache(account) {

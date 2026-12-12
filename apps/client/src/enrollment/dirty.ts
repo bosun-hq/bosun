@@ -7,13 +7,13 @@ const typed = (value: string): boolean => value.trim() !== "";
 export type SignInDrafts = { kind: string; email: string; otp: string; recovery: string; third: string; sixth: string };
 
 /** The steps after the code was accepted: a session with the relay exists, and leaving it means signing in again. */
-const SIGNED_IN_STEPS = new Set(["save", "confirm", "choose", "recovery", "waiting", "compare"]);
+const SIGNED_IN_STEPS = new Set(["save", "confirm", "choose", "recovery", "waiting", "compare", "legacy_reset", "legacy_reset_otp"]);
 
 /** Sign-in (desktop dialog): typed input or a sign-in under way. The welcome and loading steps hold nothing. */
 export function signInDirty(drafts: SignInDrafts): boolean {
   if (SIGNED_IN_STEPS.has(drafts.kind)) return true;
   // The code step: the address was typed and a code is out, so leaving means starting again.
-  if (drafts.kind === "otp") return true;
+  if (drafts.kind === "otp" || drafts.kind === "oauth") return true;
   if (drafts.kind === "email") return typed(drafts.email) || typed(drafts.otp);
   return false;
 }

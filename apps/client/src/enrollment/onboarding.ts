@@ -1,8 +1,8 @@
 import { cleanup, signal } from "nsh";
 import { normalizeRecoveryGroup } from "@bosun/identity";
 import {
-  enrollmentProblem, EnrollmentFailure, type EnrollmentAdapter, type EnrollmentError, type ExistingAccount, type FirstAccount, type PendingApproval,
-  type PendingFirstDevice, type VerifiedEnrollment,
+  enrollmentProblem, EnrollmentFailure, type AuthProviders, type EnrollmentAdapter, type EnrollmentError, type ExistingAccount, type FirstAccount,
+  type OAuthProvider, type PendingApproval, type PendingFirstDevice, type VerifiedEnrollment,
 } from "./adapter";
 import type { SignOutOptions } from "./account";
 import { afterEvent, emptyDrafts, type DraftEvent, type Drafts } from "./drafts";
@@ -17,10 +17,13 @@ type Screen =
   | { kind: "loading" | "welcome" }
   | { kind: "email" }
   | { kind: "otp"; email: string; resendAt: number }
+  | { kind: "oauth"; provider: OAuthProvider }
   | { kind: "save"; groups: readonly string[] }
   | { kind: "confirm" }
   | { kind: "choose"; sponsorOnline: boolean }
   | { kind: "recovery" }
+  | { kind: "legacy_reset"; email?: string; sponsorOnline: boolean }
+  | { kind: "legacy_reset_otp"; email: string; resendAt: number }
   | { kind: "waiting" }
   | { kind: "compare"; sas: string; expiresAt: number; autoCompleting?: boolean }
   | { kind: "cached"; source: DataSource }
@@ -61,11 +64,36 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   const dirty = () => signInDirty({ kind: screen().kind, ...drafts() });
   let recoveryGroups: string[] = [];
   const initial = (): Screen => ({ kind: adapter.sendSignInCode ? "email" : "welcome" });
+  const providers = signal<AuthProviders>({
+    email: !!adapter.sendSignInCode,
+    github: false,
+    google: false,
+    passkey: !!adapter.signInWithPasskey,
+    managedSync: true,
+  });
+  let providersLoaded = false;
+  let providersAbort: AbortController | undefined;
+  function loadProviders() {
+    if (!adapter.authProviders || providersLoaded || providersAbort) return;
+    const ac = new AbortController();
+    providersAbort = ac;
+    void adapter.authProviders(ac.signal).then(info => {
+      if (!ac.signal.aborted) {
+        providers.set(info);
+        providersLoaded = true;
+      }
+    }).catch(() => {}).finally(() => {
+      if (providersAbort === ac) providersAbort = undefined;
+    });
+  }
+  loadProviders();
+  let reopenOAuthFn: (() => void) | undefined;
   let draft: PendingFirstDevice | undefined;
   let signedIn: FirstAccount | ExistingAccount | undefined;
   let sponsorOnline = false;
   let pairV1Account = false;
   let passphraseVaultAvailable = signal(false);
+  let resetSyncAvailable = signal(false);
   let approval: PendingApproval<VerifiedEnrollment> | undefined;
   let verified: VerifiedEnrollment | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -75,6 +103,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     signedIn = undefined;
     pairV1Account = false;
     passphraseVaultAvailable.set(false);
+    resetSyncAvailable.set(false);
     settle("session-released");
   }
 
@@ -149,6 +178,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
   }
 
   cleanup(() => {
+    providersAbort?.abort();
     closeLocalSession();
     releaseDraft();
     releaseApproval();
@@ -281,12 +311,22 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       sponsorOnline = account.sponsorReachable ?? account.sponsorOnline;
       pairV1Account = account.pairV1 === true;
       passphraseVaultAvailable.set(account.hasPassphraseVault === true);
+      resetSyncAvailable.set(typeof account.resetSync === "function");
+      const accountEmail = account.email ?? (drafts().email.trim() || undefined);
       if (pairV1Account) {
         if (sponsorOnline) {
           screen.set({ kind: "choose", sponsorOnline });
           return { autoRequestApproval: true };
         }
+        if (account.resetSync) {
+          screen.set({ kind: "legacy_reset", ...(accountEmail ? { email: accountEmail } : {}), sponsorOnline: false });
+          return {};
+        }
         screen.set({ kind: "recovery" });
+        return {};
+      }
+      if (!sponsorOnline && account.resetSync) {
+        screen.set({ kind: "legacy_reset", ...(accountEmail ? { email: accountEmail } : {}), sponsorOnline: false });
         return {};
       }
       screen.set({ kind: "choose", sponsorOnline });
@@ -354,6 +394,131 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     });
   }
 
+  function signInWithOAuth(provider: OAuthProvider) {
+    if (recoveryRequired() || !adapter.signInWithOAuth || task.busy()) return;
+    const current = screen();
+    if (current.kind !== "welcome" && current.kind !== "email") return;
+    reopenOAuthFn = undefined;
+    task.error.set(null);
+    screen.set({ kind: "oauth", provider });
+    let autoApprove = false;
+    void run(async (abort) => {
+      const account = await adapter.signInWithOAuth!(provider, abort, {
+        onReopenReady: (fn) => { reopenOAuthFn = fn; },
+      });
+      reopenOAuthFn = undefined;
+      const outcome = await handleSignedInAccount(account, abort);
+      autoApprove = outcome.autoRequestApproval === true;
+    }, (code) => {
+      reopenOAuthFn = undefined;
+      releaseDraft();
+      releaseSignIn();
+      screen.set(initial());
+      if (code === "oauth_cancelled" || code === "cancelled") task.error.set(null);
+    }).then(() => {
+      if (autoApprove) requestApproval();
+    });
+  }
+
+  function reopenOAuth() {
+    if (screen().kind === "oauth") reopenOAuthFn?.();
+  }
+
+  function cancelOAuth() {
+    if (screen().kind !== "oauth") return;
+    reopenOAuthFn = undefined;
+    task.cancel();
+    task.error.set(null);
+    screen.set(initial());
+  }
+
+  function openLegacyReset() {
+    const account = signedIn;
+    if (account?.kind !== "existing" || !account.resetSync) return;
+    const kind = screen().kind;
+    if (kind !== "choose" && kind !== "waiting" && kind !== "compare" && kind !== "legacy_reset_otp") return;
+    if (kind !== "choose") {
+      task.cancel();
+      releaseApproval();
+    }
+    task.error.set(null);
+    const email = account.email ?? (drafts().email.trim() || undefined);
+    screen.set({ kind: "legacy_reset", ...(email ? { email } : {}), sponsorOnline });
+  }
+
+  function startLegacyReset() {
+    const current = screen();
+    const account = signedIn;
+    if (current.kind !== "legacy_reset" || account?.kind !== "existing" || !account.resetSync || task.busy()) return;
+    const email = current.email ?? account.email ?? (drafts().email.trim() || undefined);
+    if (adapter.sendSignInCode && email) {
+      void run(async (abort) => {
+        await adapter.sendSignInCode!(email, abort);
+        if (!abort.aborted) {
+          settle("code-sent");
+          screen.set({ kind: "legacy_reset_otp", email, resendAt: Date.now() + 45_000 });
+        }
+      });
+      return;
+    }
+    confirmLegacyReset();
+  }
+
+  function resendLegacyResetCode() {
+    const current = screen();
+    if (current.kind !== "legacy_reset_otp" || !adapter.sendSignInCode || task.busy() || Date.now() < current.resendAt) return;
+    void run(async (abort) => {
+      await adapter.sendSignInCode!(current.email, abort);
+      if (!abort.aborted) {
+        settle("code-sent");
+        screen.set({ kind: "legacy_reset_otp", email: current.email, resendAt: Date.now() + 45_000 });
+      }
+    });
+  }
+
+  function confirmLegacyReset(otp?: string) {
+    const current = screen();
+    const account = signedIn;
+    if (account?.kind !== "existing" || !account.resetSync || task.busy()) return;
+    if (current.kind === "legacy_reset_otp") {
+      if (!otp) return;
+      void run(async (abort) => {
+        const refreshed = await adapter.signIn(abort, { email: current.email, otp });
+        if (refreshed.kind === "verified") {
+          enter(refreshed, refreshed.offerLocalMachine ?? false, abort);
+          return;
+        }
+        if (refreshed.kind === "existing" && refreshed.resetSync) {
+          try {
+            const verifiedFresh = await refreshed.resetSync(abort);
+            enter(verifiedFresh, verifiedFresh.offerLocalMachine ?? true, abort);
+            return;
+          } finally {
+            refreshed.close();
+          }
+        }
+        if (refreshed.kind === "first" && refreshed.completeAutomatically) {
+          try {
+            const verifiedFirst = await refreshed.completeAutomatically(abort);
+            enter(verifiedFirst, verifiedFirst.offerLocalMachine ?? true, abort);
+            return;
+          } finally {
+            refreshed.close();
+          }
+        }
+        refreshed.close();
+        throw new EnrollmentFailure("failed");
+      });
+      return;
+    }
+    if (current.kind === "legacy_reset") {
+      void run(async (abort) => {
+        const verifiedFresh = await account.resetSync!(abort);
+        enter(verifiedFresh, verifiedFresh.offerLocalMachine ?? true, abort);
+      });
+    }
+  }
+
   function confirmSaved() {
     if (screen().kind === "save" && draft && saved()) screen.set({ kind: "confirm" });
   }
@@ -410,7 +575,10 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     return true;
   }
 
-  function reopen() { dialogOpen.set(true); }
+  function reopen() {
+    loadProviders();
+    dialogOpen.set(true);
+  }
 
   /** Closes the live session, discards this client's identity and returns to the sign-in screen. */
   async function signOut(options?: SignOutOptions) {
@@ -459,11 +627,19 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   function back() {
     if (screen().kind === "verified" || (recoveryRequired() && task.busy())) return;
+    if (screen().kind === "oauth") {
+      cancelOAuth();
+      return;
+    }
+    if (screen().kind === "legacy_reset_otp") {
+      openLegacyReset();
+      return;
+    }
     cancelLocalDeviceReset();
     task.cancel();
     releaseDraft();
     releaseApproval();
-    if (signedIn?.kind === "existing" && screen().kind !== "choose" && !(pairV1Account && !sponsorOnline && screen().kind === "recovery")) {
+    if (signedIn?.kind === "existing" && screen().kind !== "choose" && screen().kind !== "legacy_reset" && !(pairV1Account && !sponsorOnline && screen().kind === "recovery")) {
       screen.set({ kind: "choose", sponsorOnline });
     } else {
       releaseSignIn();
@@ -497,7 +673,12 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     }, (code) => {
       releaseApproval();
       if (code === "no_sponsor") sponsorOnline = false;
-      screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+      if (!sponsorOnline && account.resetSync) {
+        const email = account.email ?? (drafts().email.trim() || undefined);
+        screen.set({ kind: "legacy_reset", ...(email ? { email } : {}), sponsorOnline: false });
+      } else {
+        screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+      }
     }).then(() => {
       // Await pairV1 auto-completion outside task.run so task.busy() is false on compare (dismiss/back/openRecovery stay responsive).
       const active = pendingAuto;
@@ -518,7 +699,12 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
           task.retryAfter.set(afterMs);
           task.host.set(host);
           task.error.set(code);
-          screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+          if (!sponsorOnline && account.resetSync) {
+            const email = account.email ?? (drafts().email.trim() || undefined);
+            screen.set({ kind: "legacy_reset", ...(email ? { email } : {}), sponsorOnline: false });
+          } else {
+            screen.set(pairV1Account && !sponsorOnline ? { kind: "recovery" } : { kind: "choose", sponsorOnline });
+          }
         },
       );
     });
@@ -596,11 +782,15 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     replacesLocalData: () => draft?.replacesLocalData === true,
     resetByEmail, canResetByEmail: () => signedIn?.kind === "existing" && !!signedIn.resetByEmail,
     hasPassphraseVault: () => passphraseVaultAvailable(),
+    canResetSync: () => resetSyncAvailable(),
     canRecoverDirectly: adapter.recoverDirectly !== undefined,
     canSignInWithPasskey: adapter.signInWithPasskey !== undefined,
+    canSignInWithOAuth: adapter.signInWithOAuth !== undefined,
+    providers,
     challengeGroups,
     screen, localSession, localSessionAbsent, localAttachmentError, attachLocalAccount, task, dialogOpen, saved, drafts, setDraft, dirty, signOut, dismiss, reopen, reviewRecovery, discardLocal,
     localRecovery, retryLocalDevice, requestLocalDeviceReset, cancelLocalDeviceReset, confirmLocalDeviceReset,
-    signIn, signInWithPasskey, sendSignInCode, resendSignInCode, changeEmail, confirmSaved, confirmGroups, back, requestApproval, compare, openRecovery, openDirectRecovery, recover, recoverWithPassphrase,
+    signIn, signInWithPasskey, signInWithOAuth, reopenOAuth, cancelOAuth, openLegacyReset, startLegacyReset, resendLegacyResetCode, confirmLegacyReset,
+    sendSignInCode, resendSignInCode, changeEmail, confirmSaved, confirmGroups, back, requestApproval, compare, openRecovery, openDirectRecovery, recover, recoverWithPassphrase,
   };
 }

@@ -1,12 +1,15 @@
 import { EmailReset } from "../../enrollment/EmailReset";
 // A new phone joining an account that already has devices (Desktop-Join-Approval 1, 2, 5, 6) as full-screen pages: choose how
 // to get the session keys, wait for a trusted device, compare the six digits, or use the recovery code.
-import { signal, Text, View } from "nsh";
+import { cleanup, signal, Text, View } from "nsh";
+import { OtpInput } from "nsh/base";
 import { recoveryWarning } from "../../enrollment/parts";
+import type { OAuthProvider } from "../../../enrollment/adapter";
 import type { onboarding } from "../../../enrollment/onboarding";
-import { Spinner } from "../../kit";
+import { ink, Spinner } from "../../kit";
 import { Divider, Group, GroupRow, HeaderButton } from "../kit";
-import { AccountPage, BigDigits, Countdown, DigitsCard, ErrorCard, Field, Half, Lead, PageTitle, TextButton, WarningCard } from "./parts";
+import { secondsUntil } from "./model";
+import { AccountPage, BigDigits, Countdown, DigitsCard, ErrorCard, Field, Half, Lead, PageTitle, TextButton, WarningCard, Wide } from "./parts";
 
 type Flow = ReturnType<typeof onboarding>;
 
@@ -101,8 +104,87 @@ export function WaitingPage(props: { form: Flow }) {
         <Spinner size={22} />
         <Text role="header" class="text-[22px] font-semibold leading-7 text-title">在另一台设备上确认</Text>
         <Text class="max-w-[300px] text-center text-[15px] leading-[21px] text-subtitle">已向你的其他设备发送确认请求，在手机或电脑上打开 Bosun 即可批准。</Text>
-        <TextButton testID="enrollment-waiting-recovery" label="改用恢复口令或恢复码" onPress={props.form.openRecovery} />
+        <If when={props.form.canResetSync()} else={
+          <TextButton testID="enrollment-waiting-recovery" label="改用恢复口令或恢复码" onPress={props.form.openRecovery} />
+        }>
+          <TextButton testID="enrollment-waiting-reset" label="通过邮箱验证重置同步" onPress={props.form.openLegacyReset} />
+        </If>
         <TextButton testID="enrollment-back" label="取消请求" onPress={props.form.back} />
+      </View>
+    </AccountPage>
+  );
+}
+
+export function OAuthWaitingPage(props: { form: Flow; provider: OAuthProvider }) {
+  const name = () => props.provider === "github" ? "GitHub" : "Google";
+  return (
+    <AccountPage testID="account-oauth-waiting" center>
+      <View class="items-center gap-4 pt-[84px]">
+        <Spinner size={24} />
+        <Text role="header" class="text-[22px] font-semibold leading-7 text-title">{`在浏览器中完成 ${name()} 登录`}</Text>
+        <Text class="max-w-[300px] text-center text-[15px] leading-[21px] text-subtitle">请在打开的浏览器窗口中授权，完成后将自动返回 Bosun。</Text>
+        <View class="mt-2 w-full gap-2.5">
+          <Wide testID="enrollment-oauth-reopen" label="重新打开浏览器" onPress={props.form.reopenOAuth} />
+          <TextButton testID="enrollment-oauth-cancel" label="取消并返回" onPress={props.form.cancelOAuth} />
+        </View>
+      </View>
+    </AccountPage>
+  );
+}
+
+export function LegacyResetPage(props: { form: Flow; email?: string; sponsorOnline: boolean }) {
+  const busy = props.form.task.busy;
+  return (
+    <AccountPage testID="account-legacy-reset">
+      <View class="gap-4">
+        <PageTitle>开启自动云端同步</PageTitle>
+        <Lead>你的旧账号尚未启用自动云同步。通过邮箱验证重置后，之后在任意设备登录即可自动同步。</Lead>
+        <WarningCard>重置后，旧账号中未同步的早期加密对话将无法读取；本机本地草稿不受影响。</WarningCard>
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
+        <Wide testID="enrollment-legacy-reset-start" label={busy() ? "正在发送验证码…" : "通过邮箱验证重置并同步"} primary disabled={busy()} onPress={props.form.startLegacyReset} />
+        <If when={props.sponsorOnline}>
+          <Wide testID="enrollment-request-approval" label="改用其他在线设备批准" disabled={busy()} onPress={props.form.requestApproval} />
+        </If>
+        <TextButton testID="enrollment-back" label="切换其他账号" disabled={busy()} onPress={props.form.back} />
+      </View>
+    </AccountPage>
+  );
+}
+
+export function LegacyResetOtpPage(props: { form: Flow; email: string; resendAt: number }) {
+  const code = () => props.form.drafts().otp;
+  const busy = props.form.task.busy;
+  const now = signal(Date.now());
+  const timer = setInterval(() => now.set(Date.now()), 1_000);
+  cleanup(() => clearInterval(timer));
+  const left = () => secondsUntil(props.resendAt, now());
+  const ready = () => code().trim().length === 6;
+  const submit = () => {
+    const trimmed = code().trim();
+    if (!busy() && trimmed.length === 6) props.form.confirmLegacyReset(trimmed);
+  };
+  return (
+    <AccountPage testID="account-legacy-reset-otp" header={
+      <View class="h-[52px] flex-row items-center px-2">
+        <HeaderButton icon="chevronLeft" label="返回" testID="enrollment-back" disabled={busy()} onPress={props.form.back} />
+      </View>
+    }>
+      <View class="gap-4">
+        <PageTitle>确认重置云端同步</PageTitle>
+        <Lead>{`请输入发送至 ${props.email} 的 6 位确认码。`}</Lead>
+        <OtpInput testID="enrollment-reset-otp" accessibilityLabel="6 位确认码" length={6}
+          ref={(input) => input.focus()} value={code()} disabled={busy()}
+          class="flex-row" groupClass="h-14 flex-1 flex-row items-center justify-between gap-1.5"
+          cellClass={`h-14 flex-1 items-center justify-center rounded-[10px] border ${props.form.task.error() ? "border-danger" : "border-input"} bg-surface font-mono text-[22px] font-semibold text-title focus:border-2 focus:border-focus`}
+          onChange={({ value }) => { props.form.setDraft("otp", value); if (props.form.task.error()) props.form.task.error.set(null); }}
+          onComplete={({ value }) => { if (!busy()) props.form.confirmLegacyReset(value); }} />
+        <If when={props.form.task.error()}>{(code) => <ErrorCard code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
+        <Wide testID="enrollment-legacy-reset-confirm" label={busy() ? "正在重置并同步…" : "确认重置并立即进入"} primary disabled={busy() || !ready()} onPress={submit}
+          leading={busy() ? <Spinner size={16} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" /> : undefined} />
+        <View class="flex-row items-center justify-center gap-1">
+          <Text class="text-[13px] text-description">没收到验证码？</Text>
+          <TextButton testID="enrollment-reset-resend" label={left() ? `重新发送 (${left()}s)` : "重新发送"} disabled={busy() || left() > 0} onPress={props.form.resendLegacyResetCode} />
+        </View>
       </View>
     </AccountPage>
   );
@@ -127,7 +209,11 @@ export function ComparePage(props: { form: Flow; sas: string; expiresAt: number;
             <Half testID="enrollment-sas-match" label={busy() ? "等待批准…" : "数字相同"} primary onPress={() => props.form.compare(true)} disabled={busy()} />
           </View>
         }>
-          <TextButton testID="enrollment-compare-recovery" label="改用恢复口令或恢复码" onPress={props.form.openRecovery} />
+          <If when={props.form.canResetSync()} else={
+            <TextButton testID="enrollment-compare-recovery" label="改用恢复口令或恢复码" onPress={props.form.openRecovery} />
+          }>
+            <TextButton testID="enrollment-compare-reset" label="通过邮箱验证重置同步" onPress={props.form.openLegacyReset} />
+          </If>
         </If>
         <TextButton testID="enrollment-cancel-approval" label="取消请求" onPress={props.form.back} />
       </View>

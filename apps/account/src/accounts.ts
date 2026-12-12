@@ -1,8 +1,11 @@
 import { passkey } from "@better-auth/passkey";
-import { ed25519Verify, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256 } from "@bosun/crypto";
 import {
-  DeviceList, entryHash, isAccountId, isDeviceId, isRecoveryVaultSlot, parseRecoveryVaultEnvelope,
-  verifyRecoveryVaultEnvelope, type RecoveryVaultSummary,
+  canonicalBytes, ed25519Verify, hkdfSha256, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256,
+  xchacha20poly1305Open, xchacha20poly1305Seal,
+} from "@bosun/crypto";
+import {
+  DeviceList, entryHash, isAccountId, isDeviceId, isRecoveryVaultSlot, parseRecoveryCode, parseRecoveryVaultEnvelope,
+  recoveryCodeOf, restoreAccount, verifyRecoveryKeys, verifyRecoveryVaultEnvelope, type RecoveryVaultSummary,
 } from "@bosun/identity";
 import { b64u, fromB64u, isRelayLoopback, MessageBudget, RateWindow } from "@bosun/protocol";
 import { betterAuth, APIError, type Where } from "better-auth";
@@ -35,6 +38,9 @@ export interface AccountOptions {
   /** Disable only for local fixtures that exercise many sign-ins at once. */
   rateLimit?: boolean;
   github?: { clientId: string; clientSecret: string };
+  google?: { clientId: string; clientSecret: string };
+  /** Optional dedicated KEK secret for managed cloud recovery-key encryption (falls back to HKDF from secret). */
+  keyEncryptionKey?: string;
 }
 
 export interface RelayAccount {
@@ -147,6 +153,53 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (claim && (user || await signupAllowed(email))) return { code: claim.code, claimUntil: claim.expiresAt };
   }
 
+  const unlinkedSocial = new Set<string>();
+  const utf8 = new TextEncoder();
+  const managedKek = hkdfSha256(
+    utf8.encode(options.keyEncryptionKey ?? options.secret),
+    utf8.encode("bosun/managed-recovery-key/salt/v1"),
+    utf8.encode("bosun/managed-recovery-key/kek/v1"),
+    32,
+  );
+  const managedAad = (accountId: string, generation: number) =>
+    canonicalBytes({ v: 1, t: "managed_recovery_key", account: accountId, generation });
+  function sealManagedKey(accountId: string, generation: number, canonicalCode: string) {
+    const nonce = crypto.getRandomValues(new Uint8Array(24));
+    const ct = xchacha20poly1305Seal(managedKek, nonce, utf8.encode(canonicalCode), managedAad(accountId, generation));
+    return { v: 1 as const, nonce: b64u(nonce), ct: b64u(ct), generation };
+  }
+  function openManagedKey(accountId: string, generation: number, raw: string): string | null {
+    try {
+      const parsed = JSON.parse(raw) as { v?: unknown; nonce?: unknown; ct?: unknown; generation?: unknown } | null;
+      if (!parsed || parsed.v !== 1 || parsed.generation !== generation ||
+          typeof parsed.nonce !== "string" || typeof parsed.ct !== "string") return null;
+      const nonce = fromB64u(parsed.nonce);
+      const ct = fromB64u(parsed.ct);
+      if (nonce.length !== 24 || ct.length < 16) return null;
+      const plain = xchacha20poly1305Open(managedKek, nonce, ct, managedAad(accountId, generation));
+      return new TextDecoder("utf-8", { fatal: true }).decode(plain);
+    } catch {
+      return null;
+    }
+  }
+
+  type PendingNativeOAuth =
+    | { kind: "ok"; code: string; state: string; userId: string; email: string; cookie: string; expiresAt: number }
+    | { kind: "error"; state: string; error: string; expiresAt: number };
+  const pendingNativeOAuth = new Map<string, PendingNativeOAuth>();
+  const oauthPolls = new MessageBudget({ perSecond: 40, burst: 80 }, { perSecond: 2, burst: 20 });
+  const NATIVE_OAUTH_TTL_MS = 180_000;
+  const MAX_PENDING_NATIVE_OAUTH = 2_048;
+  const oauthStateFromPollSecret = (pollSecret: string): string | null => {
+    try {
+      const raw = fromB64u(pollSecret);
+      if (raw.length !== 32) return null;
+      return b64u(sha256(utf8.encode("bosun/oauth-state/v1"), raw));
+    } catch {
+      return null;
+    }
+  };
+
   const auth = betterAuth({
     baseURL: options.origin,
     secret: options.secret,
@@ -212,19 +265,35 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     // Only the guarded account route can mutate these sign-in methods.
     disabledPaths: ["/unlink-account", "/passkey/delete-passkey", "/email-otp/request-email-change", "/email-otp/change-email"],
     advanced: { ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] } },
-    // An OAuth sign-in must not recreate an explicitly removed link by matching its email.
-    account: { encryptOAuthTokens: true, accountLinking: { disableImplicitLinking: true } },
-    ...(options.github ? { socialProviders: { github: options.github } } : {}),
-    // PostgreSQL enforces the guards in the adapter transaction. Hooks would need a second pooled connection.
-    ...(!pg && { databaseHooks: {
-      user: { create: { before: async (user) => {
-        if (await signupAllowed(user.email) && (user.emailVerified || (registration === "open" && await hasAdmin()))) return;
-        throw new APIError("FORBIDDEN", { message: "Registration unavailable" });
+    // Verified same-email OAuth providers auto-merge seamlessly, except providers explicitly unlinked by the user.
+    account: {
+      encryptOAuthTokens: true,
+      accountLinking: {
+        enabled: true,
+        trustedProviders: ["github", "google"],
+      },
+    },
+    ...((options.github || options.google) ? { socialProviders: {
+      ...(options.github ? { github: options.github } : {}),
+      ...(options.google ? { google: options.google } : {}),
+    } } : {}),
+    // PostgreSQL enforces user/session guards in the adapter transaction. The account unlink check is purely in-memory.
+    databaseHooks: {
+      account: { create: { before: async (account) => {
+        if (unlinkedSocial.has(`${account.userId}:${account.providerId}`)) {
+          throw new APIError("BAD_REQUEST", { code: "ACCOUNT_NOT_LINKED", message: "account_not_linked" });
+        }
       } } },
-      session: { create: { before: async (session) => {
-        if ((await webAccount(session.userId))?.disabled) throw new APIError("FORBIDDEN", { message: "Account disabled" });
-      } } },
-    } }),
+      ...(!pg ? {
+        user: { create: { before: async (user) => {
+          if (await signupAllowed(user.email) && (user.emailVerified || (registration === "open" && await hasAdmin()))) return;
+          throw new APIError("FORBIDDEN", { message: "Registration unavailable" });
+        } } },
+        session: { create: { before: async (session) => {
+          if ((await webAccount(session.userId))?.disabled) throw new APIError("FORBIDDEN", { message: "Account disabled" });
+        } } },
+      } : {}),
+    },
     plugins: [
       emailOTP({
         expiresIn: 300,
@@ -581,21 +650,30 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         });
         return response.ok ? json(await snapshot()) : loginPluginFailure(response, "invalid_passkey");
       }
-      if (op === "/passkeys/delete" || op === "/github/unlink") {
+      if (op === "/passkeys/delete" || op === "/github/unlink" || op === "/google/unlink") {
         if (!exact("id") || typeof body.id !== "string" || !body.id || body.id.length > 128) return reject("invalid", 400);
         const key = op === "/passkeys/delete";
+        const socialId = op === "/google/unlink" ? "google" : "github";
         const model = key ? "passkey" : "account";
-        const scope = key ? [owner] : [owner, provider];
+        const socialProvider = { field: "providerId", value: socialId };
+        const scope = key ? [owner] : [owner, socialProvider];
         const where = [...scope, { field: "id", value: body.id }];
         if (!await adapter.findOne({ model, where })) return reject("not_found", 404);
         const hasOther = (queryModel: string, queryScope: Where[]) => adapter.findOne({ model: queryModel, where: queryScope });
+        const googleLinks = () => adapter.findMany<GithubRow>({ model: "account", where: [owner, { field: "providerId", value: "google" }], limit: 128 });
         const other = verifiedEmail || (key
           ? await hasOther("passkey", [...scope, { field: "id", operator: "ne", value: body.id }]) ||
-            (!!options.github && (await github()).length > 0)
+            (!!options.github && (await github()).length > 0) ||
+            (!!options.google && (await googleLinks()).length > 0)
           : (await passkeys()).length > 0 ||
-            (!!options.github && await hasOther("account", [...scope, { field: "id", operator: "ne", value: body.id }])));
+            (socialId === "github"
+              ? (!!options.github && await hasOther("account", [...scope, { field: "id", operator: "ne", value: body.id }])) ||
+                (!!options.google && (await googleLinks()).length > 0)
+              : (!!options.google && await hasOther("account", [...scope, { field: "id", operator: "ne", value: body.id }])) ||
+                (!!options.github && (await github()).length > 0)));
         if (!other) return reject("last_method", 409);
         await adapter.delete({ model, where });
+        if (!key) unlinkedSocial.add(`${user.id}:${socialId}`);
         return json(await snapshot());
       }
       if (op === "/email/begin" || op === "/email/finish") {
@@ -684,6 +762,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const [rows, list] = await Promise.all([listVaultRows(accountId), services.listOf(accountId)]);
     const summaries: RecoveryVaultSummary[] = [];
     for (const row of rows) {
+      if (row.slot === "managed") continue;
       if (row.generation !== list.recoveryGeneration) continue;
       try {
         const parsed = parseRecoveryVaultEnvelope(JSON.parse(row.envelope));
@@ -695,6 +774,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       } catch { /* Ignore corrupted legacy rows. */ }
     }
     return summaries;
+  }
+
+  async function hasManagedKey(accountId: string): Promise<boolean> {
+    const [row, list] = await Promise.all([getVaultRow(accountId, "managed"), services.listOf(accountId)]);
+    return !!row && row.generation === list.recoveryGeneration && openManagedKey(accountId, list.recoveryGeneration, row.envelope) !== null;
   }
 
   async function getVaultRow(accountId: string, slot: string) {
@@ -884,6 +968,217 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return reject("method_not_allowed", 405);
   }
 
+  async function handleManagedKey(req: Request, path: string, clientIp: string): Promise<Response> {
+    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    if (req.method === "GET") {
+      if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+      const session = await loginSession(req.headers);
+      if (!session) return reject("unauthorized", 401);
+      const account = await webAccount(session.user.id);
+      if (!account) return reject("not_found", 404);
+      if (account.disabled) return reject("disabled", 403);
+      if (options.rateLimit !== false && !takeVaultRead(account.accountId)) return reject("rate_limit", 429);
+      const [row, list] = await Promise.all([getVaultRow(account.accountId, "managed"), services.listOf(account.accountId)]);
+      if (!row || row.generation !== list.recoveryGeneration) return reject("not_found", 404);
+      const code = openManagedKey(account.accountId, list.recoveryGeneration, row.envelope);
+      if (!code) return reject("not_found", 404);
+      return json({ code, generation: list.recoveryGeneration });
+    }
+    if (req.method === "PUT") {
+      const body = await smallJson(req, "application/json", 4096);
+      if (body === "too_large") return reject("invalid", 413);
+      if (body === "invalid") return reject("invalid", 400);
+      const rawBytes = new TextEncoder().encode(body.text);
+      const deviceHeader = req.headers.get("Authorization")?.startsWith("Bosun-Device ");
+      let accountId: string | undefined;
+      if (deviceHeader) {
+        const parsedHeader = parseDeviceHttpAuthHeader(req.headers.get("Authorization")!);
+        if (!parsedHeader) return reject("unauthorized", 401);
+        accountId = parsedHeader.account;
+      } else {
+        if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+        const session = await loginSession(req.headers);
+        if (!session) return reject("unauthorized", 401);
+        const account = await webAccount(session.user.id);
+        if (!account) return reject("forbidden", 403);
+        if (account.disabled) return reject("disabled", 403);
+        accountId = account.accountId;
+      }
+      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+      let rawPayload: unknown;
+      try { rawPayload = JSON.parse(body.text); } catch { return reject("invalid", 400); }
+      const rawCode = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+        ? (rawPayload as { code?: unknown }).code : undefined;
+      if (typeof rawCode !== "string" || !rawCode.trim() || rawCode.length > 256) return reject("invalid", 400);
+      return locked(accountId, async () => {
+        if (deviceHeader) {
+          const verified = await verifyDeviceHttpAuth(req, path, rawBytes);
+          if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
+        }
+        const list = await services.listOf(accountId);
+        let canonicalCode: string;
+        try {
+          const restored = restoreAccount(rawCode.trim(), accountId);
+          try {
+            verifyRecoveryKeys(list, restored, list.recoveryGeneration);
+            const entropy = parseRecoveryCode(rawCode.trim());
+            try {
+              canonicalCode = recoveryCodeOf(entropy, restored.recoveryVersion === 1 ? restored.account : undefined);
+            } finally {
+              entropy.fill(0);
+            }
+          } finally {
+            restored.root.seed.fill(0);
+            restored.rbox.secretKey.fill(0);
+          }
+        } catch {
+          return reject("invalid", 400);
+        }
+        const sealed = sealManagedKey(accountId, list.recoveryGeneration, canonicalCode);
+        const updatedAt = services.now();
+        await putVaultRow(accountId, "managed", list.recoveryGeneration, JSON.stringify(sealed), updatedAt);
+        return json({ ok: true, generation: list.recoveryGeneration, updatedAt });
+      });
+    }
+    return reject("method_not_allowed", 405);
+  }
+
+  function prunePendingOAuth(nowAt: number) {
+    for (const [k, v] of pendingNativeOAuth) {
+      if (v.expiresAt <= nowAt) pendingNativeOAuth.delete(k);
+    }
+    while (pendingNativeOAuth.size >= MAX_PENDING_NATIVE_OAUTH) {
+      const oldest = pendingNativeOAuth.keys().next().value;
+      if (oldest === undefined) break;
+      pendingNativeOAuth.delete(oldest);
+    }
+  }
+
+  const nativeOAuthCallbackPage = (deepLink: string, title: string, detail: string) => new Response(
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="0;url=${escape(deepLink)}"><title>${escape(title)}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#fbfaf9;color:#1d1d1c;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:360px;text-align:center;background:#fff;border:1px solid rgba(96,32,0,.1);border-radius:16px;padding:32px 24px;box-shadow:0 12px 32px -8px rgba(0,0,0,.08)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#7a6f6b;margin:0 0 20px;line-height:1.5}a{display:inline-block;background:#1d1d1c;color:#fff;text-decoration:none;font-size:13px;font-weight:500;padding:10px 20px;border-radius:10px}</style></head><body><main><h1>${escape(title)}</h1><p>${escape(detail)}</p><a href="${escape(deepLink)}">返回 Bosun</a></main></body></html>`,
+    { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" } },
+  );
+
+  async function handleNativeOAuthStart(req: Request, clientIp: string): Promise<Response> {
+    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    const reqUrl = new URL(req.url);
+    const provider = reqUrl.searchParams.get("provider");
+    const state = reqUrl.searchParams.get("state") ?? "";
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
+    if (provider !== "github" && provider !== "google") return reject("invalid", 400);
+    if ((provider === "github" && !options.github) || (provider === "google" && !options.google)) {
+      return reject("unavailable", 404);
+    }
+    const callbackURL = `${options.origin}/v0/auth/oauth/complete?state=${encodeURIComponent(state)}`;
+    const errorCallbackURL = `${options.origin}/v0/auth/oauth/complete?state=${encodeURIComponent(state)}&error=oauth_failed`;
+    const headers = new Headers({ Origin: options.origin, "Content-Type": "application/json" });
+    if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
+    const socialResp = await auth.handler(new Request(options.origin + "/api/auth/sign-in/social", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider, callbackURL, errorCallbackURL, disableRedirect: true }),
+    }));
+    const outHeaders = new Headers(noStore);
+    for (const cookie of socialResp.headers.getSetCookie()) outHeaders.append("Set-Cookie", cookie);
+    let target = socialResp.headers.get("Location");
+    if (!target) {
+      const body = await socialResp.json().catch(() => null) as { url?: unknown } | null;
+      if (typeof body?.url === "string") target = body.url;
+    }
+    if (!target) return reject("unavailable", 502);
+    outHeaders.set("Location", target);
+    return new Response(null, { status: 302, headers: outHeaders });
+  }
+
+  async function handleNativeOAuthComplete(req: Request): Promise<Response> {
+    const reqUrl = new URL(req.url);
+    const state = reqUrl.searchParams.get("state") ?? "";
+    const err = reqUrl.searchParams.get("error");
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
+    const nowAt = services.now();
+    if (err) {
+      const safeErr = /^[A-Za-z0-9_-]{1,64}$/.test(err) ? err : "oauth_failed";
+      prunePendingOAuth(nowAt);
+      pendingNativeOAuth.set(state, { kind: "error", state, error: safeErr, expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
+      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(safeErr)}`;
+      return nativeOAuthCallbackPage(deepLink, "登录未完成", "授权未通过或已取消，请返回 Bosun 重试。");
+    }
+    const session = await loginSession(req.headers);
+    const rawCookies = (req.headers.get("Cookie") ?? "").split(";").map(c => c.trim());
+    const sessionCookie = rawCookies.find(c => /^(?:__Secure-)?better-auth\.session_token=/.test(c));
+    if (!session || !sessionCookie) {
+      prunePendingOAuth(nowAt);
+      pendingNativeOAuth.set(state, { kind: "error", state, error: "oauth_failed", expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
+      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=oauth_failed`;
+      return nativeOAuthCallbackPage(deepLink, "登录未完成", "未能读取登录会话，请返回 Bosun 重试。");
+    }
+    const bound = await webAccount(session.user.id);
+    if (bound?.disabled) {
+      prunePendingOAuth(nowAt);
+      pendingNativeOAuth.set(state, { kind: "error", state, error: "account_disabled", expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
+      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=account_disabled`;
+      return nativeOAuthCallbackPage(deepLink, "账号已停用", "此账号已被停用。");
+    }
+    prunePendingOAuth(nowAt);
+    const code = b64u(crypto.getRandomValues(new Uint8Array(32)));
+    pendingNativeOAuth.set(state, {
+      kind: "ok",
+      code,
+      state,
+      userId: session.user.id,
+      email: session.user.email,
+      cookie: sessionCookie,
+      expiresAt: nowAt + NATIVE_OAUTH_TTL_MS,
+    });
+    const deepLink = `bosun://auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+    return nativeOAuthCallbackPage(deepLink, "登录成功", "正在返回 Bosun 并同步你的工作区。如果没有自动跳转，可直接切回 Bosun 或点击下方按钮。");
+  }
+
+  function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
+    const headers = new Headers(noStore);
+    const secureAttr = url.protocol === "https:" ? "; Secure" : "";
+    headers.append("Set-Cookie", `${entry.cookie}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`);
+    return Response.json({ status: "ok", user: { id: entry.userId, email: entry.email } }, { status: 200, headers });
+  }
+
+  async function handleNativeOAuthExchange(req: Request, clientIp: string): Promise<Response> {
+    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    const body = await smallJson(req, "application/json", 2048);
+    if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
+    let parsed: { code?: unknown; state?: unknown };
+    try { parsed = JSON.parse(body.text); } catch { return reject("invalid", 400); }
+    if (typeof parsed?.code !== "string" || typeof parsed?.state !== "string") return reject("invalid", 400);
+    const entry = pendingNativeOAuth.get(parsed.state);
+    if (!entry || entry.expiresAt <= services.now()) {
+      pendingNativeOAuth.delete(parsed.state);
+      return reject("invalid_code", 400);
+    }
+    if (entry.kind !== "ok" || entry.code !== parsed.code) {
+      return reject("invalid_code", 400);
+    }
+    pendingNativeOAuth.delete(parsed.state);
+    return nativeOAuthSessionResponse(entry);
+  }
+
+  async function handleNativeOAuthPoll(req: Request, clientIp: string): Promise<Response> {
+    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (options.rateLimit !== false && !charge(oauthPolls, clientIp || undefined)) return throttled(2);
+    const body = await smallJson(req, "application/json", 1024);
+    if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
+    let parsed: { pollSecret?: unknown };
+    try { parsed = JSON.parse(body.text); } catch { return reject("invalid", 400); }
+    if (typeof parsed?.pollSecret !== "string") return reject("invalid", 400);
+    const state = oauthStateFromPollSecret(parsed.pollSecret);
+    if (!state) return reject("invalid", 400);
+    const entry = pendingNativeOAuth.get(state);
+    if (!entry) return json({ status: "pending" }, 202);
+    pendingNativeOAuth.delete(state);
+    if (entry.expiresAt <= services.now()) return reject("expired", 410);
+    if (entry.kind === "error") return reject(entry.error, 400);
+    return nativeOAuthSessionResponse(entry);
+  }
+
   async function handleMachineEmailSignIn(req: Request, path: string, clientIp: string): Promise<Response> {
     const reqOrigin = req.headers.get("Origin");
     if (reqOrigin && reqOrigin !== options.origin) return reject("forbidden", 403);
@@ -1018,6 +1313,20 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (req.headers.get("Origin") !== options.origin) return recoveryError("forbidden", 403);
       return services.recovery.abort(req, clientIp);
     }
+    if (req.method === "GET" && path === "/v0/auth/providers") {
+      return json({
+        email: !!(options.sendEmail || options.stagingFixedOtp),
+        github: !!options.github,
+        google: !!options.google,
+        passkey: true,
+        managedSync: true,
+      });
+    }
+    if (req.method === "GET" && path === "/v0/auth/oauth/start") return handleNativeOAuthStart(req, clientIp);
+    if (req.method === "GET" && path === "/v0/auth/oauth/complete") return handleNativeOAuthComplete(req);
+    if (req.method === "POST" && path === "/v0/auth/oauth/exchange") return handleNativeOAuthExchange(req, clientIp);
+    if (req.method === "POST" && path === "/v0/auth/oauth/poll") return handleNativeOAuthPoll(req, clientIp);
+    if (path === "/v0/accounts/managed-key") return handleManagedKey(req, path, clientIp);
     if (req.method === "GET" && path === "/m/pair") return machinePairLanding();
     if (path === "/v0/accounts/vault" || path.startsWith("/v0/accounts/vault/")) return handleVault(req, path, clientIp);
     if (req.method === "POST" && (path === "/v0/machine-sign-in/email/start" || path === "/v0/machine-sign-in/email/verify")) {
@@ -1058,6 +1367,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       return locked(account.accountId, async () => {
         const result = await createAccount(req, user, { old: account.accountId, session: session.session.id });
         if (result.status === 201) {
+          await deleteVaultRow(account.accountId);
           await services.disable(account.accountId);
           await services.notifyReset?.(account.accountId);
         }
@@ -1085,15 +1395,20 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (path === "/v0/accounts") {
       if (req.method === "GET") {
         if (!account) return json(null);
-        const sponsorOnline = await services.sponsorOnline(account.accountId);
-        const sponsorReachable = services.sponsorReachable ? await services.sponsorReachable(account.accountId) : sponsorOnline;
-        const vaults = await vaultSummaries(account.accountId);
+        const [sponsorOnline, sponsorReachable, vaults, managedKey] = await Promise.all([
+          services.sponsorOnline(account.accountId),
+          services.sponsorReachable ? services.sponsorReachable(account.accountId) : services.sponsorOnline(account.accountId),
+          vaultSummaries(account.accountId),
+          hasManagedKey(account.accountId),
+        ]);
         return json({
           ...account,
           ...(resetAllowed(user.email) && { emailResetV1: true }),
+          email: user.email,
           sponsorOnline,
           sponsorReachable,
           pairV1: true,
+          hasManagedKey: managedKey,
           vaults,
           ...(services.recovery?.available() && { recoveryRotationV1: true, recoveryRotationAbortV1: true }),
         });

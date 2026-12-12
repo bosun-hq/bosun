@@ -1,4 +1,5 @@
-import { ProtocolError } from "@bosun/protocol";
+import { sha256 } from "@bosun/crypto";
+import { b64u, ProtocolError } from "@bosun/protocol";
 import { DeviceRemoval, removalJournalSlot, type DeviceRemovalOptions, type MachineRemovalResult } from "./device-removal";
 import { accountData } from "./account-data";
 import { isAccountId, isDeviceId, parseRecoveryCode, recoveryCodeOf, restoreAccount, sealPassphraseRecoveryVault, validateRecoveryPassphrase, waitForPair, type PairInvitationClaim } from "@bosun/identity";
@@ -8,7 +9,7 @@ import { RecordProjection, type ProjectionStore } from "../data/record-projectio
 import { ClientIdentity, relayRevocationSlot, type IdentitySettings } from "../identity";
 import { checkStoredDeviceKeys } from "../identity/device-keys";
 import { accountDetails, clearProfile, updateProfile, type RecoveryBackupPort, type RecoveryBackupState } from "./account";
-import { enrollmentError, EnrollmentFailure, type EnrollmentAdapter, type SponsorAdapter, type VerifiedEnrollment } from "./adapter";
+import { enrollmentError, EnrollmentFailure, type EnrollmentAdapter, type OAuthProvider, type SponsorAdapter, type VerifiedEnrollment } from "./adapter";
 import type { StagingLocalServicePort } from "./staging-local-service";
 import { firstDevice } from "./first-device";
 import { eraseMaterials, joinedKeysWithCursorFromSocket, joinedSlot, recoverJoinedDevice, stagedJoiner, type EnrollmentRelay } from "./joined-device";
@@ -87,6 +88,17 @@ export function desktopEnrollment(input: {
   recoverySync?: RecoverySyncStorage;
   /** Optional platform WebAuthn bridge for native passkey sign-in, reauth, and registration. */
   passkeys?: PasskeyPlatform;
+  /** Optional native OAuth browser flow (opens system browser and awaits bosun://auth/callback). */
+  openOAuth?: (
+    url: string,
+    expectedState: string,
+    signal: AbortSignal,
+    onReopenReady?: (reopen: () => void) => void,
+  ) => Promise<{ code: string; state: string }>;
+  /** Optional hook invoked when native OAuth finishes (e.g. brings desktop window to foreground). */
+  onOAuthComplete?: () => void;
+  /** Optional override for OAuth poll interval (ms), primarily for tests. */
+  oauthPollIntervalMs?: number;
   resetLocalDevice?(): Promise<void>;
   clearPreviousAccount?(identity: ClientIdentity | null, account: string, signal: AbortSignal): Promise<void>;
   clearDesktopNotifications?(): Promise<void>;
@@ -775,8 +787,11 @@ export function desktopEnrollment(input: {
         const owner = await localAccount(localStore);
         if (owner !== null && owner !== account) throw new EnrollmentFailure("different_account");
         if (resetNative) await stage("identity.credentials", () => checkStoredDeviceKeys(secureStore));
-        // L1 automatic recovery: if synced cloud storage holds this account's recovery key, recover silently with 0 prompts.
-        const syncedCode = recoverySync ? await recoverySync.read(account) : null;
+        if (binding.email && !signingIn) signingIn = { email: binding.email };
+        // Priority 1: Cloud-managed encrypted recovery key sync (0 prompts, works across all platforms).
+        // Priority 2: L1 OS synced storage (iCloud Keychain), which also backfills cloud-managed sync.
+        const managedCode = binding.hasManagedKey ? await binding.getManagedKey(signal).catch(() => null) : null;
+        const syncedCode = managedCode ?? (recoverySync ? await recoverySync.read(account) : null);
         if (syncedCode) {
           const device = await withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account));
           let installedJoined = false;
@@ -787,6 +802,11 @@ export function desktopEnrollment(input: {
               const identity = await ClientIdentity.installJoined(stores, device, recovered.list, relay.socketUrl, recovered.materials);
               installedJoined = true;
               await secureStore.delete(joinedSlot(account));
+              if (!managedCode) {
+                await binding.putManagedKey(syncedCode, signal).catch(() => {});
+              } else if (recoverySync && await localStore.getSetting(null, localOnlyRecoveryKey(account)).catch(() => null) !== true) {
+                await recoverySync.save(account, syncedCode).catch(() => {});
+              }
               const verified = await open(identity, false, signal, current, true);
               void binding.signOut(AbortSignal.timeout(3_000));
               return verified;
@@ -795,8 +815,8 @@ export function desktopEnrollment(input: {
             if (signal.aborted || installedJoined) throw error;
             const code = enrollmentError(error);
             if (code === "invalid_recovery" || (error instanceof ProtocolError && (error.code === "wrong_account" || error.code === "stale_recovery_generation"))) {
-              // Stale or rotated L1 entry: clear it and seamlessly fall through to L2 approval / L3 recovery.
-              await recoverySync?.clear(account);
+              // Stale or rotated entry: clear local mirror and seamlessly fall through.
+              if (!managedCode) await recoverySync?.clear(account);
             } else {
               throw error;
             }
@@ -817,22 +837,51 @@ export function desktopEnrollment(input: {
             void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }),
+          ...(binding.resetBind && {
+            resetSync: (abort: AbortSignal) => withLocalRecovery(async () => {
+              const verified = await provisioning.completeDirectly(
+                { userId: binding.userId, accountId: null, bind: binding.resetBind! },
+                abort,
+                {
+                  allowReplace: true,
+                  onBound: async (_acc, rawCode, boundSignal) => {
+                    await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
+                  },
+                },
+              );
+              void binding.signOut(AbortSignal.timeout(3_000));
+              return verified;
+            }),
+          }),
         });
         const resetBind = binding.resetBind;
         if (resetBind) pendingAccount.resetByEmail = abort => withLocalRecovery(async () => {
-          const verified = await provisioning.completeDirectly({ userId: binding.userId, accountId: null, bind: resetBind }, abort);
+          const verified = await provisioning.completeDirectly(
+            { userId: binding.userId, accountId: null, bind: resetBind },
+            abort,
+            {
+              onBound: async (_acc, rawCode, boundSignal) => {
+                await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
+              },
+            },
+          );
           void binding.signOut(AbortSignal.timeout(3_000));
           return verified;
         });
         return pendingAccount;
       }
+      if (binding.email && !signingIn) signingIn = { email: binding.email };
       const initialOwner = await localAccount(localStore);
       return {
         kind: "first" as const,
         ...(initialOwner === null && {
           completeAutomatically: (abort: AbortSignal) => withLocalRecovery(async () => {
             if (await localAccount(localStore) !== null) throw new EnrollmentFailure("different_account");
-            const verified = await provisioning.completeDirectly(binding, abort);
+            const verified = await provisioning.completeDirectly(binding, abort, {
+              onBound: async (_acc, rawCode, boundSignal) => {
+                await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
+              },
+            });
             void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }),
@@ -859,6 +908,83 @@ export function desktopEnrollment(input: {
 
   return {
     sendSignInCode: (email, signal) => stage("relay.sendCode", () => relay.sendCode(email, signal)),
+    authProviders: (signal) => relay.providers(signal),
+    ...(input.openOAuth && {
+      async signInWithOAuth(provider: OAuthProvider, signal: AbortSignal, options?: { onReopenReady?: (reopen: () => void) => void }) {
+        const current = await beforeEnrollment();
+        signingIn = null;
+        const pollSecretBytes = crypto.getRandomValues(new Uint8Array(32));
+        const pollSecret = b64u(pollSecretBytes);
+        const state = b64u(sha256(new TextEncoder().encode("bosun/oauth-state/v1"), pollSecretBytes));
+        pollSecretBytes.fill(0);
+        const url = relay.oauthStartUrl(provider, state);
+        const raceAbort = new AbortController();
+        const deepLinkAbort = new AbortController();
+        const pollAbort = new AbortController();
+        const deadline = AbortSignal.timeout(300_000);
+        const deepLinkSignal = AbortSignal.any([signal, raceAbort.signal, deepLinkAbort.signal, deadline]);
+        const pollSignal = AbortSignal.any([signal, raceAbort.signal, pollAbort.signal, deadline]);
+        const pollIntervalMs = input.oauthPollIntervalMs ?? 1_500;
+
+        // Channel A: Instant deep-link callback (bosun://auth/callback).
+        const viaDeepLink = (async (): Promise<RelayBinding> => {
+          let result: { code: string; state: string };
+          try {
+            result = await stage("relay.oauth", () => input.openOAuth!(url, state, deepLinkSignal, options?.onReopenReady));
+          } catch (error) {
+            // Browser failed to launch or deep-link reported an explicit OAuth error: stop polling too.
+            pollAbort.abort(error);
+            throw error;
+          }
+          try {
+            return await stage("relay.exchangeOAuth", () => relay.exchangeOAuth(result.code, result.state, deepLinkSignal));
+          } catch (error) {
+            // If poll won the race and consumed the single-use code first, let viaPoll win Promise.any.
+            if (enrollmentError(error) !== "invalid_code") pollAbort.abort(error);
+            throw error;
+          }
+        })();
+
+        // Channel B: Zero-port server poll fallback (handles dev builds, Linux, or browser-blocked custom URL schemes).
+        const viaPoll = (async (): Promise<RelayBinding> => {
+          await waitForRelayRetry(Math.min(1_000, pollIntervalMs), pollSignal);
+          for (;;) {
+            pollSignal.throwIfAborted();
+            try {
+              const polled = await relay.pollOAuth(pollSecret, pollSignal);
+              if (polled.status === "ok") return polled.binding;
+            } catch (error) {
+              if (pollSignal.aborted) throw error;
+              const code = enrollmentError(error);
+              // Surface terminal OAuth failures immediately; tolerate transient network blips while user is in browser.
+              if (code === "oauth_failed" || code === "account_disabled" || code === "expired") {
+                deepLinkAbort.abort(error);
+                throw error;
+              }
+            }
+            await waitForRelayRetry(pollIntervalMs, pollSignal);
+          }
+        })();
+
+        let binding: RelayBinding;
+        try {
+          binding = await Promise.any([viaDeepLink, viaPoll]);
+        } catch (error) {
+          if (deadline.aborted && !signal.aborted) throw new EnrollmentFailure("expired");
+          if (error instanceof AggregateError) {
+            const meaningful = error.errors.find(err => err instanceof EnrollmentFailure && err.code !== "cancelled")
+              ?? error.errors[0];
+            throw meaningful ?? new EnrollmentFailure("oauth_failed");
+          }
+          throw error;
+        } finally {
+          raceAbort.abort();
+        }
+        input.onOAuthComplete?.();
+        if (binding.email) signingIn = { email: binding.email };
+        return resolveSignInBinding(binding, current, signal);
+      },
+    }),
     ...(input.passkeys && {
       async signInWithPasskey(signal: AbortSignal) {
         const current = await beforeEnrollment();

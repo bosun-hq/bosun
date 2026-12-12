@@ -142,7 +142,8 @@ test("account page shows the verified facts and wires its actions", async () => 
   await app.waitFor("id:settings-device:demo-linux");
   expect(app.texts().join("\n")).toContain("us***@example.test");
   expect(app.shows("id:settings-relay-state")).toBe(true);
-  expect(app.texts()).toContain("已于 11 月 25 日确认保存");
+  expect(app.texts()).toContain("已开启云端加密同步");
+  expect(app.texts().join("\n")).not.toContain("恢复码");
   // 移除设备 appears only where this client can sign a revocation.
   await app.press("id:settings-device-menu:demo-linux");
   expect(app.shows("id:settings-device-remove:demo-linux")).toBe(false);
@@ -155,18 +156,6 @@ test("account page shows the verified facts and wires its actions", async () => 
   await app.waitFor("id:settings-security-code");
   expect(app.texts().join("\n")).toContain("1A2B 3C4D 5E6F 7A8B");
   await app.press("id:settings-security-close");
-  await app.press("id:settings-recovery-test");
-  await app.type("id:settings-recovery-input", "wrong");
-  await app.press("id:settings-recovery-submit");
-  await app.waitFor("id:settings-recovery-mismatch");
-  // A typed code is input: 取消 asks before dropping it (#302).
-  await app.press("id:settings-recovery-cancel");
-  await app.press("id:discard-discard");
-  await app.press("id:settings-recovery-test");
-  await app.type("id:settings-recovery-input", "GOOD-CODE");
-  await app.press("id:settings-recovery-submit");
-  await app.waitFor("id:settings-recovery-ok");
-  await app.press("id:settings-recovery-close");
   await app.press("id:settings-add-device");
   await app.waitFor("id:settings-add-requested");
   await app.press("id:settings-signout");
@@ -217,12 +206,13 @@ test("account page carries the board's copy, groups and menu", async () => {
   const page = app.texts().join("\n");
   for (const text of [
     "demo", "us***@example.test", "登录方式：邮箱、GitHub、通行密钥", "服务器", "relay.example.test",
-    "中继只转发加密后的数据，看不到对话内容", "恢复码", "已于 11 月 25 日确认保存",
-    "恢复码创建后无法再次查看。可以随时输入它，确认手里那份仍然有效。", "测试恢复码", "设备", "添加设备",
+    "中继只转发加密后的数据，看不到对话内容", "云端同步", "已开启云端加密同步",
+    "在任意新设备使用邮箱或第三方账号登录，即可自动同步你的工作区与对话记录。", "设备", "添加设备",
     "客户端", "机器", "已移除", "这台设备", "客户端 · 机器 · macOS 16.1 · 添加于 9 月 3 日",
     "2 小时前在线", "客户端 · iOS 20.1 · 添加于 10 月 20 日", "机器 · Linux x86_64 · 添加于 11 月 8 日",
     "客户端 · macOS 15.6 · 已于 11 月 2 日移除", "bosun join", "退出登录",
   ]) expect(page).toContain(text);
+  expect(page).not.toContain("恢复码");
   // The header still names the methods, but no host supplies the account service's port: 管理登录方式 and 更改 (server) are not drawn.
   expect(page).not.toContain("管理登录方式");
   expect(page).not.toContain("更改");
