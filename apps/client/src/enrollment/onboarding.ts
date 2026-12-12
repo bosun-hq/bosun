@@ -194,7 +194,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   function retryLocalDevice() {
     const error = task.error();
-    if (task.busy() || confirmingLocalReset() || (!recoveryRequired() && error !== "store_locked" && error !== "local_recovery_changed")) return;
+    if (task.busy() || confirmingLocalReset() || (!recoveryRequired() && error !== "store_locked" && error !== "store_busy" && error !== "local_recovery_changed")) return;
     releaseDraft();
     releaseApproval();
     releaseSignIn();
@@ -225,7 +225,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       dialogOpen.set(true);
       screen.set(initial());
     }, code => {
-      if (code === "store_locked" || code === "local_recovery_changed") recoveryRequired.set(false);
+      if (code === "store_locked" || code === "store_busy" || code === "local_recovery_changed") recoveryRequired.set(false);
     });
   }
 
