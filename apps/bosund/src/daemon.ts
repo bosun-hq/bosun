@@ -30,6 +30,7 @@ import { serveLocalProjectAdd } from "./projects/local-add.ts";
 import { daemonPid, removeOwnPidFile, writePidFile } from "./pidfile.ts";
 import { type RuntimeStatus, discoverRuntimes, runtimeEnv } from "./runtimes.ts";
 import { openAgyState, type AgyState } from "./adapters/agy/state.ts";
+import { closeManagedAcpStates, openManagedAcpStates, type ManagedAcpStates } from "./runtimes/managed-acp-states.ts";
 import { resetSecretDirectory } from "./secrets/delivery.ts";
 import { DaemonStore } from "./store.ts";
 import { VERSION } from "./version.ts";
@@ -174,6 +175,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   let bosund: Bosund | null = null;
   let inventoryService: InventoryService | undefined;
   let agyState: AgyState | undefined;
+  let managedAcpStates: ManagedAcpStates | undefined;
   const stopWatchdog = startEventLoopWatchdog();
   const nonce = crypto.randomUUID();
   const daemonInstanceId = env.BOSUN_LOCAL_INSTANCE_ID || nonce;
@@ -208,6 +210,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     if (!signingOut && !revoked) await bosund?.stop().catch(() => logLine("stop failed"));
     inventoryService?.close();
     agyState?.close();
+    closeManagedAcpStates(managedAcpStates);
     store.close();
     await removeOwnPidFile(paths, nonce);
     if (revoked?.verified && drained) {
@@ -332,7 +335,9 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   const reportInventoryError = (error: unknown) => logLine(`local inventory refresh failed code=${inventoryFailureCode(error)}`);
   const nativeEnv = await loginShell;
   // Shared by every Antigravity CLI process, the inventory and the writer gate, so a quarantine reaches all at once.
-  agyState = openAgyState({ cacheDirectory: join(paths.home, "runtime-cache"), log: logLine, questions: config.agyQuestions });
+  const runtimeCache = join(paths.home, "runtime-cache");
+  agyState = openAgyState({ cacheDirectory: runtimeCache, log: logLine, questions: config.agyQuestions });
+  managedAcpStates = openManagedAcpStates({ cacheDirectory: runtimeCache, log: logLine });
   const startLocalInventory = () => {
     if (timer || stopping) return;
     timer = setInterval(() => void refreshInventory(paths, nativeEnv).catch(reportInventoryError), INVENTORY_INTERVAL_MS);
@@ -355,7 +360,8 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     if (activeRelay) {
       try {
         inventory = new InventoryService({
-          paths: inventoryPaths(scopePaths.home), env, probe: { nativeEnv, ...(agyState && { agy: agyState }) },
+          paths: inventoryPaths(scopePaths.home), env,
+          probe: { nativeEnv, ...(agyState && { agy: agyState }), ...(managedAcpStates && { managedAcp: managedAcpStates }) },
           onPersistenceError: code => logLine(`runtime inventory cache write failed code=${code}`),
           onCodexCatalogProblem: (code, cached) => logLine(`Codex model catalog unavailable code=${code} cached=${cached}`),
         });
@@ -381,6 +387,10 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
           codex: { developmentPorts, env: runtimeEnv(nativeEnv) },
           claude: { developmentPorts, env: nativeEnv }, dsh: { developmentPorts, log: logLine },
           ...(agyState && { agy: { state: agyState, env: nativeEnv, log: logLine } }),
+          ...(managedAcpStates && {
+            managedAcp: Object.fromEntries(Object.entries(managedAcpStates).map(([id, state]) => [id, { state, env: nativeEnv, log: logLine }])),
+          }),
+          pi: { env: nativeEnv, log: logLine },
         }), projects,
         mcpRegistrations: () => readMcpRegistrations(join(scopePaths.home, "mcp-registrations.json")),
         relay: activeRelay, log: logLine,

@@ -17,7 +17,14 @@ import type { RuntimeStatus } from "../runtimes.ts";
 import { AGY } from "./agy.ts";
 import { CLAUDE } from "./claude.ts";
 import { CODEX } from "./codex.ts";
+import { CURSOR } from "./cursor.ts";
 import { DSH } from "./dsh.ts";
+import { FX } from "./fx.ts";
+import { GROK } from "./grok.ts";
+import { KIRO } from "./kiro.ts";
+import { MUSE } from "./muse.ts";
+import { OPENCODE } from "./opencode.ts";
+import { PI } from "./pi.ts";
 
 export type LoginState = "logged_in" | "logged_out" | "unknown";
 
@@ -139,7 +146,7 @@ export interface RuntimeDescriptor {
 }
 
 /** The id of every runtime this daemon knows; `descriptors()` holds exactly one descriptor for each. */
-export type RuntimeId = "claude" | "codex" | "dsh" | "agy";
+export type RuntimeId = "claude" | "codex" | "dsh" | "agy" | "cursor" | "opencode" | "grok" | "kiro" | "pi" | "muse" | "fx";
 
 type Descriptors = readonly RuntimeDescriptor[];
 
@@ -150,7 +157,7 @@ let known: Descriptors | undefined;
  * modules that import this one, so nothing here reads them while modules are still loading.
  */
 export function descriptors(): Descriptors {
-  return known ??= [CLAUDE, CODEX, DSH, AGY];
+  return known ??= [CLAUDE, CODEX, DSH, AGY, CURSOR, OPENCODE, GROK, KIRO, PI, MUSE, FX];
 }
 
 /** The descriptor of `id`, or undefined for a runtime this daemon does not know. */

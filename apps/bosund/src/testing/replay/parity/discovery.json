@@ -36,6 +36,69 @@
    "version": "1.5.25",
    "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
    "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
   }
  ],
  "signedIn": [
@@ -74,6 +137,69 @@
    "path": "<root>/discovery/bin/agy",
    "version": "1.5.25",
    "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
    "error": null
   }
  ],
@@ -114,6 +240,69 @@
    "version": "1.5.25",
    "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
    "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
   }
  ],
  "unreadableConfig": [
@@ -152,6 +341,69 @@
    "path": "<root>/discovery/bin/agy",
    "version": "1.5.25",
    "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
+   "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
    "error": null
   }
  ],
@@ -192,6 +444,69 @@
    "version": "1.5.25",
    "login": {"state":"unknown","method":null,"detail":"checked over ACP by the runtime inventory"},
    "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
   }
  ],
  "broken": [
@@ -231,6 +546,69 @@
    "version": null,
    "login": {"state":"unknown","method":null,"detail":"not installed"},
    "error": null
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "installed": false,
+   "path": null,
+   "version": null,
+   "login": {"state":"unknown","method":null,"detail":"not installed"},
+   "error": null
   }
  ],
  "extraDirs": [
@@ -249,6 +627,34 @@
   [
    "agy",
    "<root>/discovery/extra/agy"
+  ],
+  [
+   "cursor",
+   null
+  ],
+  [
+   "opencode",
+   null
+  ],
+  [
+   "grok",
+   null
+  ],
+  [
+   "kiro",
+   null
+  ],
+  [
+   "pi",
+   null
+  ],
+  [
+   "muse",
+   null
+  ],
+  [
+   "fx",
+   null
   ]
  ],
  "candidates": [
@@ -267,6 +673,34 @@
   [
    "agy",
    "<root>/discovery/extra/agy"
+  ],
+  [
+   "cursor",
+   null
+  ],
+  [
+   "opencode",
+   null
+  ],
+  [
+   "grok",
+   null
+  ],
+  [
+   "kiro",
+   null
+  ],
+  [
+   "pi",
+   null
+  ],
+  [
+   "muse",
+   null
+  ],
+  [
+   "fx",
+   null
   ]
  ],
  "defaultCandidates": {
@@ -281,7 +715,25 @@
    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
    "/home/parity/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
   ],
-  "agy": []
+  "agy": [],
+  "cursor": [
+   "/home/parity/.local/bin/cursor-agent",
+   "/usr/local/bin/cursor-agent",
+   "/opt/homebrew/bin/cursor-agent"
+  ],
+  "opencode": [
+   "/home/parity/.opencode/bin/opencode"
+  ],
+  "grok": [
+   "/home/parity/.grok/bin/grok"
+  ],
+  "kiro": [
+   "/Applications/Kiro CLI.app/Contents/MacOS/kiro-cli",
+   "/home/parity/Applications/Kiro CLI.app/Contents/MacOS/kiro-cli"
+  ],
+  "pi": [],
+  "muse": [],
+  "fx": []
  },
  "defaultDirs": [
   "/home/parity/.local/bin",
@@ -314,6 +766,41 @@
    "id": "agy",
    "name": "Antigravity",
    "command": "agy"
+  },
+  {
+   "id": "cursor",
+   "name": "Cursor",
+   "command": "agent"
+  },
+  {
+   "id": "opencode",
+   "name": "OpenCode",
+   "command": "opencode"
+  },
+  {
+   "id": "grok",
+   "name": "Grok",
+   "command": "grok"
+  },
+  {
+   "id": "kiro",
+   "name": "Kiro",
+   "command": "kiro-cli"
+  },
+  {
+   "id": "pi",
+   "name": "Pi",
+   "command": "pi"
+  },
+  {
+   "id": "muse",
+   "name": "Muse Code",
+   "command": "muse"
+  },
+  {
+   "id": "fx",
+   "name": "fx",
+   "command": "fx"
   }
  ],
  "launches": [

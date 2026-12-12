@@ -64,6 +64,17 @@ export class ManagedAcpState {
    */
   versionGate(version: string | null | undefined): VersionGate | undefined {
     const { displayName: name, versions } = this.dialect;
+    if (versions.acceptAny) {
+      if (typeof version !== "string" || !version) return;
+      const quarantine = this.quarantine.state(version);
+      if (quarantine === "clear") return;
+      return { state: quarantine, failure: {
+        class: "runtime_unavailable", retryable: false,
+        message: quarantine === "quarantined"
+          ? `${name} ${version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request`
+          : `${name} ${version} is stopped on this writer, and the stop could not be saved`,
+      } };
+    }
     const support = versionSupport(version, versions.minimum);
     if (support === "unparsable") {
       return { failure: {

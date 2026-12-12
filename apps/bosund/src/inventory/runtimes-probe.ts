@@ -35,6 +35,9 @@ import {
 import type { AccountRef, HealthCheck, ModelCatalogProblem, RuntimeInventory, RuntimeModel } from "./types.ts";
 import { checkAgyLogin, type AgyLoginResult } from "../adapters/agy/login.ts";
 import { AgyState } from "../adapters/agy/state.ts";
+import type { ManagedAcpState } from "../adapters/managed-acp/state.ts";
+import { checkPiLogin, probePiRpc, type PiProbeResult } from "../adapters/pi/login.ts";
+import type { LoginContext, LoginInfo } from "../runtimes/registry.ts";
 
 /** What the probe learned about an account; `label` stays on this machine (AccountRegistry). */
 export interface ProbedAccount extends AccountRef {
@@ -83,6 +86,10 @@ export interface ProbeOptions {
   agy?: AgyState;
   /** Replaces the Antigravity sign-in check (tests). */
   checkAgyLogin?: (options: Parameters<typeof checkAgyLogin>[0]) => Promise<AgyLoginResult>;
+  /** Shared managed-ACP states for other ACP runtimes, keyed by runtime id. */
+  managedAcp?: Partial<Record<RuntimeId, ManagedAcpState>>;
+  /** Replaces the Pi RPC login/model probe (tests). */
+  probePi?: (binary: string, env: Env, timeoutMs: number) => Promise<PiProbeResult>;
 }
 
 let defaultAgy: AgyState | undefined;
@@ -464,6 +471,8 @@ export interface ProbeContext {
   runtimeQuota: NativeRuntimeQuota;
   /** For a runtime that reads `--version` as its literal first line: that line, or null when the invocation failed. */
   printed: string | null;
+  /** Parsed `--version` string for `version: "parsed"` runtimes. */
+  parsedVersion?: string | null;
 }
 
 /** What a runtime's probe adds to its row. */
@@ -502,6 +511,36 @@ export async function probeCodexRow({ binary, env, timeoutMs, now, options, rate
 /** The Antigravity CLI: its version gate, then the cached or fresh sign-in check over ACP. */
 export function probeAgyRow({ binary, env, printed, options, timeoutMs, at }: ProbeContext) {
   return probeAgy(binary, env, printed, options, timeoutMs, at);
+}
+
+/** Generic managed-ACP runtime probe: CLI-reported login check plus any observed model catalog. */
+export async function probeManagedAcpRow(
+  ctx: ProbeContext,
+  spec: { id: RuntimeId; login: (loginCtx: LoginContext) => Promise<LoginInfo>; normalizeVersion?: (version: string | null) => string | null },
+): Promise<ProbeRow> {
+  const info = await spec.login({
+    env: ctx.env, home: userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs,
+  }).catch((): LoginInfo => ({ state: "unknown", method: null, detail: "login check failed" }));
+  const version = spec.normalizeVersion ? spec.normalizeVersion(ctx.parsedVersion ?? null) : (ctx.parsedVersion ?? null);
+  const models = ctx.options.managedAcp?.[spec.id]?.catalog.models(version);
+  return {
+    login: info.state,
+    accounts: [],
+    ...(models && { models }),
+    ...(spec.normalizeVersion && { version }),
+  };
+}
+
+/** Pi coding agent probe: short-lived RPC `get_available_models` for login state and catalog, falling back to `--list-models`. */
+export async function probePiRow(ctx: ProbeContext): Promise<ProbeRow> {
+  const rpc = await (ctx.options.probePi ?? probePiRpc)(ctx.binary, ctx.env, ctx.timeoutMs).catch((): PiProbeResult => ({ login: "unknown" }));
+  if (rpc.login !== "unknown") {
+    return { login: rpc.login, accounts: [], ...(rpc.models && { models: rpc.models }) };
+  }
+  const fallback = await checkPiLogin({
+    env: ctx.env, home: userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs,
+  }).catch((): LoginInfo => ({ state: "unknown", method: null, detail: "login check failed" }));
+  return { login: fallback.state, accounts: [] };
 }
 
 /**
@@ -560,8 +599,11 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
       let accounts: ProbedAccount[] = [];
       let models: RuntimeModel[] | undefined;
       let catalogProblem: ModelCatalogProblem | undefined;
+      let finalVersion = version;
       if (spec.probe) {
-        ({ login, accounts, models, catalogProblem } = await spec.probe(context) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] });
+        const probed = await spec.probe({ ...context, parsedVersion: version }) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] };
+        ({ login, accounts, models, catalogProblem } = probed);
+        if (probed.version !== undefined) finalVersion = probed.version;
       } else {
         const info = await spec
           .login({ env, home: userHome(env), binary, run, timeoutMs })
@@ -572,7 +614,7 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
       // Health means the installed CLI runs (`--version` answered above). Login and account reads are
       // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
       const health: HealthCheck = healthy(at);
-      return { ...base, installed: true, path: binary, version, login, accounts, health,
+      return { ...base, installed: true, path: binary, version: finalVersion, login, accounts, health,
         ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
     }),
   );

@@ -4,13 +4,30 @@
 import { ProtocolError } from "./errors.ts";
 
 /** Every profile id a reader recognizes. A recognized id is not necessarily one this release can execute. */
-export const PROFILE_IDS = ["dsh_native_default", "agy_native_default"] as const;
+export const PROFILE_IDS = [
+  "dsh_native_default",
+  "agy_native_default",
+  "cursor_native_default",
+  "opencode_native_default",
+  "grok_native_default",
+  "kiro_native_default",
+  "pi_native_default",
+  "muse_native_default",
+  "fx_native_default",
+] as const;
 export type ProfileId = typeof PROFILE_IDS[number];
 
 /** The runtime each profile belongs to. */
 export const PROFILE_RUNTIMES: Readonly<Record<ProfileId, string>> = {
   dsh_native_default: "dsh",
   agy_native_default: "agy",
+  cursor_native_default: "cursor",
+  opencode_native_default: "opencode",
+  grok_native_default: "grok",
+  kiro_native_default: "kiro",
+  pi_native_default: "pi",
+  muse_native_default: "muse",
+  fx_native_default: "fx",
 };
 
 /**
@@ -18,13 +35,23 @@ export const PROFILE_RUNTIMES: Readonly<Record<ProfileId, string>> = {
  * profile only while its runtime is usable: `agy_native_default` needs an installed Antigravity CLI whose reported
  * version the writer lists as tested and has not quarantined (§10.5).
  */
-export const IMPLEMENTED_PROFILES: readonly ProfileId[] = ["dsh_native_default", "agy_native_default"];
+export const IMPLEMENTED_PROFILES: readonly ProfileId[] = [
+  "dsh_native_default",
+  "agy_native_default",
+  "cursor_native_default",
+  "opencode_native_default",
+  "grok_native_default",
+  "kiro_native_default",
+  "pi_native_default",
+  "muse_native_default",
+  "fx_native_default",
+];
 
-/** Profiles a subtask can run under (§§8.4, 8.6). Antigravity is not admitted as a subtask in this version. */
+/** Profiles a subtask can run under (§§8.4, 8.6). Only DSH is admitted as a subtask in this version. */
 export const CHILD_PROFILES: readonly ProfileId[] = ["dsh_native_default"];
 
 /** At most this many profile ids in a list: one per profile runtime, with room for later ones. */
-export const MAX_PROFILE_LIST = 4;
+export const MAX_PROFILE_LIST = 16;
 
 export type HeaderProfile = { id: ProfileId; runtimeEpoch: number };
 

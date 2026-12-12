@@ -12,10 +12,21 @@ import {
 import { parseTaskRequest } from "./task-policy.ts";
 
 describe("profile ids", () => {
-  test("each profile belongs to one runtime; DSH and Antigravity are implemented, only DSH is child-capable", () => {
-    expect(PROFILE_IDS).toEqual(["dsh_native_default", "agy_native_default"]);
+  test("each profile belongs to one runtime; native runtimes are implemented, only DSH is child-capable", () => {
+    expect(PROFILE_IDS).toEqual([
+      "dsh_native_default", "agy_native_default",
+      "cursor_native_default", "opencode_native_default", "grok_native_default",
+      "kiro_native_default", "pi_native_default", "muse_native_default", "fx_native_default",
+    ]);
     expect(profileRuntime("dsh_native_default")).toBe("dsh");
     expect(profileRuntime("agy_native_default")).toBe("agy");
+    expect(profileRuntime("cursor_native_default")).toBe("cursor");
+    expect(profileRuntime("opencode_native_default")).toBe("opencode");
+    expect(profileRuntime("grok_native_default")).toBe("grok");
+    expect(profileRuntime("kiro_native_default")).toBe("kiro");
+    expect(profileRuntime("pi_native_default")).toBe("pi");
+    expect(profileRuntime("muse_native_default")).toBe("muse");
+    expect(profileRuntime("fx_native_default")).toBe("fx");
     expect(profileRuntime("claude_default")).toBeUndefined();
     expect(runtimeProfile("dsh")).toBe("dsh_native_default");
     expect(runtimeProfile("claude")).toBeUndefined();
@@ -23,7 +34,9 @@ describe("profile ids", () => {
     expect(isProfileRuntime("agy")).toBe(true);
     expect(implementedProfileRuntime("agy")).toBe(true);
     expect(implementedProfileRuntime("dsh")).toBe(true);
-    expect(IMPLEMENTED_PROFILES).toEqual(["dsh_native_default", "agy_native_default"]);
+    expect(implementedProfileRuntime("opencode")).toBe(true);
+    expect(implementedProfileRuntime("pi")).toBe(true);
+    expect(IMPLEMENTED_PROFILES).toEqual([...PROFILE_IDS]);
     expect(runtimeProfile("agy")).toBe("agy_native_default");
     expect(CHILD_PROFILES).toEqual(["dsh_native_default"]);
   });
@@ -60,7 +73,7 @@ describe("profile lists", () => {
     for (const bad of ["all", ["all"], ["agy_native_default"], ["dsh_native_default", "dsh_native_default"], [1], null]) {
       expect(() => parsePolicyProfiles(bad)).toThrow();
     }
-    expect(() => parseProfileList(Array(5).fill(0).map((_, i) => "p" + i))).toThrow();
+    expect(() => parseProfileList(Array(17).fill(0).map((_, i) => "p" + i))).toThrow();
   });
 
   test("inventory rows keep only profiles known for their runtime", () => {

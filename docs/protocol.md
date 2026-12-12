@@ -97,7 +97,7 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
 
 `profile` is present only on a thread that runs under a native-mediated
 execution profile (§5.3): the closed object
-`{ "id": "dsh_native_default" | "agy_native_default", "runtimeEpoch": n }`. It is valid only
+`{ "id": "dsh_native_default" | "agy_native_default" | "cursor_native_default" | "opencode_native_default" | "grok_native_default" | "kiro_native_default" | "pi_native_default" | "muse_native_default" | "fx_native_default", "runtimeEpoch": n }`. It is valid only
 when `id` is the profile of the header's `runtime` and `runtimeEpoch`
 equals the header's `runtimeEpoch` (absent counts as 0). The writer sets
 it in the write that creates the thread, switches it to a runtime that
@@ -2431,9 +2431,12 @@ configuration and withhold the affected capability.
 **Native-mediated execution profiles.** A native-mediated execution
 profile is a named configuration, defined by this contract, in which the
 native runtime and not Bosun decides which invocations produce a
-permission request. This version defines two profiles:
-`dsh_native_default` for the `dsh` runtime (§10.4) and, by amendment,
-`agy_native_default` for the `agy` runtime (§10.5). A further profile
+permission request. This version defines profiles for each native-mediated
+runtime: `dsh_native_default` for `dsh` (§10.4), `agy_native_default` for
+`agy` (§10.5), `cursor_native_default` for `cursor`,
+`opencode_native_default` for `opencode`, `grok_native_default` for `grok`,
+`kiro_native_default` for `kiro`, `pi_native_default` for `pi`,
+`muse_native_default` for `muse`, and `fx_native_default` for `fx`. A further profile
 requires a named amendment of this contract and its own signed
 authorization. The profile section states which decisions the runtime
 makes without Bosun, what Bosun mediates, and what is unknown. A
@@ -7336,21 +7339,24 @@ The parent machine picks the child thread with the **target as writer** (`thread
   `runtimes[].nativeBranch` is reserved and is not published or read.
 - **Runtime ids.** `runtimes[].id`, the thread header `runtime`,
   `thread_create.runtime`, `thread_runtime_switch.runtime` and
-  `spawn_task.runtime` use `claude`, `codex`, `dsh` or, by amendment,
-  `agy` (§10.5); `spawn_task.runtime` never names `agy` in this version
-  (§8.4). Other ids are reserved for runtimes that a later named
+  `spawn_task.runtime` use `claude`, `codex`, `dsh`, `agy` (§10.5),
+  `cursor`, `opencode`, `grok`, `kiro`, `pi`, `muse`, or `fx`;
+  `spawn_task.runtime` admits only `claude`, `codex`, and `dsh` in this
+  version (§8.4). Other ids are reserved for runtimes that a later named
   amendment of this contract defines. A reader drops a `runtimes[]` entry whose id it does not know
   and keeps the rest. A client shows a thread whose runtime id it does
   not know by that id and offers no model, effort or mode change for it.
 - **`runtimes[].profiles`.** An entry may carry `profiles`, the
   native-mediated execution profiles (§5.3) the writer executes for that
-  runtime now: in this version `["dsh_native_default"]` on the `dsh` row,
+  runtime now: `["dsh_native_default"]` on the `dsh` row,
   listed only while DSH is installed, not signed out and not reporting a
   known health failure, and the operator has not disabled the profile;
-  and `["agy_native_default"]` on the `agy` row, listed only while the CLI
+  `["agy_native_default"]` on the `agy` row, listed only while the CLI
   is installed and not signed out, the operator has not disabled the
   profile, and its reported version is supported and not quarantined
-  (§10.5). A reader keeps only profile ids
+  (§10.5); and `["<id>_native_default"]` on each of `cursor`, `opencode`,
+  `grok`, `kiro`, `pi`, `muse`, and `fx` while installed, not signed out,
+  healthy, and enabled by the operator. A reader keeps only profile ids
   it knows for that runtime. A client offers a runtime on a machine only
   when the latest verified inventory lists it as installed and usable; a
   runtime that runs only under a profile must also advertise that

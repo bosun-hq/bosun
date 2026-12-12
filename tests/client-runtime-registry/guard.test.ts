@@ -25,14 +25,20 @@ const inPattern = new RegExp(`\\b(?:${[...labels, ...ids].join("|")})\\b| Code\\
 
 /** `Receiver.name` that is not a per-runtime table: the theme's colour names (`ink.claude` is a colour of the palette). */
 const THEME_COLOURS = "ink";
+/** Runtime ids that are also common English property/member names (e.g. pagination/caret `cursor`). Literals and regexes are still checked. */
+const AMBIGUOUS_IDENTIFIERS = new Set(["cursor"]);
 const MATCHERS = /^(?:includes|startsWith|endsWith|indexOf|lastIndexOf|match|matchAll|search|replace|replaceAll|split|localeCompare)$/;
 
 /** `file: kind: what` -> why it names a runtime outside the registry. */
 const FIXTURE = "sample data for the demo app and tests, which stands for what a machine sends";
 const IMPORT_FORMAT = "the imported-history format's closed list of sources, validated as wire data";
+const EDITOR_TARGET = "open-in-editor target for the Cursor IDE application, not the agent runtime";
 const ALLOWED: Record<string, string> = {
   "data/tool-steps.ts: match: /^(claude-in-chrome|Claude_Browser|playwright|puppeteer|chrome-devtools|browser[-_]?use)$/i":
     "names of browser tool servers, which a step is drawn for; one of them has a runtime's name in it",
+  "editorTargets.ts: literal: Cursor": EDITOR_TARGET,
+  "editorTargets.ts: literal: cursor": EDITOR_TARGET,
+  "editors.ts: literal: cursor": EDITOR_TARGET,
 };
 /** Whole files that are about particular runtimes on purpose. */
 const ALLOWED_FILES: Record<string, string> = {
@@ -54,10 +60,12 @@ function scan(source: ts.SourceFile): Hit[] {
       hit("literal", node.text, node);
     }
     if ((ts.isPropertyAssignment(node) || ts.isPropertySignature(node) || ts.isShorthandPropertyAssignment(node) ||
-        ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) && ts.isIdentifier(node.name) && words.has(node.name.text)) {
+        ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) && ts.isIdentifier(node.name) &&
+        words.has(node.name.text) && !AMBIGUOUS_IDENTIFIERS.has(node.name.text)) {
       hit("key", node.name.text, node);
     }
-    if (ts.isPropertyAccessExpression(node) && words.has(node.name.text) && node.expression.getText() !== THEME_COLOURS) {
+    if (ts.isPropertyAccessExpression(node) && words.has(node.name.text) &&
+        !AMBIGUOUS_IDENTIFIERS.has(node.name.text) && node.expression.getText() !== THEME_COLOURS) {
       hit("member", node.getText(), node);
     }
     if (ts.isRegularExpressionLiteral(node) && inPattern.test(node.text)) hit("match", node.text, node);

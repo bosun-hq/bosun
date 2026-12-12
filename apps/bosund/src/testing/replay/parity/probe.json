@@ -4,7 +4,14 @@
    {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
    {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
    {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
-   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"cursor","name":"Cursor","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"opencode","name":"OpenCode","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"grok","name":"Grok","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"kiro","name":"Kiro","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"pi","name":"Pi","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"muse","name":"Muse Code","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"fx","name":"fx","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}}
   ],
   "rateLimits": [],
   "runtimeQuota": {}
@@ -14,7 +21,14 @@
    {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"logged_in","accounts":[{"id":"acct_uy37rfc6rqb7i7oo462trrht5l","runtime":"claude","plan":null,"method":"claude.ai","label":"user@example.invalid"}],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
    {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
    {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
-   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_in","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_in","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"cursor","name":"Cursor","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"opencode","name":"OpenCode","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"grok","name":"Grok","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"kiro","name":"Kiro","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"pi","name":"Pi","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"muse","name":"Muse Code","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"fx","name":"fx","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}}
   ],
   "rateLimits": [],
   "runtimeQuota": {}
@@ -24,7 +38,14 @@
    {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
    {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
    {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
-   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"cursor","name":"Cursor","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"opencode","name":"OpenCode","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"grok","name":"Grok","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"kiro","name":"Kiro","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"pi","name":"Pi","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"muse","name":"Muse Code","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"fx","name":"fx","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}}
   ],
   "rateLimits": [],
   "runtimeQuota": {}
@@ -34,7 +55,14 @@
    {"id":"claude","name":"Claude Code","installed":true,"path":"<root>/probe/bin/claude","version":"2.1.0","login":"unknown","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null},"models":[{"id":"default","label":"Default","description":"d","default":true},{"id":"opus","label":"Opus","description":"o"}]},
    {"id":"codex","name":"Codex","installed":true,"path":"<root>/probe/bin/codex","version":"0.172.0","login":"logged_out","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
    {"id":"dsh","name":"DeepSeek Harness","installed":true,"path":"<root>/probe/bin/dsh","version":"1.4.2","login":"logged_in","accounts":[],"health":{"ok":true,"checkedAt":42,"failure":null}},
-   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}}
+   {"id":"agy","name":"Antigravity","installed":true,"path":"<root>/probe/bin/agy","accounts":[],"login":"logged_out","version":"1.5.25","health":{"ok":true,"checkedAt":42,"failure":null}},
+   {"id":"cursor","name":"Cursor","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"opencode","name":"OpenCode","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"grok","name":"Grok","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"kiro","name":"Kiro","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"pi","name":"Pi","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"muse","name":"Muse Code","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}},
+   {"id":"fx","name":"fx","installed":false,"path":null,"version":null,"login":"unknown","accounts":[],"health":{"ok":false,"checkedAt":42,"failure":{"class":"runtime_unavailable","retryable":false,"message":"not installed"}}}
   ],
   "rateLimits": [],
   "runtimeQuota": {}

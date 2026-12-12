@@ -133,12 +133,15 @@ export function findAllBinaries(
   return [...paths, ...candidates].filter(isExecutableFile);
 }
 
-/** Pull a version number out of `--version` output, falling back to the first line. */
+/** Pull a version number out of `--version` output, scanning non-empty lines before falling back to the first line. */
 export function parseVersion(output: string): string | null {
-  const firstLine = output.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "";
-  if (firstLine.length === 0) return null;
-  const m = /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(firstLine);
-  return m ? m[0] : firstLine.slice(0, 80);
+  const lines = output.split("\n").map(line => line.trim()).filter(line => line.length > 0);
+  if (lines.length === 0) return null;
+  for (const line of lines) {
+    const m = /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(line);
+    if (m) return m[0];
+  }
+  return lines[0]!.slice(0, 80);
 }
 
 type ResolvedOptions = Required<Omit<DiscoveryOptions, "nativeEnv" | "claudeLaunchPolicy">> &

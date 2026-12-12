@@ -76,13 +76,21 @@ export interface ManagedAcpDialect<GrantedEdit = unknown> {
     /** Close: stdin first, then SIGTERM, then SIGKILL. */
     readonly close: { readonly termAfterMs: number; readonly killAfterMs: number };
   };
-  /** The native mode the session is pinned to; any other mode stops the turn. */
-  readonly nativeMode: string;
+  /** The native mode the session is pinned to; any other mode stops the turn. Absent when the runtime pins its own default mode. */
+  readonly nativeMode?: string;
+  /** Optional ACP `authenticate` call required after `initialize` before opening a session. */
+  readonly authenticate?: { readonly methodId: string };
+  /** ACP method used to resume an existing session; defaults to `session/resume`. */
+  readonly resumeMethod?: "session/resume" | "session/load";
   /** Configuration option ids, and how the effort is named in messages. */
   readonly config: ConfigOptionIds & { readonly effortLabel: string };
   readonly versions: {
     /** The oldest reported version this release runs. */
     readonly minimum: string;
+    /** Accept any reported version format (only quarantine checks apply). */
+    readonly acceptAny?: boolean;
+    /** Optional custom extractor for the runtime version from `initialize` result. */
+    readonly extractFromInit?: (initialized: Json) => string | null;
     /** The writer's mediation revision, kept in each quarantine record. */
     readonly revision: number;
     /** Quarantine records this release supersedes. */
