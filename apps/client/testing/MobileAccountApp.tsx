@@ -61,10 +61,27 @@ mount(() => {
     source: new FakeDataSource({ empty: host.params.empty === "1" }), pairing, close() {},
   });
   const adapter: EnrollmentAdapter = {
-    async resume() {
+    async resume(_signal, showCached) {
       if (mode === "splash") await new Promise(() => {});
+      if (mode === "unreadable") throw new EnrollmentFailure("local_unreadable");
+      if (mode === "cached") {
+        showCached?.(account().source);
+        await new Promise(() => {});
+      }
+      if (mode === "signed-in") return {
+        ...account(),
+        details: {
+          relayHost: "relay.example.test", relayEndpoint: "wss://relay.example.test/ws",
+          profile: () => ({ account: "test", email: "user@example.test", labels: {} }),
+          roster: () => [], subscribe: () => () => {}, securityCode: () => undefined,
+          async testRecovery() { return false; }, async rename() {}, async remember() {},
+          async removeDevice() { throw new Error("unexpected removal"); },
+          async signOut() { record("signout"); },
+        },
+      };
       return mode === "verified" || mode === "compare-fails" || mode === "commit-fails" ? account() : null;
     },
+    async discardLocal() { record("discard"); },
     ...(mode !== "welcome" && {
       async sendSignInCode(email: string) {
         record(`code:${email}`);
@@ -134,6 +151,7 @@ mount(() => {
   return (
     <View class="flex-1 bg-background">
       <MobileAccountGate adapter={adapter} relay={relay} methods={methods}
+        renderCached={() => <Text testID="fixture-cached">离线工作区</Text>}
         render={(verified, _local, signOut) => <MobileVerified account={verified} signOut={signOut} shell={Shell} />} />
       <If when={host.params.events !== "0"}>
         <Text testID="fixture-events" class="absolute bottom-0 left-0 text-[10px] text-description">{events().join(",")}</Text>
