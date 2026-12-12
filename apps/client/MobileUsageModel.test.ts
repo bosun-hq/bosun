@@ -197,7 +197,7 @@ test("明细 by machine and by day: the chosen metric first, 未定价 where not
   const unpriced = days[0]!;
   expect(unpriced.primary).toBe("未定价");
   expect(unpriced.muted).toBe(true);
-  expect(unpriced.facts).toBe("500K token");
+  expect(unpriced.facts).toBe("500k token");
   const tokens = detailLines(usage, none, "machine", "tokens", name);
   expect(tokens.map((r) => r.primary)).toEqual(["4M", "2.5M"]);
 });

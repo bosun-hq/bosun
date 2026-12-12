@@ -49,13 +49,13 @@ export function axisTicks(min: number, max: number, target = 4): number[] {
 export const PERCENT_TICKS = [0, 25, 50, 75, 100] as const;
 
 const trim = (n: number, digits: number) => n.toFixed(digits).replace(/\.0+$|(\.\d*?[1-9])0+$/, "$1");
-const UNITS = ["", "K", "M", "B", "T"];
-/** Decimals of a figure in a unit: none from 100, one from 10, else two (840K, 35.5B, 1.5B). */
+const UNITS = ["", "k", "M", "B", "T"];
+/** Decimals of a figure in a unit: none from 100, one from 10, else two (840k, 35.5B, 1.5B). */
 const decimals = (v: number) => (v >= 100 ? 0 : v >= 10 ? 1 : 2);
 
 /**
- * Compact units for axes, tiles and lists: 840, 1.5K, 12M, 35.5B. A figure that rounds up to 1000 takes the next
- * unit (999999 is 1M, not 1000K). Under 1 it keeps enough decimals to tell the steps apart (0.0004, 0.05).
+ * Compact units for axes, tiles and lists: 840, 1.5k, 12M, 35.5B. A figure that rounds up to 1000 takes the next
+ * unit (999999 is 1M, not 1000k). Under 1 it keeps enough decimals to tell the steps apart (0.0004, 0.05).
  */
 export function compactNumber(n: number): string {
   if (!Number.isFinite(n)) return "0";

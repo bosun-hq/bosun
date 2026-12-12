@@ -2071,7 +2071,7 @@ exports[`threadPickers 1`] = `
     }
   },
   "Claude Code on signedOut": {
-    "one": {"runtime":"Claude Code","runtimeLabel":"Claude","name":"Claude Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Claude Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [],
     "switches": {
       "Claude Code": {
@@ -2311,7 +2311,7 @@ exports[`threadPickers 1`] = `
     }
   },
   "Claude Code on outdated": {
-    "one": {"runtime":"Claude Code","runtimeLabel":"Claude","name":"Claude Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Claude Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [],
     "switches": {
       "Claude Code": {
@@ -3064,8 +3064,8 @@ exports[`threadPickers 1`] = `
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":false}}
     ]
   },
-  "Codex on signedOut": {"one":{"runtime":"Codex","runtimeLabel":"Codex","name":"Codex 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "Codex on outdated": {"one":{"runtime":"Codex","runtimeLabel":"Codex","name":"Codex 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Codex on signedOut": {"one":{"runtime":"Codex","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Codex on outdated": {"one":{"runtime":"Codex","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Codex on withModels": {
     "one": {"runtime":"Codex","runtimeLabel":"Codex","name":"Codex 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -3190,14 +3190,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "DSH on noProfiles": {
-    "one": {"runtime":"DSH","runtimeLabel":"DSH","name":"DSH 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"DSH","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "DSH on signedOut": {"one":{"runtime":"DSH","runtimeLabel":"DSH","name":"DSH 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "DSH on outdated": {"one":{"runtime":"DSH","runtimeLabel":"DSH","name":"DSH 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "DSH on signedOut": {"one":{"runtime":"DSH","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "DSH on outdated": {"one":{"runtime":"DSH","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "DSH on withModels": {
     "one": {"runtime":"DSH","runtimeLabel":"DSH","name":"DSH 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -3292,7 +3292,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "DSH on oldWriter": {
-    "one": {"runtime":"DSH","runtimeLabel":"DSH","name":"DSH 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"DSH","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -3332,50 +3332,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Antigravity on noProfiles": {
-    "one": {
-      "runtime": "Antigravity",
-      "runtimeLabel": "Antigravity",
-      "name": "Antigravity 默认模型",
-      "canPick": true,
-      "efforts": [],
-      "effort": -1,
-      "fast": null,
-      "footnote": null,
-      "empty": true
-    },
+    "one": {"runtime":"Antigravity","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Antigravity on signedOut": {
-    "one": {
-      "runtime": "Antigravity",
-      "runtimeLabel": "Antigravity",
-      "name": "Antigravity 默认模型",
-      "canPick": true,
-      "efforts": [],
-      "effort": -1,
-      "fast": null,
-      "footnote": null,
-      "empty": true
-    },
-    "two": []
-  },
-  "Antigravity on outdated": {
-    "one": {
-      "runtime": "Antigravity",
-      "runtimeLabel": "Antigravity",
-      "name": "Antigravity 默认模型",
-      "canPick": true,
-      "efforts": [],
-      "effort": -1,
-      "fast": null,
-      "footnote": null,
-      "empty": true
-    },
-    "two": []
-  },
+  "Antigravity on signedOut": {"one":{"runtime":"Antigravity","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Antigravity on outdated": {"one":{"runtime":"Antigravity","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Antigravity on withModels": {
     "one": {
       "runtime": "Antigravity",
@@ -3480,17 +3444,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Antigravity on oldWriter": {
-    "one": {
-      "runtime": "Antigravity",
-      "runtimeLabel": "Antigravity",
-      "name": "Antigravity 默认模型",
-      "canPick": true,
-      "efforts": [],
-      "effort": -1,
-      "fast": null,
-      "footnote": null,
-      "empty": true
-    },
+    "one": {"runtime":"Antigravity","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -3520,20 +3474,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Cursor on noProfiles": {
-    "one": {"runtime":"Cursor","runtimeLabel":"Cursor","name":"Cursor 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Cursor","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Cursor on signedOut": {
-    "one": {"runtime":"Cursor","runtimeLabel":"Cursor","name":"Cursor 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
-  "Cursor on outdated": {
-    "one": {"runtime":"Cursor","runtimeLabel":"Cursor","name":"Cursor 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
+  "Cursor on signedOut": {"one":{"runtime":"Cursor","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Cursor on outdated": {"one":{"runtime":"Cursor","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Cursor on withModels": {
     "one": {"runtime":"Cursor","runtimeLabel":"Cursor","name":"Cursor 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -3628,7 +3576,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Cursor on oldWriter": {
-    "one": {"runtime":"Cursor","runtimeLabel":"Cursor","name":"Cursor 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Cursor","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -3658,20 +3606,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "OpenCode on noProfiles": {
-    "one": {"runtime":"OpenCode","runtimeLabel":"OpenCode","name":"OpenCode 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"OpenCode","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "OpenCode on signedOut": {
-    "one": {"runtime":"OpenCode","runtimeLabel":"OpenCode","name":"OpenCode 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
-  "OpenCode on outdated": {
-    "one": {"runtime":"OpenCode","runtimeLabel":"OpenCode","name":"OpenCode 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
+  "OpenCode on signedOut": {"one":{"runtime":"OpenCode","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "OpenCode on outdated": {"one":{"runtime":"OpenCode","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "OpenCode on withModels": {
     "one": {"runtime":"OpenCode","runtimeLabel":"OpenCode","name":"OpenCode 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -3766,7 +3708,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "OpenCode on oldWriter": {
-    "one": {"runtime":"OpenCode","runtimeLabel":"OpenCode","name":"OpenCode 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"OpenCode","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -3796,14 +3738,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Grok on noProfiles": {
-    "one": {"runtime":"Grok","runtimeLabel":"Grok","name":"Grok 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Grok","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Grok on signedOut": {"one":{"runtime":"Grok","runtimeLabel":"Grok","name":"Grok 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "Grok on outdated": {"one":{"runtime":"Grok","runtimeLabel":"Grok","name":"Grok 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Grok on signedOut": {"one":{"runtime":"Grok","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Grok on outdated": {"one":{"runtime":"Grok","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Grok on withModels": {
     "one": {"runtime":"Grok","runtimeLabel":"Grok","name":"Grok 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -3898,7 +3840,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Grok on oldWriter": {
-    "one": {"runtime":"Grok","runtimeLabel":"Grok","name":"Grok 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Grok","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -3928,14 +3870,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Kiro on noProfiles": {
-    "one": {"runtime":"Kiro","runtimeLabel":"Kiro","name":"Kiro 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Kiro","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Kiro on signedOut": {"one":{"runtime":"Kiro","runtimeLabel":"Kiro","name":"Kiro 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "Kiro on outdated": {"one":{"runtime":"Kiro","runtimeLabel":"Kiro","name":"Kiro 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Kiro on signedOut": {"one":{"runtime":"Kiro","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Kiro on outdated": {"one":{"runtime":"Kiro","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Kiro on withModels": {
     "one": {"runtime":"Kiro","runtimeLabel":"Kiro","name":"Kiro 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -4030,7 +3972,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Kiro on oldWriter": {
-    "one": {"runtime":"Kiro","runtimeLabel":"Kiro","name":"Kiro 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Kiro","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -4060,14 +4002,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Pi on noProfiles": {
-    "one": {"runtime":"Pi","runtimeLabel":"Pi","name":"Pi 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Pi","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Pi on signedOut": {"one":{"runtime":"Pi","runtimeLabel":"Pi","name":"Pi 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "Pi on outdated": {"one":{"runtime":"Pi","runtimeLabel":"Pi","name":"Pi 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Pi on signedOut": {"one":{"runtime":"Pi","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Pi on outdated": {"one":{"runtime":"Pi","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Pi on withModels": {
     "one": {"runtime":"Pi","runtimeLabel":"Pi","name":"Pi 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -4162,7 +4104,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Pi on oldWriter": {
-    "one": {"runtime":"Pi","runtimeLabel":"Pi","name":"Pi 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Pi","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -4192,20 +4134,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Muse Code on noProfiles": {
-    "one": {"runtime":"Muse Code","runtimeLabel":"Muse","name":"Muse Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Muse Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "Muse Code on signedOut": {
-    "one": {"runtime":"Muse Code","runtimeLabel":"Muse","name":"Muse Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
-  "Muse Code on outdated": {
-    "one": {"runtime":"Muse Code","runtimeLabel":"Muse","name":"Muse Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
-    "two": []
-  },
+  "Muse Code on signedOut": {"one":{"runtime":"Muse Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "Muse Code on outdated": {"one":{"runtime":"Muse Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "Muse Code on withModels": {
     "one": {"runtime":"Muse Code","runtimeLabel":"Muse","name":"Muse Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -4300,7 +4236,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "Muse Code on oldWriter": {
-    "one": {"runtime":"Muse Code","runtimeLabel":"Muse","name":"Muse Code 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"Muse Code","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
@@ -4330,14 +4266,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "fx on noProfiles": {
-    "one": {"runtime":"fx","runtimeLabel":"fx","name":"fx 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"fx","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "fx on signedOut": {"one":{"runtime":"fx","runtimeLabel":"fx","name":"fx 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "fx on outdated": {"one":{"runtime":"fx","runtimeLabel":"fx","name":"fx 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "fx on signedOut": {"one":{"runtime":"fx","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "fx on outdated": {"one":{"runtime":"fx","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "fx on withModels": {
     "one": {"runtime":"fx","runtimeLabel":"fx","name":"fx 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
@@ -4432,14 +4368,14 @@ exports[`threadPickers 1`] = `
     ]
   },
   "fx on oldWriter": {
-    "one": {"runtime":"fx","runtimeLabel":"fx","name":"fx 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"fx","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
   "zz on ready": {
-    "one": {"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}},
@@ -4462,16 +4398,16 @@ exports[`threadPickers 1`] = `
     ]
   },
   "zz on noProfiles": {
-    "one": {"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}
     ]
   },
-  "zz on signedOut": {"one":{"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
-  "zz on outdated": {"one":{"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "zz on signedOut": {"one":{"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
+  "zz on outdated": {"one":{"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},"two":[]},
   "zz on withModels": {
-    "one": {"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {
         "runtime": "Claude Code",
@@ -4564,7 +4500,7 @@ exports[`threadPickers 1`] = `
     ]
   },
   "zz on oldWriter": {
-    "one": {"runtime":"zz","runtimeLabel":"zz","name":"zz 默认模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
+    "one": {"runtime":"zz","runtimeLabel":"","name":"选择模型","canPick":true,"efforts":[],"effort":-1,"fast":null,"footnote":null,"empty":true},
     "two": [
       {"runtime":"Claude Code","label":"Claude","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Claude Code"},"allowed":true}},
       {"runtime":"Codex","label":"Codex","disabled":false,"reason":null,"models":[],"useDefault":{"choice":{"runtime":"Codex"},"allowed":true}}

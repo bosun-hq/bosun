@@ -61,7 +61,8 @@ mount(() => {
   fake.threads = async () => (await origThreads()).map(shape);
   const origMachines = fake.machines.bind(fake);
   fake.machines = async () => (await origMachines()).map((m): Machine => m.id === "mac-mini"
-    ? { ...m, worktreeWorkspace: true, workspaceCleanup: { after: "2h", bytes: 0 }, ...(!params.noattach && { workspaceAttach: true }) } : m);
+    ? { ...m, runtimes: [{ id: "claude", version: null, login: "logged_in", accountCount: 1, healthy: true, limits: [] }],
+        worktreeWorkspace: true, workspaceCleanup: { after: "2h", bytes: 0 }, ...(!params.noattach && { workspaceAttach: true }) } : m);
   const unavailable = async (): Promise<never> => { throw new Error("unused fixture action"); };
   const commandActions: CommandActions = {
     createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable,

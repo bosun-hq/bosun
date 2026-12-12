@@ -53,18 +53,20 @@ test("percentages are fixed at 0, 25, 50, 75, 100", () => {
 
 test("axes use compact units", () => {
   expect([0, 7, 12, 840, 1000, 1500, 12_000, 2_500_000, 35_000_000_000, 1.2e12].map(compactNumber))
-    .toEqual(["0", "7", "12", "840", "1K", "1.5K", "12K", "2.5M", "35B", "1.2T"]);
+    .toEqual(["0", "7", "12", "840", "1k", "1.5k", "12k", "2.5M", "35B", "1.2T"]);
+  expect(compactNumber(72_513)).toBe("72.5k");
+  expect(compactNumber(2_980_000_000)).toBe("2.98B");
   expect(compactNumber(0.25)).toBe("0.25");
   expect(compactNumber(0.005)).toBe("0.005");
-  expect(compactNumber(-1500)).toBe("-1.5K");
+  expect(compactNumber(-1500)).toBe("-1.5k");
 });
 
 test("a figure that rounds up to 1000 takes the next unit", () => {
   expect(compactNumber(999)).toBe("999");
-  expect(compactNumber(999.96)).toBe("1K");
+  expect(compactNumber(999.96)).toBe("1k");
   expect(compactNumber(999_999)).toBe("1M");
   expect(compactNumber(999_950)).toBe("1M");
-  expect(compactNumber(999_400)).toBe("999K");
+  expect(compactNumber(999_400)).toBe("999k");
   expect(compactNumber(999_999_999)).toBe("1B");
   expect(compactNumber(999_999_999_999)).toBe("1T");
   expect(compactNumber(1e15)).toBe("1e15");
@@ -72,9 +74,9 @@ test("a figure that rounds up to 1000 takes the next unit", () => {
   expect(compactNumber(1e-12)).toBe("0");
 });
 
-test("one rule for axes, tiles and lists: 35.5B, 12.9M, 840K, 1.5B", () => {
+test("one rule for axes, tiles and lists: 35.5B, 12.9M, 840k, 1.5B", () => {
   expect([35_500_000_000, 12_900_000, 840_000, 1_500_000_000, 4_350_000_000, 6_490_000_000, 409_000_000].map(compactNumber))
-    .toEqual(["35.5B", "12.9M", "840K", "1.5B", "4.35B", "6.49B", "409M"]);
+    .toEqual(["35.5B", "12.9M", "840k", "1.5B", "4.35B", "6.49B", "409M"]);
 });
 
 test("tooltips use full numbers with thousands separators", () => {
@@ -121,6 +123,6 @@ test("a small chart shows only its first and last label", () => {
 });
 
 test("the Y gutter follows the widest label", () => {
-  expect(yGutter(["0", "500", "1.5K"])).toBeGreaterThan(yGutter(["0", "5"]));
+  expect(yGutter(["0", "500", "1.5k"])).toBeGreaterThan(yGutter(["0", "5"]));
   expect(yGutter([])).toBe(14);
 });

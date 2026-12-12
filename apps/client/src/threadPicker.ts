@@ -111,12 +111,18 @@ export function newThreadPicker(input: { catalogs: ModelCatalog[]; choice: Model
 /** `下一轮 ` before the model while a turn runs and a change waits for the next one (the board's rule, also the phone's label). */
 export const nextTurnPrefix = (picker: Pick<ThreadPicker, "running" | "nextTurn">) => picker.running && picker.nextTurn ? "下一轮 " : "";
 
+/** Keep the writer's signed selection for validation, including while a runtime is hidden. */
+export const visibleSelection = (picker: ThreadPicker) =>
+  picker.catalogs.some(c => c.runtime === picker.shown.runtime);
+const missingLabel = (picker: ThreadPicker) => picker.loading ? "正在读取模型…" : "选择模型";
+
 /** The model button's text: `下一轮 Opus 5.5 高`. */
-export const pickerLabel = (picker: ThreadPicker) =>
+export const pickerLabel = (picker: ThreadPicker) => !visibleSelection(picker) ? missingLabel(picker) :
   `${nextTurnPrefix(picker)}${choiceLabel(picker.shown, picker.catalogs, " ", picker.confirmsRuntime)}`;
 
 /** The two halves of the button's text, the model's name (with the next-turn prefix) and the effort beside it. */
 export function pickerParts(picker: ThreadPicker): { name: string; effort?: string } {
+  if (!visibleSelection(picker)) return { name: missingLabel(picker) };
   const parts = choiceParts(picker.shown, picker.catalogs, picker.confirmsRuntime);
   return { name: `${nextTurnPrefix(picker)}${parts.name}`, ...(parts.effort ? { effort: parts.effort } : {}) };
 }
@@ -229,8 +235,8 @@ export function levelOne(picker: ThreadPicker): LevelOne {
   const waiting = picker.running && !!picker.nextTurn;
   const fast = model?.fastOutput ? { on: !!picker.shown.fast } : null;
   return {
-    runtime: picker.shown.runtime, runtimeLabel: runtimeShort(picker.shown.runtime),
-    name: picker.loading && !picker.shown.model ? "正在读取模型…" : choiceParts(picker.shown, picker.catalogs).name,
+    runtime: picker.shown.runtime, runtimeLabel: catalog ? runtimeShort(picker.shown.runtime) : "",
+    name: catalog ? choiceParts(picker.shown, picker.catalogs).name : missingLabel(picker),
     canPick: picker.interactive,
     efforts: efforts.map((e) => ({ id: e.id, label: e.label })),
     effort: efforts.findIndex((e) => e.id === picker.shown.effort),

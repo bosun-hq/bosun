@@ -69,5 +69,5 @@ test("axis ticks group thousands and model detail has no rows", () => {
 
 test("figures read the same in a tile, a list and an axis: one compact rule", () => {
   expect([0, 7, 512, 999, 999.6, 1500, 840_000, 999_999, 12_900_000, 35_500_000_000].map(compact))
-    .toEqual(["0", "7", "512", "999", "1K", "1.5K", "840K", "1M", "12.9M", "35.5B"]);
+    .toEqual(["0", "7", "512", "999", "1k", "1.5k", "840k", "1M", "12.9M", "35.5B"]);
 });

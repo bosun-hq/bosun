@@ -201,7 +201,7 @@ test("an empty catalog offers the default for new threads and verified runtime s
 
 test("model sheets wait for the writer inventory and never substitute hard-coded options", () => {
   const pending = threadPicker(input({ machine: null, discoveryPending: true }));
-  expect(levelOne(pending).name).toBe("opus");
+  expect(levelOne(pending).name).toBe("正在读取模型…");
   expect(pending.loading).toBe(true);
   expect(levelTwo(pending)).toEqual([]);
   const settled = threadPicker(input({ machine: null }));
@@ -317,8 +317,13 @@ test("signed thread effort is preserved when inventory is empty or stale, and fa
   const signed: ModelChoice = { runtime: "Claude Code", model: "opus", effort: "low", fast: false };
   const empty = threadPicker(input({ machine: mac({ runtimes: [] }), settings: { value: signed } }));
   expect(empty.current).toEqual(signed);
-  expect(pickerLabel(empty)).toBe("opus 低");
-  expect(pickerParts(empty)).toEqual({ name: "opus", effort: "低" });
+  expect(pickerLabel(empty)).toBe("选择模型");
+  expect(pickerParts(empty)).toEqual({ name: "选择模型" });
+  expect(levelOne(empty).runtimeLabel).toBe("");
+  const loggedOut = threadPicker(input({ machine: mac({ runtimes: [{ ...claude, login: "logged_out" }, codex] }), settings: { value: signed } }));
+  expect(loggedOut.current).toEqual(signed);
+  expect(pickerLabel(loggedOut)).toBe("选择模型");
+  expect(levelTwo(loggedOut).map(x => x.runtime)).toEqual(["Codex"]);
 
   const staleMachine = mac({ runtimes: [runtime("claude", [{ id: "opus", label: "Opus 5.5", efforts: ["medium", "high"], defaultEffort: "medium", fast: true }])] });
   const stale = threadPicker(input({ machine: staleMachine, settings: { value: signed } }));

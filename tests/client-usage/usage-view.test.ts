@@ -144,7 +144,7 @@ test("the token view's 总览 is tokens: headline, per-runtime share of tokens, 
 test("the token view's 明细 is token and 占比 of tokens, sorted by tokens", () => {
   const models = usageViewFor("tokens", input("model", false)).detail.rows;
   expect(models.map((r) => [r.label, r.tokens, r.share])).toEqual([
-    ["claude-opus-5-5", "2M", "36.4%"], ["gpt-6-astra", "2M", "36.4%"], ["claude-sonnet-5-5", "1M", "18.2%"], ["codex-auto-review", "500K", "9.1%"],
+    ["claude-opus-5-5", "2M", "36.4%"], ["gpt-6-astra", "2M", "36.4%"], ["claude-sonnet-5-5", "1M", "18.2%"], ["codex-auto-review", "500k", "9.1%"],
   ]);
   const machines = usageViewFor("tokens", input("machine", false)).detail.rows;
   expect(machines.map((r) => [r.label, r.tokens, r.share])).toEqual([["Mac mini", "3M", "54.5%"], ["dev-vm", "2.5M", "45.5%"]]);
@@ -241,10 +241,10 @@ test("按 token 类型 splits the model buckets into cache read, cache write, ou
   }])));
   // opus-5-5: input 4, output 20, cache read 0.2 per million; a short cache write costs 1.25 x input.
   expect(view.tokenTypes!.map((l) => [l.key, l.label, l.tokens, l.cost])).toEqual([
-    ["input", "未缓存的输入", "300K", "US$1.20"],
-    ["output", "输出", "50K", "US$1.00"],
-    ["cacheWrite", "缓存写入", "100K", "US$0.50"],
-    ["cacheRead", "缓存读取", "600K", "US$0.12"],
+    ["input", "未缓存的输入", "300k", "US$1.20"],
+    ["output", "输出", "50k", "US$1.00"],
+    ["cacheWrite", "缓存写入", "100k", "US$0.50"],
+    ["cacheRead", "缓存读取", "600k", "US$0.12"],
   ]);
   // The bar is the type's share of the total cost (the US$3.00 headline), as on the board, not of the largest row.
   expect(view.tokenTypes!.map((l) => l.bar)).toEqual([1.2 / 3, 1 / 3, 0.5 / 3, 0.12 / 3].map((v) => expect.closeTo(v, 5)));
@@ -285,13 +285,13 @@ test("按 token 类型: an unpriced model's tokens count but not its cost, and u
     { model: "claude-opus-5-5", inputTokens: 1_000_000, outputTokens: 0, estimatedCostUsd: 1, cacheReadTokens: 600_000, cacheWriteTokens: 0 },
     { model: "codex-auto-review", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 100_000, cacheWriteTokens: 0 },
   ]))).tokenTypes!;
-  expect(mixed.find((l) => l.key === "cacheRead")).toMatchObject({ tokens: "700K", cost: "US$0.12", partial: true });
+  expect(mixed.find((l) => l.key === "cacheRead")).toMatchObject({ tokens: "700k", cost: "US$0.12", partial: true });
   expect(mixed.find((l) => l.key === "input")).toMatchObject({ partial: true });
   // Only the unpriced model has this type: no cost, not a zero.
   const onlyUnpriced = usageViewFor("cost", input("model", false, typed([
     { model: "codex-auto-review", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 0, cacheWriteTokens: 0 },
   ]))).tokenTypes!;
-  expect(onlyUnpriced).toEqual([{ key: "input", label: "未缓存的输入", tokens: "200K", cost: "—", costMuted: true, partial: false, bar: 1 }]);
+  expect(onlyUnpriced).toEqual([{ key: "input", label: "未缓存的输入", tokens: "200k", cost: "—", costMuted: true, partial: false, bar: 1 }]);
   // No model rows, or rows from a writer without cache counts: the card has no data.
   expect(usageViewFor("cost", input("model", false, typed([]))).tokenTypes).toBeNull();
   expect(usageViewFor("cost", input("model", false)).tokenTypes).toBeNull();
@@ -318,7 +318,7 @@ test("the cost view's tiles say how much came from the cache and the saving's sh
   const loss = typed([{ ...withCache.usage[0]!.models![0]!, cacheSavingsUsd: -0.5 }]);
   expect(usageViewFor("cost", input("model", false, loss)).tiles.find((t) => t.id === "cache-saved")).toMatchObject({ value: "−US$0.50", note: "按标准 API 价格估算" });
   // The token view keeps the input and output split and has no cache tile.
-  expect(usageViewFor("tokens", input("model", false, withCache)).tiles.map((t) => t.note)).toEqual(["输入 1M · 输出 50K"]);
+  expect(usageViewFor("tokens", input("model", false, withCache)).tiles.map((t) => t.note)).toEqual(["输入 1M · 输出 50k"]);
 });
 
 test("the token view has no 按 token 类型 and no money", () => {

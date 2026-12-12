@@ -26,7 +26,7 @@ type Inventory = Pick<Machine, "runtimes" | "machineSettings" | "taskProfileChil
  * deliberately read the full installed inventory so people can fix these states. */
 export function visibleRuntimes(machine: Inventory | null | undefined) {
   if (!machine?.runtimes) return [];
-  const host = { name: machine.name ?? "", runtimes: machine.runtimes, taskProfileChildren: machine.taskProfileChildren };
+  const host = { ...machine, name: machine.name ?? "" };
   const disabled = machine.machineSettings?.runtimePreferences?.disabled;
   return machine.runtimes.filter(row => row.login === "logged_in" && row.healthy !== false &&
     !disabled?.includes(row.id) && !runtimeRowBlock(row.id, row, host.name) &&

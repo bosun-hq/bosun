@@ -382,7 +382,7 @@ const group = (int: string) => int.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 /** 1388 → "1,388" */
 export const grouped = (n: number) => group(String(Math.round(n)));
 
-/** "12.9M", "840K", "512": the charts' axis units, so a figure reads the same in a tile, a list and an axis. */
+/** "12.9M", "840k", "512": the charts' axis units, so a figure reads the same in a tile, a list and an axis. */
 export const compact = (n: number): string => (Math.abs(n) < 999.5 ? String(Math.round(n)) : compactNumber(n));
 
 export const formatValue = (n: number, m: Metric) => (m === "cost" ? money(n) : compact(n));

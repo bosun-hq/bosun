@@ -103,8 +103,8 @@ test("tick text: compact units, a true minus, the unit, a plus when signed", () 
   expect(t(-2)).toBe("−2%");
   expect(t(0.5)).toBe("+0.5%");
   expect(t(0)).toBe("0%");
-  expect(tickText({ unit: "", signed: false })(60000)).toBe("60K");
-  expect(tickText({ unit: " 亿", signed: false })(1500)).toBe("1.5K 亿");
+  expect(tickText({ unit: "", signed: false })(60000)).toBe("60k");
+  expect(tickText({ unit: " 亿", signed: false })(1500)).toBe("1.5k 亿");
   expect(tickText({ unit: "", signed: false })(-1500000)).toBe("−1.5M");
   expect(tickText({ unit: "", signed: false })(0.0004)).toBe("0.0004");
 });
