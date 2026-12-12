@@ -239,6 +239,7 @@ class CodexAdapter implements RuntimeAdapter {
   private writerDetached = false;
   private writerRelease?: Promise<void>;
   private writerRestore?: Promise<void>;
+  private writerClosed?: (closed: boolean) => void;
   private taskMcpHttp: TaskMcpHttp | undefined;
   private bunPath?: ReturnType<typeof createCodexBunPath>;
   private projectRead?: ReturnType<typeof serveProjectRead>;
@@ -934,14 +935,48 @@ class CodexAdapter implements RuntimeAdapter {
   }
 
   private async reopenWriter() {
-    const params: JsonObject = { ...this.resumeParams, model: this.model ?? null };
     if (this.projectRead) {
-      params.config = { ...object(params.config), ["mcp_servers." + this.projectRead.name]: this.projectRead.renew() };
+      const config = { ...object(this.resumeParams.config) };
+      const key = "mcp_servers." + this.projectRead.name;
+      try {
+        config[key] = this.projectRead.renew();
+      } catch {
+        // A replaced executable or unavailable bridge disables the optional reader
+        // for this session. Do not reuse its old launcher or advertise its tools.
+        this.projectRead.close();
+        delete this.projectRead;
+        delete this.projectReadIdentity;
+        delete config[key];
+      }
+      this.resumeParams.config = config;
     }
-    await this.call("thread/resume", params, result => {
+    await this.call("thread/resume", { ...this.resumeParams, model: this.model ?? null }, result => {
       if (object(result.thread)?.id !== this.thread) throw new CodexAdapterError("invalid_native_thread");
     });
     this.writerDetached = false;
+  }
+
+  private async resumeDetached(request: () => Promise<JsonObject>) {
+    // Unsubscribe may acknowledge before the native writer is closed. The close
+    // notification can arrive on either side of the explicit resume rejection.
+    const closed = Promise.withResolvers<boolean>();
+    this.writerClosed = closed.resolve;
+    try {
+      return await request();
+    } catch (error) {
+      if (!(error instanceof RpcError) || error.code !== -32600 ||
+          error.detail.message !== `thread ${this.thread} is closing; retry thread/resume after the thread is closed`) throw error;
+      const timeout = setTimeout(() => closed.resolve(false), 3_000);
+      try {
+        if (!await closed.promise || this.isClosed || this.session.fault) throw error;
+      } finally {
+        clearTimeout(timeout);
+      }
+      // Only retry the refused resume, never the user's turn or an uncertain write.
+      return await request();
+    } finally {
+      delete this.writerClosed;
+    }
   }
 
   close() {
@@ -949,6 +984,7 @@ class CodexAdapter implements RuntimeAdapter {
   }
 
   private async shutdown() {
+    this.writerClosed?.(false);
     this.projectRead?.close();
     if (!this.server) return;
     if (this.writerRelease) await this.writerRelease.catch(() => {});
@@ -988,7 +1024,7 @@ class CodexAdapter implements RuntimeAdapter {
 
   private async call(method: string, params: JsonObject, onResult?: (value: JsonObject) => void, gate?: () => void) {
     try {
-      const result = await this.rpc.request(method, params, onResult && (result => {
+      const request = () => this.rpc.request(method, params, onResult && (result => {
         try {
           onResult(result);
         } catch (error) {
@@ -996,6 +1032,7 @@ class CodexAdapter implements RuntimeAdapter {
           throw this.server.fail(this.session);
         }
       }), false, gate);
+      const result = await (method === "thread/resume" && this.writerDetached ? this.resumeDetached(request) : request());
       if (this.session.fault) throw this.session.fault;
       return result;
     } catch (error) {
@@ -1184,6 +1221,10 @@ class CodexAdapter implements RuntimeAdapter {
         this.notice(method, text, this.native(), { ...params, text, level: "warning" });
         if (warning) this.startupWarnings.add(warning);
       }
+      return;
+    }
+    if (method === "thread/closed") {
+      this.writerClosed?.(true);
       return;
     }
     const nativeTurn = object(params.turn);

@@ -52,6 +52,58 @@ async function until<T>(read: () => T | undefined): Promise<T> {
 
 const ended = (records: RecordBody[]) => records.find(r => r.kind === "run" && r.status !== "running");
 
+test.each(["first", "last", "foreign"])("idle writer retries only its own closing rejection (thread/closed %s)", async order => {
+  const h = harness("writer-close-" + order);
+  const adapter = await openCodexAdapter(h);
+  try {
+    expect((await (await start(adapter)).done).status).toBe("completed");
+    await adapter.releaseIdleWriter!();
+    const next = await adapter.startRun({ run: "next", trigger: "user", delivery: "new", message: message("next-message") });
+    if (order === "foreign") {
+      expect(next).toMatchObject({ ok: false, code: "runtime_error" });
+      expect(h.records.some(row => row.run === "next")).toBe(false);
+      return;
+    }
+    if (!next.ok) throw new Error("writer did not resume");
+    expect((await next.done).status).toBe("completed");
+    const messages = h.records.filter(row => row.kind === "user_message" && row.item === "next-message");
+    expect([...new Set(messages.map(row => row.native?.turn))]).toEqual(["turn-fixture-2"]);
+    expect(messages.filter(row => row.native?.item)).toHaveLength(1);
+    expect(h.records.some(row => row.kind === "error")).toBe(false);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test.skipIf(process.platform !== "darwin")("a replaced launcher retires project reads without blocking later turns", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "bosun-reader-launch-")));
+  const executable = join(root, "fixture");
+  try {
+    await Bun.write(executable, '#!/bin/sh\nexec "$TEST_BUN" "$TEST_SERVER" reader-replaced\n');
+    await chmod(executable, 0o700);
+    const { sink, thread, runtimeGen } = harness("reader-replaced");
+    const adapter = await openCodexAdapter({
+      cwd: root, executable, sink, thread, runtimeGen, mode: "approval_required", approvalPolicy: "untrusted",
+      projectReadVersion: "0.172.0", projectReadRoot: () => ({ path: root, dev: "1", ino: "1" }),
+      env: { HOME: root, CODEX_HOME: root, TEST_BUN: process.execPath, TEST_SERVER: join(import.meta.dir, "fake-app-server.ts") },
+    });
+    try {
+      expect((await (await start(adapter)).done).status).toBe("completed");
+      await Bun.write(executable + ".new", "#!/bin/sh\nexit 1\n");
+      await chmod(executable + ".new", 0o700);
+      await rename(executable + ".new", executable);
+      for (const item of ["second", "third"]) {
+        await adapter.releaseIdleWriter!();
+        expect((await (await start(adapter, message(item))).done).status).toBe("completed");
+      }
+    } finally {
+      await adapter.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test.each(["start", "resume", "disabled"])("attaches Codex guidance with the internal task server on %s", async scenario => {
   const h = harness("task-guidance-" + scenario);
   const call = async () => ({ content: [] });

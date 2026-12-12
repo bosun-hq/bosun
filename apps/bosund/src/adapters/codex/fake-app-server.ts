@@ -65,6 +65,7 @@ if (import.meta.main) {
   let accountReads = 0;
   let warmAccountReads = 0;
   let detached = false;
+  let resumeAttempts = 0;
   let replyCount = 0;
   let bufferedChildRead: Frame["id"];
   let portFixtureCwd: string | undefined;
@@ -314,7 +315,21 @@ if (import.meta.main) {
         });
         return;
       case "thread/start": case "thread/resume":
+        if (scenario === "reader-replaced") {
+          const attached = Object.keys(params.config ?? {}).some(key => key.startsWith("mcp_servers.bosun_project_read_"));
+          if (attached !== (frame.method === "thread/start") || params.approvalPolicy !== "untrusted" ||
+              !params.config?.["shell_environment_policy.set.PATH"]) fault("unexpected project reader or shell policy");
+        }
         if (detached && frame.method === "thread/resume" && params.threadId === threadId && params.excludeTurns) {
+          if (scenario?.startsWith("writer-close-") && ++resumeAttempts === 1) {
+            const target = scenario === "writer-close-foreign" ? "other-thread" : threadId;
+            const rejection = { id: frame.id, error: { code: -32600,
+              message: `thread ${target} is closing; retry thread/resume after the thread is closed` } };
+            const closed = { method: "thread/closed", params: { threadId } };
+            const frames = scenario === "writer-close-first" ? [closed, rejection] : [rejection, closed];
+            process.stdout.write(frames.map(line).join(""));
+            return;
+          }
           detached = false;
           if (scenario === "target-discovery") {
             const endpoint = params.config?.["mcp_servers.bosun"];
@@ -476,6 +491,13 @@ if (import.meta.main) {
           return;
         }
         reply(frame.id, { turn: turn("inProgress") });
+        if (scenario === "reader-replaced" && !!params.additionalContext?.bosun_project_read !== (count === 1)) {
+          fault("project reader hint does not match availability");
+        }
+        if (scenario?.startsWith("writer-close-") || scenario === "reader-replaced") {
+          event("turn/completed", { turn: turn("completed") });
+          return;
+        }
         if (scenario === "development-port") {
           const action = params.input?.[0]?.text;
           if (action === "start fixture" && !stopPortFixture) {
