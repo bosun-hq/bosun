@@ -18,7 +18,7 @@ const efforts = new Map<string, [string, number]>([
 const word = (v: unknown) => typeof v === "string" && v ? v : undefined;
 function effortChip(value: string | undefined): EventChip {
   const entry = efforts.get(value ?? "");
-  return { text: entry?.[0] ?? value ?? "默认", level: entry?.[1] };
+  return { text: entry?.[0] ?? value ?? "默认", ...(entry && { level: entry[1] }) };
 }
 
 export type ModeChange = { from: unknown; to: unknown; at: LogPoint; ts: number };
@@ -90,7 +90,7 @@ export function threadEvents(headers: HeaderEvent[], records: Iterable<Row>, per
   for (let i = 1; i < headers.length; i++) {
     const { runtime: to, at: position, ts, model, effort } = headers[i]!, from = headers[i - 1]!.runtime;
     if (!from || !to || from === to) continue;
-    events.push({ kind: "thread_event", event: "runtime", id: `runtime:${position.epoch}:${position.seq}`, position, ts,
+    events.push({ kind: "thread_event", event: "runtime", id: `runtime:${position.epoch}:${position.seq}`, position, ...(ts !== undefined && { ts }),
       from, to, label: `换到 ${to}`, chips: [], note: ["从下一条消息接手，前面的对话和工作区状态以摘要带入", model, effort && effortChip(effort).text].filter(Boolean).join(" · ") });
   }
   for (const row of runs) {
@@ -101,11 +101,11 @@ export function threadEvents(headers: HeaderEvent[], records: Iterable<Row>, per
     const user = reason === "user" || reason === "user_requested" || reason === "user_cancelled" || (!reason && stops.has(row.item.run ?? id));
     const end = typeof data.endedAt === "number" ? data.endedAt : ts;
     const seconds = typeof data.startedAt === "number" && end >= data.startedAt ? Math.round((end - data.startedAt) / 1000) : undefined;
-    const position = { epoch: row.epoch, seq: row.seq, seedOrder: row.seedOrder };
+    const position: LogPoint = { epoch: row.epoch, seq: row.seq, ...(row.seedOrder !== undefined && { seedOrder: row.seedOrder }) };
     // A snapshot may put a terminal run in its original slot before its output.
     const last = snapshotEnds.get(row.item.run ?? id);
     const endPosition = last?.epoch === row.epoch && last.seq === row.seq && comparePoints(last, position) > 0 ? last : position;
-    events.push({ kind: "thread_event", event: user ? "stopped" : "interrupted", id, position: endPosition, ...(user && { replaces: stops.get(row.item.run ?? id) }),
+    events.push({ kind: "thread_event", event: user ? "stopped" : "interrupted", id, position: endPosition, ...(user && stops.has(row.item.run ?? id) && { replaces: stops.get(row.item.run ?? id)! }),
       ts, ...(reason === "machine_offline" && { offline: true }), label: user ? "你停止了这一轮" : "运行中断", chips: [], note: user ? seconds === undefined ? "" : `已运行 ${seconds} 秒`
         : reason && Object.hasOwn(interruptionReasons, reason) ? interruptionReasons[reason]! : "运行时已停止响应" });
   }
