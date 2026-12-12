@@ -8,6 +8,7 @@ import { usageAccounts, usageHistory } from "../../data/usage-history";
 import type { Store } from "../../store";
 import { CostTab } from "./CostTab";
 import { LiveQuotaTab } from "./LiveQuotaTab";
+import { PAGE_MAX_WIDTH } from "./detailColumns";
 import { measured } from "../measure";
 import { UsageSwitches, usageCompact, usageStacked } from "./UsageBar";
 
@@ -38,12 +39,11 @@ export function UsageView(props: { store: Store }) {
   const note = "text-sm text-description";
   return (
     <View testID="usage-view" class="flex-1">
-      <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="flex-1" contentClass={`items-center pb-16 pt-10 ${usageCompact() ? "px-4" : "px-6"}`}>
-        <View class="w-full gap-6" style={{ maxWidth: l.usageTab() === "limits" ? 960 : 1120 }}>
+      <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="flex-1" contentClass={`items-center pb-[52px] ${usageCompact(s) ? "px-5 pt-6" : "px-11 pt-[30px]"}`}>
+        <View class="w-full gap-7" style={{ maxWidth: PAGE_MAX_WIDTH }}>
           <If when={usageStacked(s)}>
             <View ref={measured("usage-switches")} class="flex-row flex-wrap items-center gap-2"><UsageSwitches store={s} /></View>
           </If>
-          <RuntimeUsageReadings sections={sections} quota={l.usageTab() === "limits"} />
           <If when={l.usageTab() === "limits"} else={
             <If when={history()} else={
               <Text testID="usage-history-unavailable" class={note}>{empty()}</Text>
@@ -69,7 +69,11 @@ export function UsageView(props: { store: Store }) {
               )}
             </If>
           }>
-            <LiveQuotaTab store={s} account={l.usageAccount} />
+            <LiveQuotaTab store={s} account={l.usageAccount}
+              nativePaced={() => sections().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null)))} />
+          </If>
+          <If when={l.usageTab() !== "cost" && sections().length}>
+            <RuntimeUsageReadings sections={sections} quota={l.usageTab() === "limits"} />
           </If>
         </View>
       </Scroll>

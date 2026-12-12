@@ -28,7 +28,7 @@ test("usage page shows reported totals, runtime bars and detail table", async ()
   for (const id of ["usage-machine", "usage-runtime", "usage-account", "usage-range:30d", "usage-tab:cost", "usage-refresh", "usage-close"]) {
     expect(app.shows(`id:${id}`)).toBe(true);
   }
-  for (const label of ["总费用", "处理的 token", "每天费用", "按运行时", "明细", "US$"]) expect(text(app)).toContain(label);
+  for (const label of ["总费用", "处理的 token", "每天费用", "运行时", "明细", "US$"]) expect(text(app)).toContain(label);
   expect(text(app)).toContain("部分请求缺少价格");
   expect(app.shows("id:by-runtime:Claude Code")).toBe(true);
   expect(app.shows("id:by-runtime:Codex")).toBe(true);

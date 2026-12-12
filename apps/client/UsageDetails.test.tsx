@@ -23,7 +23,7 @@ const details = async (width: number, options: { sidebar: boolean }) => {
   if (app.shows("id:toggle-sidebar") && !options.sidebar) await app.press("id:toggle-sidebar");
   await app.press("id:usage-detail:machine");
   await app.waitFor("id:usage-detail:row:mac-mini");
-  await app.scroll("id:usage-scroll", 600);
+  if (width < 1200) await app.scroll("id:usage-scroll", 600);
   return app;
 };
 
@@ -67,6 +67,12 @@ test("1440pt window: the board's full table, name and cost inside the table", as
   for (const sidebar of [true, false]) {
     const app = await details(1440, { sidebar });
     await attributable(app, 1440);
-    for (const heading of ["运行时", "token", "占比", "费用"]) expect(app.shows(`id:usage-detail >> text:${heading}`)).toBe(true);
+    for (const heading of ["#", "机器", "token", "占比", "费用"]) expect(app.shows(`id:usage-detail >> text:${heading}`)).toBe(true);
   }
+});
+
+test("390pt panel: ranks and names remain readable when the figures wrap below", async () => {
+  const app = await details(390, { sidebar: false });
+  await app.setColorScheme("dark");
+  await attributable(app, 390);
 });
