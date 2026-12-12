@@ -1,3 +1,4 @@
+import { threadEvents } from "./thread-events";
 import { firstPoint, labelAt, runLabelsOf, type RunLabels } from "./run-labels";
 import { isProjectId } from "@bosun/identity";
 import type { LimitSource } from "./limits";
@@ -16,7 +17,7 @@ import type { DataSource } from "./source";
 import { nativeImportGroup, projectedContinuation, projectedImport } from "./t3";
 import { projectedFork } from "./thread-fork";
 import { threadDisplayTitle } from "./threadTitle";
-import { comparePosition, timelinePosition, type Machine, type Position, type QueuedMessage, type Runtime, type SearchHit, type ThreadSnapshot,
+import { comparePosition, timelinePosition, type Machine, type Position, type Runtime, type SearchHit, type ThreadSnapshot,
   type ThreadSummary, type TimelineItem, type TimelineRecord } from "./types";
 
 type StoredThread = { id: string; machineId: string; projectId: string | null; header: unknown; archived: boolean; unread?: number };
@@ -173,7 +174,8 @@ export class CachedHistory {
   }
 
   /** Reconstruct locally persisted queued messages (`user_message` with status `pending`/`waiting`) for offline cold start. */
-  protected async cachedQueued(id: string): Promise<QueuedMessage[]> {
+  protected async cachedActivity(id: string, header: unknown) {
+    const activity: (Position & { item: RecordBody })[] = [];
     const matched = new Map<string, { row: StoredRecord; body: RecordBody }>();
     let before: Position | null = null;
     const seenCursors = new Set<string>();
@@ -184,6 +186,7 @@ export class CachedHistory {
         if (matched.has(row.itemId)) continue;
         try {
           const body = parseRecordBody(row.item);
+          if (body.kind === "run" || body.kind === "notice") activity.push({ ...row, item: body });
           if (body.kind === "user_message" && (body.status === "pending" || body.status === "waiting")) {
             matched.set(row.itemId, { row, body });
           }
@@ -201,7 +204,7 @@ export class CachedHistory {
       .reverse()
       .sort((a, b) => a.row.epoch - b.row.epoch || a.row.seq - b.row.seq || comparePosition(a.row, b.row))
       .map(entry => entry.body);
-    return pendingQueue(ascending);
+    return { queued: pendingQueue(ascending), events: threadEvents(storedEvents(header), activity, object(header).permissionEvents) };
   }
 
   async around(id: string, itemId: string, limit: number) {
@@ -252,12 +255,16 @@ const unavailable = async () => { throw new Error("Cached history is read-only u
 export class CachedDataSource extends CachedHistory implements DataSource {
   readonly readOnly = true;
   readonly limits = noLimits;
+  private readonly headers = new Map<string, unknown>();
   private readonly summaries = new Map<string, ThreadSummary>();
 
   static async open(bridge: CachedStoreBridge): Promise<CachedDataSource> {
     const rows = await bridge.listThreads() as StoredThread[];
     const source = new CachedDataSource(bridge);
-    for (const row of rows) source.summaries.set(row.id, await source.cachedSummary(row));
+    for (const row of rows) {
+      source.headers.set(row.id, row.header);
+      source.summaries.set(row.id, await source.cachedSummary(row));
+    }
     return source;
   }
 
@@ -297,11 +304,11 @@ export class CachedDataSource extends CachedHistory implements DataSource {
     const summary = this.summaries.get(id);
     if (!summary) throw new Error("Unknown cached thread");
     // Failed optional lookups must not prevent opening the cached conversation.
-    const [pullRequests, queued] = await Promise.all([
+    const [pullRequests, activity] = await Promise.all([
       this.cachedPullRequests(id).catch(() => []),
-      this.cachedQueued(id).catch(() => []),
+      this.cachedActivity(id, this.headers.get(id)).catch(() => ({ queued: [], events: [] })),
     ]);
-    return { summary, run: null, queued, details: withPullRequests(null, pullRequests), seq: 0 };
+    return { summary: { ...summary, threadEvents: activity.events }, run: null, queued: activity.queued, details: withPullRequests(null, pullRequests), seq: 0 };
   }
 
   async listFiles() { return []; }

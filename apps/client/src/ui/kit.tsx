@@ -60,7 +60,22 @@ import sideChat from "../../assets/icons/side-chat.svg";
 import terminalPrompt from "../../assets/icons/terminal-prompt.svg";
 
 
+import cpu from "../../assets/icons/cpu.svg";
+
+import bulb from "../../assets/icons/bulb.svg";
+
+import sliders from "../../assets/icons/sliders.svg";
+
+import arrowRight from "../../assets/icons/arrow-right.svg";
+
+import wifiOff from "../../assets/icons/wifi-off.svg";
+
 const icons = {
+  wifiOff,
+  arrowRight,
+  sliders,
+  bulb,
+  cpu,
   file,
   diff,
   pullRequest,
@@ -135,9 +150,9 @@ export const ink = {
   get danger() { return token("danger"); },
 };
 
-export function Icon(props: { name: IconName; size?: number; color?: string }) {
+export function Icon(props: { name: IconName; size?: number; color?: string; decorative?: boolean }) {
   const size = props.size ?? 16;
-  return <Image src={icons[props.name]} style={{ width: size, height: size, tintColor: props.color ?? token("subtitle") }} />;
+  return <Image accessibilityElementsHidden={props.decorative} importantForAccessibility={props.decorative ? "no" : undefined} src={icons[props.name]} style={{ width: size, height: size, tintColor: props.color ?? token("subtitle") }} />;
 }
 
 /** The launch spinner: a faint ring with a quarter arc turning on it. */

@@ -9,7 +9,7 @@
 // (Desktop-Interactions, 状态与错误). A record the timeline has another row for, or that only carries machine state, is hidden.
 // A code this table does not know keeps the record's own text as a card, as plain text and cut to a bounded length.
 import { FORK_NOTICE_CODES } from "@bosun/protocol";
-import { runtimeById, RUNTIMES } from "./runtime-registry";
+import { RUNTIMES } from "./runtime-registry";
 import type { NoticeItem } from "./types";
 
 export type NoticeForm = "line" | "card" | "hidden";
@@ -39,7 +39,6 @@ const grouped = (n: number) => Math.round(n).toString().replace(/\B(?=(\d{3})+(?
 const restartedBecause = new Map([
   ["resume_failed", "无法恢复原会话，已开启新的原生会话继续"],
   ["session_size", "会话历史过长，已开启新的原生会话继续"],
-  ["model_changed", "切换了模型，已开启新的原生会话继续"],
   ["user_requested", "已按你的要求开启新的原生会话"],
 ]);
 
@@ -59,7 +58,7 @@ const table = new Map<string, Entry>([
   // Stop, restart and recovery of the run.
   ["interrupt_requested", line("已请求停止")],
   ["server_restarted", card("neutral", "守护进程已重启", "进行中的运行已停止。")],
-  ["session_restarted", data => ({
+  ["session_restarted", data => data.reason === "model_changed" ? NONE : ({
     form: "line", tone: "neutral", icon: "stop", body: "",
     title: lookup(restartedBecause, data.reason) ?? "已开启新的原生会话继续此线程",
   })],
@@ -84,9 +83,9 @@ const table = new Map<string, Entry>([
   ["runtime_unavailable", card("danger", "原会话已不可用", "无法接着暂停的会话继续。")],
   // A paused thread ended or switched (§5.7, §10.3): quiet, nothing for the person to do.
   ["limit_ended", data => {
-    const runtime = runtimeById(data.runtime)?.label;
+    if (data.reason === "runtime_switched") return NONE;
     return { form: "line", tone: "neutral", icon: "stop", body: "",
-      title: data.reason === "runtime_switched" ? `已换${runtime ? `到 ${runtime}` : "运行时"}，这一轮不会再续跑` : "这一轮不再续跑" };
+      title: "这一轮不再续跑" };
   }],
   // Subtasks.
   // Carried context, said only from this record (§8.8). Counts are structured fields; the delivered text is not shown here.

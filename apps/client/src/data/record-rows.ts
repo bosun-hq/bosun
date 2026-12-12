@@ -171,7 +171,7 @@ export function toolCallRow(body: RecordBody): WorkLogItem {
   };
 }
 
-const errorTitles: Record<string, string> = {
+export const errorTitles: Record<string, string> = {
   provider_error: "模型服务出错",
   transport_error: "与运行时的连接中断",
   permission_error: "没有权限",

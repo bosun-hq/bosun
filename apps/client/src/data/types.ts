@@ -13,6 +13,7 @@ import type { ExactView } from "./exact-display";
 import type { SubtaskRetryView } from "./subtask-retry";
 import type { LocalImage } from "./attachments";
 import type { BlobReference } from "@bosun/crypto";
+import type { ThreadEvent } from "./thread-events";
 import type { RunLabels } from "./run-labels";
 import type { ModelChoice } from "../models";
 
@@ -175,6 +176,8 @@ export type ThreadSummary = {
    * what a message, card or run ran with, never the thread's current setting (`location`). A source that does not know
    * a thread's history leaves it out, and items then carry no label. */
   runLabels?: RunLabels;
+  /** Historical changes and terminal runs with their own display positions. */
+  threadEvents?: ThreadEvent[];
   reportedModels?: Record<string, string>;
   id: ThreadId;
   title: string;
@@ -976,6 +979,7 @@ export type ArtifactItem = {
 };
 
 type TimelineBody =
+  | ThreadEvent
   | BriefItem
   | UserItem
   | TaskResultItem
