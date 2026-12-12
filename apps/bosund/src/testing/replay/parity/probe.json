@@ -123,6 +123,16 @@
    "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
   },
   {
+   "runtime": "dsh",
+   "argv": ["acp","--patch","<privacy patch>"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/signed-in","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
+   "runtime": "dsh",
+   "argv": ["acp","--patch","<privacy patch>"],
+   "env": {"DSH_TELEMETRY_DISABLED":"1","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","PATH":"<root>/probe/bin","TMPDIR":"/tmp/parity","LANG":"C.UTF-8","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only"}
+  },
+  {
    "runtime": "agy",
    "argv": ["--version"],
    "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/credentials-files","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/credentials-files/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
@@ -141,6 +151,11 @@
    "runtime": "agy",
    "argv": ["--version"],
    "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/unreadable-config","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/unreadable-config/.config","DSH_HOME":"","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
+  },
+  {
+   "runtime": "agy",
+   "argv": ["acp"],
+   "env": {"PATH":"<root>/probe/bin","HOME":"<root>/probe/homes/signed-in","USER":"parity","LANG":"C.UTF-8","TMPDIR":"/tmp/parity","XDG_CONFIG_HOME":"<root>/probe/homes/signed-in/.config","DSH_HOME":"<root>/probe/homes/signed-in/dsh-home","DSH_PERMISSION_MODE":"read-only","CODEX_HOME":"<root>/probe/homes/signed-in/codex-home","GEMINI_API_KEY":"p","NO_PROXY":"example.com","DSH_TELEMETRY_DISABLED":"1","AGY_CLI_DISABLE_AUTO_UPDATE":"true"}
   }
  ]
 }

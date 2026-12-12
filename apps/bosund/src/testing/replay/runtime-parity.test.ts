@@ -2,7 +2,7 @@
 // binary lookup, login probes against fixture homes, version and launch environments, the adapter factory's gates and
 // the daemon's per-runtime gates in thread creation, runtime switch, local route change, settings, subtask targets,
 // task policy and the published inventory. The recordings in `parity/` were made before the registry existed.
-import { afterAll, afterEach, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,7 +171,13 @@ test("parity: inventory probe rows", async () => {
   }
   // The readers run concurrently: their order is not part of the behaviour.
   results.reads = Object.fromEntries(Object.entries(reads).map(([name, seen]) => [name, Object.fromEntries(Object.entries(seen).sort(([a], [b]) => a.localeCompare(b)))]));
-  results.launches = launches();
+  results.launches = launches().map(launch => {
+    if (launch.runtime === "dsh" && launch.argv[0] === "acp") {
+      expect(launch.argv[2]).toMatch(/bosun-dsh-[^/]+\/privacy\.yml$/);
+      launch.argv[2] = "<privacy patch>";
+    }
+    return launch;
+  }).sort((a, b) => IDS.indexOf(a.runtime) - IDS.indexOf(b.runtime) || JSON.stringify(a).localeCompare(JSON.stringify(b)));
   save("probe", results);
 }, 60_000);
 

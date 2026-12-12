@@ -13,12 +13,14 @@ import {
 import { promptError, rejectedBeforeExecution, stopOutcome, unconfirmedDelivery } from "../acp/outcome.ts";
 import { AcpPermissions, oneTimeChoices } from "../acp/permission.ts";
 import { DSH_OUTCOMES } from "./outcome.ts";
+import { catalogOptions, type CatalogSource } from "../managed-acp/catalog.ts";
 import { openPeer } from "./launch.ts";
 import { taskGuidance } from "../task-guidance.ts";
 
 import { TASK_MCP_NAME } from "../../subtasks/tools.ts";
 
 export interface DshAdapterConfig extends AdapterConfig {
+  observeCatalog?: (source: CatalogSource, options: unknown) => void;
   developmentPorts?: boolean;
   binary?: string;
   env?: Record<string, string | undefined>;
@@ -116,7 +118,7 @@ class DshAdapter implements RuntimeAdapter {
       this.peer = await openPeer({
         portGeneration: this.config.developmentPorts ? this.runtimeGen : undefined,
         binary: this.config.binary ?? "dsh", cwd: this.config.cwd,
-        env: this.config.env ?? {},
+        env: { ...process.env, ...this.config.env },
         ...(this.config.artifactEnv && { artifactEnv: this.config.artifactEnv }),
         patches: this.config.patches ?? [],
         signal: launchAbort.signal,
@@ -177,18 +179,26 @@ class DshAdapter implements RuntimeAdapter {
     }));
     const session = resume ?? result.sessionId;
     if (typeof session !== "string" || !session) throw new Error("Missing DSH session ID");
+    this.config.observeCatalog?.(resume ? "resume" : "new", catalogOptions(result));
     const model = (Array.isArray(result.configOptions) ? result.configOptions : [])
-      .map(object).find(option => option.category === "model" && option.type === "select");
-    this.model = typeof model?.currentValue === "string" ? model.currentValue : null;
+      .map(object).find(option => (option.category === "model" || option.id === "model") && option.type === "select");
+    const nativeModel = object(result.models).currentModelId;
+    this.model = typeof model?.currentValue === "string" ? model.currentValue : typeof nativeModel === "string" ? nativeModel : null;
     if (this.config.model) {
-      if (typeof model?.id !== "string") throw new Error("DSH does not advertise a model configuration option");
-      if (model.currentValue !== this.config.model) {
-        await this.peer.request("session/set_config_option", {
+      if (!model && Array.isArray(object(result.models).availableModels)) {
+        if (this.model !== this.config.model) await this.peer.request("session/set_model", { sessionId: session, modelId: this.config.model });
+      } else if (typeof model?.id !== "string") throw new Error("DSH does not advertise a model configuration option");
+      else if (model.currentValue !== this.config.model) {
+        const changed = await this.peer.request("session/set_config_option", {
           sessionId: session, configId: model.id, value: this.config.model,
         }).catch(error => {
           if (resume && error instanceof AcpRpcError && error.sessionFailure) throw new NativeSessionMissing(error.sessionFailure);
           throw error;
         });
+        const options = catalogOptions(object(changed));
+        const confirmed = options.map(object).find(option => option.id === "model");
+        if (confirmed?.currentValue !== this.config.model) throw new Error("DSH did not confirm the selected model");
+        this.config.observeCatalog?.("config", options);
       }
     }
     this.model = this.config.model ?? this.model;
