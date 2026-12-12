@@ -1,6 +1,8 @@
-import { Scroll, Text, token, View, windowSize, type JSX, type ViewRef } from "nsh";
+import { computed, Scroll, Text, token, View, windowSize, type JSX, type ViewRef } from "nsh";
 import { Select, Switch } from "nsh/base";
-import { segmentRail, segmentThumb, segmentLabel, segmentShadow } from "../segments";
+import { switchPosition } from "../kit";
+import { popupMotion } from "../motion";
+import { segmentGlide, segmentRail, segmentLabel } from "../segments";
 import { SettingsIcon } from "./icons";
 
 export function SettingRow(props: { label: string; detail?: string; /** A description with inline code, drawn in place of `detail`. */ note?: JSX.Element; children: JSX.Element; last?: boolean; dense?: boolean }) {
@@ -27,10 +29,12 @@ export function Section(props: { title: string; children: JSX.Element; action?: 
 }
 
 export function Toggle(props: { id: string; label: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
+  const translate = switchPosition(() => props.value, 16);
   return <Switch testID={props.id} accessibilityLabel={props.label} checked={props.value}
     disabled={props.disabled} onChange={({ checked }) => props.onChange(checked)}
     trackClass="h-[22px] w-[38px] justify-center rounded-full bg-fill-strong checked:bg-primary disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring"
-    thumbClass="ml-0.5 h-[18px] w-[18px] rounded-full bg-surface shadow-xs checked:translate-x-4" />;
+    thumbClass="ml-0.5 h-[18px] w-[18px] origin-left rounded-full bg-surface shadow-xs checked:origin-right active:scale-x-[1.1111]"
+    thumbStyle={{ translate }} />;
 }
 
 export function Choice<T extends string>(props: {
@@ -41,10 +45,12 @@ export function Choice<T extends string>(props: {
   /** The menu opened: what it shows now is what a pick answers. */
   onOpen?: () => void;
 }) {
+  const popup = computed(() => popupMotion("bottom", "end"));
   return <Select value={props.value} accessibilityLabel={props.label} disabled={props.disabled}
     items={props.options.map(({ value, label, disabled }) => ({ value, title: label, disabled }))}
     onOpenChange={({ open }) => { if (open) props.onOpen?.(); }}
     placement="bottom" align="end" cover={false}
+    popupStyle={popup().style} popupStartingStyle={popup().start} popupEndingStyle={popup().end}
     popupClass="min-w-[150px] max-w-[300px] rounded-xl border border-hairline bg-popover p-1 shadow-md"
     itemClass="h-8 justify-center rounded-lg px-2.5 focus:bg-fill"
     onChange={({ value }) => {
@@ -69,6 +75,7 @@ export function Segments<T extends string>(props: {
   onChange: (value: T) => void;
 }) {
   const refs = new Map<T, ViewRef>();
+  const glide = segmentGlide();
   const move = (key: string) => {
     if (props.disabled) return;
     const choices = props.options.filter(option => !option.disabled);
@@ -81,18 +88,22 @@ export function Segments<T extends string>(props: {
     props.onChange(next.value);
     queueMicrotask(() => refs.get(next.value)?.focus());
   };
-  const choices = () => <Each of={props.options} key={item => item.value}>{option => {
-    const on = () => option().value === props.value;
-    const disabled = () => !!props.disabled || !!option().disabled;
-    return <View role={props.tabs ? "tab" : "radio"} testID={`${props.id}:${option().value}`} accessibilityLabel={`${props.label}：${option().label}`}
-      ref={ref => { if (ref) refs.set(option().value, ref); else refs.delete(option().value); }}
-      focusable={on()} captureKeys={["left", "right", "home", "end"]} onKeyDown={event => move(event.key)}
-      accessibilityState={props.tabs ? {selected: on()} : {checked: on(), selected: on()}} disabled={disabled()}
-      onPress={() => { if (!disabled() && !on()) props.onChange(option().value); }}
-      style={segmentShadow(on())} class={`h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring ${segmentThumb(on())}`}>
-      <Text class={`text-[12.5px] ${segmentLabel(on())}`} classList={{ "opacity-40": !!option().disabled }}>{option().label}</Text>
-    </View>;
-  }}</Each>;
+  const choices = () => <>
+    <View testID={`${props.id}:${props.value}:thumb`} class={glide.thumbClass} style={glide.style()} />
+    <Each of={props.options} key={item => item.value}>{option => {
+      const on = () => option().value === props.value;
+      const binding = glide.item(on);
+      const disabled = () => !!props.disabled || !!option().disabled;
+      return <View {...binding} role={props.tabs ? "tab" : "radio"} testID={`${props.id}:${option().value}`} accessibilityLabel={`${props.label}：${option().label}`}
+        ref={ref => { if (ref) refs.set(option().value, ref); else refs.delete(option().value); }}
+        focusable={on()} captureKeys={["left", "right", "home", "end"]} onKeyDown={event => move(event.key)}
+        accessibilityState={props.tabs ? {selected: on()} : {checked: on(), selected: on()}} disabled={disabled()}
+        onPress={() => { if (!disabled() && !on()) props.onChange(option().value); }}
+        class="h-7 shrink-0 items-center justify-center rounded-[6px] px-2.5 focus-visible:ring-2 focus-visible:ring-ring">
+        <Text class={`text-[12.5px] ${segmentLabel(on())}`} classList={{ "opacity-40": !!option().disabled }}>{option().label}</Text>
+      </View>;
+    }}</Each>
+  </>;
   return <If when={props.tabs} else={
     <Scroll horizontal scrollbar={false} role="radiogroup" testID={props.id} accessibilityLabel={props.label}
       class="h-8 max-w-full shrink-0 self-start" contentClass={segmentRail} classList={{ "opacity-50": !!props.disabled }}>

@@ -1,6 +1,6 @@
 import { generateRecoveryPassphrase } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
-import { cleanup, Image, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
+import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
 import { Checkbox, Dialog, Popover } from "nsh/base";
 import type { ConnectionState } from "../../data/types";
 import type { RecoveryBackupPort, RecoveryBackupState, SignOutOptions } from "../../enrollment/account";
@@ -12,8 +12,9 @@ import { recoveryTestDirty, relayDirty, renameDirty } from "../../enrollment/dir
 import { LocalAccountDetachError } from "../../enrollment/local-mode";
 import { guardedDialog } from "../closePolicy";
 import { Actions, SecretField } from "../enrollment/parts";
-import { Button, Dot, Icon, ink } from "../kit";
+import { Button, buttonPress, Dot, Icon, ink } from "../kit";
 import { measured } from "../measure";
+import { animateTo, EASE, MOTION } from "../motion";
 import circleCheck from "./assets/circle-check.svg";
 import github from "./assets/github.svg";
 import key from "./assets/key.svg";
@@ -54,27 +55,60 @@ export function Modal(props: {
   dirty?: () => boolean;
   discardTitle?: string;
 }) {
-  const guard = closeGuard({ dirty: props.dirty, busy: () => props.dismissable === false, close: props.close });
+  const sheet = () => !platform.desktop || windowSize().width < 560;
+  const backdrop = createAnimatedValue(reduceMotion() ? 1 : 0);
+  const panel = createAnimatedValue(reduceMotion() ? 1 : 0);
+  const scale = panel.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] });
+  const lift = panel.interpolate({ inputRange: [0, 1], outputRange: [6, 0] });
+  const slide = panel.interpolate({ inputRange: [0, 1], outputRange: [36, 0] });
+  // Preserve the current face through exit: discard() resets the guard as it closes.
+  const leaving = signal<"body" | "confirm" | undefined>(undefined);
+  function close() {
+    if (leaving()) return;
+    if (reduceMotion()) return props.close();
+    leaving.set(guard.confirming() ? "confirm" : "body");
+  }
+  const guard = closeGuard({ dirty: props.dirty, busy: () => props.dismissable === false || !!leaving(), close });
+  effect(() => {
+    const exit = !!leaving();
+    const easing = exit ? EASE.in : EASE.out;
+    const duration = exit ? 130 : sheet() ? MOTION.structural : MOTION.standard;
+    let active = true;
+    void animateTo(backdrop, exit ? 0 : 1, exit ? 130 : 180, easing);
+    void animateTo(panel, exit ? 0 : 1, duration, easing).then(({ finished }) => {
+      if (active && exit && finished) props.close();
+    });
+    return () => { active = false; };
+  });
   const request = () => guard.request("button");
   // Read once: a child that is an element is made on each read of `props.children`.
   const body = () => { const children = props.children; return typeof children === "function" ? children(request) : children; };
-  const dialogW = () => Math.min(props.width ?? 420, Math.max(280, windowSize().width - 32));
-  const maxH = () => Math.max(200, windowSize().height - 48);
-  const estH = () => Math.min(props.height ?? 240, maxH());
-  const contentHeight = () => props.constrainHeight ? estH() : maxH();
-  return <Dialog open testID={props.id} animation="fade" accessibilityLabel={props.title}
-    {...guardedDialog}
-    backdropClass="bg-overlay"
-    style={{ width: dialogW(), maxHeight: contentHeight(), marginLeft: Math.max(16, (windowSize().width - dialogW()) / 2), marginTop: Math.max(24, (windowSize().height - estH()) / 2) }}
-    class="rounded-2xl bg-surface px-6 py-5 shadow-lg">
-    <View ref={measured(`desk:modal:${props.id}`)} class="min-h-0 shrink gap-3.5" style={{ maxHeight: Math.max(160, contentHeight() - 40) }}>
-    <If when={guard.confirming()} else={<>
-      <Text class="shrink-0 text-lg font-medium leading-[26px] text-title">{props.title}</Text>
-      <Scroll ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">
-        {body()}
-      </Scroll>
-      {props.footer}
-    </>}><DiscardConfirm guard={guard} title={props.discardTitle} /></If>
+  const maxH = () => windowSize().height - (sheet() ? safeArea().top + 16 : 48);
+  const contentHeight = () => props.constrainHeight ? Math.min(props.height ?? 240, maxH()) : maxH();
+  return <Dialog open testID={props.id} animation="none" accessibilityLabel={props.title}
+    {...guardedDialog} closeOnSwipe={false}
+    backdropClass="bg-overlay" backdropStyle={{ opacity: backdrop }}
+    class={`items-center ${sheet() ? "justify-end" : "justify-center"}`}
+    style={{ width: windowSize().width, height: windowSize().height }}>
+    <View ref={measured(`desk:modal:${props.id}`)} testID={`${props.id}:panel`}
+      disabled={!!leaving()} accessibilityElementsHidden={!!leaving()} captureKeys={leaving() ? "all" : "none"}
+      class={`min-h-0 shrink gap-3.5 bg-surface shadow-lg ${sheet() ? "rounded-t-[20px] px-5 pt-3.5" : "rounded-2xl px-6 pt-5"}`}
+      style={{
+        width: sheet() ? windowSize().width : Math.min(props.width ?? 420, windowSize().width - 32),
+        maxHeight: contentHeight(), paddingBottom: sheet() ? Math.max(20, safeArea().bottom) : 20,
+        pointerEvents: leaving() ? "none" : "auto", opacity: panel,
+        transform: sheet() ? [{ translateY: slide }] : [{ translateY: lift }, { scale }],
+      }}>
+      <If when={sheet()}>
+        <View testID={`${props.id}:grabber`} class="h-1 w-9 shrink-0 self-center rounded-full bg-fill-strong" />
+      </If>
+      <If when={leaving() ? leaving() === "confirm" : guard.confirming()} else={<>
+        <Text class="shrink-0 text-lg font-medium leading-[26px] text-title">{props.title}</Text>
+        <Scroll ref={measured(`desk:modal-scroll:${props.id}`)} class="min-h-0 shrink" contentClass="gap-3.5">
+          {body()}
+        </Scroll>
+        {props.footer}
+      </>}><DiscardConfirm guard={guard} title={props.discardTitle} /></If>
     </View>
   </Dialog>;
 }
@@ -91,7 +125,9 @@ export function Bullets(props: { lines: (string | undefined)[] }) {
 
 /** `.btn-danger`: the destructive confirmation pill. */
 export function DangerButton(props: { id: string; label: string; text?: string; busy?: boolean; disabled?: boolean; onPress: () => void }) {
+  const feedback = buttonPress();
   return <View ref={measured(`desk:danger:${props.id}`)} testID={props.id} role="button" accessibilityLabel={props.label} disabled={props.disabled} onPress={props.onPress}
+    onPressDown={feedback.onPressDown} onPressUp={feedback.onPressUp} style={{ scale: feedback.scale }}
     class="h-8 min-w-0 max-w-full shrink items-center justify-center rounded-full bg-danger-bg px-3.5" classList={{ "opacity-40": !!props.busy }}>
     <Text class="min-w-0 max-w-full truncate text-sm font-medium text-danger">{props.text ?? props.label}</Text>
   </View>;
@@ -273,7 +309,7 @@ function PassphraseVaultDialog(props: { backup: RecoveryBackupPort; close: () =>
     <Actions>
       <View class="flex-1" />
       <Button testID="settings-passphrase-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
-      <Button testID="settings-passphrase-save" label={busy() ? "正在加密并保存…" : "保存"} variant="primary"
+      <Button testID="settings-passphrase-save" label={busy() ? "正在加密并保存…" : "保存"} variant="primary" busy={busy()}
         disabled={busy() || !passphrase().trim() || !confirm().trim()} onPress={() => void submit()} />
     </Actions>
   </>}</Modal>;
@@ -355,7 +391,7 @@ function RecoveryTestDialog(props: { test: (code: string) => Promise<boolean>; c
       <View class="flex-1" />
       <If when={state() !== "ok"} else={<Button testID="settings-recovery-close" label="完成" variant="primary" onPress={props.close} />}>
         <Button testID="settings-recovery-cancel" label="取消" variant="tertiary" onPress={request} />
-        <Button testID="settings-recovery-submit" label={state() === "busy" ? "正在检查…" : "测试"} variant="primary"
+        <Button testID="settings-recovery-submit" label={state() === "busy" ? "正在检查…" : "测试"} variant="primary" busy={state() === "busy"}
           disabled={state() === "busy" || !value().trim()} onPress={() => void submit()} />
       </If>
     </Actions>

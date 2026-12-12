@@ -285,7 +285,7 @@ test("a new recovery code holds the window: ⌘, Escape and the scrim do nothing
   await app.keyboard.press("escape");
   expect(app.shows("id:login-recovery-dialog")).toBe(true);
   // A press where the settings close button is lands on the scrim, which does nothing; the dialog has no 取消 once the code exists.
-  await app.press("id:chat-settings-close");
+  await expect(app.press("id:chat-settings-close")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
   expect(app.shows("id:login-recovery-dialog")).toBe(true);
   expect(app.shows("id:login-recovery-cancel")).toBe(false);
   expect(app.shows("id:chat-settings")).toBe(true);
@@ -586,7 +586,10 @@ test("a prepared recovery code that is not activated is forgotten when its dialo
   await app.waitFor("id:discard-confirm");
   await app.press("id:discard-discard");
   await app.waitFor("id:login-recovery-dialog", { state: "gone" });
+  // The service probe polls every 100ms, independently of the dialog's exit.
+  await app.waitUntil(() => state(app).includes("discard"), { timeout: 500 });
   expect(state(app)).toContain("discard");
+  expect(state(app)).toContain("groups:wiped");
 });
 
 // ---- a refused origin, and a rotation that was journalled and did not finish ----

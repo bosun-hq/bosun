@@ -15,9 +15,11 @@ const tool = (server: string, name: string, setting: string, extra: Record<strin
   JSON.stringify({ op: "mcp_tool_setting", machine, server, tool: name, setting, ...extra });
 const revokeCall = (rule: string, machine = "mac-mini") => JSON.stringify({ op: "mcp_rule_revoke", machine, rule });
 const seg = (server: string, name: string, value: string) => `id:mcp-set:${server}:${name}:${value}`;
-/** The raised segment is the one with a background of its own. */
+/** One shared, raised thumb now carries the selected background. */
 const raised = (app: App, id: string) => {
-  const color = app.viewStyle(`id:${id}`)?.backgroundColor;
+  const thumb = app.viewStyle(`id:${id}:thumb`);
+  if (!thumb || thumb.opacity !== 1) return false;
+  const color = thumb.backgroundColor;
   return color !== undefined && !/^#?0{6,8}$|transparent/.test(String(color));
 };
 const chosen = (app: App, server: string, name: string) =>

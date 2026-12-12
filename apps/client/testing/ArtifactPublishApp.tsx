@@ -5,7 +5,7 @@
 //   ?publisher=unset  a port without a configured key (targets() is empty)
 //   ?fail=<code>      the first publish fails with this code, later ones succeed
 //   ?mode=settings    设置 › 发布网站 instead of the Artifact panel
-import { host, mount, signal, Text, View, type WebViewProps } from "nsh";
+import { cleanup, host, mount, signal, Text, View, type WebViewProps } from "nsh";
 import {
   PublishFailure, publishFailureMessages, type ArtifactPublishPort, type PublishFailureCode, type PublishProgress, type PublishResult,
 } from "../src/data/artifact-publish";
@@ -95,6 +95,14 @@ mount(() => {
     return store.split.layout().open && tab?.kind === "artifact" ? tab : null;
   };
 
+  // Publisher events can arrive while a modal owns the entire window.
+  const progress = () => report?.({ phase: "uploading", uploaded: 3, total: 25 });
+  const complete = () => finish?.({ ok: true, url: "https://synthetic-site.here.now/" });
+  const changeManifest = () => manifest.update(n => n + 1);
+  cleanup(host.on("progress", progress));
+  cleanup(host.on("finish", complete));
+  cleanup(host.on("change-manifest", changeManifest));
+
   const Stats = () => (
     <Text testID="publish-stats">
       {`targets=${stats().targets} previews=${stats().previews} publishes=${stats().publishes} saves=${stats().saves} deletes=${stats().deletes} digest=${stats().digest}${cleared() ? " cleared=true" : ""}`}
@@ -115,9 +123,9 @@ mount(() => {
       <Stats />
       <Text testID="requested-settings">{`settings=${store.requestedSettingsSection() ?? ""}`}</Text>
       <View class="flex-row gap-2">
-        <View role="button" testID="probe-progress" onPress={() => report?.({ phase: "uploading", uploaded: 3, total: 25 })}><Text>Progress</Text></View>
-        <View role="button" testID="probe-finish" onPress={() => finish?.({ ok: true, url: "https://synthetic-site.here.now/" })}><Text>Finish</Text></View>
-        <View role="button" testID="probe-change-manifest" onPress={() => manifest.update(n => n + 1)}><Text>Change manifest</Text></View>
+        <View role="button" testID="probe-progress" onPress={progress}><Text>Progress</Text></View>
+        <View role="button" testID="probe-finish" onPress={complete}><Text>Finish</Text></View>
+        <View role="button" testID="probe-change-manifest" onPress={changeManifest}><Text>Change manifest</Text></View>
         <View role="button" testID="probe-close-panel" onPress={() => store.split.close()}><Text>Close panel</Text></View>
       </View>
       <View class="min-h-0 flex-1 flex-row gap-3">

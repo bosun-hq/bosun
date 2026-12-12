@@ -1,7 +1,8 @@
 // The design's shared vocabulary (Desktop-Thread / Desktop-Subtask-States boards, canvas v25):
 // `.btn`, `.icon-btn`, `.badge`, `.task`, `.task-foot` and `.chip`, in theme.json's tokens.
-import { effect, Image, type JSX, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
+import { createAnimatedValue, effect, Image, type JSX, reduceMotion, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
 import { asGroup } from "./a11y";
+import { animateTo, followValue, MOTION } from "./motion";
 import { runtimeByLabel, seriesOf, tileClasses, tileGlyph } from "../data/runtime-registry";
 import type { PressProps } from "./decisionGuard";
 import arrowUp from "../../assets/icons/arrow-up.svg";
@@ -161,7 +162,7 @@ export function Spinner(props: { size?: number; color?: string; trackColor?: str
   return (
     <View style={{ width: size, height: size }}>
       <Icon name="spinnerTrack" size={size} color={props.trackColor ?? token("border")} />
-      <View class="absolute left-0 top-0 animate-spin" style={{ width: size, height: size }}>
+      <View class="absolute left-0 top-0" classList={{ "animate-spin": !reduceMotion() }} style={{ width: size, height: size }}>
         <Icon name="spinnerArc" size={size} color={props.color ?? token("title")} />
       </View>
     </View>
@@ -239,6 +240,21 @@ const btnText: Record<ButtonVariant, string> = {
   danger: "text-primary-foreground",
 };
 
+/** Press feedback stays separate from the decision guards' raw touch events. */
+export function buttonPress() {
+  const scale = createAnimatedValue(1);
+  return {
+    scale,
+    onPressDown: () => { void animateTo(scale, 0.98, MOTION.instant); },
+    onPressUp: () => { void animateTo(scale, 1, MOTION.instant); },
+  };
+}
+
+/** Move only the thumb. Its native active state stretches it toward the other end. */
+export function switchPosition(checked: () => boolean, travel: number) {
+  return followValue(() => checked() ? travel : 0, MOTION.standard);
+}
+
 /** `.btn`: a 32pt pill, 14pt medium text, with a keyboard focus ring. */
 export function Button(props: {
   label: string;
@@ -250,6 +266,7 @@ export function Button(props: {
   trailing?: IconName;
   testID?: string;
   disabled?: boolean;
+  busy?: boolean;
   /** `.wide`: stretches to the container (a dialog's main action). */
   wide?: boolean;
   /** A quiet key hint after the label ("⏎"), shown only while there is one. */
@@ -263,29 +280,42 @@ export function Button(props: {
   onBlur?: () => void;
 }) {
   const v = () => props.variant ?? "secondary";
+  const feedback = buttonPress();
+  const blocked = () => !!props.disabled || !!props.busy;
+  let idleWidth: number | undefined;
   return (
     <View
       ref={props.viewRef}
-      onLayout={props.onLayout}
+      onLayout={props.busy === undefined ? props.onLayout : ({ bounds }) => {
+        if (!props.busy && bounds.size.width) idleWidth = bounds.size.width;
+        props.onLayout?.();
+      }}
       role="button"
       testID={props.testID}
       accessibilityLabel={props.label}
-      disabled={props.disabled}
-      accessibilityState={{ disabled: !!props.disabled }}
+      disabled={blocked()}
+      accessibilityState={{ disabled: blocked(), busy: !!props.busy }}
       onFocus={props.onFocus}
       onBlur={props.onBlur}
-      onPress={(e) => { if (props.press) props.press.onPress(e); else props.onPress?.(); }}
+      onPressDown={feedback.onPressDown}
+      onPressUp={feedback.onPressUp}
+      onPress={(e) => { if (blocked()) return; if (props.press) props.press.onPress(e); else props.onPress?.(); }}
       onTouchStart={() => props.press?.onTouchStart()}
       onTouchEnd={() => props.press?.onTouchEnd()}
       onTouchCancel={() => props.press?.onTouchCancel()}
       class={`flex-row items-center justify-center gap-1.5 rounded-full ${props.compact ? "h-7 px-3" : "h-8 px-3.5"} ${props.wide ? "self-stretch" : ""} ${btnClass[v()]}`}
-      classList={{ "opacity-[.45]": !!props.disabled || !!props.press?.dim() }}
+      classList={{ "opacity-[.45]": (!!props.disabled && !props.busy) || !!props.press?.dim() }}
+      style={{ width: props.busy && !props.wide ? idleWidth : undefined, scale: feedback.scale }}
       focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
     >
-      {props.leading}
-      <Text class={`text-sm font-medium ${btnText[v()]}`}>{props.label}</Text>
-      <If when={props.hint}>{(hint) => <Text testID={props.testID && `${props.testID}:hint`} class={`font-mono text-[11px] opacity-60 ${btnText[v()]}`}>{hint()}</Text>}</If>
-      <If when={props.trailing}>{(t) => <Icon name={t()} size={14} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "subtitle")} />}</If>
+      <If when={props.busy} else={<>
+        {props.leading}
+        <Text class={`text-sm font-medium ${btnText[v()]}`}>{props.label}</Text>
+        <If when={props.hint}>{(hint) => <Text testID={props.testID && `${props.testID}:hint`} class={`font-mono text-[11px] opacity-60 ${btnText[v()]}`}>{hint()}</Text>}</If>
+        <If when={props.trailing}>{(t) => <Icon name={t()} size={14} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "subtitle")} />}</If>
+      </>}>
+        <Spinner size={16} color={token(v() === "primary" || v() === "danger" ? "primary-foreground" : "title")} />
+      </If>
     </View>
   );
 }
@@ -302,6 +332,7 @@ export function IconButton(props: {
   toggle?: boolean;
   pressed?: boolean;
   disabled?: boolean;
+  busy?: boolean;
   size?: number;
   /** Expand touch/pointer hit target without changing visual size. */
   hitSlop?: { top?: number; bottom?: number; left?: number; right?: number };
@@ -309,16 +340,20 @@ export function IconButton(props: {
   quiet?: boolean;
 }) {
   const tone = () => props.tone ?? "plain";
+  const feedback = buttonPress();
+  const blocked = () => !!props.disabled || !!props.busy;
   return (
     <View
       role="button"
       testID={props.testID}
       accessibilityLabel={props.label}
-      accessibilityState={props.toggle ? { selected: !!props.pressed } : undefined}
-      disabled={props.disabled}
+      accessibilityState={{ selected: props.toggle ? !!props.pressed : undefined, busy: !!props.busy, disabled: blocked() }}
+      disabled={blocked()}
       desktop={{ windowDrag: false }}
       hitSlop={props.hitSlop}
-      onPress={() => { if (!props.disabled) props.onPress?.(); }}
+      onPressDown={feedback.onPressDown}
+      onPressUp={feedback.onPressUp}
+      onPress={() => { if (!blocked()) props.onPress?.(); }}
       class={`items-center justify-center ${props.toggle ? "h-7 w-7 rounded-lg" : "h-8 w-8 rounded-full"}`}
       classList={{
         "bg-fill": tone() === "fill" || !!props.pressed,
@@ -327,10 +362,14 @@ export function IconButton(props: {
         "hover:bg-fill-medium active:bg-fill-strong": tone() === "fill" || !!props.pressed,
       }}
       focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
-      style={props.size ? { width: props.size, height: props.size } : undefined}
+      style={{ ...(props.size ? { width: props.size, height: props.size } : {}), scale: feedback.scale }}
     >
-      <Icon name={props.icon} size={props.quiet ? 14 : props.toggle ? 15 : 16}
-        color={token(tone() === "primary" ? "primary-foreground" : props.quiet ? "description" : "subtitle")} />
+      <If when={props.busy} else={
+        <Icon name={props.icon} size={props.quiet ? 14 : props.toggle ? 15 : 16}
+          color={token(tone() === "primary" ? "primary-foreground" : props.quiet ? "description" : "subtitle")} />
+      }>
+        <Spinner size={16} color={token(tone() === "primary" ? "primary-foreground" : "subtitle")} />
+      </If>
     </View>
   );
 }

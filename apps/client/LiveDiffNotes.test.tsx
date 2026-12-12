@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
-async function start() {
-  const app = await open("./testing/LiveDiffNotesApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, colorScheme: "light" });
+async function start(holdSend = false) {
+  const app = await open("./testing/LiveDiffNotesApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {}, colorScheme: "light", host: { params: { holdSend } } });
   await app.waitFor("id:file-row:itm_diff:0");
   // The row opens the diff in place; 在差异面板中查看 opens the review beside the thread.
   await app.press("id:file-open:itm_diff:0");
@@ -51,11 +51,12 @@ test("live diff review sends both exact notes from the current thread", async ()
 });
 
 test("switching threads while sending invalidates the diff review context", async () => {
-  const app = await start();
+  // Hold the reply until the switch, independent of time spent on press feedback.
+  const app = await start(true);
   await app.press("id:diff-line:new:14");
   await app.press("id:diff-send");
   await app.press("id:thread:t-web");
-  await app.wait(110);
+  await app.host.send("release-send");
   await app.waitFor("text:Stale");
   expect(app.shows("id:diff-review")).toBe(false);
 });

@@ -122,6 +122,19 @@ const files = (dir: string): string[] => readdirSync(dir).flatMap(name => {
 const noop = () => undefined;
 const special: Record<string, unknown> = {
   signal, effect, untracked,
+  // Snapshots describe a settled frame. Native timing and intermediate frames
+  // are exercised by the client tests in NSH.
+  Easing: { bezier: (...points: number[]) => points },
+  reduceMotion: () => true,
+  createAnimatedValue: (initial: number) => {
+    const value = signal(initial);
+    return Object.assign(value, {
+      toJSON: () => value(),
+      interpolate: ({ inputRange: [x, y], outputRange: [a, b] }: {
+        inputRange: [number, number]; outputRange: [number, number];
+      }) => a + (b - a) * (Number(value()) - x) / (y - x),
+    });
+  },
   computed: (fn: (previous?: unknown) => unknown) => () => fn(),
   batch: (fn: () => unknown) => fn(),
   cleanup: noop,

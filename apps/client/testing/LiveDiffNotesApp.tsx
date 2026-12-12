@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { FakeProjectSource } from "./fixtures/projects";
 import { sourceHash, type DiffTokens, type RecordBody } from "@bosun/protocol";
 import { AppShell } from "../src/AppShell";
@@ -41,7 +41,10 @@ const commandActions: CommandActions = {
     return [{ ...reviewableChange(file, 0)!, item: file.item }];
   },
   async sendDiffNotes(reply, isCurrent) {
-    await new Promise<void>(resolve => setTimeout(resolve, 100));
+    await new Promise<void>(resolve => {
+      if (host.params.holdSend) host.on("release-send", () => resolve());
+      else setTimeout(resolve, 100);
+    });
     const thread = reply.recipient?.thread ?? reply.source.parent?.thread ?? reply.source.thread;
     result.set(isCurrent() ? `${thread}\n${diffReplyText(file, reply.source, reply.notes)}` : "Stale");
   },

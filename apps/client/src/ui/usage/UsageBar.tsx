@@ -2,8 +2,8 @@
 // breadcrumb 用量 / 所有机器 / 所有运行时 on the left; on the right the range (费用 and token only),
 // the view switch, refresh and close. When the bar's width (the window less the open sidebar) cannot
 // hold both, the range and the view switch move to a row of their own under the bar, in the page.
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
-import { effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
+import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
+import { context, effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
 import { usageAccounts } from "../../data/usage-history";
@@ -28,17 +28,22 @@ export const usageMainWidth = (store: Store) =>
 /** The switches leave the top bar when its filters and its actions would not fit side by side. */
 export const usageStacked = (store: Store) => toolbarLayout(usageMainWidth(store), store.sidebarOpen()) === "stacked";
 
+const Rail = context<ReturnType<typeof segmentGlide> | undefined>(undefined);
+
 /** One segment of a segmented control (the shell is `fill-weak`, the selected item a raised thumb). */
 export function Seg(props: { label: string; on: boolean; onPress: () => void; testID: string }) {
+  const glide = Rail();
+  const binding = glide?.item(() => props.on) ?? {};
   return (
     <View
+      {...binding}
       role="radio"
       testID={props.testID}
       accessibilityLabel={props.label}
       accessibilityState={{ checked: props.on, selected: props.on }}
       onPress={props.onPress}
-      class={`h-7 shrink-0 justify-center px-2.5 ${segmentThumb(props.on)}`}
-      style={segmentShadow(props.on)}
+      class={`h-7 shrink-0 justify-center px-2.5 ${segmentThumb(!glide && props.on)}`}
+      style={segmentShadow(!glide && props.on)}
     >
       <Text class={`text-[13px] tabular-nums ${segmentLabel(props.on)}`}>{props.label}</Text>
     </View>
@@ -46,7 +51,11 @@ export function Seg(props: { label: string; on: boolean; onPress: () => void; te
 }
 
 export function SegGroup(props: { label: string; children: JSX.Element }) {
-  return <View role="radiogroup" accessibilityLabel={props.label} class={`h-8 shrink-0 ${segmentRail}`}>{props.children}</View>;
+  const glide = segmentGlide();
+  return <View role="radiogroup" accessibilityLabel={props.label} class={`h-8 shrink-0 ${segmentRail}`}>
+    <View class={glide.thumbClass} style={glide.style()} />
+    <Rail.Provider value={glide}>{props.children}</Rail.Provider>
+  </View>;
 }
 
 function FilterMenu(props: {

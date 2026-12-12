@@ -19144,6 +19144,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -19443,6 +19444,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -19576,6 +19578,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -19711,6 +19714,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -19870,6 +19874,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -20003,6 +20008,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -20162,6 +20168,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -20297,6 +20304,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }
@@ -20430,6 +20438,7 @@ exports[`runtimeDetails 1`] = `
                 {
                   "tag": "View",
                   "class": "flex-row items-center justify-center gap-1.5 rounded-full h-7 px-3  hover:bg-fill-weak active:bg-fill",
+                  "style": {"scale":1},
                   "accessibilityLabel": "查看厂商说明",
                   "children": [{"tag":"Text","class":"text-sm font-medium text-subtitle","children":["查看厂商说明"]}]
                 }

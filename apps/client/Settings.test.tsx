@@ -289,6 +289,7 @@ test("更改 asks for the new server, confirms the sign-out and passes the addre
   expect(app.shows("id:settings-relay-confirm >> text:更改并退出登录")).toBe(true);
   // Cancel changes nothing.
   await app.press("id:settings-relay-cancel");
+  await app.waitFor("id:settings-relay-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:settings-relay-dialog")).toBe(false);
   expect(app.shows("id:settings-relay-changed")).toBe(false);
   await app.press("id:settings-relay-change");
@@ -307,6 +308,7 @@ test("更改 reports a refused or failed change in its own words and keeps the d
   await app.waitFor("text:/这个地址无法使用/");
   await app.press("id:settings-relay-cancel");
   await app.press("id:discard-discard");
+  await app.waitFor("id:settings-relay-dialog", { state: "gone", timeout: 250 });
   await app.press("id:settings-relay-change");
   await app.type("id:settings-relay-input", "boom");
   await app.press("id:settings-relay-confirm");
