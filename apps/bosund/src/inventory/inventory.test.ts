@@ -88,6 +88,13 @@ test("nothing installed: every runtime is runtime_unavailable", async () => {
     ["codex", false, "runtime_unavailable"],
     ["dsh", false, "runtime_unavailable"],
     ["agy", false, "runtime_unavailable"],
+    ["cursor", false, "runtime_unavailable"],
+    ["opencode", false, "runtime_unavailable"],
+    ["grok", false, "runtime_unavailable"],
+    ["kiro", false, "runtime_unavailable"],
+    ["pi", false, "runtime_unavailable"],
+    ["muse", false, "runtime_unavailable"],
+    ["fx", false, "runtime_unavailable"],
   ]);
 });
 
