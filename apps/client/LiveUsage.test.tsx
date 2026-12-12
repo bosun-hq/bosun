@@ -198,6 +198,15 @@ for (const platform of ["macos", "ios"] as const) {
     return app;
   };
 
+  if (!phone) test("a runtime detail left open across the hour rechecks the last day before navigating", async () => {
+    const app = await detail("rollover");
+    await app.waitFor("label:查看用量");
+    await app.press("id:fixture-next-hour");
+    await app.press("label:查看用量");
+    await app.waitFor("id:usage-runtime >> text:Codex");
+    await app.waitFor("id:tile-total >> text:US$5.50");
+  });
+
   test(`${platform}: a key-only runtime without history cannot link to other providers' limits`, async () => {
     const app = await detail("accounts");
     expect(app.shows("label:查看用量")).toBe(false);

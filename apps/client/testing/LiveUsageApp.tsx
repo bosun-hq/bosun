@@ -1,4 +1,4 @@
-import { shiftUsageDay, USAGE_DAYS, type UsageSummary } from "@bosun/identity";
+import { shiftUsageDay, USAGE_DAYS, USAGE_HOUR_MS, type UsageSummary } from "@bosun/identity";
 import { host, mount, platform, View } from "nsh";
 import { AppShell } from "../src/AppShell";
 import { MobileShell } from "../src/ui/mobile/MobileShell";
@@ -44,6 +44,9 @@ class UsageFixtureSource extends FakeDataSource {
     const now = Date.now();
     if (host.params.apiKey) {
       const { accounts, history } = historyFixture();
+      const hourThrough = Math.floor(now / USAGE_HOUR_MS) * USAGE_HOUR_MS;
+      const hourFrom = hourThrough - 23 * USAGE_HOUR_MS;
+      const rolling = host.params.apiKey === "rollover";
       return [{
         id: "mini", name: "Fixture Mini", online: true, lastSeen: "",
         runtimes: [
@@ -52,7 +55,14 @@ class UsageFixtureSource extends FakeDataSource {
             { window: "five_hour", remaining: 0.96, resetAt: null, observedAt: now, limited: false },
           ] },
         ],
-        usage: { v: 1, accounts, ...(host.params.apiKey === "history" && history && { history }) },
+        usage: {
+          v: 1, accounts,
+          ...((host.params.apiKey === "history" || rolling) && history && { history }),
+          ...(rolling && history && { extended: {
+            from: history.from, days: history.days, hourFrom, hourThrough,
+            hours: history.days.map(({ day: _, ...bucket }) => ({ ...bucket, hour: hourFrom })),
+          } }),
+        },
       }];
     }
     if (host.params.warnings) return [{
@@ -108,10 +118,14 @@ mount(() => {
   if (platform.os === "ios") {
     store.sidebarOpen.set(false);
   }
+  if (host.params.apiKey === "rollover") store.limits.usageRange.set("24h");
   void store.load();
   if (platform.os === "ios" && host.params.apiKey) return <MobileShell store={store} />;
   return (
     <View class="flex-1">
+      <If when={host.params.apiKey === "rollover"}>
+        <Seg testID="fixture-next-hour" label="Next hour" on={false} onPress={() => source.limits.advance(USAGE_HOUR_MS)} />
+      </If>
       <Seg testID="fixture-disconnect" label="Disconnect" on={false} onPress={() => source.setConnection("reconnecting")} />
       <Seg testID="fixture-usage-history" label="Sync usage" on={false} onPress={() => {
         const usage = historyFixture();

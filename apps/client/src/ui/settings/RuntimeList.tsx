@@ -115,17 +115,19 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
   };
   // A key-only or signed-out runtime is absent from the live quota filter.
   // Opening that tab would silently widen the selection to every provider.
-  const destination = computed(() => {
+  // Re-evaluate on press, even if an hourly bucket expired while details stayed open.
+  const destination = () => {
     const { store, machine } = props;
     if (!store) return null;
     const id = rt().id;
     if (visibleRuntimes(machine).some(row => row.id === id)) return { tab: "limits" } as const;
     if (!machine.usage?.history) return null;
     const filter = { machineId: machine.id, runtime: runtimeNames[id] };
+    const now = store.limits.source.now();
     const ranges = [store.limits.usageRange(), "90d", "24h"] as const;
-    const range = ranges.find(range => usageHistory([machine], filter, store.limits.source.now(), range)?.usage.length);
+    const range = ranges.find(range => usageHistory([machine], filter, now, range)?.usage.length);
     return range ? { tab: "cost", range } as const : null;
-  });
+  };
   const usage = () => {
     const store = props.store;
     const target = destination();
