@@ -66,6 +66,8 @@ test("runtime visibility requires login and excludes disabled, unhealthy or bloc
   expect(installedRuntimes(mach("a", true, [rt("claude", "logged_in"), rt("codex", "logged_in", true), rt("dsh", "logged_in", false)])))
     .toEqual(["Claude Code", "Codex"]);
   expect(installedRuntimes(mach("a", true, [rt("claude", "logged_out"), rt("codex", "unknown")]))).toEqual([]);
+  const removed = { ...rt("claude", "logged_in"), installed: false };
+  expect(installedRuntimes(mach("a", true, [removed]))).toEqual([]);
   const disabled = mach("a", true, [rt("claude", "logged_in"), rt("dsh", "logged_in"), rt("codex", "logged_in")]);
   disabled.machineSettings = { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
     runtimePreferences: { revision: 4, disabled: ["claude"] } };

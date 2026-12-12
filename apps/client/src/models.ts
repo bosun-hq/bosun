@@ -28,7 +28,9 @@ export function visibleRuntimes(machine: Inventory | null | undefined) {
   if (!machine?.runtimes) return [];
   const host = { ...machine, name: machine.name ?? "" };
   const disabled = machine.machineSettings?.runtimePreferences?.disabled;
-  return machine.runtimes.filter(row => row.login === "logged_in" && row.healthy !== false &&
+  // Signed summaries omit uninstalled entries. A richer local probe can also carry an explicit flag.
+  return machine.runtimes.filter(row => Object.hasOwn(runtimeNames, row.id) &&
+    (!("installed" in row) || row.installed === true) && row.login === "logged_in" && row.healthy !== false &&
     !disabled?.includes(row.id) && !runtimeRowBlock(row.id, row, host.name) &&
     profileOffer(host, row.id)?.offered !== false);
 }
