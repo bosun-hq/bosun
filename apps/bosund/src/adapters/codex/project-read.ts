@@ -162,14 +162,39 @@ export function serveProjectRead(executable: string, cwd: string, admit: (call: 
   const launcher = binary(executable);
   const worker = binary(process.execPath);
   if (!launcher || !worker) return;
+  const name = "bosun_project_read_" + crypto.randomUUID().replaceAll("-", "");
+  let bridge = startBridge(launcher, worker, cwd, admit);
+  let closed = false;
+  return {
+    name,
+    get config() { return bridge.config; },
+    // A fresh stdio child cannot consume the previous child's one-use credential.
+    // Retire the old socket and keep the original executable identities and authority.
+    renew() {
+      if (closed) throw new Error(READ_ERROR);
+      bridge.close();
+      if (binary(launcher.path)?.identity !== launcher.identity || binary(worker.path)?.identity !== worker.identity) {
+        throw new Error(READ_ERROR);
+      }
+      bridge = startBridge(launcher, worker, cwd, admit);
+      return bridge.config;
+    },
+    close() { closed = true; bridge.close(); },
+  };
+}
+
+type ProjectBinary = NonNullable<ReturnType<typeof binary>>;
+
+function startBridge(launcher: ProjectBinary, worker: ProjectBinary, cwd: string,
+  admit: (call: ProjectReadCall) => Promise<Permit | undefined>) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "bosun-project-read-"));
   const credential = join(dir, "bridge");
   const socket = join(dir, "s");
   const token = crypto.randomUUID();
-  const name = "bosun_project_read_" + crypto.randomUUID().replaceAll("-", "");
   let live = true;
   let server: Bun.Server<undefined> | undefined;
   const close = () => {
+    if (!live) return;
     live = false;
     void server?.stop(true);
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* Closed bridge has no authority. */ }
@@ -199,7 +224,7 @@ export function serveProjectRead(executable: string, cwd: string, admit: (call: 
     // Only the registered stdio child reads and consumes this owner-only file.
     writeFileSync(credential, JSON.stringify({ socket, token }), { flag: "wx", mode: 0o600 });
     const [command, ...args] = entry(worker.path, PROJECT_READ_BRIDGE);
-    return { name, config: { command, args: [...args, credential], cwd, tool_timeout_sec: 10 }, close };
+    return { config: { command, args: [...args, credential], cwd, tool_timeout_sec: 10 }, close };
   } catch (error) {
     close();
     throw error;

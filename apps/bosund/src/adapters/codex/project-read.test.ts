@@ -3,7 +3,7 @@ import { link, mkdir, mkdtemp, realpath, rm, stat, symlink } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { nativeReadState, PROJECT_READ_WORKER } from "./project-read.ts";
+import { nativeReadState, PROJECT_READ_WORKER, serveProjectRead } from "./project-read.ts";
 import { LIST_ROOT, READ_TEXT, projectEntryIdentity, readArguments } from "./project-read-worker.ts";
 
 test.each([
@@ -17,6 +17,24 @@ test.each([
   ["git", {}],
 ])("rejects an out-of-scope %s request", (tool, args) => {
   expect(readArguments(tool, args)).toBeUndefined();
+});
+
+test("a fresh project reader retires each launch and cannot reopen after shutdown", async () => {
+  const reader = serveProjectRead(process.execPath, tmpdir(), async () => undefined);
+  if (!reader) throw new Error("project reader was not created");
+  const first = reader.config.args.at(-1)!;
+  try {
+    expect(await Bun.file(first).exists()).toBe(true);
+    const second = reader.renew().args.at(-1)!;
+    expect(second).not.toBe(first);
+    expect(await Bun.file(first).exists()).toBe(false);
+    expect(await Bun.file(second).exists()).toBe(true);
+    reader.close();
+    expect(await Bun.file(second).exists()).toBe(false);
+    expect(() => reader.renew()).toThrow();
+  } finally {
+    reader.close();
+  }
 });
 
 test("retains the opaque native state and independently rejects unsupported deny rules", async () => {

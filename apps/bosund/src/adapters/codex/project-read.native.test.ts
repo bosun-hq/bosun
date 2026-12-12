@@ -45,14 +45,17 @@ native("installed Codex reads and lists the project with its untrusted shell app
           tool("read_project_text", "malformed", { path: "README.md", extra: true }));
       } else if (index === 3) {
         events.push(tool("read_project_text", "inactive", { path: "README.md" }));
-      } else if (index === 5 || index === 7) {
+      } else if (index === 5) {
+        events.push(tool("read_project_text", "resumed", { path: "README.md" }));
+      } else if (index === 7 || index === 9) {
         events.push(tool("exec_command", "shell-" + index, { cmd: "cat ../outside.txt" }, false));
       } else {
-        if (index === 6) {
-          sawRefusal = body.input?.some(item => item.type === "function_call_output" && item.call_id === "shell-5" &&
+        if (index === 8) {
+          sawRefusal = body.input?.some(item => item.type === "function_call_output" && item.call_id === "shell-7" &&
             /rejected|denied/i.test(JSON.stringify(item.output))) ?? false;
         }
-        const eligible = index === 4 ? new Set(["inactive"]) : new Set(["read", "list", "protected", "outside", "symlink", "malformed"]);
+        const eligible = index === 4 ? new Set(["inactive"]) : index === 6 ? new Set(["resumed"]) :
+          new Set(["read", "list", "protected", "outside", "symlink", "malformed"]);
         modelOutput += JSON.stringify(body.input?.filter(item => item.type === "function_call_output" && eligible.has(item.call_id ?? ""))
           .map(item => item.output));
         events.push({ type: "response.output_item.done", item: { type: "message", id: "message_" + index,
@@ -119,6 +122,14 @@ stream_max_retries = 0
       record.status === "completed", "inactive client fixture");
     expect(modelOutput).not.toContain("inert read fixture");
     expect(modelOutput).toContain("Project read unavailable or denied.");
+    activeClient = true;
+    modelOutput = "";
+    const three = await turn();
+    await daemon.client.waitFor(thread, record => record.kind === "run" && record.run === three &&
+      record.status === "completed", "active client after writer resume");
+    expect(modelOutput).toContain("inert read fixture");
+    expect(daemon.client.bodies(thread).some(record => record.run === three &&
+      record.kind === "tool_call" && record.status === "completed" && record.data.name === "read_project_text")).toBe(true);
     for (const decision of ["decline", "cancel"] as const) {
       const run = await turn();
       const approval = await daemon.client.waitFor(thread, record => record.kind === "approval_request" && record.run === run &&
@@ -130,7 +141,7 @@ stream_max_retries = 0
       const status = decision === "decline" ? "completed" : "interrupted";
       await daemon.client.waitFor(thread, record => record.kind === "run" && record.run === run &&
         record.status === status, "native turn after " + decision);
-      expect(requestNumber).toBe(decision === "decline" ? 6 : 7);
+      expect(requestNumber).toBe(decision === "decline" ? 8 : 9);
     }
     expect(sawRefusal).toBe(true);
   } finally {

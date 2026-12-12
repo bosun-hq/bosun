@@ -238,6 +238,7 @@ class CodexAdapter implements RuntimeAdapter {
   private resumeParams: JsonObject = {};
   private writerDetached = false;
   private writerRelease?: Promise<void>;
+  private writerRestore?: Promise<void>;
   private taskMcpHttp: TaskMcpHttp | undefined;
   private bunPath?: ReturnType<typeof createCodexBunPath>;
   private projectRead?: ReturnType<typeof serveProjectRead>;
@@ -508,7 +509,7 @@ class CodexAdapter implements RuntimeAdapter {
     try {
       if (this.writerDetached || this.writerRelease) {
         await this.restoreWriter();
-        if (this.isClosed || canDispatch?.() === false) return "unsupported";
+        if (this.isClosed || this.current || this.submitting || canDispatch?.() === false) return "unsupported";
       }
       const result = await this.rpc.request("thread/inject_items", {
         threadId: this.thread,
@@ -575,10 +576,10 @@ class CodexAdapter implements RuntimeAdapter {
       } else if (!this.options.argv || this.options.readQuota) {
         start.account = await this.activeAccount();
       }
-      if (this.closed || this.closing) throw new CodexAdapterError("runtime_disconnected", {
-        class: "transport_error", retryable: true, message: "Codex app-server disconnected",
-      });
       const authorizeDispatch = () => {
+        if (this.isClosed) throw new CodexAdapterError("runtime_disconnected", {
+          class: "transport_error", retryable: true, message: "Codex app-server disconnected",
+        });
         const refusal = dispatchRefusal(canDispatch);
         if (refusal === "unavailable") throw new CodexAdapterError("scratch_unavailable");
         if (refusal) throw new CodexAdapterError("dispatch_unavailable", {
@@ -926,8 +927,18 @@ class CodexAdapter implements RuntimeAdapter {
 
   private async restoreWriter() {
     if (this.writerRelease) await this.writerRelease;
-    if (!this.writerDetached) return;
-    await this.call("thread/resume", { ...this.resumeParams, model: this.model ?? null }, result => {
+    if (!this.writerDetached || this.isClosed) return;
+    // A handoff and a new turn can both need the writer. Only one child may consume this launch.
+    this.writerRestore ??= this.reopenWriter().finally(() => { delete this.writerRestore; });
+    await this.writerRestore;
+  }
+
+  private async reopenWriter() {
+    const params: JsonObject = { ...this.resumeParams, model: this.model ?? null };
+    if (this.projectRead) {
+      params.config = { ...object(params.config), ["mcp_servers." + this.projectRead.name]: this.projectRead.renew() };
+    }
+    await this.call("thread/resume", params, result => {
       if (object(result.thread)?.id !== this.thread) throw new CodexAdapterError("invalid_native_thread");
     });
     this.writerDetached = false;
@@ -941,6 +952,7 @@ class CodexAdapter implements RuntimeAdapter {
     this.projectRead?.close();
     if (!this.server) return;
     if (this.writerRelease) await this.writerRelease.catch(() => {});
+    if (this.writerRestore) await this.writerRestore.catch(() => {});
     this.server.clearChildren(this.session);
     try {
       if (this.server.hasPeers && this.thread && !this.closed) {
