@@ -35,7 +35,6 @@ export interface RuntimeSummary {
   version: string | null;
   login: "logged_in" | "logged_out" | "unknown";
   nativeUsage?: { label: string; value: number; unit: "%" | "tokens" | "次"; at: number; resetAt?: number }[];
-  path?: string;
   contextUsage?: { used: number; size: number; at: number };
   /** Empty thread denotes the daily total across all threads. */
   turnUsage?: { thread: string; day: string; at: number; input: number; output: number; cached: number }[];
@@ -152,7 +151,6 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
             (v.unit !== "%" && v.unit !== "tokens" && v.unit !== "次") || !validCount(v.at)) return [];
         return [{label:v.label, value:v.value, unit:v.unit, at:v.at, ...(validCount(v.resetAt) && {resetAt:v.resetAt})}];
       })}),
-      ...(typeof row.path === "string" && row.path.startsWith("/") && row.path.length <= 4096 && !/[\p{Cc}]/u.test(row.path) && { path: row.path }),
       ...(Array.isArray(row.turnUsage) && { turnUsage: row.turnUsage.slice(0, 218).flatMap(entry => {
         const v = object(entry);
         if (!v || typeof v.thread !== "string" || !/^[A-Za-z0-9_-]{0,128}$/.test(v.thread) ||

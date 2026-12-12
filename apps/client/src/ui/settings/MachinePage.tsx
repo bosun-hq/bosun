@@ -63,7 +63,7 @@ export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; 
             <Text class="shrink-0 text-xs leading-4 text-description">{`剩余 ${Math.round((item().remaining ?? 0) * 100)}%${item().resetAt ? `，${resetText(item().resetAt!, Date.now())}` : ""}`}</Text>
           </View>;
         }}</If>
-        <If when={details()}><Text class="text-xs text-description">{runtime()?.path ?? "路径未知"} · {runtime()?.healthy === false ? "不可用" : runtime()?.healthy ? "可用" : "状态未知"}</Text></If>
+        <If when={details()}><Text class="text-xs text-description">{runtime()?.healthy === false ? "不可用" : runtime()?.healthy ? "可用" : "状态未知"}</Text></If>
         <RuntimeUpdateLines id={props.id} machine={props.machine} store={props.store} leave={props.leave} />
       </If>
     </View>
