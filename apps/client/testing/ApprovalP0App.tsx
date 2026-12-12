@@ -113,6 +113,17 @@ mount(() => {
 
   const fixtureFor = (thread: string, items: TimelineItem[]): TimelineItem[] => {
     if (thread !== "t-pay") return items;
+    if (scene === "session-patch") {
+      return [timelineItem({
+        item: "p0-patch", ts: 1, kind: "approval_request", status: "waiting",
+        native: { provider: "codex", thread: "thread-fixture", item: "patch-fixture" },
+        data: {
+          request: "req_patch", bind: "bind_patch", type: "file_change", action: { grantRoot: params.root ?? null },
+          changes: [{ path: "src/page.ts", kind: "update", diff: "@@ -1 +1 @@\n-before\n+after\n" }],
+          choices: ["approve_once", "approve_session", "decline"], scope: ["once", "session"],
+        },
+      })!];
+    }
     if (scene === "subagent7") {
       const approvals = Array.from({ length: 7 }, (_, i) =>
         makeSubagentApproval(i + 1, i === 2 ? CMD_40_LINES : `${CMD_335} #${i + 1}`),

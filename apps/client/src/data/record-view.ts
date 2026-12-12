@@ -3,7 +3,7 @@ import { isProjectId } from "@bosun/identity";
 import { LIMIT_ITEM, normalizePermissionMode, parseTaskRecord, readMessageVia, reasoningDuration, RUN_PROGRESS_BLOCKERS, type PermissionApprovalScope, type RecordBody, type WorkspaceView } from "@bosun/protocol";
 import { projectArtifactRecord } from "./artifacts";
 import { type ActionTarget, argvText } from "./approval-confirm";
-import { formatApprovalCommandDisplay } from "./approval-display";
+import { formatApprovalCommandDisplay, visibleApprovalText } from "./approval-display";
 import { delegationApprovalLabel } from "./delegation-approval";
 import { attemptPause, limitResumedDivider, threadPause, usageLimitNotice } from "./limits";
 import { taskAttempt, wireTaskId } from "./incoming-tasks";
@@ -351,11 +351,15 @@ function approvalCard(body: RecordBody): ApprovalItem {
       : !actionKind && changes[0]?.kind === "delete" ? "删除" : "编辑";
     const changeHash = digestText(JSON.stringify(changes.map((change) =>
       [text(change.path), text(change.kind), change.additions ?? null, change.deletions ?? null, text(change.diff)])));
-    const codexSessionFiles = recordTraits(body.native?.provider).sessionPatchText && action.grantRoot == null && offered.includes("session")
-      ? [...new Set(changes.flatMap(change => [text(change.path), text(change.movePath)]).filter(Boolean))]
+    // The Codex adapter offers both project and machine only when Bosun handles session as an exact rule
+    // and sends approve_once upstream. Otherwise the native grant covers paths or requests directory access.
+    const root = text(action.grantRoot);
+    const exactPatch = root && offered.includes("project") && offered.includes("machine");
+    const codexSessionFiles = recordTraits(body.native?.provider).sessionPatchText && offered.includes("session") && !exactPatch
+      ? [...new Set(changes.flatMap(change => [text(change.path), text(change.movePath)]).filter(Boolean).map(visibleApprovalText))]
       : [];
     return { ...base, type: "file_change", cwd: text(data.cwd), reason, counts, changeCount: changes.length, changeHash,
-      ...(codexSessionFiles.length && { codexSessionFiles }),
+      ...(codexSessionFiles.length && { codexSessionFiles, ...(root && { codexSessionRoot: visibleApprovalText(root) }) }),
       command: changes.length > 1 ? `修改 ${changes.length} 个文件` : path ? `${verb} ${path}` : "修改 1 个文件", ...(diffs.length && { diffs, diff: diffs[0]!.diff }),
       ...(fileChanges.length && { target: { kind: "edit" as const, paths: fileChanges.map(change => change.path) } }) };
   }

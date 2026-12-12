@@ -43,7 +43,7 @@ export type RecordTraits = {
   /** The tool that returns a generated image. */
   imageTool?: string;
   /** What approving for the session adds, when the request offers it for the files it changes. */
-  sessionPatchText?: (files: readonly string[]) => string;
+  sessionPatchText?: (files: readonly string[], root?: string) => string;
 };
 
 /** A runtime whose own permission requests Bosun mediates under a signed execution profile (§10.5): each card shows its bound
@@ -254,7 +254,9 @@ const ENTRIES = {
       addDiffIsContent: true,
       namesNativeChildren: true,
       imageTool: "imageGeneration",
-      sessionPatchText: files => `本会话内，Codex 可直接对 ${files.join("、")} 应用补丁`,
+      sessionPatchText: (files, root) => root
+        ? `Codex 请求在本会话内写入目录 ${root}。除本次修改的 ${files.join("、")} 外，还可能写入该目录中的其他文件。恢复会话后可能再次询问。`
+        : `本会话内，Codex 可多次对 ${files.join("、")} 应用不同的补丁。恢复会话后可能再次询问。`,
     },
     notices: [{ code: "thread_writer_conflict", tone: "warning", title: "此线程在另一个 Codex 客户端中打开", body: "先在那里关闭，再重试。" }],
   },

@@ -75,7 +75,22 @@ test("the native Codex session confirmation names every path covered by the patc
     ],
   }, "waiting", { provider: "codex", thread: "thread-fixture", item: "patch-fixture" });
   expect(durableChoices(edit)).toEqual({ session: true, remember: [], serverReadonly: false });
-  expect(confirmText(edit, "session")).toBe("本会话内，Codex 可直接对 src/old.ts、src/new.ts、src/other.ts 应用补丁");
+  expect(confirmText(edit, "session")).toBe("本会话内，Codex 可多次对 src/old.ts、src/new.ts、src/other.ts 应用不同的补丁。恢复会话后可能再次询问。");
+});
+
+test("a native patch root is visible in full, while the writer's exact workspace rule stays exact", () => {
+  const patch = (grantRoot: string, scope: string[]) => approval("root_patch", {
+    type: "file_change", ...FULL, scope, action: { grantRoot },
+    changes: [{ path: "src/page.ts", kind: "update", diff: "patch" }],
+  }, "waiting", { provider: "codex", thread: "thread-fixture", item: "patch-fixture" });
+  const native = patch("/work/src", ["once", "session"]);
+  expect(durableChoices(native)).toEqual({ session: true, remember: [], serverReadonly: false });
+  expect(confirmText(native, "session")).toBe("Codex 请求在本会话内写入目录 /work/src。除本次修改的 src/page.ts 外，还可能写入该目录中的其他文件。恢复会话后可能再次询问。");
+  expect(confirmText(patch("/work/\u202esrc", ["once", "session"]), "session")).toContain("/work/\\u{202e}src");
+  const exact = patch("/work", FULL.scope);
+  expect(confirmText(exact, "session")).toBe("将记住这一个精确操作：编辑 src/page.ts · 范围：本会话");
+  expect(confirmText(exact, "project")).toBe("将记住这一个精确操作：编辑 src/page.ts · 范围：此项目");
+  expect(durableChoices(patch("/work", ["once"]))).toEqual({ session: false, remember: [], serverReadonly: false });
 });
 
 test("shell text, a Bash tool call, network grants and permission requests have no exact action to remember", () => {

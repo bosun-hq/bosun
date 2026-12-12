@@ -9,28 +9,21 @@ import type { AllowScope, ApprovalItem } from "../../data/types";
 import type { Store } from "../../store";
 import { approvalProfileBlocked, sourceApprovalView, type SourceApprovalView } from "../../data/native-profiles";
 
-/** The iPhone card's rows (ui/mobile/cards); the desktop card uses `allowItemText` below. */
-export const scopeText: Record<AllowScope, { title: (item: ApprovalItem) => string; note: string }> = {
-  session: { title: (i) => i.codexSessionFiles?.length ? "本会话内允许对这些文件应用补丁" : "本次会话总是允许", note: "这条线程里这一个精确操作不再询问" },
-  project: { title: () => "本项目总是允许", note: "此项目里这一个精确操作不再询问，可撤销" },
-  machine: { title: () => "本机总是允许", note: "这台机器上这一个精确操作不再询问，可撤销" },
-  server_readonly: { title: (i) => `信任 ${i.tool?.server ?? ""} 的所有只读工具`, note: "list_*、get_* 不再询问" },
-};
-
 /** The always-present dropdown next to 批准一次 (P1 #3): "允许更多". */
 export const allowTriggerLabel = (_scopes: readonly AllowScope[]): string => "允许更多";
 
 /** No single-key shortcut for always-allow or 本线程不再询问 (P1 #3 safety invariant). */
 export const allowKeyHint = (_scopes: readonly AllowScope[]): string => "";
 
-/** The items of the "允许更多" dropdown. Each names where it applies and that it is this one exact action
- * (never a class of actions); a server's read-only trust is the only wider one and says so. */
-export const allowItemText: Record<AllowScope, { title: (item: ApprovalItem) => string; note?: string }> = {
-  // A native Codex patch session grant is not one exact action: the confirmation names the files it covers.
-  session: { title: (i) => i.codexSessionFiles?.length ? "本会话内允许对这些文件应用补丁" : "本次会话总是允许", note: "仅记住本会话内的这一个精确操作" },
-  project: { title: () => "本项目总是允许", note: "仅记住此项目内的这一个精确操作，可撤销" },
-  machine: { title: () => "本机总是允许", note: "仅记住这台机器上的这一个精确操作，可撤销" },
-  server_readonly: { title: (i) => `信任 ${i.tool?.server ?? ""} 的所有只读工具`, note: "list_*、get_* 不再询问" },
+/** Both menus and the iPhone shortcuts use the same scope names. Native patches can cover later edits. */
+export const allowItemText: Record<AllowScope, { title: (item: ApprovalItem) => string; note: (item: ApprovalItem) => string }> = {
+  session: {
+    title: i => i.codexSessionRoot ? "会话内允许写入此目录" : i.codexSessionFiles?.length ? "会话内允许多次修改这些文件" : "本次会话总是允许",
+    note: i => i.codexSessionRoot ? "可能涉及目录中的其他文件" : i.codexSessionFiles?.length ? "恢复会话后可能再次询问" : "仅记住本会话内的这一个精确操作",
+  },
+  project: { title: () => "本项目总是允许", note: () => "仅记住此项目内的这一个精确操作，可撤销" },
+  machine: { title: () => "本机总是允许", note: () => "仅记住这台机器上的这一个精确操作，可撤销" },
+  server_readonly: { title: (i) => `信任 ${i.tool?.server ?? ""} 的所有只读工具`, note: () => "list_*、get_* 不再询问" },
 };
 
 export const runtimeOf = (item: ApprovalItem) => item.who.split(" · ")[0] ?? "";
@@ -159,6 +152,7 @@ export const approvalScopeKind = (store: Store, item: ApprovalItem): ApprovalSco
 export function approvalScopeNote(store: Store, item: ApprovalItem): string {
   const scope = approvalScopeKind(store, item);
   if (scope === "server_readonly") return item.tool ? `信任 ${item.tool.server} 的只读工具` : "";
+  if (scope === "session" && item.codexSessionFiles?.length) return item.codexSessionRoot ? "本会话 · 目录写入" : "本会话 · 可多次修改";
   if (scope === "session" || scope === "project" || scope === "machine") return SCOPE_LABEL[scope];
   return "";
 }
@@ -194,7 +188,7 @@ export function approvalReceipt(store: Store, item: ApprovalItem): Receipt {
   }
   if (item.state === "declined") return { tone: "denied", lead: policy ? "策略拒绝了" : you ? "你拒绝了" : "已拒绝", chip, trail: "", at };
   const scope = approvalScopeKind(store, item);
-  const trail = scope === "session" ? "（本会话）"
+  const trail = scope === "session" ? `（${approvalScopeNote(store, item)}）`
     : scope === "project" || scope === "machine" ? `（始终 · ${SCOPE_LABEL[scope]}）`
     : scope === "server_readonly" ? `（始终 · ${item.tool ? `${item.tool.server} 的只读工具` : "只读工具"}）` : "";
   return { tone: "allowed", lead: policy ? "策略批准了" : you ? "你批准了" : "已批准", chip, trail, at };
