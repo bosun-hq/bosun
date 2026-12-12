@@ -41,6 +41,39 @@ test("desktop StatusBar at 960x600: long offline machine name and reconnecting c
   expect(fill.w).toBeLessThanOrEqual(track.w + EPS);
 });
 
+for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1], [460, 1], [360, 1]] as const) {
+  test(`status bar at ${width}pt keeps ${visible} readings inside one 32pt row`, async () => {
+    const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height: 600,
+      host: { params: { scene: "status", mode: "bar", conn: "reconnecting" } } });
+    await app.waitFor("id:status-quota-more");
+    const f = await readFrames(app, "desk:status-quota");
+    const bar = f["desk:statusbar"]!;
+    const quota = f["desk:status-quota"]!;
+    const conn = f["desk:status-connection"]!;
+    const rows = Object.entries(f).filter(([key]) => key.startsWith("desk:quota:"));
+    expect(bar.h).toBe(32);
+    expect(rows.length).toBe(visible);
+    expect(app.shows(`id:status-quota-more >> text:+${5 - visible}`)).toBe(true);
+    expect(app.shows("id:quota:Codex >> text:0%")).toBe(true);
+    for (const item of [quota, conn, f["desk:status-relay"]!, ...rows.map(([, rect]) => rect)]) {
+      expect(inside(item, bar)).toBe(true);
+      expect(item.y).toBeGreaterThanOrEqual(bar.y);
+      expect(bottom(item)).toBeLessThanOrEqual(bottom(bar));
+    }
+    expect(conn.x).toBeGreaterThanOrEqual(right(quota) - EPS);
+    expect(app.shows("id:status-running >> text:1 运行中")).toBe(width >= 720);
+    if (width === 960) {
+      expect(app.shows("id:quota:Antigravity >> text:27%")).toBe(true);
+      expect(app.shows("id:quota:Antigravity >> text:周")).toBe(true);
+      await app.press("id:status-quota");
+      await app.waitFor("id:quota-block:OpenCode");
+      expect(app.shows("id:quota-block:OpenCode >> text:72.5k")).toBe(true);
+      expect(app.shows("id:quota-block:Cursor")).toBe(false);
+      expect(app.texts().join(" ")).not.toContain("72513tokens");
+    }
+  });
+}
+
 test("desktop StatusBar TaskList popover: long machine name never crushes task title or overflows 328px popover", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600, host: { params: { scene: "status", mode: "bar", conn: "connected" } } });
   await app.waitFor("id:status-running");

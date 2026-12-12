@@ -4,7 +4,8 @@
 import { CarryOnChip } from "./PausedActions";
 import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
-import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
+import { handleComposerPaste } from "../data/composer-paste";
+import { pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { switchProfile } from "../data/native-profiles";
@@ -247,15 +248,6 @@ export function Composer(props: {
     const picked = await Picker.pickFiles({ multiple: true, maxSize: 50_000_000 }).catch(() => []);
     await attachEntries(picked.map((f) => ({ name: f.name, type: f.type, size: f.size, file: f.file })));
   };
-  /** Files pasted with their bytes (a screenshot, a copied image) are attached as picked ones are, after the same storage
-   * check; the pasted text goes in as text, as before. Files copied in Finder arrive only as `file:` URLs, which this app
-   * has no filesystem grant to read: those stay with the picker. */
-  const pasted = async (files: readonly File[]) => {
-    if (!files.length) return;
-    const availability = await s.checkAttachmentStorage();
-    if (!availability.available) return;
-    await attachEntries(pastedFileEntries(files));
-  };
   const submit = (alternate = false) => {
     const text = take(alternate ? !queuesByDefault() : queuesByDefault());
     if (text === null) return;
@@ -492,7 +484,7 @@ export function Composer(props: {
             onSelectionChange={menu.onSelectionChange}
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
-            onPaste={(event) => void pasted(event.files)}
+            pasteBehavior="report" onPaste={event => void handleComposerPaste(event, input, s)}
             onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); composition(false); }}
@@ -530,6 +522,7 @@ export function Composer(props: {
           <If when={location()}>
             {(l) => (
               <ModelPicker testID="runtime" machine={machine()?.name ?? "目标机器"} contextKey={JSON.stringify([l().machineId, s.selectedId(), s.loadedId(), s.summary()?.runtimeEpoch ?? 0])}
+                inventory={machine()} onManage={() => s.openSettingsSection("runtimes")}
                 catalogs={props.modelPicker?.catalogs ?? picker().catalogs}
                 value={props.modelPicker?.value ?? picker().current}
                 onSelect={props.modelPicker?.onSelect ?? (s.canChangeSettings() ? choose : undefined)}

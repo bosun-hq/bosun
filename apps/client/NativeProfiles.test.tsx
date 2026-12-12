@@ -61,12 +61,13 @@ test("a new runtime epoch invalidates an open DSH switch confirmation", async ()
   expect(switches(app)).toEqual([]);
 });
 
-test("a writer that does not advertise the profile keeps DSH listed, disabled, with one line why", async () => {
+test("a writer that does not advertise the profile keeps DSH out of the picker", async () => {
   const app = await composer({ dsh: "outdated" });
   await app.press("id:runtime");
-  await app.press("id:model-runtime:DSH");
-  expect(text(app)).toContain("上的 Bosun 需要更新后才能使用 DSH。");
-  expect(app.enabled("id:model-option:dsh-1")).toBe(false);
+  await app.waitFor("id:model-picker");
+  expect(app.shows("id:model-runtime:DSH")).toBe(false);
+  expect(app.shows("id:model-option:dsh-1")).toBe(false);
+  expect(text(app)).not.toContain("上的 Bosun 需要更新后才能使用 DSH。");
   expect(switches(app)).toEqual([]);
 });
 

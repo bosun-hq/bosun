@@ -1,4 +1,4 @@
-import { USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
+import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
 import type { AccountSnapshot, AccountWindow } from "./limits";
 import { formatLimitReset } from "./limitReset";
 import { runtimeLabel } from "./runtime-identity";
@@ -6,7 +6,9 @@ import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
-import { RUNTIMES, USAGE_RUNTIMES } from "./runtime-registry";
+import { RUNTIMES, runtimeNames, USAGE_RUNTIMES } from "./runtime-registry";
+import { visibleRuntimes } from "../models";
+import { compactNumber } from "../ui/charts/fish/scale";
 
 /** One window of a status account. `used` is null when the runtime reported the window (its reset, its observation) but no
  * remaining share: the figures it does have are shown, and the percentage is left unknown, never guessed. */
@@ -144,7 +146,7 @@ export function quotaState(account: StatusAccount): "normal" | "warning" | "limi
   if (account.limited) return "limited";
   if ((account.billing === "window" && !account.windows.length) ||
     (account.billing === "metered" && !account.spentToday)) return "unknown";
-  return account.windows.some((w) => w.used !== null && w.used >= 0.8) ? "warning" : "normal";
+  return account.windows.some((w) => w.used !== null && w.used >= 0.85) ? "warning" : "normal";
 }
 
 /** The most urgent account for the compact summary. The popover shows every account. */
@@ -186,7 +188,7 @@ export function limitedRowText(account: Pick<StatusAccount, "limited" | "windows
 
 /** One window's row in the popover: the share (`—` when none was reported) and `5 小时 · 2h48m`. */
 export function quotaWindowRow(window: StatusWindow, windowName: string, now: number): { percent: string; reset: string } {
-  return { percent: percent(window.used), reset: `${windowName} · ${resetIn(window.resetAt, now)}` };
+  return { percent: percent(window.used === null ? null : clampShare(1 - window.used)), reset: `${windowName} · ${resetIn(window.resetAt, now)}` };
 }
 
 /** The bar's grey `上次 14:02` for an account whose figures are old: the date joins once the reading is from an earlier day. */
@@ -277,9 +279,119 @@ export function offlineNote(machines: readonly Pick<Machine, "name" | "online" |
   return away ? `${machine.name} 离线 ${away}` : `${machine.name} 离线`;
 }
 
-/**
- * The bar sits under the main area only, so `width` is the window minus the sidebar. `full` (both runtimes with weekly and reset, DSH,
- * the offline note and the red relay chip, with a limited Claude pill) measures about 1090pt, so it starts at 1120pt; `short` drops
- * weekly and reset, `no-dsh` drops DSH and the offline note, `numbers` is the board's narrow row.
- */
-export const statusDensity = (width: number) => width >= 1120 ? "full" : width >= 960 ? "short" : width >= 780 ? "no-dsh" : "numbers";
+/** The status bar sits under the main panel, excluding the sidebar. */
+export const statusDensity = (width: number) => width >= 960 ? "full" : width >= 720 ? "medium" : "numbers";
+export const statusSlots = (width: number) => ({ full: 3, medium: 2, numbers: 1 })[statusDensity(width)];
+
+const clampShare = (share: number) => Math.min(1, Math.max(0, share));
+
+/** The active account's tightest current window. Expired or missing figures do not imply a full allowance. */
+export function runtimeRemaining(machine: Machine | null | undefined, runtime: Runtime | undefined, now: number): number | null {
+  const row = visibleRuntimes(machine).find(rt => runtimeNames[rt.id] === runtime);
+  if (!row || !machine?.online || machine.presenceUnknown) return null;
+  const limits = row.limits.flatMap(limit =>
+    (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now) && limit.remaining !== null
+      ? [limit.remaining] : []);
+  const native = (row.nativeUsage ?? []).flatMap(item =>
+    item.unit === "%" && item.at <= now && runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now)
+      ? [item.value / 100] : []);
+  return limits.length || native.length ? clampShare(Math.min(...limits, ...native)) : null;
+}
+
+export type StatusReading = {
+  runtime: Runtime;
+  at: number;
+  value: string;
+  period: string;
+  remaining?: number | null;
+  limited?: boolean;
+  stale?: boolean;
+  /** Non-account readings still name their machine in the details. */
+  machine?: MachineId;
+  description?: string;
+};
+
+export function lowRemaining(row: StatusReading) {
+  return !row.stale && (row.limited || (row.remaining != null && row.remaining <= 1 - 0.85));
+}
+
+function accountReading(account: StatusAccount, now: number): StatusReading {
+  const { runtime, updatedAt, limited, windows, stale, spentToday } = account;
+  const at = updatedAt ?? 0;
+  if (account.billing === "metered") return { runtime, at, stale, value: spentToday || "—", period: "今日" };
+  const window = limited ? windows.find(w => w.window === limited.window) :
+    windows.reduce<StatusWindow | undefined>((a, b) => !a || (b.used ?? -1) > (a.used ?? -1) ? b : a, undefined);
+  const remaining = window?.used == null ? null : clampShare(1 - window.used);
+  const reset = limited ? limitedResetAt(limited) : window?.resetAt;
+  const period = stale ? "上次" : reset != null ? resetIn(reset, now) :
+    window?.window === "weekly" || window?.lengthMin === 10080 ? "周" : window?.lengthMin === 300 ? "5h" : "";
+  return { runtime, at, stale, limited: !!limited, remaining, value: percent(remaining), period };
+}
+
+const compactCount = (value: number) => compactNumber(value).replace(/K$/, "k");
+const shortPeriod = (label: string) => /周|weekly/i.test(label) ? "周" :
+  /5h|five_hour/i.test(label) ? "5h" : /今日|今天|today/i.test(label) ? "今日" : "";
+
+/** Filter at the presentation boundary. Limit enforcement must keep its original account snapshot.
+ * A login on another machine never makes a hidden machine's account visible. */
+export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number) {
+  const hosts = machines.map(machine => ({ machine, runtimes: visibleRuntimes(machine) }));
+  const accounts = all.flatMap(account => {
+    const ids = account.machines.filter(id => hosts.some(h => h.machine.id === id &&
+      h.runtimes.some(rt => runtimeNames[rt.id] === account.runtime)));
+    return ids.length ? [{ ...account, machines: ids }] : [];
+  });
+  const rows = new Map<Runtime, StatusReading>();
+  // A current limit outranks a token counter, even if the counter was just sampled.
+  const priority = (row: StatusReading) => row.stale || row.value === "—" && !row.limited ? 0 :
+    row.limited ? 4 : lowRemaining(row) ? 3 : row.remaining != null ? 2 : 1;
+  const compare = (a: StatusReading, b: StatusReading) => priority(b) - priority(a) ||
+    (lowRemaining(a) && lowRemaining(b) ? (a.remaining ?? 1) - (b.remaining ?? 1) : 0) || b.at - a.at;
+  const remember = (row: StatusReading) => {
+    const old = rows.get(row.runtime);
+    if (!old || compare(row, old) < 0) rows.set(row.runtime, row);
+  };
+  for (const account of runtimeAccounts(accounts)) remember(accountReading(account, now));
+
+  for (const { machine, runtimes } of hosts) for (const rt of runtimes) {
+    const runtime = runtimeNames[rt.id];
+    const origin = { runtime, machine: machine.id };
+    const history = machine.usage?.extended?.days ?? machine.usage?.history?.days ?? [];
+    const days = history.filter(day => day.runtime === rt.id);
+    const latest = days.reduce((day, row) => row.day > day ? row.day : day, "");
+    if (latest) {
+      const tokens = days.filter(row => row.day === latest).reduce((sum, row) => sum + row.input + row.output, 0);
+      remember({ ...origin, at: Date.parse(latest), value: compactCount(tokens), period: latest.slice(5), description: "输入与输出" });
+    }
+    const turn = rt.turnUsage?.[0];
+    if (turn) remember({ ...origin, at: turn.at, value: compactCount(turn.input + turn.output), period: turn.day.slice(5), description: "输入与输出" });
+    const context = rt.contextUsage;
+    if (context && context.size > 0) {
+      remember({ ...origin, at: context.at, value: percent(clampShare(context.used / context.size)), period: "上下文", description: "已用上下文" });
+    }
+    for (const item of rt.nativeUsage ?? []) {
+      if (item.resetAt != null && item.resetAt <= now) continue;
+      const shared = { ...origin, at: item.at, description: item.label };
+      const period = item.resetAt ? resetIn(item.resetAt, now) : shortPeriod(item.label);
+      if (item.unit === "%") {
+        const remaining = clampShare(item.value / 100);
+        const stale = item.resetAt == null && staleObservation(item.at, now);
+        remember({ ...shared, remaining, stale, value: percent(remaining), period: stale ? "上次" : period });
+      } else remember({ ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") });
+    }
+    for (const source of machine.machineSettings?.usageSources ?? []) {
+      if (!source.at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
+      const { used, limit, tokens, balance } = source.values;
+      const shared = { ...origin, at: source.at };
+      if (used !== undefined && limit !== undefined && limit > 0) {
+        const remaining = clampShare(1 - used / limit);
+        remember({ ...shared, remaining, value: percent(remaining), period: "剩余" });
+      } else if (tokens !== undefined) remember({ ...shared, value: compactCount(tokens), period: "Token" });
+      else if (balance !== undefined) remember({ ...shared, value: compactCount(balance), period: "余额" });
+      else if (used !== undefined) remember({ ...shared, value: compactCount(used), period: "已用" });
+    }
+    // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
+    if (!rows.has(runtime)) remember({ ...origin, at: 0, value: "—", period: "" });
+  }
+  return { accounts, rows: [...rows.values()].sort(compare) };
+}

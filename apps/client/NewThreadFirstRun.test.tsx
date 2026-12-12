@@ -74,11 +74,11 @@ test("the empty palette says nothing until the inventory is read, and a failed r
   expect(app.shows("text:发现的项目")).toBe(true);
 });
 
-/** Nothing here can start a thread: the pill says so, offers nothing and sending stays off. */
+/** Nothing here can start a thread: the pill links to settings and sending stays off. */
 const expectNoRuntime = async (app: App) => {
-  expect(app.shows("id:runtime-pill >> text:无可用运行时")).toBe(true);
+  expect(app.shows("id:runtime-pill >> text:启用或登录运行时 →")).toBe(true);
   expect(text(app)).not.toContain("默认模型");
-  await expect(app.press("id:runtime-pill")).rejects.toThrow("disabled");
+  expect(app.enabled("id:runtime-pill")).toBe(true);
   await expect(app.press("id:start-project-thread")).rejects.toThrow("disabled");
 };
 
@@ -107,12 +107,22 @@ test("no usable runtime says so instead of offering one: no machine, a filtered 
   }
 });
 
-test("a runtime whose login probe says signed out is still offered", async () => {
+test("a signed-out runtime stays hidden and the empty pill opens runtime settings", async () => {
   const app = await open("./testing/NewThreadSignedOutApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("id:new-thread-view");
-  expect(app.shows("id:runtime-pill >> text:无可用运行时")).toBe(false);
-  expect(app.shows("id:runtime-pill")).toBe(true);
-  expect(text(app)).toContain("Signed out\n/\n选择项目");
+  await expectNoRuntime(app);
+  expect(text(app)).not.toContain("Claude");
+  await app.press("id:runtime-pill");
+  await app.waitFor("id:settings-runtimes-page");
+  expect(app.shows("id:model-picker")).toBe(false);
+});
+
+test("the model metadata links directly to runtime settings", async () => {
+  const app = await start();
+  await app.press("id:runtime-pill");
+  await app.press("id:model-manage");
+  await app.waitFor("id:settings-runtimes-page");
+  expect(app.shows("id:model-picker")).toBe(false);
 });
 
 test("an empty machine filter says so, and a machine whose inventory has not arrived says nothing", async () => {
@@ -169,7 +179,7 @@ test("local presence selects this Mac before inventory and respects an explicit 
   await app.wait(20_100);
   expect(app.shows("id:local-startup-retry")).toBe(false);
   await app.keyboard.press("alt+z");
-  await app.waitFor("id:runtime-pill >> text:无可用运行时");
+  await app.waitFor("id:runtime-pill >> text:启用或登录运行时 →");
   expect(app.shows("id:location-pill >> text:这台 Mac")).toBe(true);
   await app.press("id:location-pill");
   await app.press("id:machine-filter:mini");

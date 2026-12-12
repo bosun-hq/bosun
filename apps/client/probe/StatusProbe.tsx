@@ -1,13 +1,17 @@
 import { mount } from "nsh";
 import { FakeProjectSource } from "../testing/fixtures/projects";
 import { AppShell } from "../src/AppShell";
+import { statusInventory } from "../testing/fixtures/fakeStatus";
 import { FakeDataSource } from "../testing/fixtures/fake";
 import { createStore } from "../src/store";
 
 class StatusProbeSource extends FakeDataSource {
   /** The away machine was last verified two hours ago, as a live directory reports it. */
   async machines() {
-    return (await super.machines()).map((machine) => machine.online ? machine : { ...machine, lastSeenAt: this.limits.now() - 2 * 3_600_000 - 5_000 });
+    return (await super.machines()).map(machine => ({
+      ...machine, runtimes: statusInventory,
+      ...(!machine.online && { lastSeenAt: this.limits.now() - 2 * 3_600_000 - 5_000 }),
+    }));
   }
 
   status() {

@@ -8,7 +8,11 @@ import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker"
 import type { ProfileId } from "@bosun/protocol";
 import type { SwitchProfile } from "../data/native-profiles";
 import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
-import { colouredMark, plainMark } from "../data/runtime-registry";
+import { runtimeMark, runtimeShort } from "../data/runtime-registry";
+import { runtimeRemaining } from "../data/status";
+import type { Machine } from "../data/types";
+import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
+import { measured } from "./measure";
 import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
 
@@ -36,31 +40,23 @@ export type ModelPickerProps = {
   handoffSummary?: string;
   disabledReason?: string;
   shortcut?: boolean;
-  onOpenChange?: (open: boolean) => void;
+  inventory?: Machine | null;
+  onManage?: () => void;
   /** Incrementing signal that requests opening the picker (used by the `/model` local command). */
   openRequest?: () => number;
 };
 
-export function RuntimeMark(props: { runtime: string }) {
-  // A runtime with no series colour of its own keeps its neutral mark.
-  const plain = plainMark(props.runtime);
-  if (plain) return <Icon name={plain.icon} size={14} color={token(plain.color)} />;
-  return <Icon name={colouredMark(props.runtime).icon} size={14} color={token(colouredMark(props.runtime).color)} />;
+export function RuntimeMark(props: { runtime: string; size?: number }) {
+  const mark = () => runtimeMark(props.runtime);
+  return <Icon name={mark().icon} size={props.size ?? 14} color={token(mark().color)} />;
 }
 
-const ROW_HEIGHT = 38;
-/** The picker's non-list rows (runtime tabs, effort, fast output, hints) take about this much height. */
-const CHROME_HEIGHT = 180;
-/** Never fewer than four rows plus the list's bottom padding, however small the window. */
-const MIN_LIST_HEIGHT = 4 * ROW_HEIGHT + 8;
-const MAX_LIST_HEIGHT = 440;
-/** The whole picker aims for about 60% of the window; the list gets what the other rows leave. */
+/** Reserve the rail, metadata and effort controls on short windows. Only the model list scrolls. */
 export const modelListMaxHeight = (windowHeight: number) =>
-  Math.round(Math.max(MIN_LIST_HEIGHT, Math.min(MAX_LIST_HEIGHT, windowHeight * 0.6 - CHROME_HEIGHT)));
+  Math.max(88, Math.min(240, windowHeight - 395));
 
 export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
-  effect(() => { const shown = open(); untracked(() => props.onOpenChange?.(shown)); });
   // Thread settings describe the writer's actual selection, even if the catalog has changed.
   const value = () => {
     const choice = props.nextTurn ?? props.value;
@@ -71,14 +67,20 @@ export function ModelPicker(props: ModelPickerProps) {
   const sameRuntimeOnly = () => !!props.inThread && !props.runtimeSwitch;
   const busy = signal(false);
   const error = signal<string | null>(null);
-  const catalog = () => props.catalogs.find(c => c.runtime === tab()) ?? props.catalogs[0];
+  // A confirmed switch can precede the new header. Keep its authenticated target visible but read-only until the epoch arrives.
+  const catalogs = () => props.catalogs.filter(c => sameRuntimeOnly() ? c.runtime === props.value.runtime : !c.disabled);
+  const catalog = () => catalogs().find(c => c.runtime === tab()) ?? catalogs()[0];
+  const visibleChoice = () => catalogs().some(c => c.runtime === value().runtime);
+  const manage = () => { open.set(false); props.onManage?.(); };
+  const noOptions = () => !catalogs().length && !!props.onManage;
+  const remaining = () => runtimeRemaining(props.inventory, catalog()?.runtime, Date.now());
   const defaultAllowed = (target: ModelCatalog | undefined) =>
     canChooseRuntimeDefault(target, props.value.runtime, !props.inThread && !!props.allowRuntimeDefault, !!props.runtimeSwitch);
   const selectedModel = () => catalog()?.models.find(m => m.id === value().model && catalog()?.runtime === value().runtime);
   const disabled = () => !props.onSelect || !!props.disabledReason || busy() || !!catalog()?.disabled;
   const parts = () => choiceParts(value(), props.catalogs, props.inThread);
   const nextTurnPrefix = () => nextTurnPrefixOf({ running: !!props.running, nextTurn: props.nextTurn });
-  const label = () => `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
+  const label = () => !visibleChoice() ? "选择模型" : `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
   effect(() => {
     const open = pending();
     if (open && !busy() && props.switchProfile?.(open.choice) &&
@@ -96,6 +98,7 @@ export function ModelPicker(props: ModelPickerProps) {
   };
   const toggle = () => {
     if (pending()) return;
+    if (noOptions()) return manage();
     if (!open()) tab.set(value().runtime);
     error.set(null);
     open.update(v => !v);
@@ -107,6 +110,7 @@ export function ModelPicker(props: ModelPickerProps) {
     lastOpenRequest = req;
     untracked(() => {
       if (pending() || (props.inThread && !props.onSelect)) return;
+      if (noOptions()) return manage();
       tab.set(value().runtime);
       error.set(null);
       open.set(true);
@@ -147,15 +151,15 @@ export function ModelPicker(props: ModelPickerProps) {
     if (effort) select({ ...choice, effort: effort.id }, effort.id !== choice.effort);
   };
   if (props.shortcut !== false) bindShortcut("model", toggle);
-  // The desktop board is 640pt wide; smaller windows use the same options in a sheet.
-  const narrow = () => platform.os === "ios" || windowSize().width < 600;
-  const Trigger = () => <View role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel={`模型：${label()}`}
+  // Small windows use the same options in a sheet.
+  const narrow = () => platform.os === "ios" || platform.os === "android" || windowSize().width < 600;
+  const Trigger = () => <View ref={measured("desk:model-trigger")} role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel={`模型：${label()}`}
         onPress={narrow() ? toggle : undefined} accessibilityState={{ expanded: open() }} tooltip={label()} style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2.5 active:bg-fill-weak focus:bg-fill" classList={{ "bg-fill-weak": open() }}>
-        <View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View>
+        <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If>
         {/* The model's name in the subtitle color, the effort beside it dimmer (Desktop-Model-Picker). */}
         <Text class="min-w-0 shrink truncate text-sm font-medium text-subtitle">
-          {`${nextTurnPrefix()}${parts().name}`}
-          <If when={parts().effort}>{effort => <Text class="text-helper">{` ${effort()}`}</Text>}</If>
+          {visibleChoice() ? `${nextTurnPrefix()}${parts().name}` : label()}
+          <If when={visibleChoice() && parts().effort}>{effort => <Text class="text-helper">{` ${effort()}`}</Text>}</If>
         </Text>
         <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("description")} /></View>
       </View>;
@@ -166,78 +170,117 @@ export function ModelPicker(props: ModelPickerProps) {
         if (c && m) select(chooseModel(c, m, value(), props.inThread));
       }])),
     }, { when: "always" });
-    return <View testID="model-picker">
-      <If when={!sameRuntimeOnly()}><View class="m-3 flex-row rounded-full bg-fill-weak p-0.5">
-        <Each of={props.catalogs} key={c => c.runtime}>{c => <View role="radio" testID={`model-runtime:${c().runtime}`}
-          accessibilityLabel={c().runtime} accessibilityState={{ checked: catalog()?.runtime === c().runtime }}
-          onPress={() => tab.set(c().runtime)} class="h-8 min-w-0 flex-1 flex-row items-center justify-center gap-1.5 rounded-full px-2 focus:bg-fill"
-          classList={{ "bg-surface-strong shadow-xs": catalog()?.runtime === c().runtime }}>
-          <View class="shrink-0"><RuntimeMark runtime={c().runtime} /></View><Text class="min-w-0 shrink truncate text-sm" classList={{ "text-title": catalog()?.runtime === c().runtime, "text-description": catalog()?.runtime !== c().runtime }}>{c().runtime}</Text>
-        </View>}</Each>
-      </View></If>
-      <View classList={{ "pt-2": sameRuntimeOnly() }}>
-        <If when={catalog() && EXPERIMENTAL_RUNTIMES.has(catalog()!.runtime)}>
-          <Text testID="model-runtime-experimental" class="px-3 pb-1 text-xs text-description">{`${catalog()!.runtime} 是实验性运行时`}</Text>
-        </If>
-        <If when={catalog()?.disabled && catalog()?.models.length ? catalog()?.unavailable : undefined}>
-          {(reason) => <Text class="px-3 pb-1 text-xs text-description">{reason()}</Text>}
-        </If>
-        <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="px-2 pb-2">
-          <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => <View role="button" testID={`model-option:${m().id}`}
-            ref={selectedModel()?.id === m().id ? (view) => view.reveal({ animated: false }) : undefined}
-            accessibilityLabel={m().name} disabled={disabled()} accessibilityState={{ disabled: disabled(), selected: selectedModel()?.id === m().id }}
-            tooltip={props.disabledReason ?? catalog()?.unavailable}
-            onPress={() => { const c = catalog(); if (c) select(chooseModel(c, m(), value(), props.inThread)); }}
-            class="h-[38px] flex-row items-center gap-2 rounded-xl px-3 focus:bg-fill" classList={{ "bg-fill-weak": selectedModel()?.id === m().id, "opacity-40": disabled() }}>
-            <Text class="min-w-0 flex-1 truncate text-sm font-medium text-title">{m().name}</Text>
-            <If when={selectedModel()?.id === m().id} else={<Text class="shrink-0 text-xs text-helper">{i() < 4 ? `⌥${i() + 1}` : ""}</Text>}>
-              <View class="shrink-0"><Icon name="check" size={16} color={token("title")} /></View>
-            </If>
-          </View>}</Each>
-          <If when={catalog()?.loading}>
-            <Text testID="model-loading" class="px-3 py-2 text-sm text-description">正在读取模型…</Text>
+    return <View ref={measured("desk:model-picker")} testID="model-picker">
+      <View class="gap-1.5 px-3 pt-3">
+        <If when={catalogs().length > 1} else={
+          <If when={catalog()}>
+            {c => <View testID="model-runtime-title" class="h-6 shrink-0 flex-row items-center gap-1.5">
+              <RuntimeMark runtime={c().runtime} size={13} />
+              <Text class="shrink-0 whitespace-nowrap text-[13px] font-medium text-title">{runtimeShort(c().runtime)}</Text>
+            </View>}
           </If>
-          <If when={!catalog()?.loading && !catalog()?.models.length}>
-            <View testID="model-unavailable" tooltip={props.disabledReason ?? catalog()?.unavailable}>
-              <Text class="pb-1 text-xs text-description">{catalog()?.unavailable ?? MISSING_MODEL_CATALOG}</Text>
-              <Button testID="model-use-default" label="使用默认模型" variant="tertiary"
-                disabled={disabled() || !defaultAllowed(catalog())} onPress={() => {
-                  const c = catalog(); if (c && defaultAllowed(c) && !disabled()) { select({ runtime: c.runtime }); open.set(false); }
-                }} />
+        }>
+          <Scroll horizontal testID="model-runtimes" class="h-8 shrink-0 rounded-[8px] bg-fill-weak"
+            contentClass={segmentRail} accessibilityLabel="运行时">
+            <Each of={catalogs()} key={c => c.runtime}>{c => {
+              const active = () => catalog()?.runtime === c().runtime;
+              const measure = measured(`desk:model-runtime:${c().runtime}`);
+              return <View role="radio" testID={`model-runtime:${c().runtime}`}
+                ref={v => { measure(v); if (active()) v?.reveal({ animated: false }); }}
+                accessibilityLabel={c().runtime} accessibilityState={{ checked: active() }}
+                onPress={() => tab.set(c().runtime)} style={segmentShadow(active())}
+                class={`h-7 shrink-0 flex-row items-center gap-1.5 px-2.5 focus:bg-fill ${segmentThumb(active())}`}>
+                <RuntimeMark runtime={c().runtime} size={13} />
+                <Text class={`shrink-0 text-[12.5px] ${segmentLabel(active())}`}>{runtimeShort(c().runtime)}</Text>
+              </View>;
+            }}</Each>
+          </Scroll>
+        </If>
+        <View class="h-6 shrink-0 flex-row items-center gap-2">
+          <If when={catalog()?.version}>{version =>
+            <Text class="min-w-0 shrink truncate font-mono text-xs tabular-nums text-description">{version()}</Text>}
+          </If>
+          <If when={catalog() && EXPERIMENTAL_RUNTIMES.has(catalog()!.runtime)}>
+            <Text testID="model-runtime-experimental" class="shrink-0 whitespace-nowrap rounded-md bg-fill-weak px-1.5 text-[11px] text-description">实验性</Text>
+          </If>
+          <View class="min-w-0 flex-1" />
+          <If when={remaining() !== null}>
+            <Text testID="model-remaining" class={`shrink-0 whitespace-nowrap text-xs tabular-nums ${(remaining() ?? 1) <= 0.15 ? "text-warning-fg" : "text-description"}`}>
+              {`剩余 ${Math.round((remaining() ?? 0) * 100)}%`}
+            </Text>
+          </If>
+          <If when={props.onManage !== undefined}>
+            <View role="button" testID="model-manage" accessibilityLabel="管理运行时" onPress={manage} class="h-6 shrink-0 justify-center rounded-md px-1.5 hover:bg-fill-weak focus:bg-fill">
+              <Text class="whitespace-nowrap text-xs text-description">管理</Text>
             </View>
           </If>
-        </Scroll>
-      </View>
-      <If when={selectedModel()?.efforts?.length}>
-        <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-hairline px-3 py-2">
-          <Text class="shrink-0 text-sm text-body">推理强度</Text>
-          <View class="flex-row rounded-full bg-fill-weak p-0.5">
-            <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => <View role="radio" testID={`model-effort:${e().id}`}
-              accessibilityLabel={e().label} disabled={disabled()} tooltip={props.disabledReason ?? catalog()?.unavailable}
-              accessibilityState={{ checked: value().effort === e().id, disabled: disabled() }}
-              onPress={() => select({ ...value(), effort: e().id }, true)} class="h-8 items-center justify-center rounded-full border px-3 focus:bg-fill"
-              classList={{ "border-border bg-surface-strong shadow-xs": value().effort === e().id, "border-transparent": value().effort !== e().id }}>
-              <Text class="text-sm" classList={{ "font-medium text-title": value().effort === e().id, "text-description": value().effort !== e().id }}>{e().label}</Text></View>}</Each>
-          </View>
         </View>
-      </If>
-      <If when={selectedModel()?.fastOutput}>
-        <View class="flex-row items-center gap-3 px-3 pb-2">
-          <Text class="min-w-0 flex-1 text-sm text-body">快速输出</Text>
-          <View role="switch" testID="model-fast" accessibilityLabel="快速输出" disabled={disabled()}
-            tooltip={props.disabledReason ?? "更快，额度消耗更多"} accessibilityState={{ checked: !!value().fast, disabled: disabled() }}
-            onPress={toggleFast} class="h-5 w-9 shrink-0 justify-center rounded-full px-0.5 focus:border-2 focus:border-primary"
-            classList={{ "bg-primary items-end": !!value().fast, "bg-fill items-start": !value().fast }}><View class="h-4 w-4 rounded-full bg-surface" /></View>
+      </View>
+      <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="gap-0.5 px-2 py-1.5">
+        <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => <View role="button" testID={`model-option:${m().id}`}
+          ref={selectedModel()?.id === m().id ? (view) => view.reveal({ animated: false }) : undefined}
+          accessibilityLabel={m().name} disabled={disabled()} accessibilityState={{ disabled: disabled(), selected: selectedModel()?.id === m().id }}
+          tooltip={props.disabledReason ?? m().description ?? catalog()?.unavailable}
+          onPress={() => { const c = catalog(); if (c) select(chooseModel(c, m(), value(), props.inThread)); }}
+          class="min-h-9 flex-row items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-fill-weak focus:bg-fill"
+          classList={{ "bg-fill-weak": selectedModel()?.id === m().id, "opacity-40": disabled() }}>
+          <View class="min-w-0 flex-1">
+            <Text class="truncate text-[13.5px] font-medium leading-5 text-title">{m().name}</Text>
+            <If when={m().description}>{description =>
+              <Text class="truncate text-xs leading-4 text-description">{description()}</Text>}
+            </If>
+          </View>
+          <If when={selectedModel()?.id === m().id} else={<Text class="shrink-0 text-xs tabular-nums text-helper">{i() < 4 ? `⌥${i() + 1}` : ""}</Text>}>
+            <View class="shrink-0"><Icon name="check" size={16} color={token("title")} /></View>
+          </If>
+        </View>}</Each>
+        <If when={catalog()?.loading}>
+          <Text testID="model-loading" class="px-3 py-2 text-sm text-description">正在读取模型…</Text>
+        </If>
+        <If when={!catalog()?.loading && !catalog()?.models.length}>
+          <View testID="model-unavailable" tooltip={props.disabledReason ?? catalog()?.unavailable}>
+            <Text class="pb-1 text-xs text-description">{catalog()?.unavailable ?? MISSING_MODEL_CATALOG}</Text>
+            <Button testID="model-use-default" label="使用默认模型" variant="tertiary"
+              disabled={disabled() || !defaultAllowed(catalog())} onPress={() => {
+                const c = catalog(); if (c && defaultAllowed(c) && !disabled()) { select({ runtime: c.runtime }); open.set(false); }
+              }} />
+          </View>
+        </If>
+      </Scroll>
+      <If when={selectedModel()?.efforts?.length || selectedModel()?.fastOutput}>
+        <View class="shrink-0 flex-row items-center gap-2 border-t border-hairline px-3 py-2.5">
+          <If when={selectedModel()?.efforts?.length}>
+            <Text class="shrink-0 whitespace-nowrap text-xs text-body" tooltip="←→ 切换思考强度">思考强度</Text>
+            <Scroll horizontal class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
+              <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => {
+                const active = () => value().effort === e().id;
+                return <View role="radio" testID={`model-effort:${e().id}`}
+                  accessibilityLabel={e().label} disabled={disabled()} tooltip={props.disabledReason ?? catalog()?.unavailable}
+                  accessibilityState={{ checked: active(), disabled: disabled() }}
+                  onPress={() => select({ ...value(), effort: e().id }, true)}
+                  class={`h-6 shrink-0 items-center justify-center px-2.5 focus:bg-fill ${segmentThumb(active())}`} style={segmentShadow(active())}>
+                  <Text class={`shrink-0 text-xs ${segmentLabel(active())}`}>{e().label}</Text>
+                </View>;
+              }}</Each>
+            </Scroll>
+          </If>
+          <View class="min-w-0 flex-1" />
+          <If when={selectedModel()?.fastOutput}>
+            <View role="checkbox" testID="model-fast" accessibilityLabel="快速输出" disabled={disabled()}
+              tooltip={props.disabledReason ?? "更快，额度消耗更多"} accessibilityState={{ checked: !!value().fast, disabled: disabled() }}
+              onPress={toggleFast} class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-md px-1 focus:bg-fill">
+              <View class="h-3.5 w-3.5 items-center justify-center rounded-[4px] border"
+                classList={{ "border-primary bg-primary": !!value().fast, "border-border": !value().fast }}>
+                <If when={value().fast}><Icon name="check" size={11} color={token("primary-foreground")} /></If>
+              </View>
+              <Text class="shrink-0 whitespace-nowrap text-xs text-body">快速</Text>
+            </View>
+          </If>
         </View>
       </If>
       <If when={error()}>{e => <Text class="px-3 pb-2 text-sm text-danger">{e()}</Text>}</If>
       <If when={props.inThread && !props.runtimeSwitch ? props.runtimeSwitchReason : undefined}>
         {reason => <Text testID="model-switch-reason" class="px-3 pb-2 text-xs text-description">{reason()}</Text>}
-      </If>
-      <If when={catalog()?.models.length}>
-        <View class="flex-row justify-between gap-2 border-t border-hairline px-3 py-2">
-          <Text class="text-xs text-description">⌥1–4 选模型　←→ 推理强度</Text>
-        </View>
       </If>
     </View>;
   };
@@ -245,16 +288,16 @@ export function ModelPicker(props: ModelPickerProps) {
   // A thread whose source cannot change settings shows the model as plain text, not a control.
   const Static = () => <View testID={props.testID ?? "model-picker-trigger"} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 px-2.5"
     style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }}>
-    <View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View><Text class="min-w-0 shrink truncate text-sm text-description">{label()}</Text>
+    <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If><Text class="min-w-0 shrink truncate text-sm text-description">{label()}</Text>
   </View>;
-  return <If when={props.inThread && !props.onSelect} else={<>
-    <If when={narrow()} else={<Popover placement="top" align="end" offset={props.inThread ? 6 : 80} open={open()}
+  return <If when={noOptions()} else={<If when={props.inThread && !props.onSelect} else={<>
+    <If when={narrow()} else={<Popover placement={props.inThread ? "top" : "bottom"} align="end" offset={8} open={open()}
       onOpenChange={({ open: next }) => {
         if (pending()) return;
         if (next) tab.set(value().runtime);
         error.set(null);
         open.set(next);
-      }} popupStyle={{ width: Math.min(440, windowSize().width - 32), transform: [{ translateX: !props.inThread ? 48 : 0 }] }}
+      }} popupStyle={{ width: Math.min(388, windowSize().width - 32) }}
       popupClass="max-w-full overflow-hidden rounded-2xl border border-hairline bg-popover shadow-lg" trigger={<Trigger />}>
       <If when={open()}>{() => <Contents />}</If>
     </Popover>}>
@@ -308,7 +351,12 @@ export function ModelPicker(props: ModelPickerProps) {
         </View>
       </View>
     </Dialog>
-  </>}><Static /></If>;
+  </>}><Static /></If>}>
+    <View role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel="启用或登录运行时" onPress={manage}
+      class="h-8 shrink-0 flex-row items-center rounded-full bg-warning-bg px-2.5">
+      <Text class="shrink-0 whitespace-nowrap text-[13px] text-warning-fg">启用或登录运行时 →</Text>
+    </View>
+  </If>;
 }
 
 /** A projection may render this for an acknowledged model-change event in the timeline. */
