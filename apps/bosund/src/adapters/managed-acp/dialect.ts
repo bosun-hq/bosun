@@ -76,13 +76,38 @@ export interface ManagedAcpDialect<GrantedEdit = unknown> {
     /** Close: stdin first, then SIGTERM, then SIGKILL. */
     readonly close: { readonly termAfterMs: number; readonly killAfterMs: number };
   };
-  /** The native mode the session is pinned to; any other mode stops the turn. */
-  readonly nativeMode: string;
+  /** The native mode the session is pinned to; any other mode stops the turn. Absent when the runtime pins its own default mode. */
+  readonly nativeMode?: string;
+  /** How `nativeMode` is written on open: force-write even when already reported, or use `session/set_config_option`. */
+  readonly nativeModePin?: {
+    readonly forceOnOpen?: boolean;
+    readonly viaConfigOption?: boolean;
+  };
+  /** Additional session config options pinned on every open/resume (e.g. disabling autopilot), with optional drift guard. */
+  readonly pinConfigOptions?: readonly {
+    readonly configId: string;
+    readonly value: string;
+    readonly forceOnOpen?: boolean;
+    readonly guardDrift?: boolean;
+  }[];
+  /** Optional ACP `authenticate` call after `initialize` before opening a session (never interactive). */
+  readonly authenticate?: {
+    readonly methodId?: string;
+    readonly selectMethod?: (advertised: readonly string[], env: Env) => string | undefined;
+  };
+  /** ACP method used to resume an existing session; defaults to `session/resume`. */
+  readonly resumeMethod?: "session/resume" | "session/load";
+  /** Optional normalizer applied to `tool_call` / `tool_call_update` payloads before grant checks and row rendering. */
+  readonly normalizeToolUpdate?: (update: Json) => Json;
   /** Configuration option ids, and how the effort is named in messages. */
   readonly config: ConfigOptionIds & { readonly effortLabel: string };
   readonly versions: {
     /** The oldest reported version this release runs. */
     readonly minimum: string;
+    /** Accept any reported version format (only quarantine checks apply). */
+    readonly acceptAny?: boolean;
+    /** Optional custom extractor for the runtime version from `initialize` result. */
+    readonly extractFromInit?: (initialized: Json) => string | null;
     /** The writer's mediation revision, kept in each quarantine record. */
     readonly revision: number;
     /** Quarantine records this release supersedes. */

@@ -13,6 +13,11 @@ import type { CodexForkRuntime } from "./codex/reference-fork.ts";
 import type { DshAdapterConfig } from "./dsh/adapter.ts";
 import type { AgyAdapterConfig } from "./agy/adapter.ts";
 import type { AgyState } from "./agy/state.ts";
+import type { ManagedAcpAdapterConfig } from "./managed-acp/adapter.ts";
+import type { ManagedAcpState } from "./managed-acp/state.ts";
+import type { OpenCodeAdapterConfig } from "./opencode/adapter.ts";
+import type { PiAdapterConfig } from "./pi/adapter.ts";
+import type { RuntimeId } from "../runtimes/registry.ts";
 import { probeClaude } from "../inventory/runtimes-probe.ts";
 import { runArgv } from "../exec.ts";
 import { normalizeApprovalMode } from "../approval-policy.ts";
@@ -42,6 +47,13 @@ export interface FactoryOptions {
    * Without a state agy cannot run.
    */
   agy?: { state: AgyState; env?: Record<string, string | undefined> } & Partial<Pick<AgyAdapterConfig, "binary" | "log" | "timing">>;
+  /** Shared states and launch options for other managed-ACP runtimes, keyed by runtime id. */
+  managedAcp?: Partial<Record<RuntimeId, { state?: ManagedAcpState; env?: Record<string, string | undefined> }
+    & Partial<Pick<ManagedAcpAdapterConfig, "binary" | "log" | "timing">>>>;
+  /** Extra OpenCode options (binary, env, timing). */
+  opencode?: Partial<OpenCodeAdapterConfig>;
+  /** Extra Pi options (binary, env, sessionDir, timing). */
+  pi?: Partial<PiAdapterConfig>;
 }
 
 export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory {

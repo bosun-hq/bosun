@@ -2,7 +2,9 @@
 import { readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
 import { readRuntimeUpdate, type RuntimeUpdate } from "./runtime-update.ts";
 
-export const RUNTIME_IDS = ["claude", "codex", "dsh", "agy"] as const;
+export const RUNTIME_IDS = [
+  "claude", "codex", "dsh", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx",
+] as const;
 export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
 export const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ModelEffort = typeof MODEL_EFFORTS[number];

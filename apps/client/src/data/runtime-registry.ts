@@ -168,6 +168,28 @@ const on = (machine: string) => machine ? `${machine} 上` : "这台机器上";
 
 const AGY_MIN_VERSION = "1.5.25";
 
+/** Standard notices emitted by a managed-ACP runtime dialect (§10.5). */
+function managedAcpNotices(id: string, name: string): readonly RuntimeNotice[] {
+  return [
+    { code: `${id}_permission_unavailable`, tone: "warning", title: `${name} 的权限请求无法显示`, body: "已取消这次请求，没有授予任何权限。" },
+    { code: `${id}_mode_changed`, tone: "warning", title: `${name} 自行切换了模式`, body: "Bosun 没有要求这次切换，这一轮已停止。" },
+    { code: `${id}_rules_changed`, tone: "warning", title: "一条适用于此线程的权限规则在这一轮中生效", body: "这一轮已取消；已经执行的操作无法撤销。" },
+    { code: `${id}_unmediated_action`, tone: "danger", title: `${name} 报告了未经批准的操作`, body: `它报告的操作与批准的不同，或者询问过的操作未经批准就完成。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。` },
+    { code: `${id}_quarantined`, tone: "danger", title: `这个版本的 ${name} CLI 已停用`, body: `${name} 在另一个线程中报告了未经批准的操作。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。` },
+    { code: `${id}_config_changed`, line: `${name} 自行改了模型或思考强度，下一条消息前会改回线程的设置` },
+  ];
+}
+
+/** Standard profile statement for a native-mediated experimental runtime. */
+function experimentalStatement(name: string, machine: string): string[] {
+  return [
+    `${name} 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。`,
+    "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
+    `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的权限运行。`,
+    `${name} 是实验性的。`,
+  ];
+}
+
 const ENTRIES = {
   claude: {
     label: "Claude Code",
@@ -316,6 +338,165 @@ const ENTRIES = {
         ...(relaysQuestions ? ["Antigravity 的提问会以提问卡发给你；看起来涉及密码或密钥的提问不会转发。"] : []),
         "Antigravity 是实验性的。",
       ],
+    },
+  },
+  cursor: {
+    label: "Cursor",
+    shortLabel: "Cursor",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 4, onlyWhenReported: true },
+    usage: { title: "Cursor 用量" },
+    subtaskTarget: false,
+    signIn: [{ command: "agent login" }],
+    updates: { cliName: "agent", docs: "https://cursor.com/docs/cli/overview" },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("cursor", "Cursor"),
+    profile: {
+      id: "cursor_native_default",
+      name: "Cursor 执行配置",
+      statement: machine => experimentalStatement("Cursor", machine),
+    },
+  },
+  opencode: {
+    label: "OpenCode",
+    shortLabel: "OpenCode",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 5, onlyWhenReported: true },
+    usage: { title: "OpenCode 用量" },
+    subtaskTarget: false,
+    signIn: [{ command: "opencode auth login" }],
+    updates: {
+      cliName: "opencode",
+      routes: [
+        { kind: "npm_global", channel: "latest", package: "opencode-ai" },
+        { kind: "homebrew", channel: "latest", cask: "opencode" },
+      ],
+      docs: "https://opencode.ai/docs",
+    },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("opencode", "OpenCode"),
+    profile: {
+      id: "opencode_native_default",
+      name: "OpenCode 执行配置",
+      statement: machine => experimentalStatement("OpenCode", machine),
+    },
+  },
+  grok: {
+    label: "Grok",
+    shortLabel: "Grok",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 6, onlyWhenReported: true },
+    usage: { title: "Grok 用量" },
+    subtaskTarget: false,
+    signIn: [
+      { command: "grok login" },
+      { command: "grok login --device-auth", note: "没有浏览器的机器上用这一条" },
+    ],
+    updates: {
+      cliName: "grok",
+      routes: [{ kind: "npm_global", channel: "latest", package: "@xai-official/grok" }],
+      docs: "https://docs.x.ai",
+    },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("grok", "Grok"),
+    profile: {
+      id: "grok_native_default",
+      name: "Grok 执行配置",
+      statement: machine => experimentalStatement("Grok", machine),
+    },
+  },
+  kiro: {
+    label: "Kiro",
+    shortLabel: "Kiro",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 7, onlyWhenReported: true },
+    usage: { title: "Kiro 用量" },
+    subtaskTarget: false,
+    signIn: [{ command: "kiro-cli login" }],
+    updates: {
+      cliName: "kiro-cli",
+      docs: "https://kiro.dev/docs/cli/installation",
+      updatedBy: "由 Kiro CLI 应用更新",
+    },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("kiro", "Kiro"),
+    profile: {
+      id: "kiro_native_default",
+      name: "Kiro 执行配置",
+      statement: machine => experimentalStatement("Kiro", machine),
+    },
+  },
+  pi: {
+    label: "Pi",
+    shortLabel: "Pi",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 8, onlyWhenReported: true },
+    usage: { title: "Pi 用量" },
+    subtaskTarget: false,
+    signIn: [
+      { command: "pi" },
+      { command: "/login", note: "启动后在 Pi 里输入" },
+    ],
+    updates: {
+      cliName: "pi",
+      routes: [{ kind: "npm_global", channel: "latest", package: "@mariozechner/pi-coding-agent" }],
+      docs: "https://github.com/badlogic/pi-mono",
+    },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: [
+      { code: "pi_permission_unavailable", tone: "warning", title: "Pi 的交互请求无法显示", body: "已取消这次请求，没有授予任何权限。" },
+      { code: "pi_rules_changed", tone: "warning", title: "一条适用于此线程的权限规则在这一轮中生效", body: "这一轮已取消；已经执行的操作无法撤销。" },
+    ],
+    profile: {
+      id: "pi_native_default",
+      name: "Pi 执行配置",
+      statement: machine => [
+        "Pi 通过 Bosun 的工具审批扩展在执行命令或写文件前请求你的批准；只读文件读取可能不经询问运行。",
+        "每次请求都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
+        `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的权限运行。`,
+        "Pi 是实验性的。",
+      ],
+    },
+  },
+  muse: {
+    label: "Muse Code",
+    shortLabel: "Muse",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 9, onlyWhenReported: true },
+    usage: { title: "Muse Code 用量" },
+    subtaskTarget: false,
+    signIn: [{ command: "muse login" }],
+    updates: { cliName: "muse", docs: "https://dev.meta.ai/docs/muse-code" },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("muse", "Muse Code"),
+    profile: {
+      id: "muse_native_default",
+      name: "Muse Code 执行配置",
+      statement: machine => experimentalStatement("Muse Code", machine),
+    },
+  },
+  fx: {
+    label: "fx",
+    shortLabel: "fx",
+    experimental: true,
+    mark: { icon: "prompt", color: "description" },
+    settings: { rank: 10, onlyWhenReported: true },
+    usage: { title: "fx 用量" },
+    subtaskTarget: false,
+    signIn: [{ command: "fx login" }],
+    updates: { cliName: "fx", docs: "https://fx.sh/docs" },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    notices: managedAcpNotices("fx", "fx"),
+    profile: {
+      id: "fx_native_default",
+      name: "fx 执行配置",
+      statement: machine => experimentalStatement("fx", machine),
     },
   },
 } as const satisfies Record<RuntimeId, RuntimeSpec>;

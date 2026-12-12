@@ -33,7 +33,7 @@ const ROOT = join(import.meta.dir, "..");
  */
 const EXCEPTIONS: readonly [RegExp, string][] = [
   [/^runtimes\//, "the registry and each runtime's own descriptor module"],
-  [/^adapters\/(claude|codex|dsh|agy)\//, "each runtime's own adapter or managed-ACP dialect"],
+  [/^adapters\/(claude|codex|dsh|agy|cursor|opencode|grok|kiro|pi|muse|fx)\//, "each runtime's own adapter or managed-ACP dialect"],
   [/^testing\/|\.fixture\.ts$|^adapters\/fake\.ts$/, "fixtures"],
   [/^(native-history\/|t3\/|projects\/discover\.ts$|inventory\/(usage-store|log-parsers|ratelimits|claude-usage|runtime-quota-[a-z-]+)\.ts$)/,
     "Claude Code's and Codex's own native data: session history and its import, usage logs and quota"],
@@ -43,14 +43,20 @@ const EXCEPTIONS: readonly [RegExp, string][] = [
 const LINE_EXCEPTIONS: readonly [RegExp, RegExp, string][] = [
   [/^store\.ts$/, /provenance\?\.source === "claude" \|\| provenance\?\.source === "codex"|header\.native\?\.provider === "codex"|header\.data\.runtime === "codex"/,
     "native import provenance in the local store: Claude Code's and Codex's own history formats"],
+  [/^editor\.ts$/, /cursor:\s*\{\s*commands:\s*\["cursor"\]|case "cursor":/,
+    "open-in-editor target for the Cursor IDE application, not the agent runtime"],
+  [/^mcp\/management\.ts$/, /closed\("cursor"\)/,
+    "MCP pagination cursor argument name"],
+  [/^recall\/(session|tools)\.ts$/, /"cursor"/,
+    "recall pagination cursor parameter name"],
 ];
 
-const ID = /(["'`])(claude|codex|dsh|agy)\1/;
-const LABEL = /(===|!==|case)\s*["'`](Claude Code|Claude|Codex|DSH|DeepSeek Harness|Antigravity)["'`]|["'`](Claude Code|Claude|Codex|DSH|DeepSeek Harness|Antigravity)["'`]\s*(===|!==)/;
+const ID = /(["'`])(claude|codex|dsh|agy|cursor|opencode|grok|kiro|pi|muse|fx)\1/;
+const LABEL = /(===|!==|case)\s*["'`](Claude Code|Claude|Codex|DSH|DeepSeek Harness|Antigravity|Cursor|OpenCode|Grok|Kiro|Pi|Muse Code|fx)["'`]|["'`](Claude Code|Claude|Codex|DSH|DeepSeek Harness|Antigravity|Cursor|OpenCode|Grok|Kiro|Pi|Muse Code|fx)["'`]\s*(===|!==)/;
 /** The same value compared with two runtimes' descriptors, on one line or across lines: a closed list written out. */
-const LIST = /([\w.?]+)\s+([!=])==\s+(CLAUDE|CODEX|DSH|AGY)\.id\s*(\|\||&&)\s*\1\s+\2==\s+(CLAUDE|CODEX|DSH|AGY)\.id/;
+const LIST = /([\w.?]+)\s+([!=])==\s+(CLAUDE|CODEX|DSH|AGY|CURSOR|OPENCODE|GROK|KIRO|PI|MUSE|FX)\.id\s*(\|\||&&)\s*\1\s+\2==\s+(CLAUDE|CODEX|DSH|AGY|CURSOR|OPENCODE|GROK|KIRO|PI|MUSE|FX)\.id/;
 /** Two or more runtime descriptors (or their ids) written out as a list, on one line or across lines. */
-const DESCRIPTORS = /\b(CLAUDE|CODEX|DSH|AGY)(\.id)?\s*,\s*(CLAUDE|CODEX|DSH|AGY)(\.id)?\b/;
+const DESCRIPTORS = /\b(CLAUDE|CODEX|DSH|AGY|CURSOR|OPENCODE|GROK|KIRO|PI|MUSE|FX)(\.id)?\s*,\s*(CLAUDE|CODEX|DSH|AGY|CURSOR|OPENCODE|GROK|KIRO|PI|MUSE|FX)(\.id)?\b/;
 
 /** Matches of `pattern` anywhere in the comment-stripped text, reported by the line they start on. */
 function across(lines: string[], pattern: RegExp): number[] {

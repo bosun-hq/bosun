@@ -57,7 +57,9 @@ export const RUNTIME_UPDATE_SKEW_MS = 5 * 60_000;
 /** The reader's own copy of the Antigravity minimum (§10.5): no offer below it is accepted. */
 export const AGY_UPDATE_MINIMUM_VERSION = "1.5.25";
 /** The runtimes with a vendor install and update page, which an expired command falls back to. */
-export const RUNTIME_UPDATE_DOCS_RUNTIMES: ReadonlySet<string> = new Set(["claude", "agy"]);
+export const RUNTIME_UPDATE_DOCS_RUNTIMES: ReadonlySet<string> = new Set([
+  "claude", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx",
+]);
 
 const FIELDS = new Set(["v", "kind", "source", "channel", "status", "latest", "offer", "hint", "reason", "checkedAt"]);
 const NEWER_DOCS = ["ambiguous_copy", "needs_elevation", "manager_unverified", "unpinnable_gated"];

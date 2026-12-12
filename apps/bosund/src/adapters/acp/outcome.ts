@@ -12,6 +12,8 @@ export interface AcpOutcomeProfile {
   displayName: string;
   /** An HTTP 429 in the data of a generic error code is reported as a usage limit. */
   http429UsageLimit: boolean;
+  /** Additional runtime-specific JSON-RPC error codes that denote a rate / usage limit. */
+  rateLimitCodes?: readonly number[];
 }
 
 type Instantiated<T> = T extends { failure: FailureTemplate } ? Omit<T, "failure"> & { failure: Failure } : T;
@@ -96,6 +98,9 @@ export function promptError(profile: AcpOutcomeProfile, error: unknown, context:
   }
   const entry = errorEntry(profile, error.code);
   if (entry?.kind === "cancelled") return { kind: "cancelled" };
+  if (typeof error.code === "number" && profile.rateLimitCodes?.includes(error.code)) {
+    return { kind: "usage_limit", failure: usageLimit(context.account, undefined, retryAfter(error.retryAfter, error.receivedAt)) };
+  }
   if (profile.http429UsageLimit && entry?.kind !== "failure" && error.status === 429) {
     return { kind: "usage_limit", failure: usageLimit(context.account, undefined, retryAfter(error.retryAfter, error.receivedAt)) };
   }

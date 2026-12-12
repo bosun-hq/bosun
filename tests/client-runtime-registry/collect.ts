@@ -5,12 +5,17 @@ import type { RuntimeSummary } from "@bosun/identity";
 import type { RecordBody } from "@bosun/protocol";
 import { byTestID, render, texts } from "./render";
 
-const IDS = ["claude", "codex", "dsh", "agy", "zz"] as const;
-const LABELS = ["Claude Code", "Codex", "DSH", "Antigravity", "zz"] as const;
+const IDS = ["claude", "codex", "dsh", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx", "zz"] as const;
+const LABELS = ["Claude Code", "Codex", "DSH", "Antigravity", "Cursor", "OpenCode", "Grok", "Kiro", "Pi", "Muse Code", "fx", "zz"] as const;
 /** Strings no runtime has as its label, to pin how substring and exact matching treat an unknown one. */
 const ODD = ["", "Claude", "claude", "Code", "Foo Code", "myCodex", "aClaudeB", "DSH2", "CodexClaude", "ClaudeDSH", "DSHCodex",
   "AntigravityX", "Antigravity CLI", "DeepSeek", "toolong".repeat(12)];
-const PROFILES = ["dsh_native_default", "agy_native_default", "nova_native_default"] as const;
+const PROFILES = [
+  "dsh_native_default", "agy_native_default",
+  "cursor_native_default", "opencode_native_default", "grok_native_default",
+  "kiro_native_default", "pi_native_default", "muse_native_default", "fx_native_default",
+  "nova_native_default",
+] as const;
 const MACHINE = "Mac mini";
 
 type Any = any;
@@ -113,10 +118,10 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
 
   // ---- offering a runtime --------------------------------------------------------------------------------------------
   const everything = (extra: Record<string, unknown> = {}, rows: Record<string, unknown> = {}) =>
-    machine(IDS.slice(0, 4).map(id => runtime(id, { profiles: [`${id}_native_default`], ...rows })), { taskProfileChildren: true, ...extra });
+    machine(IDS.slice(0, -1).map(id => runtime(id, { profiles: [`${id}_native_default`], ...rows })), { taskProfileChildren: true, ...extra });
   const reversed = () => ({ ...everything(), runtimes: [...everything().runtimes].reverse() });
   const model = (id: string) => ({ id, label: id.toUpperCase(), efforts: ["low", "high"], defaultEffort: "high", fast: true, default: true });
-  const bareRows = IDS.slice(0, 4).map(id => runtime(id));
+  const bareRows = IDS.slice(0, -1).map(id => runtime(id));
   const states: Record<string, Any> = {
     ready: everything(),
     reversedReport: reversed(),
@@ -251,7 +256,7 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
     named: profiles.agyRowBlock(states[key].runtimes[3], MACHINE) ?? null,
     unnamed: profiles.agyRowBlock(states[key].runtimes[3], "") ?? null,
   }));
-  out.consent = each([...PROFILES.slice(0, 2)], id => ({
+  out.consent = each([...PROFILES.slice(0, -1)], id => ({
     name: profiles.profileName(id),
     statement: profiles.profileStatement(id, MACHINE),
     create: profiles.consentSheet(id, MACHINE, { kind: "create", project: "pay-core" }),
