@@ -2,7 +2,7 @@
 // `.btn`, `.icon-btn`, `.badge`, `.task`, `.task-foot` and `.chip`, in theme.json's tokens.
 import { effect, Image, type JSX, signal, Text, token, type TouchPoint, View, type ViewRef } from "nsh";
 import { asGroup } from "./a11y";
-import { seriesOf, tileClasses, tileGlyph } from "../data/runtime-registry";
+import { runtimeByLabel, seriesOf, tileClasses, tileGlyph } from "../data/runtime-registry";
 import type { PressProps } from "./decisionGuard";
 import arrowUp from "../../assets/icons/arrow-up.svg";
 import asterisk from "../../assets/icons/asterisk.svg";
@@ -202,11 +202,12 @@ const tileStatusClass: Record<Exclude<TileStatus, null>, string> = {
  * (an asterisk for Claude, a hexagon for Codex). */
 export function RuntimeTile(props: { runtime: string; status?: TileStatus; size?: number; brand?: boolean; label?: string; statusTestID?: string }) {
   const size = () => props.size ?? 18;
+  const mark = () => props.brand ? runtimeByLabel(props.runtime)?.mark : undefined;
   const glyph = (): IconName => !props.brand ? "prompt" : tileGlyph(props.runtime);
   return (
     <View accessibilityLabel={props.label} class="items-center justify-center" style={{ width: size(), height: size(), borderRadius: size() <= 14 ? 4 : 6 }}
-      classList={tileClasses(props.runtime)}>
-      <Icon name={glyph()} size={Math.round(size() * 0.67)} color={seriesInk(props.runtime)} />
+      classList={mark() ? { [mark()!.tile]: true } : tileClasses(props.runtime)}>
+      <Icon name={glyph()} size={Math.round(size() * 0.67)} color={mark() ? token(mark()!.color) : seriesInk(props.runtime)} />
       <If when={props.status}>
         {(st) => (
           <View

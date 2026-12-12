@@ -329,7 +329,7 @@ export class Bosund {
   private readonly prs: PrWatchers;
   private readonly githubPreviews: GitHubPreviews;
   private readonly activePreviews = new Set<string>();
-  private readonly activeQuotaRefreshes = new Map<string, Promise<void>>();
+  private readonly activeRefreshes = new Map<string, Promise<void>>();
   private checkingPreviewReply = false;
   private readonly t3Publisher: T3Publisher;
   private t3Publication: Promise<void> | undefined;
@@ -2795,7 +2795,7 @@ export class Bosund {
                  (!(scratchOperation || operation.op === CAPTURE_REF) || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(isPrReadOperation(operation.op) || isGitHubPreviewOp(operation.op)) || known.outcome !== "accepted:applied") &&
                  (!known.resultQueued || FORK_CLIENT_OPS.has(operation.op) || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
-                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
+                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "runtime_refresh" || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
                    (operation.op === "thread_create" && typeof operation.thread === "string" && store.scratchRemoval(operation.thread)) ||
                     operation.op === PROJECT_REMOVE || operation.op === RECALL_GRANT || checkout || deletion || isGitHubPreviewOp(operation.op))) {
         this.sendMailbox(known.result);
@@ -2979,14 +2979,14 @@ export class Bosund {
       } else if (op === CODEX_RESET_CREDIT_DETAILS) {
         if (rejection) throw new CommandError(rejection);
         result = await this.readCodexResetCredits(opened, session);
-      } else if (op === "quota_refresh") {
+      } else if (op === "quota_refresh" || op === "runtime_refresh") {
         if (rejection) throw new CommandError(rejection);
         const refreshKey = JSON.stringify([sender.device, envelope.id]);
-        if (this.activeQuotaRefreshes.has(refreshKey)) return;
-        if (this.activeQuotaRefreshes.size >= 4) throw new CommandError("busy");
+        if (this.activeRefreshes.has(refreshKey)) return;
+        if (this.activeRefreshes.size >= 4) throw new CommandError("busy");
         // Run quota probes off the serial command chain so a slow probe never stalls approvals or interrupts.
-        const task = this.finishQuotaRefreshCommand(opened, digest, session, ack, persist, refreshKey);
-        this.activeQuotaRefreshes.set(refreshKey, task);
+        const task = this.finishRefreshCommand(opened, digest, session, ack, persist, refreshKey);
+        this.activeRefreshes.set(refreshKey, task);
         if (detachQuota) {
           void task;
           return;
@@ -3611,7 +3611,7 @@ export class Bosund {
     }
   }
 
-  private async finishQuotaRefreshCommand(
+  private async finishRefreshCommand(
     opened: OpenedCommand,
     digest: string,
     session: number,
@@ -3624,7 +3624,17 @@ export class Bosund {
     try {
       let result: CommandDisposition;
       try {
-        result = await this.handleQuotaRefreshCommand(opened, session);
+        if (opened.body.op === "runtime_refresh") {
+          this.authorizeCommand(opened);
+          if (Object.keys(opened.body).some(key => key !== "op" && key !== "ckpt")) throw new CommandError("invalid");
+          if (!this.inventory) throw new CommandError("unavailable");
+          await this.inventory.refresh();
+          await this.runtimeUpdates?.refresh();
+          if (session === this.session && !this.stopping) this.publishInventory(true);
+          result = { outcome: "accepted", disposition: "applied" };
+        } else {
+          result = await this.handleQuotaRefreshCommand(opened, session);
+        }
       } catch (error) {
         if (error instanceof CommandError || error instanceof ProtocolError) {
           result = { outcome: "rejected", reason: resultReason(error.code) };
@@ -3648,9 +3658,9 @@ export class Bosund {
         result = { outcome: "rejected", reason: resultReason(code) };
       }
       persist({ kind: "final", result });
-      if (this.finishCommand(envelope.id, sender, digest, "quota_refresh", "", result)) ack();
+      if (this.finishCommand(envelope.id, sender, digest, opened.body.op, "", result)) ack();
     } finally {
-      this.activeQuotaRefreshes.delete(refreshKey);
+      this.activeRefreshes.delete(refreshKey);
     }
   }
 
@@ -5102,7 +5112,7 @@ export class Bosund {
       op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;

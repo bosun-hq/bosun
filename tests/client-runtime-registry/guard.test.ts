@@ -1,3 +1,4 @@
+import { RUNTIMES, tileGlyph } from "../../apps/client/src/data/runtime-registry";
 // Everything the client knows about a runtime is in apps/client/src/data/runtime-registry.ts. This scan walks every other
 // source file of the client and fails on the ways a per-runtime decision gets written down again:
 //   literal  a runtime's id, profile id or label as a string: `x === "codex"`, `case "DSH":`, `["claude", "codex"]`
@@ -141,4 +142,9 @@ describe("runtimes are named only by the registry", () => {
     expect(Object.keys(ALLOWED_FILES).filter(file => !hits.some(hit => hit.file === file))).toEqual([]);
     expect(Object.keys(ALLOWED).filter(key => !hits.some(hit => hit.key === key))).toEqual([]);
   });
+});
+
+test("each registered runtime has its own branded tile mark and colour", () => {
+  expect(new Set(RUNTIMES.map(rt => tileGlyph(rt.label))).size).toBe(RUNTIMES.length);
+  expect(new Set(RUNTIMES.map(rt => rt.mark.color)).size).toBe(RUNTIMES.length);
 });

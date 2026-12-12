@@ -1,3 +1,4 @@
+import type { RuntimeId } from "../../data/runtime-registry";
 // Navigation of the iPhone shell: four tabs at the root, pages pushed over them (the tab bar leaves while
 // a page is up, as in Mobile-Thread / -NewThread / -Machine), and one sheet at a time over everything.
 import type { GitHubTarget } from "@bosun/protocol";
@@ -12,6 +13,8 @@ export type MobileRoute =
   | { kind: "root" }
   | { kind: "thread"; id: ThreadId }
   | { kind: "new" }
+  | { kind: "runtime-usage"; runtime: RuntimeId }
+  | { kind: "runtime"; id: MachineId; runtime: RuntimeId }
   | { kind: "machine"; id: MachineId }
   | { kind: "settings"; page: MobileSettingsPage }
   /** A pull request or issue of a thread, read from the thread's machine (Desktop-PR-Issue in one column). */

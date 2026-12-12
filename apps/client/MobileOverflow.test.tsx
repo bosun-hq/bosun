@@ -318,7 +318,8 @@ for (const width of WIDTHS) {
     expect(version).toBeDefined();
     expect(login).toBeDefined();
     expect(right(login)).toBeLessThanOrEqual(width + EPS);
-    expect(right(version)).toBeLessThanOrEqual(login.x - 4 + EPS);
+    expect(right(version)).toBeLessThanOrEqual(width + EPS);
+    expect(version.y + version.h).toBeLessThanOrEqual(login.y + EPS);
   });
 
   test(`github PR summary at ${width}pt: failed-checks note aligns with tabs and segmented track stays compact inside 44pt targets`, async () => {

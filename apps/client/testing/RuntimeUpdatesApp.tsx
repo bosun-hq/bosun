@@ -6,7 +6,8 @@ import type { Machine } from "../src/data/types";
 import { createStore } from "../src/store";
 import { SettingsPage } from "../src/ui/settings/SettingsPage";
 import { TerminalDock } from "../src/ui/TerminalPanel";
-import { MachineScreen } from "../src/ui/mobile/MachineScreen";
+import { createMobileNav } from "../src/ui/mobile/nav";
+import { MachineScreen, RuntimeScreen } from "../src/ui/mobile/MachineScreen";
 import { FakeDataSource } from "./fixtures/fake";
 
 // Runtime CLI update hints (protocol §5.16) on a scripted machine. Params:
@@ -94,12 +95,19 @@ mount(() => {
   keymap.bind({ "alt+g": () => store.machines.set(store.machines().map(machine =>
     machine.id === "mac-mini" ? { ...machine, online: false } : machine)), "alt+s": () => closed.set(false) }, { when: "always" });
   cleanup(() => store.dispose());
+  const nav = createMobileNav();
+  const selectedRuntime = () => {
+    const route = nav.stack.routes().at(-1);
+    return route?.kind === "runtime" ? route.runtime : undefined;
+  };
+  const env = { store, nav, bottomInset: () => 0, now: Date.now };
   const page = param("page", "machines");
   return <View class="flex-1 bg-background">
     <If when={!closed()} else={<If when={store.terminalOpen()}><TerminalDock store={store} /></If>}>
       <If when={page === "mobile"} else={<SettingsPage store={store} close={() => closed.set(true)}
         initialPage={page === "runtimes" ? "runtimes" : "machines"} initialMachine="mac-mini" />}>
-        <MachineScreen id="mac-mini" env={{ store, nav: { pop: () => {} }, bottomInset: () => 0, now: () => Date.now() } as never} />
+        <If when={selectedRuntime()} else={<MachineScreen env={env} id="mac-mini" />}>{runtime =>
+          <RuntimeScreen env={env} id="mac-mini" runtime={runtime()} />}</If>
       </If>
     </If>
     <Text testID="inputs">{`input ${inputs()}`}</Text>

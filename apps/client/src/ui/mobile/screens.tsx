@@ -1,12 +1,15 @@
 // The registry of the iPhone screens. Each screen is a component of its own file; this file only says which route or tab
 // shows which, so the screens' tasks do not touch one another.
-import type { JSX } from "nsh";
+import { View, type JSX } from "nsh";
 import { ApproveDeviceSheet } from "./account/Approve";
 import { ArtifactScreen } from "./ArtifactScreen";
 import type { MobileEnv } from "./env";
 import { GitHubScreen } from "./GitHubScreen";
 import { IncomingTasksScreen } from "./IncomingTasksScreen";
-import { MachineScreen } from "./MachineScreen";
+import { runtimeNames } from "../../data/runtime-registry";
+import { NavHeader } from "./kit";
+import { UsageView } from "../usage/UsageView";
+import { MachineScreen, RuntimeScreen } from "./MachineScreen";
 import { ModelSheet, ThreadModelSheet } from "./ModelSheet";
 import { ModeSheet } from "./ModeSheet";
 import type { MobileRoute, MobileSheet, MobileTab } from "./nav";
@@ -29,6 +32,11 @@ export function routeScreen(route: Exclude<MobileRoute, { kind: "root" }>, env: 
   switch (route.kind) {
     case "thread": return <ThreadScreen env={env} id={route.id} />;
     case "new": return <NewThreadScreen env={env} />;
+    case "runtime-usage": return <View class="min-h-0 flex-1">
+      <NavHeader title="用量" backLabel={runtimeNames[route.runtime]} onBack={env.nav.pop} />
+      <UsageView store={env.store} />
+    </View>;
+    case "runtime": return <RuntimeScreen env={env} id={route.id} runtime={route.runtime} />;
     case "machine": return <MachineScreen env={env} id={route.id} />;
     case "settings": return <SettingsPageScreen env={env} page={route.page} />;
     case "github": return <GitHubScreen env={env} thread={route.thread} target={route.target} />;
