@@ -65,7 +65,7 @@ export function RuntimeRow(props: Context & { runtime: RuntimeSummary; selected:
   return <View class="py-1">
     <View class="flex-row items-center gap-2">
       <View role="button" testID={`settings-runtime:${props.machine.id}:${rt().id}`}
-        accessibilityState={{selected: props.selected}} accessibilityLabel={`${name()}，${rt().version ?? ""}，${status()}，详情`} onPress={props.open}
+        accessibilityState={{selected: props.selected}} accessibilityLabel={[name(), rt().version, status(), "详情"].filter(Boolean).join("，")} onPress={props.open}
         class="min-h-[62px] min-w-0 flex-1 flex-row items-center gap-3 rounded-lg hover:bg-fill-weak focus-visible:ring-2 focus-visible:ring-ring" classList={{ "opacity-50": off() }}>
         <RuntimeTile runtime={name()} size={32} brand />
         <View class="min-w-0 flex-1 gap-1">

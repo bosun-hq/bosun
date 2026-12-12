@@ -192,6 +192,7 @@ for (const platform of ["macos", "ios"] as const) {
     await app.waitFor(page);
     await app.press(page);
     await app.waitFor("id:settings-runtime:mini:codex");
+    expect(app.shows("label:Codex，API 密钥授权，详情")).toBe(true);
     await app.press("id:settings-runtime:mini:codex");
     await app.waitFor("id:runtime-detail:codex");
     expect(app.texts().join(" ")).toContain("API 密钥授权");
