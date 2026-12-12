@@ -25,20 +25,13 @@ test("status line joins only the facts that are known", () => {
   expect(cleanupOptions.map(option => option.value)).toEqual(["off", "1h", "2h", "6h", "24h"]);
 });
 
-test("machine page matches the board: header, runtimes, intake and removal, with the unread ones disabled", async () => {
+test("the machine page keeps header, intake and removal together, with the unread ones disabled", async () => {
   const app = await launch();
   await app.waitFor("id:settings-machine-page");
   const texts = app.texts();
   expect(texts).toContain("Mac mini");
   expect(texts).toContain("在线 · 最后通信刚刚 · macOS");
-  expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(true);
-  expect(texts).toContain("Claude Code");
-  expect(texts).toContain("2.1.323");
-  expect(texts.join(" ")).toContain("剩余 96%");
-  expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
-  await app.press("id:settings-runtime:mac-mini:dsh");
-  await app.waitFor("id:runtime-detail:dsh");
-  expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
+  expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(false);
   for (const text of ["重命名", "接单权限", "自动接受来自", "移除这台机器", "移除…", "接受其他机器派来的任务", "子任务最高运行模式", "允许的工作目录"]) {
     expect(texts).toContain(text);
   }
@@ -82,6 +75,8 @@ test("without a signing client the cleanup row and its section are not drawn", a
   await app.waitFor("id:settings-machine-page");
   expect(app.shows("id:settings-workspace-cleanup")).toBe(false);
   expect(app.shows("text:工作区")).toBe(false);
+  expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(false);
+  await app.press("id:settings-nav:runtimes");
   expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(true);
 });
 
@@ -100,9 +95,11 @@ test("an offline machine keeps its facts but offers no cleanup change", async ()
   await app.waitFor("id:settings-machine-page");
   const texts = app.texts();
   expect(texts).toContain("离线 · 最后通信2 小时前 · macOS");
-  expect(texts).toContain("2.1.300");
-  expect(texts).toContain("未登录");
-  expect(texts).toContain("0.9.1");
+  expect(app.shows("id:settings-workspace-cleanup")).toBe(false);
+  await app.press("id:settings-nav:runtimes");
+  expect(app.texts()).toContain("2.1.300");
+  expect(app.texts()).toContain("未登录");
+  expect(app.texts()).toContain("0.9.1");
   // DSH is the only runtime missing from this inventory.
   expect(app.shows("id:settings-runtime:macbook:dsh")).toBe(false);
   expect(app.shows("id:settings-workspace-cleanup")).toBe(false);
@@ -118,7 +115,7 @@ test("a machine with unknown presence shows its name without a status line", asy
   expect(app.shows("id:settings-runtime:relay-down:claude")).toBe(false);
 });
 
-test("runtimes page has a selector for reporting machines, built on the same rows", async () => {
+test("runtimes page has a selector for reporting machines, and owns runtime details", async () => {
   const app = await launch({ page: "runtimes" });
   await app.waitFor("id:settings-runtimes-page");
   const texts = app.texts();
@@ -127,10 +124,18 @@ test("runtimes page has a selector for reporting machines, built on the same row
   // dev-vm and demo-linux reported no inventory.
   expect(texts).not.toContain("dev-vm");
   expect(texts).not.toContain("demo-linux");
-  expect(texts.join(" ")).toContain("剩余 96%");
   expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(true);
-  await app.press("id:runtime-machine");
+  expect(texts).toContain("Claude Code");
+  expect(texts).toContain("2.1.323");
+  expect(texts.join(" ")).toContain("剩余 96%");
+  expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
+  await app.press("id:settings-runtime:mac-mini:dsh");
+  await app.waitFor("id:runtime-detail:dsh");
+  expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
+  await app.press("id:settings-runtime:mac-mini:dsh");
+  expect(app.shows("id:runtime-detail:dsh")).toBe(false);
   await app.press("id:runtime-machine:macbook");
+  await app.press("id:settings-runtime:macbook:codex");
   await app.waitFor("id:runtime-detail:codex");
   expect(app.shows("id:settings-runtime:mac-mini:claude")).toBe(false);
   expect(app.shows("id:settings-workspace-cleanup")).toBe(false);

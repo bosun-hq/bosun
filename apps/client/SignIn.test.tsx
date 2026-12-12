@@ -11,8 +11,8 @@ const desktop = async (params: Record<string, string> = {}) => {
   const app = await open("./testing/SignInApp.tsx", { platform: "macos", width: 1440, height: 1000, host: { params }, clock: {} });
   await app.wait(500); // Let the scripted connection finish.
   await app.press("id:settings");
-  await app.press("id:settings-nav:machines");
-  await app.waitFor("id:settings-machine-page");
+  await app.press("id:settings-nav:runtimes");
+  await app.waitFor("id:settings-runtimes-page");
   return app;
 };
 const phone = async () => {
@@ -22,16 +22,15 @@ const phone = async () => {
 };
 const calls = (app: App) => app.texts().find(text => text.startsWith("open ") || text === "input") ?? "";
 
-test("the machine page and the runtimes page say whose subscription or key the runtimes use", async () => {
+test("only the runtime center states the credential policy for all machines", async () => {
   const app = await desktop();
-  expect(app.shows("id:settings-runtimes-statement")).toBe(true);
-  expect(app.texts()).toContain(RUNTIME_CREDENTIAL_STATEMENT);
-  await app.press("id:settings-nav:runtimes");
-  await app.waitFor("id:settings-runtimes-page");
+
   // The page of several machines says where each one's credentials are, not "this machine".
   expect(app.shows("id:settings-runtimes-statement")).toBe(true);
   expect(app.texts()).toContain(RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES);
   expect(app.texts()).not.toContain(RUNTIME_CREDENTIAL_STATEMENT);
+  await app.press("id:settings-nav:machines");
+  expect(app.shows("id:settings-runtimes-statement")).toBe(false);
 });
 
 test("the phone's runtimes group carries the same sentence", async () => {
@@ -86,7 +85,7 @@ test("the terminal shortcut closes settings, opens one terminal in the latest th
   await app.press("id:sign-in-terminal-open");
   await app.waitFor("id:terminal-dock >> id:terminal-view");
   await app.waitFor("id:terminal-tab:tab_1");
-  expect(app.shows("id:settings-machine-page")).toBe(false);
+  expect(app.shows("id:settings-runtimes-page")).toBe(false);
   expect(app.shows("id:sign-in-sheet")).toBe(false);
   expect(app.count("id:terminal-tab:tab_2")).toBe(0);
   await app.wait(1000);

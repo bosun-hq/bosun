@@ -3,12 +3,15 @@ import { expect, open, test } from "nsh/test";
 const permissions = (params: Record<string, string> = { permissions: "1" }) =>
   open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000, host: { params } });
 
-test("no machine advertises anything: the page is not in the navigation", async () => {
+test("without machine support the page explains how to enable each capability", async () => {
   const app = await open("./testing/SettingsTestApp.tsx", { platform: "macos", width: 1440, height: 1000 });
   await app.waitFor("id:settings-nav:runtimes");
   await app.wait(200);
-  expect(app.shows("id:settings-nav:permissions")).toBe(false);
-  expect(app.texts()).not.toContain("权限");
+  await app.press("id:settings-nav:permissions");
+  expect(app.shows("id:settings-permissions-page")).toBe(false);
+  expect(app.texts()).toContain("连接支持审批规则的机器后，可在这里管理规则。");
+  await app.press("id:settings-tab:mcp");
+  expect(app.texts()).toContain("连接上报 MCP 服务器的机器后，可在这里管理工具权限。");
 });
 
 test("a machine that advertises nothing is not listed, even when others are", async () => {
@@ -102,11 +105,13 @@ test("a capped machine does not offer the modes above its cap and rules it does 
   expect(app.shows("id:permission-rule:r1")).toBe(true);
 });
 
-test("no runtime advertises rules: the page is not in the navigation", async () => {
+test("no runtime advertises rules: no rule editor", async () => {
   const app = await permissions({ permissions: "norules" });
   await app.waitFor("id:settings-nav:runtimes");
   await app.wait(200);
-  expect(app.shows("id:settings-nav:permissions")).toBe(false);
+  await app.press("id:settings-nav:permissions");
+  expect(app.shows("id:settings-permissions-page")).toBe(false);
+  expect(app.texts()).toContain("连接支持审批规则的机器后，可在这里管理规则。");
 });
 
 test("session rules are in their own section and can only be revoked", async () => {

@@ -1,10 +1,10 @@
-// Settings → 机器 → MCP 服务器 and 权限规则 (Desktop-MCP "设置 · 机器 · MCP", protocol §5.10): the machine's MCP servers with each tool's
+// Settings → 权限与 MCP → MCP 服务器 and 权限规则 (Desktop-MCP "设置 · 机器 · MCP", protocol §5.10): the machine's MCP servers with each tool's
 // 每次询问 / 始终允许 / 禁止, and the rules the machine holds with 撤销. Drawn only for a machine that advertised `mcpServers` in its signed
 // inventory. Every value is the verified inventory's, never the one just pressed; the signed commands, their gating and every refusal's
 // wording are in ./mcp-editor.ts, src/data/mcp-guards.ts and src/data/mcp-settings.ts. 始终允许, and 撤销 of a deny or ask rule (which can
 // widen what runs), need the person's confirmation. Names come from the machine: they are drawn through `displayName` and clipped in
 // titles, buttons and labels; the row keeps the full name.
-import { effect, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { effect, signal, Text, untracked, View, windowSize } from "nsh";
 import {
   allowConfirmLabel, allowLines, allowRequest, allowTitle, capRows, clip, decisionLabels, decisionTones, dialogHeight, displayName, mcpFailureMessages,
   openByDefault, revokeConfirmLabel, revokeLines, revokeRequest, revokeTitle, riskLabels, ruleRows, ruleTitle, ruleWhere, rulesFooter, serverMark,
@@ -18,24 +18,12 @@ import type { Store } from "../../store";
 import { Badge, Button } from "../kit";
 import { Bullets, Modal } from "./AccountPage";
 import { canRetry, mcpEditor, ruleKey, toolKey, type McpEditor, type Outcome } from "./mcp-editor";
-import { Section } from "./parts";
+import { Section, Segments } from "./parts";
 
 /** The board's three segments: the raised one is what the machine reports. A segment the tool cannot take is disabled. */
 function Segmented(props: { id: string; label: string; value: McpSettingValue; enabled: boolean; tool: McpToolSummary; pick: (value: McpSettingValue) => void }) {
-  return <View role="radiogroup" accessibilityLabel={props.label} class="h-8 shrink-0 flex-row items-center gap-0.5 rounded-full bg-fill-weak p-0.5"
-    classList={{ "opacity-60": !props.enabled }}>
-    <Each of={settingOptions}>{option => {
-      const on = () => props.value === option().value;
-      const usable = () => props.enabled && settingOffered(props.tool, option().value);
-      return <View role="radio" testID={`${props.id}:${option().value}`} accessibilityLabel={`${props.label}：${option().label}`}
-        accessibilityState={{ checked: on(), selected: on() }} disabled={!usable()}
-        onPress={() => { if (usable() && !on()) props.pick(option().value); }}
-        class="h-7 shrink-0 justify-center rounded-full px-2.5" classList={{ "bg-surface shadow-xs": on() }}
-        focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 1, outlineColor: token("ring") }}>
-        <Text class="text-xs font-medium" classList={{ "text-title": on(), "text-description": !on(), "opacity-40": !settingOffered(props.tool, option().value) }}>{option().label}</Text>
-      </View>;
-    }}</Each>
-  </View>;
+  return <Segments id={props.id} label={props.label} value={props.value} disabled={!props.enabled}
+    options={settingOptions.map(option => ({ ...option, disabled: !settingOffered(props.tool, option.value) }))} onChange={props.pick} />;
 }
 
 function Note(props: { id: string; text: string | undefined; failed: boolean }) {

@@ -269,11 +269,14 @@ test("desktop Usage & FishCharts: overage quota clamped, 100% pace inside bar, F
 test("desktop Settings MachinePage at 960x600: sidebar machine name stays single-line inside nav and overage runtime bar is clamped", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600, host: { params: { scene: "settings", mode: "machine" } } });
   await app.waitFor("id:settings-machine-page");
-  const f = await readFrames(app, "desk:settings-rt-fill:claude:five_hour");
+  const f = await readFrames(app, "desk:settings-machine-label:mbp");
   const nav = f["desk:settings-nav"]!;
   const label = f["desk:settings-machine-label:mbp"]!;
-  const track = f["desk:settings-rt-track:claude:five_hour"]!;
-  const fill = f["desk:settings-rt-fill:claude:five_hour"]!;
+  await app.press("id:settings-nav:runtimes");
+  await app.press("id:settings-runtime:mac-mini:claude");
+  const runtime = await readFrames(app, "desk:settings-rt-fill:claude:five_hour");
+  const track = runtime["desk:settings-rt-track:claude:five_hour"]!;
+  const fill = runtime["desk:settings-rt-fill:claude:five_hour"]!;
   expect(inside(label, nav)).toBe(true);
   expect(label.h).toBeLessThanOrEqual(22 + EPS);
   expect(fill.w).toBeLessThanOrEqual(track.w + EPS);

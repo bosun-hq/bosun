@@ -1,10 +1,15 @@
-import { effect, type InputRef, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { effect, type InputRef, platform, Scroll, type ScrollRef, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import type { Notifier } from "../../notify/notifier";
 import { NotificationSettings } from "../Notifications";
-import { ChromeBar, SidebarHeader } from "../WindowChrome";
+import { titleBar } from "nsh/desktop";
+import { ChromeBar } from "../WindowChrome";
 import { closeGuard } from "../closeGuard";
-import { Choice } from "./parts";
+import { Choice, MachineTabs, Segments, Unavailable } from "./parts";
+import { RUNTIMES } from "../../data/runtime-registry";
+import { UsageSourcesPage } from "./UsageSources";
+import { McpSections } from "./McpSection";
+import { ScratchSection } from "./ScratchSection";
 import { readChatSettings } from "../../data/chatSettings";
 import { DEFAULT_LIMIT_SETTINGS } from "../../data/limits";
 import type { Store } from "../../store";
@@ -36,24 +41,31 @@ import { createAppearance, type Appearance } from "../../appearance";
 import { compositionTracker } from "../ime";
 import { bindShortcut, shortcutHint } from "../shortcuts";
 
-export type SettingsSection = "general" | "appearance" | "notifications" | "chat" | "machines" | "projects" | "runtimes" | "permissions" | "account" | "privacy" | "storage" | "publish" | "import" | "about";
-type NavItem = { id: SettingsSection; label: string; icon: SettingsIconName; group: number };
+type Page = "account" | "runtimes" | "machines" | "projects" | "permissions" | "general" | "chat" | "usage-sources" | "privacy";
+// Preserve existing links from notifications, publish, storage, T3 and preference commands.
+export type SettingsSection = Page | "appearance" | "notifications" | "storage" | "publish" | "import" | "about" | "mcp";
+const groups = ["账号", "Agent 与环境", "应用", "数据与工具"];
+type NavItem = { id: Page; label: string; icon: SettingsIconName; group: number; keywords: string };
 const navigation: NavItem[] = [
-  { id: "general", label: "通用", icon: "settings", group: 0 },
-  { id: "appearance", label: "外观", icon: "contrast", group: 0 },
-  { id: "notifications", label: "通知与锁屏", icon: "bell", group: 0 },
-  { id: "chat", label: "聊天", icon: "chat", group: 0 },
-  { id: "machines", label: "机器", icon: "monitor", group: 1 },
-  { id: "projects", label: "项目", icon: "folder", group: 1 },
-  { id: "runtimes", label: "智能体", icon: "runtimes", group: 1 },
-  { id: "permissions", label: "权限", icon: "shield", group: 1 },
-  { id: "account", label: "账号与设备", icon: "user", group: 2 },
-  { id: "privacy", label: "隐私与加密", icon: "privacy", group: 2 },
-  { id: "storage", label: "存储", icon: "server", group: 2 },
-  { id: "publish", label: "发布网站", icon: "globe", group: 2 },
-  { id: "import", label: "从 T3 导入", icon: "download", group: 2 },
-  { id: "about", label: "关于", icon: "info", group: 3 },
+  { id: "account", label: "账号与设备", icon: "user", group: 0, keywords: "登录方式 同步 中继 恢复码 密钥 退出" },
+  { id: "runtimes", label: "运行时", icon: "runtimes", group: 1, keywords: "智能体 agent 登录命令 版本更新 执行配置 " + RUNTIMES.map(rt => rt.label).join(" ") },
+  { id: "machines", label: "机器与服务", icon: "monitor", group: 1, keywords: "本机 bosund 重命名 自动清理 防休眠 局域网 私网直连 接收策略" },
+  { id: "projects", label: "项目与工作区", icon: "folder", group: 1, keywords: "仓库 工作树 临时目录 scratch" },
+  { id: "permissions", label: "权限与 MCP", icon: "shield", group: 1, keywords: "审批规则 服务器 允许 询问 禁止" },
+  { id: "general", label: "通用与外观", icon: "contrast", group: 2, keywords: "主题 配色 深色 浅色 跟随系统 发送快捷键 窗口标题" },
+  { id: "chat", label: "对话与通知", icon: "chat", group: 2, keywords: "聊天 草稿 排队 插话 子任务 工具调用 执行位置 锁屏 屏幕阅读器 播报 用量上限" },
+  { id: "usage-sources", label: "用量与来源", icon: "usage", group: 3, keywords: "图表样式 泳道 堆叠 累计 矩阵 中转站 HTTP JSON API Key 余额" },
+  { id: "privacy", label: "隐私、存储与导入", icon: "privacy", group: 3, keywords: "隐私与加密 本地缓存 发布网站 从 T3 Code 导入 关于 版本" },
 ];
+const parent: Partial<Record<SettingsSection, Page>> = {
+  mcp: "permissions", appearance: "general", notifications: "chat", storage: "privacy", publish: "privacy", import: "privacy", about: "privacy",
+};
+const tabs: Partial<Record<Page, {value: SettingsSection; label: string}[]>> = {
+  permissions: [{value: "permissions", label: "审批规则"}, {value: "mcp", label: "MCP 服务器"}],
+  chat: [{value: "chat", label: "对话"}, {value: "notifications", label: "通知与锁屏"}],
+  privacy: [{value: "privacy", label: "隐私与加密"}, {value: "storage", label: "存储"}, {value: "publish", label: "发布网站"},
+    {value: "import", label: "从 T3 导入"}, {value: "about", label: "关于"}],
+};
 
 export type SettingsPageProps = {
   store: Store; close: () => void; initialPage?: SettingsSection; initialMachine?: string;
@@ -94,25 +106,37 @@ export function SettingsPage(props: SettingsPageProps) {
   const servicePage = () => page() === "machines" && !!props.localService
     && (thisMacSelected() || (thisMacListed() && machine()?.id === props.localService.device()));
   const serviceClose = closeGuard({ active: servicePage, close: props.close });
-  // 权限 exists only while a machine advertises rules (or the host supplies its body); with none it is not in the navigation at all.
-  const permissionsAvailable = () => ruleMachines(props.store.permissionCaps, props.store.machines()).length > 0;
-  // 发布网站 is a page of this Mac's publish key: only where a publish port exists (the macOS live client).
-  const items = () => navigation.filter(item => (item.id !== "permissions" || permissionsAvailable() || !!props.pages?.permissions)
-    && (item.id !== "publish" || !!props.store.source.artifactPublisher));
-  effect(() => { if (page() === "permissions" && props.store.machines().length > 0 && !permissionsAvailable() && !props.pages?.permissions) page.set("chat"); });
-  const title = () => navigation.find(item => item.id === page())?.label ?? "设置";
+  const permissionsAvailable = () => !!props.store.source.permissions && ruleMachines(props.store.permissionCaps, props.store.machines()).length > 0;
+  const currentPage = () => parent[page()] ?? page() as Page;
+  const title = () => navigation.find(item => item.id === currentPage())?.label ?? "设置";
+  const visibleTabs = () => (tabs[currentPage()] ?? []).filter(tab => tab.value !== "publish" || !!props.store.source.artifactPublisher || !!props.pages?.publish);
   const matches = (label: string) => label.toLowerCase().includes(search().trim().toLowerCase());
-  // A page is listed when its label matches; 机器 is also listed for a matching machine name.
-  const listed = (item: NavItem) => matches(item.label) || (item.id === "machines" && (props.store.machines().some(machine => matches(machine.name)) || (thisMacEntry() && matches("这台 Mac"))));
-  const nothingListed = () => !!search().trim() && !items().some(listed);
+  const listed = (item: NavItem) => matches(item.label) || matches(item.keywords)
+    || (item.id === "machines" && (props.store.machines().some(machine => matches(machine.name)) || (thisMacEntry() && matches("这台 Mac"))));
+  const nothingListed = () => !!search().trim() && !navigation.some(listed);
   const compact = () => !platform.desktop || windowSize().width < 768;
-  const select = (id: SettingsSection) => { loginMethods.set(false); page.set(id); };
+  const select = (id: SettingsSection) => {
+    loginMethods.set(false);
+    page.set(id === "publish" && !props.store.source.artifactPublisher && !props.pages?.publish ? "privacy" : id);
+  };
+  const selectResult = (item: NavItem) => {
+    const hit = search().trim() && tabs[item.id]?.find(tab => matches(tab.label));
+    select(hit ? hit.value : item.id);
+  };
+  const machinesFor = (section: "mcp" | "projects") => props.store.machines().filter(m =>
+    m.id === selectedId() || (section === "mcp" ? !!m.mcpServers : m.scratchDirectoryManagement));
+  const target = (section: "mcp" | "projects") => machinesFor(section).find(m => m.id === selectedId()) ?? machinesFor(section)[0];
+  let scroll: ScrollRef | undefined;
+  effect(() => select(props.initialPage ?? "chat"));
+  effect(() => { page(); selectedMachine(); loginMethods(); scroll?.scrollTo({y: 0, animated: false}); });
   effect(() => { if (page() === "import") void props.store.refreshT3Reports(); });
   const reset = async () => {
     resetError.set(false);
     const defaults = readChatSettings(null, null);
     const actions = props.store.preferences.actions;
-    await actions?.setDevice(defaults.device);
+    // Resetting the conversation preferences must not change the separate usage view.
+    const { usageChartStyle: _chart, ...conversation } = defaults.device;
+    await actions?.setDevice(conversation);
     if (actions?.hasAccount) await actions.setAccount(defaults.account);
     // 达到用量上限时 is a section of this page, so 恢复默认 restores it too (the account's defaults only where this client can write them).
     const limits = props.store.limits;
@@ -120,22 +144,35 @@ export function SettingsPage(props: SettingsPageProps) {
     try { await props.windowTitle?.set("thread"); } catch { resetError.set(true); }
   };
   const NavButton = (entry: { item: NavItem }) => {
-    const current = () => page() === entry.item.id;
+    const current = () => currentPage() === entry.item.id;
     // On the 机器 page the selected machine is the filled row; 机器 itself is then bold but unfilled.
     const filled = () => current() && !(entry.item.id === "machines" && (machine() || thisMacSelected()));
     return <View testID={`settings-nav:${entry.item.id}`} role="button" accessibilityLabel={entry.item.label}
-      accessibilityState={{ selected: current() }} onPress={() => select(entry.item.id)}
-      class="h-8 flex-row items-center gap-2.5 rounded-[8px] px-2.5 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
+      accessibilityState={{ selected: current() }} onPress={() => selectResult(entry.item)}
+      class="h-[34px] flex-row items-center gap-2.5 rounded-[9px] px-2.5 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
       classList={{ "bg-fill": filled() }}>
-      <SettingsIcon name={entry.item.icon} size={16} color={current() ? ink.title : ink.subtitle} />
-      <Text class="min-w-0 flex-1 truncate text-sm font-medium text-subtitle" classList={{ "text-title": current() }}>{entry.item.label}</Text>
+      <If when={entry.item.id === "account" ? props.account?.name || props.account?.email : undefined}
+        else={<SettingsIcon name={entry.item.icon} size={16} color={current() ? ink.title : ink.subtitle} />}>
+        {name => <View class="h-5 w-5 items-center justify-center rounded-full bg-primary">
+          <Text class="text-[11px] font-medium text-primary-foreground">{name().slice(0, 1).toUpperCase()}</Text>
+        </View>}
+      </If>
+      <Text class="min-w-0 flex-1 truncate text-[13.5px] font-medium text-subtitle" classList={{ "text-title": current() }}>{entry.item.label}</Text>
     </View>;
   };
   return <View testID="chat-settings" class="absolute inset-0 flex-row bg-background">
     <If when={!compact() && props.store.sidebarOpen()}>
-      <View ref={measured("desk:settings-nav")} testID="settings-navigation" class="w-[240px] shrink-0 border-r border-hairline pb-3">
-        <View class="px-3"><SidebarHeader store={props.store} onBack={props.close} /></View>
-        <View class="my-2.5 mx-2.5 h-8 flex-row items-center gap-2 rounded-full bg-fill-weak pl-3 pr-2">
+      <View ref={measured("desk:settings-nav")} testID="settings-navigation" class="w-[248px] shrink-0 border-r border-hairline pb-3">
+        <View desktop={{ windowDrag: true }} class="h-12 shrink-0 flex-row items-center justify-between pr-3"
+          style={{ paddingLeft: platform.os === "macos" ? Math.max(80, titleBar().left + 8) : 12 }}>
+          <View testID="settings-back" role="button" accessibilityLabel="返回应用" onPress={props.close}
+            class="h-8 flex-row items-center gap-1 rounded-[8px] px-2 hover:bg-fill-weak focus-visible:ring-2 focus-visible:ring-ring">
+            <Icon name="chevronLeft" size={16} color={ink.subtitle} />
+            <Text class="text-[13px] font-medium text-subtitle">返回应用</Text>
+          </View>
+          <IconButton testID="toggle-sidebar" icon="panelLeft" label="隐藏侧边栏" toggle pressed onPress={() => props.store.sidebarOpen.set(false)} />
+        </View>
+        <View class="mx-3 mb-1 mt-2 h-[34px] flex-row items-center gap-2 rounded-full border border-hairline bg-surface pl-3 pr-2">
           <View class="shrink-0"><Icon name="search" size={15} color={ink.description} /></View>
           <Input testID="settings-search" value={search()} onChange={({ value }) => search.set(value)} placeholder="搜索设置" ref={ref => { searchInput = ref; }}
             onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)}
@@ -144,9 +181,13 @@ export function SettingsPage(props: SettingsPageProps) {
         </View>
         <Scroll class="min-h-0 flex-1 px-2.5 pt-1">
           <If when={nothingListed()}><Text testID="settings-search-empty" class="px-2.5 pt-2 text-sm text-description">没有匹配的设置</Text></If>
-          <Each of={[0, 1, 2]}>{group => <View class="gap-0.5">
-            <If when={group() !== 0 && items().some(item => item.group === group() && listed(item))}><View testID={`settings-group:${group()}`} class="px-2.5 pb-1 pt-4"><Text class="text-xs font-medium leading-4 text-description">{group() === 1 ? "执行" : "账号"}</Text></View></If>
-            <Each of={items().filter(item => item.group === group())}>{item => <>
+          <Each of={groups}>{(group, index) => <View class="gap-0.5">
+            <If when={navigation.some(item => item.group === index() && listed(item))}>
+              <View testID={`settings-group:${index()}`} class="px-2.5 pb-1 pt-4">
+                <Text class="text-[11.5px] font-medium leading-4 text-description">{group()}</Text>
+              </View>
+            </If>
+            <Each of={navigation.filter(item => item.group === index())}>{item => <>
               <If when={listed(item())}>
                 <NavButton item={item()} />
               </If>
@@ -155,7 +196,7 @@ export function SettingsPage(props: SettingsPageProps) {
                 <Each of={props.store.machines().filter(machine => !search().trim() || matches(machine.name) || matches("机器"))}>{entry =>
                   <View testID={`settings-machine:${entry().id}`} role="button" accessibilityLabel={entry().name}
                     accessibilityState={{ selected: page() === "machines" && machine()?.id === entry().id }}
-                    onPress={() => { selectedMachine.set(entry().id); page.set("machines"); }}
+                    onPress={() => { selectedMachine.set(entry().id); select("machines"); }}
                     class="h-7 min-w-0 flex-row items-center gap-2 rounded-[7px] px-2 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
                     classList={{ "bg-fill": page() === "machines" && machine()?.id === entry().id }}>
                     <Dot color={entry().online && !entry().presenceUnknown ? "bg-success" : "bg-fill-strong"} />
@@ -165,7 +206,7 @@ export function SettingsPage(props: SettingsPageProps) {
                 <If when={thisMacEntry() && (!search().trim() || matches("这台 Mac") || matches("机器"))}>
                   <View testID="settings-machine:this-mac" role="button" accessibilityLabel="这台 Mac"
                     accessibilityState={{ selected: page() === "machines" && thisMacSelected() }}
-                    onPress={() => { selectedMachine.set(THIS_MAC); page.set("machines"); }}
+                    onPress={() => { selectedMachine.set(THIS_MAC); select("machines"); }}
                     class="h-7 flex-row items-center gap-2 rounded-[7px] px-2 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
                     classList={{ "bg-fill": page() === "machines" && thisMacSelected() }}>
                     <Text class="text-[13px] text-subtitle" classList={{ "font-semibold text-title": page() === "machines" && thisMacSelected() }}>这台 Mac</Text>
@@ -176,12 +217,9 @@ export function SettingsPage(props: SettingsPageProps) {
             </>}</Each>
           </View>}</Each>
         </Scroll>
-        <If when={matches("关于")}><View class="mx-2.5 mt-1 border-t border-hairline pt-2">
-          <NavButton item={navigation.find(item => item.id === "about")!} />
-        </View></If>
       </View>
     </If>
-    <View class="min-w-0 flex-1">
+    <View class="min-w-0 flex-1 bg-surface">
       <ChromeBar store={props.store} onBack={props.close} actions={<>
         <If when={page() === "machines" && props.addMachine}>
           <View class="shrink-0">
@@ -201,39 +239,49 @@ export function SettingsPage(props: SettingsPageProps) {
           </If>
         </View>
       </>}>
-        <Text class="shrink-0 text-sm text-description">设置</Text>
-        <Text class="shrink-0 text-sm text-helper">/</Text>
         <If when={page() === "account" && loginMethods()}>
+          <Text class="shrink-0 text-sm text-description">设置</Text>
+          <Text class="shrink-0 text-sm text-helper">/</Text>
           <View testID="settings-crumb-account" role="button" accessibilityLabel="账号与设备" onPress={() => loginMethods.set(false)} class="shrink-0">
             <Text class="text-sm text-description">账号与设备</Text>
           </View>
           <Text class="shrink-0 text-sm text-helper">/</Text>
           <Text class="min-w-0 shrink truncate text-sm font-medium text-title">登录方式</Text>
         </If>
-        <If when={!(page() === "account" && loginMethods())}>
-        <If when={page() === "machines" && (machine() || thisMacSelected())} else={<Text class="min-w-0 shrink truncate text-sm font-medium text-title">{title()}</Text>}>
+        <If when={page() === "machines" && (machine() || thisMacSelected())}>
           <Text class="shrink-0 text-sm text-description">机器</Text>
           <Text class="shrink-0 text-sm text-helper">/</Text>
           <Text class="min-w-0 shrink truncate text-sm font-medium text-title">{machine()?.name ?? "这台 Mac"}</Text>
         </If>
-        </If>
       </ChromeBar>
       <If when={compact()}><View class="gap-2 px-3 pb-3">
-        <Choice id="settings-section" label="设置页面" value={page()} options={items().map(item => ({ value: item.id, label: item.label }))} onChange={select} />
+        <Choice id="settings-section" label="设置页面" value={currentPage()} options={navigation.map(item => ({ value: item.id, label: item.label }))} onChange={select} />
         <If when={page() === "machines" && (props.store.machines().length > 0 || thisMacEntry())}>
           <Choice id="settings-machine-select" label="机器" value={thisMacSelected() ? THIS_MAC : machine()?.id ?? ""}
             options={[...props.store.machines().map(item => ({ value: item.id, label: item.name })), ...(thisMacEntry() ? [{ value: THIS_MAC, label: "这台 Mac" }] : [])]}
             onChange={selectedMachine.set} />
         </If>
       </View></If>
-      <View testID="settings-panel" class="mx-3 mb-3 min-h-0 flex-1 overflow-hidden rounded-[24px] border border-hairline bg-surface shadow-xs">
-      <Scroll testID="chat-settings-scroll" class="min-h-0 flex-1">
-        <View class="w-full self-center pb-12 pt-8" classList={{ "max-w-[1060px]": page() === "runtimes" || page() === "machines", "max-w-[768px]": page() !== "runtimes" && page() !== "machines", "px-6": !compact(), "px-4": compact() }}>
+      <View testID="settings-panel" class="min-h-0 flex-1">
+      <Scroll testID="chat-settings-scroll" ref={ref => { scroll = ref; }} class="min-h-0 flex-1">
+        <View class="w-full self-center gap-8 pb-12 pt-3" classList={{ "max-w-[748px] px-6": !compact(), "max-w-[732px] px-4": compact() }}>
+          <If when={!loginMethods()}><View class="gap-3">
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <Text role="header" class="text-[24px] font-medium leading-8 text-title">{title()}</Text>
+              <If when={page() === "usage-sources"}>
+                <Button testID="settings-open-usage" label="查看用量页 →" variant="tertiary" compact
+                  onPress={() => { props.close(); props.store.view.set("usage"); }} />
+              </If>
+            </View>
+            <If when={visibleTabs().length}>
+              <Segments tabs id="settings-tab" label={title()} options={visibleTabs()} value={page()} onChange={select} />
+            </If>
+          </View></If>
           <If when={resetError()}><Text class="mb-4 text-sm text-danger">窗口标题偏好未能保存，请重试。</Text></If>
-          <If when={page() === "chat"}><ChatPage store={props.store} windowTitle={props.windowTitle} /></If>
+          <If when={page() === "chat"}><ChatPage store={props.store} /></If>
           <If when={page() === "machines" && machine()}>{() => <MachinePage machine={machine()!} store={props.store}
             localService={thisMacListed() && machine()!.id === props.localService?.device() ? props.localService : undefined}
-            onRemove={target => removal.set({ target, last: props.store.machines().length === 1 })} leave={props.close} />}</If>
+            onRemove={target => removal.set({ target, last: props.store.machines().length === 1 })} />}</If>
           <If when={page() === "machines" && thisMacSelected()}>{() => <ThisMacPage service={props.localService!} />}</If>
           <If when={page() === "machines" && !machine() && !thisMacSelected()}><Text class="text-sm text-description">还没有连接机器</Text></If>
           <If when={page() === "account" && !loginMethods()}>
@@ -257,14 +305,39 @@ export function SettingsPage(props: SettingsPageProps) {
             <If when={props.account?.loginMethodsPort}>{port => <LoginMethodsPage port={port()} />}</If>
           </If>
           <If when={page() === "notifications"}>
-            <If when={props.notifier}>{notifier => <NotificationSettings store={props.store} notifier={notifier()} />}</If>
+            <If when={props.notifier} else={<Unavailable>请在支持系统通知的设备上配置通知与锁屏。</Unavailable>}>{notifier => <NotificationSettings store={props.store} notifier={notifier()} />}</If>
           </If>
           <If when={page() === "import"}><ImportPage store={props.store} /></If>
-          <If when={page() === "general"}><GeneralPage store={props.store} /></If>
-          <If when={page() === "appearance"}><AppearancePage appearance={appearance} /></If>
-          <If when={page() === "projects"}><ProjectsPage store={props.store} addProject={props.addProject}
-            openThread={(id) => { props.close(); void props.store.select(id); }} /></If>
-          <If when={page() === "runtimes"}><RuntimesPage store={props.store} leave={props.close} /></If>
+          <If when={currentPage() === "general"}>
+            <AppearancePage appearance={appearance} />
+            <GeneralPage store={props.store} windowTitle={props.windowTitle} />
+          </If>
+          <If when={page() === "projects"}>
+            <ProjectsPage store={props.store} addProject={props.addProject} openThread={(id) => { props.close(); void props.store.select(id); }} />
+            <If when={props.store.source.commandActions?.scratch && target("projects")}>{m => <View class="gap-3">
+              <MachineTabs id="scratch-machine" machines={machinesFor("projects")} value={m().id} onChange={selectedMachine.set} />
+              <If when={m().scratchDirectoryManagement}>
+                <ScratchSection machine={m()} store={props.store} source={props.store.source.commandActions!.scratch!} />
+              </If>
+            </View>}</If>
+          </If>
+          <If when={page() === "runtimes"}>
+            <RuntimesPage store={props.store} leave={props.close} machine={selectedId()} selectMachine={selectedMachine.set} />
+          </If>
+          <If when={page() === "usage-sources"}>
+            <UsageSourcesPage store={props.store} machine={selectedId()} selectMachine={selectedMachine.set} />
+          </If>
+          <If when={page() === "mcp"}>
+            <If when={target("mcp")} else={<Unavailable>连接上报 MCP 服务器的机器后，可在这里管理工具权限。</Unavailable>}>{m => <>
+              <MachineTabs id="mcp-machine" machines={machinesFor("mcp")} value={m().id} onChange={selectedMachine.set} />
+              <If when={m().mcpServers} else={<Unavailable>连接上报 MCP 服务器的机器后，可在这里管理工具权限。</Unavailable>}>
+                <McpSections machine={m()} store={props.store} />
+              </If>
+            </>}</If>
+          </If>
+          <If when={page() === "permissions" && !permissionsAvailable() && !props.pages?.permissions}>
+            <Unavailable>连接支持审批规则的机器后，可在这里管理规则。</Unavailable>
+          </If>
           <If when={page() === "permissions" && permissionsAvailable() && !props.pages?.permissions}>
             <PermissionsPage store={props.store} source={props.store.source.permissions!} machines={props.store.machines()} devices={props.account?.devices} projects={props.store.source.projectSource} />
           </If>

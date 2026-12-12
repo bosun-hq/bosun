@@ -299,7 +299,8 @@ test("a queued message goes out when the turn ends", async () => {
 test("shows the T3 import report under settings, not in the sidebar", async () => {
   const app = await start();
   await app.press("id:settings");
-  await app.press("id:settings-nav:import");
+  await app.press("id:settings-nav:privacy");
+  await app.press("id:settings-tab:import");
   await app.waitFor("id:settings-import-page");
   await app.waitFor("text:新增 1 · 更新 0");
   for (const line of [
@@ -316,7 +317,8 @@ test("shows the T3 import report under settings, not in the sidebar", async () =
   ]) expect(text(app)).toContain(line);
   await app.press("id:settings-back");
   await app.press("id:settings");
-  await app.press("id:settings-nav:import");
+  await app.press("id:settings-nav:privacy");
+  await app.press("id:settings-tab:import");
   await app.waitFor("text:新增 1 · 更新 0");
 });
 

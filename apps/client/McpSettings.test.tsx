@@ -1,4 +1,4 @@
-// Settings → 机器 → MCP 服务器 and 权限规则 (Desktop-MCP, protocol §5.10) bound to the signed MCP commands, on a scripted source
+// Settings → 权限与 MCP → MCP 服务器 and 权限规则 (Desktop-MCP, protocol §5.10) bound to the signed MCP commands, on a scripted source
 // (testing/McpSettingsApp.tsx):
 //   nsh test McpSettings.test.tsx
 // The pure rules (which control is offered, bodies, confirmation text, every refusal's wording) are in tests/client-mcp, which CI's
@@ -24,7 +24,7 @@ const chosen = (app: App, server: string, name: string) =>
   (["ask", "always_allow", "deny"] as const).filter(value => raised(app, `mcp-set:${server}:${name}:${value}`));
 const ready = async (params: Record<string, string> = {}) => {
   const app = await launch(params);
-  await app.waitFor("id:settings-machine-page");
+  await app.waitFor("id:settings-tab:mcp");
   await app.waitFor("id:mcp-server:srv_berth");
   return app;
 };
@@ -89,8 +89,8 @@ test("a server can be closed and opened; a machine with many tools opens none by
 
 test("a machine that advertised no MCP inventory shows no MCP section; an empty list says so", async () => {
   const legacy = await launch({ machine: "legacy" });
-  await legacy.waitFor("id:settings-machine-page");
-  expect(legacy.texts()).not.toContain("MCP 服务器");
+  await legacy.waitFor("id:settings-tab:mcp");
+  expect(legacy.shows("id:mcp-server:srv_berth")).toBe(false);
   expect(legacy.texts()).not.toContain("权限规则");
   const bare = await launch({ machine: "bare" });
   await bare.waitFor("id:mcp-empty");

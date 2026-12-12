@@ -478,6 +478,10 @@ test("a machine that is not the last one gets no last-machine line", async () =>
 
 test("installed runtimes keep selection and enablement independent", async () => {
   const app = await ready({ runtimes: "1" });
+  expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
+  await app.press("id:settings-nav:runtimes");
+  expect(app.shows("id:runtime-detail:codex")).toBe(false);
+  await app.press("id:settings-runtime:mac-mini:codex");
   await app.waitFor("id:runtime-detail:codex");
   expect(app.shows("id:settings-runtime:mac-mini:claude >> text:已停用")).toBe(true);
   await app.press("id:runtime-enabled:mac-mini:claude");
@@ -485,6 +489,6 @@ test("installed runtimes keep selection and enablement independent", async () =>
   expect(sent(app)).toContain(JSON.stringify({ id: "mac-mini", runtime: "claude", enabled: true, revision: 4 }));
   await app.press("id:settings-runtime:mac-mini:claude");
   await app.waitFor("id:runtime-detail:claude");
-  await app.press("label:刷新运行时信息");
+  await app.press("id:runtime-refresh");
   await app.waitFor("text:检查时间：刚刚");
 });

@@ -19,7 +19,7 @@ test("desktop Settings -> 存储 defaults OFF (internal server storage), toggles
     host: { params: { mode: "empty" } },
   });
   await app.waitFor("id:settings-storage-page");
-  expect(app.shows("id:settings-nav:storage")).toBe(true);
+  expect(app.shows("id:settings-tab:storage")).toBe(true);
   expect(app.shows("id:storage-external-toggle")).toBe(true);
   expect(app.shows("text:服务端内部默认存储（默认）")).toBe(true);
   // External S3 form stays neatly collapsed by default when toggle is OFF!
