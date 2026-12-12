@@ -8,7 +8,7 @@ import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
 import { usageAccounts } from "../../data/usage-history";
 import { accountLabels } from "../../data/usage-quota-groups";
-import { runtimeNames } from "../../data/runtime-labels";
+import { visibleRuntimes } from "../../models";
 import { RUNTIMES } from "../../data/runtime-registry";
 import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
@@ -18,8 +18,8 @@ import { SIDEBAR_WIDTH } from "../Sidebar";
 import { measured } from "../measure";
 import { availableWidth, toolbarLayout } from "./toolbarLayout";
 
-/** The content's narrow layout (padding, stacked panels): by the window's own width. */
-export const usageCompact = () => windowSize().width < 760;
+/** Narrow panels include desktop windows with the sidebar open. */
+export const usageCompact = (store: Store) => usageMainWidth(store) < 880;
 
 /** The main column's width: the window less the sidebar when it is open beside the content. */
 export const usageMainWidth = (store: Store) =>
@@ -116,7 +116,9 @@ export function UsageBar(props: { store: Store }) {
   const runtimes = () => {
     const scoped = s.machines().filter(machine => !scope().machineId || scope().machineId === machine.id);
     const seen = new Set(scoped.flatMap(machine => [
-      ...(machine.runtimes ?? []).map(row => row.id),
+      ...visibleRuntimes(machine).map(row => row.id),
+      ...(machine.runtimes ?? []).filter(row => row.nativeUsage?.length || row.turnUsage?.length || row.contextUsage)
+        .map(row => row.id),
       ...(machine.usage?.accounts ?? []).map(row => row.runtime),
       ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
     ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id))));

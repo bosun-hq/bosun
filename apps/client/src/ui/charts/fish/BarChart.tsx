@@ -51,6 +51,8 @@ export type BarChartProps = {
   rowLabel?: (row: BarRow) => string;
   /** Fixed Y ticks (percentages: 0, 25, 50, 75, 100) in place of rounded steps. */
   ticks?: number[];
+  /** A separate set of focus controls replaces the legend without excluding data from totals. */
+  focusedSeries?: () => string | null;
 };
 
 export function BarChart(props: BarChartProps) {
@@ -63,15 +65,18 @@ export function BarChart(props: BarChartProps) {
   const total = (r: BarRow) => visible().reduce((sum, s) => sum + (r.values[s] ?? 0), 0);
   const top = computed(() => Math.max(0, ...rows().map((r) => (mode() === "grouped" ? Math.max(0, ...visible().map((s) => r.values[s] ?? 0)) : total(r)))));
   const ticks = () => props.ticks ?? yTicks(top());
-  const focusIndex = () => series().findIndex((s) => s.key === state.focus());
+  const focusIndex = () => series().findIndex((s) => s.key === (props.focusedSeries?.() ?? state.focus()));
 
   // One animated value per column for its growth, one per segment for its opacity, both by the row's key. A new row
   // set (7, 30, 90 天, a filter) drops what the old one left behind.
   const progress = new Map<string, AnimatedValue>();
   type Dim = { column: number; nodes: Map<number, AnimatedValue>; targets: Map<number, number> };
   const alpha = new Map<string, Dim>();
-  const targetOf = (column: number, s: number) =>
-    segmentOpacity({ column, series: s, hover: state.hover(), focus: focusIndex() < 0 ? null : focusIndex() });
+  const targetOf = (column: number, s: number) => {
+    const focus = focusIndex();
+    if (props.focusedSeries && focus >= 0 && s !== focus) return 0.14;
+    return segmentOpacity({ column, series: s, hover: state.hover(), focus: focus < 0 ? null : focus });
+  };
   const progressOf = (key: string) => {
     let v = progress.get(key);
     if (!v) progress.set(key, (v = createAnimatedValue(reveal.started() ? 1 : 0)));
@@ -100,6 +105,7 @@ export function BarChart(props: BarChartProps) {
     // The pointer and the legend change which segments are dimmed: each moves to its opacity in 200ms.
     state.hover();
     state.focus();
+    props.focusedSeries?.();
     for (const dim of alpha.values()) {
       for (const [s, node] of dim.nodes) {
         const t = targetOf(dim.column, s);
@@ -218,7 +224,7 @@ export function BarChart(props: BarChartProps) {
       ticks={ticks}
       tickLabel={props.tickLabel}
       height={props.height}
-      legend={() => series().map((s) => ({ key: s.key, label: s.label, token: s.token }))}
+      legend={() => props.focusedSeries ? [] : series().map((s) => ({ key: s.key, label: s.label, token: s.token }))}
       tip={tip}
       rowTestID={props.rowTestID}
       rowLabel={(i) => props.rowLabel?.(rows()[i]!)}
