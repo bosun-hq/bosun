@@ -9783,3 +9783,9 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 6. Continuation after a quota cutoff (§5.7) is unmeasured for every runtime, including whether the cut-off turn's tool side effects are remembered.
 7. Pair mode (§11.10) is unauthenticated. Are per-IP limits enough on a public relay, or should a sponsor pre-announce the rendezvous?
 8. Blob deduplication across uploads is deliberately impossible (fresh `fileKey`). Is the storage cost acceptable for repeated attachments?
+
+### Email reset after losing trusted devices
+
+A bound account advertises `emailResetV1` on `GET /v0/accounts`. After explicit confirmation a client journals a fresh first device and submits its signed genesis to same-origin `POST /v0/accounts/reset`. The account service checks a live Better Auth session and a successful email sign-in within five minutes for this session, verified email and current encrypted account. A stale proof requires another email code. Passkey and OAuth sessions do not provide reset authority.
+
+The binding transaction archives the previous namespace under a disabled registration, revokes other web sessions and installs the new genesis for the same web user. Restore procedures must preserve disabled archived registrations together with replacement bindings. The archived encrypted records, device list, grants and vaults cannot be claimed by the replacement account. The service closes old account sockets and requests an `account_recovery` push for previously registered clients. Clients finish normal first-device key activation and local machine enrollment. Local-only threads stay in their separate workspace.

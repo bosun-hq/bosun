@@ -926,7 +926,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const thread = indexed ?? (snapshot?.id === id ? snapshot : null)
       ?? (optimistic ? { ...optimistic.summary, id: optimistic.threadId ?? optimistic.localId } : null);
     if (!thread) return null;
-    const shown = present(thread);
+    const recorded = snapshot?.id === id ? snapshot?.reportedModels : undefined;
+    const shown = present(recorded && !thread.reportedModels ? { ...thread, reportedModels: recorded } : thread);
     // A live summary can reach the thread before it has a title or a project name; the pending first
     // message knows both, so the page never shows a blank title or no project. A thread without a title
     // of its own is named by its first prompt, read from the records already loaded (nothing is fetched).

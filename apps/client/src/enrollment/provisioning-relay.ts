@@ -108,6 +108,7 @@ export interface Announcement {
 }
 
 export interface RelayBinding extends FirstDeviceBinding {
+  resetBind?: FirstDeviceBinding["bind"];
   sponsorOnline: boolean;
   sponsorReachable: boolean;
   pairV1: boolean;
@@ -181,14 +182,14 @@ export function provisioningRelay(
   }
 
   async function bindingFromSession(
-    userId: string, initialCookie: string, signedInAt: number, signal: AbortSignal,
+    userId: string, initialCookie: string, signedInAt: number, signal: AbortSignal, emailOtp = false,
   ): Promise<RelayBinding> {
     let cookie: string | undefined = initialCookie;
     const lookup = await request(origin + "/v0/accounts", { headers: { Cookie: cookie }, signal });
     if (!lookup.ok) throw await httpFailure(lookup);
     const existing = await readJson<{
       accountId?: unknown; userId?: unknown; sponsorOnline?: unknown; sponsorReachable?: unknown;
-      pairV1?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
+      emailResetV1?: unknown; pairV1?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
     } | null>(lookup);
     let accountId: string | null = null;
     if (existing !== null) {
@@ -206,6 +207,15 @@ export function provisioningRelay(
     const sponsorReachable = typeof existing?.sponsorReachable === "boolean" ? existing.sponsorReachable : sponsorOnline;
     return {
       userId,
+      ...(emailOtp && accountId && existing?.emailResetV1 === true && {
+        async resetBind(genesis: string, replacement: string, abort: AbortSignal) {
+          if (!cookie || Date.now() - signedInAt >= 300_000) throw new EnrollmentFailure("reset_reauth");
+          const response = await post("/v0/accounts/reset", genesis, abort, cookie);
+          if (response.status === 401 || response.status === 403) throw new EnrollmentFailure("reset_reauth");
+          if (!response.ok) throw await httpFailure(response);
+          if ((await readJson<{ accountId?: unknown }>(response)).accountId !== replacement) throw unexpected(response);
+        },
+      }),
       accountId,
       sponsorOnline,
       sponsorReachable,
@@ -288,7 +298,7 @@ export function provisioningRelay(
     const userId = session?.user?.id;
     const cookie = readNativeAccountCookie(response, "better-auth.session_token");
     if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
-    return bindingFromSession(userId, cookie, signedInAt, signal);
+    return bindingFromSession(userId, cookie, signedInAt, signal, true);
   }
 
   async function signInWithPasskey(passkeys: PasskeyPlatform, signal: AbortSignal): Promise<RelayBinding> {

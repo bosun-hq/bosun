@@ -562,6 +562,18 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     screen.set({ kind: "recovery" });
   }
 
+  function resetByEmail() {
+    const account = signedIn;
+    if (screen().kind !== "recovery" || account?.kind !== "existing" || !account.resetByEmail || task.busy()) return;
+    const reset = account.resetByEmail;
+    void run(async abort => enter(await reset(abort), false, abort), code => {
+      if (code === "reset_reauth") {
+        releaseSignIn();
+        screen.set({ kind: "email" });
+      }
+    });
+  }
+
   function recover(code: string) {
     if (screen().kind !== "recovery" || !code) return;
     const account = signedIn;
@@ -582,6 +594,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   return {
     replacesLocalData: () => draft?.replacesLocalData === true,
+    resetByEmail, canResetByEmail: () => signedIn?.kind === "existing" && !!signedIn.resetByEmail,
     hasPassphraseVault: () => passphraseVaultAvailable(),
     canRecoverDirectly: adapter.recoverDirectly !== undefined,
     canSignInWithPasskey: adapter.signInWithPasskey !== undefined,

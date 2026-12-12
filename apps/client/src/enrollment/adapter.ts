@@ -28,6 +28,7 @@ export interface VerifiedEnrollment {
 
 export interface ExistingAccount extends Pending {
   kind: "existing";
+  resetByEmail?(signal: AbortSignal): Promise<VerifiedEnrollment>;
   sponsorOnline: boolean;
   sponsorReachable?: boolean;
   pairV1?: boolean;
@@ -187,6 +188,7 @@ const errorMessages = {
   local_recovery_other_keychain: "Bosun 凭据位于其他钥匙串中，请检查系统钥匙串后重试。",
   local_recovery_changed: "请重新读取本地 Bosun 数据后重试。",
   cancelled: "操作已取消。",
+  reset_reauth: "请重新获取邮箱验证码，再确认重置。",
   expired: "这次请求已过期，请发起新请求。",
   declined: "加入请求已被拒绝。",
   mismatch: "验证码不一致，加入请求已结束。",

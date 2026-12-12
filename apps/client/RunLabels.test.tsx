@@ -171,3 +171,9 @@ test("the phone's cards keep the run they came from after 换 agent", async () =
   await app.waitFor("id:task-brief");
   expect(app.shows("id:task-brief >> text:/主线程的 Claude 派发/")).toBe(true);
 });
+
+
+test("the desktop footer shows the actual model reported for the reply's run", async () => {
+  const app = await startDesktop({ reportedModel: "actual-model-id" });
+  expect(app.texts()).toContain("Mac mini · Claude Code · actual-model-id");
+});

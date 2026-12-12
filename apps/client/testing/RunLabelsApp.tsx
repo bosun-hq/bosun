@@ -22,7 +22,7 @@ const levels: ModelEffort[] = ["low", "medium", "high"];
 const history: TimelineItem[] = [
   { kind: "user", id: "u0", md: "补全签名测试" },
   { kind: "subagent", id: "sa0", title: "查调用方", state: "done", body: "找到 3 处调用", prompt: "查一下谁调用了 verify_signature" },
-  { kind: "assistant", id: "a0", md: "第一轮在 Claude Code 上完成。", streaming: false },
+  { kind: "assistant", id: "a0", run: "run-original", md: "第一轮在 Claude Code 上完成。", streaming: false },
 ];
 /** `cards=1`: the cards that name where they ran, none of them naming it themselves, written in the Claude Code run: a request, a question, a
  * usage-limit notice and a subtask (whose child thread opens with the task brief). They render only: nothing here is waited on. */
@@ -36,6 +36,12 @@ const cards: TimelineItem[] = [
 
 class Source extends FakeDataSource {
   readonly calls = signal<string[]>([]);
+
+  override async threads() {
+    const model = host.params.reportedModel;
+    return (await super.threads()).map(thread => thread.id === THREAD && typeof model === "string"
+      ? { ...thread, reportedModels: { "run-original": model } } : thread);
+  }
 
   override async machines(): Promise<Machine[]> {
     const runtime = (id: RuntimeSummary["id"], models: [string, string][]): RuntimeSummary => ({

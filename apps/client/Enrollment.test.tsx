@@ -760,3 +760,18 @@ test("revocation during offline cold start unmounts cached desktop and surfaces 
   expect(app.shows("id:timeline")).toBe(false);
   expect(app.texts().join(" ")).toContain("此设备已被移除。");
 });
+
+test("email reset requires confirmation and cancel preserves the recovery form", async () => {
+  const app = await fixture("offline");
+  await app.press("id:enrollment-sign-in");
+  await app.press("id:enrollment-open-recovery");
+  await app.press("id:email-reset-open");
+  await app.waitFor("id:email-reset-dialog");
+  expect(app.texts().join(" ")).toContain("本地线程会保留");
+  await app.press("id:email-reset-cancel");
+  await app.waitFor("id:email-reset-dialog", { state: "gone" });
+  expect(app.shows("id:recovery-input")).toBe(true);
+  await app.press("id:email-reset-open");
+  await app.press("id:email-reset-confirm");
+  await app.waitFor("id:timeline");
+});

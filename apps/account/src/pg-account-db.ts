@@ -64,14 +64,21 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
     },
     async createAccount(input: {
       accountId: string; userId: string; email: string; emailVerified: boolean;
-      envelope: string; hash: Uint8Array; now: number;
+      envelope: string; hash: Uint8Array; now: number; reset?: { old: string; session: string };
     }) {
       const { accountId, userId, email, emailVerified, envelope, hash, now } = input;
       return db.transaction(async tx => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(11635456, 2)`);
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('bosun:account:' || ${accountId}::text, 0))`);
         const [existing] = await tx.select().from(relayAccountsTable).where(eq(relayAccountsTable.userId, userId)).limit(1);
-        if (existing) {
+        if (input.reset) {
+          const { old, session: sid } = input.reset;
+          if (!existing || existing.disabled || existing.accountId !== old) return "account_changed";
+          const [proof] = await tx.execute(sql`SELECT 1 FROM verification v JOIN session s ON s.id = ${sid}
+            WHERE s."userId" = ${userId} AND v.identifier = ${"bosun:email-reset:" + sid}
+              AND v.value = ${JSON.stringify([old, email.toLowerCase()])} AND v."expiresAt" > CURRENT_TIMESTAMP`);
+          if (!proof) return "reauth_required";
+        } else if (existing) {
           if (existing.disabled) return "disabled";
           if (existing.accountId === accountId) {
             const [stored] = await tx.execute<{ envelope: string }>(
@@ -81,7 +88,7 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
           }
           return "account_exists";
         }
-        if (registration !== "open") {
+        if (!input.reset && registration !== "open") {
           const [admin] = await tx.select().from(relayAdmin).where(eq(relayAdmin.userId, userId)).limit(1);
           const [invite] = registration === "invite" && emailVerified
             ? await tx.select().from(relayInvites).where(eq(relayInvites.email, email.toLowerCase())).limit(1)
@@ -90,9 +97,18 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
         }
         const [head] = await tx.execute(sql`SELECT 1 FROM devlist WHERE account = ${accountId} LIMIT 1`);
         if (head) return "account_exists";
-        const [inserted] = await tx.insert(relayAccountsTable).values({ accountId, userId, createdAt: now })
+        if (input.reset) {
+          if (await pgRelayAccount(tx, accountId)) return "account_exists";
+          await tx.update(relayAccountsTable).set({ disabled: 1, userId: "retired:" + input.reset.old })
+            .where(eq(relayAccountsTable.accountId, input.reset.old));
+          await tx.execute(sql`DELETE FROM session WHERE "userId" = ${userId} AND id <> ${input.reset.session}`);
+        }
+        const [inserted] = await tx.insert(relayAccountsTable).values({ accountId, userId, createdAt: now, quota: existing?.quota ?? null })
           .onConflictDoNothing().returning({ accountId: relayAccountsTable.accountId });
-        if (!inserted) return "account_exists";
+        if (!inserted) {
+          if (input.reset) throw new Error("Concurrent account binding");
+          return "account_exists";
+        }
         await tx.execute(sql`INSERT INTO devlist (account, seq, hash, envelope, received_at)
           VALUES (${accountId}, 1, ${Buffer.from(hash)}, ${envelope}, ${now})`);
         return "created";

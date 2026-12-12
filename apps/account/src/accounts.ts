@@ -19,7 +19,7 @@ import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
 import { machineSignIn } from "./machine-sign-in.ts";
 import { parseDevice, validated } from "./wire.ts";
-import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingEmails, stagingOtp, type StagingOtpConfig } from "./staging-otp.ts";
+import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDeletionFixtureEmail, stagingEmails, stagingOtp, type StagingOtpConfig } from "./staging-otp.ts";
 import { stagingOtpState, testerAttemptWindowMs } from "./staging-otp-state.ts";
 import { InProcessActorHost } from "./actor.ts";
 
@@ -57,6 +57,7 @@ interface Services {
   sponsorReachable?(account: string): Awaitable<boolean>;
   listOf(account: string): Awaitable<DeviceList>;
   online(account: string, device: string): boolean;
+  notifyReset?(account: string): Awaitable<void>;
   disable(account: string): Awaitable<void>;
   withAccount?<T>(account: string, fn: () => Promise<T>): Promise<T>;
   recovery?: {
@@ -129,6 +130,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   if (testerOtp?.emails.size && (!fixedCode || !isPrivateStagingOtp(fixedCode))) throw new Error("Named testers require a private OTP");
   const isBuiltInFixture = (email: string) => options.stagingFixedOtp === true && stagingEmails.includes(email.toLowerCase());
   const isTester = (email: string) => testerOtp?.emails.has(email.toLowerCase()) === true;
+  const resetAllowed = (email: string) => !isTester(email) && (!isBuiltInFixture(email) || email.toLowerCase() === stagingDeletionFixtureEmail);
   const isFixtureEmail = (email: string) => isBuiltInFixture(email) || isTester(email);
   const fixtureOnly = options.stagingFixedOtp === true && !options.sendEmail;
   const testerState = stagingOtpState(store);
@@ -154,8 +156,9 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     telemetry: { enabled: false },
     logger: { disabled: true },
     rateLimit: { enabled: options.rateLimit ?? true },
-    ...(options.stagingFixedOtp && { hooks: {
+    hooks: {
       before: createAuthMiddleware(async ctx => {
+        if (!options.stagingFixedOtp) return;
         if (testerOtp?.emails.size && ctx.path && testerSensitiveAuthPaths.has(ctx.path)) {
           const session = await loginSession(ctx.headers ?? new Headers());
           if (session && isTester(session.user.email)) {
@@ -193,11 +196,18 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         const login = "stagingTesterLogin" in ctx.context ? ctx.context.stagingTesterLogin as
           { email: string; ticket?: string; claimUntil?: number } | undefined : undefined;
         const session = ctx.context.newSession;
+        if (ctx.path === "/sign-in/email-otp" && session?.user.emailVerified && resetAllowed(session.user.email)) {
+          const owner = await webAccount(session.user.id);
+          if (owner && !owner.disabled) await ctx.context.internalAdapter.createVerificationValue({
+            identifier: "bosun:email-reset:" + session.session.id, value: JSON.stringify([owner.accountId, session.user.email.toLowerCase()]),
+            expiresAt: new Date(Date.now() + LOGIN_FRESH_SECONDS * 1000),
+          });
+        }
         if (!login || !session || session.user.email.toLowerCase() !== login.email) return;
         if (login.claimUntil) await testerState.rememberClaim(login.email, session.session.id, login.claimUntil, Date.now());
         if (login.ticket) await testerState.accepted(login.ticket);
       }),
-    } }),
+    },
     session: { freshAge: LOGIN_FRESH_SECONDS },
     // Only the guarded account route can mutate these sign-in methods.
     disabledPaths: ["/unlink-account", "/passkey/delete-passkey", "/email-otp/request-email-change", "/email-otp/change-email"],
@@ -311,7 +321,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     catch { return "invalid"; }
   }
 
-  async function createAccount(req: Request, user: { id: string; email: string; emailVerified: boolean }): Promise<Response> {
+  async function createAccount(req: Request, user: { id: string; email: string; emailVerified: boolean }, reset?: { old: string; session: string }): Promise<Response> {
     if (req.headers.get("Content-Type")?.split(";")[0] !== "application/json") return reject("expected_json", 415);
     if (!req.body) return reject("invalid", 400);
     const body = await smallJson(req);
@@ -325,20 +335,30 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       DeviceList.verify([genesis], { account: genesis.account });
     } catch { return reject("bad_genesis", 400); }
     const { account: accountId } = genesis;
+    if (reset && reset.old === accountId) return reject("bad_genesis", 400);
     const hash = entryHash(genesis);
     if (pg) {
       const outcome = await pg.createAccount({
         accountId, userId: user.id, email: user.email, emailVerified: user.emailVerified,
-        envelope: text, hash, now: services.now(),
+        envelope: text, hash, now: services.now(), ...(reset && { reset }),
       });
       if (outcome === "created") return json({ accountId }, 201);
       if (outcome === "duplicate") return json({ accountId });
-      return reject(outcome, outcome === "account_exists" ? 409 : 403);
+      return reject(outcome, outcome === "account_exists" || outcome === "account_changed" ? 409 : 403);
     }
     const { db } = sqlite!;
     return db.transaction(() => {
       const existing = db.query<RelayAccount, [string]>("SELECT * FROM relay_accounts WHERE userId = ?").get(user.id);
-      if (existing) {
+      if (reset) {
+        if (!existing || existing.disabled || existing.accountId !== reset.old) return reject("account_changed", 409);
+        if (relayAccount(sqlite!, accountId) || sqlite!.devHead(accountId)) return reject("account_exists", 409);
+        const proof = db.query(`SELECT 1 FROM verification v JOIN session s ON s.id = ?
+          WHERE s.userId = ? AND v.identifier = ? AND v.value = ? AND v.expiresAt > ?`)
+          .get(reset.session, user.id, "bosun:email-reset:" + reset.session, JSON.stringify([reset.old, user.email.toLowerCase()]), new Date().toISOString());
+        if (!proof) return reject("reauth_required", 403);
+        db.query("UPDATE relay_accounts SET disabled = 1, userId = ? WHERE accountId = ?").run("retired:" + reset.old, reset.old);
+        db.query("DELETE FROM session WHERE userId = ? AND id <> ?").run(user.id, reset.session);
+      } else if (existing) {
         if (existing.disabled) return reject("disabled", 403);
         const stored = existing.accountId === accountId ? sqlite!.devEntries(accountId, 0, 1) : null;
         if (stored) {
@@ -351,13 +371,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       const admin = db.query("SELECT 1 FROM relay_admin WHERE userId = ?").get(user.id);
       const invited = registration === "invite" && user.emailVerified &&
         db.query("SELECT 1 FROM relay_invites WHERE email = ?").get(user.email.toLowerCase());
-      if (!admin && registration !== "open" && !invited) {
+      if (!reset && !admin && registration !== "open" && !invited) {
         return reject("registration_unavailable", 403);
       }
       if (relayAccount(sqlite!, accountId)) return reject("account_exists", 409);
       if (sqlite!.devHead(accountId)) return reject("account_exists", 409);
       sqlite!.devAppend(accountId, 1, hash, text, services.now());
-      db.query("INSERT INTO relay_accounts (accountId, userId, createdAt) VALUES (?, ?, ?)").run(accountId, user.id, services.now());
+      db.query("INSERT INTO relay_accounts (accountId, userId, createdAt, quota) VALUES (?, ?, ?, ?)").run(accountId, user.id, services.now(), existing?.quota ?? null);
       return json({ accountId }, 201);
     }).immediate();
   }
@@ -1032,6 +1052,18 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const { user } = session;
     const account = await webAccount(user.id);
     if (account?.disabled) return reject("disabled", 403);
+    if (path === "/v0/accounts/reset" && req.method === "POST") {
+      if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+      if (!account || !user.emailVerified || !resetAllowed(user.email) || !fresh(session.session)) return reject("reauth_required", 403);
+      return locked(account.accountId, async () => {
+        const result = await createAccount(req, user, { old: account.accountId, session: session.session.id });
+        if (result.status === 201) {
+          await services.disable(account.accountId);
+          await services.notifyReset?.(account.accountId);
+        }
+        return result;
+      });
+    }
     if (path === "/v0/join-announcements" && req.method === "POST") return announce(req, user.id);
     if (path === "/admin/machine-sign-in") {
       if (!account) return reject("forbidden", 403);
@@ -1058,6 +1090,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         const vaults = await vaultSummaries(account.accountId);
         return json({
           ...account,
+          ...(resetAllowed(user.email) && { emailResetV1: true }),
           sponsorOnline,
           sponsorReachable,
           pairV1: true,

@@ -119,8 +119,8 @@ export function EnrollmentDialog(props: {
       accessibilityLabel={props.title}
       {...guardedDialog}
       backdropStyle={{ backgroundColor: token("overlay") }}
-      style={{ boxShadow: "0 12px 24px -4px rgba(0,0,0,.06), 0 0 1px rgba(0,0,0,.1)",  marginLeft: Math.max(16, (windowSize().width - 420) / 2), marginTop: 110 }}
-      class="w-[420px] gap-4 rounded-2xl bg-surface p-6"
+      style={{ boxShadow: "0 12px 24px -4px rgba(0,0,0,.06), 0 0 1px rgba(0,0,0,.1)", width: Math.min(420, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 420) / 2), marginTop: 110 }}
+      class="gap-4 rounded-2xl bg-surface p-6"
     >
       <If when={guard.confirming()} else={<>
         <DialogTitle>{props.title}</DialogTitle>

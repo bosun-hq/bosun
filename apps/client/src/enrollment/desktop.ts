@@ -805,7 +805,7 @@ export function desktopEnrollment(input: {
             device.box.secretKey.fill(0);
           }
         }
-        return existingAccount({
+        const pendingAccount = existingAccount({
           relay, binding, claim: claimFor(localStore),
           ...(input.presentation && { presentation: input.presentation }),
           device: () => withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account)),
@@ -818,6 +818,13 @@ export function desktopEnrollment(input: {
             return verified;
           }),
         });
+        const resetBind = binding.resetBind;
+        if (resetBind) pendingAccount.resetByEmail = abort => withLocalRecovery(async () => {
+          const verified = await provisioning.completeDirectly({ userId: binding.userId, accountId: null, bind: resetBind }, abort);
+          void binding.signOut(AbortSignal.timeout(3_000));
+          return verified;
+        });
+        return pendingAccount;
       }
       const initialOwner = await localAccount(localStore);
       return {

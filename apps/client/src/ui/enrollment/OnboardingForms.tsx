@@ -1,3 +1,4 @@
+import { EmailReset } from "./EmailReset";
 import { cleanup, Clipboard, signal, Text, token, View, windowSize, type JSX } from "nsh";
 import { Checkbox, Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
@@ -301,6 +302,7 @@ export function RecoveryForm(props: { form: Onboarding }) {
     }>
       <SecretField id="recovery-passphrase-input" label="恢复口令" autoFocus value={passphrase()} set={passphrase.set} submit={submit} disabled={props.form.task.busy()} />
     </If>
+    <EmailReset form={props.form} />
     <If when={props.form.hasPassphraseVault()}>
       <View class="items-start">
         <Button testID="recovery-mode-toggle" variant="tertiary" compact

@@ -562,6 +562,23 @@ function compareOnFirst(account: VerifiedEnrollment) {
   };
 }
 
+test("a desktop without the lost keys resets via email and mounts its newly signed account", async () => {
+  const f = fixture(true, undefined, { untouched: true });
+  try {
+    const first = await f.first();
+    first.account.close();
+    const fresh = f.desktop();
+    const binding = await fresh.signIn();
+    if (binding.kind !== "existing" || !binding.resetByEmail) throw new Error("Expected email reset");
+    const replacement = await binding.resetByEmail(signal());
+    expect(replacement.accountLabel).not.toBe(first.account.accountLabel);
+    await until(() => fresh.mounted[0]?.status === "ready");
+    const details = await replacement.readAccountData!();
+    expect(details.devices.map(device => device.id)).toEqual([replacement.deviceLabel]);
+    expect(await replacement.readRelayHealth!(signal())).toBe("ready");
+  } finally { await f.close(); }
+});
+
 test("verified enrollment exposes account membership and relay readiness until closed", async () => {
   const f = fixture();
   try {
