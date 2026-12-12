@@ -128,7 +128,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const local = props.localService?.device();
     const waitingForLocalMachine = !target && local && !s.machine(local);
     if (localStarting() || waitingForLocalMachine || modelCatalogLoading(target, s.discoveryPending()) ||
-        candidates.some(candidate => candidate.online && candidate.inventorySeq === undefined && candidate.runtimes == null)) {
+        candidates.some(candidate => (candidate.online || candidate.presenceUnknown || candidate.id === local) && candidate.runtimes == null)) {
       return "正在检测运行时…";
     }
     return "无可用运行时";

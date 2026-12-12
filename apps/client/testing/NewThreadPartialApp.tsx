@@ -4,6 +4,6 @@ import { mount } from "nsh";
 import { FirstRun, healthyMachine } from "./firstRun";
 import type { Machine } from "../src/data/types";
 
-const dock: Machine = { ...healthyMachine, id: "dock", name: "Dock", runtimes: null };
+const dock: Machine = { ...healthyMachine, id: "dock", name: "Dock", inventorySeq: 1, runtimes: null };
 
 mount(() => <FirstRun machines={[healthyMachine, dock]} />);
