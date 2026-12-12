@@ -20,8 +20,6 @@ export const emptyDrafts = (): Drafts => ({ email: "", otp: "", recovery: "", th
 export type DraftEvent =
   /** A code was sent (or sent again): the digits typed for the earlier one are no longer valid. */
   | "code-sent"
-  /** The relay accepted the code: it is spent. */
-  | "code-accepted"
   /** The generated recovery code was released: groups typed against it mean nothing now. */
   | "recovery-released"
   /** The sign-in session was released: a recovery code typed for it must not outlive it. */
@@ -32,7 +30,6 @@ export type DraftEvent =
 export function afterEvent(drafts: Drafts, event: DraftEvent): Drafts {
   switch (event) {
     case "code-sent":
-    case "code-accepted":
       return { ...drafts, otp: "" };
     case "recovery-released":
       return { ...drafts, third: "", sixth: "" };

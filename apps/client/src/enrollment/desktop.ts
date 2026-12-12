@@ -744,7 +744,7 @@ export function desktopEnrollment(input: {
     try {
       const resumed = await withLocalRecovery(() => stage("journal.resume", () => provisioning.resumeWith(binding, signal)), true);
       if (resumed) {
-        await binding.signOut(AbortSignal.timeout(3_000));
+        void binding.signOut(AbortSignal.timeout(3_000));
         return resumed;
       }
       const account = binding.accountId;
@@ -756,7 +756,7 @@ export function desktopEnrollment(input: {
           await bindAccount(localStore, account, installed);
           await stage("identity.resumeJoined", () => resumeJoined(installed, signal, current));
           const verified = await stage("session.open", () => open(installed, false, signal, current));
-          await binding.signOut(AbortSignal.timeout(3_000));
+          void binding.signOut(AbortSignal.timeout(3_000));
           return verified;
         }
         const owner = await localAccount(localStore);
@@ -775,7 +775,7 @@ export function desktopEnrollment(input: {
               installedJoined = true;
               await secureStore.delete(joinedSlot(account));
               const verified = await open(identity, false, signal, current, true);
-              await binding.signOut(AbortSignal.timeout(3_000));
+              void binding.signOut(AbortSignal.timeout(3_000));
               return verified;
             } finally { eraseMaterials(recovered.materials); }
           } catch (error) {
@@ -801,7 +801,7 @@ export function desktopEnrollment(input: {
             const identity = await ClientIdentity.installJoined(stores, device, list, relay.socketUrl, materials);
             await secureStore.delete(joinedSlot(account));
             const verified = await open(identity, false, abort, current, how?.recovered === true);
-            await binding.signOut(AbortSignal.timeout(3_000));
+            void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }),
         });
@@ -813,7 +813,7 @@ export function desktopEnrollment(input: {
           completeAutomatically: (abort: AbortSignal) => withLocalRecovery(async () => {
             if (await localAccount(localStore) !== null) throw new EnrollmentFailure("different_account");
             const verified = await provisioning.completeDirectly(binding, abort);
-            await binding.signOut(AbortSignal.timeout(3_000));
+            void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }),
         }),
@@ -823,7 +823,7 @@ export function desktopEnrollment(input: {
           return { ...draft, replacesLocalData: owner !== null, confirm: (group: string, confirmSignal: AbortSignal) => withLocalRecovery(async () => {
             if (await localAccount(localStore) !== owner) throw new EnrollmentFailure("different_account");
             const verified = await draft.confirm(group, confirmSignal);
-            await binding.signOut(AbortSignal.timeout(3_000));
+            void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }) };
         },

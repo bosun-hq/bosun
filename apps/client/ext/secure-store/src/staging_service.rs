@@ -194,9 +194,12 @@ fn pin_release_fields(request: &mut Map<String, Value>, fields: &Value, team: &s
         ("build", "BosunBuildNumber"),
         ("sha256", "BosunHelperSHA256"),
         ("relay", "BosunStagingAccountURL"),
-        ("live", "BosunStagingLiveRelayURL"),
     ] {
         request.insert(key.into(), fields.get(field).ok_or("build_mismatch")?.clone());
+    }
+    request.remove("live");
+    if let Some(live) = fields.get("BosunStagingLiveRelayURL") {
+        request.insert("live".into(), live.clone());
     }
     request.insert("teamId".into(), Value::String(team.to_owned()));
     Ok(())

@@ -190,6 +190,7 @@ export function VerificationPage(props: { form: Flow; email: string; resendAt: n
               onComplete={({ value }) => { if (!busy()) props.form.signIn(value); }} />
           </View>
         </View>
+        <If when={busy()}><Lead testID="otp-progress">正在登录…</Lead></If>
         <If when={props.form.task.error()}>{(error) => <ErrorCard code={error()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />}</If>
         <View class="flex-row flex-wrap items-center justify-center">
           <Text class="text-[13px] text-description">没收到?</Text>

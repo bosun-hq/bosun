@@ -151,7 +151,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   if (managed && account && (account !== managed.account || savedRelay !== managed.relay)) {
     throw new Error("app-managed staging state belongs to another account or relay");
   }
-  const liveRelayUrl = fixedStaging?.live ?? (env.BOSUN_LIVE_RELAY_URL || config.liveRelay);
+  const liveRelayUrl = managed ? managed.live : fixedStaging?.live ?? (env.BOSUN_LIVE_RELAY_URL || config.liveRelay);
   const pairedSettings = (url: string) => {
     if (fixedStaging && url !== fixedStaging.account.href) throw new Error("Linux staging requires a staging pairing");
     return { url, ...(liveRelayUrl && { liveRelayUrl }) };

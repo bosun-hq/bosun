@@ -29,8 +29,8 @@ import { ModelPicker } from "./ModelPicker";
 import { MODE_ICON } from "./ModePicker";
 import { newThreadMode } from "../data/modePicker";
 import { MODE_LABEL } from "../data/permissions";
-import { extractTaskFromPrompt, ticketEdit } from "../data/sidebar-tasks";
-import { TITLE_MAX, TITLE_TOO_LONG, titleEdit } from "../data/thread-actions";
+import { extractTaskFromPrompt } from "../data/sidebar-tasks";
+import { TITLE_MAX } from "../data/thread-actions";
 import { createFirstMessageQueue, type LocalService } from "./local-service/service";
 import { ProjectPicker } from "./ProjectPicker";
 import { compositionTracker, imeComposing } from "./ime";
@@ -40,8 +40,6 @@ import { Spinner } from "./kit";
 export function createNewThreadState() {
   return {
     draft: signal(""),
-    ticket: signal(""),
-    title: signal(""),
     models: signal<Record<string, ModelChoice>>({}),
     last: signal<ModelChoice | undefined>(undefined),
   };
@@ -141,7 +139,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     return st === "starting" || st === "restarting";
   };
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
-  const hasTodoPayload = () => !!state.ticket().trim() || !!state.title().trim() || !!state.draft().trim();
+  const hasTodoPayload = () => !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
@@ -194,11 +192,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     remember(target.machine, selected);
     // What was created is remembered for its project; a toggle never is.
     ws.remember(ws.current() ?? "shared");
-    const extracted = extractTaskFromPrompt(text);
-    const explicitTicket = state.ticket().trim();
-    const explicitTitle = state.title().trim();
-    const finalTicket = explicitTicket || extracted.ticket || "";
-    const finalTitle = explicitTitle || (explicitTicket && extracted.title ? extracted.title : "");
+    const { ticket: finalTicket, title } = extractTaskFromPrompt(text);
+    const finalTitle = finalTicket ? title : "";
     const snapshot = attached.length > 0 ? [...attached] : undefined;
     const started = s.startProjectThread(input, text, { machineId: target.machine, runtime: selected.runtime,
       project: project ? p.displayName(project) : SCRATCH_LABEL, ...(!project && { scratch: true as const }),
@@ -206,8 +201,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       model: selected.model ?? "默认模型", mode: modeLabel() }, snapshot);
     if (s.view() === "thread") {
       state.draft.set("");
-      state.ticket.set("");
-      state.title.set("");
       todoError.set(null);
       if (snapshot) s.clearNewThreadAttachments({ keepLocal: true });
     }
@@ -238,25 +231,8 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
           machineRelaysQuestions(machine()!, offer.profile)) });
       return;
     }
-    const extracted = extractTaskFromPrompt(state.draft());
-    const ticketValue = state.ticket().trim() || extracted.ticket || "";
-    const explicitTitle = state.title().trim();
-    if (explicitTitle) {
-      const checkTitle = titleEdit(explicitTitle);
-      if (!checkTitle.ok && checkTitle.reason === "too_long") {
-        todoError.set(TITLE_TOO_LONG);
-        return;
-      }
-    }
-    const rawTitle = explicitTitle || extracted.title || ticketValue;
-    const titleValue = rawTitle ? [...rawTitle].slice(0, TITLE_MAX).join("") : "";
-    if (ticketValue) {
-      const checkTicket = ticketEdit(ticketValue);
-      if (!checkTicket.ok) {
-        todoError.set(checkTicket.reason === "too_long" ? "Ticket 编号最多 64 个字" : "Ticket 编号不能包含控制字符");
-        return;
-      }
-    }
+    const { ticket: ticketValue, title } = extractTaskFromPrompt(state.draft());
+    const titleValue = [...(title || ticketValue || "")].slice(0, TITLE_MAX).join("");
     const projectPart = scratchNow ? { projectId: null } : ws.projectFields();
     if (!projectPart) return;
     const input: NewThread = {
@@ -277,8 +253,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
         ...(state.draft().trim() && { notes: state.draft().trim() }),
       });
       state.draft.set("");
-      state.ticket.set("");
-      state.title.set("");
     } catch {
       todoError.set("没能保存待做任务，请重试。");
     } finally {
@@ -391,31 +365,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onRemove={(id) => s.removeNewThreadAttachment(id)}
               />
             </If>
-            <View class="flex-row items-center gap-2 border-b border-hairline px-4" classList={{ "py-2": !mobile(), "py-1": mobile() }}>
-              <Input
-                testID="new-thread-ticket"
-                accessibilityLabel="Ticket 编号"
-                placeholder="Ticket (如 BOS-412)"
-                autoCorrect={false}
-                value={state.ticket()}
-                onChange={({ value }) => { state.ticket.set(value); todoError.set(null); }}
-                onCompositionChange={({ composing }) => composition(composing)}
-                onBlur={() => composition(false)}
-                class={`${mobile() ? "min-h-11 w-[124px]" : "h-6 w-[132px]"} shrink-0 font-mono text-xs text-title placeholder:text-helper`}
-              />
-              <View class="h-3.5 w-px shrink-0 bg-hairline" />
-              <Input
-                testID="new-thread-title"
-                accessibilityLabel="任务标题"
-                placeholder="任务标题（可选）"
-                autoCorrect={false}
-                value={state.title()}
-                onChange={({ value }) => { state.title.set(value); todoError.set(null); }}
-                onCompositionChange={({ composing }) => composition(composing)}
-                onBlur={() => composition(false)}
-                class={`${mobile() ? "min-h-11" : "h-6"} min-w-0 flex-1 text-xs text-body placeholder:text-helper`}
-              />
-            </View>
             <View class="px-4 pb-2 pt-3">
               <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
                 placeholder={placeholder()} value={state.draft()}

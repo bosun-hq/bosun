@@ -114,13 +114,10 @@ test("quick ✓ complete archives the task, and rename dialog edits both ticket 
 test("new thread view lets the user park a ticket as 待做 without starting an agent run", async () => {
   const app = await start();
   await app.press("id:new-thread");
-  await app.waitFor("id:new-thread-ticket");
-  await app.type("id:new-thread-ticket", "BOS-501");
-  await app.type("id:new-thread-title", "支持批量归档已完成任务");
-  await app.type("id:new-thread-input", "稍后处理这个 ticket 的备注");
+  await app.type("id:new-thread-input", "https://example.test/issue/BOS-501/bulk-archive-completed-tasks");
   await app.waitFor("id:save-todo-thread");
   await app.press("id:save-todo-thread");
   await app.waitFor("id:ticket:thread:t-created-1 >> text:BOS-501");
-  expect(app.shows("id:thread:t-created-1 >> text:支持批量归档已完成任务")).toBe(true);
+  expect(app.shows("id:thread:t-created-1 >> text:bulk archive completed tasks")).toBe(true);
   expect(app.shows("id:thread:t-created-1 >> text:待做")).toBe(true);
 });

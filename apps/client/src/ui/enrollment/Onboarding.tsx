@@ -28,7 +28,7 @@ function ChooseRow(props: { id: string; label: string; detail?: string; last?: b
   );
 }
 
-const DIALOG_HEIGHTS: Record<string, number> = { email: 380, otp: 224, save: 362, confirm: 210, choose: 320, recovery: 360 };
+const DIALOG_HEIGHTS: Record<string, number> = { email: 380, otp: 280, save: 362, confirm: 210, choose: 320, recovery: 360 };
 
 function SignInDialog(props: {
   flow: Onboarding;

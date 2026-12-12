@@ -17,7 +17,7 @@ declare const BOSUN_BUILD_COMMIT: string | undefined;
 export const buildCommit = typeof BOSUN_BUILD_COMMIT === "string" ? BOSUN_BUILD_COMMIT : undefined;
 
 type Release = { commit: string; build: number };
-type Binding = { account: string; relay: string; live: string; legacy?: true };
+type Binding = { account: string; relay: string; live?: string; legacy?: true };
 type Installed = Release & { sha256: string };
 type Activation = { loaded: boolean; installed: boolean; hadBinary: boolean; stopping?: PidRecord; restoring?: true; breaking?: true };
 type Manifest = Binding & { current?: Installed; pending?: Installed; activation?: Activation; uninstalling?: true; uninstalled?: true; broken?: true };
@@ -68,7 +68,7 @@ export function stagingAppBinding(home: string): Manifest | undefined {
     const text = readPrivate(manifest);
     if (!text) return;
     const value = JSON.parse(text) as Manifest;
-    if (value && isAccountId(value.account) && typeof value.relay === "string" && typeof value.live === "string" &&
+    if (value && isAccountId(value.account) && typeof value.relay === "string" &&
         (value.legacy === undefined || value.legacy === true) &&
         stagingRelayEndpoints(value.relay, value.live).live === value.live &&
         (value.current === undefined || release(value.current)) && (value.pending === undefined || release(value.pending)) &&
@@ -157,7 +157,7 @@ async function copyRelease(source: string, target: string, root: string, digest:
 function decodeRequest(raw: unknown, commit: string | undefined): Request {
   const r = raw as Request | null;
   if (!r || !["status", "install", "update", "uninstall"].includes(r.action) || !isAccountId(r.account) ||
-      typeof r.relay !== "string" || typeof r.live !== "string" || !r.live ||
+      typeof r.relay !== "string" || (r.live !== undefined && typeof r.live !== "string") ||
       typeof r.restart !== "boolean" || typeof r.downgrade !== "boolean") fail("invalid_request");
   if (!release(r)) fail("build_mismatch");
   if (!commit || !/^[a-f0-9]{40}$/.test(commit) || r.commit !== commit) fail("build_mismatch");
@@ -190,12 +190,12 @@ export async function manageStagingAppService(raw: unknown, host: Host): Promise
   const running = host.run ?? runArgv;
   const ctx: ServiceContext = { platform: "launchd", uid, paths: where.state, program: [where.bin, "daemon"],
     run: (argv, options) => running(argv[0] === "launchctl" ? ["/bin/launchctl", ...argv.slice(1)] : argv, options),
-    env: { HOME: host.home, BOSUN_STAGING_LOCAL: "1", BOSUN_STAGING_APP_MANAGED: "1", BOSUN_RELAY_URL: relay, BOSUN_LIVE_RELAY_URL: live } };
+    env: { HOME: host.home, BOSUN_STAGING_LOCAL: "1", BOSUN_STAGING_APP_MANAGED: "1", BOSUN_RELAY_URL: relay, ...(live && { BOSUN_LIVE_RELAY_URL: live }) } };
   const inspect = () => stagingAppUnit(ctx).catch(error => fail(error instanceof LaunchdInspectionError
     ? "service_manager_unavailable" : "foreign_installation"));
   const wait = host.wait ?? Bun.sleep;
   const identity = (pid: number) => (host.identity ?? processIdentity)(pid, "darwin", running);
-  const binding: Binding = { account, relay, live, ...(savedBinding?.legacy && { legacy: true }) };
+  const binding: Binding = { account, relay, ...(live && { live }), ...(savedBinding?.legacy && { legacy: true }) };
   const releasePath = (value: Installed) => join(where.root, `.release-${value.sha256}`);
   function checkAccount(paths = where.state) {
     const enrollment = pinned(paths);

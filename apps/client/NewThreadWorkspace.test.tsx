@@ -74,7 +74,7 @@ test("a to-do saved with 新工作树 chosen creates its thread in a worktree, a
   const app = await start({ projects: "1", worktree: "1" });
   await pickProject(app);
   await app.press("id:new-thread-workspace:worktree");
-  await app.type("id:new-thread-title", "later");
+  await app.type("id:new-thread-input", "later");
   await app.waitFor("id:save-todo-thread");
   await app.press("id:save-todo-thread");
   await app.waitFor('text:/"todo":true/');

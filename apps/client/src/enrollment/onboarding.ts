@@ -273,7 +273,6 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       return {};
     }
     signedIn = account;
-    settle("code-accepted");
     if (account.kind === "existing") {
       sponsorOnline = account.sponsorReachable ?? account.sponsorOnline;
       pairV1Account = account.pairV1 === true;
@@ -319,6 +318,8 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       return;
     }
     if (current.kind !== "welcome" && (current.kind !== "otp" || !otp)) return;
+    if (task.busy()) return;
+    if (current.kind === "otp" && otp) setDraft("otp", otp);
     let autoApprove = false;
     void run(async (abort) => {
       const account = await adapter.signIn(abort, current.kind === "otp" && otp ? { email: current.email, otp } : undefined);

@@ -92,6 +92,7 @@ export function VerificationCode(props: { form: Onboarding; email: string; resen
         cellClass={`${windowSize().width < 420 ? "h-12 w-9" : "h-[54px] w-[46px] shrink-0"} items-center justify-center rounded-[10px] border border-input bg-surface font-mono text-[22px] font-semibold text-title focus:h-14 focus:w-12 focus:border-2 focus:border-focus`}
         onChange={({ value }) => props.form.setDraft("otp", value)}
         onComplete={({ value }) => { if (!props.form.task.busy()) props.form.signIn(value); }} /></View>
+      <If when={props.form.task.busy()}><Body top={12}>正在登录…</Body></If>
       <View class="flex-row items-center gap-1" style={below(15)}>
         <Text class="text-xs text-description">没收到?</Text>
         <View role="button" testID="enrollment-resend" accessibilityLabel="重新发送"
