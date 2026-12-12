@@ -55,3 +55,21 @@ for (const scenario of scenarios) {
     expect(app.shows("id:onboarding-ready")).toBe(false);
   });
 }
+
+// Run with --filter "local first run" on AppKit. The same synthetic local
+// session and auth adapter are used by the headless interaction tests.
+for (const colorScheme of ["light", "dark"] as const) {
+  for (const width of [1120, 760]) {
+    test(`local first run, both steps ${colorScheme} ${width}`, async () => {
+      const scenario = { name: `-${width}-${colorScheme}`, width, height: width > 860 ? 740 : 880, colorScheme };
+      const app = await open("./testing/OnboardingApp.tsx", {
+        platform: "macos", width, height: scenario.height, colorScheme, clock: {}, host: { params: { mode: "ready" } },
+      });
+      await app.waitFor("id:onboarding-ready");
+      await capture(app, "runtimes", scenario);
+      await app.press("id:onboarding-continue");
+      await app.waitFor("id:enrollment-google");
+      await capture(app, "optional-sync", scenario);
+    });
+  }
+}

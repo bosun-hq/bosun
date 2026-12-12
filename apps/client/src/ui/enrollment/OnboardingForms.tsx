@@ -105,7 +105,11 @@ function InlineError(props: { form: Onboarding }) {
 
 export type DesktopSignInMethods = { github?: () => void; google?: () => void; passkey?: () => void };
 
-export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMethods; onLocalMode?: () => void }) {
+export function SignInForm(props: {
+  form: Onboarding; methods?: DesktopSignInMethods; onLocalMode?: () => void;
+  /** The first-run page already shows the brand, why to sign in and a local shortcut. */
+  embedded?: boolean;
+}) {
   const email = () => props.form.drafts().email;
   const busy = props.form.task.busy;
   const valid = () => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email().trim());
@@ -115,28 +119,29 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
   const googleAction = () => props.methods?.google ?? (props.form.canSignInWithOAuth && props.form.providers().google ? () => props.form.signInWithOAuth("google") : undefined);
   const hasSocial = () => !!(githubAction() || googleAction());
   const hasBothSocial = () => !!(githubAction() && googleAction());
-  const hasOtherMethods = () => !!(hasSocial() || passkeyAction());
+  const hasOtherMethods = () => !!(hasSocial() || (!props.embedded ? passkeyAction() : undefined));
 
   return (
     <View>
-      <View class="px-7 pb-6 pt-7">
-        {/* centered brand header */}
-        <View class="items-center">
-          <LogoTile size={40} />
-          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
-          <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
-        </View>
+      <View class={props.embedded ? "p-5" : "px-7 pb-6 pt-7"}>
+        <If when={!props.embedded}>
+          <View class="items-center">
+            <LogoTile size={40} />
+            <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
+            <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
+          </View>
+        </If>
 
         {/* Top Social OAuth Row (signature layout) */}
         <If when={hasOtherMethods()}>
-          <View class="mt-6 gap-2.5">
+          <View class="gap-2.5" classList={{ "mt-6": !props.embedded }}>
             <If when={hasSocial()}>
               <View class="flex-row gap-2.5">
                 <If when={githubAction()}>{(action) => (
                   <SocialButton
                     testID="enrollment-github"
                     provider="github"
-                    label={hasBothSocial() ? "GitHub" : "使用 GitHub 登录"}
+                    label={props.embedded && windowSize().width >= 440 ? "GitHub 登录" : hasBothSocial() ? "GitHub" : "使用 GitHub 登录"}
                     accessibilityLabel="使用 GitHub 登录"
                     disabled={busy()}
                     onPress={action()}
@@ -146,7 +151,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
                   <SocialButton
                     testID="enrollment-google"
                     provider="google"
-                    label={hasBothSocial() ? "Google" : "使用 Google 登录"}
+                    label={props.embedded && windowSize().width >= 440 ? "Google 登录" : hasBothSocial() ? "Google" : "使用 Google 登录"}
                     accessibilityLabel="使用 Google 登录"
                     disabled={busy()}
                     onPress={action()}
@@ -154,7 +159,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
                 )}</If>
               </View>
             </If>
-            <If when={passkeyAction()}>{(action) => (
+            <If when={!props.embedded ? passkeyAction() : undefined}>{(action) => (
               <View
                 role="button"
                 testID="enrollment-passkey"
@@ -172,7 +177,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
             )}</If>
           </View>
 
-          <View class="my-5 flex-row items-center gap-3">
+          <View class={props.embedded ? "my-3 flex-row items-center gap-2.5" : "my-5 flex-row items-center gap-3"}>
             <View class="h-px flex-1 bg-hairline" />
             <Text class="text-xs text-helper">或使用邮箱</Text>
             <View class="h-px flex-1 bg-hairline" />
@@ -180,7 +185,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
         </If>
 
         {/* Email Form */}
-        <View class="gap-3.5" style={!hasOtherMethods() ? below(22) : undefined}>
+        <View class="gap-3.5" style={!props.embedded && !hasOtherMethods() ? below(22) : undefined}>
           <View class="gap-1.5">
             <Text class="text-xs font-medium text-subtitle">邮箱地址</Text>
             <Input
@@ -207,7 +212,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
 
           <AuthPrimaryButton
             testID="enrollment-submit-sign-in"
-            label="继续"
+            label={props.embedded ? "发送登录验证码" : "继续"}
             busy={busy()}
             busyLabel="正在发送验证码…"
             disabled={!valid()}
@@ -218,8 +223,16 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
 
       {/* Recessed footer */}
       <AuthCardFooter>
-        <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-xs text-description">新邮箱将自动创建账号</Text>
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <Text class="text-xs leading-4 text-description">{props.embedded ? "也可稍后在「设置 › 账号与设备」登录" : "新邮箱将自动创建账号"}</Text>
+          <If when={props.embedded ? passkeyAction() : undefined}>{action => (
+            <View testID="enrollment-passkey" role="button" accessibilityLabel="使用通行密钥登录" disabled={busy()}
+              focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+              class="h-6 items-center justify-center rounded-md px-1 hover:bg-fill active:bg-fill-medium"
+              onPress={() => { if (!busy()) action()(); }}>
+              <Text class="whitespace-nowrap text-xs font-medium text-title">使用通行密钥</Text>
+            </View>
+          )}</If>
           <If when={props.onLocalMode}>{(onLocal) => (
             <View
               role="button"
