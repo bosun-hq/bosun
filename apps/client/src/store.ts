@@ -1,3 +1,4 @@
+import { insertThreadEvents } from "./data/thread-events";
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource, type WorkStatus } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
@@ -576,7 +577,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     }))] : records;
   };
   const projectedItems = computed<TimelineItem[]>(() => {
-    let records = windowState().records.map((record) => record.item);
+    const id = loadedId();
+    const snapshot = snapshotSummary();
+    const thread = snapshot?.id === id ? snapshot : threadIndex().find(entry => entry.id === id);
+    let records = insertThreadEvents(windowState(), thread?.threadEvents ?? []);
     // Reasoning the runtime has not recorded yet gets a collapsed row where it began, so the reply
     // that follows lands after it and nothing moves when the reply ends or the item is recorded.
     const known = new Set(records.map(item => item.id));
@@ -3789,7 +3793,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Whether the row is finished and nothing about it shows the agent at work or waiting for the person. */
   const quiet = (item: TimelineItem): boolean => {
     switch (item.kind) {
-      case "user": case "plan": case "notice": case "warning_group": case "pull-request": return true;
+      case "thread_event": case "user": case "plan": case "notice": case "warning_group": case "pull-request": return true;
       // A reply still being written, live or recorded, shows its own activity dot.
       case "assistant": return !item.streaming && !liveFor(item.id);
       case "worklog":

@@ -24,7 +24,7 @@ export type RunLabel = { runtime?: Runtime; model?: string; effort?: string };
 export type RunSegment = RunLabel & { at: LogPoint };
 export type RunLabels = readonly RunSegment[];
 /** A header version that started a runtime (the genesis, or a switch), kept by the fold. */
-export type HeaderEvent = RunSegment & { runtimeEpoch: number };
+export type HeaderEvent = RunSegment & { runtimeEpoch: number; ts?: number };
 
 /** Row positions as the projection keeps them: the latest version, and the first appearance when it moved. */
 export type RowPosition = { epoch: number; seq: number; firstEpoch?: number; firstSeq?: number; seedOrder?: number };
@@ -72,11 +72,11 @@ function eventOf(at: LogPoint, data: Record<string, unknown>): HeaderEvent {
  * stored header predates this list: `legacyEvents`). A version only adds an event when it starts a runtime: the first one, or a
  * new epoch or runtime. A header the thread has through an epoch snapshot says nothing about when its epoch began: with epoch 0
  * the runtime never changed, so it covers the whole thread; with a later epoch it applies only from the snapshot on. */
-export function foldHeaderEvents(prior: readonly HeaderEvent[], at: LogPoint, data: Record<string, unknown>, seed: boolean): HeaderEvent[] {
+export function foldHeaderEvents(prior: readonly HeaderEvent[], at: LogPoint, data: Record<string, unknown>, seed: boolean, ts?: number): HeaderEvent[] {
   const next = eventOf(seed ? ((whole(data.runtimeEpoch) ?? 0) === 0 ? START : { epoch: at.epoch, seq: at.seq + 1 }) : at, data);
   const last = prior.at(-1);
   if (last && last.runtimeEpoch === next.runtimeEpoch && last.runtime === next.runtime) return [...prior];
-  return [...prior, next];
+  return [...prior, { ...next, ...(ts !== undefined && { ts }) }];
 }
 
 /** The events a stored header yields when it was written before the fold kept them: its own version is the only thing known. */
@@ -94,11 +94,11 @@ export function storedEvents(header: unknown): HeaderEvent[] {
   const record = object(header);
   if (Array.isArray(record.runtimeEvents)) {
     return record.runtimeEvents.flatMap(value => {
-      const { at, runtimeEpoch, runtime, model, effort } = object(value);
+      const { at, runtimeEpoch, runtime, model, effort, ts } = object(value);
       const place = point(at);
       const epoch = whole(runtimeEpoch);
       return place && epoch !== undefined
-        ? [{ at: place, runtimeEpoch: epoch, ...compact({ runtime: runtimeByLabel(runtime)?.label, model: word(model), effort: word(effort) }) }]
+        ? [{ at: place, runtimeEpoch: epoch, ...(typeof ts === "number" && { ts }), ...compact({ runtime: runtimeByLabel(runtime)?.label, model: word(model), effort: word(effort) }) }]
         : [];
     });
   }

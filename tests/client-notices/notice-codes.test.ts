@@ -144,8 +144,8 @@ test("a handoff to the same workspace is a line, a different or unknown one is a
 });
 
 test("a restarted session says why, from the structured reason only", () => {
-  expect(presentNotice({ code: "session_restarted", reason: "model_changed", text: "Started a new native session to continue this thread." }).title)
-    .toBe("切换了模型，已开启新的原生会话继续");
+  expect(presentNotice({ code: "session_restarted", reason: "model_changed", text: "Started a new native session to continue this thread." }).form)
+    .toBe("hidden");
   expect(presentNotice({ code: "session_restarted", reason: "a_future_reason" }).title).toBe("已开启新的原生会话继续此线程");
 });
 

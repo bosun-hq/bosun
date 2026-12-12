@@ -31,6 +31,7 @@ import { SafeMarkdown } from "./SafeMarkdown";
 import { FileList } from "./media/Files";
 import { AgentImages, MessageImages } from "./media/Images";
 import { isRasterAttachment, TimelineAttachmentThumbnails } from "./media/ResourceImages";
+import { ThreadEventRow } from "./ThreadEventRow";
 import { LimitRow } from "./limits/TimelineRows";
 import { LiveSubtaskDiffLinks } from "./LiveDiffLinks";
 import { openMessageLink } from "./links";
@@ -892,7 +893,7 @@ export function TimelineRow(props: {
       class="w-full max-w-[808px] self-center rounded-2xl"
       classList={{
         "px-3": !!props.compact, "px-5": !!props.phone, "px-6": !props.compact && !props.phone,
-        "py-1": isCard(held(), props.phone), "py-2.5": !isCard(held(), props.phone),
+        "py-1": isCard(held(), props.phone), "py-1.5": held().kind === "thread_event", "py-2.5": held().kind !== "thread_event" && !isCard(held(), props.phone),
         "bg-info-bg": matchesTimelineItem(held(), s.highlight() ?? undefined) || matchesTimelineItem(held(), s.match()?.itemId),
       }}
     >
@@ -919,6 +920,7 @@ export function TimelineRow(props: {
         <If when={as(held(), "plan_review")}>{(p) => <PlanReviewCard item={keep(p)} store={s} />}</If>
         <If when={as(held(), "plan")}>{(p) => <PlanCard item={keep(p)} />}</If>
         <If when={as(held(), "tools")}>{(t) => <ToolCalls item={keep(t)} store={s} />}</If>
+        <If when={as(held(), "thread_event")}>{(event) => <ThreadEventRow machine={s.machineLabel(s.summary()?.location.machineId ?? "")} item={keep(event)} />}</If>
         <If when={as(held(), "notice")}>{(n) => <Notice item={keep(n)} store={s} phone={props.phone} />}</If>
         <If when={as(held(), "warning_group")}>{(w) => <WarningGroup item={keep(w)} store={s} phone={props.phone} />}</If>
         <If when={as(held(), "secret")}>{(x) => <SecretCard item={keep(x)} store={s} />}</If>

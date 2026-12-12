@@ -1,3 +1,4 @@
+import { permissionEvent, threadEvents } from "./thread-events";
 import { CachedHistory, summarizeCachedThread, type CachedStoreBridge } from "./cached";
 
 import { canonicalBytes, isBlobId, isUserS3StorageId, sha256 } from "@bosun/crypto";
@@ -1080,6 +1081,10 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       const previous = records.get(body.item) ?? baseRows?.get(body.item);
       if (seed && previous) continue;
       let item: RecordBody | undefined = foldReasoningDuration(body, previous?.item);
+      // Some adapters rewrite a run without startedAt. Keep the first observed active timestamp.
+      if (item?.kind === "run" && item.data.startedAt === undefined && previous?.item.kind === "run" && active(previous.item)) {
+        item = { ...item, data: { ...item.data, startedAt: previous.item.data.startedAt ?? previous.item.ts } };
+      }
       if (body.kind === "run_progress") {
         const admitted = function* () {
           for (const base of baseRows?.values() ?? []) if (!records.has(base.itemId)) yield base.item;
@@ -1115,8 +1120,12 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
             : undefined;
           // The versions that started a runtime are kept: the row keeps only the latest one, and each message belongs to the runtime
           // in force where it first appeared (data/run-labels.ts).
-          const runtimeEvents = foldHeaderEvents(storedEvents(prior), { epoch, seq }, item.data, !!seed);
-          stage.header = { ...stage.header, header: { ...item, ...(settingsStart && { settingsStart }), runtimeEvents },
+          const runtimeEvents = foldHeaderEvents(storedEvents(prior), { epoch, seq }, item.data, !!seed, item.ts);
+          const permission = !seed && permissionEvent(object(prior.data).mode, item.data.mode, { epoch, seq }, item.ts);
+          const permissionEvents = Array.isArray(prior.permissionEvents) ? [...prior.permissionEvents] : [];
+          if (permission) permissionEvents.push(permission);
+          stage.header = { ...stage.header, header: { ...item, ...(settingsStart && { settingsStart }), runtimeEvents,
+            ...(permissionEvents.length && { permissionEvents }) },
             projectId: typeof project === "string" ? project : null };
         }
       }
@@ -1198,7 +1207,8 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       row.item.data.code === "runtime_handoff" && row.item.data.runtimeEpoch === runtimeEpoch &&
       (!seeded || (row.epoch === start.epoch && row.seq === start.seq))) : undefined;
     const labels = this.runLabels(header, rows);
-    const summary = { ...summarize(id, machineId, bodies, start
+    const events = threadEvents(storedEvents(header.header), rows.values(), object(header.header).permissionEvents);
+    const summary = { ...(events.length && { threadEvents: events }), ...summarize(id, machineId, bodies, start
       ? body => {
         const row = rows.get(body.item)!;
         if (seeded && row.epoch === start.epoch && row.seq === start.seq) {
