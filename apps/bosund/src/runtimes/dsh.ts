@@ -30,7 +30,7 @@ export const DSH = {
     if (hasSettings) return { state: "logged_out", method: null, detail: "configured, no credentials file" };
     return { state: "logged_out", method: null, detail: "not configured" };
   },
-  catalog: "none",
+  catalog: "acp_probe",
   privacy: DSH_PRIVACY,
   profile: "dsh_native_default",
   buildState: false,

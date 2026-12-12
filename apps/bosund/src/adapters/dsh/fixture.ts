@@ -36,6 +36,7 @@ let guidanceReceived = false;
 type Script = { send?: (object | string)[]; await?: string[]; answer?: string[]; end?: { stopReason: string } | { error: object } };
 let script: { pending: Set<string>; refused: Set<string>; end: Script["end"] } | undefined;
 // When set, every line received from the client is appended to this file.
+const catalogFixture = (globalThis as { catalogFixture?: { result?: object; hang?: boolean } }).catalogFixture;
 const received = (globalThis as { receivedLines?: string }).receivedLines;
 const finish = (end: Script["end"] = { stopReason: "end_turn" }) =>
   send({ id: promptId, ...("error" in end ? { error: end.error } : { result: end }) });
@@ -46,15 +47,19 @@ for await (const line of createInterface({ input: process.stdin })) {
   const result = (value: object) => send({ id, result: value });
   switch (method) {
     case "initialize":
-      result({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} },
+      result({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, ...(catalogFixture && { delete: {} }) },
         ...(mcpEnabled && { mcpCapabilities: { http: true } }),
       } });
       break;
     case "session/new": {
       if (JSON.stringify(params.mcpServers) !== JSON.stringify(expectedMcpServers)) process.exit(9);
-      result({ sessionId });
+      if (!catalogFixture?.hang) result({ sessionId, ...catalogFixture?.result });
       break;
     }
+    case "session/delete":
+      if (params.sessionId !== sessionId) process.exit(9);
+      result({});
+      break;
     case "session/resume":
       if (params.sessionId === "removed") {
         send({ id, error: { code: -32002, message: "Resource not found" } });

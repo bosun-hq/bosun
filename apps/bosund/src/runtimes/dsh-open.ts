@@ -1,5 +1,6 @@
 // Opens DSH's adapter for one thread (the descriptor is `dsh.ts`).
 import { resolve } from "node:path";
+import { dshCatalog } from "../adapters/dsh/catalog.ts";
 import { openDshAdapter } from "../adapters/dsh/adapter.ts";
 import { NativeSessionMissing } from "../adapters/types.ts";
 import { dshAccount } from "./dsh.ts";
@@ -16,5 +17,7 @@ export async function openDsh({ thread, config, mode, options: opts, status: sta
       (config.expectedSession.state !== nativeStateKey || config.expectedSession.account !== await activeAccount())) {
     throw new NativeSessionMissing();
   }
-  return openDshAdapter({ ...config, ...opts.dsh, binary, env, nativeStateKey, activeAccount });
+  return openDshAdapter({ ...config, ...opts.dsh, binary, env, nativeStateKey, activeAccount,
+    observeCatalog(source, options) { if (status?.version) dshCatalog(env).observe(status.version, source, options); },
+  });
 }

@@ -36,7 +36,7 @@ export const AGY = {
     return { state: "unknown", method: null, detail: "checked over ACP by the runtime inventory" };
   },
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeAgyRow(ctx),
-  catalog: "observed",
+  catalog: "acp_probe",
   profile: "agy_native_default",
   buildState: true,
   capabilities: {

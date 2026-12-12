@@ -21,7 +21,9 @@ export interface CatalogData {
 export type CatalogSource = "new" | "resume" | "config";
 
 const isObject = (value: unknown): value is Json => value !== null && typeof value === "object" && !Array.isArray(value);
-const ID = /^[A-Za-z0-9_.:/-]{1,96}$/;
+// DSH uses a serialized [provider, model] pair as its opaque ACP select value.
+const ID = /^(?:[A-Za-z0-9_.:/-]{1,96}|\["[A-Za-z0-9_.@:/-]+","[A-Za-z0-9_.@:/-]+"\])$/;
+const validId = (id: string) => id.length <= 128 && ID.test(id);
 
 /** A select option's values, flat or grouped, with their labels. */
 function selectValues(option: Json): { value: string; name: string }[] | undefined {
@@ -29,8 +31,8 @@ function selectValues(option: Json): { value: string; name: string }[] | undefin
   const flat = option.options.flatMap(entry => isObject(entry) && Array.isArray(entry.options) ? entry.options : [entry]);
   const values: { value: string; name: string }[] = [];
   for (const entry of flat) {
-    if (!isObject(entry) || typeof entry.value !== "string" || !ID.test(entry.value)) return;
-    const name = typeof entry.name === "string" && entry.name.trim() && entry.name.length <= 40 ? entry.name.trim() : entry.value.slice(0, 40);
+    if (!isObject(entry) || typeof entry.value !== "string" || !validId(entry.value)) return;
+    const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim().slice(0, 40) : entry.value.slice(0, 40);
     values.push({ value: entry.value, name });
   }
   return values;
@@ -38,7 +40,21 @@ function selectValues(option: Json): { value: string; name: string }[] | undefin
 
 /** The configuration option with `id` from a result's `configOptions`. */
 export function configOption(configOptions: unknown, id: string): Json | undefined {
-  return Array.isArray(configOptions) ? configOptions.find((option): option is Json => isObject(option) && option.id === id) : undefined;
+  if (!Array.isArray(configOptions)) return;
+  return configOptions.find((option): option is Json => isObject(option) && option.id === id)
+    ?? (id === "model" ? configOptions.find((option): option is Json =>
+      isObject(option) && option.category === "model" && option.type === "select") : undefined);
+}
+
+/** Prefer the model select; older peers expose the equivalent ACP model state. */
+export function catalogOptions(result: Json): unknown[] {
+  const options = Array.isArray(result.configOptions) ? result.configOptions : [];
+  const model = options.find(option => isObject(option) && (option.id === "model" || option.category === "model") && Array.isArray(option.options));
+  if (model) return [...options.filter(option => option !== model), { ...model, id: "model" }];
+  const state = result.models;
+  if (!isObject(state) || !Array.isArray(state.availableModels)) return options;
+  return [...options, { id: "model", currentValue: state.currentModelId,
+    options: state.availableModels.map(entry => isObject(entry) && ({ value: entry.modelId, name: entry.name })) }];
 }
 
 /** The current value of a select option, when it is one of its listed values. */
@@ -61,7 +77,7 @@ function readData(value: unknown): CatalogData | undefined {
   if (!isObject(value) || typeof value.version !== "string" || !Array.isArray(value.models) || !isObject(value.efforts) ||
       !isObject(value.defaultEffort) || !Number.isSafeInteger(value.at)) return;
   const models = value.models.filter((model): model is { id: string; label: string } =>
-    isObject(model) && typeof model.id === "string" && ID.test(model.id) && typeof model.label === "string");
+    isObject(model) && typeof model.id === "string" && validId(model.id) && typeof model.label === "string");
   const efforts: Record<string, ModelEffort[]> = {};
   for (const [model, levels] of Object.entries(value.efforts)) {
     if (Array.isArray(levels)) efforts[model] = MODEL_EFFORTS.filter(effort => levels.includes(effort));
@@ -141,8 +157,10 @@ export class ManagedAcpCatalog {
   models(version: string | null): RuntimeModel[] | undefined {
     const data = this.data;
     if (!version || data?.version !== version || !data.default) return;
-    return data.models.slice(0, 32).map(model => {
-      const efforts = data.efforts[model.id];
+    const visible = data.models.slice(0, 32);
+    if (!visible.some(model => model.id === data.default)) visible[visible.length - 1] = data.models.find(model => model.id === data.default)!;
+    return visible.map(model => {
+      const efforts = Object.hasOwn(data.efforts, model.id) ? data.efforts[model.id] : undefined;
       const defaultEffort = data.defaultEffort[model.id];
       return {
         id: model.id, label: model.label,
