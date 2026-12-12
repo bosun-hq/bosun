@@ -25,10 +25,9 @@ test.each([undefined, "", "qa", "development"])("fixed OTP requires an explicit 
   expect(() => configureStagingOtp({ ...staging, BOSUN_DEPLOYMENT_ENV: name })).toThrow("requires BOSUN_DEPLOYMENT_ENV");
 });
 
-test.each(["BOSUN_DEPLOYMENT_ENV", "BERTH_ENV", "BERTH_ENVIRONMENT", "NODE_ENV"])(
-  "the account process exits before loading credentials when %s signals production", async key => {
+test("the account process exits before loading credentials when BOSUN_DEPLOYMENT_ENV signals production", async () => {
     const child = Bun.spawn([process.execPath, "--no-env-file", import.meta.dir + "/main.ts"], {
-      env: { ...staging, [key]: "production" }, stdout: "pipe", stderr: "pipe",
+      env: { ...staging, BOSUN_DEPLOYMENT_ENV: "production" }, stdout: "pipe", stderr: "pipe",
     });
     const [exit, stdout, stderr] = await Promise.all([
       child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
@@ -36,8 +35,14 @@ test.each(["BOSUN_DEPLOYMENT_ENV", "BERTH_ENV", "BERTH_ENVIRONMENT", "NODE_ENV"]
     expect(exit).not.toBe(0);
     expect(stdout).not.toContain("listening");
     expect(stderr).toContain("Fixed email OTP is forbidden in production");
-  },
-);
+});
+
+test("hosting platform environment labels do not decide fixed OTP", () => {
+  const warn = mock();
+  expect(configureStagingOtp({ ...staging, BERTH: "1", BERTH_ENV: "production", BERTH_ENVIRONMENT: "production",
+    NODE_ENV: "production", BERTH_PUBLIC_URL: "https://relay-staging-production.example.test" }, warn)).toBe(true);
+  expect(warn).toHaveBeenCalledTimes(1);
+});
 
 test.each([
   undefined, "https://relay-production.example.test", "https://production.preview.example.test",
@@ -47,8 +52,7 @@ test.each([
   expect(() => configureStagingOtp({ ...staging, BOSUN_ACCOUNT_ORIGIN: origin })).toThrow("matching staging account origin");
 });
 
-test("fixed OTP rejects a mismatched ingress route and an unused relay origin", () => {
-  expect(() => configureStagingOtp({ ...staging, BERTH_PUBLIC_URL: "https://production.example.test" })).toThrow("matching staging account origin");
+test("fixed OTP rejects an unused relay origin", () => {
   expect(() => configureStagingOtp({ ...staging, BOSUN_LIVE_RELAY_ORIGIN: "wss://production.example.test" })).toThrow("requires split routing");
 });
 
@@ -68,16 +72,14 @@ test.each([
     BOSUN_LIVE_RELAY_ORIGIN: live })).toThrow("requires a distinct WSS port on the staging account host");
 });
 
-test("Berth must provide preview metadata and the flag must be explicit", () => {
-  expect(() => configureStagingOtp({ ...staging, BERTH: "1" })).toThrow("requires Berth preview metadata");
+test("the flag must be explicit", () => {
   expect(() => configureStagingOtp({ ...staging, BOSUN_ACCOUNT_FIXED_OTP: "true" })).toThrow("must be 0 or 1");
 });
 
-test("a valid staging or Berth preview configuration logs a startup warning", () => {
+test("a valid staging or preview configuration logs a startup warning", () => {
   const warn = mock();
   expect(configureStagingOtp(staging, warn)).toBe(true);
-  expect(configureStagingOtp({ ...staging, BOSUN_DEPLOYMENT_ENV: "preview", BERTH: "1", BERTH_ENV: "preview",
-    BERTH_PUBLIC_URL: staging.BOSUN_ACCOUNT_ORIGIN }, warn)).toBe(true);
+  expect(configureStagingOtp({ ...staging, BOSUN_DEPLOYMENT_ENV: "preview" }, warn)).toBe(true);
   expect(warn).toHaveBeenCalledTimes(2);
   expect(warn).toHaveBeenCalledWith(expect.stringContaining("WARNING: BOSUN STAGING FIXED EMAIL OTP ACTIVE"));
 });
