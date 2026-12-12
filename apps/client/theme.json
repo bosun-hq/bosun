@@ -5,6 +5,7 @@
     },
     "light": {
       "background": "#fbfaf9",
+      "background-medium": "#f6f0ec",
       "foreground": "#1d1d1c",
       "card": "#ffffff",
       "card-foreground": "#1d1d1c",
@@ -100,6 +101,7 @@
     },
     "dark": {
       "background": "#1d1d1c",
+      "background-medium": "#161616",
       "foreground": "#dcd2ce",
       "card": "#242321",
       "card-foreground": "#dcd2ce",
