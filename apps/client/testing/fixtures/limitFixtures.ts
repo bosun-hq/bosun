@@ -269,7 +269,8 @@ export const USAGE_SEED_DAYS = 30;
 
 /** Dollars per million input tokens of the price table the estimate uses; the other token types are
  * multiples of it (cache read 0.1x, cache write 1.25x, output 5x). */
-const PRICE: Record<Runtime, number> = { "Claude Code": 3, Codex: 1.25, DSH: 0.28, Antigravity: 1 };
+const PRICE = { "Claude Code": 3, Codex: 1.25, DSH: 0.28, Antigravity: 1 } satisfies Partial<Record<Runtime, number>>;
+type UsageFixtureRuntime = keyof typeof PRICE;
 const TYPE_PRICE = { cacheRead: 0.1, cacheWrite: 1.25, input: 1, output: 5 } as const;
 /** Share of a row's cost by token type. */
 const TYPE_SHARE = { cacheRead: 0.6, cacheWrite: 0.16, input: 0.11, output: 0.13 } as const;
@@ -277,7 +278,7 @@ type TokenType = keyof typeof TYPE_SHARE;
 
 /** Models of each runtime: share of the runtime's cost; `priced: false` has no price in the table;
  * `fast` is the share of its cost that ran in fast mode (billed at twice the standard price). */
-const MODELS: Record<Runtime, { model: string; weight: number; priced?: false; fast?: number }[]> = {
+const MODELS: Record<UsageFixtureRuntime, { model: string; weight: number; priced?: false; fast?: number }[]> = {
   "Claude Code": [
     { model: "claude-opus-5-5", weight: 0.6, fast: 0.12 },
     { model: "claude-fable-5-2", weight: 0.2 },
@@ -292,7 +293,7 @@ const MODELS: Record<Runtime, { model: string; weight: number; priced?: false; f
   Antigravity: [],
 };
 
-const STREAMS: { machineId: string; runtime: Runtime; account: string; base: number; spread: number; from: number; seed: number }[] = [
+const STREAMS: { machineId: string; runtime: UsageFixtureRuntime; account: string; base: number; spread: number; from: number; seed: number }[] = [
   { machineId: "mac-mini", runtime: "Claude Code", account: "cl-1", base: 16, spread: 14, from: 0, seed: 11 },
   { machineId: "mac-mini", runtime: "Claude Code", account: "cl-2", base: 5, spread: 6, from: 3, seed: 12 },
   { machineId: "dev-vm", runtime: "Claude Code", account: "cl-3", base: 7, spread: 8, from: 0, seed: 13 },

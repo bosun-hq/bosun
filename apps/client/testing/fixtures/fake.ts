@@ -879,6 +879,7 @@ export class FakeDataSource implements DataSource {
     const parentLocation = parent.summary.location;
     const path = task.projectPath ?? targetPath ?? parentLocation.path;
     const childRuntime = runtime === "Codex" || runtime === "DSH" || runtime === "Claude Code" ? runtime : parentLocation.runtime;
+    const fixtureModels: Partial<Record<typeof childRuntime, string>> = { "Claude Code": "Opus", Codex: "GPT-5", DSH: "DeepSeek", Antigravity: "Synthetic" };
     const summary: ThreadSummary = {
       id: task.id,
       parentThreadId: parent.summary.id,
@@ -886,7 +887,7 @@ export class FakeDataSource implements DataSource {
       location: {
         machineId: task.machineId,
         runtime: childRuntime,
-        model: { "Claude Code": "Opus", Codex: "GPT-5", DSH: "DeepSeek", Antigravity: "Synthetic" }[childRuntime],
+        model: fixtureModels[childRuntime] ?? parentLocation.model,
         project: path.split("/").at(-1) ?? parentLocation.project,
         path,
         branch: parentLocation.branch,
