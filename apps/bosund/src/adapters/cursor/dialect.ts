@@ -1,8 +1,8 @@
-// Cursor Agent CLI (`agent acp`, ACP v1) dialect of the generic managed-ACP adapter.
-// Requires `authenticate({ methodId: "cursor_login" })` after `initialize`, and resumes via `session/load`.
+// Cursor Agent CLI (`cursor-agent --disable-auto-update acp`, ACP v1) dialect of the generic managed-ACP adapter.
+// Never invokes `authenticate` (which opens a browser and blocks when signed out); resumes via `session/load`.
 import type { Env } from "../../config.ts";
 import { runtimeEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
-import type { ManagedAcpDialect } from "../managed-acp/dialect.ts";
+import type { EditEffect, ManagedAcpDialect } from "../managed-acp/dialect.ts";
 import { ManagedAcpUnavailable } from "../managed-acp/errors.ts";
 import { GENERIC_ACP_SHAPES } from "../managed-acp/generic-shapes.ts";
 import {
@@ -15,20 +15,19 @@ export function cursorLaunchEnv(env: Env): Record<string, string> {
   return runtimeEnv(scrubRuntimeLaunchEnv(env)) as Record<string, string>;
 }
 
-export const CURSOR_DIALECT: ManagedAcpDialect<never> = {
+export const CURSOR_DIALECT: ManagedAcpDialect<EditEffect[]> = {
   runtime: "cursor",
   displayName: "Cursor",
   logPrefix: "cursor",
   notices: standardNotices("cursor"),
-  // Never passes `-f`, `--force`, `--yolo`, or `--approve-mcps`.
+  // Disables background self-update; never passes `-f`, `--force`, `--yolo`, or `--approve-mcps`.
   launch: {
-    argv: ["acp"],
+    argv: ["--disable-auto-update", "acp"],
     env: cursorLaunchEnv,
-    logPrefix: "agent acp",
+    logPrefix: "cursor-agent acp",
     tempPrefix: "bosun-cursor-",
     close: STANDARD_CLOSE,
   },
-  authenticate: { methodId: "cursor_login" },
   resumeMethod: "session/load",
   config: { model: "model", effort: "effort", mode: "mode", effortLabel: "effort" },
   versions: { minimum: "0.0.0", acceptAny: true, revision: 1, clears: [] },

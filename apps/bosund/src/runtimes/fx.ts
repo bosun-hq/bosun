@@ -1,6 +1,6 @@
-// fx CLI (`fx`): descriptor and CLI-reported sign-in check.
+// fx CLI (`fx`): descriptor, CLI-reported sign-in (`fx status --json`) and model probe (`fx models --json`).
 import { fxLaunchEnv } from "../adapters/fx/dialect.ts";
-import { checkFxLogin } from "../adapters/fx/login.ts";
+import { checkFxLogin, probeFxModels, readFxStatus, type FxStatusInfo } from "../adapters/fx/login.ts";
 import { native } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -24,10 +24,17 @@ export const FX = {
   versionEnv: { discovery: fxLaunchEnv, probe: fxLaunchEnv },
   version: "parsed",
   login: checkFxLogin,
-  probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
-    id: "fx",
-    login: checkFxLogin,
-  }),
+  probe: async ctx => {
+    const loginCtx = { env: ctx.env, home: (await import("../config.ts")).userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs };
+    const status = await readFxStatus(loginCtx).catch((): FxStatusInfo => ({
+      login: { state: "unknown", method: null, detail: "status check failed" },
+    }));
+    const probedModels = status.login.state !== "logged_out"
+      ? await probeFxModels(loginCtx, status.defaultModel).catch(() => undefined)
+      : undefined;
+    const models = probedModels ?? ctx.options.managedAcp?.fx?.catalog.models(ctx.parsedVersion ?? null);
+    return { login: status.login.state, accounts: [], ...(models && { models }) };
+  },
   catalog: "observed",
   profile: "fx_native_default",
   buildState: false,

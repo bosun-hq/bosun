@@ -1,7 +1,7 @@
-// Kiro CLI (`kiro-cli`): descriptor, install candidates, and CLI-reported sign-in check.
+// Kiro CLI (`kiro-cli`): descriptor, install candidates, CLI-reported sign-in and upfront model probe.
 import { join } from "node:path";
 import { kiroLaunchEnv } from "../adapters/kiro/dialect.ts";
-import { checkKiroLogin } from "../adapters/kiro/login.ts";
+import { checkKiroLogin, probeKiroModels } from "../adapters/kiro/login.ts";
 import { bundle, native } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -33,6 +33,7 @@ export const KIRO = {
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
     id: "kiro",
     login: checkKiroLogin,
+    probeModels: probeKiroModels,
   }),
   catalog: "observed",
   profile: "kiro_native_default",

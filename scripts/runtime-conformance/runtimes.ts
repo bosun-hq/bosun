@@ -82,6 +82,7 @@ export async function runRuntimeConformance(options: {
     const factory = runtimeAdapterFactory({
       discover: async () => discovered,
       managedAcp: Object.fromEntries(Object.entries(states).map(([k, s]) => [k, { state: s, env, binary }])),
+      opencode: { env, binary },
       pi: { env, binary, sessionDir: join(root, "pi-sessions") },
     });
     const open = (resume?: string) => factory(

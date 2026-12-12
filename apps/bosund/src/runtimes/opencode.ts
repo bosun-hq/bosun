@@ -1,7 +1,7 @@
-// OpenCode CLI (`opencode`): descriptor, install candidates, and CLI-reported sign-in check.
+// OpenCode CLI (`opencode`): descriptor, install candidates, CLI-reported sign-in check and upfront model probe.
 import { join } from "node:path";
 import { checkOpencodeLogin } from "../adapters/opencode/login.ts";
-import { runtimeEnv, scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
+import { opencodeLaunchEnv } from "../adapters/opencode/server.ts";
 import { cask, npm } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -26,15 +26,12 @@ export const OPENCODE = {
   },
   loginShellEnv: true,
   versionEnv: {
-    discovery: env => runtimeEnv(scrubRuntimeLaunchEnv(env)),
-    probe: env => runtimeEnv(scrubRuntimeLaunchEnv(env)),
+    discovery: opencodeLaunchEnv,
+    probe: opencodeLaunchEnv,
   },
   version: "parsed",
   login: checkOpencodeLogin,
-  probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
-    id: "opencode",
-    login: checkOpencodeLogin,
-  }),
+  probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeOpencodeRow(ctx),
   catalog: "observed",
   profile: "opencode_native_default",
   buildState: false,

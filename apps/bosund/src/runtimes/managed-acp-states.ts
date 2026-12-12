@@ -5,7 +5,6 @@ import { openFxState } from "../adapters/fx/adapter.ts";
 import { openGrokState } from "../adapters/grok/adapter.ts";
 import { openKiroState } from "../adapters/kiro/adapter.ts";
 import { openMuseState } from "../adapters/muse/adapter.ts";
-import { openOpencodeState } from "../adapters/opencode/adapter.ts";
 import type { RuntimeId } from "./registry.ts";
 
 export type ManagedAcpStates = Partial<Record<RuntimeId, ManagedAcpState>>;
@@ -13,7 +12,6 @@ export type ManagedAcpStates = Partial<Record<RuntimeId, ManagedAcpState>>;
 export function openManagedAcpStates(options: ManagedAcpStateOptions): ManagedAcpStates {
   return {
     cursor: openCursorState(options),
-    opencode: openOpencodeState(options),
     grok: openGrokState(options),
     kiro: openKiroState(options),
     muse: openMuseState(options),

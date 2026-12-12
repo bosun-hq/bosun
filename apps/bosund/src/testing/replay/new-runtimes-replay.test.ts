@@ -6,7 +6,9 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimeAdapterFactory } from "../../adapters/factory.ts";
-import { NativeSessionMissing, type RecordBody, type RuntimeAdapter, type StartRunInput } from "../../adapters/types.ts";
+import { PI_APPROVAL_GATE_EXTENSION } from "../../adapters/pi/extension.ts";
+import { resolvePiModelSlug } from "../../adapters/pi/login.ts";
+import { NativeSessionMissing, type RecordBody, type StartRunInput } from "../../adapters/types.ts";
 import { probeRuntimes } from "../../inventory/runtimes-probe.ts";
 import { discoverRuntimes } from "../../runtimes.ts";
 import { openManagedAcpStates, closeManagedAcpStates } from "../../runtimes/managed-acp-states.ts";
@@ -57,6 +59,8 @@ describe("discovery and inventory probe for all seven runtimes", () => {
       expect(row?.health.ok).toBe(true);
       expect(row?.login).toBe("logged_in");
       expect(row?.version).toBe(FAKE_RUNTIME_SPECS[id].expectedVersion);
+      // Every signed-in runtime must populate its model catalog upfront before any turn starts.
+      expect(row?.models && row.models.length > 0).toBe(true);
     }
 
     const loggedOutEnv = { ...loggedInEnv, BOSUN_FAKE_LOGGED_OUT: "1" };
@@ -78,6 +82,7 @@ describe.each(NEW_RUNTIME_IDS)("runtime replay: %s", id => {
     const factory = runtimeAdapterFactory({
       discover: () => discoverRuntimes({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
       managedAcp: Object.fromEntries(Object.entries(states).map(([key, state]) => [key, { state, env }])),
+      opencode: { env },
       pi: { env, sessionDir: join(ROOT, "pi-sessions", id) },
     });
     const adapter = await factory(
@@ -204,6 +209,41 @@ describe.each(NEW_RUNTIME_IDS)("runtime replay: %s", id => {
       await opened.cleanup().catch(() => {});
     }
   }, 30_000);
+});
+
+describe("runtime-specific protocol hardening", () => {
+  test("Kiro normalizes file:// diff URIs to file_change rows", async () => {
+    const records: RecordBody[] = [];
+    const env = makeEnv("kiro");
+    const states = openManagedAcpStates({ cacheDirectory: null });
+    const factory = runtimeAdapterFactory({
+      discover: () => discoverRuntimes({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
+      managedAcp: { kiro: { ...(states.kiro && { state: states.kiro }), env } },
+    });
+    const adapter = await factory(
+      { thread: "thr_kiro_uri", runtime: "kiro", mode: "approval_required", cwd: ROOT, project: "prj_1" } as never,
+      { thread: "thr_kiro_uri", cwd: ROOT, runtimeGen: "gen_kiro_uri", sink: { record: r => records.push(r), frame: () => {} } },
+    );
+    try {
+      const run = await adapter.startRun(runInput("run_kiro_diff", "TRIGGER_FILE_URI_DIFF"));
+      expect(run.ok).toBe(true);
+      if (run.ok) expect((await run.done).status).toBe("completed");
+      expect(records.some(r => r.kind === "file_change" && r.status === "completed")).toBe(true);
+    } finally {
+      await adapter.close();
+      closeManagedAcpStates(states);
+    }
+  });
+
+  test("Pi resolves slash-containing model ids and allows read-only tools in approval extension", () => {
+    const resolved = resolvePiModelSlug("openrouter/anthropic/claude-sonnet-4-6", [
+      { provider: "openrouter", id: "anthropic/claude-sonnet-4-6" },
+    ]);
+    expect(resolved).toEqual({ provider: "openrouter", modelId: "anthropic/claude-sonnet-4-6" });
+    for (const ro of ["read", "grep", "find", "ls"]) {
+      expect(PI_APPROVAL_GATE_EXTENSION).toContain(`"${ro}"`);
+    }
+  });
 });
 
 async function waitForRecord(

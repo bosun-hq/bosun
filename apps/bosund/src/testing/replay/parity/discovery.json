@@ -719,7 +719,8 @@
   "cursor": [
    "/home/parity/.local/bin/cursor-agent",
    "/usr/local/bin/cursor-agent",
-   "/opt/homebrew/bin/cursor-agent"
+   "/opt/homebrew/bin/cursor-agent",
+   "/home/parity/.local/bin/agent"
   ],
   "opencode": [
    "/home/parity/.opencode/bin/opencode"
@@ -770,7 +771,7 @@
   {
    "id": "cursor",
    "name": "Cursor",
-   "command": "agent"
+   "command": "cursor-agent"
   },
   {
    "id": "opencode",

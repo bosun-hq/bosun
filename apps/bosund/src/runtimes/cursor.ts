@@ -1,7 +1,7 @@
-// Cursor Agent CLI (`agent` / `cursor-agent`): descriptor, install candidates, and CLI-reported sign-in check.
+// Cursor Agent CLI (`cursor-agent`): descriptor, install candidates, CLI-reported sign-in and model probe.
 import { join } from "node:path";
 import { cursorLaunchEnv } from "../adapters/cursor/dialect.ts";
-import { checkCursorLogin } from "../adapters/cursor/login.ts";
+import { checkCursorLogin, probeCursorModels } from "../adapters/cursor/login.ts";
 import { native } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -16,15 +16,17 @@ export const CURSOR = {
   id: "cursor",
   name: "Cursor",
   binary: {
-    command: "agent",
+    // Prefer `cursor-agent` over generic `agent` to avoid PATH collisions with unrelated binaries.
+    command: "cursor-agent",
     candidates: home => [
       join(home, ".local", "bin", "cursor-agent"),
       "/usr/local/bin/cursor-agent",
       "/opt/homebrew/bin/cursor-agent",
+      join(home, ".local", "bin", "agent"),
     ],
   },
   update: {
-    updates: [native({ launcher: ".local/bin/agent", versions: ".local/share/cursor-agent/versions" }, false)],
+    updates: [native({ launcher: ".local/bin/cursor-agent", versions: ".local/share/cursor-agent/versions" }, false)],
     docs: "https://cursor.com/docs/cli/overview",
     version: {},
   },
@@ -35,6 +37,7 @@ export const CURSOR = {
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
     id: "cursor",
     login: checkCursorLogin,
+    probeModels: loginCtx => probeCursorModels(loginCtx.binary, loginCtx.env, loginCtx.timeoutMs),
     normalizeVersion: version => version?.replace(/-[0-9a-f]{6,}$/i, "") ?? null,
   }),
   catalog: "observed",

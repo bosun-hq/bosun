@@ -78,10 +78,27 @@ export interface ManagedAcpDialect<GrantedEdit = unknown> {
   };
   /** The native mode the session is pinned to; any other mode stops the turn. Absent when the runtime pins its own default mode. */
   readonly nativeMode?: string;
-  /** Optional ACP `authenticate` call required after `initialize` before opening a session. */
-  readonly authenticate?: { readonly methodId: string };
+  /** How `nativeMode` is written on open: force-write even when already reported, or use `session/set_config_option`. */
+  readonly nativeModePin?: {
+    readonly forceOnOpen?: boolean;
+    readonly viaConfigOption?: boolean;
+  };
+  /** Additional session config options pinned on every open/resume (e.g. disabling autopilot), with optional drift guard. */
+  readonly pinConfigOptions?: readonly {
+    readonly configId: string;
+    readonly value: string;
+    readonly forceOnOpen?: boolean;
+    readonly guardDrift?: boolean;
+  }[];
+  /** Optional ACP `authenticate` call after `initialize` before opening a session (never interactive). */
+  readonly authenticate?: {
+    readonly methodId?: string;
+    readonly selectMethod?: (advertised: readonly string[], env: Env) => string | undefined;
+  };
   /** ACP method used to resume an existing session; defaults to `session/resume`. */
   readonly resumeMethod?: "session/resume" | "session/load";
+  /** Optional normalizer applied to `tool_call` / `tool_call_update` payloads before grant checks and row rendering. */
+  readonly normalizeToolUpdate?: (update: Json) => Json;
   /** Configuration option ids, and how the effort is named in messages. */
   readonly config: ConfigOptionIds & { readonly effortLabel: string };
   readonly versions: {

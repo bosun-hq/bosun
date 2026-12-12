@@ -1,10 +1,11 @@
 // Grok Build CLI (`grok agent --no-leader stdio`, ACP v1) dialect of the generic managed-ACP adapter.
 // Verified against @xai-official/grok v1.0.106: version reported in `initialize._meta.agentVersion`,
-// session resume via `session/resume`, authentication errors use `-32000`.
+// non-interactive auth selection (`xai.api_key` or `cached_token`), rate-limit code `-32003`,
+// session resume via `session/resume`.
 import type { Env } from "../../config.ts";
 import { runtimeEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
 import { object } from "../acp/peer.ts";
-import type { ManagedAcpDialect } from "../managed-acp/dialect.ts";
+import type { EditEffect, ManagedAcpDialect } from "../managed-acp/dialect.ts";
 import { ManagedAcpUnavailable } from "../managed-acp/errors.ts";
 import { GENERIC_ACP_SHAPES } from "../managed-acp/generic-shapes.ts";
 import {
@@ -17,7 +18,14 @@ export function grokLaunchEnv(env: Env): Record<string, string> {
   return runtimeEnv(scrubRuntimeLaunchEnv(env)) as Record<string, string>;
 }
 
-export const GROK_DIALECT: ManagedAcpDialect<never> = {
+/** Prefer non-interactive API key when present in launch env, else cached token; never trigger interactive login. */
+export function selectGrokAuthMethod(advertised: readonly string[], env: Env): string | undefined {
+  if (env.XAI_API_KEY?.trim() && advertised.includes("xai.api_key")) return "xai.api_key";
+  if (advertised.includes("cached_token")) return "cached_token";
+  return undefined;
+}
+
+export const GROK_DIALECT: ManagedAcpDialect<EditEffect[]> = {
   runtime: "grok",
   displayName: "Grok",
   logPrefix: "grok",
@@ -30,6 +38,7 @@ export const GROK_DIALECT: ManagedAcpDialect<never> = {
     tempPrefix: "bosun-grok-",
     close: STANDARD_CLOSE,
   },
+  authenticate: { selectMethod: selectGrokAuthMethod },
   resumeMethod: "session/resume",
   config: { model: "model", effort: "effort", mode: "mode", effortLabel: "reasoning effort" },
   versions: {
@@ -47,7 +56,7 @@ export const GROK_DIALECT: ManagedAcpDialect<never> = {
   files: { quarantine: "grok-quarantine.json", catalog: "grok-catalog.json" },
   loginTtlMs: STANDARD_LOGIN_TTL_MS,
   idleReleaseMs: STANDARD_IDLE_RELEASE_MS,
-  outcomes: { displayName: "Grok", http429UsageLimit: false },
+  outcomes: { displayName: "Grok", http429UsageLimit: true, rateLimitCodes: [-32003] },
   sessionUpdates: STANDARD_SESSION_UPDATES,
   toolContent: STANDARD_TOOL_CONTENT,
   authenticationRequired: standardAuthenticationRequired,

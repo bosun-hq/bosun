@@ -390,6 +390,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
           ...(managedAcpStates && {
             managedAcp: Object.fromEntries(Object.entries(managedAcpStates).map(([id, state]) => [id, { state, env: nativeEnv, log: logLine }])),
           }),
+          opencode: { env: nativeEnv, log: logLine },
           pi: { env: nativeEnv, log: logLine },
         }), projects,
         mcpRegistrations: () => readMcpRegistrations(join(scopePaths.home, "mcp-registrations.json")),

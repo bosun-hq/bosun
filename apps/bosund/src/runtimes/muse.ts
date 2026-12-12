@@ -1,6 +1,6 @@
-// Muse Code CLI (`muse`): descriptor and CLI-reported sign-in check.
+// Muse Code CLI (`muse`): descriptor, CLI-reported sign-in check and optional upfront model probe.
 import { museLaunchEnv } from "../adapters/muse/dialect.ts";
-import { checkMuseLogin } from "../adapters/muse/login.ts";
+import { checkMuseLogin, probeMuseModels } from "../adapters/muse/login.ts";
 import { native } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -27,6 +27,7 @@ export const MUSE = {
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
     id: "muse",
     login: checkMuseLogin,
+    probeModels: probeMuseModels,
   }),
   catalog: "observed",
   profile: "muse_native_default",

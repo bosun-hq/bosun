@@ -5,7 +5,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Env } from "../../config.ts";
 import { userHome } from "../../config.ts";
-import { approvalCommand } from "../approval-display.ts";
+import { approvalCommand, approvalPath } from "../approval-display.ts";
 import { computeBind, sameBind } from "../bind.ts";
 import { commandOutput } from "../codex/records.ts";
 import { restrictiveRules } from "../managed-acp/adapter.ts";
@@ -14,6 +14,7 @@ import {
   type AdapterConfig, type CommandResult, type DeliveryEvidence, type Failure, type InterruptInput,
   type RecordBody, type RunOutcome, type RuntimeAdapter, type StartRunInput, type StartRunResult, type VerifiedApproval,
 } from "../types.ts";
+import { extractReportedPiModels, resolvePiModelSlug, type PiReportedModel } from "./login.ts";
 import { PiRpcPeer } from "./rpc.ts";
 
 type Json = Record<string, unknown>;
@@ -39,7 +40,7 @@ interface PendingConfirm {
 
 interface ToolRow {
   item: string;
-  kind: "command" | "tool_call";
+  kind: "command" | "file_change" | "tool_call";
   name: string;
   input: unknown;
   done: boolean;
@@ -82,6 +83,7 @@ class PiAdapter implements RuntimeAdapter {
   private rpc!: PiRpcPeer;
   private session: string | null = null;
   private model: string | null = null;
+  private reportedModels: PiReportedModel[] = [];
   private closed = false;
   private run: Run | null = null;
   private starting = false;
@@ -143,6 +145,11 @@ class PiAdapter implements RuntimeAdapter {
         this.model = typeof activeModel.provider === "string" && activeModel.provider !== "unknown"
           ? `${activeModel.provider}/${activeModel.id}` : activeModel.id;
       }
+      const listed = await Promise.race([
+        this.rpc.request({ type: "get_available_models" }).catch(() => undefined),
+        expired,
+      ]);
+      if (isObj(listed)) this.reportedModels = extractReportedPiModels(listed.models);
       if (this.config.model) await this.applyModel(this.config.model, expired);
       this.config.sink.nativeThread?.(this.session);
     } catch (error) {
@@ -155,10 +162,10 @@ class PiAdapter implements RuntimeAdapter {
 
   private async applyModel(model: string, expired?: Promise<never>): Promise<void> {
     if (this.model === model) return;
-    const slash = model.indexOf("/");
-    const cmd = slash > 0
-      ? { type: "set_model", provider: model.slice(0, slash), modelId: model.slice(slash + 1) }
-      : { type: "set_model", modelId: model };
+    const resolved = resolvePiModelSlug(model, this.reportedModels);
+    const cmd = resolved.provider
+      ? { type: "set_model", provider: resolved.provider, modelId: resolved.modelId }
+      : { type: "set_model", modelId: resolved.modelId };
     const req = this.rpc.request(cmd);
     await (expired ? Promise.race([req, expired]) : req);
     this.model = model;
@@ -449,12 +456,19 @@ class PiAdapter implements RuntimeAdapter {
     const name = typeof event.toolName === "string" ? event.toolName : "tool";
     const input = event.args ?? null;
     const isBash = name === "bash";
-    const row: ToolRow = { item: this.id("itm"), kind: isBash ? "command" : "tool_call", name, input, done: false };
+    const isEdit = name === "edit" || name === "write";
+    const row: ToolRow = {
+      item: this.id("itm"),
+      kind: isBash ? "command" : isEdit ? "file_change" : "tool_call",
+      name,
+      input,
+      done: false,
+    };
     run.tools.set(toolId, row);
     if (isBash) {
       const shell = isObj(input) && typeof input.command === "string" ? input.command : "";
       this.emit(this.record(run, "command", "running", { command: { shell }, cwd: this.config.cwd, source: "agent" }, row.item, { item: toolId }));
-    } else {
+    } else if (!isEdit) {
       this.emit(this.record(run, "tool_call", "running", { server: "pi", name, input, output: null }, row.item, { item: toolId }));
     }
   }
@@ -472,6 +486,17 @@ class PiAdapter implements RuntimeAdapter {
       this.emit(this.record(run, "command", status, {
         command: { shell }, cwd: this.config.cwd, source: "agent", ...commandOutput(output),
       }, row.item, { item: toolId }));
+    } else if (row.kind === "file_change") {
+      const rawPath = isObj(row.input) && typeof row.input.path === "string" ? row.input.path : undefined;
+      if (rawPath) {
+        this.emit(this.record(run, "file_change", status, {
+          changes: [{ path: approvalPath(rawPath, this.config.cwd), kind: row.name === "write" ? "add" : "update", diff: output ?? "" }],
+        }, row.item, { item: toolId }));
+      } else {
+        this.emit(this.record(run, "tool_call", status, {
+          server: "pi", name: row.name, input: row.input, output: output ?? event.result ?? null,
+        }, row.item, { item: toolId }));
+      }
     } else {
       this.emit(this.record(run, "tool_call", status, {
         server: "pi", name: row.name, input: row.input, output: output ?? event.result ?? null,
@@ -519,7 +544,12 @@ class PiAdapter implements RuntimeAdapter {
     };
     const bind = computeBind(tuple);
     const shell = toolName === "bash" && isObj(input) && typeof input.command === "string" ? input.command : undefined;
-    const display = shell ? { actionKind: "command", command: approvalCommand({ shell }) } : {};
+    const editPath = (toolName === "edit" || toolName === "write") && isObj(input) && typeof input.path === "string" ? input.path : undefined;
+    const display = shell
+      ? { actionKind: "command", command: approvalCommand({ shell }) }
+      : editPath
+        ? { actionKind: "edit", changes: [{ path: approvalPath(editPath, this.config.cwd), kind: toolName === "write" ? "add" : "update" }] }
+        : {};
     record.data = { ...display, ...tuple, bind };
     this.pendingApprovals.set(request, { uiId, record, tuple, ...(toolCallId && { toolCallId }) });
     this.emit(record);

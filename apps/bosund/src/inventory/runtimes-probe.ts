@@ -36,7 +36,8 @@ import type { AccountRef, HealthCheck, ModelCatalogProblem, RuntimeInventory, Ru
 import { checkAgyLogin, type AgyLoginResult } from "../adapters/agy/login.ts";
 import { AgyState } from "../adapters/agy/state.ts";
 import type { ManagedAcpState } from "../adapters/managed-acp/state.ts";
-import { checkPiLogin, probePiRpc, type PiProbeResult } from "../adapters/pi/login.ts";
+import { checkOpencodeLogin, probeOpencodeModels } from "../adapters/opencode/login.ts";
+import { checkPiLogin, parsePiListModels, probePiRpc, type PiProbeResult } from "../adapters/pi/login.ts";
 import type { LoginContext, LoginInfo } from "../runtimes/registry.ts";
 
 /** What the probe learned about an account; `label` stays on this machine (AccountRegistry). */
@@ -513,16 +514,45 @@ export function probeAgyRow({ binary, env, printed, options, timeoutMs, at }: Pr
   return probeAgy(binary, env, printed, options, timeoutMs, at);
 }
 
-/** Generic managed-ACP runtime probe: CLI-reported login check plus any observed model catalog. */
+/** OpenCode CLI probe: CLI-reported sign-in (`opencode auth list`) plus passive model catalog (`opencode models`). */
+export async function probeOpencodeRow(ctx: ProbeContext): Promise<ProbeRow> {
+  const loginCtx: LoginContext = {
+    env: ctx.env, home: userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs,
+  };
+  const info = await checkOpencodeLogin(loginCtx).catch((): LoginInfo => ({
+    state: "unknown", method: null, detail: "login check failed",
+  }));
+  const models = info.state !== "logged_out"
+    ? await probeOpencodeModels(loginCtx).catch(() => undefined)
+    : undefined;
+  return {
+    login: info.state,
+    accounts: [],
+    ...(models && { models }),
+  };
+}
+
+/** Generic managed-ACP runtime probe: CLI-reported login check plus upfront and observed model catalog. */
 export async function probeManagedAcpRow(
   ctx: ProbeContext,
-  spec: { id: RuntimeId; login: (loginCtx: LoginContext) => Promise<LoginInfo>; normalizeVersion?: (version: string | null) => string | null },
+  spec: {
+    id: RuntimeId;
+    login: (loginCtx: LoginContext) => Promise<LoginInfo>;
+    probeModels?: (loginCtx: LoginContext) => Promise<RuntimeModel[] | undefined>;
+    normalizeVersion?: (version: string | null) => string | null;
+  },
 ): Promise<ProbeRow> {
-  const info = await spec.login({
+  const loginCtx: LoginContext = {
     env: ctx.env, home: userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs,
-  }).catch((): LoginInfo => ({ state: "unknown", method: null, detail: "login check failed" }));
+  };
+  const info = await spec.login(loginCtx).catch((): LoginInfo => ({
+    state: "unknown", method: null, detail: "login check failed",
+  }));
   const version = spec.normalizeVersion ? spec.normalizeVersion(ctx.parsedVersion ?? null) : (ctx.parsedVersion ?? null);
-  const models = ctx.options.managedAcp?.[spec.id]?.catalog.models(version);
+  const probedModels = spec.probeModels && info.state !== "logged_out"
+    ? await spec.probeModels(loginCtx).catch(() => undefined)
+    : undefined;
+  const models = probedModels ?? ctx.options.managedAcp?.[spec.id]?.catalog.models(version);
   return {
     login: info.state,
     accounts: [],
@@ -537,10 +567,14 @@ export async function probePiRow(ctx: ProbeContext): Promise<ProbeRow> {
   if (rpc.login !== "unknown") {
     return { login: rpc.login, accounts: [], ...(rpc.models && { models: rpc.models }) };
   }
-  const fallback = await checkPiLogin({
+  const loginCtx: LoginContext = {
     env: ctx.env, home: userHome(ctx.env), binary: ctx.binary, run: ctx.run, timeoutMs: ctx.timeoutMs,
-  }).catch((): LoginInfo => ({ state: "unknown", method: null, detail: "login check failed" }));
-  return { login: fallback.state, accounts: [] };
+  };
+  const fallback = await checkPiLogin(loginCtx).catch((): LoginInfo => ({ state: "unknown", method: null, detail: "login check failed" }));
+  const models = fallback.state === "logged_in"
+    ? await parsePiListModels(loginCtx).catch(() => undefined)
+    : undefined;
+  return { login: fallback.state, accounts: [], ...(models && { models }) };
 }
 
 /**

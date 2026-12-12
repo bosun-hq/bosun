@@ -1,7 +1,7 @@
-// Grok Build CLI (`grok`): descriptor, install candidates, and CLI-reported sign-in check.
+// Grok Build CLI (`grok`): descriptor, install candidates, CLI-reported sign-in and ACP model probe.
 import { join } from "node:path";
 import { grokLaunchEnv } from "../adapters/grok/dialect.ts";
-import { checkGrokLogin } from "../adapters/grok/login.ts";
+import { checkGrokLogin, probeGrokModels } from "../adapters/grok/login.ts";
 import { npm } from "../runtime-updates/sources.ts";
 import type { RuntimeDescriptor } from "./registry.ts";
 
@@ -31,6 +31,7 @@ export const GROK = {
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeManagedAcpRow(ctx, {
     id: "grok",
     login: checkGrokLogin,
+    probeModels: loginCtx => probeGrokModels(loginCtx.binary, loginCtx.env, loginCtx.timeoutMs),
   }),
   catalog: "observed",
   profile: "grok_native_default",

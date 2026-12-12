@@ -179,6 +179,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
   private model: string | undefined;
   private effort: string | undefined;
   private configOptions: unknown;
+  private readonly pinnedConfigs = new Map<string, string>();
   /** Bosun's own configuration calls in flight; their echoes are not unsolicited. */
   private configuring = 0;
   private modeWaiter: ((mode: string) => void) | undefined;
@@ -335,10 +336,16 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     });
     if (this.dialect.authenticate) {
       const methods = Array.isArray(initialized.authMethods) ? initialized.authMethods : [];
-      const offered = methods.length === 0 || methods.some(method => object(method).id === this.dialect.authenticate!.methodId);
-      if (offered) {
+      const advertisedIds = methods
+        .map(method => object(method).id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      const auth = this.dialect.authenticate;
+      const chosen = auth.selectMethod
+        ? auth.selectMethod(advertisedIds, this.config.env)
+        : (auth.methodId && (advertisedIds.length === 0 || advertisedIds.includes(auth.methodId)) ? auth.methodId : undefined);
+      if (chosen) {
         try {
-          await this.peer.request("authenticate", { methodId: this.dialect.authenticate.methodId });
+          await this.peer.request("authenticate", { methodId: chosen });
         } catch (error) {
           if (this.dialect.authenticationRequired(error)) {
             this.config.state.forgetLogin();
@@ -386,16 +393,33 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     this.observeConfig(result.configOptions, resume ? "resume" : "new");
     const modes = object(result.modes);
     this.mode = typeof modes.currentModeId === "string" ? modes.currentModeId : currentValue(result.configOptions, this.dialect.config.mode);
-    if (this.dialect.nativeMode !== undefined && this.mode !== this.dialect.nativeMode) await this.pinMode();
+    if (this.dialect.nativeMode !== undefined && (this.dialect.nativeModePin?.forceOnOpen || this.mode !== this.dialect.nativeMode)) {
+      await this.pinMode();
+    }
+    if (this.dialect.pinConfigOptions) {
+      for (const pin of this.dialect.pinConfigOptions) {
+        const current = currentValue(result.configOptions, pin.configId);
+        if (pin.forceOnOpen || current !== pin.value) {
+          await this.pinConfigOption(pin.configId, pin.value);
+        } else {
+          this.pinnedConfigs.set(pin.configId, pin.value);
+        }
+      }
+    }
     // A resume may reset the model and the effort, so both are set again on every open.
     const failure = await this.applySettings(this.config.model ?? null, null);
     if (failure) throw this.dialect.unavailable(failure);
     this.config.sink.nativeThread?.(session);
   }
 
-  /** `session/set_mode` to the native mode, confirmed by its result and a matching mode update. */
+  /** Pins the session to `dialect.nativeMode`, via `session/set_config_option` or legacy `session/set_mode`. */
   private async pinMode() {
     const native = this.dialect.nativeMode!;
+    if (this.dialect.nativeModePin?.viaConfigOption) {
+      await this.pinConfigOption(this.dialect.config.mode, native);
+      this.mode = native;
+      return;
+    }
     const confirmed = new Promise<boolean>(resolve => {
       const timer = setTimeout(() => { this.modeWaiter = undefined; resolve(false); }, this.timing.modeConfirmMs);
       this.modeWaiter = mode => {
@@ -417,6 +441,25 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       this.configuring--;
     }
     this.mode = native;
+  }
+
+  /** Pins one session config option via `session/set_config_option` and confirms the reported value when returned. */
+  private async pinConfigOption(configId: string, value: string) {
+    this.configuring++;
+    try {
+      const result = object(await this.peer.request("session/set_config_option", { sessionId: this.session, configId, value }));
+      if (Array.isArray(result.configOptions)) {
+        this.observeConfig(result.configOptions, "config");
+        const actual = currentValue(result.configOptions, configId);
+        if (actual !== undefined && actual !== value) throw new Error(`config ${configId} remained ${actual}`);
+      }
+      this.pinnedConfigs.set(configId, value);
+    } catch (error) {
+      if (this.dialect.authenticationRequired(error)) throw this.dialect.unavailable(this.text.AUTH_REQUIRED);
+      throw this.dialect.unavailable({ class: "permission_error", retryable: false, message: `${this.name} did not confirm its approval mode` });
+    } finally {
+      this.configuring--;
+    }
   }
 
   /**
@@ -506,7 +549,10 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     if (this.run || this.starting) return { ok: false, code: "busy" };
     const gate = this.config.state.versionGate(this.version);
     if (gate) return { ok: false, code: "runtime_error", failure: gate.failure };
-    if (this.halted === "drift" || (this.dialect.nativeMode !== undefined && this.mode !== this.dialect.nativeMode)) {
+    const pinnedDrifted = !!this.dialect.pinConfigOptions?.some(
+      pin => pin.guardDrift && this.pinnedConfigs.has(pin.configId) && this.pinnedConfigs.get(pin.configId) !== pin.value,
+    );
+    if (this.halted === "drift" || (this.dialect.nativeMode !== undefined && this.mode !== this.dialect.nativeMode) || pinnedDrifted) {
       // A fresh confirmed default is needed: the next open pins it again.
       void this.close();
       return { ok: false, code: "closed" };
@@ -810,28 +856,31 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
         return;
       }
       const kind = update.sessionUpdate;
+      const effectiveUpdate = (kind === "tool_call" || kind === "tool_call_update") && this.dialect.normalizeToolUpdate
+        ? this.dialect.normalizeToolUpdate(update)
+        : update;
       if (kind === "tool_call" || kind === "tool_call_update") {
         // Every tool update is checked first, in stdout order, including late ones.
-        this.tripwire?.observe(params.sessionId, update);
+        this.tripwire?.observe(params.sessionId, effectiveUpdate);
       }
       if (params.sessionId !== this.session) {
         this.trace(run, `foreign_session_update ${logName(kind)}`);
         return;
       }
-      this.state(update);
-      const tool = kind === "tool_call" || kind === "tool_call_update" ? update.toolCallId : undefined;
-      if (typeof tool === "string" && !run) this.questions?.outside(tool, update);
+      this.state(effectiveUpdate);
+      const tool = kind === "tool_call" || kind === "tool_call_update" ? effectiveUpdate.toolCallId : undefined;
+      if (typeof tool === "string" && !run) this.questions?.outside(tool, effectiveUpdate);
       if (typeof tool === "string" && this.closedRows.has(tool)) return;
       const late = typeof tool === "string" ? this.lateRows.get(tool) : undefined;
       if (late && late !== run) {
-        this.lateToolCall(late, update);
+        this.lateToolCall(late, effectiveUpdate);
         return;
       }
       if (run) {
         if (["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "usage_update", "plan"].includes(String(kind))) {
           this.confirm(run);
         }
-        this.update(run, update);
+        this.update(run, effectiveUpdate);
       } else if (tier(this.dialect.sessionUpdates, kind) !== "consumed" && kind !== "tool_call" && kind !== "tool_call_update") {
         this.trace(run, `session_update_outside_turn ${logName(kind)}`);
       }
@@ -910,7 +959,10 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       cancel();
       return;
     }
-    const { toolCallId: _tool, ...fields } = object(params.toolCall);
+    const rawToolCall = object(params.toolCall);
+    const normalizedToolCall = this.dialect.normalizeToolUpdate ? this.dialect.normalizeToolUpdate(rawToolCall) : rawToolCall;
+    const normalizedParams = normalizedToolCall === rawToolCall ? params : { ...params, toolCall: normalizedToolCall };
+    const { toolCallId: _tool, ...fields } = normalizedToolCall;
     const merged = { ...active?.tools.get(tool), ...fields };
     if (this.tripwire.request(tool, id, merged) === "duplicate") {
       // The earlier request or grant stands, and so does the row its updates finish.
@@ -939,7 +991,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     }
     if (active && !active.interrupted && !active.halt) {
       this.confirm(active);
-      this.permissions.request(active, id, params);
+      this.permissions.request(active, id, normalizedParams);
       return;
     }
     // A late request, or one after a stop: answered without granting anything.
@@ -965,6 +1017,18 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     if (this.dialect.nativeMode !== undefined && mode !== undefined && mode !== this.dialect.nativeMode) {
       this.drift();
       return;
+    }
+    if (this.dialect.pinConfigOptions) {
+      for (const pin of this.dialect.pinConfigOptions) {
+        const value = currentValue(update.configOptions, pin.configId);
+        if (value !== undefined) {
+          this.pinnedConfigs.set(pin.configId, value);
+          if (pin.guardDrift && !this.configuring && value !== pin.value) {
+            this.drift();
+            return;
+          }
+        }
+      }
     }
     if (!this.configuring && this.run && (before.model !== this.model || before.effort !== this.effort)) {
       // Re-applied before the next prompt.
