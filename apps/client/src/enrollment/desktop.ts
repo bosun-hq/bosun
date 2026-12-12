@@ -1,7 +1,7 @@
 import { ProtocolError } from "@bosun/protocol";
 import { DeviceRemoval, removalJournalSlot, type DeviceRemovalOptions, type MachineRemovalResult } from "./device-removal";
 import { accountData } from "./account-data";
-import { isAccountId, isDeviceId, parseRecoveryCode, recoveryCodeOf, restoreAccount, sealPassphraseRecoveryVault, validateRecoveryPassphrase, type PairInvitationClaim } from "@bosun/identity";
+import { isAccountId, isDeviceId, parseRecoveryCode, recoveryCodeOf, restoreAccount, sealPassphraseRecoveryVault, validateRecoveryPassphrase, waitForPair, type PairInvitationClaim } from "@bosun/identity";
 import type { DataSource } from "../data/source";
 import { CachedDataSource } from "../data/cached";
 import { RecordProjection, type ProjectionStore } from "../data/record-projection";
@@ -528,7 +528,20 @@ export function desktopEnrollment(input: {
         ...(input.localUpgrade && { localAttachment: {
           account: identity.account,
           relay: relay.socketUrl,
-          enrollMachine: pairing.enrollLocalMachine,
+          async enrollMachine(request, signal, check) {
+            if (live.source.connection() !== "connected") {
+              let unsubscribe: (() => void) | undefined;
+              try {
+                await waitForPair(new Promise<void>(resolve => {
+                  unsubscribe = live.source.subscribe(event => {
+                    if (event.type === "connection" && event.state === "connected") resolve();
+                  });
+                  if (live.source.connection() === "connected") resolve();
+                }), signal);
+              } finally { unsubscribe?.(); }
+            }
+            return stage("local.enrollMachine", () => pairing.enrollLocalMachine(request, signal, check));
+          },
         } }),
         accountLabel: identity.account, deviceLabel: identity.deviceId,
         readRelayHealth(signal) {

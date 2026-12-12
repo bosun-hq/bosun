@@ -813,7 +813,8 @@ export async function openNativeLocalSession(
         catch (error) {
           lifetime.throwIfAborted();
           const timedOut = typeof error === "object" && error !== null && "name" in error && error.name === "TimeoutError";
-          if (attempt >= 5 || (!(error instanceof LocalRelayUnavailable) && !timedOut)) throw error;
+          const syncPending = error instanceof ProtocolError && error.code === "list_behind";
+          if (attempt >= 5 || (!(error instanceof LocalRelayUnavailable) && !timedOut && !syncPending)) throw error;
           await waitForPair(new Promise(resolve => setTimeout(resolve, attempt * 1000)), lifetime);
         }
       }
