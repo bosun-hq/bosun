@@ -131,6 +131,10 @@ test("费用: totals, the by-day columns, 按运行时 and 明细; the range and
   expect(app.shows("id:usage-detail:row:Claude Code/claude-opus-5-5")).toBe(true);
   expect(app.shows("id:usage-types")).toBe(true);
   expect(app.shows("id:usage-stats >> text:缓存节省")).toBe(true);
+  for (const section of ["usage-stats", "usage-types", "usage-detail"]) {
+    expect(app.shows(`id:${section} >> text:/^US\\$/`)).toBe(true);
+    expect(app.shows(`id:${section} >> text:/^\\$/`)).toBe(false);
+  }
   await app.press("id:usage-detail-mode:1");
   expect(app.shows("id:usage-detail:row:mac-mini")).toBe(true);
   expect(app.shows("id:usage-detail:row:dev-vm")).toBe(true);
@@ -257,6 +261,11 @@ test("a quota at exactly 15% leads healthy windows, native counters and relay ba
   expect(body).toContain("27%");
   expect(body).toContain("relay.example");
   expect(body).toContain("$42.80");
+  expect(body).toContain("$17.20");
+  expect(app.shows("id:usage-readings:所有运行时:0 >> text:已用")).toBe(true);
+  expect(app.shows("id:usage-readings:所有运行时:0 >> text:$17.20")).toBe(true);
+  expect(app.shows("text:Antigravity · 每周")).toBe(true);
+  expect(app.shows("text:OpenCode · 今日输入")).toBe(true);
 });
 
 test("environment and provider filters scope quotas, chart and ranking together", async () => {

@@ -23,6 +23,15 @@ test("the usage page persists chart style independently of conversation reset an
   await app.waitFor("text:usage");
 });
 
+test("single-machine settings have no machine switch on sources or runtimes", async () => {
+  const app = await launch();
+  await app.waitFor("id:usage-source-add");
+  expect(app.shows("id:usage-source-machine")).toBe(false);
+  await app.press("id:settings-nav:runtimes");
+  await app.waitFor("id:settings-runtime:mac-mini:claude");
+  expect(app.shows("id:runtime-machine")).toBe(false);
+});
+
 test("the relay dialog has three default fields and sends the full endpoint with a masked key", async () => {
   const app = await launch();
   await app.waitFor("id:usage-source-add");

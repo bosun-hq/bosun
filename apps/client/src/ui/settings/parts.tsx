@@ -34,7 +34,7 @@ export function Toggle(props: { id: string; label: string; value: boolean; disab
 }
 
 export function Choice<T extends string>(props: {
-  id: string; label: string; value: T; disabled?: boolean;
+  id: string; label: string; value: T; disabled?: boolean; fullWidth?: boolean;
   /** Shown while `value` matches no option: a value this client has not read is drawn as a dash, never as a default. */
   empty?: string;
   options: { value: T; label: string; disabled?: boolean }[]; onChange: (value: T) => void;
@@ -52,7 +52,7 @@ export function Choice<T extends string>(props: {
       if (selected) props.onChange(selected.value);
     }}
     trigger={<View testID={props.id}
-      class="h-8 min-w-[140px] max-w-[240px] flex-row items-center justify-between gap-2 rounded-[9px] border border-border bg-surface pl-3 pr-2.5 disabled:opacity-40 active:bg-fill-medium focus-visible:ring-2 focus-visible:ring-ring">
+      class={`h-8 ${props.fullWidth ? "w-full" : "min-w-[140px] max-w-[240px]"} flex-row items-center justify-between gap-2 rounded-[9px] border border-border bg-surface pl-3 pr-2.5 disabled:opacity-40 active:bg-fill-medium focus-visible:ring-2 focus-visible:ring-ring`}>
       <Text class="min-w-0 shrink truncate text-[13px] font-medium text-title">{props.options.find(option => option.value === props.value)?.label ?? props.empty ?? ""}</Text>
       <View class="shrink-0"><SettingsIcon name="chevrons" size={12} color={token("subtitle")} /></View>
     </View>}
@@ -109,6 +109,8 @@ export function Segments<T extends string>(props: {
 export function MachineTabs(props: {
   id: string; machines: { id: string; name: string }[]; value: string; onChange: (id: string) => void;
 }) {
-  return <Segments tabs id={props.id} label="选择机器" value={props.value}
-    options={props.machines.map(m => ({ value: m.id, label: m.name }))} onChange={props.onChange} />;
+  return <If when={props.machines.length > 1}>
+    <Segments tabs id={props.id} label="选择机器" value={props.value}
+      options={props.machines.map(m => ({ value: m.id, label: m.name }))} onChange={props.onChange} />
+  </If>;
 }

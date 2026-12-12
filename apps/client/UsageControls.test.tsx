@@ -68,9 +68,9 @@ test("live: swimlane tooltips identify individual runtimes, view switch and deta
   // 明细 opens on 模型 as the board does; the wire payload carries no model, so it says 暂无数据 and the other groups hold the rows.
   expect(app.shows("id:usage-detail:empty")).toBe(true);
   expect(app.shows("id:usage-detail:row:mini")).toBe(false);
-  await app.press("id:usage-detail:project");
-  expect(app.shows("id:usage-detail:project-note")).toBe(true);
-  expect(app.shows("id:usage-detail:row:mini")).toBe(false);
+  expect(app.shows("id:usage-detail:project")).toBe(false);
+  expect(app.shows("id:usage-detail:project-note")).toBe(false);
+  expect(app.shows("id:usage-detail:day >> text:天")).toBe(true);
   await app.press("id:usage-detail:machine");
   expect(app.shows("id:usage-detail:row:mini")).toBe(true);
   expect(app.shows("id:usage-detail:row:peer")).toBe(true);
@@ -201,11 +201,14 @@ test("stacked focus dims other series without dropping their exact figures or ch
   await app.waitFor("id:usage-stacked");
   await app.press("id:by-runtime:Codex");
   expect(Math.round(100 * app.viewStyle("id:by-runtime:Claude Code")!.opacity)).toBe(42);
+  expect(app.shows("id:by-runtime:Codex >> text:已聚焦")).toBe(true);
+  expect(app.shows("id:by-runtime:Claude Code >> text:已聚焦")).toBe(false);
   await app.hover("id:usage-col:24");
   await app.waitFor("id:usage-tooltip");
   for (const line of ["Claude Code", "Codex", "合计"]) expect(app.shows(`id:usage-tooltip >> text:${line}`)).toBe(true);
   await app.press("id:by-runtime:Codex");
   expect(app.viewStyle("id:by-runtime:Claude Code")?.opacity).toBe(1);
+  expect(app.shows("text:已聚焦")).toBe(false);
   await app.press("id:usage-tab:tokens");
   await app.press("id:usage-range:24h");
   await app.hover("id:usage-col:23");
@@ -223,6 +226,8 @@ test("the cumulative plot and matrix use the same range and switch live on narro
   await app.waitFor("id:usage-col:29");
   await app.press("id:fixture-style:cumulative_matrix");
   await app.waitFor("id:usage-matrix");
+  expect(app.shows("id:usage-density-legend >> text:少")).toBe(true);
+  expect(app.shows("id:usage-density-legend >> text:多")).toBe(true);
   await app.hover("id:usage-col:29");
   await app.waitFor("id:usage-tooltip");
   expect(app.shows("id:usage-tooltip >> text:累计（部分）")).toBe(true);

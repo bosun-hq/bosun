@@ -16,7 +16,7 @@ export function UsageView(props: { store: Store }) {
   const s = props.store;
   const l = s.limits;
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
-  const availableAccounts = computed(() => usageAccounts(s.machines(), scope()));
+  const availableAccounts = computed(() => usageAccounts(s.machines(), scope(), l.usageTab() === "limits"));
   const history = computed(() => {
     l.usageStamp();
     l.now();

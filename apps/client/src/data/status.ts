@@ -8,6 +8,7 @@ import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
 import { RUNTIMES, runtimeNames, USAGE_RUNTIMES } from "./runtime-registry";
 import { visibleRuntimes } from "../models";
+import { sourceBalance } from "./usageModel";
 import { compactNumber } from "../ui/charts/fish/scale";
 
 /** One window of a status account. `used` is null when the runtime reported the window (its reset, its observation) but no
@@ -343,14 +344,15 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     return ids.length ? [{ ...account, machines: ids }] : [];
   });
   const rows = new Map<Runtime, StatusReading>();
+  const fallbacks = new Map<Runtime, StatusReading>();
   // A current limit outranks a token counter, even if the counter was just sampled.
   const priority = (row: StatusReading) => row.stale || row.value === "—" && !row.limited ? 0 :
     row.limited ? 4 : lowRemaining(row) ? 3 : row.remaining != null ? 2 : 1;
   const compare = (a: StatusReading, b: StatusReading) => priority(b) - priority(a) ||
     (lowRemaining(a) && lowRemaining(b) ? (a.remaining ?? 1) - (b.remaining ?? 1) : 0) || b.at - a.at;
-  const remember = (row: StatusReading) => {
-    const old = rows.get(row.runtime);
-    if (!old || compare(row, old) < 0) rows.set(row.runtime, row);
+  const remember = (row: StatusReading, target = rows) => {
+    const old = target.get(row.runtime);
+    if (!old || compare(row, old) < 0) target.set(row.runtime, row);
   };
   for (const account of runtimeAccounts(accounts)) remember(accountReading(account, now));
 
@@ -384,15 +386,21 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
       if (!source.at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
       const { used, limit, tokens, balance } = source.values;
       const shared = { ...origin, at: source.at };
+      const target = source.runtime === "all" ? fallbacks : rows;
       if (used !== undefined && limit !== undefined && limit > 0) {
         const remaining = clampShare(1 - used / limit);
-        remember({ ...shared, remaining, value: percent(remaining), period: "剩余" });
-      } else if (tokens !== undefined) remember({ ...shared, value: compactCount(tokens), period: "Token" });
-      else if (balance !== undefined) remember({ ...shared, value: compactCount(balance), period: "余额" });
-      else if (used !== undefined) remember({ ...shared, value: compactCount(used), period: "已用" });
+        remember({ ...shared, remaining, value: percent(remaining), period: "剩余" }, target);
+      } else if (tokens !== undefined) remember({ ...shared, value: compactCount(tokens), period: "Token" }, target);
+      else if (balance !== undefined) remember({ ...shared, value: sourceBalance(balance), period: "余额" }, target);
+      else if (used !== undefined) remember({ ...shared, value: compactCount(used), period: "已用" }, target);
     }
     // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
     if (!rows.has(runtime)) remember({ ...origin, at: 0, value: "—", period: "" });
+  }
+  // A machine-wide source cannot displace a dedicated reading, even one from a later machine.
+  for (const [runtime, fallback] of fallbacks) {
+    const current = rows.get(runtime);
+    if (!current || (current.value === "—" && !current.limited)) rows.set(runtime, fallback);
   }
   return { accounts, rows: [...rows.values()].sort(compare) };
 }

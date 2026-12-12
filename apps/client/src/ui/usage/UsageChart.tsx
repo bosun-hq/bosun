@@ -69,6 +69,8 @@ function Dot(props: { runtime: string }) {
   return <View testID={`by-runtime:${props.runtime}:dot`} class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: runtimeColor(props.runtime) }} />;
 }
 
+const densityOpacity = (intensity: number) => 0.18 + intensity * 0.82;
+
 // A pulse and its matching density cell are two encodings of one observation. The hit area
 // occupies the entire bucket so a tiny value or an unavailable day is still easy to inspect.
 function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: boolean }) {
@@ -94,7 +96,7 @@ function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: 
     const unpriced = d.metric() === "cost" && !r.priced[props.runtime] && !!r.unpriced[props.runtime];
     return {
       backgroundColor: value ? runtimeColor(props.runtime) : token("fill"),
-      opacity: r.missing || unpriced ? 0 : props.matrix && value ? 0.18 + intensity * 0.82 : 1,
+      opacity: r.missing || unpriced ? 0 : props.matrix && value ? densityOpacity(intensity) : 1,
       height: props.matrix ? height() : Math.max(2, intensity * height()),
       marginHorizontal: gap() / 2,
       borderRadius: props.matrix ? 3 : 2,
@@ -201,7 +203,7 @@ function Stacked(props: { data: Chart }) {
             <View role="button" testID={`by-runtime:${line().key}`} accessibilityLabel={`聚焦 ${line().label}，${line().amount}，${line().facts}`}
               accessibilityState={{ selected: focus() === line().key }} tooltip={line().facts}
               onPress={() => focus.set(focus() === line().key ? null : line().key)}
-              class={`gap-1 rounded-[12px] px-3 py-2.5 hover:bg-fill ${focus() === line().key ? "bg-fill" : "bg-fill-weak"}`}
+              class={`gap-1 rounded-[12px] border px-3 py-2.5 hover:bg-fill ${focus() === line().key ? "border-border bg-fill" : "border-fill-weak bg-fill-weak"}`}
               style={{ opacity: focus() !== null && focus() !== line().key ? 0.42 : 1 }}>
               <View class="flex-row flex-wrap items-center gap-x-1.5">
                 <Dot runtime={line().key} />
@@ -209,7 +211,10 @@ function Stacked(props: { data: Chart }) {
                 <Text class={tick} style={num}>{line().share}</Text>
               </View>
               <Text class="text-[17px] font-semibold text-title" style={num}>{line().amount}</Text>
-              <Text class={tick} style={num}>{`${line().requests} 次请求`}</Text>
+              <View class="flex-row flex-wrap items-center justify-between gap-x-1">
+                <Text class={tick} style={num}>{`${line().requests} 次请求`}</Text>
+                <If when={focus() === line().key}><Text class="text-[11px] font-medium text-subtitle">已聚焦</Text></If>
+              </View>
             </View>
           </View>
         }</Each>
@@ -295,7 +300,16 @@ function Cumulative(props: { data: Chart }) {
           }} />
       </View>
       <View testID="usage-matrix" class="min-w-0 gap-3" style={{ flexGrow: 1, flexBasis: d.compact() ? "auto" : 0 }}>
-        <Text class={heading}>活跃密度</Text>
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class={heading}>活跃密度</Text>
+          <View testID="usage-density-legend" class="flex-row items-center gap-1">
+            <Text class={tick}>少</Text>
+            <Each of={[0, 1 / 3, 2 / 3, 1]}>{level =>
+              <View class="h-2.5 w-2.5 rounded-[3px] bg-subtitle" style={{ opacity: densityOpacity(level()) }} />
+            }</Each>
+            <Text class={tick}>多</Text>
+          </View>
+        </View>
         <Each of={d.lines()} key={line => line.key}>{line =>
           <View class="flex-row items-center gap-2" testID={`by-runtime:${line().key}`}
             accessible accessibilityLabel={`${line().label}，${line().amount}，${line().facts}`} tooltip={`${line().amount} · ${line().facts}`}>

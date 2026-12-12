@@ -15568,29 +15568,7 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
-          {
-            "tag": "View",
-            "class": "gap-4",
-            "children": [
-              {"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]},
-              {
-                "tag": "Scroll",
-                "testID": "runtime-machine",
-                "class": "h-8 max-w-full shrink-0 self-start",
-                "accessibilityLabel": "选择机器",
-                "children": [
-                  {
-                    "tag": "View",
-                    "testID": "runtime-machine:dev_a",
-                    "class": "h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring rounded-[6px] bg-surface-strong",
-                    "style": {"boxShadow":[{"x":0,"y":1,"blur":2,"color":"token:segment-shadow"}]},
-                    "accessibilityLabel": "选择机器：Mac mini",
-                    "children": [{"tag":"Text","class":"text-[12.5px] whitespace-nowrap font-medium text-title","children":["Mac mini"]}]
-                  }
-                ]
-              }
-            ]
-          },
+          {"tag":"View","class":"gap-4","children":[{"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]}]},
           {
             "tag": "View",
             "class": "gap-3",
@@ -16770,29 +16748,7 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
-          {
-            "tag": "View",
-            "class": "gap-4",
-            "children": [
-              {"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]},
-              {
-                "tag": "Scroll",
-                "testID": "runtime-machine",
-                "class": "h-8 max-w-full shrink-0 self-start",
-                "accessibilityLabel": "选择机器",
-                "children": [
-                  {
-                    "tag": "View",
-                    "testID": "runtime-machine:dev_a",
-                    "class": "h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring rounded-[6px] bg-surface-strong",
-                    "style": {"boxShadow":[{"x":0,"y":1,"blur":2,"color":"token:segment-shadow"}]},
-                    "accessibilityLabel": "选择机器：Mac mini",
-                    "children": [{"tag":"Text","class":"text-[12.5px] whitespace-nowrap font-medium text-title","children":["Mac mini"]}]
-                  }
-                ]
-              }
-            ]
-          },
+          {"tag":"View","class":"gap-4","children":[{"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]}]},
           {
             "tag": "View",
             "class": "gap-3",
@@ -17925,29 +17881,7 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
-          {
-            "tag": "View",
-            "class": "gap-4",
-            "children": [
-              {"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]},
-              {
-                "tag": "Scroll",
-                "testID": "runtime-machine",
-                "class": "h-8 max-w-full shrink-0 self-start",
-                "accessibilityLabel": "选择机器",
-                "children": [
-                  {
-                    "tag": "View",
-                    "testID": "runtime-machine:dev_a",
-                    "class": "h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring rounded-[6px] bg-surface-strong",
-                    "style": {"boxShadow":[{"x":0,"y":1,"blur":2,"color":"token:segment-shadow"}]},
-                    "accessibilityLabel": "选择机器：Mac mini",
-                    "children": [{"tag":"Text","class":"text-[12.5px] whitespace-nowrap font-medium text-title","children":["Mac mini"]}]
-                  }
-                ]
-              }
-            ]
-          },
+          {"tag":"View","class":"gap-4","children":[{"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]}]},
           {
             "tag": "View",
             "class": "gap-3",
@@ -18261,29 +18195,7 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
-          {
-            "tag": "View",
-            "class": "gap-4",
-            "children": [
-              {"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]},
-              {
-                "tag": "Scroll",
-                "testID": "runtime-machine",
-                "class": "h-8 max-w-full shrink-0 self-start",
-                "accessibilityLabel": "选择机器",
-                "children": [
-                  {
-                    "tag": "View",
-                    "testID": "runtime-machine:dev_a",
-                    "class": "h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring rounded-[6px] bg-surface-strong",
-                    "style": {"boxShadow":[{"x":0,"y":1,"blur":2,"color":"token:segment-shadow"}]},
-                    "accessibilityLabel": "选择机器：Mac mini",
-                    "children": [{"tag":"Text","class":"text-[12.5px] whitespace-nowrap font-medium text-title","children":["Mac mini"]}]
-                  }
-                ]
-              }
-            ]
-          },
+          {"tag":"View","class":"gap-4","children":[{"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]}]},
           {
             "tag": "View",
             "class": "gap-3",
@@ -18992,29 +18904,7 @@ exports[`settingsSections 1`] = `
         "testID": "settings-runtimes-page",
         "class": "gap-8",
         "children": [
-          {
-            "tag": "View",
-            "class": "gap-4",
-            "children": [
-              {"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]},
-              {
-                "tag": "Scroll",
-                "testID": "runtime-machine",
-                "class": "h-8 max-w-full shrink-0 self-start",
-                "accessibilityLabel": "选择机器",
-                "children": [
-                  {
-                    "tag": "View",
-                    "testID": "runtime-machine:dev_a",
-                    "class": "h-7 shrink-0 items-center justify-center px-2.5 focus-visible:ring-2 focus-visible:ring-ring rounded-[6px] bg-surface-strong",
-                    "style": {"boxShadow":[{"x":0,"y":1,"blur":2,"color":"token:segment-shadow"}]},
-                    "accessibilityLabel": "选择机器：Mac mini",
-                    "children": [{"tag":"Text","class":"text-[12.5px] whitespace-nowrap font-medium text-title","children":["Mac mini"]}]
-                  }
-                ]
-              }
-            ]
-          },
+          {"tag":"View","class":"gap-4","children":[{"tag":"Text","class":"text-[13.5px] leading-5 text-description","children":["只有已开启且已登录的运行时，才会出现在首页和模型选择器中。"]}]},
           {
             "tag": "View",
             "class": "gap-3",

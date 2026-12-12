@@ -391,7 +391,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   };
 
   return (
-    <View ref={measured("desk:statusbar")} testID="statusbar" class="h-8 shrink-0 flex-row items-center justify-between gap-1.5 border-t border-hairline bg-background px-2.5">
+    <View ref={measured("desk:statusbar")} testID="statusbar" class="h-8 shrink-0 flex-row overflow-hidden items-center justify-between gap-1.5 border-t border-hairline bg-background px-2.5">
       <If when={usage().rows.length > 0}>
         <StatusPopup
           open={panel() === "quota"}

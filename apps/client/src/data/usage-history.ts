@@ -1,16 +1,22 @@
 import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS,
   type UsageModelBucket, type UsageRuntime, type UsageSummaryDay, type UsageSummaryHour } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
+import { visibleRuntimes } from "../models";
 import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine } from "./types";
 import { hourKey, lastHours, rangeLength, type UsageFilter, type UsageRange } from "./usageModel";
 import { runtimeByLabel } from "./runtime-registry";
 
-export function usageAccounts(machines: readonly Machine[], filter: UsageFilter): string[] {
+export function usageAccounts(machines: readonly Machine[], filter: UsageFilter, liveOnly = false): string[] {
   const ids = machines.filter(machine => !filter.machineId || machine.id === filter.machineId)
-    .flatMap(machine => (machine.usage?.accounts ?? []).filter(account =>
-      !machine.machineSettings?.runtimePreferences?.disabled.includes(account.runtime) && (!filter.runtime || runtimeNames[account.runtime] === filter.runtime)).map(account => account.id));
+    .flatMap(machine => {
+      const active = liveOnly ? visibleRuntimes(machine) : null;
+      return (machine.usage?.accounts ?? []).filter(account =>
+        (!filter.runtime || runtimeNames[account.runtime] === filter.runtime) &&
+        (active ? active.some(rt => rt.id === account.runtime) : !machine.machineSettings?.runtimePreferences?.disabled.includes(account.runtime))
+      ).map(account => account.id);
+    });
   return [...new Set(ids)].sort();
 }
 

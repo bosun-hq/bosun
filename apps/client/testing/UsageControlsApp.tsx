@@ -49,7 +49,7 @@ class Source extends FakeDataSource {
   override async machines(): Promise<Machine[]> {
     return [
       { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", runtimes: [{
-        id: "agy", version: null, login: "logged_in", accountCount: null, limits: [],
+        id: "agy", version: null, login: "logged_in", profiles: ["agy_native_default"], accountCount: null, limits: [],
         nativeUsage: [{ label: "Gemini Models · weekly 剩余", value: 26, unit: "%", at: Date.now(), resetAt: Date.now() + 2 * 86400000 },
           { label: "今日输入", value: 72513, unit: "tokens", at: Date.now() }],
         turnUsage: ["", "fixture-thread"].map(thread => ({

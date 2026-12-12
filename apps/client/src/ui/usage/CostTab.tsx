@@ -1,4 +1,4 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import type { LiveUsageHistory } from "../../data/usage-history";
 import {
   compact, detailRows, fastModeExtra, grouped, modelsCoverUsage, money, percent, tokenTypes, totals,
@@ -74,18 +74,10 @@ function SummaryBand(props: { data: ReturnType<typeof summaryData>; compact: boo
   );
 }
 
-type Group = DetailMode | "project";
-
 function DetailTable(props: Inputs) {
   const l = props.store.limits;
-  const project = signal(false);
-  const mode = (): Group => project() ? "project" : l.usageDetail();
-  const modes: Group[] = ["model", "project", "machine", "day"];
-  const select = (m: Group) => {
-    project.set(m === "project");
-    if (m !== "project") l.usageDetail.set(m);
-  };
-  const label = (m: Group) => m === "model" ? "模型" : m === "project" ? "项目" : m === "machine" ? "机器" : l.usageRange() === "24h" ? "小时" : "天";
+  const modes: DetailMode[] = ["model", "machine", "day"];
+  const label = (m: DetailMode) => m === "model" ? "模型" : m === "machine" ? "机器" : l.usageRange() === "24h" ? "小时" : "天";
   const rows = computed(() => detailRows(props.report().usage, all, l.usageDetail(), props.metric(), id => props.store.machineLabel(id)));
   const priced = () => props.metric() === "cost";
   const columns = () => detailColumns(usageMainWidth(props.store), usageCompact(props.store), priced());
@@ -98,65 +90,59 @@ function DetailTable(props: Inputs) {
         <Text class="text-[13.5px] font-medium text-title">明细</Text>
         <SegGroup label="明细分组">
           <Each of={modes} key={m => m}>
-            {m => <Seg testID={`usage-detail:${m()}`} label={label(m())} on={mode() === m()} onPress={() => select(m())} />}
+            {m => <Seg testID={`usage-detail:${m()}`} label={label(m())} on={l.usageDetail() === m()} onPress={() => l.usageDetail.set(m())} />}
           </Each>
         </SegGroup>
       </View>
-      <If when={!project()} else={
-        <Text testID="usage-detail:project-note" class="border-t border-hairline py-3 text-[13px] text-description">
-          为保护隐私，用量报告不包含项目名称，无法按项目汇总。
-        </Text>
-      }>
-        <View ref={measured("usage-detail:table")}>
-          <View class={`${rowClass()} pb-2`}>
-            <View class={`flex-row items-center ${columns().wrap ? "" : "min-w-0 flex-1"}`}>
-              <Text class={head} style={{ width: columns().rank }}>#</Text>
-              <Text class={head}>{label(mode())}</Text>
-            </View>
-            <View class={figures()}>
-              <If when={priced()}><Text class={`text-right ${head}`} style={{ width: columns().cost }}>费用</Text></If>
-              <Text class={`text-right ${head}`} style={{ width: columns().share }}>占比</Text>
-              <Text class={`text-right ${head}`} style={{ width: columns().token }}>token</Text>
-            </View>
+      <View ref={measured("usage-detail:table")}>
+        <View class={`${rowClass()} pb-2`}>
+          <View class={`flex-row items-center ${columns().wrap ? "" : "min-w-0 flex-1"}`}>
+            <Text class={head} style={{ width: columns().rank }}>#</Text>
+            <Text class={head}>{label(l.usageDetail())}</Text>
           </View>
-          <If when={!rows().length}>
-            <Text testID="usage-detail:empty" class="border-t border-hairline py-3 text-[13px] text-description">暂无数据</Text>
-          </If>
-          <Each of={rows()} key={r => r.key}>{(r, i) =>
-            <View testID={`usage-detail:row:${r().key}`} class={`${rowClass()} border-t border-hairline py-2.5 hover:bg-fill-weak`}>
-              <View class={`flex-row items-center ${columns().wrap ? "" : "min-w-0 flex-1"}`}>
-                <Text class="text-xs text-helper" style={{ width: columns().rank, ...num }}>{i() + 1}</Text>
-                <View accessible ref={measured(`usage-detail:name:${r().key}`)} class="min-w-0 flex-1 gap-1.5 pr-3"
-                  accessibilityLabel={`${r().label}，${r().runtimes.join("、")}`} tooltip={`${r().label} · ${r().runtimes.join("、")}`}>
-                  <View class="flex-row items-center gap-1.5">
-                    <Each of={r().runtimes} key={rt => rt}>{rt => <RuntimeMark runtime={rt()} />}</Each>
-                    <Text class="min-w-0 flex-1 truncate text-[13px] text-title">{r().label}</Text>
-                  </View>
-                  <If when={l.usageDetail() === "model" && (r().share ?? 0) > 0}>
-                    <View class="max-w-[220px]">
-                      <View testID={`usage-detail:share:${r().key}`} class="h-0.5 min-w-[2px] rounded-full"
-                        style={{ width: `${(r().share ?? 0) * 100}%`, backgroundColor: runtimeColor(r().runtimes[0]!) }} />
-                    </View>
-                  </If>
+          <View class={figures()}>
+            <If when={priced()}><Text class={`text-right ${head}`} style={{ width: columns().cost }}>费用</Text></If>
+            <Text class={`text-right ${head}`} style={{ width: columns().share }}>占比</Text>
+            <Text class={`text-right ${head}`} style={{ width: columns().token }}>token</Text>
+          </View>
+        </View>
+        <If when={!rows().length}>
+          <Text testID="usage-detail:empty" class="border-t border-hairline py-3 text-[13px] text-description">暂无数据</Text>
+        </If>
+        <Each of={rows()} key={r => r.key}>{(r, i) =>
+          <View testID={`usage-detail:row:${r().key}`} class={`${rowClass()} border-t border-hairline py-2.5 hover:bg-fill-weak`}>
+            <View class={`flex-row items-center ${columns().wrap ? "" : "min-w-0 flex-1"}`}>
+              <Text class="text-xs text-helper" style={{ width: columns().rank, ...num }}>{i() + 1}</Text>
+              <View accessible ref={measured(`usage-detail:name:${r().key}`)} class="min-w-0 flex-1 gap-1.5 pr-3"
+                accessibilityLabel={`${r().label}，${r().runtimes.join("、")}`} tooltip={`${r().label} · ${r().runtimes.join("、")}`}>
+                <View class="flex-row items-center gap-1.5">
+                  <Each of={r().runtimes} key={rt => rt}>{rt => <RuntimeMark runtime={rt()} />}</Each>
+                  <Text class="min-w-0 flex-1 truncate text-[13px] text-title" style={num}>{r().label}</Text>
                 </View>
-              </View>
-              <View class={figures()}>
-                <If when={priced()}>
-                  <View class="items-end" style={{ width: columns().cost }}>
-                    <View ref={measured(`usage-detail:cost:${r().key}`)}>
-                      <Text class={`text-right text-[13px] ${r().cost === null ? "text-description" : "font-semibold text-title"}`} style={num}>
-                        {r().cost === null ? "未定价" : money(r().cost!) + (r().unpriced ? " · 部分" : "")}
-                      </Text>
-                    </View>
+                <If when={l.usageDetail() === "model" && (r().share ?? 0) > 0}>
+                  <View class="max-w-[220px]">
+                    <View testID={`usage-detail:share:${r().key}`} class="h-0.5 min-w-[2px] rounded-full"
+                      style={{ width: `${(r().share ?? 0) * 100}%`, backgroundColor: runtimeColor(r().runtimes[0]!) }} />
                   </View>
                 </If>
-                <Text class="text-right text-[13px] text-description" style={{ width: columns().share, ...num }}>{r().share === null ? "—" : percent(r().share!)}</Text>
-                <Text class="text-right text-[13px] text-subtitle" style={{ width: columns().token, ...num }}>{compact(r().tokens)}</Text>
               </View>
             </View>
-          }</Each>
-        </View>
-      </If>
+            <View class={figures()}>
+              <If when={priced()}>
+                <View class="items-end" style={{ width: columns().cost }}>
+                  <View ref={measured(`usage-detail:cost:${r().key}`)}>
+                    <Text class={`text-right text-[13px] ${r().cost === null ? "text-description" : "font-semibold text-title"}`} style={num}>
+                      {r().cost === null ? "未定价" : money(r().cost!) + (r().unpriced ? " · 部分" : "")}
+                    </Text>
+                  </View>
+                </View>
+              </If>
+              <Text class="text-right text-[13px] text-description" style={{ width: columns().share, ...num }}>{r().share === null ? "—" : percent(r().share!)}</Text>
+              <Text class="text-right text-[13px] text-subtitle" style={{ width: columns().token, ...num }}>{compact(r().tokens)}</Text>
+            </View>
+          </View>
+        }</Each>
+      </View>
     </View>
   );
 }

@@ -23,7 +23,7 @@ const types: Record<TokenTypeKey, { label: string; color: string }> = {
   cacheWrite: { label: "缓存写", color: "bg-subtitle" },
   output: { label: "输出", color: "bg-title" },
 };
-const shortMoney = (n: number) => Math.abs(n) >= 1000 ? `$${compact(n)}` : money(n).replace("US$", "$");
+const shortMoney = (n: number) => Math.abs(n) >= 1000 ? `US$${compact(n)}` : money(n);
 
 type BodyProps = { env: MobileEnv; report: () => LiveUsageHistory; metric: () => Metric };
 

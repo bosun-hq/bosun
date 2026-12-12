@@ -11,6 +11,7 @@ import { quotaUpdatedText } from "../../data/status";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
 import { accountNumbers, quotaGroups, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
 import { RUNTIMES, runtimeNames } from "../../data/runtime-registry";
+import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import type { FishToken } from "../charts/fish/palette";
 import { fishColor } from "../charts/fish/style";
@@ -53,7 +54,7 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
   return (
     <View testID={props.row.key.startsWith("machine:") ? `quota-window:${props.row.window}` : `quota-account:${props.row.key}:${props.row.window}`} class="gap-2">
       <View class="flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <Text class="min-w-0 shrink text-[13px] text-subtitle">{props.row.label}</Text>
+        <Text class="min-w-0 shrink text-[13px] text-subtitle" style={num}>{props.row.label}</Text>
         <Text class={`shrink-0 text-[13px] ${low() ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>
           {`${balance()} · ${reset()}`}
         </Text>
@@ -74,7 +75,7 @@ function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => n
   return (
     <View class="flex-row flex-wrap gap-x-8 gap-y-4 py-5" classList={{ "border-t border-hairline": !props.first }}>
       <View class="w-[200px] max-w-full shrink-0 gap-0.5">
-        <Text class="text-sm font-semibold text-title">{label()}</Text>
+        <Text class="text-sm font-semibold text-title" style={num}>{label()}</Text>
         <If when={props.block.remaining !== null}>
           <View class="flex-row items-baseline gap-1.5">
             <Text class="text-[30px] font-semibold leading-9 text-title" style={num}>{pct(props.block.remaining ?? 0)}</Text>
@@ -95,6 +96,7 @@ function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => n
 export function LiveQuotaTab(props: { store: Store; account: () => string | null; nativePaced?: () => boolean }) {
   const store = props.store;
   const limits = store.limits;
+  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
   // Opening the Usage limits view triggers a live quota probe only when an online logged-in runtime lacks current quota.
   let autoTriggered = false;
   effect(() => {
@@ -102,7 +104,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
       autoTriggered = false;
       return;
     }
-    if (!autoTriggered && hasMissingLiveQuota(store.machines(), limits.source.now())) {
+    if (!autoTriggered && hasMissingLiveQuota(active(), limits.source.now())) {
       autoTriggered = true;
       void store.refreshQuota();
     }
@@ -113,7 +115,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     limits.now();
     return limits.source.now();
   };
-  const machines = computed(() => usageQuota(store.machines(), store.connection(), {
+  const machines = computed(() => usageQuota(active(), store.connection(), {
     machineId: limits.usageMachine(),
     runtime: limits.usageRuntime(),
     account: props.account(),
@@ -124,7 +126,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     // show a contradictory "no figures" retry directly above its readings.
     const reported = machines().map(machine => {
       if (machine.state !== "reported" || props.account()) return machine;
-      const inventory = store.machines().find(m => m.id === machine.id)?.runtimes;
+      const inventory = active().find(m => m.id === machine.id)?.runtimes;
       return { ...machine, runtimes: machine.runtimes.filter(row =>
         row.windows.length || row.accounts?.length ||
         !inventory?.some(rt => rt.nativeUsage?.length && runtimeNames[rt.id] === row.runtime)) };
@@ -165,7 +167,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
               <View class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: fishColor(runtimeToken(group().runtime)) }} />
               <Text class="text-[14.5px] font-semibold leading-5 text-title">{group().runtime}</Text>
               <If when={group().accounts > 0}>
-                <Text class="text-[13px] text-description">
+                <Text class="text-[13px] text-description" style={num}>
                   {group().shared ? `${group().machines.length} 台机器共用 ${group().accounts} 个账号` : `${group().accounts} 个账号`}
                 </Text>
               </If>

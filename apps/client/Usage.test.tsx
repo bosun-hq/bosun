@@ -58,6 +58,9 @@ test("limits page shows sealed account quotas and their observation time", async
   await app.waitFor(weekly);
   expect(app.shows("id:usage-range:30d")).toBe(false);
   expect(app.shows(`${weekly} >> text:/剩余 7%/`)).toBe(true);
+  const labels = text(app);
+  expect(labels).toContain("剩余 96%");
+  expect(labels.indexOf("剩余 7%")).toBeLessThan(labels.indexOf("剩余 96%"));
   // The board has no observation line: it appears only for an old or undated figure.
   expect(app.shows(`${weekly} >> text:/更新于/`)).toBe(false);
   expect(app.shows("text:2 台机器共用 1 个账号")).toBe(true);

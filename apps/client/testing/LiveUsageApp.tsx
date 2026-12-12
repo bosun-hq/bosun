@@ -41,6 +41,11 @@ class UsageFixtureSource extends FakeDataSource {
 
   override async machines(): Promise<Machine[]> {
     const now = Date.now();
+    const unavailable = {
+      version: null, accountCount: 0,
+      limits: [{ window: "weekly" as const, remaining: 0.09, resetAt: now + 60_000, limited: false }],
+      nativeUsage: [{ label: "不可见的读数", unit: "tokens" as const, value: 9876, at: now }],
+    };
     return [
       { id: "mini", name: "Fixture Mini", online: true, lastSeen: "", runtimes: [
         { id: "codex", version: null, login: "logged_in", accountCount: 2, limits: [
@@ -48,7 +53,9 @@ class UsageFixtureSource extends FakeDataSource {
           { window: "weekly", remaining: null, resetAt: null, observedAt: now, limited: true },
           { window: "secondary", remaining: 0.12, resetAt: now - 1, limited: false },
         ] },
-        { id: "claude", version: null, login: "logged_out", accountCount: 0, limits: [] },
+        { ...unavailable, id: "claude", login: "logged_out" },
+        { ...unavailable, id: "opencode", login: "logged_in", profiles: ["opencode_native_default"], healthy: false },
+        { ...unavailable, id: "agy", login: "logged_in", healthy: true, profiles: [] },
         { id: "dsh", version: null, login: "unknown", accountCount: null, limits: [] },
       ] },
       { id: "peer", name: "Fixture Peer", online: false, lastSeen: "", runtimes: [
@@ -84,6 +91,10 @@ mount(() => {
         store.machines.update(machines => machines.map(machine =>
           machine.id === "mini" ? { ...machine, usage } : machine));
       }} />
+      <Seg testID="fixture-sign-out" label="Sign out" on={false} onPress={() =>
+        store.machines.update(machines => machines.map(machine => machine.id === "mini" ? {
+          ...machine, runtimes: machine.runtimes?.map(rt => ({ ...rt, login: "logged_out" as const })),
+        } : machine))} />
       <Seg testID="fixture-remove-machine" label="Remove machine" on={false}
         onPress={() => store.machines.update(machines => machines.filter(machine => machine.id !== "mini"))} />
       <AppShell store={store} />

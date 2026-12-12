@@ -112,12 +112,13 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
   const balance = () => b().unit === "余额";
   return (
     <View testID={props.id} class="gap-2 border-b border-hairline py-[13px]">
-      <View class="flex-row items-center gap-1.5">
-        <View class="h-1.5 w-1.5 shrink-0 rounded-[3px]" style={{ backgroundColor: color() }} />
+      <View class="flex-row items-start gap-1.5">
+        <View class="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-[3px]" style={{ backgroundColor: color() }} />
         <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-sm font-medium text-title">{balance() ? b().title : props.runtime}</Text>
-          <If when={b().title && !balance()}><Text class="text-xs text-description">{b().title}</Text></If>
-          <If when={b().caption}><Text class="text-xs text-description" style={num}>{b().caption}</Text></If>
+          <Text role="header" class="text-sm font-medium leading-5 text-title" style={num}>
+            {balance() ? b().title : [props.runtime, b().caption].filter(Boolean).join(" · ")}
+          </Text>
+          <If when={b().title && !balance()}><Text class="text-xs text-description" style={num}>{b().title}</Text></If>
         </View>
         <If when={b().headline}>
           <View class="shrink-0 items-end gap-0.5">
@@ -152,13 +153,14 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
 export function UsageLimits(props: { env: MobileEnv }) {
   const { store } = props.env;
   const limits = store.limits;
+  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
   let autoTriggered = false;
   effect(() => {
     if (store.connection() !== "connected") {
       autoTriggered = false;
       return;
     }
-    if (!autoTriggered && hasMissingLiveQuota(store.machines(), limits.source.now())) {
+    if (!autoTriggered && hasMissingLiveQuota(active(), limits.source.now())) {
       autoTriggered = true;
       void store.refreshQuota();
     }
@@ -169,7 +171,6 @@ export function UsageLimits(props: { env: MobileEnv }) {
     return limits.source.now();
   };
   const refresh = () => store.quotaRefresh();
-  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
   const view = computed(() => limitsView(
     usageQuota(active(), store.connection(), { machineId: limits.usageMachine(), runtime: limits.usageRuntime(), account: limits.usageAccount() }, now()),
     store.connection(), now(), refresh(),

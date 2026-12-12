@@ -3,7 +3,7 @@
 // the view switch, refresh and close. When the bar's width (the window less the open sidebar) cannot
 // hold both, the range and the view switch move to a row of their own under the bar, in the page.
 import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
-import { platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
+import { effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
 import { usageAccounts } from "../../data/usage-history";
@@ -40,7 +40,7 @@ export function Seg(props: { label: string; on: boolean; onPress: () => void; te
       class={`h-7 shrink-0 justify-center px-2.5 ${segmentThumb(props.on)}`}
       style={segmentShadow(props.on)}
     >
-      <Text class={`text-[13px] ${segmentLabel(props.on)}`}>{props.label}</Text>
+      <Text class={`text-[13px] tabular-nums ${segmentLabel(props.on)}`}>{props.label}</Text>
     </View>
   );
 }
@@ -112,18 +112,25 @@ export function UsageBar(props: { store: Store }) {
   const s = props.store;
   const l = s.limits;
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
-  const accounts = () => usageAccounts(s.machines(), scope());
+  const accounts = () => usageAccounts(s.machines(), scope(), l.usageTab() === "limits");
   const runtimes = () => {
     const scoped = s.machines().filter(machine => !scope().machineId || scope().machineId === machine.id);
-    const seen = new Set(scoped.flatMap(machine => [
-      ...visibleRuntimes(machine).map(row => row.id),
-      ...(machine.runtimes ?? []).filter(row => row.nativeUsage?.length || row.turnUsage?.length || row.contextUsage)
-        .map(row => row.id),
-      ...(machine.usage?.accounts ?? []).map(row => row.runtime),
-      ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
-    ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id))));
+    const seen = new Set(scoped.flatMap(machine => {
+      const active = visibleRuntimes(machine).map(row => row.id);
+      if (l.usageTab() === "limits") return active;
+      // Historical reports remain selectable even when their CLI is no longer active.
+      return [
+        ...active,
+        ...(machine.usage?.accounts ?? []).map(row => row.runtime),
+        ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
+      ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id));
+    }));
     return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
   };
+  effect(() => {
+    const selected = l.usageRuntime();
+    if (l.usageTab() === "limits" && selected && !runtimes().some(row => row.id === selected)) l.usageRuntime.set(null);
+  });
   return (
     <ChromeBar
       store={s}

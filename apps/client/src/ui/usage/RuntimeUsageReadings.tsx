@@ -5,6 +5,7 @@ import { compact, rangeLength, sourceBalance } from "../../data/usageModel";
 import { runtimeNames } from "../../data/runtime-registry";
 import { windowLabel } from "../../data/limits";
 import { quotaUpdatedText } from "../../data/status";
+import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import { asGroup } from "../a11y";
 import { runtimeColor } from "../charts/fish/color";
@@ -77,7 +78,8 @@ function sourceBlock(report: UsageSourceReport, quota: boolean, now: number): Bl
   if (quota) {
     if (used !== undefined || limit !== undefined) lines.push({
       label: used === undefined ? "上限" : "已用",
-      value: [used, limit].filter((v): v is number => v !== undefined).map(v => number.format(v)).join(" / "),
+      value: balance !== undefined && limit === undefined && used !== undefined ? sourceBalance(used) :
+        [used, limit].filter((v): v is number => v !== undefined).map(v => number.format(v)).join(" / "),
       percent: used !== undefined && limit && limit > 0 ? used / limit * 100 : undefined,
     });
     if (reset !== undefined) lines.push({ label: "重置", value: resetText(reset < 1e12 ? reset * 1000 : reset, now) });
@@ -100,8 +102,7 @@ export function runtimeReadingSections(store: Store) {
     const machines = store.machines().filter(m => !limits.usageMachine() || limits.usageMachine() === m.id);
     const result = new Map<string, Block[]>();
     for (const m of machines) {
-      const enabled = (m.runtimes ?? []).filter(rt => !m.machineSettings?.runtimePreferences?.disabled.includes(rt.id) &&
-        (!limits.usageRuntime() || limits.usageRuntime() === runtimeNames[rt.id]));
+      const enabled = visibleRuntimes(m).filter(rt => !limits.usageRuntime() || limits.usageRuntime() === runtimeNames[rt.id]);
       const add = (runtime: string, blocks: Block[]) => {
         if (!blocks.length) return;
         const group = result.get(runtime) ?? [];
@@ -131,7 +132,7 @@ export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtim
       <Each of={s().blocks}>{(block, i) =>
         <View class="flex-row flex-wrap items-center gap-x-8 gap-y-3 py-4" classList={{ "border-t border-hairline": i() > 0 }}>
           <View class="w-[200px] max-w-full gap-1">
-            <Text class="text-[13px] font-medium text-title">{block().caption || block().title || "用量"}</Text>
+            <Text class="text-[13px] font-medium text-title" style={num}>{block().caption || block().title || "用量"}</Text>
             <If when={block().headline}>
               <View class="flex-row flex-wrap items-baseline gap-1.5" tooltip={block().exact}>
                 <Text class="text-[30px] font-semibold leading-9 text-title" style={num}>{block().headline}</Text>
@@ -142,14 +143,14 @@ export function RuntimeUsageReadings(props: { sections: ReturnType<typeof runtim
           <View class="min-w-[240px] flex-1 gap-3">
             <If when={block().updated}>
               <View class="flex-row flex-wrap justify-between gap-2">
-                <If when={block().caption && block().title}><Text class="text-[13px] text-subtitle">{block().title}</Text></If>
+                <If when={block().caption && block().title}><Text class="text-[13px] text-subtitle" style={num}>{block().title}</Text></If>
                 <Text class="text-xs text-description" style={num}>{block().updated}</Text>
               </View>
             </If>
             <Each of={block().lines}>{line =>
               <View class="gap-2" tooltip={line().exact}>
                 <View class="flex-row flex-wrap items-baseline justify-between gap-2">
-                  <Text class="text-[13px] text-subtitle">{line().remaining && block().title ? block().title : line().label}</Text>
+                  <Text class="text-[13px] text-subtitle" style={num}>{line().remaining && block().title ? block().title : line().label}</Text>
                   <Text class={`text-[13px] ${line().remaining && (line().percent ?? 100) <= 15 ? "font-semibold text-warning-fg" : "text-description"}`}
                     style={num}>{line().value}</Text>
                 </View>

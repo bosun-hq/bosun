@@ -209,6 +209,33 @@ test("density and runtime count use the width of the main panel", () => {
   }
 });
 
+test("relay balances retain cents and all-runtime sources only fill missing readings", () => {
+  const now = Date.now();
+  const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };
+  const machine: Machine = { id: "mac", online: true, name: "Mac", lastSeen: "", runtimes: [
+    { ...base, id: "codex" }, { ...base, id: "claude" },
+    { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+      { label: "Gemini · weekly 剩余", unit: "%", value: 63, at: now - MIN },
+    ] },
+  ], machineSettings: { daemonVersion: "1", labelRevision: 1, registeredProjects: 0, usageSources: [
+    { id: "relay", host: "relay.example", runtime: "all", at: now, values: { balance: 42.8, used: 17.2 } },
+  ] } };
+  const quota = account("Codex", "active", { updatedAt: now - MIN,
+    windows: [{ window: "weekly", lengthMin: 10080, used: 0.25, resetAt: now + HOUR }] });
+  const readings = () => statusReadings([machine], [quota], now).rows;
+  expect(readings().find(r => r.runtime === "Claude Code")).toMatchObject({ value: "$42.80", period: "余额" });
+  const sources = machine.machineSettings!.usageSources!;
+  sources.push({ id: "urgent", host: "shared.example", runtime: "all", at: now, values: { used: 99, limit: 100 } });
+  expect(readings().find(r => r.runtime === "Codex")?.value).toBe("75%");
+  expect(readings().find(r => r.runtime === "Antigravity")?.value).toBe("63%");
+  expect(readings().find(r => r.runtime === "Claude Code")?.value).toBe("1%");
+  sources.push({ id: "dedicated", host: "claude.example", runtime: "claude", at: now - MIN, values: { balance: 42.8 } });
+  for (const order of [sources, [...sources].reverse()]) {
+    machine.machineSettings!.usageSources = order;
+    expect(readings().find(r => r.runtime === "Claude Code")).toMatchObject({ value: "$42.80", period: "余额" });
+  }
+});
+
 test("only verified logins on the reporting machine contribute account, native and model readings", () => {
   const now = Date.now();
   const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };

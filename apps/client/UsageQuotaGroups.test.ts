@@ -25,15 +25,33 @@ test("an account several machines report is one bar with its newest figure, and 
   expect(codex!.windows[0]!.bars.map(bar => [bar.label, bar.limit.remaining])).toEqual([["账号 1", 0.9]]);
 });
 
-test("accounts are numbered in id order, windows in board order, and a window shows the mean remaining share", () => {
+test("the lowest account puts a window first while its headline still shows the mean", () => {
   const claude = (id: string, weekly: number, session?: number) => listing("Claude Code", 1, [{ id, windows: [...(session === undefined ? [] : [limit("five_hour", session, 1)]), limit("weekly", weekly, 1)] }]);
   const [group] = quotaGroups([reported("mini", "Mac mini", [claude("use_b", 0.83)]), reported("mbp", "MacBook Pro", [claude("use_a", 0.07, 0.96)])], ["Claude Code"]);
   expect(group!.shared).toBe(false);
   expect(group!.accounts).toBe(2);
-  expect(group!.windows.map(row => row.key)).toEqual(["five_hour", "weekly"]);
-  expect(group!.windows[1]!.bars.map(bar => bar.label)).toEqual(["账号 1", "账号 2"]);
-  expect(Math.round(group!.windows[1]!.remaining! * 100)).toBe(45);
-  expect(Math.round(group!.windows[0]!.remaining! * 100)).toBe(96);
+  expect(group!.windows.map(row => row.key)).toEqual(["weekly", "five_hour"]);
+  expect(group!.windows[0]!.bars.map(bar => bar.label)).toEqual(["账号 1", "账号 2"]);
+  expect(Math.round(group!.windows[0]!.remaining! * 100)).toBe(45);
+  expect(Math.round(group!.windows[1]!.remaining! * 100)).toBe(96);
+});
+
+test("binding windows, 7%, and exactly 15% rank ahead of healthy and unknown quotas across runtimes", () => {
+  const runtimes = [
+    active("Claude Code", 1, [limit("five_hour", 0.96, 1), limit("weekly", 0.15, 1)]),
+    active("Codex", 1, [limit("primary", 0.07, 1), limit("secondary", null, 1, true)]),
+  ];
+  const order = ["Claude Code", "Codex"] as const;
+  const groups = quotaGroups([reported("mini", "Mac mini", runtimes)], order);
+  expect(groups.map(group => group.runtime)).toEqual(["Codex", "Claude Code"]);
+  expect(groups[0]!.windows.map(row => row.key)).toEqual(["secondary", "primary"]);
+  expect(groups[1]!.windows.map(row => row.key)).toEqual(["weekly", "five_hour"]);
+  const other = quotaGroups([reported("mini", "Mac mini", [
+    active("Claude Code", 1, [limit("weekly", null, 1), limit("five_hour", 0.7, 1)]),
+    active("Codex", 1, [limit("primary", 0.15, 1)]),
+  ])], order);
+  expect(other.map(group => group.runtime)).toEqual(["Codex", "Claude Code"]);
+  expect(other[1]!.windows.map(row => row.key)).toEqual(["five_hour", "weekly"]);
 });
 
 test("a machine with no current window for a runtime is a gap, and is not counted among the machines sharing an account", () => {

@@ -72,9 +72,9 @@ function AddSource(props: Context & { close: () => void }) {
         onChange={value => { kind.set(value); error.set(""); }} />
       <SecretField id="usage-source-url" label="接口地址" placeholder="https://example.com/api/usage" masked={false}
         value={url()} set={url.set} disabled={busy()} submit={() => void save()} />
-      <View class="items-start gap-1.5">
+      <View class="gap-1.5">
         <Text class="text-xs font-medium text-subtitle">关联运行时</Text>
-        <Choice id="usage-source-runtime" label="关联运行时" value={runtime()} options={options()} disabled={busy()}
+        <Choice fullWidth id="usage-source-runtime" label="关联运行时" value={runtime()} options={options()} disabled={busy()}
           empty="请重新选择" onChange={runtime.set} />
       </View>
       <SecretField id="usage-source-key" label="API Key（可选）" placeholder={kind() === "relay" ? "自动添加 Bearer 前缀" : "请求头的完整值"}
