@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import type { Env } from "../config.ts";
 import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
+import { InventoryService } from "./index.ts";
 import { probeClaude, probeRuntimes } from "./runtimes-probe.ts";
 
 let root: string;
@@ -96,4 +97,29 @@ esac
   expect(row).toMatchObject({ login, health: { ok: true } });
   expect(row?.accounts.map(entry => entry.id)).toEqual(
     accounts ? [accountId("codex", codexAccountKey("user-fixture", "acct-fixture"))] : []);
+});
+
+test("the first scan exposes a verified runtime while a slower CLI still probes", async () => {
+  for (const cli of ["claude", "codex"]) writeFileSync(join(bin, cli), "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 });
+  const slow = Promise.withResolvers<void>();
+  const fast = Promise.withResolvers<void>();
+  const service = new InventoryService({
+    paths: null, env: env(), probe: {
+      extraDirs: [], extraCandidates: {},
+      readClaudeModels: async () => { await slow.promise; return undefined; },
+      readCodexAccount: async () => ({ account: null, rateLimits: null }),
+    },
+  });
+  const scan = service.refreshRuntimes(true, fast.resolve);
+  try {
+    await fast.promise;
+    expect(service.inventory().map(row => row.id)).toEqual(["codex"]);
+    slow.resolve();
+    await scan;
+    expect(service.inventory().filter(row => row.installed).map(row => row.id)).toEqual(["claude", "codex"]);
+  } finally {
+    slow.resolve();
+    await scan;
+    service.close();
+  }
 });

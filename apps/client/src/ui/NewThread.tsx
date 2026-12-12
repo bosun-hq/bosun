@@ -1,5 +1,5 @@
 // New thread composition from Desktop-Model-Picker.png.
-import { cleanup, effect, Image, type InputRef, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, computed, effect, Image, type InputRef, Picker as FilePicker, platform, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import paperclip from "../../assets/icons/paperclip.svg";
 import { Dialog, Input, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
@@ -92,13 +92,12 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
   const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   // The machine a thread would run on. Before a project is chosen the composer already shows that
-  // machine's runtimes: the palette's machine filter, else the first reachable machine that has one.
-  // That automatic pick is kept while the machine still has a runtime, so it never changes under the
-  // user when another machine goes offline or comes online. `auto` records it; reading never writes.
+  // machine’s runtimes. Explicit choices win, then this Mac, then the last usable preview.
+  const localDevice = () => props.localService?.device();
   const auto = signal<string | null>(null);
   effect(() => {
     if (p.machineFilter() || chosen()) return;
-    const pick = previewMachine(s.machines(), null, untracked(auto))?.id ?? null;
+    const pick = previewMachine(s.machines(), null, untracked(auto), localDevice())?.id ?? null;
     if (pick !== untracked(auto)) auto.set(pick);
   });
   /** 无项目 (§5.2.1): the thread runs in a scratch directory of the machine that advertised it. */
@@ -110,7 +109,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const project = chosen();
     const none = scratch();
     if (none?.machineId) return s.machine(none.machineId);
-    return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto());
+    return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto(), localDevice());
   };
   /** The choice can be sent: a project, or 临时对话 on a machine that still advertises scratch threads. */
   const placed = () => !!placedProject() || (ws.scratch() && !!(scratch()?.machineId ?? chosen()?.machineId) && advertisesScratch(machine()));
@@ -122,16 +121,46 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const st = props.localService?.state().status;
     return st === "starting" || st === "restarting";
   };
-  const unavailable = () => {
+  const machineName = () => machine()?.unnamed && machine()?.id === localDevice() ? "这台 Mac" : machine()?.name;
+  const localTarget = () => {
+    const target = machine()?.id ?? p.machineFilter() ?? chosen()?.machineId ?? scratch()?.machineId;
+    return !target || target === localDevice();
+  };
+  const awaitingInventory = computed(() => {
     const target = machine();
-    const candidates = target ? [target] : s.machines();
-    const local = props.localService?.device();
-    const waitingForLocalMachine = !target && local && !s.machine(local);
-    if (localStarting() || waitingForLocalMachine || modelCatalogLoading(target, s.discoveryPending()) ||
-        candidates.some(candidate => (candidate.online || candidate.presenceUnknown || candidate.id === local) && candidate.runtimes == null)) {
-      return "正在检测运行时…";
+    if (target?.runtimes != null) return false;
+    if (localTarget() && props.localService) {
+      const status = props.localService.state().status;
+      return status === "ready" || localStarting();
     }
-    return "无可用运行时";
+    if (target) return true;
+    return modelCatalogLoading(null, s.discoveryPending()) ||
+      s.machines().some(candidate => (candidate.online || candidate.presenceUnknown) && candidate.runtimes == null);
+  });
+  const timedOut = signal(false);
+  const retryAttempt = signal(0);
+  effect(() => {
+    retryAttempt();
+    timedOut.set(false);
+    if (!awaitingInventory()) return;
+    const timer = setTimeout(() => timedOut.set(true), 20_000);
+    cleanup(() => clearTimeout(timer));
+  });
+  const timeoutText = () => localTarget() && props.localService
+    ? localStarting() ? "本机服务启动超时" : "未收到本机运行时信息"
+    : "未收到机器的运行时信息";
+  const startupBanner = () => timedOut() && awaitingInventory()
+    ? { kind: "failed" as const, text: timeoutText() } : props.localService?.banner();
+  const retry = () => {
+    retryAttempt.update(n => n + 1);
+    if (localTarget() || props.localService?.state().status === "failed") void props.localService?.retry();
+    s.source.retryMachineDiscovery?.();
+  };
+  const unavailable = () => {
+    if (awaitingInventory()) return timedOut() ? "运行时信息未就绪" : "正在检测运行时…";
+    if (localTarget() && props.localService?.state().status === "failed" && machine()?.runtimes == null) return "本机服务没有启动";
+    if (machine()?.runtimes != null || (s.machines().length > 0 && s.machines().every(m => m.runtimes != null))) return "无可用运行时";
+    return "尚未发现可用机器";
   };
   const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   // What was picked last, on any machine: choosing a project on another machine keeps it when that
@@ -155,7 +184,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
   const canSaveTodo = () => s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
-  const canSubmitOrQueue = () => ready() || (localStarting() && hasPayload() && !uploadsBlocked());
+  const canSubmitOrQueue = () => ready() || (localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
   const savingTodo = signal(false);
   const todoError = signal<string | null>(null);
 
@@ -310,7 +339,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       await dispatchMessage(text, attached);
       return;
     }
-    if (localStarting()) {
+    if (localStarting() && !timedOut()) {
       queuedSend.enqueue(text);
     }
   };
@@ -319,7 +348,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
   const locationLabel = () => {
     const c = p.choice();
-    if (!c) return "选择项目";
+    if (!c) return machineName() ? `${machineName()}，选择项目` : "选择项目";
     if (c.kind === "none" || ws.scratch()) return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
     return `${p.displayName(c.project)}，${machine()?.name ?? ""}`;
   };
@@ -446,7 +475,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
           <If when={todoError()}>
             {(err) => <Text testID="new-thread-todo-error" class="px-3 text-xs text-danger">{err()}</Text>}
           </If>
-          <If when={props.localService?.banner()}>
+          <If when={startupBanner()}>
             {(b) => (
               <View testID="local-startup-status" class="flex-row items-center justify-between gap-2 px-2">
                 <View class="min-w-0 flex-1 flex-row items-center gap-2">
@@ -458,14 +487,14 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                     {queuedSend.pending() && b().kind === "starting" ? `${b().text} 已暂存消息，就绪后自动发送` : b().text}
                   </Text>
                 </View>
-                <If when={b().kind === "failed" && props.localService}>
+                <If when={b().kind === "failed"}>
                   <Button
                     testID="local-startup-retry"
                     label="重试"
                     compact
                     variant="tertiary"
-                    disabled={props.localService!.busy()}
-                    onPress={() => void props.localService!.retry()}
+                    disabled={localTarget() && props.localService?.busy() === true}
+                    onPress={retry}
                   />
                 </If>
               </View>
@@ -476,7 +505,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               accessibilityState={{ expanded: p.open() }} onPress={p.toggle} class="min-h-8 min-w-0 shrink flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-2xl px-2 py-1 active:bg-fill-weak focus:bg-fill">
               <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
                 <View class="shrink-0"><Icon name="monitor" size={13} color={token("description")} /></View>
-                <Text class="min-w-0 shrink text-xs text-description">{machine()?.name ?? "选择机器"}</Text>
+                <Text class="min-w-0 shrink text-xs text-description">{machineName() ?? "选择机器"}</Text>
               </View>
               <Text class="shrink-0 text-xs text-description">/</Text>
               <View class="min-w-0 max-w-full shrink flex-row items-center gap-1.5">

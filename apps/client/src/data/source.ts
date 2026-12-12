@@ -155,6 +155,7 @@ export interface DataSource extends ServerDiscoverySource {
   readonly canDecideChildApproval?: boolean;
   connection(): ConnectionState;
   machines(): Promise<Machine[]>;
+  readonly retryMachineDiscovery?: (() => void) | undefined;
   threads(): Promise<ThreadIndexEntry[]>;
   thread(id: ThreadId): Promise<ThreadSnapshot>;
   /** Resolves a parent timeline item to its verified child thread, when available. */

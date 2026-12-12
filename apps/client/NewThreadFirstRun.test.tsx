@@ -155,3 +155,42 @@ test("a project registered from the palette stays chosen and shows that its mach
   await app.waitFor("id:project-pending", { state: "gone" });
   expect(app.shows("text:要在 fish 里做什么？")).toBe(true);
 });
+
+test("local presence selects this Mac before inventory and respects an explicit machine filter", async () => {
+  const app = await open("./testing/NewThreadFirstRunApp.tsx", {
+    platform: "macos", width: 1440, height: 900, clock: {}, host: { params: { local: "remote-first" } },
+  });
+  await app.waitFor("id:location-pill >> text:Mac mini");
+  await app.keyboard.press("alt+l");
+  await app.waitFor("id:location-pill >> text:这台 Mac");
+  expect(app.shows("id:runtime-pill >> text:正在检测运行时…")).toBe(true);
+  await app.keyboard.press("alt+y");
+  await app.waitFor("id:runtime-pill >> text:Opus 5.5 中");
+  await app.wait(20_100);
+  expect(app.shows("id:local-startup-retry")).toBe(false);
+  await app.keyboard.press("alt+z");
+  await app.waitFor("id:runtime-pill >> text:无可用运行时");
+  expect(app.shows("id:location-pill >> text:这台 Mac")).toBe(true);
+  await app.press("id:location-pill");
+  await app.press("id:machine-filter:mini");
+  await app.keyboard.press("escape");
+  await app.keyboard.press("alt+y");
+  expect(app.shows("id:location-pill >> text:Mac mini")).toBe(true);
+});
+
+test("a ready helper whose device never appears times out and retry recovers the composer", async () => {
+  const app = await open("./testing/NewThreadFirstRunApp.tsx", {
+    platform: "macos", width: 1440, height: 900, clock: {}, host: { params: { local: "missing" } },
+  });
+  await app.waitFor("id:runtime-pill >> text:正在检测运行时…");
+  await app.type("id:new-thread-input", "keep my draft");
+  await app.wait(19_000);
+  expect(app.shows("id:local-startup-retry")).toBe(false);
+  await app.wait(1_100);
+  await app.waitFor("id:local-startup-status >> text:未收到本机运行时信息");
+  expect(app.shows("text:正在检测运行时…")).toBe(false);
+  await app.press("id:local-startup-retry");
+  await app.waitFor("id:location-pill >> text:这台 Mac");
+  await app.waitFor("id:runtime-pill >> text:Opus 5.5 中");
+  expect(app.shows("id:local-startup-retry")).toBe(false);
+});

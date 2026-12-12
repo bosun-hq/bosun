@@ -12,6 +12,11 @@ import type { Machine } from "../data/types";
 import type { Store } from "../store";
 import { Button } from "./kit";
 import { openExternalLink } from "./web-url";
+
+/** A runtime vendor's install or update documentation, from the client's own update table. */
+export function openRuntimeDocs(url: string): void {
+  openExternalLink(url);
+}
 import { Modal } from "./settings/AccountPage";
 import { Choice, SettingRow, Toggle } from "./settings/parts";
 

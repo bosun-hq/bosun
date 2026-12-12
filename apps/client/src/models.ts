@@ -30,13 +30,15 @@ export function installedRuntimes(machine: Machine | null | undefined): Runtime[
 
 /**
  * The machine New Thread shows runtimes for before a project is chosen: the palette's machine filter
- * (even when that machine is offline, its inventory stays), else `kept` while it still has a runtime
+ * (even when that machine is offline, its inventory stays), else this Mac when online, else `kept` while it still has a runtime
  * to start, else the first online machine that has one, else the first offline one (its projects stay
  * selectable and its task waits in the mailbox; presence may also just not be known yet). Never a
- * machine without a usable runtime.
+ * remote machine without a usable runtime.
  */
-export function previewMachine(machines: Machine[], filter: string | null, kept: string | null): Machine | null {
+export function previewMachine(machines: Machine[], filter: string | null, kept: string | null, local?: string): Machine | null {
   if (filter) return machines.find(m => m.id === filter) ?? null;
+  const thisMac = machines.find(m => m.id === local && m.online);
+  if (thisMac) return thisMac;
   const keptMachine = machines.find(m => m.id === kept);
   if (keptMachine && installedRuntimes(keptMachine).length > 0) return keptMachine;
   const usable = machines.filter(m => installedRuntimes(m).length > 0);

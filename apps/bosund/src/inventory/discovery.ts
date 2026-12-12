@@ -50,6 +50,7 @@ export interface CodexQuotaBinding {
 export type DiscoveryOptions = {
   name: string;
   inventory: DiscoveryInventory;
+  publishInitialRuntimes?: boolean;
   sshHost?: string;
   homeDirectory?: string;
   developmentPortPreviews?: true;
@@ -397,10 +398,11 @@ export class InventoryPublisher {
     this.pendingCandidates.delete(seq);
   }
 
-  refresh(): Promise<void> {
+  refresh(onAvailable?: () => void): Promise<void> {
     return this.refreshTask ??= (async () => {
       const { inventory } = this.options;
-      await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota);
+      const firstScan = !this.ready && this.options.publishInitialRuntimes;
+      await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota, firstScan ? onAvailable : undefined);
       this.nativeUsage = await this.options.nativeUsage?.(inventory.inventory()) ?? new Map();
       const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
       const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
@@ -573,7 +575,8 @@ export class InventoryPublisher {
     const machineSettings = this.options.machineSettings?.();
     const { name: label, runtimePreferences, usageSources, ...settings } = machineSettings ?? {};
     // A runtime row lists the execution profiles this writer runs now, only once profiles are enforced.
-    const runtimes = this.ready ? summarize(inventory.inventory(), inventory.rateLimits(), at,
+    const rows = inventory.inventory();
+    const runtimes = this.ready || (this.options.publishInitialRuntimes && rows.length > 0) ? summarize(rows, inventory.rateLimits(), at,
       profilesEnforced() ? this.options.runtimeProfiles : undefined) : undefined;
     for (const rt of runtimes ?? []) {
       if (machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;

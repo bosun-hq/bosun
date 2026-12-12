@@ -1274,7 +1274,7 @@ export class Bosund {
     } else {
       void refreshProjects();
     }
-    void this.inventory?.refresh().then(() => {
+    void this.inventory?.refresh(() => this.publishInventory()).then(() => {
       void this.runtimeUpdates?.refresh();
       this.publishInventory();
       this.refreshRuntimeQuota();

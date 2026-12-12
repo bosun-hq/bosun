@@ -591,7 +591,7 @@ export async function probeCodexLogin(binary: string, env: Env, timeoutMs: numbe
 }
 
 /** Locate each runtime, read its version, login and account, and run a health check. */
-export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeResult> {
+export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row: ProbedRuntime) => void): Promise<ProbeResult> {
   const inheritedEnv = options.env ?? process.env;
   const run = options.run ?? runArgv;
   const extraDirs = options.extraDirs ?? defaultExtraDirs(inheritedEnv);
@@ -601,59 +601,60 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
   const rateLimits: RateLimitObservation[] = [];
   const runtimeQuota: NativeRuntimeQuota = {};
 
-  const runtimes = await Promise.all(
-    descriptors().map(async (spec): Promise<ProbedRuntime> => {
-      const env = spec.loginShellEnv ? options.nativeEnv ?? inheritedEnv : inheritedEnv;
-      const at = now();
-      const base = { id: spec.id, name: spec.name };
-      const binary = findBinary(spec.binary.command, env, extraDirs, extraCandidates[spec.id] ?? []);
-      if (binary === null) {
-        return {
-          ...base, installed: false, path: null, version: null, login: "unknown", accounts: [],
-          health: failed(at, { class: "runtime_unavailable", retryable: false, message: "not installed" }),
-        };
-      }
-      const versionRes = await run([binary, "--version"], { env: spec.versionEnv.probe(env), timeoutMs });
-      const context: ProbeContext = { binary, env, run, timeoutMs, at, now, options, rateLimits, runtimeQuota, printed: null };
-      if (spec.version === "first_line") {
-        // The literal first line printed is the version the runtime's own grammar checks. A failed invocation does not
-        // decide either: the runtime's probe starts the process and the version it reports decides.
-        const printed = versionRes.timedOut || versionRes.exitCode !== 0 ? null : firstLine(versionRes.stdout);
-        const row = await spec.probe!({ ...context, printed });
-        return { ...base, installed: true, path: binary, accounts: [], ...row } as ProbedRuntime;
-      }
-      const version = versionRes.exitCode !== 0 ? null : (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr));
-      if (versionRes.timedOut || versionRes.exitCode !== 0) {
-        return {
-          ...base, installed: true, path: binary, version: null, login: "unknown", accounts: [],
-          health: versionRes.timedOut
-            ? failed(at, { class: "transport_error", retryable: true, message: "--version timed out" })
-            : failed(at, { class: "runtime_unavailable", retryable: false, message: `--version exited with ${versionRes.exitCode}` }),
-        };
-      }
-
-      let login: RuntimeInventory["login"];
-      let accounts: ProbedAccount[] = [];
-      let models: RuntimeModel[] | undefined;
-      let catalogProblem: ModelCatalogProblem | undefined;
-      let finalVersion = version;
-      if (spec.probe) {
-        const probed = await spec.probe({ ...context, parsedVersion: version }) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] };
-        ({ login, accounts, models, catalogProblem } = probed);
-        if (probed.version !== undefined) finalVersion = probed.version;
-      } else {
-        const info = await spec
-          .login({ env, home: userHome(env), binary, run, timeoutMs })
-          .catch(() => ({ state: "unknown" as const }));
-        login = info.state;
-      }
-
-      // Health means the installed CLI runs (`--version` answered above). Login and account reads are
-      // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
-      const health: HealthCheck = healthy(at);
-      return { ...base, installed: true, path: binary, version: finalVersion, login, accounts, health,
-        ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
-    }),
-  );
+  const probes = descriptors().map(async (spec): Promise<ProbedRuntime> => {
+    const env = spec.loginShellEnv ? options.nativeEnv ?? inheritedEnv : inheritedEnv;
+    const at = now();
+    const base = { id: spec.id, name: spec.name };
+    const binary = findBinary(spec.binary.command, env, extraDirs, extraCandidates[spec.id] ?? []);
+    if (binary === null) {
+      return {
+        ...base, installed: false, path: null, version: null, login: "unknown", accounts: [],
+        health: failed(at, { class: "runtime_unavailable", retryable: false, message: "not installed" }),
+      };
+    }
+    const versionRes = await run([binary, "--version"], { env: spec.versionEnv.probe(env), timeoutMs });
+    const context: ProbeContext = { binary, env, run, timeoutMs, at, now, options, rateLimits, runtimeQuota, printed: null };
+    if (spec.version === "first_line") {
+      // The literal first line printed is the version the runtime's own grammar checks. A failed invocation does not
+      // decide either: the runtime's probe starts the process and the version it reports decides.
+      const printed = versionRes.timedOut || versionRes.exitCode !== 0 ? null : firstLine(versionRes.stdout);
+      const row = await spec.probe!({ ...context, printed });
+      return { ...base, installed: true, path: binary, accounts: [], ...row } as ProbedRuntime;
+    }
+    const version = versionRes.exitCode !== 0 ? null : (parseVersion(versionRes.stdout) ?? parseVersion(versionRes.stderr));
+    if (versionRes.timedOut || versionRes.exitCode !== 0) {
+      return {
+        ...base, installed: true, path: binary, version: null, login: "unknown", accounts: [],
+        health: versionRes.timedOut
+          ? failed(at, { class: "transport_error", retryable: true, message: "--version timed out" })
+          : failed(at, { class: "runtime_unavailable", retryable: false, message: `--version exited with ${versionRes.exitCode}` }),
+      };
+    }
+    let login: RuntimeInventory["login"];
+    let accounts: ProbedAccount[] = [];
+    let models: RuntimeModel[] | undefined;
+    let catalogProblem: ModelCatalogProblem | undefined;
+    let finalVersion = version;
+    if (spec.probe) {
+      const probed = await spec.probe({ ...context, parsedVersion: version }) as ProbeRow & { login: RuntimeInventory["login"]; accounts: ProbedAccount[] };
+      ({ login, accounts, models, catalogProblem } = probed);
+      if (probed.version !== undefined) finalVersion = probed.version;
+    } else {
+      const info = await spec
+        .login({ env, home: userHome(env), binary, run, timeoutMs })
+        .catch(() => ({ state: "unknown" as const }));
+      login = info.state;
+    }
+    // Health means the installed CLI runs (`--version` answered above). Login and account reads are
+    // information only and never make a runtime unhealthy (T3 Code / Orca, #126).
+    const health: HealthCheck = healthy(at);
+    return { ...base, installed: true, path: binary, version: finalVersion, login, accounts, health,
+      ...(models && { models }), ...(catalogProblem && { catalogProblem }) };
+  });
+  const runtimes = await Promise.all(probes.map(async probe => {
+    const row = await probe;
+    onProbed?.(row);
+    return row;
+  }));
   return { runtimes, rateLimits, runtimeQuota };
 }
