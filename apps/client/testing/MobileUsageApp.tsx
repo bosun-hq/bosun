@@ -29,6 +29,13 @@ class Source extends FakeDataSource {
     const variant = host.params.variant ?? "board";
     const minute = 60_000;
     switch (variant) {
+      case "native": return [{ ...online[0]!, machineSettings: {
+        daemonVersion: "test", registeredProjects: 0, labelRevision: 0, runtimePreferences: { revision: 1, disabled: ["opencode"] },
+      }, runtimes: [
+        { ...codex([]), id: "agy", nativeUsage: [{ label: "Gemini Models · 5h 剩余", unit: "%", value: 26, at: now, resetAt: now + 90 * minute }],
+          contextUsage: { used: 12300, size: 200000, at: now } },
+        { ...codex([]), id: "opencode", nativeUsage: [{ label: "不可见", unit: "tokens", value: 900, at: now }] },
+      ] }];
       case "none": return [];
       case "active": return online.slice(0, 2).map((m, i) => ({ ...m, runtimes: [
         claude([{ window: "five_hour", remaining: i === 0 ? (this.bumped ? 0.8 : 0.12) : 0.64, resetAt: now + (i === 0 ? 95 : 200) * minute, observedAt: now, limited: false }]),
