@@ -1961,7 +1961,8 @@ class CodexAdapter implements RuntimeAdapter {
         : this.native(turn, nativeItem, requestId);
       const userAgent = this.server.rpc.handshake?.userAgent;
       const approval: PendingApproval = { method, params, native,
-        canDeclineCommand: typeof userAgent === "string" && userAgent.startsWith("Bosun/0.172.0 "),
+        canDeclineCommand: typeof userAgent === "string" &&
+          (userAgent.startsWith("Bosun/0.172.0 ") || userAgent.startsWith("Bosun/0.174.0 ")),
         childThread: this.options.childThread === true, ...(child && { child, onceOnly: true }) };
       if (this.approvals.has(requestId)) {
         // A replacement must never inherit the decision capability of the original payload.

@@ -762,9 +762,17 @@ test("persists recorded Codex reasoning when the completion is empty or absent",
   }
 });
 
-test.each([["cancel", "cancel"], ["decline", "decline"], ["verified", "decline"]] as const)(
-  "keeps per-action decline distinct from stopping a Codex child turn (%s)", async (scenario, decision) => {
-    const h = harness("outside-command-" + scenario);
+test.each([
+  ["cancel", "0.171.0", "cancel"],
+  ["decline", "0.171.0", "decline"],
+  ["verified", "0.172.0", "decline"],
+  ["verified", "0.174.0", "decline"],
+  ["cancel", "0.173.0", "cancel"],
+  ["cancel", "0.174.0-beta", "cancel"],
+  ["cancel", "0.174.01", "cancel"],
+] as const)(
+  "keeps per-action decline distinct from stopping a Codex child turn (%s, %s)", async (scenario, version, decision) => {
+    const h = harness(`outside-command-${scenario}-${version}`);
     const adapter = await openCodexAdapter({ ...h, childThread: true, approvalPolicy: "untrusted" });
     try {
       const { run, done } = await start(adapter);

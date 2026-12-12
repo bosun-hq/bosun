@@ -109,9 +109,9 @@ if (import.meta.main) {
   const targetDiscoveryItem = { type: "mcpToolCall", id: "target-list", server: "bosun", tool: "list_targets",
     environmentId: null, pluginId: null, arguments: {}, status: "inProgress" };
   const spawnScenario = scenario?.startsWith("spawn-consent");
-  const outsideScenario = scenario?.startsWith("outside-command-");
-  const outsideDecision = outsideScenario ? scenario === "outside-command-cancel" ? "cancel" : "decline" : undefined;
-  const verifiedOutsideDecline = scenario === "outside-command-verified";
+  const outsideScenario = /^outside-command-(cancel|decline|verified)-(.+)$/.exec(scenario ?? "");
+  const outsideDecision = outsideScenario ? outsideScenario[1] === "cancel" ? "cancel" : "decline" : undefined;
+  const verifiedOutsideDecline = outsideScenario?.[1] === "verified";
   const taskAction = scenario?.match(/^spawn-consent-action-(spawn_tasks|send_to_task|task_status|cancel_task|send_to_peer|read_peer_inbox)(-mismatch)?$/);
   const consentTool = taskAction?.[1] ?? "spawn_task";
   const spawnArgs = spawnScenario && process.argv[3] ? JSON.parse(process.argv[3])
@@ -272,7 +272,7 @@ if (import.meta.main) {
           send({ method: "configWarning", params: startupWarning });
           send({ method: "configWarning", params: { summary: sharedWarningText, details: null } });
         }
-        reply(frame.id, outsideScenario ? { userAgent: verifiedOutsideDecline ? "Bosun/0.172.0 (fixture)" : "Bosun/0.171.0 (fixture)" } : {});
+        reply(frame.id, outsideScenario ? { userAgent: `Bosun/${outsideScenario[2]} (fixture)` } : {});
         return;
       case "initialized":
         return;
