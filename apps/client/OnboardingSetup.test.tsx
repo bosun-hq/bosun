@@ -154,6 +154,20 @@ test("only a confirmed empty inventory can permanently skip setup without saving
   }
 });
 
+test("a first launch without a running helper can enter the workspace and sign in from the sidebar", async () => {
+  const app = await start("failed", 1200);
+  await app.waitFor("id:onboarding-skip-local");
+  expect(app.shows("id:onboarding-setup")).toBe(true);
+  await app.press("id:onboarding-skip-local");
+  await app.waitFor("id:sidebar-sign-in");
+  await app.press("id:sidebar-sign-in");
+  await app.waitFor("id:enrollment-email");
+  expect(app.shows("id:sign-in-dialog")).toBe(true);
+  expect(app.shows("id:enrollment-gate")).toBe(true);
+  expect(app.shows("id:onboarding-setup")).toBe(false);
+  expect(app.storage()[key]).toBe("pending");
+});
+
 test("a failed rescan of an empty inventory cannot permanently finish setup", async () => {
   const app = await start("empty-rescan-failed");
   await app.waitFor("id:onboarding-empty");
