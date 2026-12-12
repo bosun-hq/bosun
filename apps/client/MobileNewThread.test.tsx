@@ -366,7 +366,7 @@ test("dark mode renders the page and both sheets", async () => {
 test("no available runtime links to the correct machine and cannot send a fallback selection", async () => {
   const app = await start({ noRuntime: "1" });
   await type(app, "保留这份草稿");
-  expect(app.shows("id:runtime-chip >> text:去机器页启用或登录")).toBe(true);
+  expect(app.shows("id:runtime-chip >> text:暂无可用运行时 · 查看机器")).toBe(true);
   expect(app.enabled("id:send")).toBe(false);
   await app.press("id:runtime-chip");
   await app.waitFor("id:machine-screen");

@@ -199,6 +199,8 @@ test("first launch starts with runtimes, offers optional sign-in once and retain
     platform: "macos", width: 1440, height: 900, host: { params: { firstLaunch: "1" } },
   });
   await app.waitFor("id:onboarding-setup");
+  await app.waitFor("id:onboarding-empty");
+  expect(app.enabled("id:onboarding-continue")).toBe(true);
   expect(app.shows("id:sign-in-dialog")).toBe(false);
   await app.press("id:onboarding-continue");
   await app.waitFor("id:onboarding-sync");

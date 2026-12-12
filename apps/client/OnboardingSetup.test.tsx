@@ -80,6 +80,22 @@ test("onboarding can be interrupted before Continue, and returning, upgraded or 
   }
 });
 
+test("neither Continue nor step 2 can complete onboarding while the local inventory is scanning", async () => {
+  const app = await start("scanning");
+  await app.waitFor("id:onboarding-scanning");
+  for (const id of ["onboarding-continue", "onboarding-step:2"]) {
+    await expect(app.press(`id:${id}`)).rejects.toThrow(/disabled/);
+    await app.wait(100);
+    expect(app.shows("id:onboarding-scanning")).toBe(true);
+    expect(app.shows("id:enrollment-github")).toBe(false);
+    expect(app.storage()[key]).toBe("pending");
+    expect(actions(app)).toBeUndefined();
+  }
+  await app.press("id:onboarding-refresh");
+  await sync(app);
+  expect(app.storage()[key]).toBe("done");
+});
+
 test("onboarding shows a delayed scan hint without blocking the local workspace", async () => {
   const app = await start("scanning");
   await app.waitFor("id:onboarding-scanning");

@@ -269,11 +269,11 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     class="max-h-[120px] min-w-0 flex-1 text-[17px] text-body placeholder:text-helper" />
                   <If when={session.placed()}>
                     <View ref={touch("runtime-chip")} role="button" testID="runtime-chip"
-                      accessibilityLabel={session.selection() ? `运行时：${runtimeShort(session.selection()!.runtime)}` : session.modelPicker().loading ? "正在读取模型…" : "去机器页启用或登录"}
+                      accessibilityLabel={session.selection() ? `运行时：${runtimeShort(session.selection()!.runtime)}` : session.modelPicker().loading ? "正在读取模型…" : "暂无可用运行时 · 查看机器"}
                       onPress={openModel} class="shrink-0 justify-center" style={{ minHeight: TOUCH, minWidth: TOUCH }}>
                       <View class="h-9 flex-row items-center gap-1.5 rounded-full bg-fill-weak px-2.5 active:bg-fill">
                         <If when={session.selection()} else={
-                          <Text class="text-[13px] text-subtitle">{session.modelPicker().loading ? "正在读取模型…" : "去机器页启用或登录"}</Text>
+                          <Text class="text-[13px] text-subtitle">{session.modelPicker().loading ? "正在读取模型…" : "暂无可用运行时 · 查看机器"}</Text>
                         }>{choice => <>
                           <Dot color={seriesColor(choice().runtime)} size={8} />
                           <Text class="text-[15px] text-title">{runtimeShort(choice().runtime)}</Text>

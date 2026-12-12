@@ -80,7 +80,7 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
   // this batch's acknowledgements for retries, never mutate the store's inventory.
   let accepted: { machine: string; revision: number; disabled: Set<string> } | undefined;
   async function save() {
-    if (saving() || refreshing()) return;
+    if (scanning() || saving() || refreshing()) return;
     const target = machine();
     const desired = rows().map(rt => ({ id: rt.id, on: enabled(rt) }));
     if (!target || !desired.length || localError()) return next();
@@ -263,7 +263,8 @@ function InstallHelp() {
       <View role="button" testID="onboarding-supported" accessibilityLabel="查看全部支持的运行时"
         accessibilityState={{ expanded: open() }} onPress={() => open.set(!open())}
         focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
-        class="h-6 justify-center rounded-lg hover:bg-fill-weak active:bg-fill">
+        class="h-6 flex-row items-center gap-1 rounded-lg hover:bg-fill-weak active:bg-fill">
+        <Icon name={open() ? "chevronDown" : "chevronRight"} size={14} color={ink.description} decorative />
         <Text class="text-xs font-medium tabular-nums text-description">{open() ? "收起安装说明" : `查看全部支持的 ${RUNTIMES.length} 个运行时`}</Text>
       </View>
     </View>

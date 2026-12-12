@@ -280,10 +280,10 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   );
 
   const MachineLink = () => (
-    <View ref={touch("model")} testID="model" role="button" accessibilityLabel="去机器页启用或登录" onPress={openModel}
+    <View ref={touch("model")} testID="model" role="button" accessibilityLabel="暂无可用运行时 · 查看机器" onPress={openModel}
       class="shrink-0 justify-center" style={{ minHeight: TOUCH }}>
       <View class="h-9 justify-center rounded-full bg-fill-weak px-2.5 active:bg-fill">
-        <Text class="text-[13px] text-subtitle">去机器页启用或登录</Text>
+        <Text class="text-[13px] text-subtitle">暂无可用运行时 · 查看机器</Text>
       </View>
     </View>
   );

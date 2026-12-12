@@ -104,7 +104,10 @@ function makeLocalDataSource(online = true, withLocalThread = false): DataSource
     const list = await origMachines();
     if (!online) return [];
     const first = list[0];
-    return first ? [{ ...first, id: THIS_MAC_ID, name: "这台 Mac", online: true }] : [];
+    // The first-launch scenario has finished its scan with no installed CLIs.
+    // An absent inventory means the scan is still pending.
+    return first ? [{ ...first, id: THIS_MAC_ID, name: "这台 Mac", online: true,
+      ...(host.params.firstLaunch === "1" && { installedRuntimes: [] }) }] : [];
   };
   return source;
 }

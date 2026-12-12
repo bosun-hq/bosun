@@ -241,7 +241,7 @@ test("a failed probe hides the runtime entirely, including the signed selection'
 
 test("without any available runtime the composer leads to the thread's machine", async () => {
   const app = await start({ only: "codex", down: "codex" });
-  expect(app.shows("id:model >> text:去机器页启用或登录")).toBe(true);
+  expect(app.shows("id:model >> text:暂无可用运行时 · 查看机器")).toBe(true);
   await app.press("id:model");
   await app.waitFor("id:machine-screen");
   expect(app.texts()).toContain("dev-vm");
@@ -328,7 +328,7 @@ test("a machine that is offline says why the model cannot change, and there is n
   expect(app.texts()).toContain("MacBook Pro 离线，上线后才能换模型。消息会在它上线后送达。");
   // No verified inventory: the old model name is private, but navigation to the machine still works.
   expect(app.shows("label:模型：GPT-5")).toBe(false);
-  expect(app.shows("label:去机器页启用或登录")).toBe(true);
+  expect(app.shows("label:暂无可用运行时 · 查看机器")).toBe(true);
   await app.type("id:composer", "x");
   expect(app.shows("id:mode")).toBe(false);
   expect(app.shows("id:model-blocked")).toBe(true);

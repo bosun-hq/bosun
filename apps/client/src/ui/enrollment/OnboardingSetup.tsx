@@ -129,6 +129,7 @@ export function OnboardingSetup(props: {
     if (sync()) guard.request("button");
     else if (!model.saving()) { flow.completeSetup(); flow.dismiss(); }
   };
+  const cannotContinue = () => model.scanning() || model.saving() || model.refreshing();
   const allowSkip = () => model.scanning() || !model.rows().length || !!model.localError() || !!model.failed();
   return <View testID="onboarding-setup" class="min-h-0 flex-1 bg-background" classList={{ "flex-row": wide() }}>
     <If when={wide()}>
@@ -143,7 +144,7 @@ export function OnboardingSetup(props: {
           <ProgressStep index={1} title="启用本机 Agent 运行时" description={`仅列出${localContext()}检测到的 CLI`}
             current={!sync()} done={sync()} disabled={!initial() || busy() || guard.confirming()} go={back} />
           <ProgressStep index={2} title="跨设备同步与登录（可选）" description="手机远程审批与多机端到端同步"
-            current={sync()} disabled={model.saving() || model.refreshing()} go={model.save} />
+            current={sync()} disabled={cannotContinue()} go={model.save} />
         </View>
         <View class="grow" />
         <MachineSummary model={model} service={service} />
@@ -203,7 +204,7 @@ export function OnboardingSetup(props: {
                     disabled={model.refreshing() || model.saving()} onPress={model.refresh} />
                 </If>
                 <Action id="onboarding-continue" label={model.saving() ? "保存中…" : "继续"} primary busy={model.saving()}
-                  disabled={model.refreshing()} onPress={model.save} />
+                  disabled={cannotContinue()} onPress={model.save} />
               </>}>
                 <Action id="onboarding-back" label="返回上一步" back disabled={busy()} onPress={back} />
                 <Action id="onboarding-skip" label="稍后登录，直接进入工作台" outlined disabled={busy()} onPress={skip} />
