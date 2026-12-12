@@ -66,7 +66,7 @@ function Body(props: { picker: Picker; machines: { id: string; name: string; onl
           <Input ref={touch("project-query")} testID="project-query" accessibilityLabel="搜索项目" placeholder="项目、机器或路径" autoCorrect={false}
             class="h-11 min-w-0 flex-1 text-[17px] text-body" value={p.query()} onChange={({ value }) => p.setQuery(value)} />
         </View>
-        <Scroll horizontal scrollbar={false} class="shrink-0" contentClass="flex-row gap-2 px-5">
+        <Scroll horizontal keyboardShouldPersistTaps="handled" scrollbar={false} class="shrink-0" contentClass="flex-row gap-2 px-5">
           <Each of={machineChips(props.machines)} key={(chip) => chip.id ?? "all"}>
             {(chip) => {
               const on = () => p.machineFilter() === chip().id;
@@ -85,7 +85,7 @@ function Body(props: { picker: Picker; machines: { id: string; name: string; onl
           </Each>
         </Scroll>
       </View>
-      <Scroll testID="project-list" class="min-h-0 flex-1" contentClass="px-5" contentStyle={{ paddingBottom: bottom() }}>
+      <Scroll testID="project-list" keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="px-5" contentStyle={{ paddingBottom: bottom() }}>
         <Each of={p.rows()} key={(row) => row.key}>
           {(row) => <Row picker={p} row={row()} onChosen={props.onChosen} />}
         </Each>
