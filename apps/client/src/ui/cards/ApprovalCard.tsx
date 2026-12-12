@@ -42,6 +42,7 @@ import {
 } from "./approvalView";
 import { approvalQueue, noteArrival, showApproval } from "./approvalQueue";
 import { DecisionFold } from "./CardMotion";
+import { MeasuredCommand } from "./MeasuredCommand";
 import { ApprovalCommand } from "./ApprovalCommand";
 import { createCommandLock } from "./commandLock";
 import { ApprovalReceipt } from "./ApprovalReceipt";
@@ -59,8 +60,6 @@ import { imeComposing } from "../ime";
 export { offeredScopes };
 
 const builtin = (item: ApprovalItem) => item.tool?.server === BUILTIN_SERVER;
-/** The command's preview shows this many lines; 展开 appears only when the text really has more. */
-const COMMAND_LINES = 3;
 
 export { approvalSubject };
 
@@ -237,18 +236,7 @@ export function CompactApproval(props: {
               <If when={!cmd.showFoldedPreview()} else={
                 <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{cmd.previewText()}</Text>
               }>
-                <Each of={[cmd.stateKey()]} key={(k) => k}>
-                  {(k) => (
-                    <ApprovalCommand
-                      text={command()}
-                      testID={`full-command:${id()}`}
-                      clampLines={unfolded() ? undefined : COMMAND_LINES}
-                      onClamp={unfolded() ? undefined : cmd.setWrapped}
-                      onRendered={cmd.onRenderedFor(k())}
-                      viewportRef={() => compactCmdBoxRef}
-                    />
-                  )}
-                </Each>
+                <MeasuredCommand id={id} command={command} unfolded={unfolded} cmd={cmd} viewportRef={() => compactCmdBoxRef} />
               </If>
             </View>
             <If when={cmd.cue()}><Text testID={`command-hidden:${id()}`} class="text-xs text-description">{cmd.cue()}</Text></If>
@@ -385,18 +373,7 @@ function ApprovalCommandBody(props: {
           <If when={!props.cmd.showFoldedPreview()} else={
             <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{props.cmd.previewText()}</Text>
           }>
-            <Each of={[props.cmd.stateKey()]} key={(k) => k}>
-              {(k) => (
-                <ApprovalCommand
-                  text={props.command()}
-                  testID={`full-command:${props.id()}`}
-                  clampLines={props.unfolded() ? undefined : COMMAND_LINES}
-                  onClamp={props.unfolded() ? undefined : props.cmd.setWrapped}
-                  onRendered={props.cmd.onRenderedFor(k())}
-                  viewportRef={() => boxRef}
-                />
-              )}
-            </Each>
+            <MeasuredCommand id={props.id} command={props.command} unfolded={props.unfolded} cmd={props.cmd} viewportRef={() => boxRef} />
           </If>
         </View>
         <If when={props.cmd.cue()}><Text testID={`command-hidden:${props.id()}`} class="text-xs text-description">{props.cmd.cue()}</Text></If>

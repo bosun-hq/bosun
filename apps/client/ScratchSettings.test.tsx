@@ -42,6 +42,7 @@ test("removal is in the row menu, asks first and signs nothing until confirmed",
   expect(dialog).toContain("线程和聊天记录会保留，但不能再向它派新任务");
   expect(count(log(app), "remove:")).toBe(0);
   await app.press("id:scratch-remove-cancel");
+  await app.waitFor("id:scratch-remove-dialog", { state: "gone", timeout: 250 });
   expect(app.shows("id:scratch-remove-dialog")).toBe(false);
   expect(count(log(app), "remove:")).toBe(0);
   expect(app.shows("id:scratch-row:t-pay")).toBe(true);

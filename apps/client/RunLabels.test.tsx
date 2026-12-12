@@ -15,7 +15,9 @@ const runtimes = (app: App) => labels(app).map(([id, runtime]) => [id, runtime])
 const ONE = [["sa0", "Claude Code"], ["a0", "Claude Code"]];
 
 const startDesktop = async (params: Record<string, string> = {}): Promise<App> => {
-  const app = await open("./testing/RunLabelsApp.tsx", { ...desktop, host: { params } });
+  // Advance the fixture stream only on test clock steps. Both the in-flight
+  // and completed assertions must observe their respective turn, even on a busy host.
+  const app = await open("./testing/RunLabelsApp.tsx", { ...desktop, host: { params }, clock: {} });
   await app.waitFor("id:thread:t-sign");
   await app.press("id:thread:t-sign");
   await app.waitFor("id:composer");
