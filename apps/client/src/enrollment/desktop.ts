@@ -788,10 +788,8 @@ export function desktopEnrollment(input: {
         if (owner !== null && owner !== account) throw new EnrollmentFailure("different_account");
         if (resetNative) await stage("identity.credentials", () => checkStoredDeviceKeys(secureStore));
         if (binding.email && !signingIn) signingIn = { email: binding.email };
-        // Priority 1: Cloud-managed encrypted recovery key sync (0 prompts, works across all platforms).
-        // Priority 2: L1 OS synced storage (iCloud Keychain), which also backfills cloud-managed sync.
-        const managedCode = binding.hasManagedKey ? await binding.getManagedKey(signal).catch(() => null) : null;
-        const syncedCode = managedCode ?? (recoverySync ? await recoverySync.read(account) : null);
+        // The OS-synced recovery slot (iCloud Keychain) joins this device with no prompt; the relay never holds the code.
+        const syncedCode = recoverySync ? await recoverySync.read(account) : null;
         if (syncedCode) {
           const device = await withLocalRecovery(() => stagedJoiner(secureStore, relay.socketUrl, account));
           let installedJoined = false;
@@ -802,11 +800,6 @@ export function desktopEnrollment(input: {
               const identity = await ClientIdentity.installJoined(stores, device, recovered.list, relay.socketUrl, recovered.materials);
               installedJoined = true;
               await secureStore.delete(joinedSlot(account));
-              if (!managedCode) {
-                await binding.putManagedKey(syncedCode, signal).catch(() => {});
-              } else if (recoverySync && await localStore.getSetting(null, localOnlyRecoveryKey(account)).catch(() => null) !== true) {
-                await recoverySync.save(account, syncedCode).catch(() => {});
-              }
               const verified = await open(identity, false, signal, current, true);
               void binding.signOut(AbortSignal.timeout(3_000));
               return verified;
@@ -815,8 +808,8 @@ export function desktopEnrollment(input: {
             if (signal.aborted || installedJoined) throw error;
             const code = enrollmentError(error);
             if (code === "invalid_recovery" || (error instanceof ProtocolError && (error.code === "wrong_account" || error.code === "stale_recovery_generation"))) {
-              // Stale or rotated entry: clear local mirror and seamlessly fall through.
-              if (!managedCode) await recoverySync?.clear(account);
+              // Stale or rotated L1 entry: clear it and seamlessly fall through to L2 approval / L3 recovery.
+              await recoverySync?.clear(account);
             } else {
               throw error;
             }
@@ -842,12 +835,7 @@ export function desktopEnrollment(input: {
               const verified = await provisioning.completeDirectly(
                 { userId: binding.userId, accountId: null, bind: binding.resetBind! },
                 abort,
-                {
-                  allowReplace: true,
-                  onBound: async (_acc, rawCode, boundSignal) => {
-                    await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
-                  },
-                },
+                { allowReplace: true },
               );
               void binding.signOut(AbortSignal.timeout(3_000));
               return verified;
@@ -859,11 +847,6 @@ export function desktopEnrollment(input: {
           const verified = await provisioning.completeDirectly(
             { userId: binding.userId, accountId: null, bind: resetBind },
             abort,
-            {
-              onBound: async (_acc, rawCode, boundSignal) => {
-                await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
-              },
-            },
           );
           void binding.signOut(AbortSignal.timeout(3_000));
           return verified;
@@ -877,11 +860,7 @@ export function desktopEnrollment(input: {
         ...(initialOwner === null && {
           completeAutomatically: (abort: AbortSignal) => withLocalRecovery(async () => {
             if (await localAccount(localStore) !== null) throw new EnrollmentFailure("different_account");
-            const verified = await provisioning.completeDirectly(binding, abort, {
-              onBound: async (_acc, rawCode, boundSignal) => {
-                await binding.putManagedKey(rawCode, boundSignal).catch(() => {});
-              },
-            });
+            const verified = await provisioning.completeDirectly(binding, abort);
             void binding.signOut(AbortSignal.timeout(3_000));
             return verified;
           }),
@@ -937,7 +916,7 @@ export function desktopEnrollment(input: {
             throw error;
           }
           try {
-            return await stage("relay.exchangeOAuth", () => relay.exchangeOAuth(result.code, result.state, deepLinkSignal));
+            return await stage("relay.exchangeOAuth", () => relay.exchangeOAuth(result.code, result.state, pollSecret, deepLinkSignal));
           } catch (error) {
             // If poll won the race and consumed the single-use code first, let viaPoll win Promise.any.
             if (enrollmentError(error) !== "invalid_code") pollAbort.abort(error);

@@ -46,8 +46,8 @@ function fakeSource(): DataSource {
   } as unknown as DataSource;
 }
 
-describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified reset", () => {
-  test("first device auto-enrolls with managed key, second device auto-syncs with zero recovery codes, and Google/GitHub native OAuth merges same email", async () => {
+describe("Native OAuth (GitHub/Google), same-email linking and email-verified reset, with no server-held keys", () => {
+  test("a first device enrolls without a recovery code; later sign-ins reach the same account but must be approved, recovered or reset", async () => {
     const sent = new Map<string, string>();
     const relay = startRelay({
       dbPath: ":memory:",
@@ -56,7 +56,6 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       accountAuth: {
         origin: "http://127.0.0.1:0",
         secret: "managed-sync-test-secret-with-32-chars-minimum",
-        keyEncryptionKey: "dedicated-kek-secret-for-managed-sync-tests-32b",
         registration: "open",
         rateLimit: false,
         sendEmail: async ({ email, otp }) => { sent.set(email.toLowerCase(), otp); },
@@ -74,7 +73,6 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       accountAuth: {
         origin: "http://127.0.0.1:39184",
         secret: "managed-sync-test-secret-with-32-chars-minimum",
-        keyEncryptionKey: "dedicated-kek-secret-for-managed-sync-tests-32b",
         registration: "open",
         rateLimit: false,
         sendEmail: async ({ email, otp }) => { sent.set(email.toLowerCase(), otp); },
@@ -91,11 +89,11 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       await actualServer.ready;
       const clientRelay = provisioningRelay(wsUrl);
 
-      // 1. Provider discovery exposes GitHub, Google, Email, ManagedSync
+      // 1. Provider discovery exposes GitHub, Google, Email and passkeys.
       const providers = await clientRelay.providers(AbortSignal.timeout(5_000));
-      expect(providers).toEqual({ email: true, github: true, google: true, passkey: true, managedSync: true });
+      expect(providers).toEqual({ email: true, github: true, google: true, passkey: true });
 
-      // 2. Device A signs up via email OTP — completes automatically with ZERO recovery code prompt, uploading managed key.
+      // 2. Device A signs up via email OTP and completes automatically, with no recovery code prompt.
       const storesA = memoryStores();
       const adapterA = desktopEnrollment({
         relay: clientRelay,
@@ -113,7 +111,8 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       const accountId = verifiedA.accountLabel;
       verifiedA.close(); // Device A goes completely offline!
 
-      // 3. Device B (brand new machine, NO iCloud sync, Device A offline!) signs in via email OTP -> auto-syncs directly into VerifiedEnrollment!
+      // 3. Device B (no iCloud sync, Device A offline) signs in by email: the relay holds no key, so it must be approved,
+      //    recovered or reset; it is never handed the account.
       const storesB = memoryStores();
       const adapterB = desktopEnrollment({
         relay: clientRelay,
@@ -123,12 +122,10 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       await adapterB.sendSignInCode!(email, AbortSignal.timeout(5_000));
       const otp2 = sent.get(email)!;
       const joinedB = await adapterB.signIn(AbortSignal.timeout(5_000), { email, otp: otp2 });
-      expect(joinedB.kind).toBe("verified");
-      if (joinedB.kind !== "verified") throw new Error("expected instant managed cloud sync");
-      expect(joinedB.accountLabel).toBe(accountId);
-      joinedB.close();
+      expect(joinedB.kind).toBe("existing");
+      expect(await realFetch(`${origin}/v0/accounts/managed-key`).then(r => r.status)).not.toBe(200);
 
-      // 4. Device C signs in via Google Native OAuth bridge -> auto-merges same verified email -> auto-syncs into the exact same Bosun account!
+      // 4. Device C signs in through the native Google OAuth bridge: the verified email links to the same account, which it must still join.
       const mockFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = input instanceof Request ? input.url : String(input);
         if (url === "https://oauth2.googleapis.com/token") {
@@ -185,20 +182,23 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
             const state = deepLink.searchParams.get("state")!;
             expect(code).toBeTruthy();
             expect(state).toBe(expectedState);
+            // The deep link alone cannot be redeemed: the exchange needs the poll secret only the starting client holds.
+            const stolen = await realFetch(`${origin}/v0/auth/oauth/exchange`, {
+              method: "POST", headers: { "Content-Type": "application/json", Origin: origin },
+              body: JSON.stringify({ code, state, pollSecret: Buffer.from(new Uint8Array(32).fill(7)).toString("base64url") }), signal,
+            });
+            expect(stolen.status).toBe(400);
             return { code, state };
           },
         });
 
         const oauthResult = await adapterC.signInWithOAuth!("google", AbortSignal.timeout(5_000));
-        expect(oauthResult.kind).toBe("verified");
-        if (oauthResult.kind !== "verified") throw new Error("expected instant managed sync via Google OAuth");
-        expect(oauthResult.accountLabel).toBe(accountId);
-        oauthResult.close();
+        expect(oauthResult.kind).toBe("existing");
       } finally {
         fetchSpy.mockRestore();
       }
 
-      // 4b. Device C2 signs in via GitHub OAuth when bosun:// deep link is completely unavailable (poll fallback, zero local TCP port!)
+      // 4b. Device C2 signs in with GitHub when the bosun:// deep link never fires: the poll fallback completes the sign-in.
       const mockGithubFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = input instanceof Request ? input.url : String(input);
         if (url === "https://github.com/login/oauth/access_token") {
@@ -249,17 +249,13 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
         });
 
         const ghResult = await adapterC2.signInWithOAuth!("github", AbortSignal.timeout(5_000));
-        expect(ghResult.kind).toBe("verified");
-        if (ghResult.kind !== "verified") throw new Error("expected instant managed sync via GitHub OAuth poll fallback");
-        expect(ghResult.accountLabel).toBe(accountId);
+        expect(ghResult.kind).toBe("existing");
         expect(focused).toBe(true);
-        ghResult.close();
       } finally {
         ghSpy.mockRestore();
       }
 
-      // 5. Simulate legacy account without managed key (delete managed vault row) -> email reset recreates synced account seamlessly
-      actualServer.store.db.query("DELETE FROM account_key_vaults WHERE account = ? AND slot = 'managed'").run(accountId);
+      // 5. With every device gone, email reset recreates the account on this device; the old history is discarded, never read.
       const storesD = memoryStores();
       const adapterD = desktopEnrollment({
         relay: clientRelay,
@@ -277,7 +273,7 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       const newAccountId = resetVerified.accountLabel;
       resetVerified.close();
 
-      // 6. Device E logs into the reset account -> auto-syncs into the newAccountId with 0 prompts!
+      // 6. Device E signs in to the reset account: it reaches the new account and, again, must be approved or recovered.
       const storesE = memoryStores();
       const adapterE = desktopEnrollment({
         relay: clientRelay,
@@ -287,10 +283,8 @@ describe("Managed cloud sync, native OAuth (GitHub/Google), and email-verified r
       await adapterE.sendSignInCode!(email, AbortSignal.timeout(5_000));
       const otp4 = sent.get(email)!;
       const verifiedE = await adapterE.signIn(AbortSignal.timeout(5_000), { email, otp: otp4 });
-      expect(verifiedE.kind).toBe("verified");
-      if (verifiedE.kind !== "verified") throw new Error("expected auto-sync after reset");
-      expect(verifiedE.accountLabel).toBe(newAccountId);
-      verifiedE.close();
+      expect(verifiedE.kind).toBe("existing");
+      expect(newAccountId).toBeTruthy();
     } finally {
       await actualServer.stop();
     }

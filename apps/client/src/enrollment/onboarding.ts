@@ -69,7 +69,6 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     github: false,
     google: false,
     passkey: !!adapter.signInWithPasskey,
-    managedSync: true,
   });
   let providersLoaded = false;
   let providersAbort: AbortController | undefined;

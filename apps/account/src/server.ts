@@ -2048,7 +2048,7 @@ export function serveRelay(
       }
       if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
           url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
-          url.pathname === "/v0/accounts/managed-key" || url.pathname === "/v0/accounts/reset" ||
+          url.pathname === "/v0/accounts/reset" ||
           url.pathname.startsWith("/v0/auth/") ||
           url.pathname === "/m/pair" ||
           url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||

@@ -45,8 +45,8 @@ const DIALOG_HEIGHTS: Record<string, number> = {
   compare: 340,
 };
 
-/** Full-bleed dual-layer Clerk screens manage their own padding & inline error alerts. */
-const CLERK_CARD_SCREENS = new Set(["email", "otp", "oauth", "legacy_reset", "legacy_reset_otp"]);
+/** Full-bleed dual-layer auth card screens manage their own padding & inline error alerts. */
+const AUTH_CARD_SCREENS = new Set(["email", "otp", "oauth", "legacy_reset", "legacy_reset_otp"]);
 
 function SignInDialog(props: {
   flow: Onboarding;
@@ -65,7 +65,7 @@ function SignInDialog(props: {
   const legacyResetOtp = () => { const s = screen(); return s.kind === "legacy_reset_otp" ? s : null; };
   const choose = () => { const s = screen(); return s.kind === "choose" ? s : null; };
   const compare = () => { const s = screen(); return s.kind === "compare" ? s : null; };
-  const isClerkCard = () => CLERK_CARD_SCREENS.has(screen().kind);
+  const isAuthCard = () => AUTH_CARD_SCREENS.has(screen().kind);
   const dialogW = () => Math.min(400, windowSize().width - 32);
   const maxH = () => Math.max(260, windowSize().height - 64);
   const estH = () => Math.min(DIALOG_HEIGHTS[screen().kind] ?? 360, maxH());
@@ -82,7 +82,7 @@ function SignInDialog(props: {
       }}
       class="overflow-hidden rounded-2xl border border-hairline bg-surface">
       <If when={guard.confirming()} else={<>
-        <Scroll class="min-h-0 shrink" contentClass={isClerkCard() ? "" : "gap-4 p-6"}>
+        <Scroll class="min-h-0 shrink" contentClass={isAuthCard() ? "" : "gap-4 p-6"}>
           <If when={screen().kind === "welcome"}>
             <View class="items-center pt-2">
               <LogoTile size={40} />
@@ -167,10 +167,10 @@ function SignInDialog(props: {
               </Actions>
             </If>
           </>}</If>
-          <If when={!isClerkCard() && flow.task.error()}>
+          <If when={!isAuthCard() && flow.task.error()}>
             <ErrorText code={flow.task.error()!} afterMs={flow.task.retryAfter()} host={flow.task.host()} />
           </If>
-          <If when={!isClerkCard() && flow.task.error() === "local_unreadable"}>
+          <If when={!isAuthCard() && flow.task.error() === "local_unreadable"}>
             <Button testID="enrollment-discard-local" label="清除并继续" onPress={flow.discardLocal} />
           </If>
         </Scroll>

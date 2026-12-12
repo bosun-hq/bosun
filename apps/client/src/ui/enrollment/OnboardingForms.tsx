@@ -18,7 +18,7 @@ function Body(props: { children: JSX.Element; top: number }) {
   return <Text class="text-sm leading-[22px] text-subtitle" style={below(props.top)}>{props.children}</Text>;
 }
 
-/** Full-width Clerk-style primary button with crisp embedded spinner while busy. */
+/** Full-width primary button with crisp embedded spinner while busy. */
 export function AuthPrimaryButton(props: {
   testID: string;
   label: string;
@@ -51,7 +51,7 @@ export function AuthPrimaryButton(props: {
   );
 }
 
-/** Clerk-style recessed bottom footer band inside the dual-layer auth card. */
+/** recessed bottom footer band inside the dual-layer auth card. */
 export function AuthCardFooter(props: { children: JSX.Element }) {
   return (
     <View class="border-t border-hairline bg-fill-weak px-7 py-3.5">
@@ -120,14 +120,14 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
   return (
     <View>
       <View class="px-7 pb-6 pt-7">
-        {/* Clerk-style centered brand header */}
+        {/* centered brand header */}
         <View class="items-center">
           <LogoTile size={40} />
           <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
           <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
         </View>
 
-        {/* Top Social OAuth Row (Clerk signature layout) */}
+        {/* Top Social OAuth Row (signature layout) */}
         <If when={hasOtherMethods()}>
           <View class="mt-6 gap-2.5">
             <If when={hasSocial()}>
@@ -216,7 +216,7 @@ export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMet
         </View>
       </View>
 
-      {/* Recessed Clerk-style footer */}
+      {/* Recessed footer */}
       <AuthCardFooter>
         <View class="flex-row items-center justify-between gap-2">
           <Text class="text-xs text-description">新邮箱将自动创建账号</Text>
@@ -268,7 +268,7 @@ export function VerificationCode(props: { form: Onboarding; email: string; resen
   return (
     <View>
       <View class="px-7 pb-6 pt-7">
-        {/* Centered Header + Clerk-style Editable Email Pill */}
+        {/* Centered Header + Editable Email Pill */}
         <View class="items-center">
           <LogoTile size={40} />
           <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">验证你的邮箱</Text>

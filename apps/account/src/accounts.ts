@@ -1,11 +1,8 @@
 import { passkey } from "@better-auth/passkey";
+import { ed25519Verify, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256 } from "@bosun/crypto";
 import {
-  canonicalBytes, ed25519Verify, hkdfSha256, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256,
-  xchacha20poly1305Open, xchacha20poly1305Seal,
-} from "@bosun/crypto";
-import {
-  DeviceList, entryHash, isAccountId, isDeviceId, isRecoveryVaultSlot, parseRecoveryCode, parseRecoveryVaultEnvelope,
-  recoveryCodeOf, restoreAccount, verifyRecoveryKeys, verifyRecoveryVaultEnvelope, type RecoveryVaultSummary,
+  DeviceList, entryHash, isAccountId, isDeviceId, isRecoveryVaultSlot, parseRecoveryVaultEnvelope,
+  verifyRecoveryVaultEnvelope, type RecoveryVaultSummary,
 } from "@bosun/identity";
 import { b64u, fromB64u, isRelayLoopback, MessageBudget, RateWindow } from "@bosun/protocol";
 import { betterAuth, APIError, type Where } from "better-auth";
@@ -39,8 +36,6 @@ export interface AccountOptions {
   rateLimit?: boolean;
   github?: { clientId: string; clientSecret: string };
   google?: { clientId: string; clientSecret: string };
-  /** Optional dedicated KEK secret for managed cloud recovery-key encryption (falls back to HKDF from secret). */
-  keyEncryptionKey?: string;
 }
 
 export interface RelayAccount {
@@ -153,35 +148,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (claim && (user || await signupAllowed(email))) return { code: claim.code, claimUntil: claim.expiresAt };
   }
 
-  const unlinkedSocial = new Set<string>();
   const utf8 = new TextEncoder();
-  const managedKek = hkdfSha256(
-    utf8.encode(options.keyEncryptionKey ?? options.secret),
-    utf8.encode("bosun/managed-recovery-key/salt/v1"),
-    utf8.encode("bosun/managed-recovery-key/kek/v1"),
-    32,
-  );
-  const managedAad = (accountId: string, generation: number) =>
-    canonicalBytes({ v: 1, t: "managed_recovery_key", account: accountId, generation });
-  function sealManagedKey(accountId: string, generation: number, canonicalCode: string) {
-    const nonce = crypto.getRandomValues(new Uint8Array(24));
-    const ct = xchacha20poly1305Seal(managedKek, nonce, utf8.encode(canonicalCode), managedAad(accountId, generation));
-    return { v: 1 as const, nonce: b64u(nonce), ct: b64u(ct), generation };
-  }
-  function openManagedKey(accountId: string, generation: number, raw: string): string | null {
-    try {
-      const parsed = JSON.parse(raw) as { v?: unknown; nonce?: unknown; ct?: unknown; generation?: unknown } | null;
-      if (!parsed || parsed.v !== 1 || parsed.generation !== generation ||
-          typeof parsed.nonce !== "string" || typeof parsed.ct !== "string") return null;
-      const nonce = fromB64u(parsed.nonce);
-      const ct = fromB64u(parsed.ct);
-      if (nonce.length !== 24 || ct.length < 16) return null;
-      const plain = xchacha20poly1305Open(managedKek, nonce, ct, managedAad(accountId, generation));
-      return new TextDecoder("utf-8", { fatal: true }).decode(plain);
-    } catch {
-      return null;
-    }
-  }
+  /** A provider the user unlinked is never linked again by a same-email sign-in; only an explicit link clears it. */
+  const unlinkedId = (userId: string, providerId: string) => `bosun:unlinked-social:${userId}:${providerId}`;
+  const UNLINK_FOREVER_MS = 100 * 365 * 24 * 3600_000;
 
   type PendingNativeOAuth =
     | { kind: "ok"; code: string; state: string; userId: string; email: string; cookie: string; expiresAt: number }
@@ -211,6 +181,14 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     rateLimit: { enabled: options.rateLimit ?? true },
     hooks: {
       before: createAuthMiddleware(async ctx => {
+        // An explicit link of a provider the user unlinked earlier lifts the block on it.
+        if (ctx.path === "/link-social" && typeof ctx.body?.provider === "string") {
+          const session = await loginSession(ctx.headers ?? new Headers());
+          if (session) {
+            const { adapter } = await auth.$context;
+            await adapter.deleteMany({ model: "verification", where: [{ field: "identifier", value: unlinkedId(session.user.id, ctx.body.provider) }] });
+          }
+        }
         if (!options.stagingFixedOtp) return;
         if (testerOtp?.emails.size && ctx.path && testerSensitiveAuthPaths.has(ctx.path)) {
           const session = await loginSession(ctx.headers ?? new Headers());
@@ -277,10 +255,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       ...(options.github ? { github: options.github } : {}),
       ...(options.google ? { google: options.google } : {}),
     } } : {}),
-    // PostgreSQL enforces user/session guards in the adapter transaction. The account unlink check is purely in-memory.
+    // PostgreSQL enforces user/session guards in the adapter transaction. An unlink is stored as a verification row.
     databaseHooks: {
       account: { create: { before: async (account) => {
-        if (unlinkedSocial.has(`${account.userId}:${account.providerId}`)) {
+        const { adapter } = await auth.$context;
+        if (await adapter.findOne({ model: "verification", where: [{ field: "identifier", value: unlinkedId(account.userId, account.providerId) }] })) {
           throw new APIError("BAD_REQUEST", { code: "ACCOUNT_NOT_LINKED", message: "account_not_linked" });
         }
       } } },
@@ -673,7 +652,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
                 (!!options.github && (await github()).length > 0)));
         if (!other) return reject("last_method", 409);
         await adapter.delete({ model, where });
-        if (!key) unlinkedSocial.add(`${user.id}:${socialId}`);
+        if (!key) {
+          const now = new Date();
+          await adapter.create({ model: "verification", data: {
+            identifier: unlinkedId(user.id, socialId), value: "1", expiresAt: new Date(now.getTime() + UNLINK_FOREVER_MS), createdAt: now, updatedAt: now,
+          } });
+        }
         return json(await snapshot());
       }
       if (op === "/email/begin" || op === "/email/finish") {
@@ -762,7 +746,6 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const [rows, list] = await Promise.all([listVaultRows(accountId), services.listOf(accountId)]);
     const summaries: RecoveryVaultSummary[] = [];
     for (const row of rows) {
-      if (row.slot === "managed") continue;
       if (row.generation !== list.recoveryGeneration) continue;
       try {
         const parsed = parseRecoveryVaultEnvelope(JSON.parse(row.envelope));
@@ -774,11 +757,6 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       } catch { /* Ignore corrupted legacy rows. */ }
     }
     return summaries;
-  }
-
-  async function hasManagedKey(accountId: string): Promise<boolean> {
-    const [row, list] = await Promise.all([getVaultRow(accountId, "managed"), services.listOf(accountId)]);
-    return !!row && row.generation === list.recoveryGeneration && openManagedKey(accountId, list.recoveryGeneration, row.envelope) !== null;
   }
 
   async function getVaultRow(accountId: string, slot: string) {
@@ -968,81 +946,6 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return reject("method_not_allowed", 405);
   }
 
-  async function handleManagedKey(req: Request, path: string, clientIp: string): Promise<Response> {
-    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
-    if (req.method === "GET") {
-      if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
-      const session = await loginSession(req.headers);
-      if (!session) return reject("unauthorized", 401);
-      const account = await webAccount(session.user.id);
-      if (!account) return reject("not_found", 404);
-      if (account.disabled) return reject("disabled", 403);
-      if (options.rateLimit !== false && !takeVaultRead(account.accountId)) return reject("rate_limit", 429);
-      const [row, list] = await Promise.all([getVaultRow(account.accountId, "managed"), services.listOf(account.accountId)]);
-      if (!row || row.generation !== list.recoveryGeneration) return reject("not_found", 404);
-      const code = openManagedKey(account.accountId, list.recoveryGeneration, row.envelope);
-      if (!code) return reject("not_found", 404);
-      return json({ code, generation: list.recoveryGeneration });
-    }
-    if (req.method === "PUT") {
-      const body = await smallJson(req, "application/json", 4096);
-      if (body === "too_large") return reject("invalid", 413);
-      if (body === "invalid") return reject("invalid", 400);
-      const rawBytes = new TextEncoder().encode(body.text);
-      const deviceHeader = req.headers.get("Authorization")?.startsWith("Bosun-Device ");
-      let accountId: string | undefined;
-      if (deviceHeader) {
-        const parsedHeader = parseDeviceHttpAuthHeader(req.headers.get("Authorization")!);
-        if (!parsedHeader) return reject("unauthorized", 401);
-        accountId = parsedHeader.account;
-      } else {
-        if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
-        const session = await loginSession(req.headers);
-        if (!session) return reject("unauthorized", 401);
-        const account = await webAccount(session.user.id);
-        if (!account) return reject("forbidden", 403);
-        if (account.disabled) return reject("disabled", 403);
-        accountId = account.accountId;
-      }
-      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
-      let rawPayload: unknown;
-      try { rawPayload = JSON.parse(body.text); } catch { return reject("invalid", 400); }
-      const rawCode = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
-        ? (rawPayload as { code?: unknown }).code : undefined;
-      if (typeof rawCode !== "string" || !rawCode.trim() || rawCode.length > 256) return reject("invalid", 400);
-      return locked(accountId, async () => {
-        if (deviceHeader) {
-          const verified = await verifyDeviceHttpAuth(req, path, rawBytes);
-          if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
-        }
-        const list = await services.listOf(accountId);
-        let canonicalCode: string;
-        try {
-          const restored = restoreAccount(rawCode.trim(), accountId);
-          try {
-            verifyRecoveryKeys(list, restored, list.recoveryGeneration);
-            const entropy = parseRecoveryCode(rawCode.trim());
-            try {
-              canonicalCode = recoveryCodeOf(entropy, restored.recoveryVersion === 1 ? restored.account : undefined);
-            } finally {
-              entropy.fill(0);
-            }
-          } finally {
-            restored.root.seed.fill(0);
-            restored.rbox.secretKey.fill(0);
-          }
-        } catch {
-          return reject("invalid", 400);
-        }
-        const sealed = sealManagedKey(accountId, list.recoveryGeneration, canonicalCode);
-        const updatedAt = services.now();
-        await putVaultRow(accountId, "managed", list.recoveryGeneration, JSON.stringify(sealed), updatedAt);
-        return json({ ok: true, generation: list.recoveryGeneration, updatedAt });
-      });
-    }
-    return reject("method_not_allowed", 405);
-  }
-
   function prunePendingOAuth(nowAt: number) {
     for (const [k, v] of pendingNativeOAuth) {
       if (v.expiresAt <= nowAt) pendingNativeOAuth.delete(k);
@@ -1146,9 +1049,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
     const body = await smallJson(req, "application/json", 2048);
     if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
-    let parsed: { code?: unknown; state?: unknown };
+    let parsed: { code?: unknown; state?: unknown; pollSecret?: unknown };
     try { parsed = JSON.parse(body.text); } catch { return reject("invalid", 400); }
-    if (typeof parsed?.code !== "string" || typeof parsed?.state !== "string") return reject("invalid", 400);
+    if (typeof parsed?.code !== "string" || typeof parsed?.state !== "string" || typeof parsed?.pollSecret !== "string") return reject("invalid", 400);
+    // The deep link carries the code and state; only the client that started the flow holds the secret behind the state.
+    if (oauthStateFromPollSecret(parsed.pollSecret) !== parsed.state) return reject("invalid_code", 400);
     const entry = pendingNativeOAuth.get(parsed.state);
     if (!entry || entry.expiresAt <= services.now()) {
       pendingNativeOAuth.delete(parsed.state);
@@ -1319,14 +1224,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         github: !!options.github,
         google: !!options.google,
         passkey: true,
-        managedSync: true,
       });
     }
     if (req.method === "GET" && path === "/v0/auth/oauth/start") return handleNativeOAuthStart(req, clientIp);
     if (req.method === "GET" && path === "/v0/auth/oauth/complete") return handleNativeOAuthComplete(req);
     if (req.method === "POST" && path === "/v0/auth/oauth/exchange") return handleNativeOAuthExchange(req, clientIp);
     if (req.method === "POST" && path === "/v0/auth/oauth/poll") return handleNativeOAuthPoll(req, clientIp);
-    if (path === "/v0/accounts/managed-key") return handleManagedKey(req, path, clientIp);
     if (req.method === "GET" && path === "/m/pair") return machinePairLanding();
     if (path === "/v0/accounts/vault" || path.startsWith("/v0/accounts/vault/")) return handleVault(req, path, clientIp);
     if (req.method === "POST" && (path === "/v0/machine-sign-in/email/start" || path === "/v0/machine-sign-in/email/verify")) {
@@ -1395,11 +1298,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (path === "/v0/accounts") {
       if (req.method === "GET") {
         if (!account) return json(null);
-        const [sponsorOnline, sponsorReachable, vaults, managedKey] = await Promise.all([
+        const [sponsorOnline, sponsorReachable, vaults] = await Promise.all([
           services.sponsorOnline(account.accountId),
           services.sponsorReachable ? services.sponsorReachable(account.accountId) : services.sponsorOnline(account.accountId),
           vaultSummaries(account.accountId),
-          hasManagedKey(account.accountId),
         ]);
         return json({
           ...account,
@@ -1408,7 +1310,6 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
           sponsorOnline,
           sponsorReachable,
           pairV1: true,
-          hasManagedKey: managedKey,
           vaults,
           ...(services.recovery?.available() && { recoveryRotationV1: true, recoveryRotationAbortV1: true }),
         });

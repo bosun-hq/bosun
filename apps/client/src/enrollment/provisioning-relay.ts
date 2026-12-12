@@ -114,7 +114,6 @@ export interface AuthProviders {
   github: boolean;
   google: boolean;
   passkey: boolean;
-  managedSync: boolean;
 }
 
 export interface RelayBinding extends FirstDeviceBinding {
@@ -123,14 +122,11 @@ export interface RelayBinding extends FirstDeviceBinding {
   sponsorOnline: boolean;
   sponsorReachable: boolean;
   pairV1: boolean;
-  hasManagedKey: boolean;
   vaults: readonly RecoveryVaultSummary[];
   recoveryRotation?: RecoveryRotationSession;
   announce(notice: Announcement, signal: AbortSignal): Promise<void>;
   getVault(slot: string, signal: AbortSignal): Promise<RecoveryVaultEnvelope>;
   putVault(envelope: RecoveryVaultEnvelope, signal: AbortSignal): Promise<void>;
-  getManagedKey(signal: AbortSignal): Promise<string | null>;
-  putManagedKey(code: string, signal: AbortSignal): Promise<void>;
   signOut(signal?: AbortSignal): Promise<void>;
   close(): void;
 }
@@ -191,7 +187,7 @@ export function provisioningRelay(
   }
 
   async function providers(signal: AbortSignal): Promise<AuthProviders> {
-    const fallback: AuthProviders = { email: true, github: false, google: false, passkey: false, managedSync: false };
+    const fallback: AuthProviders = { email: true, github: false, google: false, passkey: false };
     const response = await request(origin + "/v0/auth/providers", {
       method: "GET",
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
@@ -205,7 +201,6 @@ export function provisioningRelay(
       github: body.github === true,
       google: body.google === true,
       passkey: body.passkey === true,
-      managedSync: body.managedSync === true,
     };
   }
 
@@ -226,7 +221,7 @@ export function provisioningRelay(
     if (!lookup.ok) throw await httpFailure(lookup);
     const existing = await readJson<{
       accountId?: unknown; userId?: unknown; email?: unknown; sponsorOnline?: unknown; sponsorReachable?: unknown;
-      emailResetV1?: unknown; pairV1?: unknown; hasManagedKey?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
+      emailResetV1?: unknown; pairV1?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
     } | null>(lookup);
     let accountId: string | null = null;
     if (existing !== null) {
@@ -243,7 +238,6 @@ export function provisioningRelay(
       : [];
     const sponsorOnline = existing?.sponsorOnline === true;
     const sponsorReachable = typeof existing?.sponsorReachable === "boolean" ? existing.sponsorReachable : sponsorOnline;
-    const hasManagedKey = existing?.hasManagedKey === true;
     return {
       userId,
       ...(emailOtp && accountId && existing?.emailResetV1 === true && {
@@ -260,7 +254,6 @@ export function provisioningRelay(
       sponsorOnline,
       sponsorReachable,
       pairV1: existing?.pairV1 === true,
-      hasManagedKey,
       vaults,
       ...(accountId && existing?.recoveryRotationV1 === true && { recoveryRotation: {
         account: accountId,
@@ -305,27 +298,6 @@ export function provisioningRelay(
         const body = await readJson<{ slot?: unknown; generation?: unknown } | null>(result);
         if (body?.slot !== envelope.slot || body.generation !== envelope.generation) throw unexpected(result);
       },
-      async getManagedKey(abort) {
-        if (!cookie || !accountId) return null;
-        const result = await request(`${origin}/v0/accounts/managed-key`, {
-          headers: { Origin: origin, Cookie: cookie }, signal: abort,
-        });
-        if (result.status === 404) return null;
-        if (!result.ok) throw await httpFailure(result);
-        const body = await readJson<{ code?: unknown } | null>(result);
-        return typeof body?.code === "string" && body.code.trim() ? body.code.trim() : null;
-      },
-      async putManagedKey(code, abort) {
-        if (!cookie) throw failed();
-        const result = await request(`${origin}/v0/accounts/managed-key`, {
-          method: "PUT",
-          body: JSON.stringify({ code }),
-          signal: abort,
-          headers: { "Content-Type": "application/json", Origin: origin, Cookie: cookie },
-        });
-        if (result.status === 404) return;
-        if (!result.ok) throw await httpFailure(result);
-      },
       async bind(genesis, account, abort) {
         if (!cookie) throw failed();
         const result = await post("/v0/accounts", genesis, abort, cookie);
@@ -364,9 +336,10 @@ export function provisioningRelay(
     return bindingFromSession(userId, cookie, signedInAt, signal, true, userEmail);
   }
 
-  async function exchangeOAuth(code: string, state: string, signal: AbortSignal): Promise<RelayBinding> {
+  /** Redeems the deep link's code; the poll secret proves this client started the flow (a deep link alone is not enough). */
+  async function exchangeOAuth(code: string, state: string, pollSecret: string, signal: AbortSignal): Promise<RelayBinding> {
     const signedInAt = Date.now();
-    const response = await post("/v0/auth/oauth/exchange", JSON.stringify({ code, state }), signal);
+    const response = await post("/v0/auth/oauth/exchange", JSON.stringify({ code, state, pollSecret }), signal);
     if (!response.ok) throw await httpFailure(response);
     const session = await readJson<{ user?: { id?: unknown; email?: unknown } } | null>(response);
     const userId = session?.user?.id;

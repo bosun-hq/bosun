@@ -33,7 +33,6 @@ export interface AuthProviders {
   github: boolean;
   google: boolean;
   passkey: boolean;
-  managedSync: boolean;
 }
 
 export interface ExistingAccount extends Pending {

@@ -37,7 +37,6 @@ if (!!clientId !== !!clientSecret) throw new Error("Both GitHub OAuth settings a
 const googleClientId = stagingFixedOtp ? undefined : Bun.env.BOSUN_ACCOUNT_GOOGLE_CLIENT_ID;
 const googleClientSecret = stagingFixedOtp ? undefined : await readSecretFile("BOSUN_ACCOUNT_GOOGLE_CLIENT_SECRET_FILE");
 if (!!googleClientId !== !!googleClientSecret) throw new Error("Both Google OAuth settings are required");
-const keyEncryptionKey = await readSecretFile("BOSUN_ACCOUNT_KEY_ENCRYPTION_KEY_FILE");
 const emailKey = await readSecretFile("RESEND_API_KEY_FILE");
 const emailFrom = Bun.env.BOSUN_ACCOUNT_EMAIL_FROM;
 if (!!emailKey !== !!emailFrom) throw new Error("Both email settings are required");
@@ -123,7 +122,6 @@ try {
       ...(sendEmail ? { sendEmail } : {}),
       ...(clientId && clientSecret ? { github: { clientId, clientSecret } } : {}),
       ...(googleClientId && googleClientSecret ? { google: { clientId: googleClientId, clientSecret: googleClientSecret } } : {}),
-      ...(keyEncryptionKey ? { keyEncryptionKey } : {}),
     } } : {}),
     ...(pushUrl && pushCredentialFile ? { pushGateway: await configuredPushGateway(pushUrl, pushCredentialFile) } : {}),
     pushFcm: Bun.env.BOSUN_ACCOUNT_PUSH_FCM === "1",
