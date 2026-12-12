@@ -18219,7 +18219,7 @@ exports[`usageSeries 1`] = `
 }"
 `;
 
-exports[`statusAccounts 1`] = `"{"compact":["Claude Code","Codex","DSH"],"blocks":["Claude Code","Codex","DSH"]}"`;
+exports[`statusAccounts 1`] = `"{"compact":["Claude Code","Codex","DSH","Antigravity","Cursor"],"blocks":["Claude Code","Codex","DSH"]}"`;
 
 exports[`usageQuota 1`] = `
 "{
@@ -23306,6 +23306,34 @@ exports[`statusBar 1`] = `
               },
               {"tag":"Text","class":"text-[11px] leading-4 text-subtitle ","style":{"fontVariant":"tabular-nums"},"children":["50%"]}
             ]
+          },
+          {
+            "tag": "View",
+            "testID": "quota:Antigravity",
+            "class": "shrink-0 flex-row items-center gap-1.5",
+            "children": [
+              {
+                "tag": "View",
+                "class": "shrink-0",
+                "children": [
+                  {
+                    "tag": "View",
+                    "class": "items-center justify-center",
+                    "classList": "bg-fill-weak",
+                    "style": {"width":14,"height":14,"borderRadius":4},
+                    "accessibilityLabel": "Antigravity",
+                    "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+                  }
+                ]
+              },
+              {
+                "tag": "View",
+                "testID": "quota-meter:Antigravity",
+                "class": "h-1 w-6 shrink-0 overflow-hidden rounded-full bg-fill-strong",
+                "children": [{"tag":"View","class":"h-full rounded-full bg-description","style":{"width":"50%"}}]
+              },
+              {"tag":"Text","class":"text-[11px] leading-4 text-subtitle ","style":{"fontVariant":"tabular-nums"},"children":["50%"]}
+            ]
           }
         ]
       }
@@ -23373,6 +23401,34 @@ exports[`statusBar 1`] = `
                 "testID": "quota-meter:Codex",
                 "class": "h-1 w-6 shrink-0 overflow-hidden rounded-full bg-fill-strong",
                 "children": [{"tag":"View","class":"h-full rounded-full bg-series-codex","style":{"width":"50%"}}]
+              },
+              {"tag":"Text","class":"text-[11px] leading-4 text-subtitle ","style":{"fontVariant":"tabular-nums"},"children":["50%"]}
+            ]
+          },
+          {
+            "tag": "View",
+            "testID": "quota:Antigravity",
+            "class": "shrink-0 flex-row items-center gap-1.5",
+            "children": [
+              {
+                "tag": "View",
+                "class": "shrink-0",
+                "children": [
+                  {
+                    "tag": "View",
+                    "class": "items-center justify-center",
+                    "classList": "bg-fill-weak",
+                    "style": {"width":14,"height":14,"borderRadius":4},
+                    "accessibilityLabel": "Antigravity",
+                    "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+                  }
+                ]
+              },
+              {
+                "tag": "View",
+                "testID": "quota-meter:Antigravity",
+                "class": "h-1 w-6 shrink-0 overflow-hidden rounded-full bg-fill-strong",
+                "children": [{"tag":"View","class":"h-full rounded-full bg-description","style":{"width":"50%"}}]
               },
               {"tag":"Text","class":"text-[11px] leading-4 text-subtitle ","style":{"fontVariant":"tabular-nums"},"children":["50%"]}
             ]

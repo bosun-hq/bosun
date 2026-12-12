@@ -6,7 +6,7 @@ import { isImported } from "../../data/t3";
 import { projectLabel } from "../../projects/label";
 import { threadDisplayTitle } from "../../data/threadTitle";
 import { openPr } from "../PullRequests";
-import { DraftRecovery } from "../Composer";
+import { DraftRecovery, disabledThreadRuntime, DisabledRuntimeNotice } from "../Composer";
 import { MediaLayer } from "../media/MediaLayer";
 import { QuietRun } from "../QuietRun";
 import { PreviewSources, ReferencePreview } from "../References";
@@ -132,7 +132,7 @@ export function ThreadScreen(props: { env: MobileEnv; id: string }) {
       <MobileProfileLine store={s} />
       <ForkLines store={s} phone />
       <If when={s.readOnly()} else={<If when={s.summary()?.attachment?.state === "missing"}
-        else={<MobileComposer env={env} thread={id} onSent={latest} />}>
+        else={<If when={!disabledThreadRuntime(s)} else={<DisabledRuntimeNotice store={s} />}><MobileComposer env={env} thread={id} onSent={latest} /></If>}>
         <View style={{ paddingBottom: Math.max(bottomInset(), 12) }}>
           <MissingWorktreeBar store={s} onNewThread={() => env.nav.push({ kind: "new" })} />
         </View>

@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { FakeDataSource } from "./testing/fixtures/fake";
 import { fakeStatusAccounts } from "./testing/fixtures/fakeStatus";
 import { quotaState, resetIn, runtimeAccounts } from "./src/data/status";
-import { KEEP_AWAKE_KEY } from "./src/ui/StatusBar";
+import { KEEP_AWAKE_KEY } from "./src/data/keep-awake-key";
 
 const start = (width = 1440, entry = "./DemoApp.tsx", storage?: Record<string, string>) =>
   open(entry, { platform: "macos", width, height: 900, clock: { time: new Date(2026, 10, 25, 16, 25) }, storage });

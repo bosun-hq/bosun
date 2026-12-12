@@ -1,5 +1,8 @@
 import { checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, parseMachineSettingsCommand, readMachineSettings, type PermissionMode } from "@bosun/protocol";
-import { MachineLabel } from "./machine-settings.ts";
+import { RUNTIME_IDS } from "@bosun/identity";
+import { ReportedUsage } from "./inventory/reported-usage.ts";
+import { HttpUsage } from "./inventory/http-usage.ts";
+import { MachineLabel, RuntimePreferences } from "./machine-settings.ts";
 import { VERSION } from "./version.ts";
 import { isGitHubPreviewOp, parseGitHubPreviewRequest, type GitHubTarget } from "@bosun/protocol";
 import { GitHubPreviews, type PreviewProject } from "./github-preview/service.ts";
@@ -371,6 +374,8 @@ export class Bosund {
   private maintenance: ReturnType<typeof setInterval> | undefined;
   private privateSend: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
 
+  private readonly httpUsage: HttpUsage;
+  private readonly runtimePrefs: RuntimePreferences;
   private readonly machineLabel: MachineLabel;
   private readonly approvalRules: ApprovalPolicyStore;
   private readonly rememberedApprovals: RememberedApprovalStore;
@@ -380,6 +385,8 @@ export class Bosund {
     this.profileMachine = profileMachine(opts.nativeProfiles);
     if (profilesEnforced()) this.fenceDisabledProfiles();
     this.settingsKeys = new Keyring(opts.identity.account);
+    this.httpUsage = new HttpUsage(opts.store.log.db, opts.identity.account + "/" + opts.identity.machine.device, INVENTORY_REFRESH_MS);
+    this.runtimePrefs = new RuntimePreferences(opts.store.log.db, opts.identity.account, opts.identity.machine.device);
     this.machineLabel = new MachineLabel(opts.store.log.db, opts.identity.account, opts.identity.machine.device);
     this.now = opts.limitClock?.now ?? opts.now ?? Date.now;
     if (opts.threadDeletionFixture && (!opts.relay || opts.relay.token !== undefined ||
@@ -496,7 +503,8 @@ export class Bosund {
         onFailure: id => this.directUnavailable(id),
       });
     }
-    if (relay && this.grantFirst) this.push = new MachinePush(opts.identity, opts.store, this.now, msg => relay.send(msg));
+    if (relay && this.grantFirst) this.push = new MachinePush(opts.identity, opts.store, this.now, msg => relay.send(msg),
+      thread => !this.runtimePrefs.snapshot().disabled.includes(opts.store.thread(thread)?.runtime ?? ""));
     const allowInsecureLoopbackBlob = opts.relay ? (() => {
       try {
         const parsed = new URL(opts.relay.url);
@@ -664,15 +672,21 @@ export class Bosund {
           log: opts.log,
         });
       }
+      const reportedUsage = new ReportedUsage(opts.store.log.db, opts.identity.account + "/" + this.deviceId, INVENTORY_REFRESH_MS);
       this.inventory = new InventoryPublisher({
         ...opts.discovery, allowLegacyAccountKey: opts.relay?.token !== undefined,
         ...(developmentPorts && { developmentPortPreviews: true }),
         projects: inventoryProjects,
         projectRemoval: () => this.projectRetirementReady,
+        contextUsage: () => reportedUsage.contexts(),
+        turnUsage: () => reportedUsage.turns(),
+        nativeUsage: rows => reportedUsage.refresh(rows, this.runtimePrefs.snapshot().disabled, opts.runtimeUpdates?.env ?? process.env, this.now()),
         machineSettings: () => {
           const label = this.machineLabel.read();
           const row = {
             daemonVersion: VERSION, registeredProjects: inventoryProjects().length,
+            usageSources: this.httpUsage.reports(),
+            runtimePreferences: this.runtimePrefs.snapshot(),
             labelRevision: label?.revision ?? 0,
             ...(opts.nativeHistoryEnv && { nativeImportConsent: this.nativeHistoryActive }),
           };
@@ -744,7 +758,7 @@ export class Bosund {
           ? "unknown_project" as const : "unavailable" as const; }
       },
       // A policy names only runtimes that can be subtask targets.
-      supportedRuntime: (runtime: string) => can(runtime, "subtaskTarget"),
+      supportedRuntime: (runtime: string) => can(runtime, "subtaskTarget") && !this.runtimePrefs.snapshot().disabled.includes(runtime),
       runtimeCap: (runtime: string) => opts.openAdapter.permissionModeCap?.(runtime),
       profileEnabled: (profile: ProfileId) => this.profileMachine.enabled(profile),
     };
@@ -1266,6 +1280,7 @@ export class Bosund {
       this.refreshRuntimeQuota();
     })
       .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
+    void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => this.publishInventory()).catch(() => this.log("usage source refresh failed"));
     void this.inventory?.refreshUsage().then(() => this.publishInventory())
       .catch(error => this.log(`local usage scan failed code=${inventoryFailureCode(error)}`));
   }
@@ -3016,6 +3031,15 @@ export class Bosund {
           const applied = { outcome: "accepted", disposition: "applied", thread } as const;
           runtime.grantRecall(grant, envelope, () => persist({ kind: "final", result: applied }));
           result = applied;
+        } else if (op === "machine_usage_source_add") {
+          if (!this.inventory || sender.role !== "client" || (typeof operation.expiresAt !== "number" || !Number.isSafeInteger(operation.expiresAt))) throw new CommandError("invalid");
+          checkMachineSettingsDeadline(operation.expiresAt, this.now());
+          await this.httpUsage.add(envelope.id, operation);
+          result = { outcome: "accepted", disposition: "applied" };
+          persist({ kind: "final", result });
+          this.publishInventory();
+          void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => this.publishInventory())
+            .catch(() => this.log("usage source refresh failed"));
         } else if (MACHINE_SETTINGS_NETWORK_OPS.has(op)) {
           const command = parseMachineSettingsCommand(operation, { profiles: this.subtasks.journal.profiles });
           if (!this.inventory || command.op === "machine_remove") throw new CommandError("unsupported_op");
@@ -3030,7 +3054,10 @@ export class Bosund {
               return status;
             }
             if (command.op === "machine_rename") this.machineLabel.rename(command.name, command.ifRevision);
-            else this.subtasks.patchMachineTaskPolicy(command.patch, command.ifRevision);
+            else if (command.op === "machine_runtime_set") {
+              if (!RUNTIME_IDS.some(id => id === command.runtime)) throw new CommandError("invalid");
+              this.runtimePrefs.set(command.runtime, command.enabled, command.ifRevision);
+            } else this.subtasks.patchMachineTaskPolicy(command.patch, command.ifRevision);
             persist({ kind: "final", result: applied });
             return applied;
           });
@@ -3321,6 +3348,7 @@ export class Bosund {
           if (cmd.delivery === "queue" && !["running", "waiting_input", "waiting_approval", "paused", "done"].includes(target.state)) {
             throw new CommandError("closed");
           }
+          if (this.runtimePrefs.snapshot().disabled.includes(runtime.info.runtime)) throw new CommandError("runtime_unavailable");
           const project = runtime.info.project;
           using reservation = project ? this.retirement?.reserve(project, "runtime") : undefined;
           result = await runtime.applyTaskSend(cmd, { id: envelope.id, from: sender.device, to: this.deviceId,
@@ -5112,6 +5140,7 @@ export class Bosund {
 
   private async apply(body: Exclude<CommandBody, { op: "thread_create" | "thread_continue_import" | "thread_fork" }>, ctx: CommandContext): Promise<ApplyResult> {
     const switching = body.op === "thread_runtime_switch";
+    if (switching && this.runtimePrefs.snapshot().disabled.includes(body.runtime)) throw new CommandError("runtime_unavailable");
     const settling = body.op === "thread_fork_seed_settle";
     const artifactOp = body.op === "artifact_reply" || body.op === "artifact_delete";
     if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError(switching ? "closed" : "not_found");
@@ -5128,6 +5157,7 @@ export class Bosund {
     if (this.opts.store.scratchRemoval(body.thread) && (body.op === "send" || body.op === "queue_edit" || body.op === "artifact_reply")) {
       throw new CommandError("unavailable");
     }
+    if (body.op === "send" && this.runtimePrefs.snapshot().disabled.includes((existing?.info ?? info!).runtime)) throw new CommandError("runtime_unavailable");
     const runtime = existing ?? this.runtime(info!);
     if ((body.op === "send" || artifactOp) && !this.recovered.has(body.thread) && this.recoveryFailed.has(body.thread)) {
       await this.recoverWritableThread(runtime, this.opts, true);
@@ -5143,6 +5173,7 @@ export class Bosund {
     if (body.thread === this.subtasks.journal.incomingThread()) throw new CommandError("not_found");
     const { store, identity } = this.opts;
     if (identity.list.frozen) throw new CommandError("fork");
+    if (this.runtimePrefs.snapshot().disabled.includes(body.runtime)) throw new CommandError("runtime_unavailable");
     const modeCap = this.opts.openAdapter.permissionModeCap?.(body.runtime);
     if ((body.mode === "auto_edit" || body.mode === "full_access") &&
         (!modeCap || effectiveMode(body.mode, modeCap) !== body.mode)) {
@@ -5702,6 +5733,7 @@ export class Bosund {
   }
 
   private async prepareGenesis(info: PreparedThread, persist: CommandContext["persist"], session: number, worktree: boolean): Promise<boolean> {
+    if (this.runtimePrefs.snapshot().disabled.includes(info.runtime)) throw new CommandError("runtime_unavailable");
     const { store, identity } = this.opts;
     try {
       if (this.grantFirst) {

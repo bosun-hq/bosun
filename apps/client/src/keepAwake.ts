@@ -1,7 +1,7 @@
 import { cleanup, effect, platform, signal } from "nsh";
 import { power } from "bosun/power";
 
-export const KEEP_AWAKE_KEY = "bosun.connection.keepAwake";
+export { KEEP_AWAKE_KEY } from "./data/keep-awake-key";
 
 /** Bind once at desktop scope. Count only running tasks on this Mac. */
 export function bindKeepAwake(enabled: () => boolean, hasLocalRunningTasks: () => boolean) {

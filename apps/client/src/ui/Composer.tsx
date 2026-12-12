@@ -8,7 +8,7 @@ import { pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from 
 import { buildLocalCommands, canMentionThreadFiles, composerPlaceholder, type LocalCommandId } from "../data/composer-menu";
 import { canDispatchFromThread, dispatchDraft, dispatchTargets } from "../data/dispatch-targets";
 import { switchProfile } from "../data/native-profiles";
-import { DEFAULT_RUNTIME } from "../data/runtime-registry";
+import { DEFAULT_RUNTIME, runtimeByLabel } from "../data/runtime-registry";
 import type { ProfileId } from "@bosun/protocol";
 import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
@@ -411,6 +411,7 @@ export function Composer(props: {
   return (
     <View ref={measured(props.secondary ? "split-composer-column" : "composer-column")} class="w-full max-w-[808px] gap-2 self-center" classList={{ "px-3": !!props.compact, "px-6": !props.compact }}>
       {/* What the last adoption of an execution profile on this thread got. */}
+      <If when={!disabledThreadRuntime(s)} else={<DisabledRuntimeNotice store={s} />}>
       <AdoptionNotice store={s} />
       {/* The usage strip (#116 A1–A4) sits on the box's top edge, one per thread. */}
       <View>
@@ -553,6 +554,7 @@ export function Composer(props: {
       </View>
       <If when={failure()}>{(message) => <Text class="text-xs text-danger">{message()}</Text>}</If>
       </View>
+      </If>
       <View ref={measured("desk:composer-meta")} testID="composer-meta" class="flex-row flex-wrap items-center gap-x-3.5 gap-y-1" classList={{ "gap-x-2": !!props.compact }}>
         <If when={settings().device.showExecutionLocation ? machine() : null}>
           {(m) => (
@@ -589,4 +591,29 @@ export function Composer(props: {
       </View>
     </View>
   );
+}
+
+export function disabledThreadRuntime(s: Store) {
+  const location = s.summary()?.location;
+  const id = runtimeByLabel(location?.runtime)?.id;
+  const machine = location && s.machine(location.machineId);
+  const prefs = machine?.machineSettings?.runtimePreferences;
+  return id && machine && prefs?.disabled.includes(id) ? { id, machine, prefs } : null;
+}
+
+export function DisabledRuntimeNotice(props: { store: Store }) {
+  const target = () => disabledThreadRuntime(props.store);
+  const error = signal(false);
+  const enable = async () => {
+    const t = target(), set = props.store.source.commandActions?.setRuntimeEnabled;
+    if (!t || !set) return;
+    error.set(false);
+    try { await props.store.source.commandActions!.setRuntimeEnabled!(t.machine.id, t.id, true, t.prefs.revision); }
+    catch { error.set(true); }
+  };
+  return <View class="gap-2">
+    <Text>这台机器已停用 {props.store.summary()?.location.runtime}，启用后可继续发送消息。</Text>
+    <Button label="启用运行时" disabled={!target()?.machine.online || !props.store.source.commandActions?.setRuntimeEnabled} onPress={() => void enable()} />
+    <If when={error()}><Text class="text-xs text-danger">未能保存，请重试。</Text></If>
+  </View>;
 }

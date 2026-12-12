@@ -9,6 +9,7 @@ import { ChoiceSheet } from "./ChoiceSheet";
 import type { MobileEnv } from "./env";
 import { FilterPill, HeaderButton, LargeHeader } from "./kit";
 import { UsageCost, HitSegmented } from "./UsageCost";
+import { RuntimeUsageReadings } from "../usage/UsageView";
 import { UsageLimits } from "./UsageLimits";
 
 const tabs: readonly { id: UsageTab; title: string }[] = [
@@ -38,6 +39,7 @@ export function UsageScreen(props: { env: MobileEnv }) {
         </View>
       </If>
       <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-5 pb-6 pt-2">
+        <RuntimeUsageReadings store={store} />
         <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
           <UsageLimits env={props.env} />
         </If>

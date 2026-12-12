@@ -86,6 +86,8 @@ export interface CommandActions {
   machineStatus?(machineId: string): Promise<{ inventorySeq: number; lastSeenAt: number }>;
   /** Revoke the exact enrolled machine after the user confirms. It may be offline. */
   removeMachine?: ((machineId: string) => Promise<MachineRemovalResult>) | undefined;
+  addUsageSource?(target: string, source: {url: string; key: string; header: string; runtime: string; fields: Record<string,string>}): Promise<void>;
+  setRuntimeEnabled?(target: string, runtime: string, enabled: boolean, revision: number): Promise<void>;
   renameMachine?(machineId: string, name: string, ifRevision: number): Promise<void>;
   setMachineTaskPolicy?(machineId: string, patch: MachineTaskPolicyPatch, ifRevision: number): Promise<void>;
   workspaceCleanupSettings?(machineId: string, after: WorkspaceCleanupAfter): Promise<void>;

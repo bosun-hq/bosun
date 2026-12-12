@@ -665,6 +665,11 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     return status;
   };
 
+  readonly addUsageSource: CommandClient["addUsageSource"] = (target, source) => this.client.addUsageSource(target, source);
+
+  readonly setRuntimeEnabled: CommandClient["setRuntimeEnabled"] = (target, runtime, enabled, revision) =>
+    this.client.setRuntimeEnabled(target, runtime, enabled, revision);
+
   readonly renameMachine: CommandClient["renameMachine"] = async (machineId, name, ifRevision) => {
     if ((await this.machineSettings(machineId)).labelRevision !== ifRevision) {
       throw new ProtocolError("stale_revision", "Machine label has changed");

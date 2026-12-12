@@ -8,7 +8,8 @@ import { Menu, MenuItem } from "nsh/base";
 import { usageAccounts } from "../../data/usage-history";
 import { accountLabels } from "../../data/usage-quota-groups";
 import { runtimeNames } from "../../data/runtime-labels";
-import { SERIES, USAGE_RANGES } from "../../data/usageModel";
+import { RUNTIMES } from "../../data/runtime-registry";
+import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
 import { ChromeBar } from "../WindowChrome";
 import { Icon, IconButton, ink } from "../kit";
@@ -112,12 +113,13 @@ export function UsageBar(props: { store: Store }) {
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
   const accounts = () => usageAccounts(s.machines(), scope());
   const runtimes = () => {
-    const seen = new Set(s.machines().flatMap(machine => [
-      ...(machine.runtimes ?? []).map(row => runtimeNames[row.id]),
-      ...(machine.usage?.accounts ?? []).map(row => runtimeNames[row.runtime]),
-      ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => runtimeNames[row.runtime]),
-    ]));
-    return SERIES.filter(row => seen.has(row.runtime)).map(({ runtime }) => ({ id: runtime, label: runtime }));
+    const scoped = s.machines().filter(machine => !scope().machineId || scope().machineId === machine.id);
+    const seen = new Set(scoped.flatMap(machine => [
+      ...(machine.runtimes ?? []).map(row => row.id),
+      ...(machine.usage?.accounts ?? []).map(row => row.runtime),
+      ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
+    ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id))));
+    return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
   };
   return (
     <ChromeBar

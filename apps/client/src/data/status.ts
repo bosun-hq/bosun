@@ -6,7 +6,7 @@ import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
-import { USAGE_RUNTIMES } from "./runtime-registry";
+import { RUNTIMES, USAGE_RUNTIMES } from "./runtime-registry";
 
 /** One window of a status account. `used` is null when the runtime reported the window (its reset, its observation) but no
  * remaining share: the figures it does have are shown, and the percentage is left unknown, never guessed. */
@@ -149,7 +149,7 @@ export function quotaState(account: StatusAccount): "normal" | "warning" | "limi
 
 /** The most urgent account for the compact summary. The popover shows every account. */
 export function runtimeAccounts(accounts: StatusAccount[]): StatusAccount[] {
-  return USAGE_RUNTIMES.flatMap((runtime) => {
+  return RUNTIMES.flatMap(({label: runtime}) => {
     const matching = accounts.filter((account) => account.runtime === runtime);
     const weight = (a: StatusAccount) => {
       if (quotaState(a) === "unknown") return -1;

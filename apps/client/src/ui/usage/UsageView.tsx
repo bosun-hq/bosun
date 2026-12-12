@@ -2,7 +2,10 @@
 // breadcrumb, filters, range, view switch, refresh and close live in the window's top bar
 // (UsageBar); nothing else sits above the content.
 import { computed, effect, platform, Scroll, Text, View } from "nsh";
+import { runtimeNames } from "../../data/runtime-registry";
+import { UsageReading } from "../settings/UsageSources";
 import { asGroup } from "../a11y";
+import { rangeLength } from "../../data/usageModel";
 import { usageAccounts, usageHistory } from "../../data/usage-history";
 import type { Store } from "../../store";
 import { CostTab } from "./CostTab";
@@ -37,6 +40,7 @@ export function UsageView(props: { store: Store }) {
     <View testID="usage-view" class="flex-1">
       <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="flex-1" contentClass={`items-center pb-16 pt-10 ${usageCompact() ? "px-4" : "px-6"}`}>
         <View class="w-full gap-6" style={{ maxWidth: l.usageTab() === "limits" ? 960 : 1120 }}>
+          <RuntimeUsageReadings store={s} />
           <If when={usageStacked(s)}>
             <View ref={measured("usage-switches")} class="flex-row flex-wrap items-center gap-2"><UsageSwitches store={s} /></View>
           </If>
@@ -71,4 +75,43 @@ export function UsageView(props: { store: Store }) {
       </Scroll>
     </View>
   );
+}
+
+export function RuntimeUsageReadings(props: { store: Store }) {
+  const s = props.store, l = s.limits;
+  const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
+  const firstDay = () => new Date(l.source.now() - (rangeLength(l.usageRange()) - 1) * 86_400_000).toISOString().slice(0, 10);
+  return <>
+    <Each of={s.machines().filter(m => !scope().machineId || scope().machineId === m.id)}>{m =>
+      <Each of={(m().machineSettings?.usageSources ?? []).filter(r => m().runtimes?.some(rt =>
+        (r.runtime === "all" || r.runtime === rt.id) && (!scope().runtime || scope().runtime === runtimeNames[rt.id])))}>
+        {r => <UsageReading report={r()} />}
+      </Each>
+    }</Each>
+    <Each of={s.machines().filter(m => !scope().machineId || scope().machineId === m.id)}>{m =>
+      <Each of={(m().runtimes ?? []).filter(rt => rt.nativeUsage?.length && (!scope().runtime || scope().runtime === runtimeNames[rt.id]))}>{rt =>
+        <View class="gap-1">
+          <Text class="text-sm text-title">{m().name} · {runtimeNames[rt().id]}</Text>
+          <Each of={rt().nativeUsage ?? []}>{item =>
+            <Text class="text-xs text-description">{item().label} · {item().value}{item().unit}{item().resetAt ? " · " + new Date(item().resetAt!).toLocaleString() + " 重置" : ""}</Text>
+          }</Each>
+        </View>
+      }</Each>
+    }</Each>
+    <If when={l.usageTab() === "tokens"}>
+      <Each of={s.machines().filter(m => !scope().machineId || scope().machineId === m.id)}>{m =>
+        <Each of={(m().runtimes ?? []).filter(rt => (rt.turnUsage?.length || rt.contextUsage) && (!scope().runtime || scope().runtime === runtimeNames[rt.id]))}>{rt =>
+          <View class="gap-1">
+            <Text class="text-sm text-title">{m().name} · {runtimeNames[rt().id]}</Text>
+            <If when={rt().contextUsage}>{context =>
+              <Text class="text-xs text-description">最近上下文 · {context().used} / {context().size} tokens</Text>
+            }</If>
+            <Each of={(rt().turnUsage ?? []).filter(row => row.day >= firstDay())}>{row =>
+              <Text class="text-xs text-description">{row().day} · {row().thread || "当日合计"} · 输入 {row().input} · 输出 {row().output} · 缓存 {row().cached}</Text>
+            }</Each>
+          </View>
+        }</Each>
+      }</Each>
+    </If>
+  </>;
 }

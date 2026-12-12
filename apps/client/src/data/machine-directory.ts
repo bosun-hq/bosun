@@ -20,6 +20,10 @@ type MachineSummary = Pick<Machine, "name" | "runtimes" | "sshHost" | "homeDirec
   candidates: VerifiedCandidate[];
 };
 
+function enabledRuntimes(summary?: MachineSummary) {
+  return summary?.runtimes?.filter(row => !summary.machineSettings?.runtimePreferences?.disabled.includes(row.id)) ?? null;
+}
+
 type RuntimePermissionCaps = NonNullable<Machine["permissionCaps"]>;
 
 function projectPermissionCaps(raw: unknown, runtimes: Machine["runtimes"]): RuntimePermissionCaps | undefined {
@@ -262,7 +266,7 @@ export class MachineDirectory implements ProjectSource {
   }
 
   private inventoryProject(machineId: string, { id, name, remote, dirty }: ProjectSummary): Project {
-    const runtimes = this.summaries.get(machineId)?.runtimes?.filter(runtime => runtime.healthy !== false)
+    const runtimes = enabledRuntimes(this.summaries.get(machineId))?.filter(runtime => runtime.healthy !== false)
       .map(runtime => runtimeNames[runtime.id]) ?? [];
     return {
       id, name, machineId, remote: remote ?? null, branch: null, lastUsedAt: null, runtimes,
@@ -308,7 +312,7 @@ export class MachineDirectory implements ProjectSource {
     if (!summary || !candidate) return { ok: false, reason: "gone" };
     try {
       const id = await this.registerCandidate(machineId, candidate.candidate);
-      const runtimes = summary.runtimes?.filter(runtime => runtime.healthy !== false)
+      const runtimes = enabledRuntimes(summary)?.filter(runtime => runtime.healthy !== false)
         .map(runtime => runtimeNames[runtime.id]) ?? [];
       return { ok: true, project: { id, machineId, name: candidate.name, remote: candidate.remote ?? null,
         branch: candidate.branch ?? null, lastUsedAt: candidate.lastUsedAt, runtimes } };
@@ -331,7 +335,8 @@ export class MachineDirectory implements ProjectSource {
         id, name: isMachineName(summary?.name, id) ? machineName(summary, id) : unnamedLabel(++unnamed), ...(!isMachineName(summary?.name, id) && { unnamed: true as const }), online: this.online?.has(id) ?? false,
         presenceUnknown: this.online === null, lastSeen: "", ...(lastSeenAt !== undefined && { lastSeenAt }),
         ...(summary && { inventorySeq: summary.seq }), ...(summary?.machineSettings && { machineSettings: summary.machineSettings }),
-        runtimes: summary?.runtimes ?? null,
+        ...(summary?.runtimes && { installedRuntimes: summary.runtimes }),
+        runtimes: enabledRuntimes(summary),
         ...(summary?.directLan && { directLanEnabled: summary.directLan.enabled }),
         ...(summary?.sshHost && { sshHost: summary.sshHost }),
         ...(summary?.homeDirectory && { homeDirectory: summary.homeDirectory }),

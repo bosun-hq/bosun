@@ -197,8 +197,12 @@ test("chart legend hides a runtime, the tooltip follows, and the last visible ru
   // A hidden runtime stays in the legend, unchecked; hiding the last visible one is refused.
   expect(app.shows("id:usage-chart-legend:Codex")).toBe(true);
   await app.press("id:usage-chart-legend:Claude Code");
+  await app.hover("id:usage-col:24");
+  await app.waitFor("id:usage-tooltip");
   expect(app.shows("id:usage-tooltip >> text:Claude Code")).toBe(true);
   await app.press("id:usage-chart-legend:Codex");
+  await app.hover("id:usage-col:24");
+  await app.waitFor("id:usage-tooltip");
   expect(app.shows("id:usage-tooltip >> text:Codex")).toBe(true);
 });
 

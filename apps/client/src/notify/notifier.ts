@@ -2,6 +2,7 @@
 // and the result goes to the system's notification center, or to in-app banners while the system
 // one is unavailable (an unsigned dev build, permission not given). Presses deep-link to the
 // thread and item. Settings are this device's own.
+import { runtimeByLabel } from "../data/runtime-registry";
 import { batch, effect, lifecycle, platform, signal, Storage, untracked } from "nsh";
 import { targetPlace } from "../data/subtask-target";
 import { notifiableTitle } from "../data/threadTitle";
@@ -142,6 +143,9 @@ export function createNotifier(store: Store, options: NotifierOptions = {}) {
     if (e.type === "item") policy.updateWaiting(e.threadId, e.item.id, itemNotificationKind(e.item));
     for (const s of tracker.take(e)) {
       if (e.type === "limit") policy.updateLimit(s);
+      const thread = untracked(store.threads).find(row => row.id === s.threadId);
+      const rt = runtimeByLabel(thread?.location.runtime);
+      if (thread && rt && store.machine(thread.location.machineId)?.machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;
       policy.offer(s);
     }
   };
