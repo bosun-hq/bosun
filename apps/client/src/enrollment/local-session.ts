@@ -807,11 +807,17 @@ export async function openNativeLocalSession(
     if (attaching) return attaching.done;
     const abort = new AbortController();
     const lifetime = AbortSignal.any([signal, abort.signal]);
-    const done = attach(target, lifetime).catch(async error => {
-      lifetime.throwIfAborted();
-      if (!(error instanceof LocalRelayUnavailable) && error?.name !== "TimeoutError") throw error;
-      await attach(target, lifetime);
-    }).finally(() => { attaching = undefined; });
+    const reconnect = async () => {
+      for (let attempt = 1; ; attempt++) {
+        try { return await attach(target, lifetime); }
+        catch (error) {
+          lifetime.throwIfAborted();
+          if (attempt >= 5 || (!(error instanceof LocalRelayUnavailable) && error?.name !== "TimeoutError")) throw error;
+          await waitForPair(new Promise(resolve => setTimeout(resolve, attempt * 1000)), lifetime);
+        }
+      }
+    };
+    const done = reconnect().finally(() => { attaching = undefined; });
     attaching = { abort, done };
     return done;
   }
