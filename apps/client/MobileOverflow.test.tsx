@@ -344,7 +344,7 @@ for (const width of WIDTHS) {
     expect(tab.h).toBeGreaterThanOrEqual(44 - EPS);
   });
 
-  test(`usage cost chart (7d) at ${width}pt: X-axis labels never overlap and ticks stay inside chart bounds`, async () => {
+  test(`usage swimlanes (7d) at ${width}pt: the three shared time labels stay inside chart bounds and never overlap`, async () => {
     const app: App = await open("./testing/MobileOverflowApp.tsx", { platform: "ios", width, height: 700, host: { params: { scene: "usage", usageMode: "cost" } } });
     await app.waitFor("id:usage-tab:0");
     await app.press("id:usage-tab:0");
@@ -356,24 +356,17 @@ for (const width of WIDTHS) {
     for (const [name, [x, y, w, h]] of Object.entries(JSON.parse(line.slice("frames:".length)) as Record<string, number[]>)) f[name] = { x: x!, y: y!, w: w!, h: h! };
     const chart = f["row:usage-chart"]!;
     expect(chart).toBeDefined();
-    // Every Y-axis tick stays inside the chart vertically (top tick must not poke above chart.y) and within the left gutter.
-    const yticks = Object.entries(f).filter(([k]) => k.startsWith("row:usage-ytick:")).map(([, r]) => r);
-    expect(yticks.length).toBeGreaterThan(0);
-    for (const tick of yticks) {
-      expect(tick.y).toBeGreaterThanOrEqual(chart.y - EPS);
-      expect(tick.x).toBeGreaterThanOrEqual(chart.x - EPS);
-      expect(tick.h).toBeLessThanOrEqual(18 + EPS);
-    }
-    const maxYTickRight = Math.max(...yticks.map((t) => right(t)));
-    // Visible X-axis labels stay within the plot area (right of Y-axis ticks, inside chart right edge) and never overlap each other.
+    expect(chart.x).toBeGreaterThanOrEqual(-EPS);
+    expect(right(chart)).toBeLessThanOrEqual(width + EPS);
+    // The mobile lane header gives the amount. All runtimes share one horizontal time scale.
     const xlabels = Object.entries(f)
       .filter(([k]) => k.startsWith("row:usage-xlabel:"))
       .sort(([a], [b]) => Number(a.split(":").pop()) - Number(b.split(":").pop()))
       .map(([, r]) => r);
-    expect(xlabels.length).toBeGreaterThanOrEqual(2);
+    expect(xlabels.length).toBe(3);
     for (let i = 0; i < xlabels.length; i++) {
       const cur = xlabels[i]!;
-      expect(cur.x).toBeGreaterThanOrEqual(maxYTickRight + 2 - EPS);
+      expect(inside(cur, chart)).toBe(true);
       expect(right(cur)).toBeLessThanOrEqual(right(chart) + EPS);
       if (i > 0) expect(cur.x).toBeGreaterThanOrEqual(right(xlabels[i - 1]!) + 2 - EPS);
     }

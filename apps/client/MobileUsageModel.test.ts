@@ -80,11 +80,12 @@ test("without account ids each machine's active account is one row, named by the
   expect(rows[1]!.low).toBe(false);
 });
 
-test("amber is under 15%, at a limit, and not above", () => {
+test("amber is at or under 15%, at a limit, and not above", () => {
   const rows = (r: number | null, limited = false) => limitsView([reported("a", "A", [claude([{ id: "use_a", windows: [win("weekly", r, 600, limited)] }])])], "connected", NOW)
     .sections[0]!.blocks[0]!;
   expect(rows(0.149).headline.low).toBe(true);
-  expect(rows(0.15).headline.low).toBe(false);
+  expect(rows(0.15).headline.low).toBe(true);
+  expect(rows(0.151).headline.low).toBe(false);
   expect(rows(0.9, true).headline.low).toBe(true);
   expect(rows(null, true).headline).toMatchObject({ kind: "limited", text: "已达上限" });
   expect(rows(null).headline).toMatchObject({ kind: "unknown", text: "未知" });

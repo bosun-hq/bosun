@@ -41,7 +41,11 @@ mount(() => {
   }
   const source: DataSource = Object.assign(models, { commandActions });
   const store = createStore(source);
-  void store.load();
+  void store.load().then(() => {
+    if (host.params.noRuntime) store.machines.update(machines => machines.map(m => ({
+      ...m, runtimes: m.runtimes?.map(rt => ({ ...rt, login: "logged_out" as const })) ?? null,
+    })));
+  });
   const projects: ProjectSource | undefined = host.params.bare ? undefined
     : host.params.projects === "none" ? { async projects() { return []; } } : new FakeProjectSource();
   const record = <Text testID="created-input" class="absolute opacity-0">{created()}</Text>;
