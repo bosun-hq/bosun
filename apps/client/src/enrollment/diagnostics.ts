@@ -6,7 +6,7 @@ import { ProtocolError } from "@bosun/protocol";
 import { classifyEnrollmentError, isCancelled, redactForLog } from "./errors";
 
 /** Distinguish a temporarily locked store from an unreadable local store or identity. */
-export type LocalProblem = "locked" | "unreadable";
+export type LocalProblem = "locked" | "busy" | "unreadable";
 
 const unreadableDeviceKeys = new Set(["missing_device_key", "invalid_device_key", "wrong_device_key"]);
 
@@ -22,7 +22,8 @@ export function linuxCredentialProblem(error: unknown): "locked" | "unavailable"
 
 export function localProblem(error: unknown): LocalProblem | null {
   const text = textOf(error);
-  if (/STORE_CREDENTIAL_LOCKED|DEVICE_CREDENTIAL_LOCKED|LINUX_CREDENTIAL_LOCKED|STORE_BUSY|STORE_OPENING|credential store is locked|was cancelled/.test(text)) return "locked";
+  if (/\bSTORE_BUSY\b/.test(text)) return "busy";
+  if (/STORE_CREDENTIAL_LOCKED|DEVICE_CREDENTIAL_LOCKED|LINUX_CREDENTIAL_LOCKED|STORE_OPENING|credential store is locked|was cancelled/.test(text)) return "locked";
   if (/STORE_CREDENTIAL_MISSING|STORE_UNREADABLE/.test(text)) return "unreadable";
   if (error instanceof ProtocolError && (unreadableDeviceKeys.has(error.code) || error.code === "invalid_identity_state")) return "unreadable";
   return null;

@@ -4,6 +4,7 @@
   "version": "0.1.2",
   "build": 3,
   "nsh": ">=0.6.1, <0.7",
+  "singleInstance": true,
   "appearance": "system",
   "theme": "theme.json",
   "rust": ["ext/secure-store", "ext/local-store", "ext/editor", "ext/pdf-preview", "ext/attachment-export", "ext/power", "ext/live-activity", "ext/private-websocket", "ext/preview", "ext/artifact-host"],
