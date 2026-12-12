@@ -220,6 +220,16 @@ export class CommandClient {
     await this.sendTo(target, { ...source, op: "machine_usage_source_add", expiresAt: Date.now() + 30_000 });
   }
 
+  async refreshUsageSource(target: string, sourceId: string): Promise<void> {
+    const body = parseMachineSettingsCommand({ op: "machine_usage_source_refresh", sourceId, expiresAt: Date.now() + 30_000 });
+    await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
+  }
+
+  async removeUsageSource(target: string, sourceId: string): Promise<void> {
+    const body = parseMachineSettingsCommand({ op: "machine_usage_source_remove", sourceId, expiresAt: Date.now() + 30_000 });
+    await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
+  }
+
   async setRuntimeEnabled(target: string, runtime: string, enabled: boolean, ifRevision: number): Promise<void> {
     const body = parseMachineSettingsCommand({ op: "machine_runtime_set", runtime, enabled, ifRevision, expiresAt: Date.now() + 30_000 });
     await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));

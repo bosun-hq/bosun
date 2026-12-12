@@ -573,7 +573,7 @@ export class InventoryPublisher {
   private body(at: number): Inventory {
     const { name, inventory, sshHost, homeDirectory } = this.options;
     const machineSettings = this.options.machineSettings?.();
-    const { name: label, runtimePreferences, usageSources, ...settings } = machineSettings ?? {};
+    const { name: label, runtimePreferences, usageSources, usageSourceActions, ...settings } = machineSettings ?? {};
     // A runtime row lists the execution profiles this writer runs now, only once profiles are enforced.
     const rows = inventory.inventory();
     const runtimes = this.ready || (this.options.publishInitialRuntimes && rows.length > 0) ? summarize(rows, inventory.rateLimits(), at,
@@ -611,7 +611,8 @@ export class InventoryPublisher {
     // Profile subtasks and the permission each rule grants for them are published only once profiles are enforced.
     const profileChildren = profilesEnforced() && this.options.taskProfileChildren?.() === true;
     const taskProfilePolicy = profileChildren ? this.options.taskProfilePolicy?.() : undefined;
-    return { name: label ?? name, at, ...(runtimePreferences && {runtimePreferences}), ...(usageSources && {usageSources}), ...(machineSettings && { machineSettings: settings as MachineSettings }),
+    return { name: label ?? name, at, ...(runtimePreferences && {runtimePreferences}), ...(usageSources && { usageSources }),
+      ...(usageSourceActions && { usageSourceActions }), ...(machineSettings && { machineSettings: settings as MachineSettings }),
       taskRefCopies: true, taskOrchestrationV1: true, clientTaskSend: true, prCheckoutRefusalDetails: true, sendNotAfter: true,
       ...(this.options.taskUserRetry?.() === true && { taskUserRetry: true as const }),
       // The actions on paused work are rolled out with profile enforcement.
@@ -748,7 +749,7 @@ export class InventoryPublisher {
     // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
     const updates = this.options.runtimeUpdates?.();
     if (updates) attachRuntimeUpdates(body, updates, budget);
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

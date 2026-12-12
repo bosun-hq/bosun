@@ -21,6 +21,8 @@ export interface Inventory {
   machineSettings?: MachineSettings;
   runtimePreferences?: MachineSettings["runtimePreferences"];
   usageSources?: MachineSettings["usageSources"];
+  /** Sent outside the closed settings object so older clients can still read their settings. */
+  usageSourceActions?: true;
   terminalInstance?: string;
   terminalPolicy?: TerminalPolicySnapshot;
   runtimeBilling?: RuntimeBillingSnapshot;
@@ -219,9 +221,10 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     else delete inventory.runtimeQuota;
   }
   if (author.role === "machine" && isObj(inventory.machineSettings) &&
-      (inventory.runtimePreferences !== undefined || inventory.usageSources !== undefined)) {
+      (inventory.runtimePreferences !== undefined || inventory.usageSources !== undefined || inventory.usageSourceActions === true)) {
     const settings = readMachineSettings({ ...inventory.machineSettings,
-      runtimePreferences: inventory.runtimePreferences, usageSources: inventory.usageSources });
+      runtimePreferences: inventory.runtimePreferences, usageSources: inventory.usageSources,
+      usageSourceActions: inventory.usageSourceActions });
     if (settings) inventory.machineSettings = settings;
   }
   return { envelope: env, inventory: inventory as Inventory };

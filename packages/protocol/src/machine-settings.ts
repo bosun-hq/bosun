@@ -5,7 +5,8 @@ import { isPolicyRevision, type TaskPolicyRule, type TaskPolicySummary } from ".
 import { ProtocolError } from "./validate.ts";
 
 export const MACHINE_SETTINGS_NETWORK_OPS: ReadonlySet<string> = new Set([
-  "machine_status_get", "machine_usage_source_add", "machine_runtime_set", "machine_rename", "machine_task_policy_set",
+  "machine_status_get", "machine_usage_source_add", "machine_usage_source_refresh", "machine_usage_source_remove",
+  "machine_runtime_set", "machine_rename", "machine_task_policy_set",
 ]);
 export const MACHINE_SETTINGS_TTL_MS = 300_000;
 export const MAX_MACHINE_TASK_POLICY_BYTES = 64 * 1024;
@@ -49,6 +50,7 @@ export interface UsageSourceReport {
 
 export interface MachineSettings {
   usageSources?: UsageSourceReport[];
+  usageSourceActions?: true;
   runtimePreferences?: { revision: number; disabled: string[] };
   daemonVersion: string;
   registeredProjects: number;
@@ -70,6 +72,8 @@ export interface MachineSettingsReadOptions { profiles?: boolean }
 type Revisioned = { ifRevision: number; expiresAt: number };
 export type MachineSettingsCommand =
   | { op: "machine_status_get"; expiresAt: number }
+  | { op: "machine_usage_source_refresh"; sourceId: string; expiresAt: number }
+  | { op: "machine_usage_source_remove"; sourceId: string; expiresAt: number }
   | ({ op: "machine_runtime_set"; runtime: string; enabled: boolean } & Revisioned)
   | ({ op: "machine_rename"; name: string } & Revisioned)
   | ({ op: "machine_task_policy_set"; patch: MachineTaskPolicyPatch } & Revisioned)
@@ -108,6 +112,10 @@ export function parseMachineSettingsCommand(body: Record<string, unknown>, optio
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) throw invalid();
   const common = ["op", "ckpt", "expiresAt"];
   if (op === "machine_status_get" && only(body, ...common)) return { op, expiresAt };
+  if (op === "machine_usage_source_refresh" || op === "machine_usage_source_remove") {
+    if (!only(body, ...common, "sourceId") || typeof body.sourceId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(body.sourceId)) throw invalid();
+    return { op, sourceId: body.sourceId, expiresAt };
+  }
   if (op === "machine_remove" && only(body, ...common, "machine") && machineId(machine)) return { op, machine, expiresAt };
   if (!isPolicyRevision(ifRevision)) throw invalid();
   if (op === "machine_runtime_set" && only(body, ...common, "ifRevision", "runtime", "enabled") &&
@@ -145,7 +153,7 @@ function readTaskPolicy(value: unknown): MachineTaskPolicy | undefined {
 }
 
 export function readMachineSettings(value: unknown): MachineSettings | undefined {
-  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
+  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "usageSourceActions", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
   const { daemonVersion, registeredProjects, labelRevision, nativeImportConsent } = value;
   if (!text(daemonVersion) || !isPolicyRevision(registeredProjects) || !isPolicyRevision(labelRevision)) return;
   const taskPolicy = readTaskPolicy(value.taskPolicy);
@@ -156,6 +164,7 @@ export function readMachineSettings(value: unknown): MachineSettings | undefined
   const prefs = value.runtimePreferences;
   const runtimePreferences = object(prefs) && isPolicyRevision(prefs.revision) && Array.isArray(prefs.disabled) &&
     prefs.disabled.length <= 64 && prefs.disabled.every(policyId) ? { revision: prefs.revision, disabled: prefs.disabled } : undefined;
-  return { daemonVersion, registeredProjects, labelRevision, ...(usageSources && {usageSources}), ...(runtimePreferences && { runtimePreferences }),
+  return { daemonVersion, registeredProjects, labelRevision, ...(usageSources && { usageSources }),
+    ...(value.usageSourceActions === true && { usageSourceActions: true }), ...(runtimePreferences && { runtimePreferences }),
     ...(typeof nativeImportConsent === "boolean" && { nativeImportConsent }), ...(taskPolicy && { taskPolicy }) };
 }

@@ -31,6 +31,8 @@ function configure(body: Record<string, unknown>) {
 }
 
 export class HttpUsage {
+  private readonly active = new Map<string, AbortController>();
+
   constructor(private db: Database, private scope: string, private interval: number) {
     db.run(`CREATE TABLE IF NOT EXISTS usage_sources (
       scope TEXT NOT NULL, id TEXT NOT NULL, runtime TEXT NOT NULL, config TEXT NOT NULL, report TEXT NOT NULL,
@@ -53,14 +55,40 @@ export class HttpUsage {
       .map(row => JSON.parse(row.report));
   }
 
-  async refresh(now: number, disabled: string[]) {
+  private find(id: string) {
+    const row = this.db.query<Source, [string, string]>("SELECT * FROM usage_sources WHERE scope=? AND id=?").get(this.scope, id);
+    if (!row) throw invalid();
+    return row;
+  }
+
+  /** A manual refresh uses the same schedule and network checks as a background read. */
+  requestRefresh(id: string, disabled: string[]) {
+    if (disabled.includes(this.find(id).runtime)) throw new ProtocolError("unavailable", "Runtime disabled");
+    if (!this.active.has(id)) {
+      this.db.query("UPDATE usage_sources SET next=0 WHERE scope=? AND id=?").run(this.scope, id);
+    }
+  }
+
+  async remove(id: string) {
+    const config: Config = JSON.parse(this.find(id).config);
+    // Never lose the handle for removing a stored key or private URL on a keychain failure.
+    if (config.keyed || config.privateUrl) {
+      await Bun.secrets.delete({ service: "bosun-usage", name: this.scope + "/" + id });
+    }
+    this.active.get(id)?.abort();
+    this.db.query("DELETE FROM usage_sources WHERE scope=? AND id=?").run(this.scope, id);
+  }
+
+  async refresh(now: number, disabled: string[], sourceId?: string) {
     const rows = this.db.query<Source, [string, number]>("SELECT * FROM usage_sources WHERE scope=? AND next<=?").all(this.scope, now);
-    await Promise.all(rows.filter(row => !disabled.includes(row.runtime)).map(async row => {
+    await Promise.all(rows.filter(row => (!sourceId || sourceId === row.id) &&
+      !this.active.has(row.id) && !disabled.includes(row.runtime)).map(async row => {
       if (!this.db.query("UPDATE usage_sources SET next=? WHERE scope=? AND id=? AND next<=?")
         .run(now + this.interval, this.scope, row.id, now).changes) return;
       const config: Config = JSON.parse(row.config);
       const report: UsageSourceReport = JSON.parse(row.report);
       const abort = new AbortController();
+      this.active.set(row.id, abort);
       const timer = setTimeout(() => abort.abort(), 7000);
       try {
         const headers = new Headers({ Accept: "application/json" });
@@ -105,7 +133,11 @@ export class HttpUsage {
         const message = err instanceof Error ? err.message : "";
         report.error = /^(HTTP \d{3}|安全存储中没有密钥|响应为空|响应过大|响应不是 JSON|映射字段缺失或不是数字)$/.test(message)
           ? message : abort.signal.aborted ? "请求超时" : "无法读取用量来源";
-      } finally { clearTimeout(timer); abort.abort(); }
+      } finally {
+        clearTimeout(timer);
+        abort.abort();
+        this.active.delete(row.id);
+      }
       this.db.query("UPDATE usage_sources SET report=? WHERE scope=? AND id=?").run(JSON.stringify(report), this.scope, row.id);
     }));
   }

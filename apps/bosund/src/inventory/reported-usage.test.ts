@@ -74,3 +74,33 @@ test("Antigravity CLI windows preserve the reported group, percentage and reset"
     { label: "Standard · weekly 剩余", value: 76, unit: "%", at: 1000, resetAt: Date.parse(reset) },
   ]);
 });
+
+test("manual refresh and removal affect only the selected source in the current scope", async () => {
+  const db = new Database(":memory:");
+  const calls: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    calls.push(new URL(request.url).pathname);
+    return Response.json({ balance: calls.length });
+  } });
+  try {
+    const first = new HttpUsage(db, "first", 600000);
+    const second = new HttpUsage(db, "second", 600000);
+    const config = { runtime: "codex", fields: { balance: "balance" }, header: "", key: "" };
+    for (const source of [first, second]) {
+      for (const id of ["a", "b"]) await source.add(id, { ...config, url: new URL(id, server.url).href });
+    }
+    expect(() => first.requestRefresh("a", ["codex"])).toThrow();
+    await first.refresh(100, []);
+    calls.length = 0;
+    first.requestRefresh("b", []);
+    await first.refresh(101, [], "b");
+    expect(calls).toEqual(["/b"]);
+    await first.remove("a");
+    expect(first.reports().map(r => r.id)).toEqual(["b"]);
+    expect(second.reports().map(r => r.id)).toEqual(["a", "b"]);
+    expect(() => first.requestRefresh("a", [])).toThrow();
+  } finally {
+    server.stop(true);
+    db.close();
+  }
+});
