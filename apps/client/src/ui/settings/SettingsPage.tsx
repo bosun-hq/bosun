@@ -45,7 +45,7 @@ const navigation: NavItem[] = [
   { id: "chat", label: "聊天", icon: "chat", group: 0 },
   { id: "machines", label: "机器", icon: "monitor", group: 1 },
   { id: "projects", label: "项目", icon: "folder", group: 1 },
-  { id: "runtimes", label: "运行时", icon: "runtimes", group: 1 },
+  { id: "runtimes", label: "智能体", icon: "runtimes", group: 1 },
   { id: "permissions", label: "权限", icon: "shield", group: 1 },
   { id: "account", label: "账号与设备", icon: "user", group: 2 },
   { id: "privacy", label: "隐私与加密", icon: "privacy", group: 2 },
@@ -228,7 +228,7 @@ export function SettingsPage(props: SettingsPageProps) {
       </View></If>
       <View testID="settings-panel" class="mx-3 mb-3 min-h-0 flex-1 overflow-hidden rounded-[24px] border border-hairline bg-surface shadow-xs">
       <Scroll testID="chat-settings-scroll" class="min-h-0 flex-1">
-        <View class="w-full max-w-[768px] self-center pb-12 pt-8" classList={{ "px-6": !compact(), "px-4": compact() }}>
+        <View class="w-full self-center pb-12 pt-8" classList={{ "max-w-[1060px]": page() === "runtimes" || page() === "machines", "max-w-[768px]": page() !== "runtimes" && page() !== "machines", "px-6": !compact(), "px-4": compact() }}>
           <If when={resetError()}><Text class="mb-4 text-sm text-danger">窗口标题偏好未能保存，请重试。</Text></If>
           <If when={page() === "chat"}><ChatPage store={props.store} windowTitle={props.windowTitle} /></If>
           <If when={page() === "machines" && machine()}>{() => <MachinePage machine={machine()!} store={props.store}

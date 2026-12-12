@@ -46,6 +46,14 @@ const advertised = (labelRevision = 2, taskPolicy: MachineTaskPolicy | undefined
   ({ daemonVersion: "0.1.0", registeredProjects: 3, labelRevision, ...(taskPolicy && { taskPolicy }) });
 const machines = (): Machine[] => [
   { id: "mac-mini", name: host.params.unnamed === "1" ? UNNAMED_MACHINE : "Mac mini", ...(host.params.unnamed === "1" && { unnamed: true as const }), os: "macOS", online: true, lastSeen: "刚刚", machineSettings: advertised(),
+    ...(host.params.runtimes && {
+      machineSettings: { ...advertised()!, runtimePreferences: { revision: 4, disabled: ["claude"] } },
+      runtimes: [{ id: "codex" as const, login: "logged_in" as const, version: "1.2.0", limits: [], accountCount: 1 }],
+      installedRuntimes: [
+        { id: "claude" as const, login: "logged_in" as const, version: "2.3.0", limits: [], accountCount: 1 },
+        { id: "codex" as const, login: "logged_in" as const, version: "1.2.0", limits: [], accountCount: 1 },
+      ],
+    }),
     ...(host.params.profiles && { taskProfileChildren: true as const, taskProfilePolicy: {
       revision: host.params.profiles === "stale" ? 3 : 4, default: [],
       peers: host.params.profiles === "peer" ? [{ source: "dev-vm", profiles: ["dsh_native_default" as const] }] : [],
@@ -117,6 +125,10 @@ mount(() => {
     createThread: unavailable, promoteQueued: unavailable, retryQueued: unavailable, answer: unavailable,
     provideSecret: unavailable, declineSecret: unavailable, deleteSecret: unavailable,
     ...(host.params.ops === "none" ? {} : {
+      async refreshRuntimes(id) { note(JSON.stringify({ op: "runtime_refresh", id })); },
+      async setRuntimeEnabled(id, runtime, enabled, revision) {
+        note(JSON.stringify({ id, runtime, enabled, revision }));
+      },
       renameMachine: (id, name, ifRevision) => edit(JSON.stringify({ op: "machine_rename", machine: id, name, ifRevision }),
         () => change(id, machine => ({ ...machine, name, machineSettings: { ...machine.machineSettings!, labelRevision: ifRevision + 1 } }))),
       setMachineTaskPolicy: (id, patch, ifRevision) => edit(JSON.stringify({ op: "machine_task_policy_set", machine: id, patch, ifRevision }),
@@ -154,7 +166,7 @@ mount(() => {
     async projects() { return projects.map(project => ({ ...project })); },
     subscribeProjects(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
-  Object.assign(source, { commandActions, projectSource });
+  Object.assign(source, { commandActions, projectSource, ...(host.params.runtimes && {machines: async () => machines()}) });
   store = createStore(source, undefined, undefined, memoryChatSettings());
   void store.load().then(() => {
     store.machines.set(host.params.only ? machines().slice(0, 1) : machines());

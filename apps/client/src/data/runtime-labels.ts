@@ -10,7 +10,7 @@ const loginLabels: Record<RuntimeSummary["login"], string> = {
   logged_in: "已登录", logged_out: "未登录", unknown: "登录状态未知",
 };
 
-const windowLabels: Record<RuntimeLimitSummary["window"], string> = {
+export const windowLabels: Record<RuntimeLimitSummary["window"], string> = {
   five_hour: "5 小时额度", weekly: "每周额度", primary: "主要额度", secondary: "次要额度", unknown: "额度",
 };
 

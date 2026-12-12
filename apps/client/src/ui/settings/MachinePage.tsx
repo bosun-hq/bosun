@@ -1,95 +1,21 @@
+import { RuntimeRows } from "./RuntimeList";
 import { effect, signal, Text, View, windowSize } from "nsh";
-import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
 import type { WorkspaceCleanupAfter } from "@bosun/protocol";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
 import { UsageSources } from "./UsageSources";
-import { Button, Dot, RuntimeTile } from "../kit";
-import { measured } from "../measure";
+import { Button, Dot } from "../kit";
 import { Glyph } from "./AccountPage";
 import { machineEditor } from "./machine-editor";
-import { cleanupOptions, machineStatus, resetText } from "./machine-model";
+import { cleanupOptions, machineStatus } from "./machine-model";
 import { McpSections } from "./McpSection";
 import { EditNote, IntakeSections, RenameDialog, type RemovalTarget, type RenameTarget } from "./MachineIntake";
 import { Choice, Section, SettingRow, Toggle } from "./parts";
 import type { LocalService } from "../local-service/service";
 import { LocalServiceSection } from "../local-service/SettingsSection";
 import { ScratchSection } from "./ScratchSection";
-import { EXPERIMENTAL_TAG, runtimeNames } from "../../data/runtime-labels";
-import { runtimeRowBlock } from "../../data/native-profiles";
-import { runtimeById, settingsRuntimes } from "../../data/runtime-registry";
 import { RUNTIME_CREDENTIAL_STATEMENT } from "../../data/sign-in-commands";
-import { SignInButton } from "../SignInSheet";
-import { RuntimeUpdateLines, RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
-
-/** One runtime of one machine, as the board draws it. Shared by the machine page and the runtimes page. */
-export function RuntimeRow(props: { id: RuntimeSummary["id"]; machine: Machine; last?: boolean; install?: boolean;
-  /** For the update hint's actions; `leave` closes the page when a terminal opens. */ store?: Store | undefined; leave?: (() => void) | undefined }) {
-  const runtime = () => (props.machine.installedRuntimes ?? props.machine.runtimes)?.find(runtime => runtime.id === props.id);
-  const prefs = () => props.machine.machineSettings?.runtimePreferences;
-  const details = signal(false);
-  const failed = signal(false);
-  const busy = signal(false);
-  const limit = () => runtime()?.limits.find(limit => limit.remaining !== null && runtimeLimitIsCurrent(limit, Date.now()));
-  const privacy = () => {
-    const privacy = runtime()?.privacy;
-    const state = (value: boolean | null | undefined) => value === false ? "已关闭" : value === true ? "已开启" : undefined;
-    const parts = [state(privacy?.sessionLogUpload) && `会话日志上传${state(privacy?.sessionLogUpload)}`,
-      state(privacy?.telemetry) && `遥测${state(privacy?.telemetry)}`].filter(Boolean);
-    return parts.join("，");
-  };
-  return <View testID={`settings-runtime:${props.machine.id}:${props.id}`}
-    class={`min-h-[65px] flex-row items-center gap-4 px-1 py-3 ${props.last ? "" : "border-b border-hairline"}`}>
-    <If when={prefs()}><RuntimeTile runtime={runtimeNames[props.id]} size={20} brand /></If>
-    <View class="min-w-0 flex-1 gap-0.5">
-      <View class="flex-row flex-wrap items-baseline gap-x-2 gap-y-0.5"
-        {...(prefs() && {role: "button" as const, accessibilityLabel: runtimeNames[props.id] + " 详情", onPress: () => details.set(!details())})}>
-        <Text class="shrink-0 text-sm font-medium" classList={{ "text-title": !!runtime(), "text-subtitle": !runtime() }}>{runtimeNames[props.id]}</Text>
-        <If when={runtime()?.version}><Text class="min-w-0 shrink font-mono text-xs text-description">{runtime()?.version}</Text></If>
-        <If when={runtimeById(props.id)?.experimental}><Text testID={`settings-runtime-tag:${props.id}`} class="shrink-0 text-xs text-description">{EXPERIMENTAL_TAG}</Text></If>
-      </View>
-      <If when={runtime()} else={<Text class="text-xs leading-4 text-description">这台机器上未安装</Text>}>
-        <If when={runtimeById(props.id)?.settings.privacy && privacy()}><Text class="text-xs leading-4 text-description">{privacy()}</Text></If>
-        <If when={runtimeRowBlock(props.id, runtime(), "")}>
-          {(reason) => <Text testID={`settings-runtime-blocked:${props.machine.id}:${props.id}`} class="text-xs leading-4 text-warning-fg">{reason()}</Text>}
-        </If>
-        <If when={limit()}>{(item) => {
-          const fillPct = () => Math.round(Math.max(0, Math.min(1, item().remaining ?? 0)) * 100);
-          return <View class="mt-1 flex-row flex-wrap items-center gap-x-2.5 gap-y-1">
-            <View ref={measured(`desk:settings-rt-track:${props.id}`)} accessibilityLabel={`额度剩余 ${Math.round((item().remaining ?? 0) * 100)}%`}
-              class="h-1 min-w-[100px] max-w-[240px] flex-1 overflow-hidden rounded-full bg-fill">
-              <View ref={measured(`desk:settings-rt-fill:${props.id}`)} class="h-1 rounded-full bg-primary" style={{ width: `${fillPct()}%` }} />
-            </View>
-            <Text class="shrink-0 text-xs leading-4 text-description">{`剩余 ${Math.round((item().remaining ?? 0) * 100)}%${item().resetAt ? `，${resetText(item().resetAt!, Date.now())}` : ""}`}</Text>
-          </View>;
-        }}</If>
-        <If when={details()}><Text class="text-xs text-description">{runtime()?.healthy === false ? "不可用" : runtime()?.healthy ? "可用" : "状态未知"}</Text></If>
-        <RuntimeUpdateLines id={props.id} machine={props.machine} store={props.store} leave={props.leave} />
-      </If>
-    </View>
-    <If when={runtime()?.login === "logged_in" || runtime()?.login === "logged_out"}>
-      <View class="shrink-0 flex-row items-center gap-1.5">
-        <Dot color={runtime()?.login === "logged_in" ? "bg-success" : "bg-helper"} />
-        <Text class="text-sm text-subtitle">{runtime()?.login === "logged_in" ? "已登录" : "未登录"}</Text>
-      </View>
-    </If>
-    <If when={runtime() && prefs() && props.store?.source.commandActions?.setRuntimeEnabled}>
-      <Button label="详情" compact variant="tertiary" onPress={() => details.set(!details())} />
-      <Toggle id={`runtime-enabled:${props.machine.id}:${props.id}`} label={`启用 ${runtimeNames[props.id]}`}
-        value={!prefs()?.disabled.includes(props.id)} disabled={busy() || !props.machine.online}
-        onChange={async enabled => {
-          busy.set(true);
-          failed.set(false);
-          try { await props.store!.source.commandActions!.setRuntimeEnabled!(props.machine.id, props.id, enabled, prefs()!.revision); }
-          catch { failed.set(true); }
-          finally { busy.set(false); }
-        }} />
-      <If when={failed()}><Text class="text-xs text-danger">未能保存，请重试。</Text></If>
-    </If>
-    <If when={prefs() && runtime()?.login === "unknown"}><Text class="text-xs text-description">登录状态未知</Text></If>
-    <SignInButton machine={props.machine} runtime={props.id} />
-  </View>;
-}
+import { RuntimeUpdateSettingRow, RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
 /**
  * State of the automatic cleanup of this machine's isolated workspaces (#315). Offered only while the machine is reachable,
@@ -175,14 +101,6 @@ function PrivateNetworkRow(props: { machine: Machine; store: Store }) {
   </If>;
 }
 
-/** One machine's runtime rows, in settings order: a runtime listed only where it is reported has none elsewhere. */
-export function RuntimeRows(props: { machine: Machine; install?: boolean; store?: Store | undefined; leave?: (() => void) | undefined }) {
-  const listed = () => settingsRuntimes(props.machine.installedRuntimes ?? props.machine.runtimes ?? []).filter(row => !props.machine.installedRuntimes || props.machine.installedRuntimes.some(rt => rt.id === row.id));
-  return <Each of={listed()}>{(runtime, index) =>
-    <RuntimeRow id={runtime().id} machine={props.machine} install={props.install} last={index() === listed().length - 1}
-      store={props.store} leave={props.leave} />}</Each>;
-}
-
 /** Header, runtimes, the board's intake and removal sections, and workspace cleanup. */
 export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void; leave?: () => void;
   /** Given only to the page of this Mac, and only where the host supplies the local-service port. */ localService?: LocalService }) {
@@ -209,8 +127,8 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
     </View>
     <If when={props.localService}>{service => <LocalServiceSection service={service()} />}</If>
     <If when={props.machine.runtimes}>
-      <Section title="运行时">
-        <RuntimeRows machine={props.machine} install store={props.store} leave={props.leave} />
+      <Section title="智能体">
+        <RuntimeRows machine={props.machine} store={props.store} leave={props.leave} />
         <If when={props.store?.source.commandActions?.addUsageSource && props.machine.machineSettings?.usageSources}>
           <UsageSources machine={props.machine} store={props.store!} />
         </If>
