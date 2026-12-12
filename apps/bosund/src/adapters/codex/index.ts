@@ -1705,7 +1705,7 @@ class CodexAdapter implements RuntimeAdapter {
       if (!card) return;
       const sink = open({ generation: this.runtimeGen, parentSession, child, card: card.item });
       if (!sink) return;
-      this.children.set(child, { ...card, data: { ...card.data, childThread: sink.thread } });
+      if (sink.thread !== null) this.children.set(child, { ...card, data: { ...card.data, childThread: sink.thread } });
       const transcript = new ChildTranscript(child, run.root, sink, this.now);
       const childTurns = (run.childTurns ??= new Map());
       const seenTurns = childTurns.get(child) ?? new Set<string>();

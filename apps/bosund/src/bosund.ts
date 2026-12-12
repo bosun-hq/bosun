@@ -6090,6 +6090,13 @@ export class Bosund {
     if (card?.kind !== "subagent" || card.native?.provider !== CODEX.id || card.native.thread !== binding.parentSession ||
         card.data.origin !== "native" || card.data.parent !== binding.parentSession || card.data.nativeChild !== binding.child) return;
 
+    if (info.project === null) {
+      if (card.data.childThread !== undefined || !this.scratchValid(info)) return;
+      // Scratch has a single owner. Observe verified turns for approvals on that parent,
+      // without creating another thread with its private cwd or publishing worker content.
+      return { thread: null, record() {}, frame() {} };
+    }
+
     let thread: string;
     if (typeof card.data.childThread === "string") {
       thread = card.data.childThread;
@@ -6364,7 +6371,7 @@ export class Bosund {
         }
       } }),
       frame: (thread, body) => this.sendFrame(thread, body),
-      ...(project !== null && { nativeChild: (binding, writer) => this.nativeChild(info, binding, writer) }),
+      ...((project !== null || info.scratch) && { nativeChild: (binding, writer) => this.nativeChild(info, binding, writer) }),
       log: line => this.log(this.scratchPrivacy.get(info.thread)?.text(line) ?? line),
       now: this.now,
       canWrite: () => this.opts.identity.canWriteThread(info.thread),
