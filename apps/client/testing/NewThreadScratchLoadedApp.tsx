@@ -24,7 +24,8 @@ class Source extends FakeDataSource {
   }
   override async threads() { return [...await super.threads(), { ...summary, seq: 1 }]; }
   override async thread(id: string) {
-    return id === SCRATCH ? { ...await super.thread("t-pay"), summary } : super.thread(id);
+    // A project-less thread has no preview servers or pull requests from the demo project.
+    return id === SCRATCH ? { ...await super.thread("t-pay"), summary, details: null } : super.thread(id);
   }
   override subscribe(listener: (event: DataEvent) => void) {
     this.observers.add(listener);

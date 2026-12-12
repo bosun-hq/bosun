@@ -45,11 +45,41 @@ test("with no tab, the panel toggle opens the launcher; closing and reopening ke
   expect(store.split.launcher()).toBe(false);
 });
 
+test("an empty launcher explains the scratch directory without offering unavailable views", async () => {
+  const app = await open("./testing/NewThreadScratchLoadedApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
+  await app.waitFor("id:thread:thr_scratch");
+  await app.press("id:thread:thr_scratch");
+  await app.waitFor("id:workspace-chip >> text:临时目录");
+  await app.press("id:toggle-split");
+  await app.waitFor("id:launcher");
+  for (const id of ["files", "terminal", "browser", "diff", "pr"]) expect(app.count(`id:launcher:${id}`)).toBe(0);
+  expect(app.shows("id:launcher-empty >> text:此线程暂无可用面板")).toBe(true);
+  expect(app.shows("id:launcher-empty >> text:/临时目录未关联项目/")).toBe(true);
+  await app.keyboard.press("f");
+  expect(app.shows("id:launcher-empty")).toBe(true);
+  await app.press("id:launcher-empty-close");
+  await app.waitFor("id:split-pane", { state: "gone" });
+  expect(app.shows("id:workspace-chip >> text:临时目录")).toBe(true);
+});
+
+test("an empty launcher in cached project history does not claim a scratch directory", async () => {
+  const app = await open("./testing/HonestEmptyApp.tsx", { platform: "macos", width: 1000, height: 820, clock: {} });
+  await app.waitFor("id:toggle-split");
+  await app.press("id:toggle-split");
+  await app.waitFor("id:split-drawer >> id:launcher");
+  expect(app.shows("id:launcher-empty >> text:此线程暂无可用面板")).toBe(true);
+  expect(app.shows("id:launcher >> text:/临时目录/")).toBe(false);
+  await app.press("id:launcher-empty-close");
+  await app.waitFor("id:split-drawer", { state: "gone" });
+});
+
 test("the third toggle opens a launcher with real entries only, and a key opens the view", async () => {
   const app = await start();
   expect(app.shows("id:launcher")).toBe(false);
   await app.press("id:toggle-split");
   await app.waitFor("id:launcher");
+  expect(app.shows("id:launcher-empty")).toBe(false);
+  expect(app.shows("id:launcher >> text:打开面板")).toBe(true);
   expect(app.shows("id:launcher:files")).toBe(true);
   // The demo thread has a PR and a GitHub source, so 差异 (the PR panel's 代码 view) is listed beside PR. Views that have no
   // data yet are not listed, so no row is a dead button.
