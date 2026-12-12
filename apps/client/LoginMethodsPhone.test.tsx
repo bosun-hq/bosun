@@ -1,10 +1,10 @@
 import { expect, open, test } from "nsh/test";
 
 // 管理登录方式 in the phone's presentation: the same page over the same port, asking in bottom sheets with 44pt pills where the desktop uses
-// dialogs. It runs on a desktop target here; the iPhone shell around it (the 账号与设备 entry, the pushed page) is MobileSettings.test.tsx.
+// dialogs. This suite also runs on a native simulator via nsh test LoginMethodsPhone.test.tsx --target ios --device <udid>.
 
 async function page(mode: string) {
-  return open("./testing/LoginMethodsPhoneApp.tsx", { platform: "macos", width: 402, height: 874, host: { params: { login: mode } } });
+  return open("./testing/LoginMethodsPhoneApp.tsx", { platform: "ios", host: { params: { login: mode } } });
 }
 const text = (app: Awaited<ReturnType<typeof page>>) => app.texts().join("\n");
 const state = (app: Awaited<ReturnType<typeof page>>) => app.texts().find(line => line.includes("probe") || line.includes("list")) ?? "";
@@ -27,10 +27,28 @@ test("a passkey's ⋯ opens a sheet of actions, and delete asks in a sheet", asy
   await app.press("id:login-passkey-delete:pk-icloud");
   await app.waitFor("id:login-delete-dialog");
   expect(text(app)).toContain("删除通行密钥「iCloud 钥匙串」?");
+  expect(app.shows("id:login-passkey-delete:pk-icloud")).toBe(false);
+  expect(app.enabled("id:login-delete-confirm")).toBe(false);
+  await app.waitUntil(() => app.enabled("id:login-delete-confirm"));
   await app.press("id:login-delete-confirm");
   await app.waitFor("id:login-delete-dialog", { state: "gone" });
   await app.waitFor("id:login-passkey:pk-1password");
   expect(app.shows("id:login-passkey:pk-icloud")).toBe(false);
+});
+
+test("the action for the last passkey explains why it cannot be removed", async () => {
+  const app = await page("last");
+  await app.waitFor("id:login-passkey-menu:pk-icloud");
+  await app.press("id:login-passkey-menu:pk-icloud");
+  await app.waitFor("id:login-passkey-delete:pk-icloud");
+  await app.press("id:login-passkey-delete:pk-icloud");
+  await app.waitFor("id:login-blocked-body");
+  expect(text(app)).toContain("是你唯一的登录方式");
+  expect(app.shows("id:login-delete-confirm")).toBe(false);
+  await app.press("id:login-blocked-ok");
+  await app.waitFor("id:login-blocked-dialog", { state: "gone" });
+  expect(app.shows("id:login-passkey:pk-icloud")).toBe(true);
+  expect(state(app)).not.toContain("remove:");
 });
 
 test("changing the email takes two steps in a sheet", async () => {
@@ -39,6 +57,7 @@ test("changing the email takes two steps in a sheet", async () => {
   await app.press("id:login-email-change");
   await app.waitFor("id:login-email-dialog");
   await app.type("id:login-email-input", "user@example.com");
+  await app.waitUntil(() => app.enabled("id:login-email-send"));
   await app.press("id:login-email-send");
   await app.waitFor("id:login-email-otp");
   await app.type("id:login-email-otp", "123456");
@@ -65,6 +84,7 @@ test("the list stays closed until the person verifies, in a sheet", async () => 
   await app.press("id:login-verify-send");
   await app.waitFor("id:login-verify-otp");
   await app.type("id:login-verify-otp", "123456");
+  await app.waitUntil(() => app.enabled("id:login-verify-confirm"));
   await app.press("id:login-verify-confirm");
   await app.waitFor("id:login-email-change");
   expect(app.shows("id:login-verify-dialog")).toBe(false);
