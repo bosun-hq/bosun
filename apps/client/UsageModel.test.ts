@@ -3,8 +3,10 @@
 //   nsh test UsageModel.test.ts
 import { expect, test } from "nsh/test";
 import { limitClockStart, seedUsage, seedUsageHours } from "./testing/fixtures/limitFixtures";
+import { usageBoardMachines } from "./testing/fixtures/usageBoardFixtures";
+import { usageHistory } from "./src/data/usage-history";
 import type { UsageDay } from "./src/data/limits";
-import { allDays, byRuntime, bucketTitle, daysEnding, detailRows, hourKey, isHourKey, lastHours, perDay, rangeDays, rangeText, tickLabel, totals, compact } from "./src/data/usageModel";
+import { allDays, byRuntime, bucketTitle, daysEnding, detailRows, hourKey, isHourKey, lastHours, perDay, rangeDays, rangeText, tickLabel, tokenTypes, totals, compact } from "./src/data/usageModel";
 
 const all = { machineId: null, runtime: null };
 const close = (a: number, b: number) => expect(Math.abs(a - b) < 1e-6).toBe(true);
@@ -60,6 +62,29 @@ test("24 小时 is 24 local hourly buckets, the other ranges are calendar days, 
   const days = daysEnding("2026-03-02", 7);
   expect(days).toEqual(["2026-02-24", "2026-02-25", "2026-02-26", "2026-02-27", "2026-02-28", "2026-03-01", "2026-03-02"]);
   expect(daysEnding("2026-11-26", 90).length).toBe(90);
+});
+
+test("the board's merged daily and hourly aliases reconcile down to the last token", () => {
+  const now = limitClockStart();
+  const machines = usageBoardMachines(["mac-mini", "mbp", "dev-vm"].map(id => ({ id, name: id, lastSeen: "", online: true })), now);
+  for (const machine of machines) {
+    const { days, hours } = machine.usage!.extended!;
+    expect(new Set(days.map(r => [r.day, r.runtime, r.account].join("/"))).size).toBe(days.length);
+    expect(new Set(hours.map(r => [r.hour, r.runtime, r.account].join("/"))).size).toBe(hours.length);
+  }
+  for (const range of ["24h", "7d", "30d", "90d"] as const) {
+    const { usage, buckets } = usageHistory(machines, all, now, range)!;
+    const total = totals(usage, all);
+    const types = tokenTypes(usage, all, buckets)!;
+    expect(total.tokens).toBeGreaterThan(0);
+    expect(types.find(row => row.key === "cacheRead")!.tokens).toBeLessThanOrEqual(total.input);
+    expect(types.find(row => row.key === "output")!.tokens).toBe(total.output);
+    expect(detailRows(usage, all, "model", "tokens", id => id).reduce((sum, row) => sum + row.tokens, 0)).toBe(total.tokens);
+    for (const row of usage) {
+      expect(row.models!.reduce((sum, m) => sum + m.inputTokens, 0)).toBe(row.inputTokens);
+      expect(row.models!.reduce((sum, m) => sum + m.outputTokens, 0)).toBe(row.outputTokens);
+    }
+  }
 });
 
 test("axis ticks group thousands and model detail has no rows", () => {

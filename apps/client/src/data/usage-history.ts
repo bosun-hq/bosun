@@ -1,4 +1,5 @@
-import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS, type UsageRuntime } from "@bosun/identity";
+import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS,
+  type UsageModelBucket, type UsageRuntime, type UsageSummaryDay, type UsageSummaryHour } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
 import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
@@ -27,8 +28,29 @@ export interface LiveUsageHistory {
   hasPrice: boolean;
 }
 
-function modelBucket(day: string, runtime: UsageRuntime, account: string | null): string {
+function modelBucket(day: string | number, runtime: UsageRuntime, account: string | null): string {
   return `${day}/${runtime}/${account ?? ""}`;
+}
+
+/** Several local streams can share an account alias, including the null bucket for folded accounts.
+ * Copy the first row so merging never changes the machine's last report. */
+export function mergeUsageBuckets<T extends UsageSummaryDay | UsageSummaryHour>(rows: readonly T[]): Map<string, T> {
+  const buckets = new Map<string, T>();
+  for (const row of rows) {
+    const key = modelBucket("day" in row ? row.day : row.hour, row.runtime, row.account);
+    const sum = buckets.get(key);
+    if (!sum) {
+      buckets.set(key, { ...row });
+      continue;
+    }
+    sum.input += row.input;
+    sum.output += row.output;
+    sum.requests += row.requests;
+    sum.unpriced += row.unpriced;
+    sum.costUsd += row.costUsd;
+    if (row.fastExtraUsd !== undefined) sum.fastExtraUsd = (sum.fastExtraUsd ?? 0) + row.fastExtraUsd;
+  }
+  return buckets;
 }
 
 /** Each verified machine's latest report replaces its old one. The same account on two
@@ -68,27 +90,36 @@ export function usageHistory(
     }
     const rows = hourly ? (extended?.hours ?? []).map(row => ({ ...row, day: hourKey(row.hour) })) :
       (range ? extended?.days : undefined) ?? history.days;
+    const totals = mergeUsageBuckets(rows);
     const breakdown = machine.usage?.modelBreakdown;
     const modelRows = hourly ? (breakdown?.hours ?? []).map(row => ({ ...row, day: hourKey(row.hour) })) :
       breakdown?.days ?? [];
-    const modelsByBucket = new Map<string, NonNullable<UsageDay["models"]>>();
+    const modelsByBucket = new Map<string, Map<string, UsageModelBucket>>();
     for (const row of modelRows) {
       const key = modelBucket(row.day, row.runtime, row.account);
-      const models = modelsByBucket.get(key) ?? [];
-      models.push({
-        model: row.model, inputTokens: row.input, outputTokens: row.output,
-        estimatedCostUsd: estimateUsageBucketUsd(row.model, row),
-        cacheSavingsUsd: estimateCacheSavingsUsd(row.model, row),
-        cacheReadTokens: row.cacheRead, cacheWriteTokens: row.cacheWrite,
-      });
+      if (!totals.has(key)) continue;
+      const models = modelsByBucket.get(key) ?? new Map<string, UsageModelBucket>();
+      const sum = models.get(row.model);
+      if (sum) {
+        sum.input += row.input;
+        sum.output += row.output;
+        sum.cacheRead += row.cacheRead;
+        sum.cacheWrite += row.cacheWrite;
+      } else models.set(row.model, { ...row });
       modelsByBucket.set(key, models);
     }
-    for (const row of rows) {
+    for (const [key, row] of totals) {
       const runtime = runtimeNames[row.runtime];
       if (machine.machineSettings?.runtimePreferences?.disabled.includes(row.runtime)) continue;
       if (!requested.has(row.day) || (filter.runtime && runtime !== filter.runtime) ||
           (filter.account && row.account !== filter.account)) continue;
-      const models = modelsByBucket.get(modelBucket(row.day, row.runtime, row.account));
+      const bucketModels = modelsByBucket.get(key);
+      const models = bucketModels && [...bucketModels.values()].map(model => ({
+        model: model.model, inputTokens: model.input, outputTokens: model.output,
+        estimatedCostUsd: estimateUsageBucketUsd(model.model, model),
+        cacheSavingsUsd: estimateCacheSavingsUsd(model.model, model),
+        cacheReadTokens: model.cacheRead, cacheWriteTokens: model.cacheWrite,
+      }));
       usage.push({ day: row.day, machineId: machine.id, runtime, account: row.account,
         inputTokens: row.input, outputTokens: row.output, costUsd: row.costUsd,
         requests: row.requests, unpriced: row.unpriced,
