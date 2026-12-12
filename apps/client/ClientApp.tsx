@@ -1,5 +1,5 @@
 import { localStore } from "bosun/local-store";
-import { mount, platform, signal } from "nsh";
+import { mount, platform, signal, Storage } from "nsh";
 import { Application, currentWindow } from "nsh/desktop";
 import { CachedDesktop } from "./CachedDesktop";
 import { EnrollmentDesktop } from "./EnrollmentDesktop";
@@ -13,9 +13,10 @@ import { hideSystemTitleBar } from "./src/windowChrome";
 
 async function claimFirstLaunchSignIn(): Promise<boolean> {
   const key = "desktop-first-launch-sign-in-v0";
-  if (await localStore.getSetting(null, key) === true) return false;
-  await localStore.setSetting(null, key, true);
-  return true;
+  if (await Storage.getItem(key) === "1") return false;
+  await Storage.setItem(key, "1");
+  // Preserve dismissal when upgrading a client which used the encrypted store.
+  return await localStore.getSetting(null, key).catch(() => null) !== true;
 }
 
 /** `bundledService` is false only for a package built without the local helper. */

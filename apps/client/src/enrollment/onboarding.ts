@@ -188,7 +188,9 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     }, code => {
       recoveryRequired.set(canRecover(code));
       screen.set(initial());
-      dialogOpen.set(true);
+      if (options.claimFirstLaunchSignIn) {
+        void options.claimFirstLaunchSignIn().then(show => { if (show) dialogOpen.set(true); }).catch(() => {});
+      } else dialogOpen.set(true);
       startLocalSession();
     });
   }
