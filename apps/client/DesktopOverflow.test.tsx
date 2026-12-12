@@ -186,6 +186,7 @@ test("desktop NewThread & ProjectPicker at 960x600: location pill stays clear of
   // Open the ProjectPicker palette inside 960x600 window.
   await app.press("id:location-pill");
   await app.waitFor("id:project-picker");
+  await app.waitFor("id:project:mac-mini/prj_extra-0");
   const f2 = await readFrames(app, "desk:picker-footer", true);
   const picker = f2["desk:picker-root"]!;
   const footer = f2["desk:picker-footer"]!;

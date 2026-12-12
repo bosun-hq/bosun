@@ -4,7 +4,7 @@ import { host, keymap, mount, signal, Text, View, windowSize } from "nsh";
 import { FakeDataSource } from "./fixtures/fake";
 import { fakeStatusAccounts, statusInventory } from "./fixtures/fakeStatus";
 import { boardPr, codeScene, FakePreviews } from "./fixtures/prPanelPreviews";
-import { FakeProjectSource } from "./fixtures/projects";
+import { defaultProjectId, FakeProjectSource } from "./fixtures/projects";
 import { createFakePermissions } from "../src/data/fakePermissions";
 import { SIGN_DIFF } from "../src/data/fixtures";
 import type { Machine, SubtaskItem } from "../src/data/types";
@@ -165,7 +165,7 @@ class StressProjects extends FakeProjectSource {
     const base = await super.projects();
     const extra = Array.from({ length: 10 }, (_, idx) => ({
       ...base[0]!,
-      id: `p-extra-${idx}`,
+      id: defaultProjectId(`extra-${idx}`),
       name: idx === 0
         ? "bosun-v11-folder-picker.b2ELil.extra-long-unbroken-project-name-0123456789"
         : `extra-project-${idx}-${LONG_PROJECT.slice(0, 28)}`,
