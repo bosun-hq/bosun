@@ -118,7 +118,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   // DSH is offered only where the machine's verified inventory advertises its execution profile; otherwise it says why.
   const catalogs = () => withProfileOffers(props.catalogs?.(machine()?.id ?? "") ?? runtimeCatalogs(machine(), available(), s.discoveryPending()), machine())
     .map(c => ({ ...c, disabled: c.disabled || !available().includes(c.runtime) }));
-  const unavailable = () => modelCatalogLoading(machine(), s.discoveryPending()) ? "正在读取模型…" : "无可用运行时";
+  const localStarting = () => {
+    const st = props.localService?.state().status;
+    return st === "starting" || st === "restarting";
+  };
+  const unavailable = () => (localStarting() || modelCatalogLoading(machine(), s.discoveryPending())) ? "正在读取模型…" : "无可用运行时";
   const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   // What was picked last, on any machine: choosing a project on another machine keeps it when that
   // machine's catalog has the same runtime and model.
@@ -134,10 +138,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
   const queuedSend = createFirstMessageQueue();
   const waitingUploadSend = signal<{ text: string } | null>(null);
-  const localStarting = () => {
-    const st = props.localService?.state().status;
-    return st === "starting" || st === "restarting";
-  };
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const hasTodoPayload = () => !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;

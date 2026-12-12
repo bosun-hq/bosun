@@ -11,6 +11,13 @@ import { nativeEnrollment } from "./src/enrollment/native";
 import { readRelayChoice, relayEndpoint, saveRelayChoice } from "./src/enrollment/relay-choice";
 import { hideSystemTitleBar } from "./src/windowChrome";
 
+async function claimFirstLaunchSignIn(): Promise<boolean> {
+  const key = "desktop-first-launch-sign-in-v0";
+  if (await localStore.getSetting(null, key) === true) return false;
+  await localStore.setSetting(null, key, true);
+  return true;
+}
+
 /** `bundledService` is false only for a package built without the local helper. */
 export function mountClient(builtInAccount: string, builtInLiveRelay?: string, fixedEndpoint = false, bundledService = true) {
   const android = platform.os === "android";
@@ -33,7 +40,7 @@ export function mountClient(builtInAccount: string, builtInLiveRelay?: string, f
       const live = relayEndpoint(account, !android) === builtInAccountEndpoint ? builtInLiveRelay : undefined;
       const adapter = nativeEnrollment(account, watchRelay, live, !fixedEndpoint, fixedEndpoint, bundledService);
       if (mobile) return <MobileEnrollment adapter={adapter} endpoint={account} {...(relay && { relay })} />;
-      return <EnrollmentDesktop adapter={adapter} {...(relay && { relay })} />;
+      return <EnrollmentDesktop adapter={adapter} claimFirstLaunchSignIn={claimFirstLaunchSignIn} {...(relay && { relay })} />;
     }}</Each>;
   }
 

@@ -310,9 +310,20 @@ mount(() => {
     },
   };
 
+  const launch = signal(0);
+  let prompted = false;
+  const claimFirstLaunchSignIn = async () => {
+    if (prompted) return false;
+    prompted = true;
+    return true;
+  };
   return (
     <View class="flex-1">
-      <EnrollmentDesktop adapter={adapter} />
+      <Each of={[launch()]}>{() => <EnrollmentDesktop adapter={adapter}
+        {...(host.params.firstLaunch === "1" && { claimFirstLaunchSignIn })} />}</Each>
+      <If when={host.params.firstLaunch === "1"}>
+        <View role="button" testID="fixture-relaunch" class="h-6" onPress={() => launch.update(value => value + 1)}><Text>Relaunch fixture</Text></View>
+      </If>
       <Text testID="fixture-actions" class="absolute bottom-0 left-0 text-[10px]">{actions().join(",")}</Text>
     </View>
   );

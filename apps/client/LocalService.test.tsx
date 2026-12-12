@@ -193,3 +193,19 @@ test("P3 Settings -> 这台 Mac supports disable/enable, newer_version_running, 
   expect(schema.texts().join(" ")).toContain("需要更新 Bosun");
   expect(schema.shows("id:settings-local-service:restart")).toBe(false);
 });
+
+test("the first-launch sign-in popup can be dismissed and does not return on relaunch", async () => {
+  const app = await open("./testing/LocalServiceApp.tsx", {
+    platform: "macos", width: 1440, height: 900, host: { params: { firstLaunch: "1" } },
+  });
+  await app.waitFor("id:sign-in-dialog");
+  await app.press("id:sign-in-close");
+  await app.waitFor("id:new-thread-view");
+  expect(app.shows("id:sign-in-dialog")).toBe(false);
+  await app.press("id:fixture-relaunch");
+  await app.waitFor("id:sidebar-sign-in");
+  expect(app.shows("id:reopen-sign-in")).toBe(false);
+  expect(app.shows("id:sign-in-dialog")).toBe(false);
+  await app.press("id:sidebar-sign-in");
+  await app.waitFor("id:sign-in-dialog");
+});

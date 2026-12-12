@@ -27,8 +27,9 @@ type Screen =
   | { kind: "verified"; account: VerifiedEnrollment; offerLocalMachine: boolean };
 
 export interface OnboardingOptions {
-  /** Desktop launches straight into local mode with the sign-in dialog closed (P3.A.1 & P3.A.4). */
+  /** Whether the sign-in dialog is required without a local workspace. */
   openDialogOnSignedOut?: boolean;
+  claimFirstLaunchSignIn?(): Promise<boolean>;
   /** Open read-only cached thread history during an offline cold start while reconnecting. */
   showCached?: boolean;
 }
@@ -182,6 +183,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         recoveryRequired.set(false);
         screen.set(initial());
         startLocalSession();
+        if (await options.claimFirstLaunchSignIn?.().catch(() => false) && !abort.aborted) dialogOpen.set(true);
       }
     }, code => {
       recoveryRequired.set(canRecover(code));
