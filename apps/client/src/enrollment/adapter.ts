@@ -175,6 +175,7 @@ const errorMessages = {
   registration_closed: problemMessage("registration_closed"),
   account_disabled: problemMessage("account_disabled"),
   fixture_only: problemMessage("fixture_only"),
+  store_busy: "Bosun 的另一个实例正在使用本地数据库。关闭该实例后重试。",
   store_locked: "无法访问本地数据库密钥。请解锁登录钥匙串，再重新打开 Bosun。如果更新后仍无法访问，请关闭新版并打开之前可用的版本。请保留钥匙串项目和本地数据。",
   store_unconfigured: "此版本的 Bosun 未配置系统钥匙串访问权限，无法读取或保存登录凭据。请覆盖安装更新后的 Bosun，保留现有应用数据。",
   linux_store_locked: "Linux 凭据存储已锁定。请解锁当前会话中 Secret Service 的默认集合，然后重试。",
@@ -243,7 +244,9 @@ export function enrollmentProblem(error: unknown): { code: EnrollmentError; afte
   }
   const linux = linuxCredentialProblem(error);
   if (linux) return { code: linux === "locked" ? "linux_store_locked" : "linux_store_unavailable" };
-  if (localProblem(error) === "locked") return { code: "store_locked" };
+  const local = localProblem(error);
+  if (local === "busy") return { code: "store_busy" };
+  if (local === "locked") return { code: "store_locked" };
   const problem = classifyEnrollmentError(error);
   return problem.kind === "unknown" ? { code: "failed" } : { code: problem.kind, ...(problem.afterMs !== undefined && { afterMs: problem.afterMs }) };
 }

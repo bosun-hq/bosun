@@ -1,5 +1,6 @@
 import { localStore } from "bosun/local-store";
 import { mount, platform, signal } from "nsh";
+import { Application, currentWindow } from "nsh/desktop";
 import { CachedDesktop } from "./CachedDesktop";
 import { EnrollmentDesktop } from "./EnrollmentDesktop";
 import { MobileEnrollment } from "./MobileEnrollment";
@@ -37,6 +38,13 @@ export function mountClient(builtInAccount: string, builtInLiveRelay?: string, f
   }
 
   mount(() => {
+    if (platform.os === "linux" || platform.os === "windows") {
+      const window = currentWindow();
+      Application.on("secondInstance", () => {
+        window.show();
+        window.focus();
+      });
+    }
     // The app draws its own top bar, including on the sign-in screens.
     if (platform.os === "macos" || platform.os === "linux") hideSystemTitleBar();
     if (platform.os === "macos" || platform.os === "linux" || mobile) return <Enrollment />;

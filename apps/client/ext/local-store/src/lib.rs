@@ -1,4 +1,6 @@
 mod artifact_storage;
+#[cfg(target_os = "macos")]
+mod desktop_instance;
 mod connection;
 mod legacy_projection;
 mod model;

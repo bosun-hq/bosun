@@ -92,9 +92,12 @@ pub(crate) fn open_default(reset: bool) -> Result<Session, OpenError> {
     let directory = data_directory()?;
     #[cfg(target_os = "macos")]
     {
-        let scope = crate::recovery::Scope::lock(&directory)?;
+        use crate::desktop_instance::{hold_launch_lock, hand_off_busy};
+
+        hold_launch_lock(&directory)?;
+        let scope = crate::recovery::Scope::lock(&directory).map_err(hand_off_busy)?;
         scope.check_pending()?;
-        let mut session = open_secured(&directory, KEY, reset)?;
+        let mut session = open_secured(&directory, KEY, reset).map_err(hand_off_busy)?;
         session.recovery_scope = Some(scope);
         Ok(session)
     }

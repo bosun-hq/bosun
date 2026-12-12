@@ -591,7 +591,9 @@ export function desktopEnrollment(input: {
         recoveryRequired = true;
         return;
       }
-      if (localProblem(error) === "locked") throw new EnrollmentFailure("store_locked");
+      const problem = localProblem(error);
+      if (problem === "busy") throw new EnrollmentFailure("store_busy");
+      if (problem === "locked") throw new EnrollmentFailure("store_locked");
     }
     throw new EnrollmentFailure("local_recovery_changed");
   }
@@ -615,7 +617,9 @@ export function desktopEnrollment(input: {
       recoveryRequired = false;
     })().catch(error => {
       if (error instanceof EnrollmentFailure) throw error;
-      if (localProblem(error) === "locked") throw new EnrollmentFailure("store_locked");
+      const problem = localProblem(error);
+      if (problem === "busy") throw new EnrollmentFailure("store_busy");
+      if (problem === "locked") throw new EnrollmentFailure("store_locked");
       const message = error instanceof Error ? error.message : String(error);
       if (/\bSTORE_RESET_NOT_ALLOWED\b/.test(message)) throw new EnrollmentFailure("local_recovery_changed");
       if (/\bSTORE_RECOVERY_OTHER_KEYCHAIN\b/.test(message)) {
@@ -638,7 +642,8 @@ export function desktopEnrollment(input: {
     let store = false;
     try { await ClientIdentity.hasIdentity(localStore); }
     catch (error) {
-      if (localProblem(error) === "locked") throw error;
+      const problem = localProblem(error);
+      if (problem === "locked" || problem === "busy") throw error;
       store = storeUnreadable(error);
     }
     console.error(`enrollment clearing unreadable local ${store ? "store" : "identity"} on request`);
