@@ -1,5 +1,6 @@
 // Headless: `nsh test NewThreadFirstRun.test.tsx`. One healthy machine, nothing registered.
-import { mount } from "nsh";
+import { host, mount } from "nsh";
 import { FirstRun, healthyMachine } from "./firstRun";
 
-mount(() => <FirstRun machines={[healthyMachine]} />);
+const localDevice = host.params.local ? `dev_${"a".repeat(26)}` : undefined;
+mount(() => <FirstRun machines={host.params.local === "missing" ? [] : [healthyMachine]} localDevice={localDevice} />);

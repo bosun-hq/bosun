@@ -709,6 +709,9 @@ export class LiveSession {
         return () => { relay(); directory(); threadMetadata(); this.listeners.delete(listener); };
       },
       machines: async () => this.directory.machines(),
+      retryMachineDiscovery: () => {
+        if (this.relay.connection() === "connected" && !this.initialGrants) this.refreshDiscovery(identity.account);
+      },
       ...(options.removeMachine && { removeMachine: options.removeMachine }),
       confirmMachineContact: (machine, at) => this.directory.confirmContact(machine, at),
       projectSource: this.directory,

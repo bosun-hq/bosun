@@ -84,6 +84,7 @@ const LIVE_CLAUDE_QUOTA_CAP = 64;
 
 export class InventoryService {
   private runtimes: ProbedRuntime[] = [];
+  private readonly firstRows = new Map<RuntimeId, ProbedRuntime>();
   private nativeQuota: NativeRuntimeQuota = {};
   private readonly claudeWindows = new Map<string, NativeClaudeQuotaWindow>();
   private codexAccountGeneration = 0;
@@ -125,8 +126,12 @@ export class InventoryService {
   }
 
   /** Probe Claude Code, Codex, DSH and the Antigravity CLI. Labels go to the local registry only. */
-  async refreshRuntimes(skipQuota = false): Promise<RuntimeInventory[]> {
-    const result = await probeRuntimes({ ...this.probeOptions(), skipQuota });
+  async refreshRuntimes(skipQuota = false, onAvailable?: () => void): Promise<RuntimeInventory[]> {
+    const result = await probeRuntimes({ ...this.probeOptions(), skipQuota }, onAvailable && (row => {
+      if (this.closed || this.runtimes.length || !row.installed || !row.health.ok) return;
+      this.firstRows.set(row.id, row);
+      onAvailable();
+    }));
     if (this.closed) return [];
     const codex = this.accountFor(CODEX.id);
     const claude = this.accountFor(CLAUDE.id);
@@ -144,6 +149,7 @@ export class InventoryService {
       }
     }
     this.runtimes = result.runtimes;
+    this.firstRows.clear();
     if (this.accountFor(CODEX.id) !== codex) {
       this.codexAccountGeneration++;
       delete this.nativeQuota.codex;
@@ -342,7 +348,8 @@ export class InventoryService {
   /** Runtimes without local labels. Health reports the binary probe; quotas are separate. */
   inventory(): RuntimeInventory[] {
     const at = this.now();
-    return this.runtimes.map(({ accounts, ...runtime }) => currentAgyRow({
+    const rows = this.runtimes.length ? this.runtimes : [...this.firstRows.values()];
+    return rows.map(({ accounts, ...runtime }) => currentAgyRow({
       ...runtime,
       accounts: accounts.map(({ label: _label, ...ref }) => ref),
     }, this.options.probe?.agy, at));

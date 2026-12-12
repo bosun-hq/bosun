@@ -14,6 +14,8 @@ import { FakeDataSource } from "./fixtures/fake";
 import type { AddProjectError, AddProjectResult, DiscoveredProject, Project, ProjectSource } from "../src/data/projects";
 import type { DataSource } from "../src/data/source";
 import type { Machine } from "../src/data/types";
+import { localService } from "../src/ui/local-service/service";
+import { fakeStagingLocalService } from "../src/enrollment/staging-local-service";
 import { createStore } from "../src/store";
 
 const efforts = ["low", "medium", "high", "max"] as const;
@@ -36,6 +38,7 @@ type Mode = "normal" | "empty" | "failed" | "pending" | "partial" | "hold";
 
 /** `refuse`: the writer answers a project-less creation `unsupported_op` (a writer older than §5.2.1). */
 export function FirstRun(props: { machines: Machine[]; projects?: Project[]; refuse?: boolean; sharers?: boolean;
+  localDevice?: string;
   profileChange?: "project" | "machine" | "runtime";
   /** Candidates of other machines, listed with the first machine's. */
   moreFound?: DiscoveredProject[];
@@ -121,6 +124,19 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
     projectSource, commandActions, machines: async () => props.machines, connection: () => "connected" as const,
   });
   const store = createStore(source);
+  const local = props.localDevice;
+  const service = local ? localService(fakeStagingLocalService({ state: "ready", device: local, paired: true }, local)) : undefined;
+  if (local) {
+    const updateLocal = (runtimes: Machine["runtimes"]) => store.machines.set([
+      ...props.machines.filter(m => m.id !== local),
+      { ...healthyMachine, name: "这台 Mac", id: local, runtimes },
+    ]);
+    keymap.bind({
+      "alt+l": () => updateLocal(null), "alt+y": () => updateLocal(healthyMachine.runtimes),
+      "alt+z": () => updateLocal([]),
+    }, { when: "always" });
+    Object.assign(source, { retryMachineDiscovery: () => updateLocal(healthyMachine.runtimes) });
+  }
   if (props.profileChange) keymap.bind({ "alt+v": () => {
     switch (props.profileChange) {
       case "project":
@@ -138,5 +154,5 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
     }
   } }, { when: "always" });
   void store.load().then(() => store.view.set("new"));
-  return <><AppShell store={store} /><Text testID="fixture-route">{route()}</Text></>;
+  return <><AppShell store={store} localService={service} /><Text testID="fixture-route">{route()}</Text></>;
 }

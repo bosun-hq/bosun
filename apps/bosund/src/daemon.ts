@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
 import { runtimeAdapterFactory } from "./adapters/factory.ts";
+import { daemonActivation } from "./activation.ts";
 import { Bosund, type BosundOptions } from "./bosund.ts";
 import { type BosunPaths, type Env, loadOrCreateConfig, stagingLocalDaemon, userHome } from "./config.ts";
 import { persistWipe, resumeWipe, slotLock, wipePending } from "./enrollment.ts";
@@ -23,7 +24,7 @@ import { buildCommit, markStagingAppReady, stagingAppBinding, stagingAppLocation
 import { NativeHistoryConsent, serveNativeHistoryConsent } from "./native-history/local-consent.ts";
 import { withLoginShellPath } from "./login-shell-path.ts";
 import { startEventLoopWatchdog } from "./event-loop-watchdog.ts";
-import { inventoryFailureCode } from "./log-fields.ts";
+import { inventoryFailureCode, startupFailureCode } from "./log-fields.ts";
 import type { RelaySettings } from "./relay-client.ts";
 import { FileProjectRegistry, projectsPath } from "./projects/index.ts";
 import { serveLocalProjectAdd } from "./projects/local-add.ts";
@@ -167,9 +168,12 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   let localRelayListener: { path: string; stop(): Promise<void> } | undefined;
   let localNativeHistoryConsent: Awaited<ReturnType<typeof serveNativeHistoryConsent>> | undefined;
   let localProjectAdd: Awaited<ReturnType<typeof serveLocalProjectAdd>> | undefined;
-  let pairingWatch: ReturnType<typeof setInterval> | undefined;
+  const activation = daemonActivation(async () => {
+    if (!bosund && !await activate()) return false;
+    if (managed && !stopping) markStagingAppReady(paths, nonce, machine.device);
+    return true;
+  }, error => logLine(`local daemon activation failed code=${startupFailureCode(error)}`));
   let stopping = false;
-  let activating = false;
   let editor: ReturnType<typeof serveEditor> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let bosund: Bosund | null = null;
@@ -189,12 +193,12 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     stopping = true;
     clearInterval(wipeWatch);
     clearInterval(timer);
+    await activation.stop();
     const signingOut = wipePending(paths);
     const drain = signingOut || revoked ? bosund?.stop(true, !!revoked).then(
       () => true,
       () => { logLine("stop failed"); return false; },
     ) : undefined;
-    clearInterval(pairingWatch);
     await Promise.all([
       localPairing?.stop(),
       accountAttachment?.close(signingOut).catch(() => logLine("attached account shutdown failed")),
@@ -305,7 +309,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
             pinAccount(store.log.db, committedAccount);
             store.log.db.query("INSERT OR REPLACE INTO identity_state (k, v) VALUES ('local_mode', '1')").run();
           }
-          void activate().catch(() => logLine("local daemon activation failed"));
+          void activation.identityCommitted();
         },
       });
       localRelayListener = await localRelay.listenUnixSocket(socketDir);
@@ -356,6 +360,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
       "onRelayReady" | "onEnrollmentRevoked"> & { terminalSupported: boolean },
   ) {
     const { terminalSupported, developmentPorts = false, ...coreOptions } = options;
+    const sameHost = activeRelay?.url === LOCAL_RELAY_URL && !!activeRelay.openSocket;
     let inventory: InventoryService | undefined;
     if (activeRelay) {
       try {
@@ -366,6 +371,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
           onCodexCatalogProblem: (code, cached) => logLine(`Codex model catalog unavailable code=${code} cached=${cached}`),
         });
       } catch (error) {
+        if (sameHost) throw error;
         logLine(`runtime inventory initialization failed code=${inventoryFailureCode(error)}`);
       }
     }
@@ -397,7 +403,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         relay: activeRelay, log: logLine,
         taskOrchestration: config,
         ...(inventory && { discovery: {
-          name: config.machineName, inventory,
+          name: config.machineName, inventory, publishInitialRuntimes: sameHost,
           sshHost: env.BOSUN_SSH_HOST || hostname(), homeDirectory: userHome(env),
         } }),
         ...(inventory && { runtimeUpdates: {
@@ -426,7 +432,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   }
 
   async function activate() {
-    if (stopping || activating || bosund) return;
+    if (stopping) return true;
     const paired = pairedRelay(store.log.db);
     let pinned = pinnedAccount(store.log.db);
     const localAccount = !paired ? localRelay?.activeAccount() ?? null : null;
@@ -435,105 +441,97 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
       store.log.db.query("INSERT OR REPLACE INTO identity_state (k, v) VALUES ('local_mode', '1')").run();
       pinned = localAccount;
     }
-    if (!pinned) return;
+    if (!pinned) return false;
     if (fixedStaging && !paired) throw new Error("Linux staging requires a staging pairing");
     const localOnly = !paired && !relay && !!localRelay && localRelay.activeAccount() === pinned;
-    activating = true;
-    try {
-      if ((paired || localOnly) && localPairing) {
-        await localPairing.stop();
-        localPairing = undefined;
-        if (stopping) return;
-      }
-      const identity = new MachineIdentity(machine, pinned, store.log.db);
-      const activeRelay: RelaySettings | null = paired
-        ? pairedSettings(paired)
-        : localOnly
-          ? { url: LOCAL_RELAY_URL, openSocket: () => localRelay!.openInProcessWebSocket(LOCAL_RELAY_URL) }
-          : relay;
-      const consent = paired ? new NativeHistoryConsent(store, { account: pinned, device: machine.device },
-        env.BOSUN_IMPORT_NATIVE_HISTORY === "1") : undefined;
-      const developmentPorts = !!paired && env.BOSUN_DEV_PORTS === "1" &&
-        (process.platform === "linux" || process.platform === "darwin");
-      const projects = new FileProjectRegistry(projectsPath(paths), { env, log: logLine });
-      const terminalSupported = (!!paired || localOnly) && (process.platform === "darwin" || process.platform === "linux");
-      const created = createCore(paths, store, identity, projects, activeRelay, nativeEnv, {
-        developmentPorts, terminalSupported,
-        ...(localOnly && localRelay && { blobFetch: localRelay.blobs.createBlobFetch() }),
-        ...(consent && { nativeHistoryEnv: env, nativeHistoryEnabled: consent.enabled }),
-        onRelayReady: startLocalInventory,
-        onEnrollmentRevoked: verified => {
-          const scope = { account: identity.account, device: machine.device };
-          try {
-            if (verified) {
-              const release = slotLock(paths, "operator");
-              if (release) {
-                try { if (!wipePending(paths)) persistWipe(paths, scope); }
-                finally { release(); }
-              }
-            } else identity.fenceEnrollment();
-          } catch { logLine("enrollment fence persistence failed"); }
-          void stop("enrollment revoked", { ...scope, verified });
-        },
-      });
-      bosund = created.core;
-      inventoryService = created.inventory;
-      await bosund.start();
-      if (paired && !staging && !stopping && !identity.enrollmentFenced) {
-        try {
-          const socket = await serveTerminalAccess(localPairDirectory(env, true), paths, store.log.db, identity,
-            projects, () => logLine("local terminal access request rejected"));
-          if (stopping) await socket.stop();
-          else localPairing = socket;
-        } catch {
-          logLine("local terminal access socket unavailable");
-        }
-      }
-      if (terminalSupported && !stopping && !identity.enrollmentFenced) {
-        try {
-          const dir = staging ? paths.home : localPairDirectory(env, true);
-          const socket = await serveLocalProjectAdd(dir, paths, store.log.db, identity,
-            projects, () => bosund?.projectsChanged());
-          if (stopping) await socket.stop();
-          else localProjectAdd = socket;
-        } catch {
-          logLine("local project registration socket unavailable");
-        }
-      }
-      if (consent && !staging && !stopping && !identity.enrollmentFenced) {
-        try {
-          const socket = await serveNativeHistoryConsent(localPairDirectory(env, true), paths, consent,
-            enabled => bosund?.setNativeHistoryConsent(enabled), () => logLine("local native history request rejected"));
-          if (stopping) await socket.stop();
-          else localNativeHistoryConsent = socket;
-        } catch {
-          logLine("local native history consent socket unavailable");
-        }
-      }
-      clearInterval(pairingWatch);
-    } finally {
-      activating = false;
+    if ((paired || localOnly) && localPairing) {
+      await localPairing.stop();
+      localPairing = undefined;
+      if (stopping) return true;
     }
+    const identity = new MachineIdentity(machine, pinned, store.log.db);
+    const activeRelay: RelaySettings | null = paired
+      ? pairedSettings(paired)
+      : localOnly
+        ? { url: LOCAL_RELAY_URL, openSocket: () => localRelay!.openInProcessWebSocket(LOCAL_RELAY_URL) }
+        : relay;
+    const consent = paired ? new NativeHistoryConsent(store, { account: pinned, device: machine.device },
+      env.BOSUN_IMPORT_NATIVE_HISTORY === "1") : undefined;
+    const developmentPorts = !!paired && env.BOSUN_DEV_PORTS === "1" &&
+      (process.platform === "linux" || process.platform === "darwin");
+    const projects = new FileProjectRegistry(projectsPath(paths), { env, log: logLine });
+    const terminalSupported = (!!paired || localOnly) && (process.platform === "darwin" || process.platform === "linux");
+    const created = createCore(paths, store, identity, projects, activeRelay, nativeEnv, {
+      developmentPorts, terminalSupported,
+      ...(localOnly && localRelay && { blobFetch: localRelay.blobs.createBlobFetch() }),
+      ...(consent && { nativeHistoryEnv: env, nativeHistoryEnabled: consent.enabled }),
+      onRelayReady: startLocalInventory,
+      onEnrollmentRevoked: verified => {
+        const scope = { account: identity.account, device: machine.device };
+        try {
+          if (verified) {
+            const release = slotLock(paths, "operator");
+            if (release) {
+              try { if (!wipePending(paths)) persistWipe(paths, scope); }
+              finally { release(); }
+            }
+          } else identity.fenceEnrollment();
+        } catch { logLine("enrollment fence persistence failed"); }
+        void stop("enrollment revoked", { ...scope, verified });
+      },
+    });
+    try { await created.core.start(); }
+    catch (error) {
+      try { await created.core.stop(true); }
+      finally { created.inventory?.close(); }
+      throw error;
+    }
+    bosund = created.core;
+    inventoryService = created.inventory;
+    if (paired && !staging && !stopping && !identity.enrollmentFenced) {
+      try {
+        const socket = await serveTerminalAccess(localPairDirectory(env, true), paths, store.log.db, identity,
+          projects, () => logLine("local terminal access request rejected"));
+        if (stopping) await socket.stop();
+        else localPairing = socket;
+      } catch {
+        logLine("local terminal access socket unavailable");
+      }
+    }
+    if (terminalSupported && !stopping && !identity.enrollmentFenced) {
+      try {
+        const dir = staging ? paths.home : localPairDirectory(env, true);
+        const socket = await serveLocalProjectAdd(dir, paths, store.log.db, identity,
+          projects, () => bosund?.projectsChanged());
+        if (stopping) await socket.stop();
+        else localProjectAdd = socket;
+      } catch (error) {
+        logLine(`local project registration socket unavailable code=${startupFailureCode(error)}`);
+      }
+    }
+    if (consent && !staging && !stopping && !identity.enrollmentFenced) {
+      try {
+        const socket = await serveNativeHistoryConsent(localPairDirectory(env, true), paths, consent,
+          enabled => bosund?.setNativeHistoryConsent(enabled), () => logLine("local native history request rejected"));
+        if (stopping) await socket.stop();
+        else localNativeHistoryConsent = socket;
+      } catch {
+        logLine("local native history consent socket unavailable");
+      }
+    }
+    if (!stopping && account && localRelay?.isLocalMode() && !savedRelay) accountAttachment?.resumeAfterRestart();
+    return true;
   }
 
-  if (account) {
-    await activate();
-    if (localRelay?.isLocalMode() && !savedRelay) {
-      accountAttachment?.resumeAfterRestart();
-    }
-  }
-  else {
-    // A foreground `bosun join` or the local socket can commit pairing while
-    // the service is waiting. Read only durable state before starting its relay.
-    pairingWatch = setInterval(() => void activate().catch(() => logLine("paired daemon activation failed")), 1000);
-  }
+  // Only now are the login-shell environment, runtime state and inventory callbacks usable.
+  await activation.start();
   if (!stopping) {
     wipeWatch = setInterval(() => {
       if (wipePending(paths)) void stop("local sign-out");
     }, 250);
     wipeWatch.unref();
   }
-  if (managed && !stopping && (localPairing || bosund)) markStagingAppReady(paths, nonce, machine.device);
+  if (managed && !stopping && localPairing && !bosund) markStagingAppReady(paths, nonce, machine.device);
   ready();
   return new Promise<never>(() => {});
 }

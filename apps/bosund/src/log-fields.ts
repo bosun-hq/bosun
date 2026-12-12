@@ -28,3 +28,16 @@ export function inventoryFailureCode(error: unknown) {
     default: return "unknown";
   }
 }
+
+/** Never include exception text, arbitrary protocol codes, or socket paths in startup logs. */
+export function startupFailureCode(error: unknown): string {
+  if (error instanceof ReferenceError) return "reference_error";
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  switch (code) {
+    case "EADDRINUSE": return "address_in_use";
+    case "ENAMETOOLONG": return "path_too_long";
+    case "SQLITE_BUSY": return "database_busy";
+    case "enrollment_unavailable": return code;
+    default: return inventoryFailureCode(error);
+  }
+}

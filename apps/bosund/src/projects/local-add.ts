@@ -20,7 +20,7 @@ export function serveLocalProjectAdd(dir: string, paths: BosunPaths, db: Databas
   const requireEnrollment = () => {
     if (!relay || pairedRelay(db) !== relay || pinnedAccount(db) !== identity.account ||
         identity.enrollmentFenced || wipePending(paths) || identity.list.account !== identity.account) {
-      throw new Error("local project registration unavailable");
+      throw Object.assign(new Error("local project registration unavailable"), { code: "enrollment_unavailable" });
     }
     identity.list.requireOpen();
     identity.list.requireActive(identity.machine.device, "machine");

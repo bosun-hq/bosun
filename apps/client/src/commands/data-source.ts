@@ -162,6 +162,7 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   get localTerminalAccess() { return this.source.localTerminalAccess; }
   get nativeHistoryConsent() { return this.source.nativeHistoryConsent; }
 
+  get retryMachineDiscovery() { return this.source.retryMachineDiscovery; }
   get retryVerifiedHistory() { return this.source.retryVerifiedHistory; }
   get metadataEdits() { return this.source.metadataEdits; }
   get canContinueImportedThread() { return this.source.canContinueImportedThread; }
