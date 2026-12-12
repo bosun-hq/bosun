@@ -10,6 +10,7 @@ import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions 
 import type { SubtaskItem, ThreadId } from "../../../data/types";
 import type { Store } from "../../../store";
 import { ApprovalCommand } from "../../cards/ApprovalCommand";
+import { commandTextClass } from "../../cards/MeasuredCommand";
 import { createCommandLock } from "../../cards/commandLock";
 import { VerifiedPlanBody } from "../../cards/VerifiedPlanBody";
 import { DiffBlock, PlainCodeBlock } from "../../Code";
@@ -122,6 +123,7 @@ function SubtaskCommandBox(props: {
               const onRendered = onRenderedFor(k());
               return (
                 <ApprovalCommand
+                  textClass={commandTextClass}
                   text={text()}
                   testID={`full-command:${id}`}
                   clampLines={unfolded() ? undefined : 3}
