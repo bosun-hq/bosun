@@ -1,5 +1,7 @@
 # Local Bosun packaging
 
+NSH generates a Rust host workspace for tests and packages with its own Cargo.lock. When updating Wasmi, update the four exact versions together in `apps/client/ext/pdf-preview/Cargo.toml` and refresh `apps/client/ext/Cargo.lock` so fresh host builds use matching opcode definitions and handlers.
+
 ## macOS demo and QA app
 
 Use the staging app for signed demos and QA. It uses its own bundle ID and storage, and it requires a pinned Developer ID Application certificate.
