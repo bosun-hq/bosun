@@ -116,7 +116,8 @@ test("verified machine catalogs supply the listed models, reasoning effort and f
   await app.press("id:location-pill");
   await app.press("id:project:dev-vm/prj_pay-core");
   await app.press("id:runtime-pill");
-  await app.press("id:model-runtime:Codex");
+  expect(app.shows("id:model-runtimes")).toBe(false);
+  expect(app.shows("id:model-runtime-title >> text:Codex")).toBe(true);
   for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]) expect(app.shows(`id:model-option:${id}`)).toBe(true);
   expect(app.shows("id:model-fast")).toBe(true);
 });

@@ -5,8 +5,9 @@ import { describe, expect, test } from "bun:test";
 import { USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
 import {
   ageText, compactSpan, offlineFor, offlineNote, projectQuotaStatus, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, resetIn,
-  runningOn, staleObservation, statusDensity, type StatusAccount, type StatusTask,
+  runningOn, runtimeRemaining, staleObservation, statusDensity, statusReadings, statusSlots, type StatusAccount, type StatusTask,
 } from "../../apps/client/src/data/status";
+import type { Machine } from "../../apps/client/src/data/types";
 import type { MachineQuota } from "../../apps/client/src/data/usage-quota";
 
 const MIN = 60_000;
@@ -201,13 +202,37 @@ describe("stale readings (#553)", () => {
   });
 });
 
-test("statusDensity follows the main area's width: the worst-case full bar needs about 1090pt, so full starts at 1120pt", () => {
-  expect(statusDensity(1160)).toBe("full");
-  expect(statusDensity(1120)).toBe("full");
-  expect(statusDensity(1119)).toBe("short");
-  expect(statusDensity(960)).toBe("short");
-  expect(statusDensity(959)).toBe("no-dsh");
-  expect(statusDensity(780)).toBe("no-dsh");
-  expect(statusDensity(779)).toBe("numbers");
-  expect(statusDensity(680)).toBe("numbers"); // a 960pt window with the sidebar open
+test("density and runtime count use the width of the main panel", () => {
+  for (const [width, density, count] of [[960, "full", 3], [959, "medium", 2], [720, "medium", 2], [719, "numbers", 1]] as const) {
+    expect(statusDensity(width)).toBe(density);
+    expect(statusSlots(width)).toBe(count);
+  }
+});
+
+test("only verified logins on the reporting machine contribute account, native and model readings", () => {
+  const now = Date.now();
+  const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };
+  const machine: Machine = { id: "ok", online: true, name: "A", lastSeen: "", runtimes: [
+    { ...base, id: "claude", login: "logged_out" },
+    { ...base, id: "cursor", login: "unknown" },
+    { ...base, id: "codex", limits: [{ window: "primary", limited: false, remaining: 0.1, resetAt: now + HOUR }] },
+    { ...base, id: "dsh" },
+    { ...base, id: "grok", healthy: false },
+    { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+      { label: "Gemini Models · weekly 剩余", value: 27, unit: "%", at: now },
+    ] },
+    { ...base, id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+      { label: "今日输入", value: 72513, unit: "tokens", at: now },
+    ] },
+  ] };
+  const account: StatusAccount = { account: "active", runtime: "Codex", label: "当前账号", machines: ["ok", "hidden"],
+    billing: "window", limited: null, updatedAt: now, windows: [{ window: "primary", lengthMin: 300, used: 0.9, resetAt: now + HOUR }] };
+  const { rows, accounts } = statusReadings([machine], [account, { ...account, runtime: "Claude Code" }, { ...account, machines: ["hidden"] }], now);
+  expect(accounts.map(a => a.machines)).toEqual([["ok"]]);
+  expect(rows.map(({ runtime, value, period }) => [runtime, value, period])).toEqual([
+    ["Codex", "10%", "1h"], ["Antigravity", "27%", "周"], ["OpenCode", "72.5k", "今日"],
+  ]);
+  expect(runtimeRemaining(machine, "Codex", now)).toBe(0.1);
+  expect(runtimeRemaining(machine, "Codex", now + HOUR)).toBeNull();
+  expect(runtimeRemaining({ ...machine, online: false }, "Codex", now)).toBeNull();
 });

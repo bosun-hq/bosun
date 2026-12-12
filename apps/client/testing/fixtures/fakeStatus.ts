@@ -1,3 +1,4 @@
+import type { RuntimeSummary } from "@bosun/identity";
 import type { StatusAccount } from "../../src/data/status";
 
 const MINUTE = 60_000;
@@ -32,3 +33,10 @@ export function fakeStatusAccounts(now: number): StatusAccount[] {
     },
   ];
 }
+
+/** The authenticated inventories paired with these synthetic account snapshots. */
+export const statusInventory: RuntimeSummary[] = [
+  { id: "claude", version: "2.1.0", login: "logged_in", accountCount: 1, limits: [] },
+  { id: "codex", version: "0.172.0", login: "logged_in", accountCount: 1, limits: [] },
+  { id: "dsh", version: null, login: "logged_in", accountCount: 1, limits: [], profiles: ["dsh_native_default"] },
+];

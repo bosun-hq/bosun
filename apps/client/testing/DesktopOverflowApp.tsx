@@ -2,7 +2,7 @@
 // plus a probe that reports `frames:{"desk:<id>":[x,y,w,h]}`. No native `bosun/*` module, so it runs headless.
 import { host, keymap, mount, signal, Text, View, windowSize } from "nsh";
 import { FakeDataSource } from "./fixtures/fake";
-import { fakeStatusAccounts } from "./fixtures/fakeStatus";
+import { fakeStatusAccounts, statusInventory } from "./fixtures/fakeStatus";
 import { boardPr, codeScene, FakePreviews } from "./fixtures/prPanelPreviews";
 import { FakeProjectSource } from "./fixtures/projects";
 import { createFakePermissions } from "../src/data/fakePermissions";
@@ -56,6 +56,15 @@ class StressSource extends FakeDataSource {
       ...m,
       name: i === 0 ? "Mac mini (Production Staging Long Name)" : i === 1 ? "dev-vm-eu-central-1.staging-release.example.test" : LONG_MACHINE,
       online: i !== 2,
+      runtimes: [
+        ...statusInventory,
+        { id: "agy", version: null, accountCount: 1, login: "logged_in", profiles: ["agy_native_default"], limits: [],
+          nativeUsage: [{ label: "Gemini Models · weekly 剩余", value: 27, unit: "%", at: this.limits.now() }] },
+        { id: "opencode", version: null, accountCount: 1, login: "logged_in", profiles: ["opencode_native_default"], limits: [],
+          nativeUsage: [{ label: "今日输入", value: 72513, unit: "tokens", at: this.limits.now() }] },
+        { id: "cursor", version: null, accountCount: 1, login: "unknown", profiles: ["cursor_native_default"], limits: [],
+          nativeUsage: [{ label: "今日输入", value: 60000, unit: "tokens", at: this.limits.now() }] },
+      ],
       lastSeenAt: i === 2 ? this.limits.now() - 2 * 3_600_000 : undefined,
     }));
   }

@@ -12,6 +12,55 @@ const shot = async (app: App, name: string) => {
   if (png.length) await app.screenshot(`screenshots/model-picker-${name}.png`);
 };
 
+type Frame = { x: number; y: number; width: number; height: number };
+
+async function measure(app: App, attempt: number) {
+  const prefix = `frames:${attempt}:`;
+  await app.keyboard.press("f9");
+  await app.waitUntil(() => app.texts().some(line => line.startsWith(prefix)));
+  return JSON.parse(app.texts().find(line => line.startsWith(prefix))!.slice(prefix.length)) as Record<string, Frame>;
+}
+
+for (const [width, height, theme] of [[1440, 900, "light"], [960, 600, "dark"], [390, 780, "dark"]] as const) {
+  test(`model picker leaves the input fixed at ${width}×${height} in ${theme}`, async () => {
+    const app = await start();
+    await app.setColorScheme(theme);
+    await app.setViewport(width, height);
+    const before = (await measure(app, 1))["newthread-input"]!;
+    expect(before.width).toBeGreaterThan(0);
+    await app.press("id:runtime-pill");
+    await app.waitFor("id:model-picker");
+    const during = await measure(app, 2);
+    expect(during["newthread-input"]).toEqual(before);
+    if (width === 1440) {
+      expect(during["model-picker"]!.width).toBeGreaterThanOrEqual(384);
+      expect(during["model-picker"]!.width).toBeLessThanOrEqual(388);
+      expect(during["model-picker"]!.y).toBeGreaterThan(before.y + before.height);
+    }
+    await app.press("id:model-runtime:Codex");
+    await app.press("id:model-option:sol");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:model-picker", { state: "gone" });
+    expect((await measure(app, 3))["newthread-input"]).toEqual(before);
+  });
+}
+
+test("six runtime labels retain their intrinsic width inside a horizontal rail", async () => {
+  const app = await start();
+  await app.keyboard.press("alt+t");
+  await app.keyboard.press("alt+w");
+  await app.keyboard.press("mod+.");
+  await app.waitFor("id:model-runtimes");
+  const frames = await measure(app, 1);
+  const items = Object.entries(frames).filter(([key]) => key.startsWith("model-runtime:"));
+  expect(items.length).toBe(6);
+  expect(frames["model-runtime:Antigravity"]!.width).toBeGreaterThan(88);
+  expect(items.reduce((sum, [, frame]) => sum + frame.width, 0)).toBeGreaterThan(frames["model-picker"]!.width);
+  for (const label of ["Claude", "Codex", "Antigravity", "Cursor", "OpenCode", "DSH"]) {
+    expect(app.shows(`id:model-runtimes >> text:${label}`)).toBe(true);
+  }
+});
+
 test("six board states and keyboard model/effort/fast controls", async () => {
   const app = await start();
   expect(app.shows("text:或不选项目开始")).toBe(false);
@@ -25,7 +74,7 @@ test("six board states and keyboard model/effort/fast controls", async () => {
   await app.setViewport(640, 546);
   await app.keyboard.press("mod+.");
   await app.waitFor("id:model-picker");
-  expect(app.shows("text:最强，适合复杂任务")).toBe(false);
+  expect(app.shows("text:最强，适合复杂任务")).toBe(true);
   await shot(app, "3-claude-model");
   await app.keyboard.press("alt+2");
   await app.keyboard.press("right");
@@ -201,7 +250,7 @@ test("a 25-model catalog scrolls inside the picker and keeps the effort row reac
   await app.waitFor("id:model-picker");
   // The effort row and hints are on screen before anything is scrolled.
   expect(app.shows("id:model-effort:low")).toBe(true);
-  expect(app.shows("text:⌥1–4 选模型　←→ 推理强度")).toBe(true);
+  expect(app.shows("text:思考强度")).toBe(true);
   await shot(app, "7-long-catalog");
   // Reach the last model inside the list, not by scrolling the page.
   await app.scroll("id:model-list", 3_000);

@@ -184,7 +184,7 @@ describe("a window that reports no remaining share", () => {
       { window: "five_hour", remaining: null, resetAt: reset, observedAt: observed, limited: false },
       { window: "weekly", remaining: 0.41, resetAt: now + 3 * DAY, observedAt: observed, limited: false },
     ]), now);
-    expect(account!.windows.map((w) => quotaWindowRow(w, "x", now).percent)).toEqual(["—", "59%"]);
+    expect(account!.windows.map((w) => quotaWindowRow(w, "x", now).percent)).toEqual(["—", "41%"]);
     expect(account!.windows[0]!.used).toBeNull();
     expect(knownWindows(account!).windows.map((w) => w.window)).toEqual(["weekly"]);
   });

@@ -1,9 +1,10 @@
 import { cleanup, Image, keymap, mount, signal, Text, token, View } from "nsh";
 import paperclip from "../assets/icons/paperclip.svg";
 import { Input } from "nsh/base";
-import { FakeDataSource } from "./fixtures/fake";
+import { ProjectModelSource } from "./fixtures/projectModels";
+import { rectsOf } from "../src/ui/measure";
 import { FakeProjectSource } from "./fixtures/projects";
-import type { ModelChoice } from "../src/models";
+import type { ModelCatalog, ModelChoice } from "../src/models";
 import { createPicker } from "../src/projects/picker";
 import { createStore } from "../src/store";
 import { ModelChangeNotice, ModelPicker } from "../src/ui/ModelPicker";
@@ -11,8 +12,16 @@ import { createNewThreadState, NewThreadView } from "../src/ui/NewThread";
 import { Icon, ink } from "../src/ui/kit";
 import { longModelCatalogs, modelCatalogs } from "./modelCatalogs";
 
+class ModelSource extends ProjectModelSource {
+  override async machines() {
+    const machines = await super.machines();
+    const other = machines.find(m => m.id === "dev-vm")?.runtimes ?? [];
+    return machines.map(m => m.id === "mac-mini" ? { ...m, runtimes: [...(m.runtimes ?? []), ...other] } : m);
+  }
+}
+
 mount(() => {
-  const store = createStore(new FakeDataSource());
+  const store = createStore(new ModelSource());
   cleanup(() => store.dispose());
   void store.load();
   const source = new FakeProjectSource();
@@ -40,11 +49,18 @@ mount(() => {
   const nextTurn = signal<ModelChoice | undefined>(undefined);
   const notice = signal<ModelChoice | null>(null);
   const longCatalog = signal(false);
+  const many = signal(false);
+  const extra: ModelCatalog[] = (["Antigravity", "Cursor", "OpenCode", "DSH"] as const).map(runtime => ({ runtime, models: [] }));
   const catalogs = () => {
+    if (many()) return [...modelCatalogs, ...extra];
     const all = longCatalog() ? longModelCatalogs : modelCatalogs;
     return changedCatalog() ? all.filter(c => c.runtime === "Claude Code") : all;
   };
+  const frames = signal("");
+  let probe = 0;
   keymap.bind({
+    "alt+w": () => many.set(true),
+    f9: async () => { frames.set(`${++probe}:${JSON.stringify(await rectsOf("desk:"))}`); },
     "alt+t": () => thread.set(true),
     "alt+r": () => running.set(true),
     "alt+d": () => disabled.set(true),
@@ -67,6 +83,7 @@ mount(() => {
     notice.set(choice);
   };
   return <View accessibilityLabel={`fixture:${calls()}:${value().model}`} class="flex-1 bg-background">
+    <Text class="absolute h-px w-px opacity-0">{`frames:${frames()}`}</Text>
     <View class="h-9 flex-row items-center border-b border-hairline px-4">
       <View class="flex-row gap-2"><View class="h-3 w-3 rounded-full bg-fill" /><View class="h-3 w-3 rounded-full bg-fill" /><View class="h-3 w-3 rounded-full bg-fill" /></View>
       <Text class="flex-1 pr-14 text-center text-xs text-description">{thread() ? "Bosun — 支付回调超时" : "Bosun — 新线程"}</Text>

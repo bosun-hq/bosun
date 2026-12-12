@@ -69,16 +69,19 @@ test("the live composer uses the writer's run boundary across delayed acknowledg
   await app.keyboard.press("alt+e");
   await app.waitFor("id:runtime >> text:Haiku 5.5 中");
   await app.keyboard.press("alt+o");
-  await app.waitFor("id:runtime >> text:GPT-5");
+  // The other thread has no verified runtime inventory. Its historical model stays hidden.
+  await app.waitFor("id:runtime >> text:启用或登录运行时 →");
+  expect(app.shows("id:runtime >> text:GPT-5")).toBe(false);
   await app.keyboard.press("alt+p");
   await app.waitFor("id:runtime >> text:Haiku 5.5 中");
 });
 
-test("the live composer keeps the writer's effort when inventory is empty or stale", async () => {
+test("the live composer hides an absent runtime and restores the signed effort when it returns", async () => {
   const app = await open("./testing/LiveModelEffortApp.tsx", { platform: "macos", width: 640, height: 614 });
   await app.waitFor("id:runtime >> text:Haiku 5.5 低");
   await app.keyboard.press("alt+i");
-  await app.waitFor("id:runtime >> text:haiku 低");
+  await app.waitFor("id:runtime >> text:启用或登录运行时 →");
+  expect(app.shows("id:runtime >> text:haiku 低")).toBe(false);
   await app.keyboard.press("alt+u");
   await app.waitFor("id:runtime >> text:Haiku 5.5 低");
   await app.keyboard.press("mod+.");
