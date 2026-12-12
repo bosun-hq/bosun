@@ -336,8 +336,14 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
     try { return { ...serveRelay(options, store, undefined, "loopback-fixture"), store }; }
     catch (error) { store.close(); throw error; }
   };
+  // The listener binds before account storage is ready. Until then even the first OTP request can receive 503.
+  const startReadyRelay = async (options: RelayOptions) => {
+    const next = openRelay(options);
+    try { await next.ready; return next; }
+    catch (error) { await next.stop().catch(() => {}); throw error; }
+  };
   let relay: ReturnType<typeof openRelay>;
-  try { relay = openRelay(relayOptions); }
+  try { relay = await startReadyRelay(relayOptions); }
   catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   const port = relay.port!;
   const unlisten = await onListen?.(port);
@@ -475,7 +481,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
       try {
         await duringOutage?.();
       } finally {
-        relay = openRelay({ ...relayOptions, port });
+        relay = await startReadyRelay({ ...relayOptions, port });
       }
     },
     async cleanup() {
