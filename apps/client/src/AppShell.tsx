@@ -233,7 +233,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
               onMachines={() => showSettings("machines")}
               onNewThread={picker ? () => {
                 store.view.set("new");
-                if (!picker.choice()) picker.show();
+                picker.show();
               } : undefined}
               onNewProject={addProject}
               onSignIn={props.onSignIn}

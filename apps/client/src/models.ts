@@ -3,7 +3,7 @@
 import type { Machine, Runtime } from "./data/types";
 import { runtimeNames } from "./data/runtime-labels";
 import { profileOffer, runtimeWireId } from "./data/native-profiles";
-import { runtimeById } from "./data/runtime-registry";
+import { runtimeById, runtimeByLabel } from "./data/runtime-registry";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
 export type ModelOption = {
@@ -62,7 +62,7 @@ const effortLabel = (id: string) => Object.hasOwn(effortLabels, id) ? effortLabe
 export function runtimeCatalogs(machine: Machine | null | undefined, available: Runtime[], discoveryPending = false): ModelCatalog[] {
   const loading = modelCatalogLoading(machine, discoveryPending);
   const names = [...new Set([...available, ...(machine?.runtimes ?? []).map(r => runtimeNames[r.id])])];
-  return names.map(runtime => {
+  return names.filter(runtime => !machine?.machineSettings?.runtimePreferences?.disabled.includes(runtimeByLabel(runtime)?.id ?? "")).map(runtime => {
     const inventory = machine?.runtimes?.find(r => runtimeNames[r.id] === runtime);
     const reported = inventory?.models;
     const catalog = {

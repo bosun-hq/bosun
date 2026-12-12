@@ -10,7 +10,7 @@ import { resetText } from "../settings/machine-model";
 import { quotaUpdatedText } from "../../data/status";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
 import { accountNumbers, quotaGroups, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
-import { SERIES } from "../../data/usageModel";
+import { RUNTIMES } from "../../data/runtime-registry";
 import type { Store } from "../../store";
 import type { FishToken } from "../charts/fish/palette";
 import { fishColor } from "../charts/fish/style";
@@ -113,7 +113,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     account: props.account(),
   }, now()));
   const numbers = computed(() => accountNumbers(store.machines()));
-  const groups = computed(() => quotaGroups(machines(), SERIES.map(row => row.runtime), numbers()));
+  const groups = computed(() => quotaGroups(machines(), RUNTIMES.map(row => row.label), numbers()));
   const paced = () => groups().some(group => group.windows.some(row => row.bars.some(bar => pace(bar.limit, now()) !== null)));
   const line = "text-sm text-description";
   const unreachable = () => machines().filter(machine => machine.state !== "reported");

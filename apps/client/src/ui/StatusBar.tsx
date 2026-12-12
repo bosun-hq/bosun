@@ -4,7 +4,7 @@ import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
 import { statusBarQuotaFallback, type QuotaRefreshState } from "../data/loading-copy";
 import { resetText } from "../data/reset-time";
-import { runtimeByLabel, runtimeShort } from "../data/runtime-registry";
+import { runtimeByLabel, runtimeShort, runtimeNames } from "../data/runtime-registry";
 import { DRAWER_BREAKPOINT } from "../data/split";
 import {
   ageText, lastSeenText, limitedResetText, limitedRowText, limitedText, offlineFor, offlineNote, percent, quotaBlocks, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
@@ -404,6 +404,40 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   });
   const density = () => statusDensity(props.width);
   const status = s.status;
+  const recentUsage = () => {
+    type Entry = { runtime: Runtime; at: number; account?: StatusAccount; text?: string };
+    const entries = new Map<Runtime, Entry>();
+    const remember = (row: Entry) => {
+      if ((entries.get(row.runtime)?.at ?? -1) < row.at) entries.set(row.runtime, row);
+    };
+    for (const account of runtimeAccounts(status().accounts)) {
+      if (account.windows.length || account.limited || account.spentToday) remember({runtime: account.runtime, at: account.updatedAt ?? 0, account});
+    }
+    for (const machine of s.machines()) for (const rt of machine.runtimes ?? []) {
+      const runtime = runtimeNames[rt.id];
+      const history = machine.usage?.extended?.days ?? machine.usage?.history?.days ?? [];
+      const days = history.filter(row => row.runtime === rt.id);
+      const lastDay = days.reduce((day, row) => row.day > day ? row.day : day, "");
+      if (lastDay) {
+        const tokens = days.filter(row => row.day === lastDay).reduce((sum, row) => sum + row.input + row.output, 0);
+        remember({runtime, at: Date.parse(lastDay), text: tokens.toLocaleString() + " tokens"});
+      }
+      const latest = rt.turnUsage?.[0];
+      if (latest) remember({runtime, at: latest.at, text: (latest.input + latest.output).toLocaleString() + " tokens"});
+      if (rt.contextUsage) remember({runtime, at: rt.contextUsage.at, text: "上下文 " + Math.round(100 * rt.contextUsage.used / rt.contextUsage.size) + "%"});
+      const native = rt.nativeUsage?.[0];
+      if (native) remember({runtime, at: native.at, text: native.label + " " + native.value + native.unit});
+      for (const source of machine.machineSettings?.usageSources ?? []) {
+        if (!source.at || (source.runtime !== rt.id && source.runtime !== "all")) continue;
+        const {used, limit, tokens, balance} = source.values;
+        const text = used !== undefined && limit !== undefined ? used + "/" + limit :
+          tokens !== undefined ? tokens + " tokens" : balance !== undefined ? "余额 " + balance : used !== undefined ? "已用 " + used : undefined;
+        if (text) remember({runtime, at: source.at, text});
+      }
+    }
+    return [...entries.values()].filter(row => !runtimeByLabel(row.runtime)?.usage.hiddenWhenNarrow ||
+      density() === "full" || density() === "short").sort((a, b) => b.at - a.at).slice(0, 3);
+  };
   const online = () => s.machines().filter((machine) => machine.online).length;
   const openTask = (task: StatusTask) => {
     panel.set(null);
@@ -435,7 +469,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   return (
     <View ref={measured("desk:statusbar")} testID="statusbar" class="h-[30px] shrink-0 flex-row items-center justify-between gap-2 border-t border-hairline bg-background px-2.5">
       {/* Only accounts the source reported: with none there is no bar and no empty popup. */}
-      <If when={status().accounts.length > 0}>
+      <If when={recentUsage().length > 0}>
         <StatusPopup
           open={panel() === "quota"}
           setOpen={(open) => togglePanel("quota", open)}
@@ -443,9 +477,11 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
           wide
           trigger={
             <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
-              <Each of={runtimeAccounts(status().accounts).filter((a) => !runtimeByLabel(a.runtime)?.usage.hiddenWhenNarrow || density() === "full" || density() === "short")} key={(a) => a.runtime}>
-                {(a) => <QuotaLine account={a()} width={props.width} now={now()} refresh={s.quotaRefresh()} />}
-              </Each>
+              <Each of={recentUsage()} key={row => row.runtime}>{row =>
+                <If when={row().account} else={<StatusText testID={`quota:${row().runtime}`}>{runtimeShort(row().runtime)} · {row().text}</StatusText>}>
+                  {account => <QuotaLine account={account()} width={props.width} now={now()} refresh={s.quotaRefresh()} />}
+                </If>
+              }</Each>
             </View>
           }
         >

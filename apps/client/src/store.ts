@@ -981,7 +981,12 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const quota = projectQuotaStatus(usageQuota(machines(), connection(), {
       machineId: null, runtime: null,
     }, now, true), now);
-    return { ...activity, accounts: quota.length ? quota : activity.accounts };
+    const enabled = (id: string, runtime: string) => !machines().find(m => m.id === id)?.machineSettings?.runtimePreferences?.disabled.includes(runtimeByLabel(runtime)?.id ?? "");
+    return {
+      running: activity.running.filter(row => enabled(row.machineId, row.runtime)),
+      waiting: activity.waiting.filter(row => enabled(row.machineId, row.runtime)),
+      accounts: (quota.length ? quota : activity.accounts).filter(row => row.machines.some(id => enabled(id, row.runtime))),
+    };
   });
   const openThreadTab = (id: ThreadId, itemId?: string) => {
     if (!selectedId()) return;

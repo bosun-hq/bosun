@@ -33,7 +33,7 @@ afterEach(async () => {
 /** Start `bun src/cli.ts daemon` against the temp home, the way the service does. */
 function startDaemon(env: Record<string, string> = {}): Bun.Subprocess<"ignore", "ignore", "pipe"> {
   const child = Bun.spawn({
-    cmd: [process.execPath, join(import.meta.dir, "cli.ts"), "daemon"],
+    cmd: process.env.BOSUN_TEST_DAEMON ? [process.env.BOSUN_TEST_DAEMON, "daemon"] : [process.execPath, join(import.meta.dir, "cli.ts"), "daemon"],
     env: { BOSUN_HOME: paths.home, HOME: root, PATH: "/usr/bin:/bin", ...env },
     stdin: "ignore",
     stdout: "ignore",
@@ -234,6 +234,19 @@ test("signed machine Settings publishes revisions and clears an online revoked e
     expect(await client.call({ op: "machine_status_get", expiresAt })).toMatchObject({
       outcome: "accepted", machineStatus: { inventorySeq: expect.any(Number) },
     });
+    expect(await client.call({ op: "machine_runtime_set", runtime: "codex", enabled: false, ifRevision: 0, expiresAt }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => inventory().machineSettings?.runtimePreferences?.disabled.includes("codex") === true, 3000, "runtime toggle publication");
+    expect(await client.call({ op: "thread_create", ...f.newThread(), runtime: "codex", project: "prj_test", mode: "approval_required" }))
+      .toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
+    expect(await client.call({ op: "thread_runtime_switch", thread: f.newThread().thread, runtime: "codex", expectedRuntimeEpoch: 0 }))
+      .toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
+    const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ data: { tokens: 417 } }) });
+    try {
+      expect(await client.call({ op: "machine_usage_source_add", url: http.url.href, runtime: "all", key: "", header: "",
+        fields: { tokens: "data.tokens" }, expiresAt })).toMatchObject({outcome: "accepted"});
+      await until(() => inventory().machineSettings?.usageSources?.[0]?.values.tokens === 417, 5000, "loopback usage publication");
+    } finally { http.stop(true); }
     const label = "Private Settings example";
     const rename = { op: "machine_rename", name: label, ifRevision: 0, expiresAt };
     const { id } = await client.call(rename);

@@ -82,7 +82,7 @@ function TerminalSheet(props: {
 export function RuntimeUpdateLines(props: {
   id: RuntimeSummary["id"]; machine: Machine; store?: Store | undefined; leave?: (() => void) | undefined; touch?: boolean;
 }) {
-  const row = runtimeUpdateRowSignal(() => props.machine.runtimes?.find(runtime => runtime.id === props.id));
+  const row = runtimeUpdateRowSignal(() => (props.machine.installedRuntimes ?? props.machine.runtimes)?.find(runtime => runtime.id === props.id));
   const copied = signal(false);
   const sheet = signal<{ command: string; destinations: TerminalCandidate[] } | null>(null);
   let seenRow = `${props.machine.id}\0${props.id}\0${row()?.command?.text ?? ""}`;

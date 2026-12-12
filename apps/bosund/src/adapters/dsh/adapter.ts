@@ -1,3 +1,4 @@
+import { promptTokens } from "../acp/tokens.ts";
 import { isRecallTool } from "../../recall/tools.ts";
 import { nearContextLimit } from "../session-failure.ts";
 import {
@@ -44,6 +45,7 @@ interface Run {
   pendingMessage?: StartRunInput;
   sessionFailure?: SessionFailure;
   tools: Map<string, Record<string, unknown>>;
+  tokens?: NonNullable<ReturnType<typeof promptTokens>>;
   contextUsage?: { used: number; size: number };
   /** Prompt text blocks and image count, to check a user_message_chunk echo. */
   sent: { text: string; images: number };
@@ -319,6 +321,8 @@ class DshAdapter implements RuntimeAdapter {
       native = run.evidence && true;
       if (typeof result.stopReason !== "string") throw new Error("Missing ACP stop reason");
       this.confirm(run);
+      const counted = promptTokens(result.usage);
+      if (counted) run.tokens = counted;
       const end = stopOutcome(DSH_OUTCOMES, result.stopReason, run.interrupted);
       if (!end.known) this.trace(run, `stop_reason ${logName(result.stopReason)}`);
       status = end.status;
@@ -353,9 +357,9 @@ class DshAdapter implements RuntimeAdapter {
     }
     this.cancelApprovals(this.closed ? "runtime_restarted" : run.interrupted ? "interrupted" : "run_ended");
     if (run.plan) this.emit(this.record(run, "plan", status, { steps: run.plan.steps }, run.plan.item));
-    if (run.contextUsage) {
+    if (run.contextUsage || run.tokens) {
       this.emit(this.record(run, "usage", "completed", {
-        model: this.model, context: run.contextUsage,
+        model: this.model, ...run.tokens, ...(run.contextUsage && { context: run.contextUsage }),
       }));
     }
     this.emit(this.runRecord(run, status, { ...(failure ? { failure } : {}), forced: this.stopReason === "interrupted" }), native);

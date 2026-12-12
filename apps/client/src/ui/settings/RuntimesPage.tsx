@@ -2,6 +2,7 @@ import { Text, View } from "nsh";
 import { RUNTIME_CREDENTIAL_STATEMENT_ALL_MACHINES } from "../../data/sign-in-commands";
 import type { Store } from "../../store";
 import { RuntimeRows } from "./MachinePage";
+import { UsageSources } from "./UsageSources";
 import { Section } from "./parts";
 import { RuntimeUpdateSuggestion } from "../RuntimeUpdate";
 
@@ -13,6 +14,7 @@ export function RuntimesPage(props: { store: Store; leave?: () => void }) {
     <If when={machines().length > 0} else={<Text class="px-1 text-sm text-description">还没有机器上报运行时</Text>}>
       <Each of={machines()}>{machine => <Section title={machine().name}>
         <RuntimeRows machine={machine()} store={props.store} leave={props.leave} />
+        <If when={machine().machineSettings?.usageSources && props.store.source.commandActions?.addUsageSource}><UsageSources machine={machine()} store={props.store} /></If>
         <RuntimeUpdateSuggestion machine={machine()} store={props.store} />
       </Section>}</Each>
     </If>

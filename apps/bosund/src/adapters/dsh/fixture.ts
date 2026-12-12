@@ -129,7 +129,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       for (const text of ["first\nline", "second"]) {
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
       }
-      result({ stopReason: "end_turn" });
+      result({ stopReason: "end_turn", ...(text === "usage" && {usage: {inputTokens: 400, outputTokens: 17, cachedReadTokens: 70}}) });
       break;
     }
     case "session/cancel":

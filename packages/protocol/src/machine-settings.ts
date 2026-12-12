@@ -5,7 +5,7 @@ import { isPolicyRevision, type TaskPolicyRule, type TaskPolicySummary } from ".
 import { ProtocolError } from "./validate.ts";
 
 export const MACHINE_SETTINGS_NETWORK_OPS: ReadonlySet<string> = new Set([
-  "machine_status_get", "machine_rename", "machine_task_policy_set",
+  "machine_status_get", "machine_usage_source_add", "machine_runtime_set", "machine_rename", "machine_task_policy_set",
 ]);
 export const MACHINE_SETTINGS_TTL_MS = 300_000;
 export const MAX_MACHINE_TASK_POLICY_BYTES = 64 * 1024;
@@ -43,7 +43,13 @@ export interface MachineTaskPolicy {
   peers: TaskPolicySummary[];
 }
 
+export interface UsageSourceReport {
+  id: string; runtime: string; host: string; values: Record<string, number>; at?: number; error?: string;
+}
+
 export interface MachineSettings {
+  usageSources?: UsageSourceReport[];
+  runtimePreferences?: { revision: number; disabled: string[] };
   daemonVersion: string;
   registeredProjects: number;
   labelRevision: number;
@@ -64,6 +70,7 @@ export interface MachineSettingsReadOptions { profiles?: boolean }
 type Revisioned = { ifRevision: number; expiresAt: number };
 export type MachineSettingsCommand =
   | { op: "machine_status_get"; expiresAt: number }
+  | ({ op: "machine_runtime_set"; runtime: string; enabled: boolean } & Revisioned)
   | ({ op: "machine_rename"; name: string } & Revisioned)
   | ({ op: "machine_task_policy_set"; patch: MachineTaskPolicyPatch } & Revisioned)
   | { op: "machine_remove"; machine: string; expiresAt: number };
@@ -103,6 +110,10 @@ export function parseMachineSettingsCommand(body: Record<string, unknown>, optio
   if (op === "machine_status_get" && only(body, ...common)) return { op, expiresAt };
   if (op === "machine_remove" && only(body, ...common, "machine") && machineId(machine)) return { op, machine, expiresAt };
   if (!isPolicyRevision(ifRevision)) throw invalid();
+  if (op === "machine_runtime_set" && only(body, ...common, "ifRevision", "runtime", "enabled") &&
+      policyId(body.runtime) && typeof body.enabled === "boolean") {
+    return { op, runtime: body.runtime, enabled: body.enabled, ifRevision, expiresAt };
+  }
   if (op === "machine_rename" && only(body, ...common, "ifRevision", "name")) {
     const name = typeof body.name === "string" ? body.name.trim() : undefined;
     if (text(name)) return { op, name, ifRevision, expiresAt };
@@ -134,10 +145,17 @@ function readTaskPolicy(value: unknown): MachineTaskPolicy | undefined {
 }
 
 export function readMachineSettings(value: unknown): MachineSettings | undefined {
-  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "nativeImportConsent", "taskPolicy")) return;
+  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
   const { daemonVersion, registeredProjects, labelRevision, nativeImportConsent } = value;
   if (!text(daemonVersion) || !isPolicyRevision(registeredProjects) || !isPolicyRevision(labelRevision)) return;
   const taskPolicy = readTaskPolicy(value.taskPolicy);
-  return { daemonVersion, registeredProjects, labelRevision,
+  const usageSources = Array.isArray(value.usageSources) ? value.usageSources.slice(0, 16).filter((v): v is UsageSourceReport =>
+    object(v) && policyId(v.id) && policyId(v.runtime) && typeof v.host === "string" && v.host.length <= 260 && object(v.values) &&
+    Object.entries(v.values).every(([k,n]) => ["used","limit","reset","tokens","balance"].includes(k) && typeof n === "number" && Number.isFinite(n)) &&
+    (v.error === undefined || typeof v.error === "string" && v.error.length <= 128) && (v.at === undefined || isPolicyRevision(v.at))) : undefined;
+  const prefs = value.runtimePreferences;
+  const runtimePreferences = object(prefs) && isPolicyRevision(prefs.revision) && Array.isArray(prefs.disabled) &&
+    prefs.disabled.length <= 64 && prefs.disabled.every(policyId) ? { revision: prefs.revision, disabled: prefs.disabled } : undefined;
+  return { daemonVersion, registeredProjects, labelRevision, ...(usageSources && {usageSources}), ...(runtimePreferences && { runtimePreferences }),
     ...(typeof nativeImportConsent === "boolean" && { nativeImportConsent }), ...(taskPolicy && { taskPolicy }) };
 }
