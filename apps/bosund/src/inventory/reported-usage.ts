@@ -4,35 +4,26 @@ import { runArgv, type Runner } from "../exec.ts";
 import type { Env } from "../config.ts";
 import { scrubRuntimeLaunchEnv } from "../runtime-launch-env.ts";
 import type { RuntimeInventory } from "./types.ts";
+import { descriptor, descriptors } from "../runtimes/registry.ts";
 
 type Reading = NonNullable<RuntimeSummary["nativeUsage"]>[number];
 type UsageRow = NonNullable<RuntimeSummary["turnUsage"]>[number] & { runtime: string };
-const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value)
-  ? value as Record<string, unknown> : {};
-const amount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
+/** The readings of a runtime's documented usage command (its descriptor's `usageCommand`). */
 export function cliReadings(runtime: string, raw: unknown, at: number): Reading[] {
-  if (runtime === "opencode") {
-    const tokens = object(object(raw).tokens);
-    const cache = object(tokens.cache);
-    return [["今日输入", tokens.input], ["今日输出", tokens.output], ["今日缓存读取", cache.read], ["今日缓存写入", cache.write]]
-      .flatMap(([label, value]) => typeof label === "string" && amount(value) ? [{label, value, unit: "tokens" as const, at}] : []);
-  }
-  const data = object(object(object(raw).command).data);
-  if (!Array.isArray(data.groups)) return [];
-  return data.groups.slice(0, 8).flatMap((value, index) => {
-    const group = object(value);
-    if (!Array.isArray(group.buckets)) return [];
-    return group.buckets.slice(0, 8).flatMap((entry, bucketIndex) => {
-      const bucket = object(entry);
-      const fraction = bucket.remaining_fraction;
-      if (!amount(fraction) || fraction > 1) return [];
-      const resetAt = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
-      const name = (value: unknown, fallback: string) => typeof value === "string" && value.trim() ? value.trim().slice(0, 48) : fallback;
-      return [{label: name(group.name, `模型组 ${index + 1}`) + " · " + name(bucket.window, `窗口 ${bucketIndex + 1}`) + " 剩余", value: Math.round(fraction * 100),
-        unit: "%" as const, at, ...(Number.isFinite(resetAt) && {resetAt})}];
-    });
-  });
+  return descriptor(runtime)?.usageCommand?.parse(raw, at) ?? [];
+}
+
+/** Runtimes whose token usage comes from their own session history rather than Bosun's usage records. */
+const historyRuntimes = () => descriptors().filter(d => d.sessionHistoryUsage).map(d => d.id);
+
+/** Whether a reported version (its first x.y.z) is at least `minimum`. */
+function atLeast(version: string | null | undefined, minimum: string): boolean {
+  const parts = version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  const floor = minimum.split(".").map(Number);
+  if (!parts) return false;
+  for (let i = 0; i < 3; i++) if (parts[i]! !== floor[i]!) return parts[i]! > floor[i]!;
+  return true;
 }
 
 export class ReportedUsage {
@@ -44,11 +35,12 @@ export class ReportedUsage {
   }
 
   turns() {
-    return this.db.query<UsageRow, []>(`WITH grouped AS (
+    const history = historyRuntimes();
+    return this.db.query<UsageRow, string[]>(`WITH grouped AS (
       SELECT body->>'$.native.provider' AS runtime, thread, date((body->>'$.ts') / 1000, 'unixepoch') AS day,
         max(body->>'$.ts') AS at, sum(body->>'$.data.input') AS input, sum(body->>'$.data.output') AS output,
         coalesce(sum(body->>'$.data.cachedInput'), 0) AS cached
-      FROM items WHERE kind='usage' AND status='completed' AND body->>'$.native.provider' NOT IN ('claude','codex')
+      FROM items WHERE kind='usage' AND status='completed' AND body->>'$.native.provider' NOT IN (${history.map(() => "?").join(",") || "''"})
         AND json_type(body,'$.data.input')='integer' AND json_type(body,'$.data.output')='integer'
       GROUP BY runtime, thread, day
     ), ranked AS (
@@ -59,7 +51,7 @@ export class ReportedUsage {
     )
     SELECT runtime, thread, day, at, input, output, cached FROM ranked WHERE position<=128
     UNION ALL SELECT runtime, thread, day, at, input, output, cached FROM days WHERE position<=90
-    ORDER BY at DESC, thread DESC`).all();
+    ORDER BY at DESC, thread DESC`).all(...history);
   }
 
   contexts() {
@@ -74,17 +66,13 @@ export class ReportedUsage {
     const result = new Map<string, Reading[]>();
     await Promise.all(rows.map(async rt => {
       if (!rt.installed || !rt.path || !rt.health.ok || rt.login !== "logged_in" || disabled.includes(rt.id)) return;
-      if (rt.id !== "agy" && rt.id !== "opencode") return;
-      if (rt.id === "agy") {
-        const parts = rt.version?.match(/(\d+)\.(\d+)\.(\d+)/);
-        if (!parts || Number(parts[1]) < 1 || Number(parts[1]) === 1 &&
-            (Number(parts[2]) < 5 || Number(parts[2]) === 5 && Number(parts[3]) < 22)) return;
-      }
+      const command = descriptor(rt.id)?.usageCommand;
+      if (!command) return;
+      if (command.minimumVersion && !atLeast(rt.version, command.minimumVersion)) return;
       const admitted = this.db.query(`INSERT INTO runtime_usage_cli VALUES (?,?,?,'[]')
         ON CONFLICT(scope,runtime) DO UPDATE SET next=excluded.next WHERE next<=?`).run(this.scope, rt.id, at + this.interval, at);
       if (admitted.changes) {
-        const args = rt.id === "agy" ? ["usage","--json"] : ["stats","--days","0","--json"];
-        const reply = await run([rt.path, ...args], {env: scrubRuntimeLaunchEnv(env), timeoutMs: 12_000});
+        const reply = await run([rt.path, ...command.args], {env: scrubRuntimeLaunchEnv(env), timeoutMs: 12_000});
         let readings: Reading[] = [];
         if (reply.exitCode === 0) try { readings = cliReadings(rt.id, JSON.parse(reply.stdout), at); } catch { /* No structured report. */ }
         this.db.query("UPDATE runtime_usage_cli SET readings=? WHERE scope=? AND runtime=?")

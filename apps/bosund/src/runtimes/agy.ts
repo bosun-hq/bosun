@@ -1,6 +1,7 @@
 // The Antigravity CLI: its descriptor and launch environment. Its adapter opener is `agy-open.ts`, loaded on first open;
 // the adapter is its dialect (`adapters/agy/`) of the generic managed-ACP adapter. Its sign-in is checked over ACP by the
 // inventory probe, never from its files. This module imports only leaf modules, so any module may import it.
+import { agyUsageReadings } from "../adapters/agy/usage.ts";
 import { AGY_MINIMUM_VERSION } from "../adapters/agy/versions.ts";
 import type { Env } from "../config.ts";
 import { cask, native } from "../runtime-updates/sources.ts";
@@ -37,6 +38,7 @@ export const AGY = {
   },
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeAgyRow(ctx),
   catalog: "observed",
+  usageCommand: { args: ["usage", "--json"], minimumVersion: "1.5.22", parse: agyUsageReadings },
   profile: "agy_native_default",
   buildState: true,
   capabilities: {

@@ -34,6 +34,7 @@ export const CODEX = {
   },
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeCodexRow(ctx),
   catalog: "app_server_list",
+  sessionHistoryUsage: true,
   buildState: false,
   capabilities: {
     localRoute: true, switchEffort: true, liveSettings: true, taskTools: true, mcpTransport: "endpoint", taskToolTimeout: true,
