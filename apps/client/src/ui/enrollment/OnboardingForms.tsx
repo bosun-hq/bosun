@@ -1,3 +1,4 @@
+import { EmailReset } from "./EmailReset";
 import { cleanup, Clipboard, signal, Text, token, View, windowSize, type JSX } from "nsh";
 import { Checkbox, Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
@@ -92,6 +93,7 @@ export function VerificationCode(props: { form: Onboarding; email: string; resen
         cellClass={`${windowSize().width < 420 ? "h-12 w-9" : "h-[54px] w-[46px] shrink-0"} items-center justify-center rounded-[10px] border border-input bg-surface font-mono text-[22px] font-semibold text-title focus:h-14 focus:w-12 focus:border-2 focus:border-focus`}
         onChange={({ value }) => props.form.setDraft("otp", value)}
         onComplete={({ value }) => { if (!props.form.task.busy()) props.form.signIn(value); }} /></View>
+      <If when={props.form.task.busy()}><Body top={12}>正在登录…</Body></If>
       <View class="flex-row items-center gap-1" style={below(15)}>
         <Text class="text-xs text-description">没收到?</Text>
         <View role="button" testID="enrollment-resend" accessibilityLabel="重新发送"
@@ -236,7 +238,7 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
   };
   // What is compared is what the field shows once cleaned: both are cleaned and written back first.
   const submit = () => {
-    composing.set(null);
+    if (composing()) return;
     props.form.confirmGroups(clean("third"), clean("sixth"));
   };
   const edit = (field: "third" | "sixth", value: string) => {
@@ -273,7 +275,7 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
       </View>
       <View class="flex-row justify-end gap-2" style={below(14)}>
         <Button testID="recovery-review" label="返回查看" variant="tertiary" onPress={props.form.reviewRecovery} disabled={props.form.task.busy()} />
-        <Button testID="enrollment-confirm-secret" label="确认" variant="primary" onPress={submit} disabled={props.form.task.busy()} />
+        <Button testID="enrollment-confirm-secret" label="确认" variant="primary" onPress={submit} disabled={props.form.task.busy() || composing() !== null} />
       </View>
     </View>
   );
@@ -300,6 +302,7 @@ export function RecoveryForm(props: { form: Onboarding }) {
     }>
       <SecretField id="recovery-passphrase-input" label="恢复口令" autoFocus value={passphrase()} set={passphrase.set} submit={submit} disabled={props.form.task.busy()} />
     </If>
+    <EmailReset form={props.form} />
     <If when={props.form.hasPassphraseVault()}>
       <View class="items-start">
         <Button testID="recovery-mode-toggle" variant="tertiary" compact

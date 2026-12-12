@@ -176,6 +176,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (options.loggedOut) error(-32000, "Authentication required");
       else result({ sessions: [{ sessionId, cwd: "/private/example", title: "private title", updatedAt: "2026-12-01T00:00:00Z" }] });
       break;
+    case "session/close":
+      state.open = false;
+      result({});
+      break;
     case "session/new":
       if (options.loggedOut) { error(-32000, "Authentication required"); break; }
       if (JSON.stringify(params.mcpServers) !== "[]") process.exit(9);

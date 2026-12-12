@@ -18,11 +18,9 @@ bun install --frozen-lockfile
 bun run package:macos --staging wss://bosun-relay.douni.one/ws
 ```
 
-**This command builds an app with no local service.** The app contains the `bosund` helper only when both `--live-relay <origin>` and `BOSUN_STAGING_BUILD_NUMBER` are given. Without either one there is no `Contents/Helpers/bosund`, and the app does not start or contact a daemon on this Mac. The user sees:
+The signed staging app bundles `Contents/Helpers/bosund`. After sign-in, it starts the local service and enrolls this Mac using the combined account WebSocket. If the staging deployment exposes a separate live relay, pass `--live-relay <origin>` to enable direct live transport. Use a distinct WSS port on the account host.
 
-- The sign-in dialog on first launch.
-- After closing it, an empty composer with the line "此版本未内置本机服务。请登录账号，再在要运行 Agent 的机器上执行 bosun join。" The same reason appears under 设置 › 机器 › 这台 Mac.
-- After signing in, no local service for this Mac. To run threads, connect a machine: run `bosun join --relay wss://bosun-relay.douni.one/ws` on it and approve it in the app.
+Package from a clean checkout. The helper build number defaults to `build` in `apps/client/nsh.json`. Set `BOSUN_STAGING_BUILD_NUMBER` to a higher allocated number when replacing a previously distributed helper. For notarization, run `bun scripts/package-macos-release.ts <new-output-directory> --staging wss://bosun-relay.douni.one/ws` with the signing identity and notary profile configured.
 
 ### Release storage and signing checks
 

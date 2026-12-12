@@ -85,6 +85,7 @@ export function summarizeCachedThread({ id, machineId, projectId, header, archiv
   // A cached header says what the verified one said about its profile; imported history has none.
   const executionProfile = provenance.imported ? undefined : threadProfileOf(data);
   return {
+    ...(typeof index.reportedModels === "object" && index.reportedModels !== null && { reportedModels: Object.fromEntries(Object.entries(object(index.reportedModels)).filter((pair): pair is [string, string] => typeof pair[1] === "string")) }),
     ...provenance, ...projectedContinuation(canonicalHeader, id, machineId), ...projectedFork(canonicalHeader, id, machineId),
     ...(workspace && { workspace }),
     ...(attachment && { attachment }), ...(writerSettings && { writerSettings }), ...(runLabels.length && { runLabels }),

@@ -153,3 +153,63 @@ test("CLI sign-in is browser-approved, redeemed once, and scoped to one machine 
     await relay.stop();
   }
 });
+
+test("email reset consumes fresh proof for one old account and installs a new signed genesis", async () => {
+  const auth = testAccountAuth("open");
+  const relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options });
+  try {
+    await relay.ready;
+    const request = webRequests(relay);
+    const login = async () => sessionCookie(await emailSignIn(request, auth.sent, "owner@example.test"));
+    const genesis = () => {
+      const { keys } = createAccount();
+      return genesisEntry(keys, joinRequest(createDevice("client"), keys.account), Date.now());
+    };
+    const old = genesis(), replacement = genesis();
+    const oldCookie = await login();
+    const headers = (cookie: string) => ({ cookie, Origin: auth.options.origin });
+    expect((await request("/v0/accounts", old, { headers: headers(oldCookie) })).status).toBe(201);
+    const reset = (cookie: string, body: unknown = replacement) =>
+      request("/v0/accounts/reset", body, { headers: headers(cookie) });
+    expect((await reset("")).status).toBe(401);
+    expect((await reset(oldCookie)).status).toBe(403);
+    const stale = await login();
+    relay.store.db.run('UPDATE session SET "createdAt" = ?', [new Date(Date.now() - 600_000).toISOString()]);
+    expect((await reset(stale)).status).toBe(403);
+    const current = await login();
+    expect((await request("/v0/accounts/reset", replacement, { headers: { cookie: current, Origin: "https://other.invalid" } })).status).toBe(403);
+    expect((await reset(current, {})).status).toBe(400);
+    expect((await reset(current)).status).toBe(201);
+    expect(await (await request("/v0/accounts", undefined, { headers: headers(current) })).json()).toHaveProperty("accountId", replacement.account);
+    expect(relay.store.db.query("SELECT disabled FROM relay_accounts WHERE accountId=?").get(old.account)).toEqual({disabled: 1});
+    expect((await request("/v0/accounts", undefined, { headers: headers(oldCookie) })).status).toBe(401);
+    expect((await reset(current, genesis())).status).toBe(403);
+    expect([...relay.store.devEntries(replacement.account)]).toHaveLength(1);
+  } finally { await relay.stop(); }
+});
+
+test.skipIf(!testPostgresUrl)("PostgreSQL replaces the signed genesis once per fresh email proof", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  try {
+    const auth = testAccountAuth("open");
+    const store = await testPostgresStore(database.url);
+    const relay = serveRelay({ dbPath: ":memory:", accountAuth: auth.options }, store);
+    try {
+      await relay.ready;
+      const request = webRequests(relay);
+      const login = async () => ({ cookie: sessionCookie(await emailSignIn(request, auth.sent, "owner@example.test")), Origin: auth.options.origin });
+      const genesis = () => {
+        const { keys } = createAccount();
+        return genesisEntry(keys, joinRequest(createDevice("client"), keys.account), Date.now());
+      };
+      const old = genesis(), replacement = genesis(), headers = await login();
+      expect((await request("/v0/accounts", old, { headers })).status).toBe(201);
+      expect((await request("/v0/accounts/reset", replacement, { headers })).status).toBe(403);
+      const fresh = await login();
+      expect((await request("/v0/accounts/reset", replacement, { headers: fresh })).status).toBe(201);
+      expect((await request("/v0/accounts/reset", genesis(), { headers: fresh })).status).toBe(403);
+      expect((await request("/v0/accounts", undefined, { headers })).status).toBe(401);
+      expect(await store.devEntries(replacement.account)).toHaveLength(1);
+    } finally { await relay.stop(); }
+  } finally { await database.close(); }
+});

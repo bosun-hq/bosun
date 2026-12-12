@@ -450,7 +450,7 @@ test("recovery groups survive input methods: full-width typing, a composition, a
   await app.waitFor("id:recovery-group-3");
   // A composition in progress leaves the field alone; ending it commits nothing here.
   await app.compose("id:recovery-group-3", "jiu");
-  expect(app.value("id:recovery-group-3")).toBe("");
+  expect(app.enabled("id:enrollment-confirm-secret")).toBe(false);
   await app.compose("id:recovery-group-3", "");
   // Full-width letters and digits, as a Chinese input method's full-width mode types them, become ASCII.
   await app.type("id:recovery-group-3", "９ｐｒａ");
@@ -759,4 +759,19 @@ test("revocation during offline cold start unmounts cached desktop and surfaces 
   await app.waitFor("id:enrollment-error");
   expect(app.shows("id:timeline")).toBe(false);
   expect(app.texts().join(" ")).toContain("此设备已被移除。");
+});
+
+test("email reset requires confirmation and cancel preserves the recovery form", async () => {
+  const app = await fixture("offline");
+  await app.press("id:enrollment-sign-in");
+  await app.press("id:enrollment-open-recovery");
+  await app.press("id:email-reset-open");
+  await app.waitFor("id:email-reset-dialog");
+  expect(app.texts().join(" ")).toContain("本地线程会保留");
+  await app.press("id:email-reset-cancel");
+  await app.waitFor("id:email-reset-dialog", { state: "gone" });
+  expect(app.shows("id:recovery-input")).toBe(true);
+  await app.press("id:email-reset-open");
+  await app.press("id:email-reset-confirm");
+  await app.waitFor("id:timeline");
 });

@@ -1,3 +1,4 @@
+import { EmailReset } from "../../enrollment/EmailReset";
 // A new phone joining an account that already has devices (Desktop-Join-Approval 1, 2, 5, 6) as full-screen pages: choose how
 // to get the session keys, wait for a trusted device, compare the six digits, or use the recovery code.
 import { signal, Text, View } from "nsh";
@@ -76,6 +77,7 @@ export function RecoveryInputPage(props: { form: Flow }) {
             masked={!shown()} disabled={busy()}
             trailing={<HeaderButton icon={shown() ? "eyeOff" : "eye"} label={shown() ? "隐藏口令" : "显示口令"} testID="recovery-input-toggle" onPress={() => shown.set(!shown())} />} />
         </If>
+    <EmailReset form={props.form} />
         <If when={props.form.hasPassphraseVault()}>
           <TextButton testID="recovery-mode-toggle" label={usePassphrase() ? "改用 32 位恢复码" : "改用恢复口令"} disabled={busy()}
             onPress={() => { props.form.task.error.set(null); usePassphrase.set(!usePassphrase()); }} />

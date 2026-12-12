@@ -1,7 +1,7 @@
 // Node's fs API provides exclusive staging directories and atomic rename.
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { appId } from "./release-tools";
+import { appId, clientBuild } from "./release-tools";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { sha256 } from "./bosund-artifact";
 import { codesign, identityVariable, signingIdentity } from "./macos-signing";
@@ -39,7 +39,7 @@ export async function packageMacos(
   const endpoint = relay?.account;
   const identity = fixture ? null : await signingIdentity(pin, run);
   if (endpoint && !identity?.developerId) throw new Error("Bosun Staging requires a Developer ID Application identity.");
-  if (stagingService && (!relay?.live || !endpoint || !identity?.developerId || !/^[a-f0-9]{40}$/.test(stagingService.commit) ||
+  if (stagingService && (!endpoint || !identity?.developerId || !/^[a-f0-9]{40}$/.test(stagingService.commit) ||
       !Number.isSafeInteger(stagingService.build) || stagingService.build < 1)) throw new Error("Invalid staging service release inputs.");
   const production = fixture || endpoint ? undefined : productionRelayEndpoint();
   const id = endpoint ? `${appId}.staging` : fixture ? `${appId}.fixture` : appId;
@@ -96,7 +96,7 @@ export async function packageMacos(
       await Bun.write(manifestPath, JSON.stringify(manifest));
     }
 
-    if (stagingService && identity && endpoint && relay?.live) {
+    if (stagingService && identity && endpoint) {
       const helpers = join(app, "Contents", "Helpers");
       mkdirSync(helpers, { recursive: true });
       const target = join(helpers, "bosund");
@@ -111,7 +111,7 @@ export async function packageMacos(
         ["BosunBuildCommit", "-string", stagingService.commit],
         ["BosunBuildNumber", "-integer", String(stagingService.build)],
         ["BosunStagingAccountURL", "-string", endpoint.href],
-        ["BosunStagingLiveRelayURL", "-string", relay.live],
+        ...(relay?.live ? [["BosunStagingLiveRelayURL", "-string", relay.live]] : []),
       ]) await run([plutil, "-insert", key!, type!, value!, "--", plist]);
       await run([plutil, "-insert", "BosunHelperSHA256", "-string", await sha256(target), "--", plist]);
     }
@@ -158,7 +158,7 @@ if (import.meta.main) {
     }
     const stagingRelay = staging ? args[1] : undefined;
     const repo = join(import.meta.dir, "..");
-    const requestedBuild = staging ? process.env.BOSUN_STAGING_BUILD_NUMBER : undefined;
+    const requestedBuild = staging ? process.env.BOSUN_STAGING_BUILD_NUMBER ?? String(clientBuild) : undefined;
     if (requestedBuild !== undefined && (await runCommand(["git", "-C", repo, "status", "--porcelain"])).trim()) {
       throw new Error("Build the staging service from a clean checkout of the release commit.");
     }

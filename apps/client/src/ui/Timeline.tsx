@@ -602,10 +602,13 @@ function AssistantRow(props: { item: () => AssistantItem; store: Store; phone?: 
   const runLine = () => {
     if (props.phone || props.item().meta || props.item().streaming || live()) return undefined;
     const last = props.store.displayItems().findLast(item => item.kind === "assistant" && !("subagent" in item && item.subagent));
-    if (last?.id !== props.item().id) return undefined;
+    const run = props.item().run;
+    const models = props.store.summary()?.reportedModels;
+    const model = run && models && Object.hasOwn(models, run) ? models[run] : undefined;
+    if (!model && last?.id !== props.item().id) return undefined;
     const location = props.store.summary()?.location;
     if (!location) return undefined;
-    return [props.store.machine(location.machineId)?.name, props.store.runLabelOf(props.item().id).runtime].filter(Boolean).join(" · ") || undefined;
+    return [props.store.machine(location.machineId)?.name, props.store.runLabelOf(props.item().id).runtime, model].filter(Boolean).join(" · ") || undefined;
   };
   // Charts, stat tiles and tables render natively (./charts): Markdown tables are fenced as
   // ```bosun-table first, and a block the reply is still writing shows a placeholder.

@@ -271,7 +271,7 @@ pub(super) fn delete(key: Credential<'_>) -> Result<(), Error> {
     if key.is_synchronizable() {
         return macos_sync::delete(key);
     }
-    with_keychain(key, false, || {
+    with_keychain(key, true, || {
         match delete_generic_password_options(options(key)?) {
             Ok(()) => Ok(()),
             Err(error) if error.code() == errSecItemNotFound => Ok(()),
@@ -285,7 +285,7 @@ pub(super) fn set(key: Credential<'_>, value: &[u8]) -> Result<(), Error> {
     if key.is_synchronizable() {
         return macos_sync::set(key, value);
     }
-    with_keychain(key, false, || {
+    with_keychain(key, true, || {
         security_framework::passwords::set_generic_password_options(value, options(key)?)
             .map_err(|error| keychain_error(key, error.code()))
     })

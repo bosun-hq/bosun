@@ -287,6 +287,7 @@ mount(() => {
       return new class implements ExistingAccount {
         kind = "existing" as const;
         sponsorOnline = mode !== "offline";
+        async resetByEmail() { return account(); }
         close() {}
         async requestApproval() {
           if (mode === "sponsor-disappeared") throw new EnrollmentFailure("no_sponsor");

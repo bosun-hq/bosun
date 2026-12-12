@@ -443,13 +443,13 @@ export async function startBundledStagingDaemon(raw: unknown, host: {
 }): Promise<LocalTakeoverResult> {
   const channel = "staging" as const;
   const failed = (reason: string): LocalTakeoverResult => ({ state: "failed", channel, reason, otherDataDirs: [] });
-  const request = raw as Partial<LocalBinarySpec & { channel: string; relay: string; live: string; teamId: string }> | null;
+  const request = raw as Partial<LocalBinarySpec & { channel: string; relay: string; live?: string; teamId: string }> | null;
   const uid = process.getuid?.();
   if (!uid || !isAbsolute(host.home)) return failed("root_unsupported");
   if (request?.channel !== channel || typeof request.commit !== "string" || !/^[0-9a-f]{40}$/.test(request.commit) ||
       request.commit !== host.compiledCommit || !Number.isSafeInteger(request.build) || request.build! < 1 ||
       typeof request.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(request.sha256) ||
-      typeof request.relay !== "string" || typeof request.live !== "string" || typeof request.teamId !== "string") return failed("build_mismatch");
+      typeof request.relay !== "string" || (request.live !== undefined && typeof request.live !== "string") || typeof request.teamId !== "string") return failed("build_mismatch");
   try {
     const endpoints = stagingRelayEndpoints(request.relay, request.live);
     if (endpoints.live !== request.live || sha256File(host.executable) !== request.sha256) return failed("build_mismatch");

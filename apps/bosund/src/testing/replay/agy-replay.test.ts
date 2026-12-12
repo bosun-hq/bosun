@@ -775,7 +775,14 @@ test("agy replay: discovery", async () => {
     mkdirSync(home, { recursive: true });
     const result = await probeRuntimes({ env: { ...environment(home), PATH: directory }, extraDirs: [], extraCandidates: {}, agy: state, skipQuota: true, timeoutMs, now: () => 5 });
     const row = result.runtimes.find(runtime => runtime.id === "agy")!;
-    rows[label] = { row, profiles: advertisedProfiles(row, profileMachine(undefined)), ...cli.observed() };
+    const observed = cli.observed();
+    for (const message of observed.toAgent) {
+      if (message.method === "session/new") {
+        expect(existsSync(message.params.cwd)).toBe(false);
+        message.params.cwd = "<probe cwd>";
+      }
+    }
+    rows[label] = { row, profiles: advertisedProfiles(row, profileMachine(undefined)), ...observed };
     return { row, state };
   };
   await probe("supported", { printed: "1.5.25\n" }, {});

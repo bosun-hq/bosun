@@ -8,7 +8,7 @@
 // - DSH: the existing credentials-file check (runtimes.ts); pay-as-you-go, no account or window.
 // - Antigravity CLI: a parsable `--version` below the supported minimum or quarantined ends the probe. Otherwise a
 //   short-lived `agy acp` answers `initialize`, whose reported version must be at least the minimum and not
-//   quarantined (a check that ends before it reports one leaves the row unavailable), and only then `session/list` for sign-in (adapters/agy/login.ts). Never a turn, never a session,
+//   quarantined (a check that ends before it reports one leaves the row unavailable), and only then `session/list` for sign-in (adapters/agy/login.ts). Never a turn,
 //   never its credential files.
 // Binaries are resolved exactly like the adapters resolve them (runtimes.ts `findBinary`).
 import { readFileSync } from "node:fs";
@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { claudeConfigFile, claudeLaunchEnv, type ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import { CODEX_NO_TELEMETRY_ARGS } from "../adapters/codex/launch.ts";
 import { AppServer, RpcError } from "../adapters/codex/rpc.ts";
+import { dshCatalog } from "../adapters/dsh/catalog.ts";
+import { probeCatalog } from "../adapters/managed-acp/catalog-probe.ts";
 import { type Env, userHome } from "../config.ts";
 import { type Runner, runArgv } from "../exec.ts";
 import { defaultExtraCandidates, defaultExtraDirs, findBinary, parseVersion } from "../runtimes.ts";
@@ -127,7 +129,9 @@ async function probeAgy(binary: string, env: Env, version: string | null, option
   // The quarantine may have changed while the check ran.
   const final = state.versionGate(reported);
   if (final) return gated(reported, final);
-  const models = state.catalog.models(reported);
+  const models = login === "logged_in" && reported ? await probeCatalog(state.catalog, reported, binary, env, options.timeoutMs ?? 45_000, state).catch(() => undefined) : undefined;
+  const afterProbe = state.versionGate(reported);
+  if (afterProbe) return gated(reported, afterProbe);
   // An open advertises form elicitation for the printed version and relays only if the reported one is listed too.
   const relays = login !== "logged_out" && state.relaysQuestions(version) && state.relaysQuestions(reported);
   return { login, version: reported, health: healthy(at), ...(models && { models }), ...(relays && { relaysQuestions: true as const }) };
@@ -643,6 +647,9 @@ export async function probeRuntimes(options: ProbeOptions = {}): Promise<ProbeRe
           .login({ env, home: userHome(env), binary, run, timeoutMs })
           .catch(() => ({ state: "unknown" as const }));
         login = info.state;
+        if (spec.catalog === "acp_probe" && version && login === "logged_in") {
+          models = await probeCatalog(dshCatalog(env), version, binary, env, options.timeoutMs ?? 45_000).catch(() => undefined);
+        }
       }
 
       // Health means the installed CLI runs (`--version` answered above). Login and account reads are

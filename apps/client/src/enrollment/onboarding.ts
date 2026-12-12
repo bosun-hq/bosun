@@ -27,8 +27,9 @@ type Screen =
   | { kind: "verified"; account: VerifiedEnrollment; offerLocalMachine: boolean };
 
 export interface OnboardingOptions {
-  /** Desktop launches straight into local mode with the sign-in dialog closed (P3.A.1 & P3.A.4). */
+  /** Whether the sign-in dialog is required without a local workspace. */
   openDialogOnSignedOut?: boolean;
+  claimFirstLaunchSignIn?(): Promise<boolean>;
   /** Open read-only cached thread history during an offline cold start while reconnecting. */
   showCached?: boolean;
 }
@@ -182,11 +183,14 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
         recoveryRequired.set(false);
         screen.set(initial());
         startLocalSession();
+        if (await options.claimFirstLaunchSignIn?.().catch(() => false) && !abort.aborted) dialogOpen.set(true);
       }
     }, code => {
       recoveryRequired.set(canRecover(code));
       screen.set(initial());
-      dialogOpen.set(true);
+      if (options.claimFirstLaunchSignIn) {
+        void options.claimFirstLaunchSignIn().then(show => { if (show) dialogOpen.set(true); }).catch(() => {});
+      } else dialogOpen.set(true);
       startLocalSession();
     });
   }
@@ -273,7 +277,6 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       return {};
     }
     signedIn = account;
-    settle("code-accepted");
     if (account.kind === "existing") {
       sponsorOnline = account.sponsorReachable ?? account.sponsorOnline;
       pairV1Account = account.pairV1 === true;
@@ -319,6 +322,8 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
       return;
     }
     if (current.kind !== "welcome" && (current.kind !== "otp" || !otp)) return;
+    if (task.busy()) return;
+    if (current.kind === "otp" && otp) setDraft("otp", otp);
     let autoApprove = false;
     void run(async (abort) => {
       const account = await adapter.signIn(abort, current.kind === "otp" && otp ? { email: current.email, otp } : undefined);
@@ -557,6 +562,18 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     screen.set({ kind: "recovery" });
   }
 
+  function resetByEmail() {
+    const account = signedIn;
+    if (screen().kind !== "recovery" || account?.kind !== "existing" || !account.resetByEmail || task.busy()) return;
+    const reset = account.resetByEmail;
+    void run(async abort => enter(await reset(abort), false, abort), code => {
+      if (code === "reset_reauth") {
+        releaseSignIn();
+        screen.set({ kind: "email" });
+      }
+    });
+  }
+
   function recover(code: string) {
     if (screen().kind !== "recovery" || !code) return;
     const account = signedIn;
@@ -577,6 +594,7 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
 
   return {
     replacesLocalData: () => draft?.replacesLocalData === true,
+    resetByEmail, canResetByEmail: () => signedIn?.kind === "existing" && !!signedIn.resetByEmail,
     hasPassphraseVault: () => passphraseVaultAvailable(),
     canRecoverDirectly: adapter.recoverDirectly !== undefined,
     canSignInWithPasskey: adapter.signInWithPasskey !== undefined,

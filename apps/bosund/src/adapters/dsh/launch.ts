@@ -20,7 +20,7 @@ export function openPeer(options: PeerOptions & {
       await writeFile(privacy, "- id: session-log-deepseek\n  config:\n    enabled: false\n", { mode: 0o600 });
       return {
         cmd: [options.binary, "acp", ...(options.patches ?? []).flatMap(path => ["--patch", path]), "--patch", privacy],
-        env: dshRuntimeLaunchEnv({ ...process.env, ...options.env }),
+        env: dshRuntimeLaunchEnv(options.env ?? process.env),
       };
     },
   };

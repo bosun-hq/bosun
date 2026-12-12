@@ -589,6 +589,9 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const project = object(data.project);
   const provenance = projectedImport(header, false, writer);
   // What a subagent said is not the thread's conversation: no count, no title, no preview.
+  const reportedModels = Object.fromEntries(items.flatMap(row =>
+    row.kind === "usage" && row.run && !isSubagentRecord(row) && typeof row.data.model === "string" && row.data.model.trim()
+      ? [[row.run, row.data.model.trim()]] : []));
   const messages = items.filter(r => !isSubagentRecord(r) &&
     (r.kind === "assistant_message" || r.kind === "user_message" && r.status === "completed"));
   const regrouped = nativeImportGroup(provenance.imported) && items.findLast(importProjectChange)?.data.project;
@@ -652,7 +655,7 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const firstPrompt = text(messages.find(r => r.kind === "user_message" && !taskResultOf(r))?.data.text);
   const prompted = namedByPrompt({ title: text(data.title), firstPrompt, id });
   return {
-    ...provenance, ...projectedContinuation(canonical, id, writer), ...projectedFork(canonical, id, writer),
+    ...(Object.keys(reportedModels).length && { reportedModels }), ...provenance, ...projectedContinuation(canonical, id, writer), ...projectedFork(canonical, id, writer),
     ...(workspace && { workspace }), ...(attachment && { attachment }), ...(usagePause && { usagePause }),
     ...(writerSettings && { writerSettings }),
     ...(executionProfile && executionProfile.kind !== "none" && { executionProfile }),

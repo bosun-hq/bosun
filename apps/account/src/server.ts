@@ -1600,6 +1600,10 @@ export function serveRelay(
       }
     },
     online: (account, device) => [...socketsFor(account, device)].some(isOpen),
+    async notifyReset(account) {
+      try { await push?.notifyAccountClients(account, await listOf(account), "account_recovery"); }
+      catch { stats.handler_errors_total++; }
+    },
     disable(account) {
       for (const item of pendingAnnouncements.get(account) ?? []) pendingRvToAccount.delete(item.rv);
       pendingAnnouncements.delete(account);
@@ -2042,7 +2046,7 @@ export function serveRelay(
           return new Response("relay operation failed", { status: 500 });
         });
       }
-      if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" ||
+      if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
           url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
           url.pathname === "/m/pair" ||
           url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||

@@ -175,6 +175,7 @@ export type ThreadSummary = {
    * what a message, card or run ran with, never the thread's current setting (`location`). A source that does not know
    * a thread's history leaves it out, and items then carry no label. */
   runLabels?: RunLabels;
+  reportedModels?: Record<string, string>;
   id: ThreadId;
   title: string;
   /** `title` is the first line of the first prompt, not a title the thread was given: it stays out of notifications

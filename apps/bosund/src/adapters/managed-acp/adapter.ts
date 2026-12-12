@@ -22,7 +22,7 @@ import { commandOutput } from "../codex/records.ts";
 import { descriptor } from "../../runtimes/registry.ts";
 import type { Env } from "../../config.ts";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
-import { configOption, currentValue, listedEfforts } from "./catalog.ts";
+import { catalogOptions, configOption, currentValue, listedEfforts } from "./catalog.ts";
 import type { ManagedAcpDialect } from "./dialect.ts";
 import { GrantIntegrity, type Breach } from "./grant-integrity.ts";
 import { openManagedAcpPeer } from "./launch.ts";
@@ -176,6 +176,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
   private nearLimit = false;
   /** Native configuration as last reported. */
   private mode: string | undefined;
+  private legacyModelState = false;
   private model: string | undefined;
   private effort: string | undefined;
   private configOptions: unknown;
@@ -390,7 +391,9 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     const session = resume ?? result.sessionId;
     if (typeof session !== "string" || !session) throw new Error(`Missing ${this.name} session ID`);
     this.session = session;
-    this.observeConfig(result.configOptions, resume ? "resume" : "new");
+    this.legacyModelState = !configOption(result.configOptions, this.dialect.config.model) &&
+      Array.isArray(object(result.models).availableModels);
+    this.observeConfig(this.legacyModelState ? catalogOptions(result) : result.configOptions, resume ? "resume" : "new");
     const modes = object(result.modes);
     this.mode = typeof modes.currentModeId === "string" ? modes.currentModeId : currentValue(result.configOptions, this.dialect.config.mode);
     if (this.dialect.nativeMode !== undefined && (this.dialect.nativeModePin?.forceOnOpen || this.mode !== this.dialect.nativeMode)) {
@@ -486,8 +489,19 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       }
     };
     if (model !== null && this.model !== model) {
-      const failure = await set(ids.model, model, "model");
-      if (failure) return failure;
+      if (this.legacyModelState) {
+        try {
+          await this.peer.request("session/set_model", { sessionId: this.session, modelId: model });
+          this.model = model;
+        } catch (error) {
+          if (error instanceof AcpRpcError) return this.configurationFailure(error, "model");
+          throw error;
+        }
+      } else {
+        const option = configOption(this.configOptions, ids.model);
+        const failure = await set(typeof option?.id === "string" ? option.id : ids.model, model, "model");
+        if (failure) return failure;
+      }
     }
     if (effort !== null && this.effort !== effort) {
       // An effort only where the CLI lists that level for the current model.

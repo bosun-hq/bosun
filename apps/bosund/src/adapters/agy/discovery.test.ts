@@ -47,18 +47,19 @@ test("a CLI older than the supported minimum is reported outdated by version, an
   expect(advertisedProfiles(row, profileMachine(undefined))).toEqual([]);
 });
 
-test("a supported version checks sign-in with initialize and session/list only, and caches the answer", async () => {
+test("a supported version checks sign-in, closes its catalog session and reuses the cached result", async () => {
   const cli = await installed();
   const state = tested();
   const row = agyOf(await cli.probe(state));
   expect(row).toMatchObject({ installed: true, version: "1.5.25", login: "logged_in", health: { ok: true } });
+  expect(row.models?.find(model => model.default)?.id).toBe("gemini-4-neon");
   expect(row).not.toHaveProperty("buildState");
-  expect(await cli.methods()).toEqual(["initialize", "session/list"]);
+  expect(await cli.methods()).toEqual(["initialize", "session/list", "initialize", "session/new", "session/close"]);
   expect(advertisedProfiles(row, profileMachine(undefined))).toEqual(["agy_native_default"]);
   expect(advertisedProfiles(row, profileMachine(["dsh_native_default"]))).toEqual([]);
   expect(advertisedProfiles(row, profileMachine(false))).toEqual([]);
   await cli.probe(state);
-  expect(await cli.methods()).toEqual(["initialize", "session/list"]);
+  expect(await cli.methods()).toEqual(["initialize", "session/list", "initialize", "session/new", "session/close"]);
   // A quarantine shows at once, before any new probe.
   state.quarantine.quarantine("1.5.25", { name: "run_command", kind: "execute" });
   const now = currentAgyRow(row, state, 1);
@@ -87,7 +88,7 @@ test("an unparsable --version does not decide: the version initialize reports do
     const cli = await installed({ version: printed, reports: "1.5.25" });
     const row = agyOf(await cli.probe(tested()));
     expect(row).toMatchObject({ installed: true, version: "1.5.25", login: "logged_in", health: { ok: true } });
-    expect(await cli.methods()).toEqual(["initialize", "session/list"]);
+    expect(await cli.methods()).toEqual(["initialize", "session/list", "initialize", "session/new", "session/close"]);
   }
   // Only a parsable lower --version ends the probe early; "v1.4.0" is not parsable and so is checked at initialize.
   const prefixed = await installed({ version: "v1.4.0", reports: "1.5.25" });
@@ -113,12 +114,12 @@ test("only the literal first line of --version can end the probe early; a failed
   for (const printed of ["\n1.5.20\n", " 1.5.20\n", "1.5.20 \n", "", "\n"]) {
     const cli = await installed({ printed, reports: "1.5.25" });
     expect(agyOf(await cli.probe(tested()))).toMatchObject({ version: "1.5.25", login: "logged_in", health: { ok: true } });
-    expect(await cli.methods()).toEqual(["initialize", "session/list"]);
+    expect(await cli.methods()).toEqual(["initialize", "session/list", "initialize", "session/new", "session/close"]);
   }
   // A --version that fails does not decide either, whatever it printed.
   const failed = await installed({ printed: "1.5.20\n", versionExit: 1, reports: "1.5.25" });
   expect(agyOf(await failed.probe(tested()))).toMatchObject({ version: "1.5.25", login: "logged_in", health: { ok: true } });
-  expect(await failed.methods()).toEqual(["initialize", "session/list"]);
+  expect(await failed.methods()).toEqual(["initialize", "session/list", "initialize", "session/new", "session/close"]);
   const gated = await installed({ printed: "", versionExit: 2, reports: "1.5.20" });
   expect(agyOf(await gated.probe(tested()))).toMatchObject({ version: "1.5.20", buildState: "outdated", health: { ok: false } });
   expect(await gated.methods()).toEqual(["initialize"]);

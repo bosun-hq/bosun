@@ -123,6 +123,9 @@ test("an empty machine filter says so, and a machine whose inventory has not arr
   await app.waitFor("id:project-none-yet");
   await app.press("id:machine-filter:dock");
   await app.waitFor("id:project-none-here");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:runtime-pill >> text:正在检测运行时…");
+  await app.press("id:location-pill");
   expect(app.shows("text:这台机器上没有项目")).toBe(true);
   expect(app.shows("id:project-none-yet")).toBe(false);
   // Only the first machine's inventory has arrived.

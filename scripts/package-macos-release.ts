@@ -12,7 +12,7 @@ const profileName = "BOSUN_MACOS_NOTARY_PROFILE";
 
 interface StagingRelease {
   account: string;
-  live: string;
+  live?: string;
   build: number;
   commit: string;
 }
@@ -23,16 +23,17 @@ export function releaseInputs(argv: readonly string[], buildNumber: string | und
 } {
   const [output, mode, account, liveFlag, live] = argv;
   if (output && argv.length === 1) return { output };
-  if (!output || argv.length !== 5 || mode !== "--staging" || !account || liveFlag !== "--live-relay" || !live) {
-    throw new Error("Usage: bun scripts/package-macos-release.ts <new-output-directory> [--staging <account-url> --live-relay <origin>]");
+  if (!output || mode !== "--staging" || !account || (argv.length !== 3 && (argv.length !== 5 || liveFlag !== "--live-relay" || !live))) {
+    throw new Error("Usage: bun scripts/package-macos-release.ts <new-output-directory> [--staging <account-url> [--live-relay <origin>]]");
   }
   const endpoint = stagingRelayEndpoints(account, live);
-  const build = buildNumber && /^[1-9][0-9]*$/.test(buildNumber) ? Number(buildNumber) : NaN;
+  buildNumber ??= String(clientBuild);
+  const build = /^[1-9][0-9]*$/.test(buildNumber) ? Number(buildNumber) : NaN;
   if (!Number.isSafeInteger(build)) throw new Error("Set BOSUN_STAGING_BUILD_NUMBER to the allocated staging release number.");
   if (readGit(["status", "--porcelain"])) throw new Error("Build the staging service from a clean checkout of the release commit.");
   const commit = readGit(["rev-parse", "HEAD"]);
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Could not verify the staging source commit.");
-  return { output, staging: { account: endpoint.account.href, live, build, commit } };
+  return { output, staging: { account: endpoint.account.href, ...(endpoint.live && { live: endpoint.live }), build, commit } };
 }
 
 export async function releaseRunner(contents: string, metadata: Record<string, unknown>, staging?: StagingRelease): Promise<string> {

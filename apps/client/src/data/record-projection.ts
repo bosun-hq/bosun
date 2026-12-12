@@ -939,7 +939,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, attachment, usagePause, writerSettings, resultAt } = summary;
       // The full offline list can be read from encrypted headers without loading timelines.
       header = { ...header, header: { ...object(header.header), cachedIndex: {
-        title, location, updatedAt, messageCount, badge, ...(workspace && { workspace }), ...(attachment && { attachment }),
+        title, location, updatedAt, messageCount, badge, ...(summary.reportedModels && { reportedModels: summary.reportedModels }), ...(workspace && { workspace }), ...(attachment && { attachment }),
         ...(resultAt && { resultAt }),
         ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2,
         activityLastRun: this.terminalRun(header, rows, bodies),

@@ -766,12 +766,13 @@ export async function openNativeLocalSession(
     startReady(opts).finally(() => { starting = undefined; });
 
   async function attach(target: LocalAccountAttachment, abort: AbortSignal): Promise<void> {
-    const signal = AbortSignal.any([activeSignal, abort, AbortSignal.timeout(30_000)]);
-    const ready = await waitForPair(starting ?? (state.status === "ready" ? Promise.resolve(state) : ensureReady()), signal);
+    const lifetime = AbortSignal.any([activeSignal, abort]);
+    const ready = await waitForPair(starting ?? (state.status === "ready" ? Promise.resolve(state) : ensureReady()), lifetime);
     if (ready.status === "disabled") return;
     if (ready.status !== "ready") {
       throw new ProtocolError("local_unavailable", "The local daemon is not ready");
     }
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]);
     const { account, relay } = target;
     if (reconciling) await waitForPair(reconciling, signal);
     const pending = await readAttachment(signal);
@@ -805,7 +806,20 @@ export async function openNativeLocalSession(
     if (disabling) return Promise.resolve();
     if (attaching) return attaching.done;
     const abort = new AbortController();
-    const done = attach(target, AbortSignal.any([signal, abort.signal])).finally(() => { attaching = undefined; });
+    const lifetime = AbortSignal.any([signal, abort.signal]);
+    const reconnect = async () => {
+      for (let attempt = 1; ; attempt++) {
+        try { return await attach(target, lifetime); }
+        catch (error) {
+          lifetime.throwIfAborted();
+          const timedOut = typeof error === "object" && error !== null && "name" in error && error.name === "TimeoutError";
+          const syncPending = error instanceof ProtocolError && error.code === "list_behind";
+          if (attempt >= 5 || (!(error instanceof LocalRelayUnavailable) && !timedOut && !syncPending)) throw error;
+          await waitForPair(new Promise(resolve => setTimeout(resolve, attempt * 1000)), lifetime);
+        }
+      }
+    };
+    const done = reconnect().finally(() => { attaching = undefined; });
     attaching = { abort, done };
     return done;
   }

@@ -249,10 +249,10 @@ test("the staging packager rejects the production relay before signing", async (
   expect(calls).toEqual([]);
 });
 
-test("staging embeds the matching signed helper before sealing the app", async () => {
+test.each([false, true])("staging embeds the matching signed helper before sealing the app (split: %s)", async (split) => {
   const commit = "a".repeat(40);
   const relay = "wss://relay-staging.example.test/ws";
-  const live = "wss://relay-staging.example.test:8443";
+  const live = split ? "wss://relay-staging.example.test:8443" : undefined;
   mkdirSync(join(repo, "apps", "client"), { recursive: true });
   const app = await packageMacos(repo, false, pin, async (argv, cwd, env) => {
     if (argv[1] === "scripts/build-bosund.ts") {
@@ -265,7 +265,7 @@ test("staging embeds the matching signed helper before sealing the app", async (
       return "";
     }
     if (argv[0] === "nsh") {
-      expect(await Bun.file(join(repo, "apps", "client", argv.at(-1)!)).text()).toContain(`mountClient("${relay}", "${live}", true);`);
+      expect(await Bun.file(join(repo, "apps", "client", argv.at(-1)!)).text()).toContain(`mountClient("${relay}", ${JSON.stringify(live)}, true);`);
     }
     const output = await mockRun(argv, cwd, env);
     return argv[1] === "--display" ? `designated => ${requirement.replace(appId, `${appId}.staging`)}\n` : output;
@@ -275,7 +275,7 @@ test("staging embeds the matching signed helper before sealing the app", async (
     .toEqual([`${appId}.staging`]);
   const fields = calls.filter(argv => argv[1] === "-insert").map(argv => [argv[2], argv[4]]);
   expect(fields).toEqual([["BosunBuildCommit", commit], ["BosunBuildNumber", "14"],
-    ["BosunStagingAccountURL", relay], ["BosunStagingLiveRelayURL", live],
+    ["BosunStagingAccountURL", relay], ...(live ? [["BosunStagingLiveRelayURL", live]] : []),
     ["BosunHelperSHA256", Bun.CryptoHasher.hash("sha256", "signed fixture", "hex")]]);
 });
 
@@ -298,7 +298,7 @@ test.each(["dev.bosun.bosund", "dev.bosun.bosund.staging"])("requires allow-jit 
   ]);
 });
 
-test("the notarization wrapper requires an explicit, clean staging build", () => {
+test("the notarization wrapper accepts a combined endpoint and requires a clean staging build", () => {
   const account = "wss://relay-staging.example.test/ws";
   const live = "wss://relay-staging.example.test:8443";
   const args = ["out", "--staging", account, "--live-relay", live];
@@ -306,7 +306,9 @@ test("the notarization wrapper requires an explicit, clean staging build", () =>
   const readGit = (argv: string[]) => argv[0] === "status" ? "" : commit;
   expect(releaseInputs(["out"], "14", () => { throw new Error("production needs no staging inputs"); })).toEqual({ output: "out" });
   expect(releaseInputs(args, "14", readGit)).toEqual({ output: "out", staging: { account, live, commit, build: 14 } });
-  expect(() => releaseInputs(args, undefined, readGit)).toThrow("BOSUN_STAGING_BUILD_NUMBER");
+  expect(releaseInputs(["out", "--staging", account], undefined, readGit)).toEqual({
+    output: "out", staging: { account, commit, build: manifest.build },
+  });
   expect(() => releaseInputs(args, "14", () => "dirty")).toThrow("clean checkout");
   expect(() => releaseInputs(["out", "--staging", "wss://production.example.test/ws", "--live-relay", live], "14", readGit))
     .toThrow("staging");

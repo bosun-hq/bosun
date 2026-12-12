@@ -10,8 +10,8 @@ describe("sign-in drafts", () => {
     expect(afterEvent(typed, "code-sent")).toEqual({ ...typed, otp: "" });
   });
 
-  test("an accepted code is spent, and nothing else changes", () => {
-    expect(afterEvent(typed, "code-accepted")).toEqual({ ...typed, otp: "" });
+  test("an accepted code is not an event: its digits stay visible while sign-in finishes, then finishing clears them", () => {
+    expect(afterEvent(typed, "finished").otp).toBe("");
   });
 
   test("releasing the generated recovery code clears the groups typed against it, not the address", () => {
@@ -28,7 +28,7 @@ describe("sign-in drafts", () => {
 
   test("going back to the address, an error and a retry are not events: the flow never clears on them", () => {
     // Step changes, errors and retries call no event; the draft object the flow holds is the one the next step reads.
-    const events: DraftEvent[] = ["code-sent", "code-accepted", "recovery-released", "session-released", "finished"];
+    const events: DraftEvent[] = ["code-sent", "recovery-released", "session-released", "finished"];
     for (const event of events) expect(afterEvent(typed, event)).not.toBe(typed);
     // Applying an event never touches the address except `finished`.
     for (const event of events.filter((event) => event !== "finished")) expect(afterEvent(typed, event).email).toBe(typed.email);
@@ -36,7 +36,7 @@ describe("sign-in drafts", () => {
 
   test("events do not mutate the draft they were given", () => {
     const before = { ...typed };
-    for (const event of ["code-sent", "code-accepted", "recovery-released", "session-released", "finished"] as DraftEvent[]) afterEvent(typed, event);
+    for (const event of ["code-sent", "recovery-released", "session-released", "finished"] as DraftEvent[]) afterEvent(typed, event);
     expect(typed).toEqual(before);
   });
 });

@@ -1,5 +1,5 @@
 import { localStore } from "bosun/local-store";
-import { mount, platform, signal } from "nsh";
+import { mount, platform, signal, Storage } from "nsh";
 import { Application, currentWindow } from "nsh/desktop";
 import { CachedDesktop } from "./CachedDesktop";
 import { EnrollmentDesktop } from "./EnrollmentDesktop";
@@ -10,6 +10,14 @@ import { provisioningRelay } from "./src/enrollment/provisioning-relay";
 import { nativeEnrollment } from "./src/enrollment/native";
 import { readRelayChoice, relayEndpoint, saveRelayChoice } from "./src/enrollment/relay-choice";
 import { hideSystemTitleBar } from "./src/windowChrome";
+
+async function claimFirstLaunchSignIn(): Promise<boolean> {
+  const key = "desktop-first-launch-sign-in-v0";
+  if (await Storage.getItem(key) === "1") return false;
+  await Storage.setItem(key, "1");
+  // Preserve dismissal when upgrading a client which used the encrypted store.
+  return await localStore.getSetting(null, key).catch(() => null) !== true;
+}
 
 /** `bundledService` is false only for a package built without the local helper. */
 export function mountClient(builtInAccount: string, builtInLiveRelay?: string, fixedEndpoint = false, bundledService = true) {
@@ -33,7 +41,7 @@ export function mountClient(builtInAccount: string, builtInLiveRelay?: string, f
       const live = relayEndpoint(account, !android) === builtInAccountEndpoint ? builtInLiveRelay : undefined;
       const adapter = nativeEnrollment(account, watchRelay, live, !fixedEndpoint, fixedEndpoint, bundledService);
       if (mobile) return <MobileEnrollment adapter={adapter} endpoint={account} {...(relay && { relay })} />;
-      return <EnrollmentDesktop adapter={adapter} {...(relay && { relay })} />;
+      return <EnrollmentDesktop adapter={adapter} claimFirstLaunchSignIn={claimFirstLaunchSignIn} {...(relay && { relay })} />;
     }}</Each>;
   }
 
