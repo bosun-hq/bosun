@@ -38,7 +38,7 @@
     },
     "apps/bosund": {
       "name": "@bosun/bosund",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "bin": {
         "bosun": "./src/cli.ts",
       },
