@@ -27,8 +27,10 @@ export function usageQuota(
     if (connection !== "connected" || presenceUnknown) return { id, name, state: "presence_unknown" };
     if (!online) return { id, name, state: "offline" };
     if (runtimes == null) return { id, name, state: "inventory_unknown" };
-    const reported = runtimes.flatMap<RuntimeQuota>(({ id: runtimeId, accountCount, login, limits }) => {
+    let hasNativeQuota = false;
+    const reported = runtimes.flatMap<RuntimeQuota>(({ id: runtimeId, accountCount, login, limits, nativeUsage }) => {
       const runtime = runtimeNames[runtimeId];
+      if (machine.machineSettings?.runtimePreferences?.disabled.includes(runtimeId)) return [];
       if (filter.runtime && filter.runtime !== runtime) return [];
       const accounts = (activeOnly ? [] : machine.usage?.accounts ?? []).filter(account => account.runtime === runtimeId &&
         (!filter.account || account.id === filter.account)).map(({ id, windows }) => ({
@@ -37,10 +39,15 @@ export function usageQuota(
       }));
       const windows = login === "logged_in" && !filter.account && !accounts.some(account => account.windows.length)
         ? limits.filter(limit => (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now)) : [];
+      if (!activeOnly && !filter.account && !windows.length && !accounts.some(a => a.windows.length) &&
+          nativeUsage?.some(reading => reading.unit === "%")) {
+        hasNativeQuota = true;
+        return [];
+      }
       if (accounts.length) return [{ runtime, accountCount, login, windows, accounts }];
       return filter.account ? [] : [{ runtime, accountCount, login, windows }];
     });
-    return reported.length ? { id, name, state: "reported", runtimes: reported } : { id, name, state: "no_runtime" };
+    return reported.length || hasNativeQuota ? { id, name, state: "reported", runtimes: reported } : { id, name, state: "no_runtime" };
   });
 }
 

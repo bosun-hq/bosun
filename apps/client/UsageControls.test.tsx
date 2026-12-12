@@ -217,3 +217,28 @@ test("one runtime alone has no legend and shows its value as the tooltip's main 
   await app.waitFor("id:usage-tooltip");
   expect(app.shows("id:usage-tooltip >> text:/US\\$\\d/")).toBe(true);
 });
+
+test("native readings follow the selected tab and machine", async () => {
+  const app = await live();
+  expect(text(app)).not.toContain("Gemini Models");
+  expect(text(app)).not.toContain("72,513 tokens");
+  await app.press("id:usage-tab:tokens");
+  await app.waitFor("text:72,513 tokens");
+  expect(text(app)).toContain("12.3K / 200K");
+  expect(text(app)).toContain("1,987 tokens");
+  expect(text(app)).not.toContain("fixture-thread");
+  expect(text(app)).toContain("4,002 tokens");
+  expect(text(app)).not.toContain("5,000 / 20,000");
+  expect(text(app)).not.toContain("Gemini Models");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("text:Fixture Mini · Gemini Models");
+  expect(text(app)).toContain("剩余 26% · 2 天后重置");
+  expect(text(app)).toContain("5,000 / 20,000");
+  expect(text(app)).toContain("11,234");
+  expect(text(app)).toContain("最近刷新失败");
+  expect(text(app)).not.toContain("4,002 tokens");
+  expect(text(app)).not.toContain("72,513 tokens");
+  await app.press("id:usage-machine");
+  await app.press("id:usage-machine:peer");
+  expect(text(app)).not.toContain("Gemini Models");
+});
