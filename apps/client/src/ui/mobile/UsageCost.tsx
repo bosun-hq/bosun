@@ -6,7 +6,8 @@ import {
   type DetailMode, type Metric, type TokenTypeKey,
 } from "../../data/usageModel";
 import { runtimeColor } from "../charts/fish/color";
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
+import { RatioStrip, tokenSegments } from "../usage/TokenTypeCard";
+import { segmentGlide, segmentLabel, segmentRail } from "../segments";
 import { UsageChart } from "../usage/UsageChart";
 import { runtimeReadingSections, RuntimeUsageReadings } from "../usage/RuntimeUsageReadings";
 import type { MobileEnv } from "./env";
@@ -17,29 +18,27 @@ import { readAs, reportNotes, summaryOf } from "./usageCostModel";
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 const all = { machineId: null, runtime: null };
 const heading = "text-[13px] font-medium text-title";
-const types: Record<TokenTypeKey, { label: string; color: string }> = {
-  input: { label: "输入", color: "bg-description" },
-  cacheRead: { label: "缓存读", color: "bg-helper" },
-  cacheWrite: { label: "缓存写", color: "bg-subtitle" },
-  output: { label: "输出", color: "bg-title" },
-};
+const typeLabels: Record<TokenTypeKey, string> = { input: "输入", cacheRead: "缓存读", cacheWrite: "缓存写", output: "输出" };
 const shortMoney = (n: number) => Math.abs(n) >= 1000 ? `US$${compact(n)}` : money(n);
 
 type BodyProps = { env: MobileEnv; report: () => LiveUsageHistory; metric: () => Metric };
 
 /** 34pt visible track, 44pt hit areas. */
 export function HitSegmented(props: { items: readonly string[]; selected: number; onChange: (index: number) => void; label: string; testID: string }) {
+  const glide = segmentGlide(7);
   return (
     <View role="radiogroup" accessibilityLabel={props.label} testID={props.testID} class="relative" style={{ height: TOUCH }}>
       <View class={`absolute left-0 right-0 h-[34px] ${segmentRail}`} style={{ top: 5 }} />
-      <View class="flex-row gap-0.5 px-0.5">
+      <View class="relative flex-row gap-0.5 px-0.5">
+        <View class={glide.thumbClass} style={glide.style()} />
         <Each of={props.items}>{(title, i) => {
           const on = () => props.selected === i();
+          const binding = glide.item(on);
           const id = `${props.testID}:${i()}`;
           return (
-            <View ref={touch(id)} role="radio" testID={id} accessibilityLabel={title()} accessibilityState={{ checked: on() }}
+            <View {...binding} ref={touch(id)} role="radio" testID={id} accessibilityLabel={title()} accessibilityState={{ checked: on() }}
               onPress={() => props.onChange(i())} class="flex-1 justify-center" style={{ height: TOUCH, minWidth: TOUCH }}>
-              <View class={`h-[30px] items-center justify-center ${segmentThumb(on())}`} style={segmentShadow(on())}>
+              <View class="h-[30px] items-center justify-center">
                 <Text class={`text-[13px] ${segmentLabel(on())}`}>{title()}</Text>
               </View>
             </View>
@@ -68,15 +67,12 @@ function Breakdown(props: BodyProps) {
   });
   const parts = computed(() => {
     const byCost = props.metric() === "cost";
-    return (Object.keys(types) as TokenTypeKey[]).flatMap(key => {
-      const item = counts()?.find(row => row.key === key);
-      if (!item) return [];
+    return tokenSegments(counts()).map(item => {
       const amount = byCost ? item.cost : item.tokens;
       const value = amount === null ? "未定价" : byCost ? shortMoney(amount) : compact(amount);
-      return [{ key, ...types[key], amount, value, partial: byCost && item.partial }];
+      return { id: item.key, label: typeLabels[item.key], color: item.color, amount: amount ?? 0, value, partial: byCost && item.partial };
     });
   });
-  const lanes = () => parts().filter(row => row.amount && row.amount > 0);
   const subtitle = () => [
     summary().note,
     props.metric() === "cost" && `${compact(total().requests)} 次请求`,
@@ -104,17 +100,11 @@ function Breakdown(props: BodyProps) {
       <If when={parts().length > 0}>
         <View testID="usage-types" class="gap-1.5">
           <Text role="header" class={heading}>按类型分布</Text>
-          <If when={lanes().length > 0}>
-            <View class="h-1.5 flex-row gap-0.5 overflow-hidden rounded-[3px]">
-              <Each of={lanes()} key={item => item.key}>{item =>
-                <View class={item().color} style={{ flexGrow: item().amount ?? 0, flexBasis: 0 }} />
-              }</Each>
-            </View>
-          </If>
+          <RatioStrip segments={parts} />
           <View class="flex-row flex-wrap gap-x-3 gap-y-1.5">
-            <Each of={parts()} key={item => item.key}>{item =>
+            <Each of={parts()} key={item => item.id}>{item =>
               <View class="flex-row items-center gap-1">
-                <View class={`h-1.5 w-1.5 rounded-[3px] ${item().color}`} />
+                <View class="h-1.5 w-1.5 rounded-[3px]" style={{ backgroundColor: item().color }} />
                 <Text class="text-[11.5px] text-description">{item().label}</Text>
                 <Text class="text-[11.5px] font-medium text-title" style={num}>{item().value}</Text>
               </View>

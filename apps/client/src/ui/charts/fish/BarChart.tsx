@@ -6,6 +6,7 @@
 import { Animated, createAnimatedValue, computed, effect, reduceMotion, untracked } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D } from "nsh";
 import { barLeft, barRadius, barWidth, foldTipRows, hatchLines, HATCH, segmentOpacity, stackSegments, TIP_OTHER_KEY, tooltipRowBudget, type BarMode } from "./geometry";
+import { animateTo } from "../../motion";
 import { barDelay, MOTION } from "./motion";
 import { OTHER_TOKEN, type FishToken } from "./palette";
 import { createReveal } from "./reveal";
@@ -53,11 +54,14 @@ export type BarChartProps = {
   ticks?: number[];
   /** A separate set of focus controls replaces the legend without excluding data from totals. */
   focusedSeries?: () => string | null;
+  /** Live reports start at their actual values and only animate updates. */
+  transitionMs?: number;
 };
 
 export function BarChart(props: BarChartProps) {
   const state = createPlotState();
   const reveal = createReveal();
+  if (props.transitionMs != null) reveal.start();
   const rows = () => props.rows();
   const series = () => props.series();
   const visible = computed(() => series().map((_, i) => i).filter((i) => !state.hidden().has(series()[i]!.key)));
@@ -102,22 +106,24 @@ export function BarChart(props: BarChartProps) {
     });
   });
   effect(() => {
-    // The pointer and the legend change which segments are dimmed: each moves to its opacity in 200ms.
+    // The pointer and legend control the opacity without filtering the data.
+    const reduced = reduceMotion();
     state.hover();
     state.focus();
     props.focusedSeries?.();
     for (const dim of alpha.values()) {
       for (const [s, node] of dim.nodes) {
         const t = targetOf(dim.column, s);
-        if (dim.targets.get(s) === t) continue;
+        if (!reduced && dim.targets.get(s) === t) continue;
         dim.targets.set(s, t);
-        glide(node, t, MOTION.highlight);
+        if (props.transitionMs != null) void animateTo(node, t, props.transitionMs);
+        else glide(node, t, MOTION.highlight);
       }
     }
   });
   effect(() => {
     // Once the chart is in view the columns grow in, each starting 22ms after the one before.
-    if (!reveal.started()) return;
+    if (props.transitionMs != null || !reveal.started()) return;
     untracked(() => {
       const n = rows().length;
       for (const [key, node] of progress) {

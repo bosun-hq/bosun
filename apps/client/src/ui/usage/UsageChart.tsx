@@ -12,6 +12,7 @@ import { runtimeToken } from "../charts/fish/runtimes";
 import { compactNumber, thinLabels, yTicks } from "../charts/fish/scale";
 import { tooltipShadow } from "../charts/fish/style";
 import { RuntimeMark } from "../ModelPicker";
+import { followValue, opacityTransition } from "../motion";
 import { measured } from "../measure";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
@@ -69,6 +70,7 @@ function Dot(props: { runtime: string }) {
   return <View testID={`by-runtime:${props.runtime}:dot`} class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: runtimeColor(props.runtime) }} />;
 }
 
+const chartDuration = 220;
 const densityOpacity = (intensity: number) => 0.18 + intensity * 0.82;
 
 // A pulse and its matching density cell are two encodings of one observation. The hit area
@@ -90,6 +92,9 @@ function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: 
     const x = (i + 0.5) * width() / d.rows().length;
     return { row, left: Math.max(0, Math.min(width() - w, x - w / 2)), width: w };
   });
+  // Retain native nodes by slot, not by day. Changing the range replaces the
+  // dates, but the same columns can move directly to the new observations.
+  const columns = computed(() => d.rows().map((row, slot) => ({ row, slot })));
   const bar = (r: DayRow) => {
     const value = r.values[props.runtime];
     const intensity = d.max() > 0 ? value / d.max() : 0;
@@ -97,24 +102,28 @@ function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: 
     return {
       backgroundColor: value ? runtimeColor(props.runtime) : token("fill"),
       opacity: r.missing || unpriced ? 0 : props.matrix && value ? densityOpacity(intensity) : 1,
-      height: props.matrix ? height() : Math.max(2, intensity * height()),
-      marginHorizontal: gap() / 2,
-      borderRadius: props.matrix ? 3 : 2,
+      scale: props.matrix ? 1 : Math.max(2 / height(), intensity),
     };
   };
   return (
     <View class="relative flex-row" onLayout={e => width.set(e.bounds.size.width)}
       style={{ height: height() }} onMouseLeave={clear}>
-      <Each of={d.rows()} key={r => r.day}>
-        {(r, i) => (
-          <View class="min-w-0 flex-1 justify-end hover:bg-fill-weak"
+      <Each of={columns()} key={c => c.slot}>
+        {(column, i) => {
+          const r = () => column().row;
+          const target = computed(() => bar(r()));
+          const scaleY = followValue(() => target().scale, chartDuration);
+          return <View class="min-w-0 flex-1 justify-end hover:bg-fill-weak"
             testID={props.matrix ? `usage-cell:${props.runtime}:${i()}` : props.first ? `usage-col:${i()}` : `usage-col:${props.runtime}:${i()}`}
             accessibilityLabel={`${r().title}，${props.runtime}，${d.exact(r(), props.runtime)}`}
             onMouseEnter={() => activate(r().day)}
             onPress={d.phone() ? () => tooltip()?.row.day === r().day ? clear() : activate(r().day) : undefined}>
-            <View testID={`usage-bar:${i()}:${props.runtime}`} style={bar(r())} />
-          </View>
-        )}
+            <View testID={`usage-bar:${i()}:${props.runtime}`} class="h-full"
+              style={{ backgroundColor: target().backgroundColor, opacity: target().opacity,
+                ...opacityTransition(chartDuration), marginHorizontal: gap() / 2,
+                borderRadius: props.matrix ? 3 : 2, transformOrigin: "center bottom", transform: [{ scaleY }] }} />
+          </View>;
+        }}
       </Each>
       <If when={tooltip()}>{tip =>
         <View testID="usage-tooltip" class="absolute gap-1 rounded-[10px] bg-popover px-3 py-2"
@@ -204,7 +213,7 @@ function Stacked(props: { data: Chart }) {
               accessibilityState={{ selected: focus() === line().key }} tooltip={line().facts}
               onPress={() => focus.set(focus() === line().key ? null : line().key)}
               class={`gap-1 rounded-[12px] border px-3 py-2.5 hover:bg-fill ${focus() === line().key ? "border-border bg-fill" : "border-fill-weak bg-fill-weak"}`}
-              style={{ opacity: focus() !== null && focus() !== line().key ? 0.42 : 1 }}>
+              style={{ opacity: focus() !== null && focus() !== line().key ? 0.42 : 1, ...opacityTransition(chartDuration) }}>
               <View class="flex-row flex-wrap items-center gap-x-1.5">
                 <Dot runtime={line().key} />
                 <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">{line().label}</Text>
@@ -219,7 +228,7 @@ function Stacked(props: { data: Chart }) {
           </View>
         }</Each>
       </View>
-      <BarChart testID="usage-chart" tooltipTestID="usage-tooltip" rows={rows} series={series}
+      <BarChart transitionMs={chartDuration} testID="usage-chart" tooltipTestID="usage-tooltip" rows={rows} series={series}
         focusedSeries={focus} height={d.phone() ? 156 : 196} tickLabel={compactNumber}
         valueText={v => fullValue(d.metric(), v)}
         tipValue={(r, i) => d.exact(byDay().get(r.key)!, i === null ? undefined : d.lines()[i]?.runtime)}

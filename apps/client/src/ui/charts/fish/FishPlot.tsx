@@ -1,7 +1,7 @@
 // The frame of a Fish Charts plot (#674): horizontal grid lines with the zero baseline, Y labels in
 // compact units, thinned X labels (the hovered one bold), the sliding hotspot, columns that take the pointer,
 // the tooltip and the legend. A chart (bars, lines) draws its marks inside it through `marks`.
-import { Animated, Canvas, cleanup, computed, createAnimatedValue, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { Animated, Canvas, cleanup, computed, createAnimatedValue, effect, signal, Text, untracked, View } from "nsh";
 import type { AnimatedValue, CanvasRenderingContext2D, Signal, ViewRef } from "nsh";
 import { isSmallChart, labelTarget, smallLabels, thinLabels, yGutter } from "./scale";
 import type { LabelKind } from "./scale";
@@ -11,6 +11,7 @@ import { MOTION } from "./motion";
 import type { FishToken } from "./palette";
 import type { createReveal } from "./reveal";
 import { fishColor, fishText } from "./style";
+import { animateTo } from "../../motion";
 import { measured } from "../../measure";
 import { Legend, type LegendItem } from "./Legend";
 import { TooltipView, tipSizeOf, type TipModel, type TipRow } from "./Tooltip";
@@ -55,8 +56,7 @@ const LABEL_ROW = 26;
 
 /** Moves an animated value: at once with reduced motion. */
 export function glide(value: AnimatedValue, to: number, ms: number) {
-  if (reduceMotion() || ms <= 0) value.set(to);
-  else void value.timing(to, { duration: ms, easing: MOTION.easing });
+  void animateTo(value, to, ms);
 }
 
 export type FishPlotProps = {

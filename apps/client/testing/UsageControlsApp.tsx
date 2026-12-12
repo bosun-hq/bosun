@@ -3,12 +3,13 @@
 // the machines the store holds, so a later report (the fixture's "report more" button) reaches it only
 // when the refresh control re-reads the source.
 import { shiftUsageDay, USAGE_DAYS, type UsageSummary } from "@bosun/identity";
-import { mount, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { AppShell } from "../src/AppShell";
 import { FakeDataSource } from "./fixtures/fake";
 import type { Machine } from "../src/data/types";
 import { localDay } from "../src/data/usageModel";
 import { createStore } from "../src/store";
+import { RuntimeContext } from "../src/ui/DetailsPanel";
 import { Seg } from "../src/ui/usage/UsageBar";
 
 const A = "use_aaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -71,6 +72,16 @@ mount(() => {
   source.setConnection("connected");
   const store = createStore(source);
   void store.load();
+  if (host.params.context) {
+    const selection = signal("mini");
+    return <View class="flex-1 bg-surface">
+      <RuntimeContext machine={store.machine(selection() === "peer" ? "peer" : "mini")}
+        runtime={selection() === "other" ? "Codex" : "Antigravity"} now={Date.now()} />
+      <Each of={["mini", "peer", "other"]}>{id =>
+        <View testID={id()} onPress={() => selection.set(id())}><Text>{id()}</Text></View>
+      }</Each>
+    </View>;
+  }
   return (
     <View class="flex-1">
       <Seg testID="fixture-report-more" label="Report more" on={false} onPress={() => { source.extra += 500_000_000; }} />
