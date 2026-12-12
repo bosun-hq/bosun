@@ -2,8 +2,9 @@
 // catalog, selection and handover rules. A confirmation replaces the list inside the same sheet.
 import { computed, effect, type JSX, safeArea, Scroll, type Signal, signal, Text, token, untracked, View } from "nsh";
 import { Sheet, Slider } from "nsh/base";
+import { modelHighlight } from "../ModelPicker";
 import { asGroup } from "../a11y";
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
+import { segmentGlide, segmentLabel, segmentRail } from "../segments";
 import { runtimeMark } from "../../data/runtime-registry";
 import type { ModelChoice } from "../../models";
 import {
@@ -39,18 +40,20 @@ export function RuntimeGlyph(props: { runtime: string; size?: number }) {
 // entire 44pt target so drag previews and VoiceOver still work, committing only on release.
 function EffortSlider(props: { stops: { id: string; label: string }[]; index: number; disabled: boolean; live: Signal<number | null>; onCommit: (index: number) => Promise<void> }) {
   const width = signal(0);
+  const glide = segmentGlide();
   const shown = () => props.live() ?? props.index;
   const inset = () => 1 + (width() - 2) / (2 * props.stops.length);
   return (
     <View ref={touch("model-effort-slider")} testID="model-effort-slider" class="relative justify-center" style={{ height: TOUCH }}
       onLayout={({ bounds }) => width.set(bounds.size.width)}>
       <View class={`h-[34px] ${segmentRail}`}>
-        <Each of={props.stops} key={stop => stop.id}>{(stop, i) => (
-          <View testID={`model-effort-stop:${stop().id}`} class={`h-[30px] flex-1 items-center justify-center ${segmentThumb(i() === shown())}`}
-            style={segmentShadow(i() === shown())}>
+        <View class={glide.thumbClass} style={glide.style()} />
+        <Each of={props.stops} key={stop => stop.id}>{(stop, i) => {
+          const binding = glide.item(() => i() === shown());
+          return <View testID={`model-effort-stop:${stop().id}`} onLayout={binding.onLayout} class="h-[30px] flex-1 items-center justify-center">
             <Text class={`text-[13px] ${segmentLabel(i() === shown())}`}>{stop().label}</Text>
-          </View>
-        )}</Each>
+          </View>;
+        }}</Each>
       </View>
       <View class="absolute inset-0">
         <Slider min={0} max={props.stops.length - 1} step={1} value={Math.max(0, shown())} disabled={props.disabled}
@@ -143,6 +146,7 @@ function ModelFastRow(props: {
 
 function ModelOptionRow(props: {
   model: () => LevelTwoModel;
+  highlight: ReturnType<typeof modelHighlight>;
   description: () => string | undefined;
   groupDisabled: () => boolean;
   busy: () => boolean;
@@ -150,18 +154,20 @@ function ModelOptionRow(props: {
 }) {
   const id = `model-option:${props.model().id}`;
   const measure = touch(id);
+  const selected = () => props.model().selected;
+  const row = props.highlight.row(selected, selected);
   return (
     <View ref={(view) => { if (props.model().selected) view.reveal({ animated: false }); measure?.(view); }}
-      role="button" testID={id} accessibilityLabel={props.model().name} disabled={props.groupDisabled() || props.busy()}
+      onLayout={row.onLayout} role="button" testID={id} accessibilityLabel={props.model().name} disabled={props.groupDisabled() || props.busy()}
       accessibilityState={{ selected: props.model().selected, disabled: props.groupDisabled() }}
       onPress={() => void props.onChoose(props.model().choice)}
       class="min-h-12 flex-row items-center gap-2 rounded-xl px-2.5 py-2 active:bg-fill-weak"
-      classList={{ "bg-fill": props.model().selected, "opacity-[.45]": props.groupDisabled() }}>
+      classList={{ "opacity-[.45]": props.groupDisabled() }}>
       <View class="min-w-0 flex-1 gap-0.5">
         <Text class="text-sm text-title" classList={{ "font-medium": props.model().selected }}>{props.model().name}</Text>
         <If when={props.description()}>{line => <Text class="text-xs text-description">{line()}</Text>}</If>
       </View>
-      <If when={props.model().selected}><View class="shrink-0"><Icon name="check" size={18} color={ink.title} /></View></If>
+      <If when={props.model().selected}><View class="shrink-0" style={{ opacity: row.check }}><Icon name="check" size={18} color={ink.title} /></View></If>
     </View>
   );
 }
@@ -192,6 +198,8 @@ function ModelList(props: {
   onChoose: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast") => Promise<void>;
 }) {
   const groups = computed(() => levelTwo(props.picker()));
+  const runtimes = segmentGlide(6);
+  const highlight = modelHighlight();
   const active = () => groups().find(group => group.runtime === props.tab()) ?? groups()[0];
   const one = () => levelOne(props.picker());
   const live = signal<number | null>(null);
@@ -212,15 +220,17 @@ function ModelList(props: {
           <View role="radiogroup" accessibilityLabel="运行时" testID="model-runtimes" class="relative justify-center">
             <View class={`absolute left-0 right-0 h-9 ${segmentRail}`} style={{ top: 4 }} />
             <View class="flex-row gap-0.5 px-0.5">
+              <View class={runtimes.thumbClass} style={runtimes.style()} />
               <Each of={groups()} key={group => group.runtime}>{group => {
                 const on = () => active()?.runtime === group().runtime;
                 const id = `model-runtime:${group().runtime}`;
                 const register = touch(id);
+                const binding = runtimes.item(on);
                 return (
                   <View ref={view => { if (on()) view.reveal({ animated: false }); register?.(view); }}
-                    testID={id} role="radio" accessibilityLabel={group().label} accessibilityState={{ checked: on() }}
+                    {...binding} testID={id} role="radio" accessibilityLabel={group().label} accessibilityState={{ checked: on() }}
                     onPress={() => props.tab.set(group().runtime)} class="shrink-0 justify-center" style={{ minWidth: TOUCH, height: TOUCH }}>
-                    <View class={`h-8 shrink-0 flex-row items-center justify-center gap-1.5 px-[11px] ${segmentThumb(on())}`} style={segmentShadow(on())}>
+                    <View class="h-8 shrink-0 flex-row items-center justify-center gap-1.5 px-[11px]">
                       <RuntimeGlyph runtime={group().runtime} size={14} />
                       <Text class={`shrink-0 text-[13px] ${segmentLabel(on())}`}>{group().label}</Text>
                     </View>
@@ -233,11 +243,12 @@ function ModelList(props: {
         <If when={props.picker().switchReason}>{why => <Text testID="model-switch-reason" class="py-1 text-xs text-description">{why()}</Text>}</If>
         <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" class="min-h-0 shrink" contentClass="gap-2 py-2">
           <If when={active()}>{group => (
-            <View testID={`model-group:${group().label}`}>
+            <View class="relative" testID={`model-group:${group().label}`}>
+              <View class="absolute left-0 right-0 top-0 rounded-xl bg-fill" style={highlight.style()} />
               <If when={group().reason}>{reason => <Text class="px-2 py-1 text-[13px] text-description">{reason()}</Text>}</If>
               <If when={group().loading}><Text testID="model-loading" class="px-2 py-3 text-sm text-description">正在读取模型…</Text></If>
               <Each of={group().models} key={model => `${model.choice.runtime}:${model.id}`}>{model =>
-                <ModelOptionRow model={model} description={() => descriptions().get(model().id)} groupDisabled={() => group().disabled}
+                <ModelOptionRow highlight={highlight} model={model} description={() => descriptions().get(model().id)} groupDisabled={() => group().disabled}
                   busy={props.busy} onChoose={props.onChoose} />
               }</Each>
               <If when={group().useDefault}>{fallback => <ModelDefaultFallback fallback={fallback} busy={props.busy} onChoose={props.onChoose} />}</If>

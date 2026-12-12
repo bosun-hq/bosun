@@ -2,7 +2,7 @@
 // target, quoted snapshots), the input and a toolbar; a quiet meta row below it.
 // The shortcuts follow the chat preferences. The stop button interrupts the active turn.
 import { CarryOnChip } from "./PausedActions";
-import { batch, cleanup, Clipboard, createAnimatedValue, Easing, effect, type InputRef, keymap, Picker, platform, reduceMotion, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, type InputRef, keymap, Picker, platform, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { handleComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles, type PickedFileEntry } from "../data/attachment-storage";
@@ -22,61 +22,55 @@ import { AttachmentTray, StorageUnavailableBanner } from "./media/Attachments";
 import { sendBlockedHint } from "./media/model";
 import type { ModelChoice } from "../models";
 import { threadPicker } from "../threadPicker";
+import { followValue } from "./motion";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
 import { AdoptionNotice, ProfileChip } from "./ProfileChip";
 import { chipOf, WorkspaceChip } from "./WorkspaceChip";
+import { registerQuestionFocus } from "./cards/questionFocus";
 import { compositionTracker } from "./ime";
 
-/** The send and stop buttons are one control in one 32pt circle: stop while a run is in progress and
- * the input is empty, send otherwise (disabled while there is nothing to send). The two icons cross-fade
- * and scale in place (opacity and transform, 150ms ease-out; none under reduced motion). While the
- * usage limit holds, the send face is the 排队 icon (#116 A2). */
+const actionLabel = { stop: "中断", send: "发送", steer: "插话发送", queue: "排队发送" };
+type Action = keyof typeof actionLabel;
+
+/** One focus and hit target. Only the inert faces move, even when the draft changes mid-transition. */
 function ActionSlot(props: {
-  mode: () => "stop" | "send";
+  mode: () => Action;
   ready: () => boolean;
   gated: () => boolean;
-  label: () => string;
-  size?: number;
   onSend: () => void;
   onStop: () => void;
 }) {
-  const size = props.size ?? 32;
-  const swap = createAnimatedValue(props.mode() === "stop" ? 1 : 0);
-  effect(() => {
-    const to = props.mode() === "stop" ? 1 : 0;
-    if (reduceMotion()) swap.set(to);
-    else void swap.timing(to, { duration: 150, easing: Easing.bezier(0, 0, 0.2, 1) });
-  });
-  const face = { width: size, height: size };
-  const inert = { pointerEvents: "none" as const };
-  const sendFace = { ...face, ...inert, opacity: swap.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }),
-    scale: swap.interpolate({ inputRange: [0, 1], outputRange: [1, 0.85] }) };
-  const stopFace = { ...face, ...inert, opacity: swap, scale: swap.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) };
+  const mode = computed(props.mode);
+  const stopping = () => mode() === "stop";
+  const primary = () => props.ready() && !props.gated();
+  const face = (action: Action) => {
+    const amount = followValue(() => mode() === action ? 1 : 0, 160);
+    return { pointerEvents: "none" as const, opacity: amount, scale: amount.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) };
+  };
+  const send = face("send"), steer = face("steer"), queue = face("queue"), stop = face("stop");
+  const fill = () => primary() ? "bg-primary" : "bg-fill";
+  const color = () => primary() ? ink.onPrimary : ink.description;
+  const circle = "absolute inset-0 items-center justify-center rounded-full";
   return (
     <View
       ref={measured("desk:composer-send")}
       role="button"
-      testID={props.mode() === "stop" ? "interrupt" : "send"}
-      accessibilityLabel={props.mode() === "stop" ? "中断" : props.label()}
-      disabled={props.mode() === "send" && !props.ready()}
+      testID={stopping() ? "interrupt" : "send"}
+      accessibilityLabel={actionLabel[mode()]}
+      tooltip={mode() === "steer" ? "插话 · 立即参考" : mode() === "queue" && !props.gated() ? "排队 · 本轮后发" : actionLabel[mode()]}
+      disabled={!stopping() && !props.ready()}
       desktop={{ windowDrag: false }}
-      onPress={() => { if (props.mode() === "stop") props.onStop(); else if (props.ready()) props.onSend(); }}
-      class="shrink-0 items-center justify-center rounded-full active:opacity-80"
+      onPress={() => { if (stopping()) props.onStop(); else if (props.ready()) props.onSend(); }}
+      class="relative h-8 w-8 shrink-0 items-center justify-center rounded-full active:opacity-80"
       focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
-      style={face}
     >
-      <View class="absolute items-center justify-center rounded-full"
-        classList={{ "bg-primary": props.ready() && !props.gated(), "bg-fill": !props.ready() || props.gated() }} style={sendFace}>
-        <If when={props.gated()} else={<Icon name="arrowUp" size={16} color={props.ready() ? ink.onPrimary : ink.description} />}>
-          <LimitIcon name="queue" color={ink.title} />
-        </If>
-      </View>
-      <View class="absolute items-center justify-center rounded-full bg-fill" style={stopFace}>
-        <Icon name="stop" size={16} color={ink.subtitle} />
-      </View>
+      <View class={`${circle} ${fill()}`} style={send}><Icon name="arrowUp" size={16} color={color()} /></View>
+      <View class={`${circle} ${fill()}`} style={steer}><Icon name="arrowRight" size={16} color={color()} /></View>
+      <View class={`${circle} ${fill()}`} style={queue}><LimitIcon name="queue" color={props.gated() ? ink.title : color()} /></View>
+      <View class={`${circle} bg-fill`} style={stop}><Icon name="stop" size={16} color={ink.subtitle} /></View>
     </View>
   );
 }
@@ -197,6 +191,8 @@ export function Composer(props: {
   const commandEnter = () => platform.desktop && settings().device.sendShortcut === "command_enter";
   const queuesByDefault = () => settings().account.duringRun === "queue";
   let input: InputRef | undefined;
+  registerQuestionFocus(s, () => input?.focus());
+  const measureInput = measured(props.secondary ? "desk:split-composer-input" : "desk:composer-input");
   let cardRef: ViewRef | undefined;
   const cardWidth = signal(0);
   const modelOpenRequest = signal(0);
@@ -472,7 +468,7 @@ export function Composer(props: {
         <ComposerMentionChips controller={menu} compact={props.compact} />
         <View class="px-4 pt-2">
           <Input
-            ref={(ref) => { input = ref; }}
+            ref={(ref) => { input = ref; measureInput(ref); }}
             testID="composer"
             accessibilityLabel="消息"
             multiline
@@ -496,7 +492,7 @@ export function Composer(props: {
         <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
         <DispatchPickerPopup picker={dispatch} anchorRef={() => cardRef} width={cardWidth} />
         <View class="flex-row items-center gap-1 px-2.5 pb-2.5 pt-1">
-          <View class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
+          <View ref={measured("desk:composer-attach")} class="shrink-0"><IconButton icon="plus" label="添加附件" testID="attach" size={props.compact ? 27 : undefined} onPress={() => void attach()} /></View>
           <ModePicker store={s} compact={props.compact} openRequest={modeOpenRequest} />
           <ProfileChip store={s} compact={props.compact} />
           <View class="min-w-0 flex-1" />
@@ -535,11 +531,10 @@ export function Composer(props: {
             )}
           </If>
           <ActionSlot
-            mode={() => s.working() && !hasContent() ? "stop" : "send"}
+            mode={() => s.working() && !hasContent() ? "stop" : s.limits.gated() ? "queue"
+              : !s.working() ? "send" : queuesByDefault() ? "queue" : "steer"}
             ready={() => hasContent() && s.canSend()}
             gated={() => s.limits.gated()}
-            label={() => s.limits.gated() ? "排队发送" : s.working() ? (queuesByDefault() ? "排队发送" : "插话发送") : "发送"}
-            size={props.compact ? 27 : undefined}
             onSend={primary}
             onStop={() => void s.interrupt()}
           />

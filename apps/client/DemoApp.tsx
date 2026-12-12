@@ -19,5 +19,6 @@ class DemoSource extends FakeDataSource {
 
 // The only entry that runs on invented data; no production entry imports it.
 mount(() => <Desktop fixture source={new DemoSource({ githubPreviews: new FakePreviews(),
+  ...(host.params.slowStream === "1" && { tokensPerSecond: 6 }),
   ...(host.params.wirePlan === "1" && { timelineFixture: wirePlan }),
 })} projectSource={new FakeProjectSource()} />);

@@ -1,5 +1,5 @@
-import { cleanup, computed, effect, type JSX, platform, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
-import { Popover, Switch } from "nsh/base";
+import { cleanup, computed, createAnimatedValue, effect, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
+import { Popover, Switch, Tooltip } from "nsh/base";
 import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
 import { statusBarQuotaFallback, type QuotaRefreshState } from "../data/loading-copy";
@@ -8,12 +8,15 @@ import { runtimeByLabel, runtimeShort, runtimeMark } from "../data/runtime-regis
 import { DRAWER_BREAKPOINT } from "../data/split";
 import {
   ageText, limitedRowText, lowRemaining, offlineFor, offlineNote, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
-  quotaWindowRow, runningOn, statusDensity, statusReadings, statusSlots, type StatusAccount, type StatusReading, type StatusTask, type StatusWindow,
+  quotaWindowRow, runningOn, runtimeAccounts, statusDensity, statusReadings, statusSlots, type StatusAccount, type StatusReading, type StatusTask, type StatusWindow,
 } from "../data/status";
-import type { ConnectionState, Runtime } from "../data/types";
+import { backgroundText, subagentText } from "../data/progress";
+import { subtaskStateText } from "../data/subtask-copy";
+import type { ConnectionState, Runtime, ToolKind } from "../data/types";
 import { type Store, waitingLabel } from "../store";
 import { Dot, Icon, ink, seriesColor } from "./kit";
 import { SmallButton } from "./limits/parts";
+import { animateTo, EASE, MOTION, opacityTransition, popupMotion, tooltipWarmGroup } from "./motion";
 import { measured } from "./measure";
 
 export { KEEP_AWAKE_KEY };
@@ -55,15 +58,83 @@ function windowName(w: StatusWindow) {
   return w.window === "primary" ? "主窗口" : w.window === "secondary" ? "次窗口" : "用量";
 }
 
-function QuotaLine(props: { reading: StatusReading; width: number }) {
+/** One timer and one visible tip for the whole strip. Keep click and Escape
+ * dismissal native, including while moving between the two trigger groups. */
+function statusTips(blocked: () => boolean, layout: () => string) {
+  const warm = tooltipWarmGroup();
+  const active = signal<string | null>(null);
+  let hovered: string | undefined;
+  // Width, folded readings or a panel can replace a trigger without mouseleave.
+  effect(() => {
+    layout();
+    blocked();
+    if (hovered) warm.leave(hovered);
+    hovered = undefined;
+    active.set(null);
+  });
+  return (id: string, content: () => string) => {
+    const show = () => { if (platform.desktop && !blocked()) active.set(id); };
+    const hide = () => {
+      if (hovered === id) hovered = undefined;
+      warm.leave(id);
+      if (active() === id) active.set(null);
+    };
+    cleanup(hide);
+    return {
+      onMouseEnter: () => {
+        if (blocked()) return;
+        hovered = id;
+        warm.enter(id, show);
+      },
+      onMouseLeave: hide, onPressDown: hide,
+      onFocus: show, onBlur: hide,
+      tooltip: <Tooltip delay={Infinity} placement="top" offset={6}
+        open={active() === id && !blocked()}
+        onOpenChange={event => { if (!event.open) hide(); }}
+        class="max-w-[300px] rounded-lg border border-hairline bg-popover px-2.5 py-1.5 shadow-md"
+        style={{ ...opacityTransition(MOTION.quick), transitionProperty: "opacity, transform" }}
+        startingStyle={reduceMotion() ? undefined : { opacity: 0, transform: [{ translateY: 3 }] }}>
+        <Text testID={`status-tip:${id}`} class="text-xs leading-[18px] tabular-nums text-body">{content()}</Text>
+      </Tooltip>,
+    };
+  };
+}
+
+function QuotaLine(props: {
+  reading: StatusReading; width: number; tip: ReturnType<typeof statusTips>;
+  accounts: StatusAccount[]; store: Store; now: number;
+}) {
   const row = () => props.reading;
   const mark = () => runtimeMark(row().runtime);
   const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
   const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
     row().limited && row().remaining == null ? "" : row().value, row().period].filter(Boolean).join(" ");
+  const tip = props.tip(row().runtime, () => {
+    const reading = row();
+    const lines = [description()];
+    if (reading.machine) {
+      const host = props.store.machines().find(m => m.id === reading.machine);
+      const rt = host?.runtimes?.find(candidate => candidate.id === runtimeByLabel(reading.runtime)?.id);
+      const sample = rt?.nativeUsage?.find(item => item.at === reading.at && item.label === reading.description);
+      lines.push([props.store.machineLabel(reading.machine), sample?.label].filter(Boolean).join(" · "));
+      const date = formatLimitReset(sample?.resetAt, props.now).date;
+      if (date) lines.push(`${date} 重置`);
+    } else {
+      const account = runtimeAccounts(props.accounts).find(a => a.runtime === reading.runtime);
+      if (account) {
+        lines.push(quotaRowLabel(account, props.store.machineLabel));
+        for (const window of account.windows) {
+          const date = formatLimitReset(window.resetAt, props.now).date;
+          if (date) lines.push(`${windowName(window)} · ${date} 重置`);
+        }
+      }
+    }
+    if (reading.stale) lines.push(quotaUpdatedText(reading.at || null, props.now));
+    return lines.filter(Boolean).join("\n");
+  });
   return (
-    <View testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
-      class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()} tooltip={description()}>
+    <View {...tip} testID={`quota:${row().runtime}`} ref={measured(`desk:quota:${row().runtime}`)}
+      class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()}>
       <View class="shrink-0"><Icon name={mark().icon} size={13} color={token(mark().color)} /></View>
       <If when={props.width >= 360}><StatusText>{runtimeShort(row().runtime)}</StatusText></If>
       <If when={row().remaining != null && props.width >= 360}>
@@ -81,7 +152,8 @@ function QuotaLine(props: { reading: StatusReading; width: number }) {
   );
 }
 
-function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean }) {
+function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; trigger: JSX.Element; children: JSX.Element; align: "start" | "end"; wide?: boolean; tasks?: boolean }) {
+  const motion = computed(() => props.tasks ? popupMotion("top", props.align) : undefined);
   return (
     <Popover
       open={props.open}
@@ -89,7 +161,8 @@ function StatusPopup(props: { open: boolean; setOpen: (value: boolean) => void; 
       placement="top"
       align={props.align}
       offset={5}
-      popupStyle={{ width: Math.min(props.wide ? 376 : 328, windowSize().width - 24) }}
+      popupStyle={{ width: Math.min(props.wide ? 376 : 328, windowSize().width - 24), ...motion()?.style }}
+      popupStartingStyle={motion()?.start} popupEndingStyle={motion()?.end}
       popupClass="rounded-xl border border-hairline bg-popover shadow-md"
       trigger={props.trigger}
     >
@@ -229,27 +302,77 @@ function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<t
   );
 }
 
-// Desktop-Statusbar 3, 运行中 / 等你: one line per task, waiting first, running after a hairline; the whole row jumps.
+// Tool summaries, descriptions and even step titles can include input arguments.
+// Keep the background surface on the verified operation kind and aggregate progress.
+const operation: Record<ToolKind, string> = {
+  read: "正在读取文件", search: "正在搜索", list: "正在查看目录", shell: "正在运行命令",
+  edit: "正在编辑文件", web: "正在访问网页", mcp: "正在调用工具", agent: "正在委派任务",
+  todo: "正在更新任务清单", step: "正在执行操作", other: "正在使用工具",
+};
+
+function taskStep(store: Store, task: StatusTask) {
+  if (task.waitingFor) return `等你${waitingText[task.waitingFor]}`;
+  if (!task.itemId && task.threadId === store.loadedId() && task.threadId === store.selectedId()) {
+    const last = store.items().at(-1);
+    if (last?.kind === "assistant" && last.streaming) return "正在回复";
+    if (last?.kind === "tools" || last?.kind === "worklog") {
+      const calls = last.kind === "tools" ? last.calls : last.calls ?? (last.call ? [last.call] : []);
+      const call = calls.find(item => !item.thought && item.status === "running");
+      if (call) return operation[call.kind ?? "other"];
+    }
+    const run = store.runProgress();
+    const progress = run && (backgroundText(run.background) || subagentText(run.subagents));
+    if (progress) return progress;
+  }
+  if (task.parentThreadId && task.subtaskItemId) {
+    const parent = store.threads().find(t => t.id === task.parentThreadId);
+    const child = parent?.subtasks.find(item => item.id === task.subtaskItemId);
+    if (child) return `${runtimeShort(task.runtime)} · ${subtaskStateText(child)}`;
+  }
+  return `${runtimeShort(task.runtime)} 运行中`;
+}
+
 function TaskList(props: { store: Store; now: number; open: (task: StatusTask) => void }) {
   const snapshot = props.store.status;
-  const Row = (p: { task: StatusTask }) => (
-    <View
-      role="button"
-      testID={`status-task:${p.task.itemId ?? p.task.threadId}`}
-      onPress={() => props.open(p.task)}
-      class="min-h-8 flex-row items-center gap-2 rounded-lg px-2 py-1 active:bg-fill"
-    >
-      <View class="shrink-0"><Dot color={seriesColor(p.task.runtime)} size={7} /></View>
-      <Text ref={measured(`desk:task-title:${p.task.itemId ?? p.task.threadId}`)} class="min-w-0 flex-1 truncate text-xs text-title">{p.task.title}</Text>
-      <View ref={measured(`desk:task-meta:${p.task.itemId ?? p.task.threadId}`)} class="min-w-0 max-w-[44%] shrink">
-        <StatusText tone="muted" class="truncate">
-          {p.task.waitingFor
-            ? `${waitingText[p.task.waitingFor]} · ${ageText(p.task.since, props.now)}`
-            : `${props.store.machineLabel(p.task.machineId)} ${ageText(p.task.since, props.now)}`}
-        </StatusText>
+  const pulse = createAnimatedValue(1);
+  const pulsing = computed(() => snapshot().waiting.length > 0 && !reduceMotion() && lifecycle() === "active");
+  effect(() => {
+    if (!pulsing()) return;
+    void pulse.keyframes([1, 0.52, 1], { duration: 1400, iterations: "infinite", easing: EASE.inOut });
+    return () => pulse.set(1);
+  });
+  const Row = (p: { task: StatusTask }) => {
+    const id = p.task.itemId ?? p.task.threadId;
+    const step = computed(() => taskStep(props.store, p.task));
+    const opacity = createAnimatedValue(1);
+    let previous = step();
+    effect(() => {
+      const text = step();
+      if (text === previous) return;
+      previous = text;
+      opacity.set(0);
+      void animateTo(opacity, 1, MOTION.quick);
+    });
+    return (
+      <View role="button" ref={measured(`desk:task-row:${id}`)} testID={`status-task:${id}`}
+        onPress={() => props.open(p.task)}
+        class="min-h-12 flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-fill-weak active:bg-fill">
+        <View class="w-2 shrink-0 items-center" style={{ opacity: p.task.waitingFor ? pulse : 1 }}>
+          <Dot color={p.task.waitingFor ? "bg-warning" : seriesColor(p.task.runtime)} size={6} />
+        </View>
+        <View class="min-w-0 flex-1">
+          <View class="h-5 flex-row items-center gap-2">
+            <Text ref={measured(`desk:task-title:${id}`)} class="min-w-0 flex-1 truncate text-xs font-medium text-title">{p.task.title}</Text>
+            <View ref={measured(`desk:task-meta:${id}`)} class="max-w-[44%] min-w-0 shrink flex-row items-center gap-1">
+              <StatusText tone="muted" class="min-w-0 shrink truncate">{props.store.machineLabel(p.task.machineId)}</StatusText>
+              <StatusText tone="muted">{ageText(p.task.since, props.now)}</StatusText>
+            </View>
+          </View>
+          <Text testID={`status-step:${id}`} style={{ opacity }} class="h-4 truncate text-[11px] leading-4 text-description">{step()}</Text>
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
   return (
     <View ref={measured("desk:status-tasks")} testID="status-tasks" class="p-1.5">
       <If when={snapshot().waiting.length + snapshot().running.length === 0}>
@@ -383,6 +506,13 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   const offline = () => offlineNote(s.machines(), now());
   const chip = () => relayChip[s.connection()];
   const relay = () => s.connection() === "connected";
+  const layout = computed(() => JSON.stringify([props.width, s.connection(), usage().rows.map(row => row.runtime)]));
+  const tip = statusTips(() => panel() !== null, layout);
+  const moreTip = tip("more", () => usage().rows.slice(slots()).map(row => `${runtimeShort(row.runtime)} · ${row.value} ${row.period}`).join("\n"));
+  const runningTip = tip("running", () => `运行中 ${status().running.length} · 查看运行与等待列表`);
+  const waitingTip = tip("waiting", () => oldest() ? `等你处理 ${status().waiting.length} · ${oldest()!.title}` : "没有等你处理的任务");
+  const machineTip = tip("machines", () => [unknown() ? `机器 ${counts()} 台，在线状态未知` : `机器在线 ${counts()}`, offline()].filter(Boolean).join("\n"));
+  const relayTip = tip("relay", () => [statusLabel[s.connection()], props.relayHost].filter(Boolean).join("\n"));
   const relayIcon = () => {
     const state = s.connection();
     if (state === "connected") return "lock";
@@ -402,10 +532,10 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
             <View ref={measured("desk:status-quota")} role="button" testID="status-quota" accessibilityLabel="查看运行时用量" class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
               <Each of={usage().rows.slice(0, slots())} key={row => row.runtime}>{(row, index) => <>
                 <If when={index() > 0}><View class="h-[11px] w-px shrink-0 bg-hairline" /></If>
-                <QuotaLine reading={row()} width={props.width} />
+                <QuotaLine reading={row()} width={props.width} tip={tip} accounts={usage().accounts} store={s} now={now()} />
               </>}</Each>
               <If when={more() > 0}>
-                <View testID="status-quota-more" class="h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5">
+                <View {...moreTip} testID="status-quota-more" class="h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5">
                   <StatusText>{`+${more()}`}</StatusText>
                 </View>
               </If>
@@ -419,11 +549,11 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
       <View class="min-w-0 flex-1" />
       <View class="shrink-0 flex-row items-center gap-1">
         <StatusPopup
-          open={panel() === "tasks"}
+          tasks open={panel() === "tasks"}
           setOpen={(open) => togglePanel("tasks", open)}
           align="end"
           trigger={
-            <View role="button" testID="status-running" accessibilityLabel={`运行中 ${status().running.length}，查看运行与等待列表`}
+            <View {...runningTip} role="button" testID="status-running" accessibilityLabel={`运行中 ${status().running.length}，查看运行与等待列表`}
               class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 active:bg-fill">
               <View class="shrink-0"><Icon name="spinner" size={12} color={ink.description} /></View>
               <StatusText>{`${status().running.length}${density() === "numbers" ? "" : " 运行中"}`}</StatusText>
@@ -432,7 +562,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
         >
           <TaskList store={s} now={now()} open={openTask} />
         </StatusPopup>
-        <View
+        <View {...waitingTip}
           role="button"
           testID="status-waiting"
           accessibilityLabel={`等你处理 ${status().waiting.length}，跳到最早一项`}
@@ -451,7 +581,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
         trigger={
           <View ref={measured("desk:status-connection")} role="button" testID="status-connection" accessibilityLabel={`${unknown() ? `机器 ${counts()} 台，在线状态未知` : `机器在线 ${counts()}`}，${statusLabel[s.connection()]}${props.relayHost ? `，中继 ${props.relayHost}` : ""}`}
             class="h-7 shrink-0 flex-row items-center gap-2 rounded-md px-1 active:bg-fill">
-            <View testID="status-machines" class="shrink-0 flex-row items-center gap-1">
+            <View {...machineTip} testID="status-machines" class="shrink-0 flex-row items-center gap-1">
               <View class="shrink-0"><Icon name="monitor" size={13} color={unknown() || online() === s.machines().length ? ink.description : ink.warningFg} /></View>
               <StatusText tone={unknown() || online() === s.machines().length ? "normal" : "warning"} class="shrink-0">{`${counts()}${density() === "numbers" ? "" : " 台"}`}</StatusText>
               {/* Desktop-Statusbar 2, 连接问题: which machine is away and for how long. */}
@@ -463,7 +593,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
               </If>
             </View>
             <If when={chip()} else={
-              <View ref={measured("desk:status-relay")} testID="status-relay" class="shrink-0 flex-row items-center gap-1">
+              <View {...relayTip} ref={measured("desk:status-relay")} testID="status-relay" class="shrink-0 flex-row items-center gap-1">
                 <View class="shrink-0"><Icon name={relayIcon()} size={12} color={relay() ? ink.description : ink.warningFg} /></View>
                 <If when={relay()}><Dot color="bg-success" size={5} /></If>
                 <If when={!relay() && density() !== "numbers"}>
@@ -472,7 +602,7 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
               </View>
             }>
               {(text) => (
-                <View ref={measured("desk:status-relay")} testID="status-relay" class="h-5 shrink-0 flex-row items-center gap-1 rounded-md bg-danger-bg px-1.5">
+                <View {...relayTip} ref={measured("desk:status-relay")} testID="status-relay" class="h-5 shrink-0 flex-row items-center gap-1 rounded-md bg-danger-bg px-1.5">
                   <View class="shrink-0"><Icon name={relayIcon()} size={12} color={ink.danger} /></View>
                   <If when={density() !== "numbers"}><StatusText tone="danger">{text()}</StatusText></If>
                 </View>

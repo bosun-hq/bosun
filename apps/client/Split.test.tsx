@@ -215,7 +215,9 @@ test("PR previews open as a tab of the right panel, from either thread", async (
 });
 
 test("file and diff inspectors keep their actions in the owning thread pane", async () => {
-  const app = await start();
+  // The scripted turn must still be running after the task popup opens and scrolls.
+  const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900,
+    clock: {}, host: { params: { slowStream: "1" } } });
   await app.waitFor("id:subtask-row:berth-st1");
   await app.press("id:subtask-row:berth-st1");
   await app.waitFor("id:split-timeline");
@@ -245,6 +247,7 @@ test("file and diff inspectors keep their actions in the owning thread pane", as
   await app.press("id:status-running");
   await app.waitFor("id:status-tasks");
   await app.scroll("id:status-tasks", 1000);
+  expect(app.shows("id:status-task:t-sync")).toBe(true);
   await app.press("id:status-task:t-sync");
   await app.waitFor("id:split-timeline >> id:review:sync-st1");
   await app.press("id:split-timeline >> id:review:sync-st1");

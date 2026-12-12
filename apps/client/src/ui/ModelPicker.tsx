@@ -1,5 +1,5 @@
 // Desktop-Model-Picker: one anchored popover; only a runtime change asks for confirmation.
-import { effect, keymap, platform, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { type Bounds, cleanup, computed, createAnimatedValue, effect, keymap, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Dialog, Popover, Sheet } from "nsh/base";
 import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
@@ -11,7 +11,8 @@ import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
 import { runtimeMark, runtimeShort } from "../data/runtime-registry";
 import { runtimeRemaining } from "../data/status";
 import type { Machine } from "../data/types";
-import { segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
+import { segmentGlide, segmentLabel, segmentRail } from "./segments";
+import { animateTo, followValue, MOTION, popupMotion } from "./motion";
 import { measured } from "./measure";
 import { imeComposing } from "./ime";
 import { bindShortcut } from "./shortcuts";
@@ -54,6 +55,45 @@ export function RuntimeMark(props: { runtime: string; size?: number }) {
 /** Reserve the rail, metadata and effort controls on short windows. Only the model list scrolls. */
 export const modelListMaxHeight = (windowHeight: number) =>
   Math.max(88, Math.min(240, windowHeight - 395));
+
+/** A single highlight in list coordinates, including rows with a second line.
+ * Scroll carries it along. Only the highlight scales, never the text. */
+export function modelHighlight() {
+  const y = createAnimatedValue(0);
+  const scale = createAnimatedValue(1);
+  const visible = signal(false);
+  let owner: (() => boolean) | undefined;
+  let placed = false;
+  function row(active: () => boolean, selected: () => boolean) {
+    const check = followValue(() => selected() ? 1 : 0, MOTION.quick);
+    let frame: Bounds | undefined;
+    const hide = () => {
+      if (owner !== active) return;
+      visible.set(false);
+      owner = undefined;
+    };
+    const update = (layout: boolean) => {
+      if (!active()) return hide();
+      if (!frame?.size.height) return;
+      owner = active;
+      const duration = placed && !layout ? 160 : 0;
+      void animateTo(y, frame.origin.y + (frame.size.height - 36) / 2, duration);
+      void animateTo(scale, frame.size.height / 36, duration);
+      placed = true;
+      visible.set(true);
+    };
+    effect(() => update(false));
+    cleanup(hide);
+    return { check, onLayout: ({ bounds }: { bounds: Bounds }) => { frame = bounds; update(true); } };
+  }
+  return {
+    row,
+    style: () => ({
+      pointerEvents: "none" as const, opacity: visible() ? 1 : 0, height: 36,
+      transform: [{ translateY: y }, { scaleY: scale }],
+    }),
+  };
+}
 
 export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
@@ -153,23 +193,59 @@ export function ModelPicker(props: ModelPickerProps) {
   if (props.shortcut !== false) bindShortcut("model", toggle);
   // Small windows use the same options in a sheet.
   const narrow = () => platform.os === "ios" || platform.os === "android" || windowSize().width < 600;
+  const labelOpacity = createAnimatedValue(1);
+  let previousLabel = label();
+  effect(() => {
+    const next = label();
+    if (next === previousLabel) return;
+    previousLabel = next;
+    labelOpacity.set(0.45);
+    void animateTo(labelOpacity, 1, MOTION.quick);
+  });
   const Trigger = () => <View ref={measured("desk:model-trigger")} role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel={`模型：${label()}`}
         onPress={narrow() ? toggle : undefined} accessibilityState={{ expanded: open() }} tooltip={label()} style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2.5 active:bg-fill-weak focus:bg-fill" classList={{ "bg-fill-weak": open() }}>
         <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If>
         {/* The model's name in the subtitle color, the effort beside it dimmer (Desktop-Model-Picker). */}
-        <Text class="min-w-0 shrink truncate text-sm font-medium text-subtitle">
+        <Text style={{ opacity: labelOpacity }} class="min-w-0 shrink truncate text-sm font-medium text-subtitle">
           {visibleChoice() ? `${nextTurnPrefix()}${parts().name}` : label()}
           <If when={visibleChoice() && parts().effort}>{effort => <Text class="text-helper">{` ${effort()}`}</Text>}</If>
         </Text>
         <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("description")} /></View>
       </View>;
   const Contents = () => {
-    keymap.bind({ escape: () => open.set(false), left: () => stepEffort(-1), right: () => stepEffort(1),
-      ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`alt+${i + 1}`, () => {
-        const c = catalog(); const m = c?.models[i];
-        if (c && m) select(chooseModel(c, m, value(), props.inThread));
-      }])),
-    }, { when: "always" });
+    const runtimes = segmentGlide();
+    const efforts = segmentGlide();
+    const highlight = modelHighlight();
+    const cursor = signal<string | undefined>(undefined);
+    const views = new Map<string, ViewRef>();
+    const highlighted = () => cursor() ?? selectedModel()?.id;
+    const move = (step: number) => {
+      if (disabled() || imeComposing()) return;
+      const rows = catalog()?.models ?? [];
+      const index = rows.findIndex(row => row.id === highlighted());
+      const start = index < 0 && step < 0 ? rows.length : index;
+      const next = rows[Math.max(0, Math.min(rows.length - 1, start + step))];
+      if (!next) return;
+      cursor.set(next.id);
+      views.get(next.id)?.focus();
+      views.get(next.id)?.reveal({ animated: false });
+    };
+    const pick = (id?: string) => {
+      const c = catalog(), model = c?.models.find(m => m.id === id);
+      if (c && model && !imeComposing()) select(chooseModel(c, model, value(), props.inThread));
+    };
+    // Native popup exits keep their content briefly. Drop shortcuts at the start of dismissal.
+    effect(() => {
+      if (!open()) return;
+      return keymap.bind({
+        escape: () => open.set(false), left: () => stepEffort(-1), right: () => stepEffort(1),
+        up: () => move(-1), down: () => move(1),
+        ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`alt+${i + 1}`, () => {
+          cursor.set(undefined);
+          pick(catalog()?.models[i]?.id);
+        }])),
+      }, { when: "always" });
+    });
     return <View ref={measured("desk:model-picker")} testID="model-picker">
       <View class="gap-1.5 px-3 pt-3">
         <If when={catalogs().length > 1} else={
@@ -182,14 +258,16 @@ export function ModelPicker(props: ModelPickerProps) {
         }>
           <Scroll horizontal role="radiogroup" testID="model-runtimes" class="h-8 shrink-0 rounded-[8px] bg-fill-weak"
             contentClass={segmentRail} accessibilityLabel="运行时">
+            <View class={runtimes.thumbClass} style={runtimes.style()} />
             <Each of={catalogs()} key={c => c.runtime}>{c => {
               const active = () => catalog()?.runtime === c().runtime;
+              const binding = runtimes.item(active);
               const measure = measured(`desk:model-runtime:${c().runtime}`);
               return <View role="radio" testID={`model-runtime:${c().runtime}`}
                 ref={v => { measure(v); if (active()) v?.reveal({ animated: false }); }}
                 accessibilityLabel={c().runtime} accessibilityState={{ checked: active() }}
-                onPress={() => tab.set(c().runtime)} style={segmentShadow(active())}
-                class={`h-7 shrink-0 flex-row items-center gap-1.5 px-2.5 focus:bg-fill ${segmentThumb(active())}`}>
+                {...binding} onPress={() => { cursor.set(undefined); tab.set(c().runtime); }}
+                class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5 focus:bg-fill">
                 <RuntimeMark runtime={c().runtime} size={13} />
                 <Text class={`shrink-0 text-[12.5px] ${segmentLabel(active())}`}>{runtimeShort(c().runtime)}</Text>
               </View>;
@@ -217,23 +295,34 @@ export function ModelPicker(props: ModelPickerProps) {
         </View>
       </View>
       <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="gap-0.5 px-2 py-1.5">
-        <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => <View role="button" testID={`model-option:${m().id}`}
-          ref={selectedModel()?.id === m().id ? (view) => view.reveal({ animated: false }) : undefined}
-          accessibilityLabel={m().name} disabled={disabled()} accessibilityState={{ disabled: disabled(), selected: selectedModel()?.id === m().id }}
-          tooltip={props.disabledReason ?? m().description ?? catalog()?.unavailable}
-          onPress={() => { const c = catalog(); if (c) select(chooseModel(c, m(), value(), props.inThread)); }}
-          class="min-h-9 flex-row items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-fill-weak focus:bg-fill"
-          classList={{ "bg-fill-weak": selectedModel()?.id === m().id, "opacity-40": disabled() }}>
-          <View class="min-w-0 flex-1">
-            <Text class="truncate text-[13.5px] font-medium leading-5 text-title">{m().name}</Text>
-            <If when={m().description}>{description =>
-              <Text class="truncate text-xs leading-4 text-description">{description()}</Text>}
-            </If>
-          </View>
-          <If when={selectedModel()?.id === m().id} else={<Text class="shrink-0 text-xs tabular-nums text-helper">{i() < 4 ? `⌥${i() + 1}` : ""}</Text>}>
-            <View class="shrink-0"><Icon name="check" size={16} color={token("title")} /></View>
-          </If>
-        </View>}</Each>
+        <View class="relative gap-0.5" onMouseLeave={() => cursor.set(undefined)}>
+          <View class="absolute left-0 right-0 top-0 rounded-lg bg-fill-weak" style={highlight.style()} />
+          <Each of={catalog()?.models ?? []} key={m => m.id}>{(m, i) => {
+            const id = m().id;
+            const selected = () => selectedModel()?.id === id;
+            const row = highlight.row(() => highlighted() === id, selected);
+            cleanup(() => views.delete(id));
+            return <View role="button" testID={`model-option:${m().id}`}
+              ref={view => { if (view) { views.set(id, view); if (selected()) view.reveal({ animated: false }); } }}
+              onLayout={row.onLayout} onMouseEnter={() => cursor.set(id)} onFocus={() => cursor.set(id)}
+              onBlur={() => { if (cursor() === id) cursor.set(undefined); }}
+              accessibilityLabel={m().name} disabled={disabled()} accessibilityState={{ disabled: disabled(), selected: selected() }}
+              tooltip={props.disabledReason ?? m().description ?? catalog()?.unavailable}
+              onPress={() => pick(id)}
+              class="min-h-9 flex-row items-center gap-2 rounded-lg px-2.5 py-1.5"
+              classList={{ "opacity-40": disabled() }}>
+              <View class="min-w-0 flex-1">
+                <Text class="truncate text-[13.5px] font-medium leading-5 text-title">{m().name}</Text>
+                <If when={m().description}>{description =>
+                  <Text class="truncate text-xs leading-4 text-description">{description()}</Text>}
+                </If>
+              </View>
+              <If when={selected()} else={<Text class="shrink-0 text-xs tabular-nums text-helper">{i() < 4 ? `⌥${i() + 1}` : ""}</Text>}>
+                <View class="shrink-0" style={{ opacity: row.check }}><Icon name="check" size={16} color={token("title")} /></View>
+              </If>
+            </View>;
+          }}</Each>
+        </View>
         <If when={catalog()?.loading}>
           <Text testID="model-loading" class="px-3 py-2 text-sm text-description">正在读取模型…</Text>
         </If>
@@ -252,13 +341,15 @@ export function ModelPicker(props: ModelPickerProps) {
           <If when={selectedModel()?.efforts?.length}>
             <Text class="shrink-0 whitespace-nowrap text-xs text-body" tooltip="←→ 切换思考强度">思考强度</Text>
             <Scroll horizontal role="radiogroup" class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
+              <View testID={`model-effort:${value().effort}:thumb`} class={efforts.thumbClass} style={efforts.style()} />
               <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => {
                 const active = () => value().effort === e().id;
-                return <View role="radio" testID={`model-effort:${e().id}`}
+                const binding = efforts.item(active);
+                return <View {...binding} role="radio" testID={`model-effort:${e().id}`}
                   accessibilityLabel={e().label} disabled={disabled()} tooltip={props.disabledReason ?? catalog()?.unavailable}
                   accessibilityState={{ checked: active(), disabled: disabled() }}
                   onPress={() => select({ ...value(), effort: e().id }, true)}
-                  class={`h-6 shrink-0 items-center justify-center px-2.5 focus:bg-fill ${segmentThumb(active())}`} style={segmentShadow(active())}>
+                  class="h-6 shrink-0 items-center justify-center rounded-[6px] px-2.5 focus:bg-fill">
                   <Text class={`shrink-0 text-xs ${segmentLabel(active())}`}>{e().label}</Text>
                 </View>;
               }}</Each>
@@ -284,6 +375,7 @@ export function ModelPicker(props: ModelPickerProps) {
       </If>
     </View>;
   };
+  const popup = computed(() => popupMotion(props.inThread ? "top" : "bottom", "end"));
   const consentHeight = () => Math.min(760, windowSize().height - 48);
   // A thread whose source cannot change settings shows the model as plain text, not a control.
   const Static = () => <View testID={props.testID ?? "model-picker-trigger"} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 px-2.5"
@@ -297,9 +389,10 @@ export function ModelPicker(props: ModelPickerProps) {
         if (next) tab.set(value().runtime);
         error.set(null);
         open.set(next);
-      }} popupStyle={{ width: Math.min(388, windowSize().width - 32) }}
+      }} popupStyle={{ width: Math.min(388, windowSize().width - 32), ...popup().style }}
+      popupStartingStyle={popup().start} popupEndingStyle={popup().end}
       popupClass="max-w-full overflow-hidden rounded-2xl border border-hairline bg-popover shadow-lg" trigger={<Trigger />}>
-      <If when={open()}>{() => <Contents />}</If>
+      <Contents />
     </Popover>}>
       <Trigger />
       <Sheet open={open()} side="bottom" closeOnSwipe accessibilityLabel="选择模型"

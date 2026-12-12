@@ -15,6 +15,7 @@ import type { PermissionMode } from "../src/data/permissions";
 import type { Machine } from "../src/data/types";
 import { FakeDataSource } from "./fixtures/fake";
 import { FakeProjectSource } from "./fixtures/projects";
+import { rectsOf } from "../src/ui/measure";
 import { TouchProbe } from "./touchProbe";
 
 const levels: ModelEffort[] = ["low", "medium", "high", "xhigh"];
@@ -60,6 +61,11 @@ class Source extends FakeDataSource {
 }
 
 mount(() => {
+  const frames = signal("");
+  if (host.params.measure) {
+    let revision = 0;
+    keymap.bind("f9", async () => frames.set(`frames:${++revision}:${JSON.stringify(await rectsOf("desk:"))}`), { when: "always" });
+  }
   const permissions = createFakePermissions(["mac-mini", "dev-vm", "mbp"]);
   const cap = host.params.cap as PermissionMode | undefined;
   if (cap) for (const machine of ["mac-mini", "dev-vm", "mbp"]) permissions.setCaps(machine, { ...permissions.caps(machine, "claude")!, cap });
@@ -87,6 +93,7 @@ mount(() => {
     <>
       {bare ? <MobileShell store={bare} projectSource={new FakeProjectSource()} /> : <Desktop source={source} projectSource={new FakeProjectSource()} fixture />}
       <TouchProbe />
+      <If when={host.params.measure}><Text class="absolute opacity-0">{frames()}</Text></If>
       <Text testID="calls" class="absolute opacity-0">{source.calls().join("\n")}</Text>
     </>
   );

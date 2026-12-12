@@ -81,6 +81,8 @@ test("desktop StatusBar TaskList popover: long machine name never crushes task t
   await app.waitFor("id:status-tasks");
   const f = await readFrames(app, "desk:status-tasks", true);
   const pop = f["desk:status-tasks"]!;
+  expect(f["desk:task-row:t-pay"]!.h).toBe(48);
+  expect(f["desk:task-row:a1"]!.h).toBe(48);
   const title = f["desk:task-title:t-pay"]!;
   const meta = f["desk:task-meta:t-pay"]!;
   expect(inside(title, pop)).toBe(true);

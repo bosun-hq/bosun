@@ -2,9 +2,11 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
 const efforts = ["low", "medium", "high", "max"];
-/** The segment drawn as selected has the surface fill; the others have none. */
+/** A single visible thumb supplies the surface fill for the selected segment. */
 const selected = (app: App) => efforts.filter(id => {
-  const fill = app.viewStyle(`id:model-effort:${id}`)?.backgroundColor;
+  const thumb = app.viewStyle(`id:model-effort:${id}:thumb`);
+  if (!thumb || thumb.opacity !== 1) return false;
+  const fill = thumb.backgroundColor;
   return !!fill && fill !== "transparent" && !/^#[0-9a-f]{6}00$/i.test(fill);
 });
 
