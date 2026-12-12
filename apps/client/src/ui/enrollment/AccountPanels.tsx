@@ -6,7 +6,7 @@ import { decisionGuard } from "../decisionGuard";
 import { Button, Icon, ink } from "../kit";
 import { sponsorPanelDirty } from "../../enrollment/dirty";
 import { MachineDialogs } from "./MachineDialogs";
-import { Actions, Body, EnrollmentDialog, ErrorText, recoveryWarning, SasCode, SasExpiry } from "./parts";
+import { Actions, Body, EnrollmentDialog, ErrorText, SasCode, SasExpiry } from "./parts";
 
 type Sponsor = ReturnType<typeof sponsor>;
 
@@ -50,14 +50,13 @@ export function AccountPanels(props: { account: VerifiedEnrollment; flow: Sponso
         </View>
       </If>
       <If when={f.panel()?.kind === "account"}>
-        <EnrollmentDialog id="account-settings" title="账号与加密" busy={false} close={close} hideClose>
+        <EnrollmentDialog id="account-settings" title="账号与同步" busy={false} close={close} hideClose>
           <View class="gap-1 rounded-xl bg-fill-weak p-3.5">
             <Text class="text-sm font-medium text-title">{props.account.accountLabel}</Text>
-            <Body>{`当前可信客户端 · ${props.account.deviceLabel}`}</Body>
+            <Body>{`当前已同步设备 · ${props.account.deviceLabel}`}</Body>
           </View>
-          <Text class="text-sm font-medium text-title">加入新的客户端</Text>
-          <Body>在新设备上登录同一个账号，然后在可信设备上对比验证码并批准。你也可以在新设备上使用恢复码。</Body>
-          <Body>{recoveryWarning}</Body>
+          <Text class="text-sm font-medium text-title">跨设备同步</Text>
+          <Body>在新设备上使用同一个邮箱、GitHub 或 Google 账号登录即可自动同步你的工作区与对话。</Body>
           <Actions>
             <Button testID="account-add-machine" label="添加机器" onPress={() => f.show("add-machine")} />
             <Button label="完成" onPress={close} />

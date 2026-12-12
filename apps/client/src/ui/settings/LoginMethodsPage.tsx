@@ -1061,7 +1061,7 @@ function LiveSettingsBody(props: {
         <Text class={"min-w-0 flex-1 text-info-fg " + (onSheet() ? "text-[13px] leading-5" : "text-xs leading-5")}>至少要保留一种登录方式。只剩一种时，它的删除按钮会变灰，先添加另一种再删。</Text>
       </View>
     </If>
-    <If when={props.port.canRegenerateRecovery !== false}>
+    <If when={props.port.canRegenerateRecovery !== false && !props.port.hideRecoveryUi}>
       <LiveRecoverySection staged={props.staged} abandoned={props.abandoned} rechecking={props.rechecking} recoveryNote={props.recoveryNote} onRecheck={props.onRecheck} onDialog={props.onDialog} />
     </If>
   </>;

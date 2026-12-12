@@ -1,151 +1,590 @@
 import { EmailReset } from "./EmailReset";
-import { cleanup, Clipboard, signal, Text, token, View, windowSize, type JSX } from "nsh";
+import { cleanup, Clipboard, Image, signal, Text, token, View, windowSize, type JSX } from "nsh";
 import { Checkbox, Input, OtpInput } from "nsh/base";
 import { attachmentExport } from "bosun/attachment-export";
+import githubMark from "../../../assets/icons/mobile/github-mark.svg";
+import googleIcon from "../../../assets/icons/mobile/google.svg";
 import { describeError } from "../../enrollment/diagnostics";
+import type { OAuthProvider } from "../../enrollment/adapter";
 import { recoveryGroupInput } from "../../enrollment/recovery-group";
 import type { Onboarding } from "./Onboarding";
-import { Button, Icon, ink } from "../kit";
-import { Actions, DialogTitle, LogoTile, SecretField } from "./parts";
+import { Button, Icon, ink, Spinner } from "../kit";
+import { Actions, DialogTitle, ErrorText, LogoTile, SecretField } from "./parts";
 
-/** Vertical positions below are measured from Desktop-Onboarding.png, in points. */
 const below = (marginTop: number) => ({ marginTop });
-
-/** Board inputs are 38pt at rest and 40pt with the 2pt focus border: a 40pt frame keeps the layout still. */
-const fieldFocus = () => ({ borderColor: token("focus"), borderWidth: 2, height: 40 });
-function FieldFrame(props: { children: JSX.Element }) {
-  return <View class="h-10 justify-center">{props.children}</View>;
-}
+const fieldFocus = () => ({ borderColor: token("focus"), borderWidth: 2 });
 
 function Body(props: { children: JSX.Element; top: number }) {
   return <Text class="text-sm leading-[22px] text-subtitle" style={below(props.top)}>{props.children}</Text>;
 }
 
-export type DesktopSignInMethods = { github?: () => void; passkey?: () => void };
+/** Full-width primary button with crisp embedded spinner while busy. */
+export function AuthPrimaryButton(props: {
+  testID: string;
+  label: string;
+  busy?: boolean;
+  busyLabel?: string;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const isDisabled = () => !!props.disabled || !!props.busy;
+  return (
+    <View
+      role="button"
+      testID={props.testID}
+      accessibilityLabel={props.busy && props.busyLabel ? props.busyLabel : props.label}
+      disabled={isDisabled()}
+      accessibilityState={{ disabled: isDisabled() }}
+      onPress={() => { if (!isDisabled()) props.onPress(); }}
+      focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+      class="h-10 self-stretch flex-row items-center justify-center gap-2 rounded-[10px] bg-primary px-4 hover:bg-primary-hover active:bg-primary-pressed"
+      classList={{ "opacity-[.42]": !!props.disabled && !props.busy, "opacity-90": !!props.busy }}
+    >
+      <If when={props.busy} else={<>
+        <Text class="text-[13.5px] font-medium text-primary-foreground">{props.label}</Text>
+        <Icon name="chevronRight" size={14} color={ink.onPrimary} />
+      </>}>
+        <Spinner size={15} color={ink.onPrimary} trackColor="rgba(255,255,255,0.28)" />
+        <Text class="text-[13.5px] font-medium text-primary-foreground">{props.busyLabel ?? props.label}</Text>
+      </If>
+    </View>
+  );
+}
 
-export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMethods }) {
-  // The address lives in the flow, so it is still here after the code step, an error or a resend.
+/** recessed bottom footer band inside the dual-layer auth card. */
+export function AuthCardFooter(props: { children: JSX.Element }) {
+  return (
+    <View class="border-t border-hairline bg-fill-weak px-7 py-3.5">
+      {props.children}
+    </View>
+  );
+}
+
+function SocialButton(props: {
+  testID: string;
+  label: string;
+  accessibilityLabel: string;
+  provider: OAuthProvider;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <View
+      role="button"
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      disabled={props.disabled}
+      accessibilityState={{ disabled: props.disabled }}
+      onPress={() => { if (!props.disabled) props.onPress(); }}
+      focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+      class="h-10 flex-1 flex-row items-center justify-center gap-2 rounded-[10px] border border-input bg-surface px-3 hover:bg-fill-weak active:bg-fill"
+      classList={{ "opacity-[.45]": props.disabled }}
+    >
+      <If when={props.provider === "github"} else={
+        <Image src={googleIcon} style={{ width: 17, height: 17 }} />
+      }>
+        <Image src={githubMark} style={{ width: 17, height: 17, tintColor: token("title") }} />
+      </If>
+      <Text class="text-[13px] font-medium text-title">{props.label}</Text>
+    </View>
+  );
+}
+
+function InlineError(props: { form: Onboarding }) {
+  return (
+    <If when={props.form.task.error()}>{(code) => (
+      <View class="gap-2">
+        <ErrorText code={code()} afterMs={props.form.task.retryAfter()} host={props.form.task.host()} />
+        <If when={code() === "local_unreadable"}>
+          <Button testID="enrollment-discard-local" label="清除并继续" wide onPress={props.form.discardLocal} />
+        </If>
+      </View>
+    )}</If>
+  );
+}
+
+export type DesktopSignInMethods = { github?: () => void; google?: () => void; passkey?: () => void };
+
+export function SignInForm(props: { form: Onboarding; methods?: DesktopSignInMethods; onLocalMode?: () => void }) {
   const email = () => props.form.drafts().email;
   const busy = props.form.task.busy;
   const valid = () => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email().trim());
   const submit = () => { if (!busy() && valid()) props.form.sendSignInCode(email().trim()); };
   const passkeyAction = () => props.methods?.passkey ?? (props.form.canSignInWithPasskey ? props.form.signInWithPasskey : undefined);
-  const githubAction = () => props.methods?.github;
-  const hasOtherMethods = () => !!(passkeyAction() || githubAction());
+  const githubAction = () => props.methods?.github ?? (props.form.canSignInWithOAuth && props.form.providers().github ? () => props.form.signInWithOAuth("github") : undefined);
+  const googleAction = () => props.methods?.google ?? (props.form.canSignInWithOAuth && props.form.providers().google ? () => props.form.signInWithOAuth("google") : undefined);
+  const hasSocial = () => !!(githubAction() || googleAction());
+  const hasBothSocial = () => !!(githubAction() && googleAction());
+  const hasOtherMethods = () => !!(hasSocial() || passkeyAction());
+
   return (
     <View>
-      <View class="flex-row items-center gap-2.5">
-        <LogoTile size={28} />
-        <Text class="text-sm font-semibold text-title">Bosun</Text>
-      </View>
-      <View style={below(16)}><DialogTitle>登录 Bosun</DialogTitle></View>
-      <View style={{ marginTop: 21, gap: 7 }}>
-        <Text class="text-xs font-semibold text-subtitle">邮箱</Text>
-        <FieldFrame><Input testID="enrollment-email" accessibilityLabel="邮箱" autoFocus
-          ref={(input) => input.focus()} value={email()} onChange={({ value }) => props.form.setDraft("email", value)} onSubmit={submit}
-          placeholder="you@example.com" autoCorrect={false} autoCapitalize="none" disabled={busy()}
-          focusStyle={fieldFocus()}
-          class="h-[38px] rounded-[10px] border border-input bg-surface px-3 text-sm text-title" /></FieldFrame>
-      </View>
-      <View style={below(14)}>
-        <Button testID="enrollment-submit-sign-in" label={busy() ? "正在发送…" : "发送验证码"}
-          variant="primary" wide disabled={busy() || !valid()} onPress={submit} />
-      </View>
-      <If when={hasOtherMethods()}>
-        <View class="flex-row items-center gap-3" style={below(12)}>
-          <View class="h-px flex-1 bg-hairline" />
-          <Text class="text-xs text-description">或</Text>
-          <View class="h-px flex-1 bg-hairline" />
+      <View class="px-7 pb-6 pt-7">
+        {/* centered brand header */}
+        <View class="items-center">
+          <LogoTile size={40} />
+          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">登录 Bosun</Text>
+          <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">登录或注册，跨设备同步你的工作区</Text>
         </View>
-        <View class="gap-2" style={below(10)}>
-          <If when={passkeyAction()}>{(action) => (
-            <Button testID="enrollment-passkey" label="使用通行密钥登录" variant="secondary" wide disabled={busy()} onPress={action()} />
+
+        {/* Top Social OAuth Row (signature layout) */}
+        <If when={hasOtherMethods()}>
+          <View class="mt-6 gap-2.5">
+            <If when={hasSocial()}>
+              <View class="flex-row gap-2.5">
+                <If when={githubAction()}>{(action) => (
+                  <SocialButton
+                    testID="enrollment-github"
+                    provider="github"
+                    label={hasBothSocial() ? "GitHub" : "使用 GitHub 登录"}
+                    accessibilityLabel="使用 GitHub 登录"
+                    disabled={busy()}
+                    onPress={action()}
+                  />
+                )}</If>
+                <If when={googleAction()}>{(action) => (
+                  <SocialButton
+                    testID="enrollment-google"
+                    provider="google"
+                    label={hasBothSocial() ? "Google" : "使用 Google 登录"}
+                    accessibilityLabel="使用 Google 登录"
+                    disabled={busy()}
+                    onPress={action()}
+                  />
+                )}</If>
+              </View>
+            </If>
+            <If when={passkeyAction()}>{(action) => (
+              <View
+                role="button"
+                testID="enrollment-passkey"
+                accessibilityLabel="使用通行密钥登录"
+                disabled={busy()}
+                accessibilityState={{ disabled: busy() }}
+                onPress={() => { if (!busy()) action()(); }}
+                focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+                class="h-10 flex-row items-center justify-center gap-2 rounded-[10px] border border-input bg-surface px-3 hover:bg-fill-weak active:bg-fill"
+                classList={{ "opacity-[.45]": busy() }}
+              >
+                <Icon name="key" size={16} color={ink.title} />
+                <Text class="text-[13px] font-medium text-title">使用通行密钥登录</Text>
+              </View>
+            )}</If>
+          </View>
+
+          <View class="my-5 flex-row items-center gap-3">
+            <View class="h-px flex-1 bg-hairline" />
+            <Text class="text-xs text-helper">或使用邮箱</Text>
+            <View class="h-px flex-1 bg-hairline" />
+          </View>
+        </If>
+
+        {/* Email Form */}
+        <View class="gap-3.5" style={!hasOtherMethods() ? below(22) : undefined}>
+          <View class="gap-1.5">
+            <Text class="text-xs font-medium text-subtitle">邮箱地址</Text>
+            <Input
+              testID="enrollment-email"
+              accessibilityLabel="邮箱"
+              autoFocus
+              ref={(input) => input.focus()}
+              value={email()}
+              onChange={({ value }) => {
+                props.form.setDraft("email", value);
+                if (props.form.task.error()) props.form.task.error.set(null);
+              }}
+              onSubmit={submit}
+              placeholder="you@example.com"
+              autoCorrect={false}
+              autoCapitalize="none"
+              disabled={busy()}
+              focusStyle={fieldFocus()}
+              class="h-10 rounded-[10px] border border-input bg-surface px-3 text-sm text-title"
+            />
+          </View>
+
+          <InlineError form={props.form} />
+
+          <AuthPrimaryButton
+            testID="enrollment-submit-sign-in"
+            label="继续"
+            busy={busy()}
+            busyLabel="正在发送验证码…"
+            disabled={!valid()}
+            onPress={submit}
+          />
+        </View>
+      </View>
+
+      {/* Recessed footer */}
+      <AuthCardFooter>
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-xs text-description">新邮箱将自动创建账号</Text>
+          <If when={props.onLocalMode}>{(onLocal) => (
+            <View
+              role="button"
+              testID="enrollment-local-mode"
+              accessibilityLabel="先本地使用"
+              disabled={busy()}
+              onPress={() => { if (!busy()) onLocal()(); }}
+              focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+            >
+              <Text class="text-xs font-medium text-title">先本地使用</Text>
+            </View>
           )}</If>
-          <If when={githubAction()}>{(action) => (
-            <Button testID="enrollment-github" label="使用 GitHub 登录" variant="secondary" wide disabled={busy()} onPress={action()} />
-          )}</If>
         </View>
-      </If>
-      <If when={props.form.canRecoverDirectly}>
-        <View class="items-center" style={below(10)}>
-          <Button testID="enrollment-direct-recovery" label="无法登录？使用恢复码找回" variant="tertiary" compact
-            disabled={busy()} onPress={props.form.openDirectRecovery} />
-        </View>
-      </If>
+      </AuthCardFooter>
     </View>
   );
 }
 
 export function VerificationCode(props: { form: Onboarding; email: string; resendAt: number }) {
-  // The digits live in the flow: a wrong or expired code keeps what was typed, and the flow clears them when a new code is sent.
   const code = () => props.form.drafts().otp;
+  const busy = props.form.task.busy;
+  const hasError = () => !!props.form.task.error();
+  const now = signal(Date.now());
+  const resentNotice = signal(false);
+  let resentTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = setInterval(() => now.set(Date.now()), 1_000);
+  cleanup(() => { clearInterval(timer); clearTimeout(resentTimer); });
+  const secondsLeft = () => Math.max(0, Math.ceil((props.resendAt - now()) / 1_000));
+  const ready = () => code().trim().length === 6;
+  const submit = () => {
+    const trimmed = code().trim();
+    if (!busy() && trimmed.length === 6) props.form.signIn(trimmed);
+  };
+  const resend = () => {
+    if (busy() || secondsLeft() > 0) return;
+    props.form.resendSignInCode();
+    resentNotice.set(true);
+    clearTimeout(resentTimer);
+    resentTimer = setTimeout(() => resentNotice.set(false), 2_000);
+  };
+  const cellClass = () => {
+    const narrow = windowSize().width < 420;
+    const border = hasError() ? "border-danger" : "border-input";
+    return `${narrow ? "h-11 w-9" : "h-12 w-12 shrink-0"} items-center justify-center rounded-[10px] border ${border} bg-surface font-mono text-[20px] font-semibold text-title focus:border-2 focus:border-focus`;
+  };
+  return (
+    <View>
+      <View class="px-7 pb-6 pt-7">
+        {/* Centered Header + Editable Email Pill */}
+        <View class="items-center">
+          <LogoTile size={40} />
+          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">验证你的邮箱</Text>
+          <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">请输入发送至以下邮箱的 6 位验证码</Text>
+          <View
+            role="button"
+            testID="enrollment-change-email"
+            accessibilityLabel={`修改邮箱 ${props.email}`}
+            disabled={busy()}
+            onPress={() => { if (!busy()) props.form.changeEmail(); }}
+            focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+            class="mt-3 flex-row items-center gap-1.5 rounded-full border border-hairline bg-fill-weak px-3 py-1 hover:bg-fill"
+            classList={{ "opacity-60": busy() }}
+          >
+            <Text class="text-xs font-medium text-title">{props.email}</Text>
+            <Icon name="edit" size={12} color={ink.description} />
+          </View>
+        </View>
+
+        {/* 6-digit OTP Grid */}
+        <View class="mt-6">
+          <OtpInput
+            testID="enrollment-otp"
+            accessibilityLabel="6 位验证码"
+            length={6}
+            ref={(input) => input.focus()}
+            value={code()}
+            disabled={busy()}
+            class="flex-row"
+            groupClass="h-12 flex-1 flex-row items-center justify-between gap-1.5"
+            cellClass={cellClass()}
+            onChange={({ value }) => {
+              props.form.setDraft("otp", value);
+              if (props.form.task.error()) props.form.task.error.set(null);
+            }}
+            onComplete={({ value }) => { if (!busy()) props.form.signIn(value); }}
+          />
+        </View>
+
+        {/* Inline Error Alert */}
+        <If when={props.form.task.error()}>
+          <View class="mt-3.5">
+            <InlineError form={props.form} />
+          </View>
+        </If>
+
+        {/* Explicit Full-Width Primary CTA Button (with in-button loading spinner) */}
+        <View class="mt-5">
+          <AuthPrimaryButton
+            testID="enrollment-verify-otp"
+            label="验证并登录"
+            busy={busy()}
+            busyLabel="正在验证并同步…"
+            disabled={!ready()}
+            onPress={submit}
+          />
+        </View>
+
+        {/* Dedicated Clean Centered Resend Row */}
+        <View class="mt-4 flex-row items-center justify-center gap-1.5">
+          <If when={resentNotice()} else={<Text class="text-xs text-description">没收到验证码？</Text>}>
+            <Icon name="check" size={13} color={ink.successFg} />
+            <Text class="text-xs font-medium text-success-fg">已重新发送</Text>
+            <Text class="text-xs text-helper">·</Text>
+          </If>
+          <View
+            role="button"
+            testID="enrollment-resend"
+            accessibilityLabel="重新发送"
+            disabled={busy() || secondsLeft() > 0}
+            onPress={resend}
+            focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+          >
+            <Text class={`text-xs font-medium ${secondsLeft() > 0 ? "text-helper" : "text-title underline"}`}>
+              {secondsLeft() > 0 ? `重新发送 (${secondsLeft()}s)` : "重新发送"}
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      {/* Recessed Footer */}
+      <AuthCardFooter>
+        <View class="items-center">
+          <View
+            role="button"
+            testID="enrollment-back-methods"
+            accessibilityLabel="使用其他方式登录"
+            disabled={busy()}
+            onPress={() => { if (!busy()) props.form.changeEmail(); }}
+            focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+            class="flex-row items-center gap-1"
+            classList={{ "opacity-50": busy() }}
+          >
+            <Icon name="chevronLeft" size={13} color={ink.description} />
+            <Text class="text-xs font-medium text-description">使用其他方式登录</Text>
+          </View>
+        </View>
+      </AuthCardFooter>
+    </View>
+  );
+}
+
+export function OAuthWaiting(props: { form: Onboarding; provider: OAuthProvider }) {
+  const providerName = () => props.provider === "github" ? "GitHub" : "Google";
+  return (
+    <View>
+      <View class="items-center px-7 pb-6 pt-8">
+        <View class="relative h-12 w-12 items-center justify-center rounded-2xl border border-hairline bg-fill-weak">
+          <If when={props.provider === "github"} else={
+            <Image src={googleIcon} style={{ width: 22, height: 22 }} />
+          }>
+            <Image src={githubMark} style={{ width: 22, height: 22, tintColor: token("title") }} />
+          </If>
+        </View>
+        <View class="mt-4 flex-row items-center gap-2">
+          <Spinner size={15} />
+          <Text class="text-[18px] font-semibold leading-6 text-title">{`在浏览器中完成 ${providerName()} 登录`}</Text>
+        </View>
+        <Text class="mt-1.5 text-center text-[13px] leading-[19px] text-description">
+          请在打开的浏览器窗口中确认授权，完成后将自动返回 Bosun 并同步你的工作区。
+        </Text>
+        <View class="mt-6 self-stretch">
+          <Button testID="enrollment-oauth-reopen" label="重新打开浏览器" wide onPress={props.form.reopenOAuth} />
+        </View>
+      </View>
+      <AuthCardFooter>
+        <View class="items-center">
+          <View
+            role="button"
+            testID="enrollment-oauth-cancel"
+            accessibilityLabel="取消并返回"
+            onPress={props.form.cancelOAuth}
+            focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+          >
+            <Text class="text-xs font-medium text-description">取消并返回</Text>
+          </View>
+        </View>
+      </AuthCardFooter>
+    </View>
+  );
+}
+
+export function LegacyResetForm(props: { form: Onboarding; email?: string; sponsorOnline: boolean }) {
+  const busy = props.form.task.busy;
+  return (
+    <View>
+      <View class="px-7 pb-6 pt-7">
+        <View class="items-center">
+          <LogoTile size={40} />
+          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">开启自动云端同步</Text>
+          <Text class="mt-1.5 text-center text-[13px] leading-[19px] text-description">
+            你的旧账号尚未启用自动云同步。可以通过邮箱验证重置同步状态，之后在任意设备登录即可直接进入。
+          </Text>
+        </View>
+
+        <View class="mt-5 gap-2 rounded-xl border border-hairline bg-fill-weak p-3.5">
+          <View class="flex-row items-start gap-2">
+            <View class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-title" />
+            <Text class="min-w-0 flex-1 text-xs leading-[18px] text-subtitle">
+              重置后立即启用云端自动同步，以后在任意设备登录即可直接进入。
+            </Text>
+          </View>
+          <View class="flex-row items-start gap-2">
+            <View class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-helper" />
+            <Text class="min-w-0 flex-1 text-xs leading-[18px] text-description">
+              旧账号中未同步的早期加密对话将无法读取；本机项目与本地草稿不受影响。
+            </Text>
+          </View>
+        </View>
+
+        <If when={props.form.task.error()}>
+          <View class="mt-3.5"><InlineError form={props.form} /></View>
+        </If>
+
+        <View class="mt-5 gap-2.5">
+          <AuthPrimaryButton
+            testID="enrollment-legacy-reset-start"
+            label="通过邮箱验证重置并同步"
+            busy={busy()}
+            busyLabel="正在发送验证码…"
+            onPress={props.form.startLegacyReset}
+          />
+          <If when={props.sponsorOnline}>
+            <Button testID="enrollment-request-approval" label="改用其他在线设备批准" wide disabled={busy()} onPress={props.form.requestApproval} />
+          </If>
+        </View>
+      </View>
+
+      <AuthCardFooter>
+        <View class="items-center">
+          <View
+            role="button"
+            testID="enrollment-back"
+            accessibilityLabel="切换其他账号"
+            disabled={busy()}
+            onPress={() => { if (!busy()) props.form.back(); }}
+          >
+            <Text class="text-xs font-medium text-description">切换其他账号</Text>
+          </View>
+        </View>
+      </AuthCardFooter>
+    </View>
+  );
+}
+
+export function LegacyResetOtpForm(props: { form: Onboarding; email: string; resendAt: number }) {
+  const code = () => props.form.drafts().otp;
+  const busy = props.form.task.busy;
+  const hasError = () => !!props.form.task.error();
   const now = signal(Date.now());
   const timer = setInterval(() => now.set(Date.now()), 1_000);
   cleanup(() => clearInterval(timer));
   const secondsLeft = () => Math.max(0, Math.ceil((props.resendAt - now()) / 1_000));
+  const ready = () => code().trim().length === 6;
+  const submit = () => {
+    const trimmed = code().trim();
+    if (!busy() && trimmed.length === 6) props.form.confirmLegacyReset(trimmed);
+  };
+  const cellClass = () => {
+    const narrow = windowSize().width < 420;
+    const border = hasError() ? "border-danger" : "border-input";
+    return `${narrow ? "h-11 w-9" : "h-12 w-12 shrink-0"} items-center justify-center rounded-[10px] border ${border} bg-surface font-mono text-[20px] font-semibold text-title focus:border-2 focus:border-focus`;
+  };
   return (
     <View>
-      <DialogTitle>输入验证码</DialogTitle>
-      <Body top={17}>已发送到 {props.email}。</Body>
-      <View style={below(15)}><OtpInput testID="enrollment-otp" accessibilityLabel="6 位验证码" length={6}
-        ref={(input) => input.focus()} value={code()} disabled={props.form.task.busy()}
-        class="flex-row" groupClass="h-14 flex-1 flex-row items-center justify-between"
-        cellClass={`${windowSize().width < 420 ? "h-12 w-9" : "h-[54px] w-[46px] shrink-0"} items-center justify-center rounded-[10px] border border-input bg-surface font-mono text-[22px] font-semibold text-title focus:h-14 focus:w-12 focus:border-2 focus:border-focus`}
-        onChange={({ value }) => props.form.setDraft("otp", value)}
-        onComplete={({ value }) => { if (!props.form.task.busy()) props.form.signIn(value); }} /></View>
-      <If when={props.form.task.busy()}><Body top={12}>正在登录…</Body></If>
-      <View class="flex-row items-center gap-1" style={below(15)}>
-        <Text class="text-xs text-description">没收到?</Text>
-        <View role="button" testID="enrollment-resend" accessibilityLabel="重新发送"
-          disabled={props.form.task.busy() || secondsLeft() > 0} onPress={props.form.resendSignInCode}
-          focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}>
-          <Text class="text-xs text-title underline">重新发送</Text>
+      <View class="px-7 pb-6 pt-7">
+        <View class="items-center">
+          <LogoTile size={40} />
+          <Text class="mt-4 text-[18px] font-semibold leading-6 text-title">确认重置云端同步</Text>
+          <Text class="mt-1 text-center text-[13px] leading-[18px] text-description">{`请输入发送至 ${props.email} 的 6 位确认码`}</Text>
         </View>
-        <Text class="text-xs text-description">{secondsLeft() ? `(${secondsLeft()} 秒后)·` : "·"}</Text>
-        <View role="button" testID="enrollment-change-email" accessibilityLabel="换个邮箱"
-          disabled={props.form.task.busy()} onPress={props.form.changeEmail}
-          focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("focus") }}>
-          <Text class="text-xs text-title underline">换个邮箱</Text>
+
+        <View class="mt-6">
+          <OtpInput
+            testID="enrollment-reset-otp"
+            accessibilityLabel="6 位确认码"
+            length={6}
+            ref={(input) => input.focus()}
+            value={code()}
+            disabled={busy()}
+            class="flex-row"
+            groupClass="h-12 flex-1 flex-row items-center justify-between gap-1.5"
+            cellClass={cellClass()}
+            onChange={({ value }) => {
+              props.form.setDraft("otp", value);
+              if (props.form.task.error()) props.form.task.error.set(null);
+            }}
+            onComplete={({ value }) => { if (!busy()) props.form.confirmLegacyReset(value); }}
+          />
+        </View>
+
+        <If when={props.form.task.error()}>
+          <View class="mt-3.5"><InlineError form={props.form} /></View>
+        </If>
+
+        <View class="mt-5">
+          <AuthPrimaryButton
+            testID="enrollment-legacy-reset-confirm"
+            label="确认重置并立即进入"
+            busy={busy()}
+            busyLabel="正在重置并同步…"
+            disabled={!ready()}
+            onPress={submit}
+          />
+        </View>
+
+        <View class="mt-4 flex-row items-center justify-center gap-1.5">
+          <Text class="text-xs text-description">没收到验证码？</Text>
+          <View
+            role="button"
+            testID="enrollment-reset-resend"
+            accessibilityLabel="重新发送"
+            disabled={busy() || secondsLeft() > 0}
+            onPress={props.form.resendLegacyResetCode}
+          >
+            <Text class={`text-xs font-medium ${secondsLeft() > 0 ? "text-helper" : "text-title underline"}`}>
+              {secondsLeft() > 0 ? `重新发送 (${secondsLeft()}s)` : "重新发送"}
+            </Text>
+          </View>
         </View>
       </View>
+
+      <AuthCardFooter>
+        <View class="items-center">
+          <View role="button" testID="enrollment-back" accessibilityLabel="返回上一步" disabled={busy()} onPress={() => { if (!busy()) props.form.back(); }}>
+            <Text class="text-xs font-medium text-description">返回上一步</Text>
+          </View>
+        </View>
+      </AuthCardFooter>
     </View>
   );
 }
+
+// ---- Legacy compatibility panels (kept exported for existing settings/unit tests; never shown in normal login) ----
 
 const failureText = {
   copy: "无法复制到剪贴板，请改用保存为文件。",
   save: "无法保存文件，请换个位置或改用复制。",
   print: "无法打印，请改用复制或保存为文件。",
 } as const;
-/** The print operation answered `false`: it was cancelled, or macOS showed no print panel (no default
- * printer). The two cannot be told apart, so the line covers both and points at the file export. */
 const printSkippedText = "没有打印。没有出现打印面板时，请改用保存为文件。";
 
 export function SaveRecovery(props: { form: Onboarding; groups: readonly string[]; exporting: (busy: boolean) => void }) {
   return <RecoveryCodePanel groups={props.groups} exporting={props.exporting} saved={props.form.saved} confirm={props.form.confirmSaved} />;
 }
 
-/**
- * 保存你的恢复码: the code in two rows, 复制 / 保存为文件 / 打印, the "已保存" checkbox and 继续. Shared by sign-up and by 重新生成恢复码
- * in settings. The code is drawn only here; it is copied or exported on request and never logged.
- */
 export function RecoveryCodePanel(props: {
-  /** The eight groups; a rotated code has its `B1` and account parts before them, drawn as one wide row above and exported with them. */
   groups: readonly string[];
-  /** Told while a copy, save or print is under way (the sign-up dialog must not close meanwhile). */
   exporting?: (busy: boolean) => void;
   saved: { (): boolean; set(value: boolean): void };
   confirm: () => void;
-  /** The confirmation is in flight. */
   busy?: boolean;
-  /** The dialog around it already shows the title. */
   hideTitle?: boolean;
-  /** Something the dialog asks of the person before 继续 (typing the code again), drawn above the checkbox. */
   extra?: JSX.Element;
-  /** A further reason 继续 stays off. */
   confirmDisabled?: boolean;
 }) {
-  // Only a failure gets a line of its own; success shows on the button (the board has no status line).
   const status = signal("");
   const copied = signal(false);
   const exporting = signal(false);
@@ -172,7 +611,6 @@ export function RecoveryCodePanel(props: {
         copiedTimer = setTimeout(() => copied.set(false), 2_000);
       }
     } catch (error) {
-      // The real cause goes to the app log; the code itself never does.
       console.error(`recovery ${action} failed: ${describeError(error).split(text).join("[redacted]").split(text.replaceAll("-", "")).join("[redacted]")}`);
       if (alive) status.set(failureText[action]);
     }
@@ -221,14 +659,11 @@ export function RecoveryCodePanel(props: {
 }
 
 export function ConfirmRecovery(props: { form: Onboarding }) {
-  // The groups live in the flow, so "返回查看" and coming back keeps them; the flow clears them with the code they belong to.
   const groups = () => props.form.challengeGroups();
   const third = () => props.form.drafts().third;
   const sixth = () => props.form.drafts().sixth;
   const fieldOf = (index: number) => index === 0 ? "third" as const : "sixth" as const;
   const groupNumberOf = (field: "third" | "sixth") => field === "third" ? groups()[0] : groups()[1];
-  // While an input method composes, the field keeps what it committed as it is: cleaning it then would rewrite the
-  // text under the composition and lose characters. It is cleaned when the composition ends, and again on submit.
   const composing = signal<"third" | "sixth" | null>(null);
   const clean = (field: "third" | "sixth") => {
     const value = props.form.drafts()[field];
@@ -236,7 +671,6 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
     if (next !== value) props.form.setDraft(field, next);
     return next;
   };
-  // What is compared is what the field shows once cleaned: both are cleaned and written back first.
   const submit = () => {
     if (composing()) return;
     props.form.confirmGroups(clean("third"), clean("sixth"));
@@ -262,14 +696,14 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
         <Each of={[0, 1]} key="index">{(slot) => (
           <View class="flex-1" style={{ gap: 7 }}>
             <Text class="text-xs font-semibold text-subtitle">第 {groups()[slot()]} 组</Text>
-            <FieldFrame><Input testID={`recovery-group-${groups()[slot()]}`} accessibilityLabel={`第 ${groups()[slot()]} 组`}
+            <Input testID={`recovery-group-${groups()[slot()]}`} accessibilityLabel={`第 ${groups()[slot()]} 组`}
               value={slot() === 0 ? third() : sixth()} autoFocus={slot() === 0}
               onChange={({ value }) => edit(fieldOf(slot()), value)}
               onCompositionChange={({ composing: active }) => compose(fieldOf(slot()), active)}
               onSubmit={submit} keyboardType="url" autoCorrect={false} autoCapitalize="none" autoComplete="off"
               disabled={props.form.task.busy()}
               focusStyle={fieldFocus()}
-              class="h-[38px] rounded-[10px] border border-input bg-surface px-3 font-mono text-sm text-title" /></FieldFrame>
+              class="h-10 rounded-[10px] border border-input bg-surface px-3 font-mono text-sm text-title" />
           </View>
         )}</Each>
       </View>
@@ -282,7 +716,6 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
 }
 
 export function RecoveryForm(props: { form: Onboarding }) {
-  // Kept by the flow until the account opens, so a wrong code can be corrected instead of typed again.
   const usePassphrase = signal(props.form.hasPassphraseVault());
   const passphrase = signal("");
   const value = () => props.form.drafts().recovery;

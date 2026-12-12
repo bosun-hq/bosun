@@ -387,7 +387,7 @@ function SignOutDialog(props: { signOut: (options?: SignOutOptions) => Promise<v
     }
   };
   return <Modal id="settings-signout-dialog" title="退出登录？" close={props.close} height={props.hasOtherClient ? 300 : 260} dismissable={!busy()}>
-    <Bullets lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "之后需要重新登录，并由可信设备批准或使用恢复码"]} />
+    <Bullets lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "下次只需使用邮箱、GitHub 或 Google 登录即可自动同步工作区"]} />
     <If when={props.hasOtherClient}>
       <Checkbox testID="settings-signout-revoke" checked={effectiveRevoke()} disabled={busy()}
         onChange={({ checked }) => revokeDevice.set(checked)} class="mt-2 flex-row items-center gap-2"
@@ -542,49 +542,15 @@ export function AccountPage(props: { account?: SettingsAccount; addDevice?: () =
         <If when={props.account?.changeRelay}><TextButton id="settings-relay-change" label="更改" onPress={() => overlay.set({ kind: "relay" })} /></If>
       </View>
     </Section>}</If>
-    <If when={props.account?.recoveryBackup}>{backup => {
-      const state = () => backup().state();
-      const summary = () => backupSummary(state());
-      return <Section title="备份与恢复">
-        <View testID="settings-backup-card" class="gap-3 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
-          <View class="flex-row items-center gap-3.5">
-            <If when={summary().protected} else={<Glyph name="key" tint="description" />}>
-              <Glyph name="circleCheck" tint="success-fg" />
-            </If>
-            <View class="min-w-0 flex-1">
-              <Text testID="settings-backup-status" class="text-sm font-medium leading-[22px] text-title">{summary().title}</Text>
-              <Text class="text-xs leading-[18px] text-description">{summary().detail}</Text>
-            </View>
-          </View>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Button testID="settings-passphrase-vault-open" compact variant={state().hasPassphraseVault ? "secondary" : "primary"}
-              label={state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"} onPress={() => overlay.set({ kind: "passphrase" })} />
-            <If when={state().hasPassphraseVault}>
-              <Button testID="settings-passphrase-vault-clear" compact variant="tertiary" label="删除恢复口令" onPress={() => overlay.set({ kind: "clear-passphrase" })} />
-            </If>
-            <If when={state().localOnly} else={
-              <Button testID="settings-local-only-toggle" compact variant="tertiary" label="仅本地保管恢复密钥" onPress={() => overlay.set({ kind: "local-only" })} />
-            }>
-              <Button testID="settings-local-only-disable" compact variant="tertiary" label="关闭仅本地保管" onPress={() => void backup().setLocalOnlyMode(false)} />
-            </If>
-          </View>
+    <Section title="云端同步">
+      <View testID="settings-sync-card" class="min-h-[64px] flex-row items-center gap-3.5 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
+        <Glyph name="circleCheck" tint="success-fg" />
+        <View class="min-w-0 flex-1">
+          <Text testID="settings-sync-status" class="text-sm font-medium leading-[22px] text-title">已开启云端加密同步</Text>
+          <Text class="text-xs leading-[18px] text-description">在任意新设备使用邮箱或第三方账号登录，即可自动同步你的工作区与对话记录。</Text>
         </View>
-      </Section>;
-    }}</If>
-    <If when={props.account?.recoverySaved || props.account?.testRecovery}>
-      <Section title="恢复码">
-        <View class="min-h-[71px] flex-row items-center gap-3.5 rounded-[14px] border border-hairline bg-surface px-4 py-3.5 shadow-xs">
-          <If when={props.account?.recoverySaved}><Glyph name="circleCheck" tint="success-fg" /></If>
-          <View class="min-w-0 flex-1">
-            <If when={props.account?.recoverySaved}>{saved => <Text testID="settings-recovery-status" class="text-sm font-medium leading-[22px] text-title">{`已于 ${saved()}确认保存`}</Text>}</If>
-            <Text class="text-xs leading-[18px] text-description">恢复码创建后无法再次查看。可以随时输入它，确认手里那份仍然有效。</Text>
-          </View>
-          <If when={props.account?.testRecovery}>
-            <View class="shrink-0"><Button testID="settings-recovery-test" label="测试恢复码" compact onPress={() => overlay.set({ kind: "recovery" })} /></View>
-          </If>
-        </View>
-      </Section>
-    </If>
+      </View>
+    </Section>
     <If when={grouped().length > 0 || props.addDevice}>
       <Section title="设备" action={<If when={props.addDevice}><Button testID="settings-add-device" label="添加设备" compact variant="primary"
         leading={<Icon name="plus" size={14} color={token("primary-foreground")} />} onPress={props.addDevice} /></If>}>

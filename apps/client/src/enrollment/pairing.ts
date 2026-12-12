@@ -65,6 +65,7 @@ export function existingAccount(input: {
   presentation?: { name: string; platform: string };
   finish(device: DeviceIdentity, list: DeviceList, materials: readonly CommittedKey[], signal: AbortSignal,
     how?: { recovered: true }): Promise<VerifiedEnrollment>;
+  resetSync?(signal: AbortSignal): Promise<VerifiedEnrollment>;
 }): ExistingAccount {
   const { relay, binding, claim } = input;
   const account = binding.accountId;
@@ -91,10 +92,24 @@ export function existingAccount(input: {
 
   return {
     kind: "existing",
+    ...(binding.email ? { email: binding.email } : {}),
     sponsorOnline: binding.sponsorOnline,
     sponsorReachable: binding.sponsorReachable,
     pairV1: binding.pairV1,
     hasPassphraseVault: binding.vaults.some(v => v.slot === "passphrase"),
+    ...(input.resetSync && {
+      async resetSync(signal: AbortSignal) {
+        await waitIfCancelling();
+        if (busy) throw failed();
+        busy = true;
+        const active = AbortSignal.any([signal, session.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
+        try {
+          return await input.resetSync!(active);
+        } finally {
+          busy = false;
+        }
+      },
+    }),
     close() { session.abort(); void binding.signOut(AbortSignal.timeout(3_000)); },
     async requestApproval(signal, options) {
       await waitIfCancelling();

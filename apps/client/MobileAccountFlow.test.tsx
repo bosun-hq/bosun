@@ -61,12 +61,12 @@ test("standalone verification keeps all six code boxes inside the page at 320 an
 test("登录 shows the logo, the title, the email field, the one main action and the privacy line", async () => {
   const app = await start("first");
   await app.waitFor("id:enrollment-email");
-  for (const line of ["登录 Bosun", "在你的所有机器上运行和管理 Agent，内容端到端加密", "邮箱", "发送验证码", "登录只用来使用中继服务，看不到你的对话内容"]) {
+  for (const line of ["登录 Bosun", "登录或注册，跨设备同步你的工作区", "邮箱地址", "继续", "新邮箱将自动创建账号并开启云端加密同步"]) {
     expect(text(app)).toContain(line);
   }
   expect(app.shows("label:Bosun")).toBe(true);
   // The adapter has no GitHub or passkey sign-in, so neither button (nor the divider that leads to them) is drawn.
-  for (const absent of ["id:enrollment-github", "id:enrollment-passkey", "text:使用 GitHub 登录", "text:或"]) expect(app.shows(absent)).toBe(false);
+  for (const absent of ["id:enrollment-github", "id:enrollment-passkey", "text:使用 GitHub 登录", "text:或使用邮箱"]) expect(app.shows(absent)).toBe(false);
 });
 
 test("the email gates 发送验证码, and the keyboard's return key submits it", async () => {
@@ -81,7 +81,8 @@ test("the email gates 发送验证码, and the keyboard's return key submits it"
   await app.submit("id:enrollment-email");
   await app.waitFor("id:enrollment-otp");
   expect(text(app)).toContain("code:user@example.test");
-  expect(text(app)).toContain("已发送到 user@example.test。");
+  expect(text(app)).toContain("user@example.test");
+  expect(app.shows("id:enrollment-verify-otp")).toBe(true);
 });
 
 test("a host this build may not contact says so, on every attempt, and stays on the page", async () => {
@@ -116,7 +117,7 @@ test("each cause of a failed code request is named: unreachable, throttled with 
 test("GitHub and passkey sign-in are drawn only when the adapter has them, and each does what it says", async () => {
   const app = await start("first", { methods: "1" });
   await app.waitFor("id:enrollment-github");
-  expect(app.shows("text:或")).toBe(true);
+  expect(app.shows("text:或使用邮箱")).toBe(true);
   await app.press("id:enrollment-github");
   expect(text(app)).not.toContain("passkey,");
   await app.press("id:enrollment-passkey");
@@ -216,11 +217,11 @@ test("resend waits out its countdown, and 换个邮箱 returns to the address", 
   await app.press("id:enrollment-submit-sign-in");
   await app.waitFor("id:enrollment-otp");
   expect(app.enabled("id:enrollment-resend")).toBe(false);
-  expect(text(app)).toMatch(/\(4\d 秒后\)/);
+  expect(text(app)).toMatch(/\(4\ds\)/);
   await app.clock!.runFor(46_000);
   expect(app.enabled("id:enrollment-resend")).toBe(true);
   await app.press("id:enrollment-resend");
-  await app.waitFor("text:/\\(4\\d 秒后\\)/");
+  await app.waitFor("text:/\\(4\\ds\\)/");
   await noSmall(app);
   await app.press("id:enrollment-change-email");
   await app.waitFor("id:enrollment-email");
@@ -230,7 +231,7 @@ test("resend waits out its countdown, and 换个邮箱 returns to the address", 
   await app.press("id:enrollment-submit-sign-in");
   await app.waitFor("id:enrollment-otp");
   expect(text(app)).toContain("code:other@example.com");
-  expect(text(app)).toContain("已发送到 other@example.com。");
+  expect(text(app)).toContain("other@example.com");
   await app.press("id:enrollment-back-email");
   await app.waitFor("id:enrollment-email");
   expect(app.value("id:enrollment-email")).toBe("other@example.com");
@@ -388,7 +389,7 @@ test("a trusted device that went away is reported, and the recovery code leads w
   await toChoice(gone);
   await gone.press("id:enrollment-request-approval");
   await gone.waitFor("id:enrollment-error");
-  expect(text(gone)).toContain("当前没有在线的可信设备。你可以使用恢复码。");
+  expect(text(gone)).toContain("当前没有在线的可信设备，可以通过邮箱验证重置云端同步。");
   const offline = await start("offline");
   await toChoice(offline);
   expect(text(offline)).toContain("当前没有在线的可信设备。你可以使用恢复码加入。");
@@ -619,8 +620,8 @@ test("the address typed on the sign-in page is still there after the code step, 
   await app.waitFor("id:enrollment-error");
   await app.clock!.runFor(46_000);
   await app.press("id:enrollment-resend");
-  await app.waitFor("text:/\\(4\\d 秒后\\)/");
-  expect(text(app)).toContain("已发送到 user@example.test。");
+  await app.waitFor("text:/\\(4\\ds\\)/");
+  expect(text(app)).toContain("user@example.test");
   await app.press("id:enrollment-change-email");
   await app.waitFor("id:enrollment-email");
   expect(app.value("id:enrollment-email")).toBe("user@example.test");

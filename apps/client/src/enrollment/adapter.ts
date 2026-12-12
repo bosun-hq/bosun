@@ -26,9 +26,19 @@ export interface VerifiedEnrollment {
   close(): void;
 }
 
+export type OAuthProvider = "github" | "google";
+
+export interface AuthProviders {
+  email: boolean;
+  github: boolean;
+  google: boolean;
+  passkey: boolean;
+}
+
 export interface ExistingAccount extends Pending {
   kind: "existing";
   resetByEmail?(signal: AbortSignal): Promise<VerifiedEnrollment>;
+  email?: string;
   sponsorOnline: boolean;
   sponsorReachable?: boolean;
   pairV1?: boolean;
@@ -36,6 +46,8 @@ export interface ExistingAccount extends Pending {
   requestApproval(signal: AbortSignal, options?: { singleStep?: boolean }): Promise<PendingApproval<VerifiedEnrollment>>;
   recover(code: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
   recoverWithPassphrase?(passphrase: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
+  /** Resets an unsynced legacy account via the authenticated email session and enables cloud sync. */
+  resetSync?(signal: AbortSignal): Promise<VerifiedEnrollment>;
 }
 
 export interface FirstAccount extends Pending {
@@ -72,6 +84,14 @@ export interface EnrollmentAdapter {
   // Closing this attempt releases its session references. A verified result owns its own source.
   signIn(signal: AbortSignal, credentials?: { email: string; otp: string }): Promise<FirstAccount | ExistingAccount | VerifiedEnrollment>;
   signInWithPasskey?(signal: AbortSignal): Promise<FirstAccount | ExistingAccount | VerifiedEnrollment>;
+  /** Discover which sign-in methods the configured account service supports. */
+  authProviders?(signal: AbortSignal): Promise<AuthProviders>;
+  /** Native OAuth browser sign-in (GitHub / Google) completed via bosun://auth/callback. */
+  signInWithOAuth?(
+    provider: OAuthProvider,
+    signal: AbortSignal,
+    options?: { onReopenReady?: (reopen: () => void) => void },
+  ): Promise<FirstAccount | ExistingAccount | VerifiedEnrollment>;
   sendSignInCode?(email: string, signal: AbortSignal): Promise<void>;
   /** Recover an existing account directly via its recovery code (32-char or B1) without requiring email/passkey/GitHub login. */
   recoverDirectly?(code: string, signal: AbortSignal): Promise<VerifiedEnrollment>;
@@ -181,7 +201,7 @@ const errorMessages = {
   store_unconfigured: "此版本的 Bosun 未配置系统钥匙串访问权限，无法读取或保存登录凭据。请覆盖安装更新后的 Bosun，保留现有应用数据。",
   linux_store_locked: "Linux 凭据存储已锁定。请解锁当前会话中 Secret Service 的默认集合，然后重试。",
   linux_store_unavailable: "无法访问此配置的 Linux 凭据存储。请恢复原来的 Secret Service 或加密文件密钥，再重试。",
-  local_unreadable: "这台 Mac 上保存的登录数据无法读取。清除后，可以用恢复码恢复，或在已登录的设备上批准。",
+  local_unreadable: "这台设备上保存的登录数据无法读取。清除后，重新登录即可自动同步。",
   local_recovery_required: "此设备的 Bosun 凭据无法读取。",
   local_recovery_pending: "此设备上的 Bosun 数据重置尚未完成。",
   local_recovery_failed: "无法重置此设备上的 Bosun 数据。请重试。",
@@ -193,7 +213,9 @@ const errorMessages = {
   declined: "加入请求已被拒绝。",
   mismatch: "验证码不一致，加入请求已结束。",
   mismatch_retry: "数字不匹配，请核对新设备屏幕后再选一次。",
-  no_sponsor: "当前没有在线的可信设备。你可以使用恢复码。",
+  no_sponsor: "当前没有在线的可信设备，可以通过邮箱验证重置云端同步。",
+  oauth_failed: "第三方账号授权未完成，请重试或改用邮箱登录。",
+  oauth_cancelled: "已取消第三方账号登录。",
   recovery_group: "这组字符不匹配，请检查你保存的恢复码。",
   different_account: "请登录开始创建此设备的账号，然后继续。",
   invalid_recovery: "无法使用此恢复码恢复当前账号。",

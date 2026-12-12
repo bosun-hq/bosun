@@ -1,4 +1,5 @@
 // OpenCode CLI (`opencode`): descriptor, install candidates, CLI-reported sign-in check and upfront model probe.
+import { opencodeUsageReadings } from "../adapters/opencode/usage.ts";
 import { join } from "node:path";
 import { checkOpencodeLogin } from "../adapters/opencode/login.ts";
 import { opencodeLaunchEnv } from "../adapters/opencode/server.ts";
@@ -33,6 +34,7 @@ export const OPENCODE = {
   login: checkOpencodeLogin,
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeOpencodeRow(ctx),
   catalog: "observed",
+  usageCommand: { args: ["stats", "--days", "0", "--json"], parse: opencodeUsageReadings },
   profile: "opencode_native_default",
   buildState: false,
   capabilities: CAPABILITIES,

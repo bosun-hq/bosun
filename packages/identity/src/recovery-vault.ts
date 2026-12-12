@@ -44,7 +44,7 @@ export interface RecoveryVaultSummary {
 }
 
 export function isRecoveryVaultSlot(value: unknown): value is string {
-  return typeof value === "string" && (value === "passphrase" || /^prf:[0-9a-f]{16,64}$/.test(value));
+  return typeof value === "string" && (value === "passphrase" || value === "managed" || /^prf:[0-9a-f]{16,64}$/.test(value));
 }
 
 export function validateRecoveryPassphrase(passphrase: string): { ok: true } | { ok: false; reason: "too_short" | "digits_only" | "weak" } {

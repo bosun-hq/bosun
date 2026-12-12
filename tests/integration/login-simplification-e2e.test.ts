@@ -155,7 +155,8 @@ describe("Scheme D login simplification end-to-end", () => {
       firstAccount.close();
       await Bun.sleep(60);
 
-      // 3. Third device (Linux, NO L1 sync!): signs in while all devices are offline/locked -> sponsorReachable=true -> push wake!
+      // 3. Third device (Linux, NO managed key & NO L1 sync!): signs in while all devices are offline/locked -> sponsorReachable=true -> push wake!
+      relay.store.db.query("DELETE FROM account_key_vaults WHERE account = ? AND slot = 'managed'").run(accountId);
       const linux = makeClient(wsUrl, auth.options.origin, undefined, { name: "ThinkPad Linux", platform: "linux" });
       await linux.adapter.sendSignInCode!(email, AbortSignal.timeout(5_000));
       const thirdSignIn = await linux.adapter.signIn(AbortSignal.timeout(5_000), { email, otp: auth.sent.get(email)! });

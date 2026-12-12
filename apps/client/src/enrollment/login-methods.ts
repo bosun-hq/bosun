@@ -123,6 +123,8 @@ export interface LoginMethodsPort {
   readonly stagedRecovery?: StagedRecoveryPort;
   /** False where this client cannot rotate the recovery code (no rotation behind the port): the page then does not offer it. Absent: it can. */
   readonly canRegenerateRecovery?: boolean;
+  /** True when the host shell uses cloud-managed sync and hides manual recovery-code management from the UI. */
+  readonly hideRecoveryUi?: boolean;
   listMethods(signal?: AbortSignal): Promise<readonly LoginMethod[]>;
   /** Resolves when the passkey is registered. Rejects with kind `cancelled` when the person dismissed the system window or `signal` aborted. */
   addPasskey(signal?: AbortSignal): Promise<void>;

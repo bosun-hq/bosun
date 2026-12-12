@@ -52,6 +52,7 @@ export const CLAUDE = {
   },
   probe: async ctx => (await import("../inventory/runtimes-probe.ts")).probeClaudeRow(ctx),
   catalog: "sdk_init",
+  sessionHistoryUsage: true,
   buildState: false,
   capabilities: {
     localRoute: true, switchEffort: true, liveSettings: true, taskTools: true, mcpTransport: "in_process", taskToolTimeout: true,

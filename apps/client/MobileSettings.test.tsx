@@ -217,7 +217,8 @@ test("the account page lists the devices; the current one cannot be removed and 
   expect(app.shows("id:device:phone >> text:这台设备")).toBe(true);
   expect(above(app, "机器", "demo-linux")).toBe(true);
   expect(above(app, "已移除", "MacBook Air")).toBe(true);
-  expect(app.shows("id:account-recovery >> text:已于 11 月 25 日确认保存")).toBe(true);
+  expect(app.shows("id:account-sync-status >> text:已开启")).toBe(true);
+  expect(app.shows("id:account-recovery")).toBe(false);
   await app.press("id:device:phone");
   await app.waitFor("id:device-action:rename");
   expect(app.shows("id:device-action:security")).toBe(true);

@@ -70,7 +70,7 @@ function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; loc
   const removals = removalTracker();
   const unsubscribe = details?.subscribe(() => version.update(value => value + 1));
   cleanup(() => unsubscribe?.());
-  const account = details && hostAccount(details, { os: platform.os, signOut: props.signOut, relay: props.relay, removals });
+  const account = details && hostAccount(details, { os: platform.os, signOut: props.signOut, relay: props.relay, removals, hideRecoveryUi: true });
   cleanup(() => account?.close());
   const settingsAccount = () => {
     version();

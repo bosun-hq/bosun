@@ -282,13 +282,21 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
       };
     },
     /** Seamless first-device enrollment without mandatory recovery-code confirmation exam. */
-    completeDirectly(binding: FirstDeviceBinding, signal: AbortSignal): Promise<Result> {
+    completeDirectly(
+      binding: FirstDeviceBinding,
+      signal: AbortSignal,
+      options?: {
+        allowReplace?: boolean;
+        onBound?: (account: string, recoveryCode: string, signal: AbortSignal) => Promise<void>;
+      },
+    ): Promise<Result> {
       return serialize(async () => {
         signal.throwIfAborted();
         if (binding.accountId !== null) throw failed();
         if (await read()) throw failed();
-        // Seamless auto-completion must NEVER overwrite an existing local identity.
-        if (await ports.hasIdentity()) throw new EnrollmentFailure("different_account");
+        // Seamless auto-completion only replaces an existing local identity when explicitly permitted.
+        const replacing = await ports.hasIdentity();
+        if (replacing && (!options?.allowReplace || !ports.settleOldIdentity)) throw new EnrollmentFailure("different_account");
         const first = prepareFirstDevice(now());
         first.keys.root.seed.fill(0);
         first.keys.rbox.secretKey.fill(0);
@@ -306,7 +314,17 @@ export function firstDevice<Result extends Pick<VerifiedEnrollment, "close">>(po
             device: exportDevice(first.device), commit: entry, grants, recoveryConfirmed: false,
           };
           await ports.journal.save(JSON.stringify(stage));
-          return await complete(stage, binding, signal);
+          const wrappedBinding: FirstDeviceBinding = options?.onBound
+            ? {
+                userId: binding.userId,
+                accountId: binding.accountId,
+                async bind(genesisJson, account, abort) {
+                  await binding.bind(genesisJson, account, abort);
+                  await options.onBound!(account, rawCode, abort);
+                },
+              }
+            : binding;
+          return await complete(stage, wrappedBinding, signal);
         } finally {
           erase(first.device);
         }

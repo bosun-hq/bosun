@@ -4,6 +4,9 @@
 // typed shapes, catalog, outcome mapping, resume and notices) stays in its own modules under `adapters/<id>/` and
 // `runtimes/<id>.ts`. The wire validators in `@bosun/protocol` and `@bosun/identity` keep their own closed lists.
 import type { ProfileId } from "@bosun/protocol";
+import type { RuntimeSummary } from "@bosun/identity";
+
+export type UsageReading = NonNullable<RuntimeSummary["nativeUsage"]>[number];
 import type { Env } from "../config.ts";
 import type { ClaudeLaunchPolicy } from "../adapters/claude/launch.ts";
 import type { Runner } from "../exec.ts";
@@ -101,6 +104,10 @@ export interface RuntimeDescriptor {
   /** Where the model catalog comes from. `observed`: what the runtime reported to Bosun, from its upfront inventory probe
    * (a prompt-free discovery before the first thread, cached per version) and from real sessions. */
   readonly catalog: "sdk_init" | "app_server_list" | "observed" | "none";
+  /** A documented noninteractive usage command, run at most once per inventory interval while signed in. */
+  readonly usageCommand?: { readonly args: readonly string[]; readonly minimumVersion?: string; parse(raw: unknown, at: number): UsageReading[] };
+  /** Its token usage comes from its own session history (the usage views), not from Bosun's per-turn usage records. */
+  readonly sessionHistoryUsage?: true;
   /** The privacy launch policy the discovery row publishes. */
   readonly privacy?: { readonly sessionLogUpload: false; readonly telemetry: false };
   /** The execution profile this runtime runs only under. */

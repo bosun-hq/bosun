@@ -8,7 +8,7 @@ import type { SignOutOptions } from "../../enrollment/account";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "../../enrollment/adapter";
 import { onboarding } from "../../enrollment/onboarding";
 import { Spinner } from "../kit";
-import { ChoosePage, ComparePage, RecoveryInputPage, WaitingPage } from "./account/Join";
+import { ChoosePage, ComparePage, LegacyResetOtpPage, LegacyResetPage, OAuthWaitingPage, RecoveryInputPage, WaitingPage } from "./account/Join";
 import { ConfirmRecoveryPage, RecoveryPage } from "./account/Recovery";
 import { type MobileRelay, SignInPage, type SignInMethods, VerificationPage } from "./account/SignIn";
 import { LogoTile } from "./account/parts";
@@ -19,6 +19,9 @@ function MobileAccountPages(props: { flow: ReturnType<typeof onboarding>; relay?
   const { flow } = props;
   const screen = flow.screen;
   const otp = () => { const s = screen(); return s.kind === "otp" ? s : null; };
+  const oauth = () => { const s = screen(); return s.kind === "oauth" ? s : null; };
+  const legacyReset = () => { const s = screen(); return s.kind === "legacy_reset" ? s : null; };
+  const legacyResetOtp = () => { const s = screen(); return s.kind === "legacy_reset_otp" ? s : null; };
   const save = () => { const s = screen(); return s.kind === "save" ? s : null; };
   const choose = () => { const s = screen(); return s.kind === "choose" ? s : null; };
   const compare = () => { const s = screen(); return s.kind === "compare" ? s : null; };
@@ -35,6 +38,9 @@ function MobileAccountPages(props: { flow: ReturnType<typeof onboarding>; relay?
         <SignInPage form={flow} email={kind() === "email"} relay={props.relay} methods={props.methods} />
       </If>
       <If when={otp()}>{(s) => <VerificationPage form={flow} email={s().email} resendAt={s().resendAt} />}</If>
+      <If when={oauth()}>{(s) => <OAuthWaitingPage form={flow} provider={s().provider} />}</If>
+      <If when={legacyReset()}>{(s) => <LegacyResetPage form={flow} {...(s().email ? { email: s().email } : {})} sponsorOnline={s().sponsorOnline} />}</If>
+      <If when={legacyResetOtp()}>{(s) => <LegacyResetOtpPage form={flow} email={s().email} resendAt={s().resendAt} />}</If>
       <If when={save()}>{(s) => <RecoveryPage form={flow} groups={s().groups} />}</If>
       <If when={kind() === "confirm"}><ConfirmRecoveryPage form={flow} /></If>
       <If when={choose()}>{(s) => <ChoosePage form={flow} sponsorOnline={s().sponsorOnline} />}</If>

@@ -42,6 +42,10 @@ The Bun fixtures cover signatures, grants, pairing, signed account admission and
 
 Deployment verification covers TLS, isolation of service backends, trusted ingress headers, access-log redaction, authentication modes and private object storage. Real-device verification covers native enrollment and recovery, local storage, iOS push and Live Activities. On an empty database the first verified web signup becomes an administrator. Bootstrap the administrator while access is restricted. [Account service operations](../apps/account/README.md).
 
+### OAuth sign-in and same-email linking
+
+A verified GitHub or Google email links to the existing user with that email. Control of either provider account therefore lets an attacker sign in, but not read synchronized history, join a device without approval, or reset the account: reset needs a fresh email code. The relay never holds a recovery code or other decrypting key. The native deep link carries a single-use code that is useless without the poll secret held by the client that started the flow.
+
 ### Email-authorized destructive reset
 
 Control of the verified mailbox lets an attacker discard access to the old synchronized history and enroll a fresh device. The new genesis has independent keys. Reset never transfers a previous private key, grant, recovery vault or encrypted history into the replacement namespace. Previously registered reachable devices receive a best-effort account_recovery alert. Offline devices may retain previously decrypted data locally. A server backup predating a reset must not be restored into service without reconciling the archived account and its replacement binding.

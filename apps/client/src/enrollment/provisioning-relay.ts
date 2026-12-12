@@ -107,8 +107,18 @@ export interface Announcement {
   expiresAt: number;
 }
 
+export type OAuthProvider = "github" | "google";
+
+export interface AuthProviders {
+  email: boolean;
+  github: boolean;
+  google: boolean;
+  passkey: boolean;
+}
+
 export interface RelayBinding extends FirstDeviceBinding {
   resetBind?: FirstDeviceBinding["bind"];
+  email?: string;
   sponsorOnline: boolean;
   sponsorReachable: boolean;
   pairV1: boolean;
@@ -176,19 +186,41 @@ export function provisioningRelay(
     });
   }
 
+  async function providers(signal: AbortSignal): Promise<AuthProviders> {
+    const fallback: AuthProviders = { email: true, github: false, google: false, passkey: false };
+    const response = await request(origin + "/v0/auth/providers", {
+      method: "GET",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    });
+    if (response.status === 404) return fallback;
+    if (!response.ok) throw await httpFailure(response);
+    const body = await readJson<Partial<AuthProviders> | null>(response);
+    if (!body || typeof body !== "object") return fallback;
+    return {
+      email: body.email !== false,
+      github: body.github === true,
+      google: body.google === true,
+      passkey: body.passkey === true,
+    };
+  }
+
+  function oauthStartUrl(provider: OAuthProvider, state: string): string {
+    return `${origin}/v0/auth/oauth/start?provider=${encodeURIComponent(provider)}&state=${encodeURIComponent(state)}`;
+  }
+
   async function sendCode(email: string, signal: AbortSignal) {
     const response = await post("/api/auth/email-otp/send-verification-otp", JSON.stringify({ email, type: "sign-in" }), signal);
     if (!response.ok) throw await httpFailure(response);
   }
 
   async function bindingFromSession(
-    userId: string, initialCookie: string, signedInAt: number, signal: AbortSignal, emailOtp = false,
+    userId: string, initialCookie: string, signedInAt: number, signal: AbortSignal, emailOtp = false, initialEmail?: string,
   ): Promise<RelayBinding> {
     let cookie: string | undefined = initialCookie;
     const lookup = await request(origin + "/v0/accounts", { headers: { Cookie: cookie }, signal });
     if (!lookup.ok) throw await httpFailure(lookup);
     const existing = await readJson<{
-      accountId?: unknown; userId?: unknown; sponsorOnline?: unknown; sponsorReachable?: unknown;
+      accountId?: unknown; userId?: unknown; email?: unknown; sponsorOnline?: unknown; sponsorReachable?: unknown;
       emailResetV1?: unknown; pairV1?: unknown; vaults?: unknown; recoveryRotationV1?: unknown; recoveryRotationAbortV1?: unknown;
     } | null>(lookup);
     let accountId: string | null = null;
@@ -196,6 +228,7 @@ export function provisioningRelay(
       if (!isAccountId(existing.accountId) || existing.userId !== userId) throw unexpected(lookup);
       accountId = existing.accountId;
     }
+    const email = typeof existing?.email === "string" && existing.email ? existing.email : initialEmail;
     const vaults: RecoveryVaultSummary[] = Array.isArray(existing?.vaults)
       ? (existing.vaults as unknown[]).filter((item): item is RecoveryVaultSummary =>
           typeof item === "object" && item !== null &&
@@ -216,6 +249,7 @@ export function provisioningRelay(
           if ((await readJson<{ accountId?: unknown }>(response)).accountId !== replacement) throw unexpected(response);
         },
       }),
+      ...(email ? { email } : {}),
       accountId,
       sponsorOnline,
       sponsorReachable,
@@ -294,11 +328,44 @@ export function provisioningRelay(
     const signedInAt = Date.now();
     const response = await post("/api/auth/sign-in/email-otp", JSON.stringify({ email, otp }), signal);
     if (!response.ok) throw await httpFailure(response);
-    const session = await readJson<{ user?: { id?: unknown } } | null>(response);
+    const session = await readJson<{ user?: { id?: unknown; email?: unknown } } | null>(response);
     const userId = session?.user?.id;
+    const userEmail = typeof session?.user?.email === "string" ? session.user.email : email;
     const cookie = readNativeAccountCookie(response, "better-auth.session_token");
     if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
-    return bindingFromSession(userId, cookie, signedInAt, signal, true);
+    return bindingFromSession(userId, cookie, signedInAt, signal, true, userEmail);
+  }
+
+  /** Redeems the deep link's code; the poll secret proves this client started the flow (a deep link alone is not enough). */
+  async function exchangeOAuth(code: string, state: string, pollSecret: string, signal: AbortSignal): Promise<RelayBinding> {
+    const signedInAt = Date.now();
+    const response = await post("/v0/auth/oauth/exchange", JSON.stringify({ code, state, pollSecret }), signal);
+    if (!response.ok) throw await httpFailure(response);
+    const session = await readJson<{ user?: { id?: unknown; email?: unknown } } | null>(response);
+    const userId = session?.user?.id;
+    const userEmail = typeof session?.user?.email === "string" ? session.user.email : undefined;
+    const cookie = readNativeAccountCookie(response, "better-auth.session_token");
+    if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
+    return bindingFromSession(userId, cookie, signedInAt, signal, false, userEmail);
+  }
+
+  async function pollOAuth(pollSecret: string, signal: AbortSignal): Promise<{ status: "pending" } | { status: "ok"; binding: RelayBinding }> {
+    const signedInAt = Date.now();
+    const response = await post("/v0/auth/oauth/poll", JSON.stringify({ pollSecret }), signal);
+    if (response.status === 202) return { status: "pending" };
+    if (response.status === 410) throw new EnrollmentFailure("expired");
+    if (!response.ok) {
+      const body = await boundedJson(response, maxErrorBody).catch(() => null) as { error?: unknown } | null;
+      if (body?.error === "account_disabled") throw new EnrollmentFailure("account_disabled");
+      if (body?.error === "oauth_failed") throw new EnrollmentFailure("oauth_failed");
+      throw await httpFailure(response);
+    }
+    const session = await readJson<{ user?: { id?: unknown; email?: unknown } } | null>(response);
+    const userId = session?.user?.id;
+    const userEmail = typeof session?.user?.email === "string" ? session.user.email : undefined;
+    const cookie = readNativeAccountCookie(response, "better-auth.session_token");
+    if (!cookie || typeof userId !== "string" || !userId) throw unexpected(response);
+    return { status: "ok", binding: await bindingFromSession(userId, cookie, signedInAt, signal, false, userEmail) };
   }
 
   async function signInWithPasskey(passkeys: PasskeyPlatform, signal: AbortSignal): Promise<RelayBinding> {
@@ -641,7 +708,7 @@ export function provisioningRelay(
   }
 
   return {
-    socketUrl, sendCode, signIn, signInWithPasskey, connect, health, abortRecoveryRotation,
+    socketUrl, providers, oauthStartUrl, exchangeOAuth, pollOAuth, sendCode, signIn, signInWithPasskey, connect, health, abortRecoveryRotation,
     listVaultsWithDevice, putVaultWithDevice, deleteVaultWithDevice,
     loginMethods: (account: string) => loginMethodsClient(socketUrl, account, rawRequest),
   };

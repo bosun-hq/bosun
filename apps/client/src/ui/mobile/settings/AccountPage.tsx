@@ -404,35 +404,9 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
               <If when={account().name && account().email}><Text class="text-[13px] leading-[18px] text-description">{account().email}</Text></If>
             </View>
           </GroupRow>
-          <If when={account().recoverySaved}>{(saved) => <>
-            <Rule />
-            <ValueRow label="恢复码" value={`已于 ${saved()}确认保存`} testID="account-recovery" />
-          </>}</If>
+          <Rule />
+          <ValueRow label="云端加密同步" value="已开启" testID="account-sync-status" />
         </Block>
-        <If when={account().recoveryBackup}>{(backup) => {
-          const state = () => backup().state();
-          return (
-            <Block label="备份与恢复" testID="account-backup-block">
-              <ValueRow label="当前状态" value={mobileBackupStatus(state())} testID="account-backup-status" />
-              <Rule />
-              <ValueRow label={state().hasPassphraseVault ? "更换恢复口令" : "设置恢复口令"} testID="account-backup-passphrase"
-                onPress={() => sheet.set({ kind: "passphrase" })} />
-              <If when={state().hasPassphraseVault}>
-                <Rule />
-                <ValueRow label="删除恢复口令" tone="danger" testID="account-backup-clear-passphrase"
-                  onPress={() => { backupError.set(null); sheet.set({ kind: "clear-passphrase" }); }} />
-              </If>
-              <Rule />
-              <If when={state().localOnly} else={
-                <ValueRow label="仅本地保管恢复密钥" testID="account-backup-local-only"
-                  onPress={() => { backupError.set(null); sheet.set({ kind: "local-only" }); }} />
-              }>
-                <ValueRow label="关闭仅本地保管" testID="account-backup-local-only-off"
-                  onPress={() => void backup().setLocalOnlyMode(false)} />
-              </If>
-            </Block>
-          );
-        }}</If>
         <Each of={deviceGroups(account().devices)} key={(group) => group.id}>{(group) => (
           <Block label={group().title} testID={`device-group:${group().id}`}>
             <Each of={group().items} key={(device) => device.id}>{(device, index) => <>
@@ -483,7 +457,7 @@ export function AccountPage(props: { account: SettingsAccount; onBack: () => voi
         </If>
         <If when={pick("signout")}>
           <ConfirmSheet open testID="signout-sheet" title="退出登录？" confirmLabel={canForceOffline() ? "仍要退出" : "退出登录"} busy={signingOut()}
-            lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "之后需要重新登录，并由可信设备批准或使用恢复码"]}
+            lines={["这台设备上的登录信息和密钥会被清除", "草稿原文保留在本机，重新登录同一账号后可查看", "下次只需使用邮箱、GitHub 或 Google 登录即可自动同步工作区"]}
             error={signOutError()} onClose={close} onConfirm={() => void signOut(canForceOffline())} />
         </If>
         <If when={deviceStep() !== undefined}>
