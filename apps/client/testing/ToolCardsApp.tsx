@@ -50,6 +50,11 @@ const testDiff = "--- /dev/null\n+++ b/tests/test_sign.py\n@@ -0,0 +1,3 @@\n+def
 const longOutput = Array.from({ length: 400 }, (_, i) => `line ${String(i + 1).padStart(3, "0")}: tests/test_sign.py::test_case_${i} PASSED`).join("\n");
 
 const scenarios: Record<string, RecordBody[]> = {
+  grouped: [
+    ask("检查文件"), read("a", "/work/a.ts"), read("b", "/work/b.ts"), read("c", "/work/c.ts"),
+    run("check", "bun test", { exitCode: 0, output: "3 passed" }), read("d", "/work/d.ts"), read("e", "/work/e.ts"),
+    grep("g1", "one"), grep("g2", "two"), grep("g3", "three"), say("done", "完成"),
+  ],
   // Two or more calls: one line with the sentence; everything settled well, so a quiet check.
   settled: [
     ask("看下签名校验"), read("c1", "/work/pay/src/sign.py", "completed", 400), read("c2", "/work/pay/src/callback.py"), grep("c3", "SignatureMismatch"),

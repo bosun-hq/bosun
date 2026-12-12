@@ -18,7 +18,7 @@
 // A card that has just appeared (opened by 显示, the next after a decision) and a request that was just re-written hold their
 // decision controls for 500 ms (reviewedFrame.ts) and again whenever the card moves under the pointer (../decisionGuard.ts); a decline, with words or not, signs the same reviewed request
 // and bind as an approval. Dwells run on a monotonic clock (clock.ts), not the wall clock.
-import { cleanup, effect, keymap, signal, Text, token, View, type ViewRef } from "nsh";
+import { cleanup, effect, keymap, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Input, Menu, MenuItem } from "nsh/base";
 import { STOP_TURN_LABEL, confirmText, SCOPE_LABEL } from "../../data/approval-confirm";
@@ -40,6 +40,7 @@ import {
   allowItemText, allowTriggerLabel, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, hiddenCue, PREVIEW_CHARS, profileApprovalView, summaryOf, wholeSummary,
 } from "./approvalView";
 import { approvalQueue, noteArrival, showApproval } from "./approvalQueue";
+import { DecisionFold } from "./CardMotion";
 import { ApprovalCommand } from "./ApprovalCommand";
 import { createCommandLock } from "./commandLock";
 import { ApprovalReceipt } from "./ApprovalReceipt";
@@ -204,6 +205,7 @@ export function CompactApproval(props: {
   let compactCmdBoxRef: ViewRef | undefined;
   if (state() === "pending" && !historical()) noteArrival(s, id(), askedSummary(props.item()));
   return (
+    <DecisionFold pending={state() === "pending" && !historical()}>
     <If when={state() === "pending" && !historical()} else={
       <If when={historical()} else={
         <ApprovalReceipt item={props.item} store={s} compact ids={{ root: "subagent-approval", result: "subagent-approval-result" }} />
@@ -325,6 +327,7 @@ export function CompactApproval(props: {
         />
       </View>
     </If>
+    </DecisionFold>
   );
 }
 
@@ -353,11 +356,13 @@ export function ApprovalCard(props: { item: () => ApprovalItem; store: Store; co
   // The first time this client shows the request a screen reader hears it. Nothing takes the keyboard focus.
   if (pending() && !historical()) noteArrival(s, id(), askedSummary(props.item()));
   return (
+    <DecisionFold pending={pending()}>
     <If when={pending()} else={<ApprovalReceipt item={props.item} store={s} />}>
       <If when={!historical() && queue.queued(id())} else={<OpenApproval item={props.item} store={s} others={queue.others(id())} covered={props.covered} />}>
         <QueueRow item={props.item} store={s} />
       </If>
     </If>
+    </DecisionFold>
   );
 }
 
@@ -635,7 +640,7 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
   const focusKind = () => s.card<string>(id(), "focusKind", "");
   const focused = () => DECISION_KINDS.has(focusKind());
   const inCard = () => focusKind() !== "";
-  const hint = (key: string) => focused() ? key : undefined;
+  const hint = (key: string) => focused() && windowSize().width >= 400 ? key : undefined;
   // The card itself has the focus (Tab then goes to 批准一次). Focus is the person's own (a click, a Tab, or the key that goes
   // to the next waiting item); never ours otherwise.
   const onCard = signal(false);

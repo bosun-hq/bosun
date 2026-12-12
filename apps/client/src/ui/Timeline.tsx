@@ -22,6 +22,7 @@ import { QuestionCard } from "./cards/QuestionCard";
 import { SecretCard } from "./cards/SecretCard";
 import { GeneratedImage } from "./cards/GeneratedImage";
 import { ToolCalls } from "./cards/ToolCalls";
+import { disclosure, DisclosureArrow, stepArrival } from "./cards/CardMotion";
 import { ToolRun } from "./cards/ToolRun";
 import { Glyph } from "./glyphs";
 import { Button, Chip, Icon, ink } from "./kit";
@@ -711,6 +712,7 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
   const run = runOpening(props.store, () => props.item().id, () => props.item().calls ?? []);
   const isRun = () => !!props.item().calls;
   const open = () => isRun() ? run.open() : props.store.expanded().has(props.item().id);
+  const details = disclosure(open);
   const toggle = () => {
     if (isRun()) void run.toggle();
     else void holdFor(props.store, props.item().id, () => props.store.toggleWorkLog(props.item().id));
@@ -737,7 +739,7 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
   };
   const fixed = () => { const row = line(); return !!row && !opens(row); };
   return (
-    <View class="gap-1.5">
+    <View ref={details.ref} class="min-w-0 gap-1.5 overflow-hidden">
       <If when={fixed()} else={
         <View
           role="button"
@@ -749,14 +751,14 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
           <If when={props.phone} else={
             // One 24pt line: the chevron and the label, as the run line's (cards/ToolRun).
             <View class="min-h-6 flex-row items-center gap-1.5">
-              <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} color={ink.description} />
-              <Text class="text-sm text-description">{title()}</Text>
+              <DisclosureArrow open={open()} size={12} />
+              <Text class="text-sm tabular-nums text-description">{title()}</Text>
             </View>
           }>
             {/* Mobile-Thread: "工作记录 · 3 步 ›", the names of the steps stay in the opened row. */}
-            <View class="min-h-8 flex-row items-center gap-1" hitSlop={{ top: 6, bottom: 6 }}>
+            <View class="min-h-11 flex-row items-center gap-1">
               <Text class="text-[15px] text-subtitle">{title().replace(/（.*）$/, "")}</Text>
-              <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} color={ink.subtitle} />
+              <DisclosureArrow open={open()} size={12} />
             </View>
           </If>
         </View>
@@ -773,25 +775,28 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
       </If>
       <If when={open() ? props.item().calls : undefined}>
         {(calls) => (
-          <ToolCalls item={() => ({ kind: "tools", id: props.item().id, calls: calls() })} store={props.store} auto={run.byItself} onClose={run.close} />
+          <View class="border-l border-hairline pl-2" style={{ opacity: details.opacity }}>
+            <ToolCalls item={() => ({ kind: "tools", id: props.item().id, calls: calls() })} store={props.store} auto={run.byItself} onClose={run.close} />
+          </View>
         )}
       </If>
       <If when={open() && !fixed() ? thoughtText() : undefined}>
         {(text) => (
-          <View testID={`reasoning:${props.item().id}`} selectable class="border-l-2 border-hairline pl-3">
+          <View testID={`reasoning:${props.item().id}`} selectable class="border-l border-hairline pl-3" style={{ opacity: details.opacity }}>
             <Text class="text-[13px] leading-5 text-description">{text()}</Text>
           </View>
         )}
       </If>
       <If when={open() && props.item().steps.length > 0}>
-        <View class="gap-1 border-l-2 border-hairline pl-3">
+        <View class="gap-1 border-l border-hairline pl-3" style={{ opacity: details.opacity }}>
           <Each of={props.item().steps} key={(s) => s.id}>
-            {(step) => (
-              <View class="flex-row gap-2">
+            {(step) => {
+              const arrival = stepArrival();
+              return <View style={arrival} class="flex-row gap-2">
                 <Text class="text-[13px] text-body">{step().title}</Text>
                 <If when={step().detail}>{(d) => <Text class="font-mono text-xs text-description">{d()}</Text>}</If>
-              </View>
-            )}
+              </View>;
+            }}
           </Each>
         </View>
       </If>

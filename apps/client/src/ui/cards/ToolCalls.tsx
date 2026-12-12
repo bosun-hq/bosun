@@ -23,6 +23,8 @@ import { measured } from "../measure";
 import { pathInProject } from "../links";
 import { Button, Icon, type IconName, ink } from "../kit";
 import { TimelineAttachmentThumbnails } from "../media/ResourceImages";
+import { disclosure, DisclosureArrow, foldLayout, stepArrival } from "./CardMotion";
+import { CopyToolText, readGroups, ToolCallGroup } from "./ToolCallGroup";
 import { runLife } from "./runLive";
 
 /** Output longer than this shows its head until 显示全部输出 is pressed. */
@@ -48,7 +50,7 @@ export function StateMark(props: { id: string; state: () => CallState }) {
         <Icon name="x" size={14} color={ink.danger} />
       </If>
       <If when={props.state() === "running"}>
-        <View class="animate-spin">
+        <View class="animate-spin motion-reduce:animate-none">
           <Icon name="spinner" size={14} color={ink.infoFg} />
         </View>
       </If>
@@ -72,6 +74,10 @@ function Output(props: { store: Store; item: string; call: ToolCall; text: strin
   const clipped = () => props.text.length > OUTPUT_HEAD;
   return (
     <>
+      <View class="flex-row items-center justify-between">
+        <Text class="text-xs text-description">输出</Text>
+        <CopyToolText id={`copy-output:${props.item}:${props.call.id}`} label="复制输出" text={props.text} />
+      </View>
       <Scroll {...asGroup} testID={`call-output-box:${props.item}:${props.call.id}`} focusable accessibilityLabel={`${props.call.code ?? props.call.summary} 的输出`}
         class="rounded-lg bg-fill-weak" style={{ maxHeight: OUTPUT_BOX_HEIGHT }}>
         <View selectable class="px-2.5 py-2">
@@ -266,16 +272,38 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
     patch(holdTail(here, revealPins(untracked(windowState))));
   };
   const marked = (id: string) => s.highlight() === id || s.match()?.itemId === id;
+  const groups = computed(() => readGroups(shownRows(), id => lineBefore().has(id),
+    !!props.onClose && shownRows().length === rows().length));
+  const groupKey = (first: string) => `read-group:${first}`;
+  const groupOpen = (id: string) => {
+    const group = groups().get(id);
+    return !group || group.calls.some(call => marked(call.id)) ||
+      s.card<boolean>(runId(), groupKey(group.id), group.calls.some(open));
+  };
+  let listPanel: ViewRef | undefined;
+  const toggleGroup = (id: string) => {
+    foldLayout(listPanel);
+    s.setCard(runId(), { [groupKey(id)]: !groupOpen(id) });
+  };
+  const visible = computed(() => shownRows().filter(c => groups().get(c.id)?.id === c.id || groupOpen(c.id)));
   const list = () => (
-    <Each of={shownRows()} key={(c) => c.id}>
+    <Each of={visible()} key={(c) => c.id}>
       {(c) => {
         const measure = measured(`call-row:${props.item().id}:${c().id}`);
         const here = place(c().id);
+        const group = () => groups().get(c().id);
+        const details = disclosure(() => open(c()));
+        const arrival = stepArrival();
         return (
         <>
           <If when={lineBefore().get(c().id)}>
             {(gap) => <GapLine line={gap()} id={runId()} onPress={() => more(gap().key)} />}
           </If>
+          <If when={group()?.id === c().id ? group() : undefined}>
+            {head => <ToolCallGroup run={runId()} group={head()} open={groupOpen(c().id)} onPress={() => toggleGroup(c().id)} />}
+          </If>
+          <If when={groupOpen(c().id)}>
+          <View ref={details.ref} style={arrival} class="min-w-0 overflow-hidden">
           <View class="min-h-[30px] flex-row items-center gap-1">
             <View
               role={canOpen(c()) ? "button" : undefined}
@@ -317,7 +345,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
               <If when={state(c()) === "interrupted"}><Text class="text-xs text-description">已中断</Text></If>
               <If when={state(c()) === "unknown"}><Text class="text-xs text-description">未完成</Text></If>
               <Text class="text-xs tabular-nums text-description">{c().duration}</Text>
-              <If when={canOpen(c())}><Icon name={open(c()) ? "chevronDown" : "chevronRight"} size={14} color={ink.description} /></If>
+              <If when={canOpen(c())}><DisclosureArrow open={open(c())} /></If>
             </View>
             <If when={c().path && s.canBrowseFiles() ? pathInProject(c().path!, s.summary()?.location.path ?? "") : undefined}>
               {(rel) => (
@@ -345,10 +373,16 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
           </If>
           <If when={open(c()) ? (c().thought ? body(c()) : (body(c()) ?? (state(c()) === "running" ? "运行中…" : state(c()) === "unknown" ? "没有记录到结果" : "没有输出"))) : undefined}>
             {(out) => (
-              <View testID={`call-output:${props.item().id}:${c().id}`} class="mb-1.5 ml-[34px] mr-2.5 gap-1.5">
-                {/* The command itself, one line, under the runtime's description of it (only while the row is open). */}
-                <If when={c().description && c().code}>
-                  {(command) => <View selectable><Text testID={`call-command:${props.item().id}:${c().id}`} class="truncate font-mono text-xs text-description">{command()}</Text></View>}
+              <View style={{ opacity: details.opacity }} testID={`call-output:${props.item().id}:${c().id}`} class="mb-1.5 ml-[34px] mr-2.5 gap-1.5">
+                <If when={c().kind === "shell" || c().description ? c().code : undefined}>
+                  {command => (
+                    <View class="min-w-0 flex-row items-center gap-2">
+                      <View selectable class="min-w-0 flex-1">
+                        <Text testID={`call-command:${props.item().id}:${c().id}`} class="truncate font-mono text-xs text-description">{command()}</Text>
+                      </View>
+                      <CopyToolText id={`copy-command:${props.item().id}:${c().id}`} label="复制命令" text={command()} />
+                    </View>
+                  )}
                 </If>
                 <If when={c().args}>{(args) => <Args id={`call-args:${props.item().id}:${c().id}`} rows={args()} />}</If>
                 <If when={c().thought} else={
@@ -369,6 +403,8 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
               </View>
             )}
           </If>
+          </View>
+          </If>
         </>
         );
       }}
@@ -376,7 +412,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
   );
 
   return (
-    <View testID={`tools:${props.item().id}`} class="rounded-2xl border border-hairline bg-surface p-2 shadow-xs">
+    <View ref={node => { listPanel = node ?? undefined; }} testID={`tools:${props.item().id}`} class="min-w-0 overflow-hidden">
       {/* A run that opened by itself on a failure shows only its failures; this shows the rest (the usual window). */}
       <If when={view().mode === "failures"}>
         <View

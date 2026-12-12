@@ -4,6 +4,7 @@
 // input method's marked text; only the controls around it change places. Above the bar, only what is true right now: the usage strip,
 // queued messages, the attachments, and why a send is held. Sending and the queue are the store's (`submit`, `submitAlternate`,
 // `queued`), the model and the mode are the thread's own (`threadPicker.ts`, `modeSheetModel.ts`), the draft is the store's per-thread draft.
+import { registerQuestionFocus } from "../cards/questionFocus";
 import { CarryOnChip } from "../PausedActions";
 import { computed, effect, type InputRef, keyboardFrame, keymap, Picker, safeArea, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
@@ -115,6 +116,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   const { store: s, nav } = props.env;
   const draft = s.draft;
   let input: InputRef | undefined;
+  registerQuestionFocus(s, () => input?.focus());
   let barRef: ViewRef | undefined;
   const barWidth = signal(0);
   const settings = () => s.preferences.state().value;

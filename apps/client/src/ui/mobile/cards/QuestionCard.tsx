@@ -3,6 +3,8 @@
 // footer is 上一题 / 跳过 / 确定 as 44pt pills. Picking and sending go through the desktop card's own functions.
 import { Text, token, View } from "nsh";
 import type { Question, QuestionAnswer, QuestionItem } from "../../../data/types";
+import { questionPage } from "../../cards/CardMotion";
+import { questionInDock } from "../../cards/questionFocus";
 import type { Store } from "../../../store";
 import {
   ANSWER_REFUSED, answered, declinableNotes, declineQuestion, others, pickOption, picks, questionCaption, questionPreview,
@@ -30,7 +32,7 @@ function Option(props: { testID: string; checked: boolean; multi: boolean; label
           <Text class="text-[15px] font-medium leading-5 text-title">{props.label}</Text>
           <If when={props.recommended}>
             <View class="h-5 flex-row items-center rounded-full bg-success-bg px-2">
-              <Text class="text-[11px] font-semibold text-success-fg">推荐</Text>
+              <Text class="text-[11px] font-medium text-success-fg">推荐</Text>
             </View>
           </If>
         </View>
@@ -50,6 +52,7 @@ export function MobileWaitingQuestion(props: {
   const n = () => props.item().questions.length;
   const i = () => Math.min(tab(s, id()), n() - 1);
   const q = () => props.item().questions[i()]!;
+  const page = questionPage(i);
   const selected = (label: string) => (picks(s, id())[q().id] ?? []).includes(label);
   const preview = () => questionPreview(s, id(), q());
   const other = () => others(s, id())[q().id] ?? "";
@@ -81,42 +84,44 @@ export function MobileWaitingQuestion(props: {
           </Each>
         </View>
       </If>
-      <View class="gap-0.5">
-        <If when={props.item().declinable}>
-          <Text testID={`qorigin:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).origin}</Text>
-        </If>
-        <If when={questionCaption(q())}>
-          {(caption) => <Text class="text-[13px] font-semibold text-description">{caption()}</Text>}
-        </If>
-        <Text class="text-[15px] font-semibold leading-[21px] text-title">{q().prompt}</Text>
-      </View>
-      <View class="gap-2">
-        <Each of={q().options} key="index">
-          {(o, k) => (
-            <Option testID={`option:${id()}:${k() + 1}`} checked={selected(o().label)} multi={q().multiSelect} label={o().label}
-              recommended={o().recommended} description={preview() === null ? o().description : undefined}
-              onPress={() => pickOption(s, props.item(), k() + 1)} />
-          )}
-        </Each>
-        <If when={q().allowOther}>
-          <CardField testID={`other:${id()}`} label="其他回答" placeholder="其他，自己写…" value={other()} onSubmit={submit}
-            onChange={(value) => {
-              const patch: Record<string, unknown> = { others: { ...others(s, id()), [q().id]: value } };
-              if (!q().multiSelect && value.trim()) patch.picks = { ...picks(s, id()), [q().id]: [] };
-              s.setCard(id(), patch);
-            }} />
+      <View ref={page.ref} style={page.style} class="gap-2">
+        <View class="gap-0.5">
           <If when={props.item().declinable}>
-            <Text testID={`qwarning:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).other}</Text>
+            <Text testID={`qorigin:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).origin}</Text>
           </If>
+          <If when={questionCaption(q())}>
+            {(caption) => <Text class="text-[13px] font-medium text-description">{caption()}</Text>}
+          </If>
+          <Text class="text-[15px] font-medium leading-[21px] text-title">{q().prompt}</Text>
+        </View>
+        <View class="gap-2">
+          <Each of={q().options} key="index">
+            {(o, k) => (
+              <Option testID={`option:${id()}:${k() + 1}`} checked={selected(o().label)} multi={q().multiSelect} label={o().label}
+                recommended={o().recommended} description={preview() === null ? o().description : undefined}
+                onPress={() => pickOption(s, props.item(), k() + 1)} />
+            )}
+          </Each>
+          <If when={q().allowOther}>
+            <CardField testID={`other:${id()}`} label="其他回答" placeholder="其他，自己写…" value={other()} onSubmit={submit}
+              onChange={(value) => {
+                const patch: Record<string, unknown> = { others: { ...others(s, id()), [q().id]: value } };
+                if (!q().multiSelect && value.trim()) patch.picks = { ...picks(s, id()), [q().id]: [] };
+                s.setCard(id(), patch);
+              }} />
+            <If when={props.item().declinable}>
+              <Text testID={`qwarning:${id()}`} class="text-[13px] leading-[18px] text-description">{declinableNotes(s, props.item()).other}</Text>
+            </If>
+          </If>
+        </View>
+        <If when={preview()}>
+          {(text) => (
+            <View testID={`preview:${id()}`} class="rounded-[10px] bg-fill-weak px-3 py-2.5">
+              <Text class="select-text font-mono text-[13px] leading-[18px] text-body">{text()}</Text>
+            </View>
+          )}
         </If>
       </View>
-      <If when={preview()}>
-        {(text) => (
-          <View testID={`preview:${id()}`} class="rounded-[10px] bg-fill-weak px-3 py-2.5">
-            <Text class="select-text font-mono text-[13px] leading-[18px] text-body">{text()}</Text>
-          </View>
-        )}
-      </If>
       <If when={s.card<boolean>(id(), "refused", false)}>
         <Text testID={`qrefused:${id()}`} role="alert" class="text-[13px] leading-[18px] text-danger">{ANSWER_REFUSED}</Text>
       </If>
@@ -158,7 +163,7 @@ function Answered(props: { item: () => QuestionItem }) {
               {(answer) => (
                 <View class="flex-row items-start gap-1.5">
                   <View class="pt-0.5"><Icon name="check" size={14} color={token("success-fg")} /></View>
-                  <Text class="min-w-0 flex-1 text-[15px] font-semibold leading-5 text-title">{answer()}</Text>
+                  <Text class="min-w-0 flex-1 text-[15px] font-medium leading-5 text-title">{answer()}</Text>
                 </View>
               )}
             </If>
@@ -170,7 +175,18 @@ function Answered(props: { item: () => QuestionItem }) {
   );
 }
 
-export function MobileQuestionCard(props: { item: () => QuestionItem; store: Store }) {
+export function MobileQuestionCard(props: { item: () => QuestionItem; store: Store; docked?: boolean }) {
+  const current = questionInDock(props.store);
+  return (
+    <If when={props.docked || current() !== props.item().id} else={
+      <Text class="truncate text-[13px] text-description">{`提问 · ${props.item().questions[0]?.prompt ?? ""}`}</Text>
+    }>
+      <QuestionBody item={props.item} store={props.store} />
+    </If>
+  );
+}
+
+function QuestionBody(props: { item: () => QuestionItem; store: Store }) {
   const state = () => props.item().state;
   const status = () => questionStatus(props.store, props.item());
   const where = () => questionWhere(props.store, props.item());

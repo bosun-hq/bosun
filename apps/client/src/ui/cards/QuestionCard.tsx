@@ -5,6 +5,8 @@
 import { cleanup, effect, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import type { Question, QuestionAnswer, QuestionItem } from "../../data/types";
+import { questionPage } from "./CardMotion";
+import { questionInDock } from "./questionFocus";
 import type { Store } from "../../store";
 import { decisionGuard } from "../decisionGuard";
 import { Badge, Button, Icon, ink, TaskCard, type Tone } from "../kit";
@@ -118,6 +120,7 @@ export function WaitingQuestion(props: {
   const n = () => props.item().questions.length;
   const i = () => Math.min(tab(s, id()), n() - 1);
   const q = () => props.item().questions[i()]!;
+  const page = questionPage(i);
   const selected = (label: string) => (picks(s, id())[q().id] ?? []).includes(label);
   const preview = () => questionPreview(s, id(), q());
   const other = () => others(s, id())[q().id] ?? "";
@@ -138,8 +141,18 @@ export function WaitingQuestion(props: {
   cleanup(() => { if (registered && guards.get(registered) === holds) guards.delete(registered); });
   const submit = () => { if (!props.disabled && !holds()) submitQuestion(s, props.item(), props.onAnswer); };
 
+  const move = (key: string) => {
+    if (props.disabled || (key !== "ArrowUp" && key !== "ArrowDown")) return;
+    const choices = q().options;
+    if (!choices.length) return;
+    const index = choices.findIndex(option => selected(option.label));
+    const next = key === "ArrowDown" ? (index + 1) % choices.length : (index < 1 ? choices.length - 1 : index - 1);
+    pickOption(s, props.item(), next + 1);
+  };
   const options = () => (
     <View class="gap-1.5">
+      <View class="gap-1.5" focusable={q().options.length > 0} testID={`choices:${id()}`}
+        captureKeys={["up", "down"]} onKeyDown={event => move(event.key)}>
       <Each of={q().options} key="index">
         {(o, k) => (
           <OptionRow
@@ -154,6 +167,7 @@ export function WaitingQuestion(props: {
           />
         )}
       </Each>
+      </View>
       <If when={q().allowOther}>
         <View class="flex-row items-center gap-2.5 rounded-xl border-2 border-transparent bg-fill-weak px-3 py-2">
           <Indicator checked={!!other().trim()} multi={q().multiSelect} />
@@ -202,27 +216,29 @@ export function WaitingQuestion(props: {
           </Each>
         </View>
       </If>
-      <View class="gap-0.5">
-        <If when={props.item().declinable}>
-          <Text testID={`qorigin:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).origin}</Text>
-        </If>
-        <If when={questionCaption(q())}>
-          {(caption) => <Text class="text-xs font-semibold text-description">{caption()}</Text>}
-        </If>
-        <Text class="text-sm font-semibold text-title">{q().prompt}</Text>
-      </View>
-      <If when={preview() !== null} else={options()}>
-        <View class="flex-row items-start gap-3">
-          <View class="flex-1">{options()}</View>
-          <View testID={`preview:${id()}`} class="flex-[1.2] rounded-[10px] bg-fill-weak px-3 py-2.5">
-            <Text class="select-text font-mono text-xs leading-[19px] text-body">{preview() ?? ""}</Text>
-          </View>
+      <View ref={page.ref} style={page.style} class="gap-2">
+        <View class="gap-0.5">
+          <If when={props.item().declinable}>
+            <Text testID={`qorigin:${id()}`} class="text-xs text-description">{declinableNotes(s, props.item()).origin}</Text>
+          </If>
+          <If when={questionCaption(q())}>
+            {(caption) => <Text class="text-xs font-medium text-description">{caption()}</Text>}
+          </If>
+          <Text class="text-sm font-medium text-title">{q().prompt}</Text>
         </View>
-      </If>
+        <If when={preview() !== null} else={options()}>
+          <View class="flex-row items-start gap-3">
+            <View class="flex-1">{options()}</View>
+            <View testID={`preview:${id()}`} class="flex-[1.2] rounded-[10px] bg-fill-weak px-3 py-2.5">
+              <Text class="select-text font-mono text-xs leading-[19px] text-body">{preview() ?? ""}</Text>
+            </View>
+          </View>
+        </If>
+      </View>
       <If when={s.card<boolean>(id(), "refused", false)}>
         <Text testID={`qrefused:${id()}`} role="alert" class="text-xs text-danger">{ANSWER_REFUSED}</Text>
       </If>
-      <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row items-center gap-2">
+      <View ref={guard.rowRef} onLayout={guard.onLayout} class="flex-row flex-wrap items-center gap-2">
         <If when={n() > 1 && i() > 0}>
           <Button testID={`qprev:${id()}`} label="上一题" variant="tertiary" onPress={() => s.setCard(id(), { tab: i() - 1 })} />
         </If>
@@ -267,7 +283,7 @@ function Answered(props: { item: () => QuestionItem; store: Store }) {
               {(answer) => (
                 <View class="flex-row items-center gap-1.5">
                   <Icon name="check" size={14} color={ink.successFg} />
-                  <Text class="text-sm font-semibold text-title">{answer()}</Text>
+                  <Text class="text-sm font-medium text-title">{answer()}</Text>
                   <If when={props.item().resolution}>{(r) => <Text class="text-xs text-description">{`· ${r()}`}</Text>}</If>
                 </View>
               )}
@@ -306,7 +322,18 @@ export function questionWhere(store: Store, item: QuestionItem) {
   };
 }
 
-export function QuestionCard(props: { item: () => QuestionItem; store: Store }) {
+export function QuestionCard(props: { item: () => QuestionItem; store: Store; docked?: boolean }) {
+  const current = questionInDock(props.store);
+  return (
+    <If when={props.docked || current() !== props.item().id} else={
+      <Text class="truncate text-[13px] text-description">{`提问 · ${props.item().questions[0]?.prompt ?? ""}`}</Text>
+    }>
+      <QuestionBody item={props.item} store={props.store} />
+    </If>
+  );
+}
+
+function QuestionBody(props: { item: () => QuestionItem; store: Store }) {
   const state = () => props.item().state;
   const status = () => questionStatus(props.store, props.item());
   const historical = () => status().historical;

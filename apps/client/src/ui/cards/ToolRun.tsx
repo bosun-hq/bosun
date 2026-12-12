@@ -15,6 +15,7 @@ import type { ToolCall, WorkLogItem } from "../../data/types";
 import type { Store } from "../../store";
 import { runOpening } from "./runOpen";
 import { Icon, ink } from "../kit";
+import { disclosure, DisclosureArrow, ThinkingDot } from "./CardMotion";
 import { runLife } from "./runLive";
 import { KindTile, StateMark, tileIcon, ToolCalls } from "./ToolCalls";
 
@@ -73,10 +74,11 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
   const { open, byItself, toggle, close } = runOpening(s, () => props.item().id, calls);
   // The newest step while the run is live; a run with none (only a thought streams) has nothing to tick.
   const latest = computed(() => header().live ? calls().filter(call => !call.thought).at(-1)?.id ?? null : null);
+  const details = disclosure(open);
   const marks = () => runMarks(header());
   const description = () => [header().sentence, marks(), header().succeeded ? "已完成" : ""].filter(Boolean).join("，");
   return (
-    <View class="gap-1.5">
+    <View ref={details.ref} class="min-w-0 gap-1.5 overflow-hidden">
       <View
         role="button"
         testID={`worklog:${props.item().id}`}
@@ -85,11 +87,12 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
         onPress={() => void toggle()}
         class="min-h-6 max-w-full flex-row items-center gap-1.5 self-start"
       >
-        <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} color={ink.description} />
+        <DisclosureArrow open={open()} size={12} />
         <If when={header().live} else={<Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm text-description">{header().sentence}</Text>}>
           {/* A background state: the pulse is opacity only and stands still for reduced motion. */}
-          <View class="min-w-0 shrink animate-pulse motion-reduce:animate-none">
-            <Text testID={`run-sentence:${props.item().id}`} class="text-sm text-body">{header().sentence}</Text>
+          <View class="min-w-0 shrink flex-row items-center gap-1.5">
+            <ThinkingDot />
+            <Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm tabular-nums text-body">{header().sentence}</Text>
           </View>
         </If>
         <If when={header().failed > 0}><Text testID={`run-marks:${props.item().id}`} class="shrink-0 text-xs tabular-nums text-danger">{`· ${marks()}`}</Text></If>
@@ -100,7 +103,11 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
         <If when={header().live && !open()}><Ticker id={props.item().id} calls={calls} latest={latest} /></If>
       </View>
       <If when={open() ? calls() : undefined}>
-        {(rows) => <ToolCalls item={() => ({ kind: "tools", id: props.item().id, calls: rows() })} store={s} auto={byItself} onClose={close} />}
+        {(rows) => (
+          <View class="border-l border-hairline pl-2" style={{ opacity: details.opacity }}>
+            <ToolCalls item={() => ({ kind: "tools", id: props.item().id, calls: rows() })} store={s} auto={byItself} onClose={close} />
+          </View>
+        )}
       </If>
     </View>
   );

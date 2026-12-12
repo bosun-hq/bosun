@@ -10,16 +10,19 @@ import type { ApprovalItem } from "../../data/types";
 import type { Store } from "../../store";
 import { DiffBlock } from "../Code";
 import { decisionGuard } from "../decisionGuard";
-import { Button, Icon, ink } from "../kit";
+import { Button } from "../kit";
 import { approvalReceipt, approvalResult, canRevokeApproval, receiptSentence, revokeApproval, wholeSummary } from "./approvalView";
+import { ExactRows } from "./ExactRows";
+import { disclosure, DisclosureArrow } from "./CardMotion";
 import { ShieldGlyph, ToolChip } from "./parts";
 
 /** The exact action a decision was about, as mono text that scrolls past this height. */
 const DETAIL_MAX = "max-h-[240px]";
 
-function ExactAction(props: { item: ApprovalItem }) {
+export function ExactAction(props: { item: ApprovalItem; mobile?: boolean }) {
   const item = props.item;
   const kind = item.type ?? "command";
+  if (item.exact) return <ExactRows testID={`receipt-action:${item.id}`} sections={() => item.exact!.sections} mobile={props.mobile} />;
   return (
     <>
       <If when={kind === "command" && item.command}>
@@ -74,6 +77,7 @@ export function ApprovalReceipt(props: {
   const ids = () => props.ids ?? { root: "approval", result: "approval-result" };
   const receipt = () => approvalReceipt(s, props.item());
   const open = () => s.card<boolean>(id(), "receiptOpen", false);
+  const details = disclosure(open);
   const toggle = () => s.setCard(id(), { receiptOpen: !open() });
   const revoked = () => s.card<boolean>(id(), "revoked", false);
   const revokeFailed = () => s.card<boolean>(id(), "revokeFailed", false);
@@ -82,11 +86,11 @@ export function ApprovalReceipt(props: {
   const reason = () => props.item().reason;
   const cancellation = () => props.item().cancellation;
   return (
-    <View {...asGroup} testID={`${ids().root}:${id()}`} accessibilityLabel={receiptSentence(receipt())} class="gap-1 py-1.5" classList={{ "px-1": !props.compact }}>
+    <View {...asGroup} ref={details.ref} testID={`${ids().root}:${id()}`} accessibilityLabel={receiptSentence(receipt())} class="gap-1 py-1.5" classList={{ "px-1": !props.compact }}>
       <View ref={revoke.rowRef} onLayout={revoke.onLayout} class="min-h-6 flex-row items-center gap-1.5">
         <View class="min-w-0 flex-1 flex-row items-center gap-1.5" onPress={toggle}>
           <ShieldGlyph tone={receipt().tone} />
-          <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <View class="min-w-0 flex-1 flex-row items-center gap-x-1.5 gap-y-0.5" classList={{ "flex-wrap": !!wholeSummary(props.item()) }}>
             <If when={receipt().lead}><Text testID={`receipt-lead:${id()}`} class="text-[13px] text-subtitle">{receipt().lead}</Text></If>
             <ToolChip testID={`receipt-tool:${id()}`} text={receipt().chip} whole={wholeSummary(props.item())} />
             <If when={receipt().trail}><Text testID={`receipt-trail:${id()}`} class="text-[13px] text-subtitle">{receipt().trail}</Text></If>
@@ -98,7 +102,7 @@ export function ApprovalReceipt(props: {
         </If>
         <If when={revoked()}><Text testID={`revoked:${id()}`} class="text-xs text-helper">已撤销</Text></If>
         <If when={revokeFailed()}><Text class="text-xs text-danger">没能撤销</Text></If>
-        <If when={receipt().at}><Text testID={`receipt-time:${id()}`} class="text-xs text-helper">{receipt().at}</Text></If>
+        <If when={receipt().at}><Text testID={`receipt-time:${id()}`} class="shrink-0 text-xs tabular-nums text-helper">{receipt().at}</Text></If>
         <View
           role="button"
           testID={`receipt-toggle:${id()}`}
@@ -108,12 +112,12 @@ export function ApprovalReceipt(props: {
           class="h-6 w-6 items-center justify-center rounded-md hover:bg-fill-weak active:bg-fill"
           focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
         >
-          <Icon name={open() ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
+          <DisclosureArrow open={open()} />
         </View>
       </View>
       <If when={props.item().feedback}>{(f) => <Text class="pl-5 text-[13px] text-subtitle">{`你的回复：${f()}`}</Text>}</If>
       <If when={open()}>
-        <View testID={`receipt-details:${id()}`} class="gap-1.5 pl-5">
+        <View style={{ opacity: details.opacity }} testID={`receipt-details:${id()}`} class="gap-1.5 pl-5">
           <Text testID={`${ids().result}:${id()}`} class="text-xs text-helper">{approvalResult(s, props.item())}</Text>
           <If when={reason() && !cancellation()}><Text class="text-xs text-description">{`原因：${reason()}`}</Text></If>
           <ExactAction item={props.item()} />

@@ -6,6 +6,8 @@ import { Scroll, signal, Text, View } from "nsh";
 import { Popover } from "nsh/base";
 import { backgroundText, clockText, type ProgressItem, progressItemLabel, progressItemTime, subagentText } from "../data/progress";
 import type { Store } from "../store";
+import { DisclosureArrow, stepArrival, ThinkingDot } from "./cards/CardMotion";
+import { opacityTransition } from "./motion";
 import { Clock } from "./Clock";
 import { Icon, ink } from "./kit";
 
@@ -18,11 +20,7 @@ function StateMark(props: { state: ProgressItem["state"] }) {
       <If when={props.state === "failed"}>
         <Icon name="x" size={14} color={ink.danger} />
       </If>
-      <If when={props.state === "running"}>
-        <View class="animate-spin">
-          <Icon name="spinner" size={14} color={ink.infoFg} />
-        </View>
-      </If>
+      <If when={props.state === "running"}><ThinkingDot /></If>
       <If when={props.state === "waiting"}>
         <View class="h-3 w-3 rounded-full border-[1.5px] border-warning-fg" />
       </If>
@@ -34,8 +32,10 @@ function StateMark(props: { state: ProgressItem["state"] }) {
  * source published no start (or no end for a finished one), never a measured-to-now guess. */
 function Row(props: { item: ProgressItem; onPress?: () => void }) {
   const time = () => progressItemTime(props.item);
+  const arrival = stepArrival();
   return (
     <View
+      style={arrival}
       role={props.onPress ? "button" : undefined}
       accessible
       testID={`progress-item:${props.item.id}`}
@@ -48,7 +48,7 @@ function Row(props: { item: ProgressItem; onPress?: () => void }) {
       <Text class="min-w-0 flex-1 truncate text-[13px] text-title">{props.item.title}</Text>
       <If when={time()} else={<Text class="shrink-0 text-xs text-description">{progressItemLabel(props.item)}</Text>}>
         <Clock
-          class="text-xs text-description"
+          class="text-xs tabular-nums text-description"
           running={() => time()?.live === true}
           read={(now) => {
             const t = time();
@@ -80,13 +80,16 @@ function Pill(props: { store: Store }) {
     <View
       role={listed() ? "button" : undefined}
       testID="run-progress"
-      class="h-8 max-w-full min-w-0 flex-row items-center gap-2.5 rounded-full border border-hairline bg-surface px-3.5 shadow-xs"
+      class="h-8 max-w-full min-w-0 flex-row items-center gap-2 rounded-md px-2"
       classList={{ "active:bg-fill-weak": listed() }}
     >
+      <If when={waiting()} else={<ThinkingDot />}>
+        <View class="h-1.5 w-1.5 shrink-0 rounded-full bg-warning-fg" />
+      </If>
       {/* The clock is a leaf (./Clock): only its digits redraw each second. */}
       <Clock
         testID="run-progress-clock"
-        class="text-[13px] font-medium text-title"
+        class="text-[13px] font-medium tabular-nums text-description"
         running={() => true}
         read={(now) => `${waiting() ? "等你处理" : "运行中"} ${clockText(now - view().startedAt)}`}
       />
@@ -112,6 +115,7 @@ function Pill(props: { store: Store }) {
           </>
         )}
       </If>
+      <If when={listed()}><DisclosureArrow open={open()} /></If>
     </View>
   );
 
@@ -124,10 +128,11 @@ function Pill(props: { store: Store }) {
           placement="top"
           align="center"
           offset={6}
-          popupClass="w-[320px] rounded-xl border border-hairline bg-surface p-1.5 shadow-md"
+          popupClass="w-[320px] rounded-xl border border-hairline bg-surface p-2 shadow-md"
+          popupStyle={opacityTransition(220)} popupStartingStyle={{ opacity: 0 }} popupEndingStyle={{ opacity: 0 }}
           trigger={face()}
         >
-          <Scroll testID="run-progress-list" class="max-h-[360px]" contentClass="gap-0.5">
+          <Scroll testID="run-progress-list" class="max-h-[360px]" contentClass="gap-0.5 border-l border-hairline">
             <If when={view().subagents.length > 0}>
               <If when={both()}><Text class="px-2 pt-1 text-xs font-medium text-description">子智能体</Text></If>
               <Each of={view().subagents} key={(i) => i.id}>
