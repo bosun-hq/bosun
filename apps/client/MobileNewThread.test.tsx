@@ -23,6 +23,48 @@ const openPicker = async (app: App) => {
 };
 const type = (app: App, value: string) => app.type("id:new-thread-input", value);
 
+test("an empty account explains desktop sign-in, links to this account and keeps search results separate", async () => {
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, width: 320, height: 568,
+    host: { params: { firstThread: "unpaired" } } });
+  await app.waitFor("id:first-thread-account");
+  expect(text(app)).toContain("登录同一账号");
+  expect(app.shows("id:first-thread-start")).toBe(false);
+  expect(undersized(await touchTargets(app))).toEqual([]);
+  await app.press("id:first-thread-account");
+  await app.waitFor("id:account-name");
+  await app.press("id:mobile-back");
+  await app.waitFor("id:first-thread-account");
+  await app.press("id:thread-search");
+  await app.type("id:thread-query", "hello");
+  await app.waitFor("text:没有符合条件的线程");
+  expect(app.shows("id:first-thread-account")).toBe(false);
+});
+
+test("the first thread uses the normal composer, selected project and machine", async () => {
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, colorScheme: "dark",
+    host: { params: { firstThread: "ready" } } });
+  await app.waitFor("id:first-thread-start");
+  expect(app.shows("id:first-thread-account")).toBe(false);
+  await app.press("id:first-thread-start");
+  await app.waitFor("id:new-thread-project");
+  await type(app, "解释这个项目的结构");
+  await app.press("id:send");
+  await app.waitFor("id:thread-screen");
+  expect(created(app)).toMatchObject({ machineId: "mac-mini", projectId: "prj_pay-gateway", text: "解释这个项目的结构" });
+});
+
+test("no first-thread shortcut while discovering machines, offline, signed out of runtimes or missing projects", async () => {
+  for (const params of [{ firstThread: "pending" }, { firstThread: "offline" }, { firstThread: "ready", noRuntime: "1" },
+    { firstThread: "ready", projects: "none" }]) {
+    const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, host: { params } });
+    await app.waitFor("id:thread-list-empty");
+    await app.wait(500);
+    expect(app.shows("id:first-thread-start")).toBe(false);
+    expect(app.shows("id:first-thread-account")).toBe(false);
+    app.dispose();
+  }
+});
+
 test("default: the most recent project, its machine, folder, branch, mode and the composer", async () => {
   const app = await start();
   await app.waitFor("id:new-thread-project");

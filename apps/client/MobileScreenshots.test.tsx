@@ -81,7 +81,24 @@ test("Mobile-Thread: the conversation, a reply streaming, the mode sheet", async
 
 // Mobile-Account-Flow: 登录, the code step, 恢复码 and 批准新设备 on the fake enrollment adapters (the events line is hidden).
 const account = (mode: string, params: Record<string, string> = {}) =>
-  open("./testing/MobileAccountApp.tsx", { width: 390, height: 844, host: { params: { mode, events: "0", ...params } } });
+  open("./testing/MobileAccountApp.tsx", { width: 390, height: 844, storage: { "bosun.mobile.onboarding.v1": "done" },
+    host: { params: { mode, events: "0", ...params } } });
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`Mobile first run: all scenes and sign-in in ${colorScheme}`, async () => {
+    const app = await open("./testing/MobileAccountApp.tsx", {
+      width: 390, height: 844, safeArea: { top: 47, right: 0, bottom: 34, left: 0 }, colorScheme, reducedMotion: colorScheme === "dark",
+      host: { params: { mode: "first", methods: "1", events: "0", notice: "0" } },
+    });
+    for (const step of [0, 1, 2, 3]) {
+      await app.waitFor(`id:intro-step:${step}`);
+      await shot(app, `onboarding-${step + 1}-${colorScheme}`);
+      await app.press("id:intro-next");
+    }
+    await app.waitFor("id:account-signin");
+    await shot(app, `onboarding-signin-${colorScheme}`);
+  }, 60_000);
+}
 
 test("Mobile-Account-Flow 1: 登录 and the code step", async () => {
   const app = await account("first", { methods: "1" });

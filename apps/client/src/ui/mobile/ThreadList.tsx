@@ -4,6 +4,8 @@
 import { computed, Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
 import type { ThreadSummary } from "../../data/types";
+import { installedRuntimes } from "../../models";
+import { advertisesScratch } from "../../projects/scratch";
 import { Dot, Icon, seriesColor } from "../kit";
 import { ChoiceSheet } from "./ChoiceSheet";
 import type { MobileEnv } from "./env";
@@ -19,8 +21,62 @@ import {
 } from "../../data/sidebar-tasks";
 import { filterThreads, machineStatus, noFilter, type ThreadFilter, threadSections, waitingBadge, waitingDetail } from "./threadListModel";
 import { machineName } from "../../data/machine-name";
+import { hasAccount } from "./settings/settingsModel";
 
 type Section = "running" | "ended";
+
+/** Keep the shell's approval sheet free to present incoming pairing requests. */
+function FirstThread(props: { env: MobileEnv }) {
+  const { store, picker, nav, settingsAccount } = props.env;
+  const guide = computed(() => {
+    if (store.connection() !== "connected" || store.discoveryPending()) return null;
+    const machines = store.machines();
+    if (!machines.length) return {
+      title: "连接你的电脑",
+      detail: "在电脑上打开 Bosun，前往「设置 › 账号与设备」登录同一账号。收到加入请求时，核对两台设备上的数字后再批准。",
+      account: hasAccount(settingsAccount),
+    };
+    if (!picker || !store.canStartThread()) return null;
+    const online = machines.filter(m => m.online && !m.presenceUnknown);
+    if (!online.length) return null;
+    const ready = online.some(m => {
+      const runtimes = installedRuntimes(m);
+      if (!runtimes.length) return false;
+      return picker.projects().some(p => p.machineId === m.id && p.runtimes.some(r => runtimes.includes(r))) ||
+        (picker.canAddDiscovered && picker.discovered().some(p => p.machineId === m.id)) ||
+        (picker.scratchOffered() && advertisesScratch(m));
+    });
+    if (ready) return {
+      title: "还没有线程",
+      detail: "从手机发起任务，交给电脑运行。你可以在这里查看进度、回复消息和审批请求。",
+      start: true,
+    };
+    if (!picker.loaded() || online.some(m => !m.runtimes)) return null;
+    return {
+      title: "还没有线程",
+      detail: online.some(m => installedRuntimes(m).length)
+        ? "在电脑上打开 Bosun，添加一个项目供手机使用。"
+        : "在电脑上打开 Bosun 的「设置 › 运行时」，启用并登录一个 Agent。",
+    };
+  });
+  return (
+    <If when={guide()} else={<Text testID="thread-list-empty" class="py-10 text-center text-[15px] text-description">没有线程</Text>}>
+      {hint => (
+        <View testID="thread-list-empty" class="items-center gap-2 px-4 py-12">
+          <Icon name="laptop" size={24} color={token("description")} />
+          <Text role="header" class="text-center text-base font-medium leading-6 text-title">{hint().title}</Text>
+          <Text class="max-w-[400px] text-center text-sm leading-5 text-description">{hint().detail}</Text>
+          <If when={hint().account}>
+            <View class="pt-2"><PillButton testID="first-thread-account" label="查看账号与设备" onPress={() => nav.push({ kind: "settings", page: "account" })} /></View>
+          </If>
+          <If when={hint().start}>
+            <View class="pt-2"><PillButton testID="first-thread-start" variant="primary" label="新建线程" onPress={() => nav.push({ kind: "new" })} /></View>
+          </If>
+        </View>
+      )}
+    </If>
+  );
+}
 
 export function ThreadList(props: { env: MobileEnv }) {
   const { env } = props;
@@ -57,6 +113,7 @@ export function ThreadList(props: { env: MobileEnv }) {
     { id: "todo", label: STATUS_FILTER_LABEL.todo },
   ];
   const activeStatus = () => (filter().status && filter().status !== "all") ? filter().status! : null;
+  const filtered = () => searching() || !!filter().query || !!filter().machineId || !!filter().project || !!activeStatus();
   const trailing = <>
     <HeaderButton icon="search" label="搜索" testID="thread-search" onPress={() => searching.update((on) => !on)} />
     {picker && <HeaderButton icon="compose" label="新线程" testID="new-thread" onPress={() => nav.push({ kind: "new" })} />}
@@ -120,9 +177,13 @@ export function ThreadList(props: { env: MobileEnv }) {
           )}
         </If>
         <If when={visible().length === 0 && !store.threadsError() && (store.threadsLoaded() || !store.threadsLoading())}>
-          <Text testID="thread-list-empty" class="py-10 text-center text-[15px] text-description">
-            {store.threads().length === 0 ? "没有线程" : "没有符合条件的线程"}
-          </Text>
+          <If when={store.threadsLoaded() && !store.threads().length && !filtered()} else={
+            <Text testID="thread-list-empty" class="py-10 text-center text-[15px] text-description">
+              {store.threads().length || filtered() ? "没有符合条件的线程" : "没有线程"}
+            </Text>
+          }>
+            <FirstThread env={env} />
+          </If>
         </If>
       </Scroll>
       <ChoiceSheet open={picking() !== null}
