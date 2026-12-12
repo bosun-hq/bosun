@@ -450,7 +450,7 @@ test("recovery groups survive input methods: full-width typing, a composition, a
   await app.waitFor("id:recovery-group-3");
   // A composition in progress leaves the field alone; ending it commits nothing here.
   await app.compose("id:recovery-group-3", "jiu");
-  expect(app.value("id:recovery-group-3")).toBe("");
+  expect(app.enabled("id:enrollment-confirm-secret")).toBe(false);
   await app.compose("id:recovery-group-3", "");
   // Full-width letters and digits, as a Chinese input method's full-width mode types them, become ASCII.
   await app.type("id:recovery-group-3", "９ｐｒａ");

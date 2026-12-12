@@ -122,7 +122,17 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const st = props.localService?.state().status;
     return st === "starting" || st === "restarting";
   };
-  const unavailable = () => (localStarting() || modelCatalogLoading(machine(), s.discoveryPending())) ? "正在读取模型…" : "无可用运行时";
+  const unavailable = () => {
+    const target = machine();
+    const candidates = target ? [target] : s.machines();
+    const local = props.localService?.device();
+    const waitingForLocalMachine = !target && local && !s.machine(local);
+    if (localStarting() || waitingForLocalMachine || modelCatalogLoading(target, s.discoveryPending()) ||
+        candidates.some(candidate => candidate.online && candidate.inventorySeq === undefined && candidate.runtimes == null)) {
+      return "正在检测运行时…";
+    }
+    return "无可用运行时";
+  };
   const stored = (machineId: string) => state.models()[machineId] ?? s.modelChoices.machines()[machineId];
   // What was picked last, on any machine: choosing a project on another machine keeps it when that
   // machine's catalog has the same runtime and model.

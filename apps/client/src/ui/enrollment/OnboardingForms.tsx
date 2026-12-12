@@ -237,7 +237,7 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
   };
   // What is compared is what the field shows once cleaned: both are cleaned and written back first.
   const submit = () => {
-    composing.set(null);
+    if (composing()) return;
     props.form.confirmGroups(clean("third"), clean("sixth"));
   };
   const edit = (field: "third" | "sixth", value: string) => {
@@ -274,7 +274,7 @@ export function ConfirmRecovery(props: { form: Onboarding }) {
       </View>
       <View class="flex-row justify-end gap-2" style={below(14)}>
         <Button testID="recovery-review" label="返回查看" variant="tertiary" onPress={props.form.reviewRecovery} disabled={props.form.task.busy()} />
-        <Button testID="enrollment-confirm-secret" label="确认" variant="primary" onPress={submit} disabled={props.form.task.busy()} />
+        <Button testID="enrollment-confirm-secret" label="确认" variant="primary" onPress={submit} disabled={props.form.task.busy() || composing() !== null} />
       </View>
     </View>
   );

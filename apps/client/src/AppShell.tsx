@@ -231,7 +231,10 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
               settingsOpen={settings() !== null}
               onSettings={() => showSettings("chat")}
               onMachines={() => showSettings("machines")}
-              onNewThread={picker ? () => { store.view.set("new"); picker.show(); } : undefined}
+              onNewThread={picker ? () => {
+                store.view.set("new");
+                if (!picker.choice()) picker.show();
+              } : undefined}
               onNewProject={addProject}
               onSignIn={props.onSignIn}
               localThreads={props.localThreads}
