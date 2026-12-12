@@ -69,14 +69,17 @@ export class HttpUsage {
     }
   }
 
-  async remove(id: string) {
+  /** Await the system keychain outside SQLite, then commit the row with the command disposition. */
+  async prepareRemoval(id: string) {
     const config: Config = JSON.parse(this.find(id).config);
     // Never lose the handle for removing a stored key or private URL on a keychain failure.
     if (config.keyed || config.privateUrl) {
       await Bun.secrets.delete({ service: "bosun-usage", name: this.scope + "/" + id });
     }
-    this.active.get(id)?.abort();
-    this.db.query("DELETE FROM usage_sources WHERE scope=? AND id=?").run(this.scope, id);
+    return () => {
+      this.active.get(id)?.abort();
+      this.db.query("DELETE FROM usage_sources WHERE scope=? AND id=?").run(this.scope, id);
+    };
   }
 
   async refresh(now: number, disabled: string[], sourceId?: string) {

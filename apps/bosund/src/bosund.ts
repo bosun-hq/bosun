@@ -3048,10 +3048,14 @@ export class Bosund {
             if (sender.role !== "client") throw new CommandError("not_client");
             checkMachineSettingsDeadline(command.expiresAt, this.now());
             const disabled = this.runtimePrefs.snapshot().disabled;
-            if (command.op === "machine_usage_source_remove") await this.httpUsage.remove(command.sourceId);
-            else this.httpUsage.requestRefresh(command.sourceId, disabled);
-            result = applied;
-            persist({ kind: "final", result });
+            const remove = command.op === "machine_usage_source_remove"
+              ? await this.httpUsage.prepareRemoval(command.sourceId) : undefined;
+            result = store.atomic(() => {
+              if (remove) remove();
+              else this.httpUsage.requestRefresh(command.sourceId, disabled);
+              persist({ kind: "final", result: applied });
+              return applied;
+            });
             // Network I/O must not block later approvals or interrupts on the serial command chain.
             if (command.op === "machine_usage_source_refresh") {
               void this.httpUsage.refresh(this.now(), disabled, command.sourceId).then(() => this.publishInventory())

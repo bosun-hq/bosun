@@ -1603,6 +1603,8 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `project_remove` | `project`, `expiresAt` | Deregisters one project on the addressed machine (§5.2.3). Client op, sensitive. |
 | `machine_direct_set` | `enabled` (boolean) | Enables or disables the selected machine's private listener (§11.13). Client op, sensitive. |
 | `machine_status_get` | `expiresAt` | Checks live contact with a machine and identifies its published inventory (§5.13). Client op, sensitive. |
+| `machine_usage_source_refresh` | `sourceId`, `expiresAt` | Requests a fresh reading for one configured source (§5.13). Client op, sensitive. |
+| `machine_usage_source_remove` | `sourceId`, `expiresAt` | Removes one configured source and its stored credential (§5.13). Client op, sensitive. |
 | `machine_rename` | `name`, `ifRevision`, `expiresAt` | Saves the selected machine's sealed display label (§5.13). Client op, sensitive. |
 | `machine_task_policy_set` | `patch`, `ifRevision`, `expiresAt` | Edits the selected machine's incoming-task policy (§5.13). Client op, sensitive. |
 | `machine_remove` | `machine`, `expiresAt` | Authorizes revocation of that machine at the signing client's local enrollment controller (§5.13). Local client op, sensitive. |
@@ -1651,7 +1653,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -4308,6 +4310,18 @@ after restart. A client applies the label and policy only from verified
 discovery, and enables writes only when the matching capability and
 revision are valid and the account's writes are ready.
 
+- **Usage sources.** A writer can advertise `usageSourceActions: true` alongside
+  `usageSources` in encrypted discovery. Both are top-level extensions so an
+  older reader can still validate the closed `machineSettings` object. Clients
+  offer refresh and removal only for a source reported by a capable writer.
+  Both commands carry exactly `op`, `ckpt`, `expiresAt` and `sourceId`, the
+  original add-command ID (1–128 letters, digits, underscores or hyphens)
+  scoped to that enrollment and machine. Neither carries a URL or key.
+  `machine_usage_source_refresh` schedules a read or shares one in progress.
+  Acceptance acknowledges the request. Discovery delivers the reading or
+  error separately. A disabled runtime cannot be manually refreshed.
+  `machine_usage_source_remove` deletes any saved credential, cancels an
+  in-flight read and withdraws the source from discovery.
 - **Status.** `{ op: "machine_status_get", ckpt, expiresAt }` returns
   `accepted/applied` with exactly the extra field
   `machineStatus: { inventorySeq }`, a positive safe integer. The client

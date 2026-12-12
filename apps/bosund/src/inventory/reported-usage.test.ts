@@ -95,7 +95,8 @@ test("manual refresh and removal affect only the selected source in the current 
     first.requestRefresh("b", []);
     await first.refresh(101, [], "b");
     expect(calls).toEqual(["/b"]);
-    await first.remove("a");
+    const remove = await first.prepareRemoval("a");
+    db.transaction(remove)();
     expect(first.reports().map(r => r.id)).toEqual(["b"]);
     expect(second.reports().map(r => r.id)).toEqual(["a", "b"]);
     expect(() => first.requestRefresh("a", [])).toThrow();
