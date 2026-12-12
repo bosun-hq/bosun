@@ -8,9 +8,8 @@ import { runtimeUpdateRow, updateAgo } from "../../data/runtime-updates";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
 import { Button, IconButton, RuntimeTile } from "../kit";
-import { RuntimeUpdateLines } from "../RuntimeUpdate";
+import { openRuntimeDocs, RuntimeUpdateLines } from "../RuntimeUpdate";
 import { SignInTerminal, SignInSteps } from "../SignInSheet";
-import { openExternalLink } from "../web-url";
 import { measured } from "../measure";
 import { resetText } from "./machine-model";
 import { Section, Toggle } from "./parts";
@@ -102,7 +101,7 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
       <If when={rt().version}><Text class="text-sm text-body">{`当前版本 ${rt().version}`}</Text></If>
       <If when={rt().update?.source && rt().update?.source !== "none"}><Text class="text-xs text-description">{`更新源 · ${rt().update?.source}`}</Text></If>
       <RuntimeUpdateLines id={rt().id} machine={props.machine} store={props.store} leave={props.leave} />
-      <If when={entry()?.updates?.docs && rt().update?.hint !== "docs"}><Button label="查看厂商说明" compact variant="tertiary" onPress={() => openExternalLink(entry()!.updates!.docs!)} /></If>
+      <If when={entry()?.updates?.docs && rt().update?.hint !== "docs"}><Button label="查看厂商说明" compact variant="tertiary" onPress={() => openRuntimeDocs(entry()!.updates!.docs!)} /></If>
     </Section>;
   const privacy = () => {
     const p = rt().privacy;
@@ -125,7 +124,7 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
       <Text class="font-mono text-xs text-description">{rt().version}</Text>
       <If when={entry()?.experimental}><Text class="text-xs text-description">实验性</Text></If>
       <If when={offer()?.command}><Button label={copiedCommand() === offer()?.command?.text ? "已复制" : "复制更新命令"} compact variant="secondary" onPress={copyUpdate} /></If>
-      <If when={offer()?.docs && !offer()?.command}><Button label="更新说明" compact variant="secondary" onPress={() => openExternalLink(offer()!.docs!)} /></If>
+      <If when={offer()?.docs && !offer()?.command}><Button label="更新说明" compact variant="secondary" onPress={() => openRuntimeDocs(offer()!.docs!)} /></If>
     </View>
     <Section title="状态">
       <Text class="text-sm text-body">{[disabled(props.machine, rt().id) && "已停用", login(rt()), rt().accountCount !== null && `${rt().accountCount} 个账号`].filter(Boolean).join(" · ")}</Text>
