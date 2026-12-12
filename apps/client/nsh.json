@@ -2,7 +2,7 @@
   "name": "Bosun",
   "id": "dev.bosun.client.dev",
   "version": "0.1.4",
-  "build": 25,
+  "build": 26,
   "nsh": ">=0.6.1, <0.7",
   "singleInstance": true,
   "appearance": "system",
@@ -35,7 +35,7 @@
   "macos": {
     "infoPlist": {
       "BosunReleaseChannel": "rc",
-      "BosunReleaseLabel": "0.1.4-rc.1",
+      "BosunReleaseLabel": "0.1.4-rc.2",
       "NSLocalNetworkUsageDescription": "Connect directly to your paired Bosun machines on your local network."
     }
   },
