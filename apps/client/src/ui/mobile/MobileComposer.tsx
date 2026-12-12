@@ -7,11 +7,13 @@
 import { CarryOnChip } from "../PausedActions";
 import { computed, effect, type InputRef, keyboardFrame, keymap, Picker, safeArea, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
+import { handleComposerPaste } from "../../data/composer-paste";
+import { visibleRuntimes } from "../../models";
 import { buildLocalCommands, canMentionThreadFiles, type LocalCommandId } from "../../data/composer-menu";
 import type { Attachment, ReferenceLink } from "../../data/types";
 import type { Store } from "../../store";
 import { UnconfirmedComposerSend } from "../../store";
-import { pickerParts, pickerLabel } from "../../threadPicker";
+import { pickerParts, pickerLabel, visibleSelection } from "../../threadPicker";
 import { Glyph } from "../glyphs";
 import { Chip, ink, Icon } from "../kit";
 import { measured } from "../measure";
@@ -183,15 +185,6 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
     .map(({ file }) => ({ name: file.name, type: file.type, size: file.size, file })), photosDenied);
   const pickFiles = () => add(async () => (await Picker.pickFiles({ multiple: true, maxSize: 50_000_000 }))
     .map(({ file, name, type, size }) => ({ name, type, size, file })), filesDenied);
-  /** An image pasted into the field is attached; pasted text goes in as text. */
-  const pasted = async (files: File[]) => {
-    const images = files.filter((file) => file.type.startsWith("image/"));
-    if (!images.length) return;
-    const availability = await s.checkAttachmentStorage();
-    if (!availability.available) return;
-    const list = await pendingFromPicked(images.map((file) => ({ name: file.name || "image", type: file.type, size: file.size, file })));
-    void s.addAttachments(list);
-  };
   const attachChoices = () => [
     ...(photosDenied() ? [] : [{ id: "photos", label: "照片" }]),
     ...(filesDenied() ? [] : [{ id: "files", label: "文件" }]),
@@ -204,10 +197,14 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
     if (list.length === 1) choose(list[0]!.id);
     else if (list.length > 1) attaching.set(true);
   };
-  const openModel = () => { if (picker()?.interactive) nav.present({ kind: "thread-model" }); };
   const machine = () => {
     const id = s.summary()?.location.machineId;
     return id ? s.machine(id) : null;
+  };
+  const noRuntime = () => !!machine() && !picker()?.loading && !visibleRuntimes(machine()).length;
+  const openModel = () => {
+    if (noRuntime()) nav.push({ kind: "machine", id: machine()!.id });
+    else if (picker()?.interactive) nav.present({ kind: "thread-model" });
   };
   const localCommands = () => buildLocalCommands({
     canModel: !!picker()?.interactive,
@@ -282,6 +279,15 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
     </If>
   );
 
+  const MachineLink = () => (
+    <View ref={touch("model")} testID="model" role="button" accessibilityLabel="去机器页启用或登录" onPress={openModel}
+      class="shrink-0 justify-center" style={{ minHeight: TOUCH }}>
+      <View class="h-9 justify-center rounded-full bg-fill-weak px-2.5 active:bg-fill">
+        <Text class="text-[13px] text-subtitle">去机器页启用或登录</Text>
+      </View>
+    </View>
+  );
+
   /** The agent's mark alone (collapsed) opens the model sheet; with the thread's model unchangeable it is only a mark. */
   const ModelMark = () => (
     <If when={picker()}>
@@ -290,7 +296,9 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
           accessibilityLabel={`模型：${pickerLabel(p())}`} accessibilityHint={p().interactive ? "选择模型和思考强度" : undefined}
           accessibilityState={{ disabled: !p().interactive }} onPress={p().interactive ? openModel : undefined}
           class="shrink-0 items-center justify-center rounded-full active:bg-fill-weak" classList={{ "opacity-50": !!p().reason }} style={{ width: TOUCH, height: TOUCH }}>
-          <RuntimeGlyph runtime={p().shown.runtime} size={18} />
+          <If when={visibleSelection(p())} else={<Icon name="chevronDown" size={16} color={ink.description} />}>
+            <RuntimeGlyph runtime={p().shown.runtime} size={18} />
+          </If>
         </View>
       )}
     </If>
@@ -305,7 +313,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
           accessibilityState={{ disabled: !p().interactive }} onPress={p().interactive ? openModel : undefined}
           class="min-w-0 shrink justify-center" classList={{ "opacity-50": !!p().reason }} style={{ minHeight: TOUCH }}>
           <View class="min-w-0 flex-row items-center gap-1.5 rounded-full px-2.5 active:bg-fill-weak" style={{ minHeight: 36 }}>
-            <View class="shrink-0"><RuntimeGlyph runtime={p().shown.runtime} size={18} /></View>
+            <If when={visibleSelection(p())}><View class="shrink-0"><RuntimeGlyph runtime={p().shown.runtime} size={18} /></View></If>
             <Text ref={measured("row:model-text")} class="min-w-0 shrink truncate text-[15px]" classList={{ "text-title": p().interactive, "text-subtitle": !p().interactive }}>
               {pickerParts(p()).name}
               <If when={pickerParts(p()).effort}>{(effort) => <Text class="text-[13px] text-description">{` ${effort()}`}</Text>}</If>
@@ -411,7 +419,8 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
               onFocus={() => { focused.set(true); menu.onFocus(); }}
               onBlur={() => { focused.set(false); composing.set(false); menu.onBlur(); }}
               onCompositionChange={({ composing: marked }) => { composing.set(marked); menu.setComposing(marked); }}
-              onPaste={(event) => void pasted(event.files)}
+              pasteBehavior="report"
+              onPaste={event => void handleComposerPaste(event, input, s)}
               onContentSizeChange={({ size }) => {
                 if (draft() === "") line.set(Math.max(24, size.height));
                 height.set(Math.min(maxField(), Math.max(line(), size.height)));
@@ -420,12 +429,12 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
               style={{ height: expanded() ? Math.min(height(), maxField()) : line() }}
             />
           </View>
-          <If when={!expanded()}><><ModelMark /><Trailing /></></If>
+          <If when={!expanded()}><><If when={noRuntime()} else={<ModelMark />}><MachineLink /></If><Trailing /></></If>
         </View>
         <If when={expanded()}>
           <View class="flex-row items-center gap-0.5">
             <Attach />
-            <ModelChip />
+            <If when={noRuntime()} else={<ModelChip />}><MachineLink /></If>
             <View class="min-w-0 flex-1" />
             <Mode />
             <Trailing />

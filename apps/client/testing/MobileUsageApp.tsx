@@ -10,6 +10,7 @@
 import { host, mount, View } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine } from "../src/data/types";
+import { readChatSettings } from "../src/data/chatSettings";
 import { createStore } from "../src/store";
 import { MobileShell } from "../src/ui/mobile/MobileShell";
 import { FakeDataSource } from "./fixtures/fake";
@@ -32,9 +33,21 @@ class Source extends FakeDataSource {
       case "native": return [{ ...online[0]!, machineSettings: {
         daemonVersion: "test", registeredProjects: 0, labelRevision: 0, runtimePreferences: { revision: 1, disabled: ["opencode"] },
       }, runtimes: [
-        { ...codex([]), id: "agy", nativeUsage: [{ label: "Gemini Models · 5h 剩余", unit: "%", value: 26, at: now, resetAt: now + 90 * minute }],
+        { ...codex([]), id: "agy", profiles: ["agy_native_default"], nativeUsage: [{ label: "Gemini Models · 5h 剩余", unit: "%", value: 26, at: now, resetAt: now + 90 * minute }],
           contextUsage: { used: 12300, size: 200000, at: now } },
         { ...codex([]), id: "opencode", nativeUsage: [{ label: "不可见", unit: "tokens", value: 900, at: now }] },
+      ] }];
+      case "mixed": return [{ ...online[0]!, machineSettings: {
+        daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
+        usageSources: [{ id: "relay", host: "relay.example", runtime: "all", values: { balance: 42.8, used: 17.2 } }],
+      }, runtimes: [
+        claude([{ window: "five_hour", remaining: 0.68, resetAt: now + 134 * minute, observedAt: now, limited: false }]),
+        codex([{ window: "weekly", remaining: 0.15, resetAt: now + 8_000 * minute, observedAt: now, limited: false }]),
+        { ...codex([]), id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+          { label: "Gemini · weekly 剩余", unit: "%", value: 27, at: now, resetAt: now + 1_500 * minute }] },
+        { ...codex([]), id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+          { label: "今日输入", unit: "tokens", value: 72513, at: now },
+          { label: "今日输出", unit: "tokens", value: 18401, at: now }] },
       ] }];
       case "none": return [];
       case "active": return online.slice(0, 2).map((m, i) => ({ ...m, runtimes: [
@@ -55,7 +68,8 @@ mount(() => {
   const source = new Source({ limits: { start: Date.now() } });
   source.limits.snapshot = () => ({ accounts: [], threads: {}, attempts: {}, bindings: {} });
   source.setConnection(host.params.offline ? "reconnecting" : "connected");
-  const store = createStore(source);
+  if (host.params.chart) void source.chatSettings.writeDevice(readChatSettings({ usageChartStyle: host.params.chart }, null).device);
+  const store = createStore(source, undefined, undefined, source.chatSettings);
   void store.load();
   return (
     <>

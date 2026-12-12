@@ -4,6 +4,7 @@
 // shows the first message as pending there, so after sending this page is replaced by the thread page.
 import { type InputRef, keyboardFrame, Picker, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
+import { handleComposerPaste } from "../../data/composer-paste";
 import { buildLocalCommands } from "../../data/composer-menu";
 import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL, type NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { runningWarning, sharedLabel } from "../../data/workspace-sharing";
@@ -76,6 +77,11 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
           const session = newThreadSession(env);
           const project = () => session.chosen();
           const machine = () => session.machine();
+          const openModel = () => {
+            if (!session.placed()) return;
+            if (session.selection() || session.modelPicker().loading) nav.present({ kind: "model" });
+            else if (machine()) nav.push({ kind: "machine", id: machine()!.id });
+          };
           const note = () => {
             if (!store.canStartThread()) return "当前不能新建线程";
             if (store.connection() !== "connected") return "连接中继后可发送任务";
@@ -107,7 +113,7 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
               canTerminal: false,
             }),
             onCommand: (id) => {
-              if (id === "model") nav.present({ kind: "model" });
+              if (id === "model") openModel();
               else if (id === "mode") modeOpen.set(true);
             },
             covered: () =>
@@ -253,6 +259,7 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     </View>
                   </If>
                   <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline placeholder="描述任务" value={session.state.draft()}
+                    pasteBehavior="report" onPaste={event => void handleComposerPaste(event, input, store, () => session.machine()?.id)}
                     onChange={({ value }) => menu.onChange(value)}
                     onSelectionChange={menu.onSelectionChange}
                     onCaretMove={menu.onCaretMove}
@@ -261,12 +268,17 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     onBlur={menu.onBlur}
                     class="max-h-[120px] min-w-0 flex-1 text-[17px] text-body placeholder:text-helper" />
                   <If when={session.placed()}>
-                    <View ref={touch("runtime-chip")} role="button" testID="runtime-chip" accessibilityLabel={`运行时：${runtimeShort(session.choice().runtime)}`}
-                      onPress={() => nav.present({ kind: "model" })} class="shrink-0 justify-center" style={{ minHeight: TOUCH }}>
-                      <View class="h-9 flex-row items-center gap-1.5 rounded-full bg-fill-weak pl-2.5 pr-2">
-                        <View class="shrink-0"><Dot color={seriesColor(session.choice().runtime)} size={8} /></View>
-                        <Text class="text-[15px] text-title">{runtimeShort(session.choice().runtime)}</Text>
-                        <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("subtitle")} /></View>
+                    <View ref={touch("runtime-chip")} role="button" testID="runtime-chip"
+                      accessibilityLabel={session.selection() ? `运行时：${runtimeShort(session.selection()!.runtime)}` : session.modelPicker().loading ? "正在读取模型…" : "去机器页启用或登录"}
+                      onPress={openModel} class="shrink-0 justify-center" style={{ minHeight: TOUCH, minWidth: TOUCH }}>
+                      <View class="h-9 flex-row items-center gap-1.5 rounded-full bg-fill-weak px-2.5 active:bg-fill">
+                        <If when={session.selection()} else={
+                          <Text class="text-[13px] text-subtitle">{session.modelPicker().loading ? "正在读取模型…" : "去机器页启用或登录"}</Text>
+                        }>{choice => <>
+                          <Dot color={seriesColor(choice().runtime)} size={8} />
+                          <Text class="text-[15px] text-title">{runtimeShort(choice().runtime)}</Text>
+                          <Icon name="chevronDown" size={12} color={token("subtitle")} />
+                        </>}</If>
                       </View>
                     </View>
                   </If>
