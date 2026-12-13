@@ -64,6 +64,8 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
   signal?: AbortSignal;
   onMessage(message: Record<string, unknown>): void;
   onExit(): void;
+  /** Called after the child process has exited with its exit code and terminating signal. */
+  onProcessExit?(info: { exitCode: number | null; signalCode: string | null }): void;
   observeWire?(direction: "sent" | "received", message: Readonly<Record<string, unknown>>): void;
   /** Daemon log for transport oddities. Lines carry counts and sizes, never message content. */
   log?: (message: string) => void;
@@ -193,6 +195,9 @@ export async function openAcpPeer(launch: AcpLaunch, options: {
       pending.clear();
       options.onExit();
       await child.exited;
+      const signalCode = typeof child.signalCode === "string" ? child.signalCode
+        : child.signalCode !== null ? String(child.signalCode) : null;
+      options.onProcessExit?.({ exitCode: child.exitCode, signalCode });
       await rm(directory, { recursive: true, force: true });
     }
   })();

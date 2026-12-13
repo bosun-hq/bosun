@@ -3,6 +3,7 @@
 // inventory row; and what it never gets (children, default runtime, permission caps, a policy listing).
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { AgyState, openAgyState } from "./adapters/agy/state.ts";
+import type { AdapterConfig } from "./adapters/types.ts";
 import type { ApprovalPolicyRule } from "./approval-policy.ts";
 import type { DiscoveryInventory } from "./inventory/discovery.ts";
 import { currentAgyRow } from "./inventory/runtimes-probe.ts";
@@ -207,3 +208,122 @@ test("an idle process is released after its timer, a busy one is kept, and a reo
   expect(await d.fx.client.call({ op: "send", thread, text: "second", delivery: "new" })).toMatchObject({ outcome: "accepted" });
   expect(events.slice(0, 4)).toEqual(["open", "closing", "exited", "open"]);
 });
+
+test("an unexpectedly closed idleReleaseMs adapter finishes closing before resume or daemon stop", async () => {
+  setProfileEnforcement(true);
+  const events: string[] = [];
+  let forceClosed: (() => void) | undefined;
+  let releaseClose: (() => void) | undefined;
+  try {
+    const d = await daemon(tested(), {}, native => async (thread, config) => {
+      const adapter = await native.open(thread, config);
+      const generation = events.filter(e => e.startsWith("open")).length + 1;
+      events.push(`open:${generation}:resume=${config.resume ? "yes" : "no"}`);
+      let closed = false;
+      forceClosed = () => { closed = true; };
+      Object.assign(adapter, {
+        idleReleaseMs: 60_000,
+        async close() {
+          closed = true;
+          events.push(`closing:${generation}`);
+          if (generation === 1) {
+            await new Promise<void>(resolve => { releaseClose = resolve; });
+          }
+          events.push(`exited:${generation}`);
+        },
+      });
+      Object.defineProperty(adapter, "isClosed", { get: () => closed, configurable: true });
+      return adapter;
+    });
+    const thread = await d.fx.createThread("agy", { profile: PROFILE });
+    expect(await d.fx.client.call({ op: "send", thread, text: "first", delivery: "new" })).toMatchObject({ outcome: "accepted" });
+    await d.fx.client.waitFor(thread, r => r.kind === "run" && r.status === "completed", "first run");
+
+    // Simulate unexpected process exit where isClosed flips before close() has finished reaping the child.
+    forceClosed!();
+    const secondCall = d.fx.client.call({ op: "send", thread, text: "second", delivery: "new" });
+    await until(() => events.includes("closing:1"), 3000, "evict triggered close");
+    await Bun.sleep(40);
+    // The second open must not start while generation 1 is still exiting.
+    expect(events).toEqual(["open:1:resume=no", "closing:1"]);
+    releaseClose!();
+    expect(await secondCall).toMatchObject({ outcome: "accepted" });
+    await d.fx.client.waitFor(thread, r => r.kind === "user_message" && r.data.text === "second" && r.status === "completed", "second msg");
+    expect(events.slice(0, 4)).toEqual(["open:1:resume=no", "closing:1", "exited:1", "open:2:resume=yes"]);
+  } finally {
+    releaseClose?.();
+  }
+});
+
+test("daemon restart with an unanswered agy question cancels it runtime_restarted, resumes natively, and continues without duplicates", async () => {
+  setProfileEnforcement(true);
+  const { chmodSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { openManagedAcpAdapter } = await import("./adapters/managed-acp/adapter.ts");
+  const { ManagedAcpState } = await import("./adapters/managed-acp/state.ts");
+  const { END, form, listedDialect, LISTED, questionCall, script, send } = await import("./adapters/agy/questions.fixture.ts");
+
+  fx = await fixture({ loopback: true });
+  const dialect = listedDialect();
+  const state = new ManagedAcpState(dialect, { cacheDirectory: null });
+  const bin = join(fx.dir, "fake-agy-restart");
+  const fixturePath = join(import.meta.dir, "adapters/agy/fixture.ts");
+  writeFileSync(bin, `#!${process.execPath}
+Object.assign(globalThis, { agyFixture: { argv: true, version: ${JSON.stringify(LISTED)} } });
+await import(${JSON.stringify(fixturePath)});
+`);
+  chmodSync(bin, 0o700);
+  const wireLifecycle: string[] = [];
+  const openAdapter = Object.assign(
+    async (_thread: unknown, config: AdapterConfig) => openManagedAcpAdapter(dialect, {
+      ...config, cwd: fx!.dir, binary: bin, env: process.env, state, discoveredVersion: LISTED,
+      observeWire: (dir, msg) => {
+        if (dir === "sent" && typeof msg.method === "string") wireLifecycle.push(msg.method);
+      },
+    }),
+    { agy: state },
+  );
+  const inventory: DiscoveryInventory = {
+    inventory: () => [agyRow(state as AgyState, { path: bin, version: LISTED })],
+    refreshRuntimes: async () => inventory.inventory(),
+    rateLimits: () => [], quotaSink: () => () => {}, accountFor: () => "test-account",
+  };
+
+  let running = await fx.bosund({ openAdapter, discovery: { name: "RestartFixture", inventory }, waitForDrain: true });
+  const thread = await fx.createThread("agy", { profile: PROFILE });
+  const turn1 = await fx.client.call({
+    op: "send", thread, delivery: "new",
+    text: script(questionCall("q1"), form("e1", "q1"), { hang: true }),
+  }, { resultTimeoutMs: 10_000 });
+  expect(turn1).toMatchObject({ outcome: "accepted" });
+  const card = await fx.client.waitFor(thread, r => r.kind === "question" && r.status === "waiting", "open question", 5_000);
+
+  // Stop bosund while the question card is open, then start a new bosund instance on the same state.db.
+  await running.bosund.stop();
+  running.store.close();
+  running = await fx.bosund({ openAdapter, discovery: { name: "RestartFixture", inventory }, waitForDrain: true });
+
+  await fx.client.waitFor(thread, r => r.item === card.item && r.status === "cancelled", "cancelled question", 5_000);
+  expect(fx.client.latest(thread, r => r.item === card.item)?.data.reason).toBe("runtime_restarted");
+
+  // Late answer to the pre-restart card is rejected as stale_question.
+  const stale = await fx.client.call({
+    op: "answer", thread, item: card.item, request: card.data.request, bind: card.data.bind, origin: "user",
+    answer: { q1: { selected: ["A"], other: null, note: null } },
+  });
+  expect(stale).toMatchObject({ outcome: "rejected", reason: "stale_question" });
+
+  // Plain-text continuation resumes the same native session and creates no duplicate question cards or user messages.
+  const turn2 = await fx.client.call({
+    op: "send", thread, delivery: "new",
+    text: script(send({ method: "session/update", params: { sessionId: "$S", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "resumed ok" } } } }), END),
+  }, { resultTimeoutMs: 10_000 });
+  expect(turn2).toMatchObject({ outcome: "accepted" });
+  await fx.client.waitFor(thread, r => r.kind === "run" && r.run === turn2.run && r.status === "completed", "continuation", 10_000);
+  expect(wireLifecycle).toContain("session/resume");
+  expect(wireLifecycle.filter(m => m === "session/new")).toHaveLength(1);
+  const bodies = fx.client.bodies(thread);
+  expect(bodies.some(r => r.run === turn2.run && r.kind === "question")).toBe(false);
+  expect(bodies.some(r => r.kind === "notice" && r.data.code === "session_restarted")).toBe(false);
+  expect(new Set(bodies.filter(r => r.kind === "user_message").map(r => r.item)).size).toBe(2);
+}, 20_000);

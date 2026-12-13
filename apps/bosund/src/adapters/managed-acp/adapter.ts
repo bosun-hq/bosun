@@ -42,6 +42,8 @@ export interface ManagedAcpAdapterConfig extends AdapterConfig {
   log?: (message: string) => void;
   /** Recording harness only. The observer must not persist raw ACP messages. */
   observeWire?(direction: "sent" | "received", message: Readonly<Json>): void;
+  /** Recording harness only. Reports the child exit status after the process has exited. */
+  onProcessExit?(info: { exitCode: number | null; signalCode: string | null }): void;
   /** Shorter waits for tests. */
   timing?: Partial<ManagedAcpTiming>;
 }
@@ -66,9 +68,9 @@ export interface ManagedAcpTiming {
  */
 const LATE_ROWS = 256;
 
-const TIMING: ManagedAcpTiming = {
+export const MANAGED_ACP_TIMING: Readonly<ManagedAcpTiming> = Object.freeze({
   openMs: 30_000, modeConfirmMs: 5_000, safeStopMs: 10_000, receiptMs: 60_000, termAfterMs: 2_000, killAfterMs: 2_000,
-};
+});
 
 /** The failures and notice texts of a runtime, by its display name. */
 function texts(name: string) {
@@ -217,7 +219,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
     this.idleReleaseMs = dialect.idleReleaseMs;
     this.name = dialect.displayName;
     this.text = texts(dialect.displayName);
-    this.timing = { ...TIMING, ...dialect.launch.close, ...config.timing };
+    this.timing = { ...MANAGED_ACP_TIMING, ...dialect.launch.close, ...config.timing };
     this.permissions = new AcpPermissions<Run>({
       server: dialect.runtime, displayName: dialect.displayName, notice: dialect.notices.permissionUnavailable.notice,
       runtimeGen: config.runtimeGen,
@@ -305,8 +307,16 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
       close: { termAfterMs: this.timing.termAfterMs, killAfterMs: this.timing.killAfterMs },
       ...(this.config.artifactEnv && { artifactEnv: this.config.artifactEnv }),
       ...(this.config.observeWire && { observeWire: this.config.observeWire }),
+      ...(this.config.onProcessExit && {
+        onProcessExit: info => { if (launch === this.launched) this.config.onProcessExit?.(info); },
+      }),
       onMessage: message => { if (launch === this.launched) this.receive(message); },
-      onExit: () => { if (launch === this.launched) this.closed = true; },
+      onExit: () => {
+        if (launch !== this.launched) return;
+        this.closed = true;
+        this.unsubscribe?.();
+        this.unsubscribe = undefined;
+      },
       ...(this.config.log && { log: this.config.log }),
       ...(this.config.now && { now: this.config.now }),
     });

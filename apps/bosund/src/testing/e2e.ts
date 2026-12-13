@@ -34,10 +34,61 @@ import type { AdapterFactory } from "../thread.ts";
 
 export const TOKEN = "relay-test-token-5d1f";
 
+export type TestClientErrorKind = "connection_closed" | "queue_timeout" | "receipt_timeout" | "wait_timeout";
+
+export interface TestClientErrorDetails {
+  commandId?: string;
+  op?: string;
+  elapsedMs?: number;
+  timeoutMs?: number;
+  closeCode?: number | null;
+}
+
+export class TestClientError extends Error {
+  constructor(
+    readonly kind: TestClientErrorKind,
+    message: string,
+    readonly details: TestClientErrorDetails = {},
+  ) {
+    super(message);
+    this.name = "TestClientError";
+  }
+}
+
+export interface CommandSendOptions {
+  id?: string;
+  as?: DeviceIdentity;
+  list?: DeviceList;
+  queueTimeoutMs?: number;
+  failOnDisconnect?: boolean;
+}
+
+export interface ResultObserveOptions {
+  timeoutMs?: number;
+  /** Soft latency threshold: invokes `onDelayed` once without cancelling or resending the command. */
+  softTimeoutMs?: number;
+  onDelayed?: (elapsedMs: number) => void;
+  failOnDisconnect?: boolean;
+}
+
+export interface CommandCallOptions {
+  id?: string;
+  list?: DeviceList;
+  queueTimeoutMs?: number;
+  resultTimeoutMs?: number;
+  softResultTimeoutMs?: number;
+  failOnDisconnect?: boolean;
+  onQueued?: (elapsedMs: number) => void;
+  onDelayed?: (elapsedMs: number) => void;
+}
+
 export async function until(cond: () => boolean, ms = 3000, what = "condition"): Promise<void> {
-  const end = Date.now() + ms;
+  const started = performance.now();
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
+    const elapsedMs = Math.round(performance.now() - started);
+    if (elapsedMs > ms) {
+      throw new TestClientError("wait_timeout", `timeout waiting for ${what}`, { elapsedMs, timeoutMs: ms });
+    }
     await Bun.sleep(2);
   }
 }
@@ -61,6 +112,8 @@ export class TestClient {
   readonly replies = new Map<string, { id: string; body: Msg }[]>();
   private readonly acceptFrame = testFrameReplayStore();
   private readonly outstanding = new Map<string, string>();
+  private wsClosed = false;
+  private wsCloseCode: number | null = null;
   private n = 0;
 
   constructor(
@@ -77,11 +130,19 @@ export class TestClient {
     const endpoint = relayUrl(this.port());
     const ws = new WebSocket(endpoint);
     this.ws = ws;
+    this.wsClosed = false;
+    this.wsCloseCode = null;
     ws.onmessage = (e) => {
       const message = JSON.parse(String(e.data)) as Msg;
       if (this.signedRelay && message.t === "challenge") {
         ws.send(JSON.stringify(relayAuthResponse(message, endpoint, this.list.account, this.keys.device, this.keys.sign.seed)));
       } else this.receive(message);
+    };
+    ws.onclose = (e) => {
+      if (this.ws === ws) {
+        this.wsClosed = true;
+        this.wsCloseCode = typeof e.code === "number" ? e.code : null;
+      }
     };
     await new Promise<void>((resolve, reject) => {
       ws.onopen = () => resolve();
@@ -94,6 +155,7 @@ export class TestClient {
   }
 
   disconnect(): void {
+    this.wsClosed = true;
     this.ws?.close();
     this.ws = null;
     this.inbox.length = 0;
@@ -183,8 +245,10 @@ export class TestClient {
       } else {
         const result = parseCommandResult(body);
         if (env.id !== resultCommandId(request)) throw new ProtocolError("invalid", "result id");
-        this.results.set(replyTo, result);
-        this.resultIds.push(env.id);
+        if (!this.results.has(replyTo)) {
+          this.results.set(replyTo, result);
+          this.resultIds.push(env.id);
+        }
       }
       const replies = this.replies.get(replyTo) ?? [];
       replies.push({ id: env.id, body });
@@ -244,29 +308,99 @@ export class TestClient {
     return this.latest(thread, pred)!;
   }
 
-  /** Wait for the verified result of command `id`. */
-  async result(id: string, ms = 3000): Promise<CommandResultBody> {
-    await until(() => this.results.has(id), ms, `result of ${id}`);
-    return this.results.get(id)!;
+  private connectionLost(): boolean {
+    return this.wsClosed || !this.ws || this.ws.readyState === WebSocket.CLOSING || this.ws.readyState === WebSocket.CLOSED;
   }
 
-  /** Send a command and wait for its result. */
-  async call(body: Record<string, unknown>, opts: { id?: string; list?: DeviceList } = {}): Promise<CommandResultBody & { id: string }> {
+  /** Wait for the verified result of command `id`, distinguishing delay, connection loss and true timeout. */
+  async observeResult(
+    id: string,
+    opts: ResultObserveOptions = {},
+  ): Promise<{ result: CommandResultBody; elapsedMs: number; delayed: boolean }> {
+    const timeoutMs = opts.timeoutMs ?? 3000;
+    const softTimeoutMs = opts.softTimeoutMs;
+    const failOnDisconnect = opts.failOnDisconnect ?? false;
+    const op = this.outstanding.get(id);
+    const started = performance.now();
+    let delayed = false;
+    while (!this.results.has(id)) {
+      const elapsedMs = Math.round(performance.now() - started);
+      if (softTimeoutMs !== undefined && !delayed && elapsedMs >= softTimeoutMs) {
+        delayed = true;
+        opts.onDelayed?.(elapsedMs);
+      }
+      if (failOnDisconnect && this.connectionLost()) {
+        throw new TestClientError("connection_closed", `connection closed waiting for result of ${id}`, {
+          commandId: id, ...(op && { op }), elapsedMs, timeoutMs, closeCode: this.wsCloseCode,
+        });
+      }
+      if (elapsedMs >= timeoutMs) {
+        throw new TestClientError("receipt_timeout", `timeout waiting for result of ${id}`, {
+          commandId: id, ...(op && { op }), elapsedMs, timeoutMs,
+        });
+      }
+      await Bun.sleep(2);
+    }
+    const elapsedMs = Math.round(performance.now() - started);
+    if (softTimeoutMs !== undefined && !delayed && elapsedMs >= softTimeoutMs) {
+      delayed = true;
+      opts.onDelayed?.(elapsedMs);
+    }
+    return { result: this.results.get(id)!, elapsedMs, delayed };
+  }
+
+  /** Wait for the verified result of command `id`. */
+  async result(id: string, ms = 3000): Promise<CommandResultBody> {
+    return (await this.observeResult(id, { timeoutMs: ms })).result;
+  }
+
+  /** Send a command and wait for its result. Default timeout stays 3000ms for deterministic unit/mock tests. */
+  async call(body: Record<string, unknown>, opts: CommandCallOptions = {}): Promise<CommandResultBody & { id: string }> {
+    const started = performance.now();
     const id = await this.command(body, opts);
-    return { ...(await this.result(id)), id };
+    opts.onQueued?.(Math.round(performance.now() - started));
+    const { result } = await this.observeResult(id, {
+      ...(opts.resultTimeoutMs !== undefined && { timeoutMs: opts.resultTimeoutMs }),
+      ...(opts.softResultTimeoutMs !== undefined && { softTimeoutMs: opts.softResultTimeoutMs }),
+      ...(opts.failOnDisconnect !== undefined && { failOnDisconnect: opts.failOnDisconnect }),
+      ...(opts.onDelayed && { onDelayed: opts.onDelayed }),
+    });
+    return { ...result, id };
   }
 
   /**
    * Seal, sign (with our checkpoint) and send one command; resolves once the relay queued it.
    * `as`: sign with another device's key under our id (a forgery); `list`: build from another view of the list.
    */
-  async command(body: Record<string, unknown>, opts: { id?: string; as?: DeviceIdentity; list?: DeviceList } = {}): Promise<string> {
+  async command(body: Record<string, unknown>, opts: CommandSendOptions = {}): Promise<string> {
     const id = opts.id ?? `cmd_${this.keys.device.slice(4, 10)}_${++this.n}_${Date.now()}`;
+    const op = String(body.op);
+    const failOnDisconnect = opts.failOnDisconnect ?? false;
+    if (failOnDisconnect && this.connectionLost()) {
+      throw new TestClientError("connection_closed", `connection closed before sending ${id}`, {
+        commandId: id, op, elapsedMs: 0, timeoutMs: opts.queueTimeoutMs ?? 3000, closeCode: this.wsCloseCode,
+      });
+    }
     const from = opts.as ? { ...opts.as, device: this.keys.device } : this.keys;
     const env = buildCommand({ list: opts.list ?? this.list, from, to: this.machine.device, id, body: body as { op: string } });
-    this.outstanding.set(id, String(body.op));
+    this.outstanding.set(id, op);
     this.ws!.send(JSON.stringify(env));
-    await until(() => this.inbox.some((m) => m.t === "queued" && m.id === id), 3000, "queued");
+    const queueTimeoutMs = opts.queueTimeoutMs ?? 3000;
+    const started = performance.now();
+    while (!this.inbox.some((m) => m.t === "queued" && m.id === id)) {
+      const elapsedMs = Math.round(performance.now() - started);
+      if (failOnDisconnect && this.connectionLost()) {
+        throw new TestClientError("connection_closed", `connection closed waiting for queued of ${id}`, {
+          commandId: id, op, elapsedMs, timeoutMs: queueTimeoutMs, closeCode: this.wsCloseCode,
+        });
+      }
+      if (elapsedMs >= queueTimeoutMs) {
+        throw new TestClientError("queue_timeout", `timeout waiting for queued`, {
+          commandId: id, op, elapsedMs, timeoutMs: queueTimeoutMs,
+        });
+      }
+      await Bun.sleep(2);
+    }
     return id;
   }
 }
@@ -284,7 +418,7 @@ export interface Fixture {
   /** Registered project `prj_test` → the fixture directory. */
   project: Project;
   /** Start a bosund on the fixture's state.db (call again after `stop` to restart it). */
-  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; runtimeUpdates?: BosundOptions["runtimeUpdates"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"]; nativeProfiles?: BosundOptions["nativeProfiles"]; taskOrchestration?: BosundOptions["taskOrchestration"]; processProof?: BosundOptions["processProof"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
+  bosund(opts?: { machine?: DeviceIdentity; projects?: BosundOptions["projects"]; openAdapter?: AdapterFactory; heartbeatMs?: number; maxRecordBytes?: number; waitForSync?: boolean; waitForDrain?: boolean; limitClock?: LimitClock; github?: BosundOptions["github"]; prCheckoutFixtureRunner?: BosundOptions["prCheckoutFixtureRunner"]; taskMcp?: BosundOptions["taskMcp"]; now?: () => number; appendTimeoutMs?: number; secretTestOptions?: BosundOptions["secretTestOptions"]; blobFetch?: BosundOptions["blobFetch"]; snapshotProofs?: BosundOptions["snapshotProofs"]; discovery?: BosundOptions["discovery"]; runtimeUpdates?: BosundOptions["runtimeUpdates"]; mcpRegistrations?: BosundOptions["mcpRegistrations"]; developmentPorts?: boolean; terminalAccess?: BosundOptions["terminalAccess"]; nativeHistoryEnv?: BosundOptions["nativeHistoryEnv"]; nativeHistoryEnabled?: boolean; artifactBlobs?: BosundOptions["artifactBlobs"]; isThreadArchived?: BosundOptions["isThreadArchived"]; artifactIpc?: boolean; onRelayReady?: BosundOptions["onRelayReady"]; nativeProfiles?: BosundOptions["nativeProfiles"]; taskOrchestration?: BosundOptions["taskOrchestration"]; processProof?: BosundOptions["processProof"] }): Promise<{ bosund: Bosund; store: DaemonStore; identity: MachineIdentity }>;
   /** A thread id committing to the machine (§11.3) and the nonce it commits with. */
   newThread(): { thread: string; nonce: string };
   /** `thread_create` on `prj_test`, then wait for the key grant and subscribe. Returns the thread id. */
@@ -471,10 +605,12 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
         relayBackoff: { minDelayMs: 20, maxDelayMs: 100 },
       });
       const synced = logs.filter((l) => l.startsWith("device list synced")).length;
+      const drained = logs.filter((l) => l.startsWith("mailbox drained")).length;
       await bosund.start();
       running.push({ bosund, store });
       // The first thing a session does is sync the device list from the relay.
       if (opts.waitForSync !== false) await until(() => logs.filter((l) => l.startsWith("device list synced")).length > synced, 3000, "device list sync");
+      if (opts.waitForDrain) await until(() => logs.filter((l) => l.startsWith("mailbox drained")).length > drained, 3000, "mailbox drained");
       return { bosund, store, identity };
     },
     async restartRelay(duringOutage) {

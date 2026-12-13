@@ -1,6 +1,7 @@
 // The Antigravity CLI (`agy acp`, ACP v1) as a Bosun runtime under the `agy_native_default` execution profile
 // (protocol §10.5), on the generic managed-ACP adapter with the agy dialect (`dialect.ts`). agy decides which actions ask
 // for permission, and Bosun does not check the actions it runs without asking. No Bosun MCP server is attached.
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { Env } from "../../config.ts";
 import type { ApprovalChoice, RuntimeAdapter } from "../types.ts";
@@ -35,5 +36,5 @@ export async function openAgyAdapter(config: AgyAdapterConfig): Promise<RuntimeA
 
 /** The native state namespace of the CLI's own conversation store, never read by Bosun. */
 export function agyStateKey(env: Env): string {
-  return "agy:" + resolve(env.HOME ?? "", ".gemini", "antigravity-cli");
+  return "agy:" + resolve(env.HOME || homedir(), ".gemini", "antigravity-cli");
 }

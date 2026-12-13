@@ -253,6 +253,7 @@ export class ThreadRuntime {
   private replacement: SessionReplacement | undefined;
   private binding: NativeSession | undefined;
   private readonly billingAdapters = new WeakMap<RuntimeAdapter, { admission: RuntimeBillingAdmission; closing?: Promise<void> }>();
+  private readonly closingAdapters = new WeakMap<RuntimeAdapter, Promise<void>>();
   private readonly acceptedContext = new Set<string>();
   private runtimeEpochValue: number;
   private taggedHandoff: { run: string; receipt: HandoffReceipt } | undefined;
@@ -1348,7 +1349,20 @@ export class ThreadRuntime {
   private closeNativeAdapter(adapter: RuntimeAdapter, terminateEnrollment = false): Promise<void> {
     const close = () => terminateEnrollment && adapter.terminateEnrollment ? adapter.terminateEnrollment() : adapter.close();
     const billing = this.billingAdapters.get(adapter);
-    const closing = billing ? billing.closing ??= close().then(() => billing.admission.release()) : close();
+    let closing: Promise<void>;
+    if (billing) {
+      closing = billing.closing ??= close().then(() => billing.admission.release());
+    } else if (terminateEnrollment) {
+      closing = close();
+    } else {
+      const existing = this.closingAdapters.get(adapter);
+      if (existing) {
+        closing = existing;
+      } else {
+        closing = close();
+        this.closingAdapters.set(adapter, closing);
+      }
+    }
     if (adapter.idleReleaseMs !== undefined) {
       const exited: Promise<void> = closing.catch(() => {}).finally(() => {
         if (this.nativeClosing === exited) this.nativeClosing = undefined;
@@ -1934,7 +1948,10 @@ export class ThreadRuntime {
   private evict(adapter: RuntimeAdapter, reason?: "runtime_switched"): void {
     if (this.adapter !== adapter) return;
     this.adapter = null;
-    if (adapter.isClosed && this.billingAdapters.has(adapter)) void this.closeNativeAdapter(adapter).catch(() => {});
+    if (adapter.isClosed && !this.closingIdleAdapter &&
+        (this.billingAdapters.has(adapter) || adapter.idleReleaseMs !== undefined)) {
+      void this.closeNativeAdapter(adapter).catch(() => {});
+    }
     this.deps.expireApprovalSession?.(adapter.nativeThreadId, adapter.runtimeGen);
     this.replacement = undefined;
     this.binding = undefined;
@@ -3449,6 +3466,7 @@ export class ThreadRuntime {
       this.expireMcpSessionRules(adapter.runtimeGen);
       await this.closeNativeAdapter(adapter, terminateEnrollment);
     }
+    while (this.nativeClosing) await this.nativeClosing;
     await this.limit.settled();
     await Promise.allSettled([...this.attachmentInputs].map(input => input.release()));
   }
