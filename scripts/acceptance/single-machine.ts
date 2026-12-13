@@ -265,14 +265,18 @@ async function main() {
     await command(["git", "init", "--quiet", "--", project], "Git could not initialize the scratch project");
     await command([bosun, "project", "add", "--id", PROJECT, "--", project], "Bosun could not register the scratch project");
     daemon = startDaemon();
-    await until(async () => {
+    // Presence can precede the first signed model catalog. Explicit models
+    // are rejected until the daemon has advertised them.
+    const model = await until(async () => {
       check(daemon?.exitCode === null, "The daemon exited before discovery");
-      return (await source.machines()).find(row => row.id === machine && row.online);
-    }, "The paired daemon did not publish verified discovery");
+      const writer = (await source.machines()).find(row => row.id === machine && row.online);
+      const models = writer?.runtimes?.find(row => row.id === "claude")?.models;
+      return models?.find(entry => entry.id === MODEL) ?? models?.find(entry => entry.id === "haiku");
+    }, "The paired daemon did not advertise a Claude Haiku model");
 
     pass("Claude tool approval and signed records");
     const thread = await source.createThread({
-      machineId: machine, projectId: PROJECT, runtime: "claude", mode: "approval_required", model: MODEL,
+      machineId: machine, projectId: PROJECT, runtime: "claude", mode: "approval_required", model: model.id,
     });
     await until(async () => (await source.threads()).find(row => row.id === thread), "LiveSession did not see the verified thread");
     const timeline = () => source.timeline(thread, 100);
@@ -286,7 +290,8 @@ async function main() {
       const row = (await timeline()).find(({ item }) => item.kind === "approval" && item.state === "pending");
       return row?.item.kind === "approval" ? row.item : undefined;
     }, "No pending Claude approval arrived. Check the CLI login and approval settings.");
-    check(approval.type === "command" && approval.command.trim() === TOOL, "Claude requested a tool outside the exact allowed command");
+    check(approval.recordType === "command" && approval.approvalBind && approval.command === TOOL,
+      "Claude requested a tool outside the exact allowed command");
     const markerFile = Bun.file(join(project, "bosun-acceptance.txt"));
     check(!await markerFile.exists(), "Tool ran before signed approval");
     await source.approve(thread, approval.id, "approve_once");
