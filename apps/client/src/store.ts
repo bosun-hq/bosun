@@ -57,7 +57,7 @@ import { warningGrouper } from "./data/warning-group";
 import { consentSheet } from "./data/native-profiles";
 import { defaultWorkspaceChoice, workspaceField, workspaceOptions } from "./data/new-thread-workspace";
 import { FORK_COPY, forkableMessages, forkedFromTitle, forkModes, forkRefusal, forkSettleRefusal, type ForkKind, type ForkPreview } from "./data/thread-fork";
-import { dedupeApprovals, workGrouper } from "./data/work-groups";
+import { executionReceipts, dedupeApprovals, workGrouper } from "./data/work-groups";
 import { turnFooters } from "./data/turn-footer";
 import { liveRuns as liveRunsOf, type LiveRuns, NO_LIVE_RUNS, sameLiveRuns } from "./data/tool-run";
 import { lastThoughtId, thoughtPartsRow } from "./data/thought-row";
@@ -550,6 +550,13 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const windowState = signal<TimelineWindow>(emptyWindow);
   const sourceRow = (item: string) => windowState().records.find(({ item: row }) => row.id === item);
   const firstMessage = computed(() => pendingFirstMessage(selectedId()) ?? null);
+  // Binding the local row to a thread id precedes checkout. Only a machine
+  // snapshot or a live run tells us the new workspace is ready.
+  const preparingWorktree = computed(() => {
+    const entry = firstMessage();
+    return entry?.status === "creating" && entry.input.workspace === "worktree" &&
+      snapshotSummary()?.id !== selectedId() && !generating();
+  });
   // Local echo: a message sent from this client shows in its thread the instant it is sent, marked
   // pending, until the record the signed command produced replaces it (by id, never beside it).
   const echoes = signal<readonly Echo[]>([]);
@@ -599,7 +606,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (records.some(item => item.id === entry.itemId)) return records;
     return [{ kind: "user", id: entry.itemId ?? `${entry.localId}:message`, md: entry.text,
       ...(entry.attachments?.length && { attachments: entry.attachments }),
-      meta: firstMessageLabel[entry.status],
+      meta: preparingWorktree() ? "正在准备新工作树…" : firstMessageLabel[entry.status],
       deliveryStatus: entry.status === "creating" ? "sending" : entry.status === "failed" ? "failed" : "accepted",
       ...(entry.status === "failed" && { failed: true }) }, ...records];
   });
@@ -3814,12 +3821,13 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** The agent is thinking with no visible output: a run is active (or about to be) and the last row is
    * finished. Not while the run waits on the person (an approval, question, plan or secret). */
   const thinking = (list: TimelineItem[]) => {
-    if (!working()) return false;
+    if (!working() || preparingWorktree()) return false;
     const last = list.at(-1);
     return !!last && quiet(last) && !(summary()?.waiting.length);
   };
 
   // Consecutive commands, tool calls and reasoning are one 工作记录 line (Desktop-Thread).
+  const linkReceipts = executionReceipts();
   const foldWork = workGrouper();
   // The subagents one parent run started are one row at the first sibling's place.
   const foldSubagents = subagentGrouper();
@@ -3830,7 +3838,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     // A read-only child decides its approvals for the one request only: no remembered scope is offered there.
     const items = dedupeApprovals(readOnlyChild() ? own.map(item => item.kind === "approval" ? onceOnly(item) : item) : own);
     const revealed = match()?.itemId;
-    const shown = filterToolRows(items, preferences.state().value.account.toolDisplay, item => matchesTimelineItem(item, revealed));
+    const shown = linkReceipts(filterToolRows(items, preferences.state().value.account.toolDisplay,
+      item => matchesTimelineItem(item, revealed)), highlight() ?? revealed);
     const thoughts = reasoning();
     // A thought with no text and no known duration has nothing to show: it is no row (neither a placeholder nor a record).
     // Consecutive thoughts are one row (data/work-groups.ts), so this asks about the row of the whole run: a part that is not
@@ -3885,7 +3894,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const subagentRows = (itemId: string): TimelineItem[] => {
     const card = subagent(itemId);
     const own = subagentItems(itemId);
-    const shown = filterToolRows(own, preferences.state().value.account.toolDisplay);
+    const revealed = match()?.itemId;
+    const shown = linkReceipts(filterToolRows(own, preferences.state().value.account.toolDisplay), highlight() ?? revealed);
     const brief: TimelineItem[] = card?.prompt ? [{ kind: "brief", id: `${itemId}:brief`, md: card.prompt, source: selectedId() ?? "",
       at: card.startedAt === undefined ? "" : clockText(card.startedAt),
       // The dispatcher is the main thread's run that started the subagent, not the subagent's own runtime: none when unrecorded.
@@ -4661,6 +4671,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     startProjectThread,
     canStartThread,
     firstMessage,
+    preparingWorktree,
     reasoning,
     /** Re-read delivery evidence; never create a second thread or send under a new command id. */
     refreshFirstMessage: () => {

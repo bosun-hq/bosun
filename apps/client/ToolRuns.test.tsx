@@ -10,6 +10,55 @@ const start = async (scenario: string, wait: string, params: Record<string, stri
 };
 const text = (app: App) => app.texts().join("\n");
 
+test("a completed run with three approved commands opens inline and survives closing and reopening", async () => {
+  const app = await start("commands", "id:worklog:cmd0");
+  for (const close of ["run-close:cmd0", "worklog:cmd0"]) {
+    await app.press("id:worklog:cmd0");
+    await app.waitFor("id:tools-inline:cmd0 >> id:call:cmd0:cmd2");
+    expect(app.shows("id:tools-scroll:cmd0")).toBe(false);
+    for (const label of ["git status", "无匹配", "git diff"]) expect(text(app)).toContain(label);
+    await app.press("id:call:cmd0:cmd1");
+    await app.waitFor("id:approval:receipt1");
+    await app.press("id:call:cmd0:cmd1");
+    await app.press("id:" + close);
+    await app.waitFor("id:tools-inline:cmd0", { state: "gone" });
+  }
+});
+
+test("approved commands and reasoning form one disclosure with per-command receipts", async () => {
+  const app = await start("approved", "id:worklog:thought");
+  expect(text(app)).toContain("已运行 3 条命令");
+  expect(text(app)).not.toContain("先核对工作区状态。");
+  expect(app.shows("id:approval:receipt0")).toBe(false);
+  expect(app.shows("id:run-marks:thought")).toBe(false);
+  await app.press("id:worklog:thought");
+  await app.waitFor("id:call:thought:cmd2");
+  expect(text(app)).toContain("无匹配");
+  await app.press("id:call:thought:thought");
+  await app.waitFor("text:先核对工作区状态。");
+  await app.press("id:call:thought:cmd1");
+  await app.waitFor("id:approval:receipt1");
+  expect(app.shows("id:approval:receipt0")).toBe(false);
+  expect(text(app)).toContain("未找到匹配项 · 退出码 1");
+  await app.press("id:receipt-toggle:receipt1");
+  await app.waitFor("id:receipt-action:receipt1");
+  await app.press("id:worklog:thought");
+  await app.waitFor("id:approval:receipt1", { state: "gone" });
+});
+
+test("a phone keeps the work log compact with the receipt below its command", async () => {
+  const app = await open("./testing/ToolCardsApp.tsx", { platform: "ios", width: 390, height: 844, clock: {},
+    host: { params: { scenario: "approved", phone: "1" } } });
+  await app.waitFor("id:worklog:thought");
+  expect(app.shows("id:approval:receipt0")).toBe(false);
+  await app.press("id:worklog:thought");
+  await app.waitFor("id:call:thought:cmd0");
+  await app.press("id:call:thought:cmd0");
+  await app.waitFor("id:approval:receipt0");
+  await app.press("id:receipt-toggle:receipt0");
+  await app.waitFor("id:receipt-action:receipt0");
+});
+
 test("a run settled well is one quiet line with its sentence; its rows are mounted only when it opens", async () => {
   const app = await start("settled", "id:worklog:c1");
   expect(app.shows("id:run-sentence:c1")).toBe(true);

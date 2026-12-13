@@ -1,6 +1,7 @@
 // What the composer's mode pill shows and offers, from the thread's reported mode, its machine's caps and
 // a mode the person has asked for. Pure: the store and the tests both use it.
 // Permissions only narrow (AGENTS.md hard rule 4): nothing here shows or offers a mode above the cap.
+import { usesWorkspaceSandbox } from "./runtime-registry";
 import { isPermissionMode, MODE_LABEL, offers, PERMISSION_MODES, strictestMode, type PermissionCaps, type PermissionMode } from "./permissions";
 
 /** A mode from what a thread reports: a canonical id or a label. The legacy 自动 and `auto` are
@@ -50,9 +51,23 @@ export function shownModeLabel(reported: string, caps: PermissionCaps | null): s
   return MODE_LABEL[strictestMode(mode, caps.cap)];
 }
 
+const sandboxModes: Record<PermissionMode, string> = {
+  read_only: "本线程可运行只读命令，不能修改文件",
+  approval_required: "本线程可直接运行可信的只读命令，其他命令需审批",
+  auto_edit: "本线程可直接编辑工作区，部分命令仍需审批",
+  full_access: "本线程将关闭沙箱，可修改项目外的文件，不再询问",
+};
+
+export function modeConfirmation(mode: PermissionMode, runtime?: string): string | undefined {
+  if (!usesWorkspaceSandbox(runtime)) return undefined;
+  if (mode === "full_access") return "将关闭沙箱，允许直接运行命令和修改项目外的文件，不再逐条询问。";
+  return sandboxModes[mode] + "。";
+}
+
 /** One-sentence Chinese description for each mode item: (a) ask behavior, (b) scope, (c) when it takes effect. */
-export function modeMenuDescription(mode: PermissionMode, immediate: boolean): string {
+export function modeMenuDescription(mode: PermissionMode, immediate: boolean, runtime?: string): string {
   const timing = immediate ? "立即对后续操作生效" : "本轮结束后生效";
+  if (usesWorkspaceSandbox(runtime)) return `${sandboxModes[mode]}，${timing}。`;
   switch (mode) {
     case "read_only":
       return `本线程仅允许只读查看，不再放行改文件或执行命令；${timing}。`;

@@ -218,11 +218,20 @@ export const readCodexAccountViaAppServer: CodexAccountReader = async (binary, e
     return await Promise.race([
       (async (): Promise<CodexAccountResponse> => {
         await server.initialize();
-        const revision = quotaRevision = accountRevision;
+        quotaRevision = accountRevision;
         modelRevision = catalogRevision;
+        const restartAfterRouting = () => {
+          // Only a single routing-ready notice during the initial identity read
+          // may start a new read. Never retry a quota RPC or an account switch.
+          if (mode !== "quota" || !expectedLocalAccount || catalogRevision !== modelRevision ||
+              accountRevision !== quotaRevision + 1) return false;
+          quotaRevision = accountRevision;
+          return true;
+        };
         quota = mode === "inventory"
           ? { account: await server.request("account/read", { refreshToken: false }), rateLimits: null }
-          : await readBoundCodexQuota(server, true, () => accountRevision !== revision, expectedLocalAccount, mode === "quota");
+          : await readBoundCodexQuota(server, true, () => accountRevision !== quotaRevision,
+            expectedLocalAccount, mode === "quota", restartAfterRouting);
         if (mode === "quota") return quota;
         if (mode === "inventory" && modelRevision !== catalogRevision) return changedAccount(quota.account);
         if (!obj(obj(quota.account)?.account)) return quota;
@@ -262,11 +271,14 @@ export async function readCodexQuota(server: Pick<AppServer, "request">): Promis
 }
 
 async function readBoundCodexQuota(server: Pick<AppServer, "request">, excludeResetCreditDetails: boolean,
-  accountChanged: () => boolean, expectedLocalAccount?: string, propagateRateLimit = false): Promise<CodexAccountResponse> {
+  accountChanged: () => boolean, expectedLocalAccount?: string, propagateRateLimit = false,
+  restartAfterRouting?: () => boolean): Promise<CodexAccountResponse> {
   const account = await server.request("account/read", { refreshToken: false });
   const active = activeCodexAccount(account);
-  if (!active || (expectedLocalAccount !== undefined && active !== expectedLocalAccount) || accountChanged()) {
-    return { account, rateLimits: null };
+  if (!active || (expectedLocalAccount !== undefined && active !== expectedLocalAccount)) return { account, rateLimits: null };
+  if (accountChanged()) {
+    if (!restartAfterRouting?.()) return { account, rateLimits: null };
+    return readBoundCodexQuota(server, excludeResetCreditDetails, accountChanged, active, propagateRateLimit);
   }
   const rateLimits = await server.request("account/rateLimits/read", { excludeResetCreditDetails, supportsLunaReserve: false }).catch((error: unknown) => {
     if (propagateRateLimit && extractRateLimitWait(error, Date.now()).rateLimited) throw error;

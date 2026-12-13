@@ -1,6 +1,7 @@
 import { projectSecret } from "./secrets";
 import { isProjectId } from "@bosun/identity";
-import { LIMIT_ITEM, normalizePermissionMode, parseTaskRecord, readMessageVia, reasoningDuration, RUN_PROGRESS_BLOCKERS, type PermissionApprovalScope, type RecordBody, type WorkspaceView } from "@bosun/protocol";
+import { sha256 } from "@bosun/crypto";
+import { b64u, LIMIT_ITEM, normalizePermissionMode, parseTaskRecord, readMessageVia, reasoningDuration, RUN_PROGRESS_BLOCKERS, type PermissionApprovalScope, type RecordBody, type WorkspaceView } from "@bosun/protocol";
 import { projectArtifactRecord } from "./artifacts";
 import { type ActionTarget, argvText } from "./approval-confirm";
 import { formatApprovalCommandDisplay, visibleApprovalText } from "./approval-display";
@@ -16,7 +17,7 @@ import { PR_SNAPSHOT_ITEM } from "./pull-requests";
 import { toolSearchLine, toolSearchTerms, TOOL_SEARCH_TITLE, TOOL_SEARCH_TOOL } from "./tool-search";
 import { clipText, NETWORK_TITLE, plainValue, SANDBOX_NETWORK_TOOL, sandboxNetworkTarget } from "./network-host";
 import { toolArgs, toolLabel, localizedReason, BUILTIN_SERVER } from "./tool-labels";
-import { commandRow, compactionRow, errorRow, fileChangeRow, noticeRow, questionRow, recordAttachments, toolCallRow } from "./record-rows";
+import { commandLine, commandRow, compactionRow, errorRow, fileChangeRow, noticeRow, questionRow, recordAttachments, toolCallRow } from "./record-rows";
 import { subagentItem, subagentTag } from "./subagent";
 import type { RunLabel } from "./run-labels";
 import { namedByPrompt, threadDisplayTitle } from "./threadTitle";
@@ -424,9 +425,36 @@ function planReviewItem(body: RecordBody, context?: RecordWriterContext): PlanRe
   };
 }
 
+function nativeShell(value: unknown): string {
+  const input = object(value);
+  return text(input.command) || text(input.cmd) || text(input.CommandLine);
+}
+
+const shellDigest = (shell: string) => b64u(sha256(new TextEncoder().encode(shell)));
+
 export function timelineItem(body: RecordBody, context?: RecordWriterContext): TimelineItem | undefined {
   const item = projectedItem(body, context);
   const subagent = subagentTag(body.data);
+  // Pair by the originating operation, never by command text or adjacency.
+  if (((body.kind === "command" || body.kind === "tool_call") && item?.kind === "worklog" && item.call && !item.call.generatedImage) ||
+      (item?.kind === "approval" && (item.recordType === "command" || item.recordType === "tool"))) {
+    const n = body.native;
+    // ACP and several native runtimes identify calls within a thread without a turn id.
+    if (body.run && n?.provider && n.thread && n.item) {
+      item.executionKey = JSON.stringify([body.run, subagent ?? null, n.provider, n.thread, n.turn ?? null, n.item]);
+      // An ACP peer can announce a generic tool before supplying the execute shape on
+      // its permission request. Keep the tool's own input available for the linked row.
+      if (runtimeById(n.provider)?.approvals?.ownCallCard) {
+        if (item.kind === "worklog" && item.call?.kind === "mcp" && body.data.server === n.provider) {
+          const shell = nativeShell(body.data.input);
+          if (shell) item.executionPreview = { code: commandLine(shell, true), digest: shellDigest(shell) };
+        } else if (item.kind === "approval" && item.actionKind === "command" && item.tool?.server === n.provider) {
+          const shell = text(object(body.data.command).shell);
+          if (shell && shell === nativeShell(object(item.toolInput).rawInput)) item.executionDigest = shellDigest(shell);
+        }
+      }
+    }
+  }
   return item && subagent ? { ...item, subagent } : item;
 }
 

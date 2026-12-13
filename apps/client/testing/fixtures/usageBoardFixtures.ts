@@ -70,7 +70,8 @@ export function usageBoardMachines(machines: readonly Machine[], now: number): M
     })).values()];
     // Each bucket is split over two models of its runtime with most input read from the cache. Claude's are both priced;
     // of Codex's, only the first is (codex-auto-review has no price).
-    const split = (row: { runtime: "claude" | "codex"; account: string | null; input: number; output: number; costUsd: number }) => {
+    const split = (row: Pick<UsageSummaryDay, "runtime" | "account" | "input" | "output" | "costUsd">) => {
+      if (row.runtime !== "claude" && row.runtime !== "codex") return [];
       const [main, other] = row.runtime === "claude" ? ["claude-opus-5-5", "claude-fable-5-2"] : ["gpt-6-astra", "codex-auto-review"];
       const part = (model: string, input: number, output: number) => ({
         runtime: row.runtime, account: row.account, model, input, output,

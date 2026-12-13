@@ -1520,15 +1520,20 @@ export class ThreadRuntime {
         }
       }
       const native = store.nativeSession(this.thread, cmd.runtime)?.native ?? null;
+      // Commit the intersection, including the outgoing runtime for older headers
+      // that may still carry a mode the adapter could not enforce.
+      const capFor = (runtime: string) => can(runtime, "permissionModes")
+        ? this.deps.openAdapter.permissionModeCap?.(runtime) ?? "approval_required" : "approval_required";
+      const mode = normalizePermissionMode(effectiveMode(effectiveMode(this.info.mode, capFor(this.info.runtime)), capFor(cmd.runtime)))!;
       this.writer.atomic(() => {
         if (profilesEnforced()) {
           // The profile is set or removed in the write that changes the runtime, bound to the new epoch.
           const { profile: _previous, ...data } = header.data;
-          this.writer.write({ ...header, data: { ...data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings,
+          this.writer.write({ ...header, data: { ...data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, mode, ...settings,
             ...(profile && { profile: headerProfile(profile, epoch + 1) }) } });
           store.profiles?.dropException(this.thread);
         } else {
-          this.writer.write({ ...header, data: { ...header.data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, ...settings } });
+          this.writer.write({ ...header, data: { ...header.data, runtime: cmd.runtime, runtimeEpoch: epoch + 1, mode, ...settings } });
         }
         for (const kind of [...PENDING_KINDS, "secret_request"]) {
           for (const waiting of store.items(this.thread, kind, "waiting")) {
@@ -1537,6 +1542,7 @@ export class ThreadRuntime {
           }
         }
         store.setRuntimeRoute(this.thread, cmd.runtime, settings.model, native);
+        if (mode !== this.info.mode) store.setPermissionMode(this.thread, mode);
         store.updateThreadSettings(this.thread, this.info.model ? { model: this.info.model } : {}, settings);
         store.setRuntimeHandoff(this.thread, { epoch: epoch + 1, source });
         if (pauseId !== undefined) {
@@ -1547,7 +1553,7 @@ export class ThreadRuntime {
       // Eviction drops the endpoint before any await and therefore before the next dispatch.
       this.runtimeEpochValue = epoch + 1;
       const closing = this.closeAdapter("runtime_switched");
-      Object.assign(this.info, { runtime: cmd.runtime, model: settings.model, nativeThread: native });
+      Object.assign(this.info, { runtime: cmd.runtime, mode, model: settings.model, nativeThread: native });
       this.acceptedContext.clear();
       this.taggedHandoff = undefined;
       await closing.catch(() => { this.deps.log(`retired adapter close failed thread=${this.thread}`); });

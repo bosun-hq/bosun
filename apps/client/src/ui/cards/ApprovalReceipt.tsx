@@ -71,6 +71,8 @@ export function ApprovalReceipt(props: {
   ids?: { root: string; result: string };
   /** Inside a subagent's card: no side padding. */
   compact?: boolean;
+  /** Already nested under the tool call. The exact action remains in the disclosure. */
+  inCall?: boolean;
 }) {
   const s = props.store;
   const id = () => props.item().id;
@@ -92,7 +94,7 @@ export function ApprovalReceipt(props: {
           <ShieldGlyph tone={receipt().tone} />
           <View class="min-w-0 flex-1 flex-row items-center gap-x-1.5 gap-y-0.5" classList={{ "flex-wrap": !!wholeSummary(props.item()) }}>
             <If when={receipt().lead}><Text testID={`receipt-lead:${id()}`} class="text-[13px] text-subtitle">{receipt().lead}</Text></If>
-            <ToolChip testID={`receipt-tool:${id()}`} text={receipt().chip} whole={wholeSummary(props.item())} />
+            <If when={!props.inCall}><ToolChip testID={`receipt-tool:${id()}`} text={receipt().chip} whole={wholeSummary(props.item())} /></If>
             <If when={receipt().trail}><Text testID={`receipt-trail:${id()}`} class="text-[13px] text-subtitle">{receipt().trail}</Text></If>
           </View>
         </View>

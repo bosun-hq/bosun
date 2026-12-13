@@ -135,7 +135,7 @@ export interface RuntimeDescriptor {
     readonly bosunMcp: boolean;
     /** Project MCP registrations are forwarded to it. */
     readonly projectMcp: boolean;
-    /** Bosun permission modes and approval rules apply, beyond `approval_required`; published as `permissionCaps`. */
+    /** Bosun permission modes apply beyond `approval_required`; published as `permissionCaps`. */
     readonly permissionModes: boolean;
     /** Imported native history continues on it. */
     readonly nativeHistory: boolean;

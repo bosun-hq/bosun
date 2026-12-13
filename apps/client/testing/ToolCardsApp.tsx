@@ -55,6 +55,21 @@ const scenarios: Record<string, RecordBody[]> = {
     run("check", "bun test", { exitCode: 0, output: "3 passed" }), read("d", "/work/d.ts"), read("e", "/work/e.ts"),
     grep("g1", "one"), grep("g2", "two"), grep("g3", "three"), say("done", "完成"),
   ],
+  approved: [
+    ask("检查工作树"),
+    record("reasoning", "thought", { summary: ["先核对工作区状态。"] }),
+    ...["git status", "rg 'a|b' file", "git diff"].flatMap((command, i) => {
+      const native = { provider: "codex", thread: "thread", turn: "turn", item: "call-" + i };
+      const feedback = i === 1 ? { exitCode: 1, outputBytes: 0,
+        commandActions: [{ type: "search", query: "a|b", command }] } : { exitCode: 0 };
+      return [
+        { ...run("cmd" + i, command, feedback, i === 1 ? "failed" : "completed"), native },
+        { ...record("approval_request", "receipt" + i, { type: "command", request: "req" + i, command: { shell: command },
+          choices: ["approve_once", "decline"], scope: ["once"], resolution: { decision: "approve_once", by: "dev_test", at: 1 } }), native },
+      ];
+    }),
+    say("done", "检查完成。"),
+  ],
   // Two or more calls: one line with the sentence; everything settled well, so a quiet check.
   settled: [
     ask("看下签名校验"), read("c1", "/work/pay/src/sign.py", "completed", 400), read("c2", "/work/pay/src/callback.py"), grep("c3", "SignatureMismatch"),
@@ -168,7 +183,7 @@ class Source extends FakeDataSource {
 }
 
 const scenario = String(host.params.scenario ?? "settled");
-const records = scenarios[scenario] ?? scenarios.settled!;
+const records = scenario === "commands" ? scenarios.approved!.filter(row => row.kind !== "reasoning") : scenarios[scenario] ?? scenarios.settled!;
 const items = records.flatMap(body => timelineItem(body) ?? []);
 const source = new Source({ connectDelayMs: 0, timelineFixture: (thread, fallback) => thread === "t-sync" ? items : fallback });
 
@@ -199,7 +214,7 @@ mount(() => {
         <View class="gap-1 py-4">
           <If when={shown()}>
             <Each of={store.displayItems()} key={(item: TimelineItem) => item.id}>
-              {(item) => <TimelineRow item={item} store={store} />}
+              {(item) => <TimelineRow item={item} store={store} phone={host.params.phone === "1"} />}
             </Each>
           </If>
         </View>

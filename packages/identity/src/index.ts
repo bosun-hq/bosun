@@ -74,7 +74,7 @@ export { runtimeQuotaAccountAlias, runtimeQuotaWindowId } from "./runtime-quota.
 
 export {
   compareUsageModelBuckets, isUsageModelId, readUsageSummary, shiftUsageDay, USAGE_ACCOUNTS_PER_RUNTIME, USAGE_CLOCK_SKEW_MS, USAGE_DAYS,
-  USAGE_CALENDAR_DAYS, USAGE_CALENDAR_WEEKS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS, USAGE_RUNTIMES, USAGE_STALE_MS,
+  USAGE_CALENDAR_DAYS, USAGE_CALENDAR_WEEKS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS, USAGE_QUOTA_RUNTIMES, USAGE_RUNTIMES, USAGE_STALE_MS,
   USAGE_MODEL_DAY_ROWS, USAGE_MODEL_HOUR_ROWS, type UsageModelBucket, type UsageModelBreakdown,
   type UsageRuntime, type UsageSummary, type UsageSummaryAccount, type UsageSummaryDay,
   type UsageSummaryExtension, type UsageSummaryHour,

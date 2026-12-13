@@ -438,7 +438,10 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
   const hovered = signal<string | null>(null);
   const sending = () => props.item().deliveryStatus === "sending";
   const sendPhase = createLoadPhase(sending, () => props.item().id);
-  const displayMeta = () => sending() && sendPhase() === "slow" ? "正在等待机器确认发送…" : props.item().meta;
+  const displayMeta = () => {
+    if (!sending() || sendPhase() !== "slow") return props.item().meta;
+    return props.store.preparingWorktree() ? "正在准备新工作树，完成后自动发送…" : "正在等待机器确认发送…";
+  };
   const menuSig = computed(() =>
     props.phone && !sending() && props.onMessageMenu ? mobileMenuSignature(props.item(), props.store) : "",
   );

@@ -109,7 +109,7 @@
   "agyState": false,
   "permissionModeCap": [
    ["claude","full_access"],
-   ["codex",null],
+   ["codex","full_access"],
    ["dsh",null],
    ["agy",null],
    ["other",null]
@@ -228,7 +228,7 @@
   "agyState": true,
   "permissionModeCap": [
    ["claude","full_access"],
-   ["codex",null],
+   ["codex","full_access"],
    ["dsh",null],
    ["agy",null],
    ["other",null]
@@ -270,7 +270,7 @@
   "agyState": false,
   "permissionModeCap": [
    ["claude","full_access"],
-   ["codex",null],
+   ["codex","full_access"],
    ["dsh",null],
    ["agy",null],
    ["other",null]
@@ -298,7 +298,7 @@
   "agyState": true,
   "permissionModeCap": [
    ["claude","full_access"],
-   ["codex",null],
+   ["codex","full_access"],
    ["dsh",null],
    ["agy",null],
    ["other",null]

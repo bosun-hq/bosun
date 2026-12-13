@@ -2,6 +2,7 @@
 import { appendFileSync } from "node:fs";
 
 interface Params {
+  summary?: string;
   model?: string;
   effort?: string;
   serviceTier?: string;
@@ -584,6 +585,7 @@ if (import.meta.main) {
           item({ type: "agentMessage", id: "answer", text: "Fixture answer", completedAtMs: promptAt + 32_248 });
           event("turn/completed", { turn: { ...turn("completed"), durationMs: 32_556 } });
         } else if (scenario === "reasoning-observations") {
+          if (params.summary !== "auto") fault("expected automatic reasoning summaries");
           const reasoning = { type: "reasoning", id: "thought", summary: [], content: [] };
           item({ ...reasoning, summary: ["First "] }, false);
           event("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 1, delta: "Second section" });

@@ -110,6 +110,26 @@ describe.each([false, true])("admission with enforcement %p", enforced => {
     expect(toCodex.data).not.toHaveProperty("profile");
   });
 
+  test("a fixed-mode runtime narrows the signed thread and cannot restore elevated access on return", async () => {
+    h = await profileHarness({ signedRelay: true });
+    setProfileEnforcement(enforced);
+    const daemon = await h.start({ openAdapter: Object.assign(h.native.open, {
+      permissionModeCap: (runtime: string) => runtime === "codex" ? "full_access" : undefined,
+    }) });
+    for (const mode of ["auto_edit", "full_access"]) {
+      const { thread } = await create(h, "codex");
+      const call = (body: Record<string, unknown>) => h!.fx.client.call(body);
+      expect(await call({ op: "permission_mode_set", thread, mode })).toMatchObject({ outcome: "accepted" });
+      expect(header(daemon, thread).data.mode).toBe(mode);
+      for (const req of [switchBody(thread, "dsh", 0, enforced ? { profile: PROFILE } : {}), switchBody(thread, "codex", 1)]) {
+        expect(await call(req)).toMatchObject({ outcome: "accepted" });
+        expect(daemon.store.thread(thread)?.mode).toBe("approval_required");
+        const signed = await h.fx.client.waitFor(thread, b => b.kind === "thread" && b.data.runtimeEpoch === req.expectedRuntimeEpoch + 1, "runtime switch");
+        expect(signed.data.mode).toBe("approval_required");
+      }
+    }
+  });
+
   test("thread_settings", async () => {
     h = await profileHarness();
     setProfileEnforcement(enforced);

@@ -10,6 +10,7 @@
 // goes on, unless the reader scrolled away from it.
 import { computed, effect, platform, Scroll, type ScrollEvent, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { asGroup } from "../a11y";
+import { ApprovalReceipt } from "./ApprovalReceipt";
 import {
   followTail, holdTail, lineLabel, lineText, pinsLabel, pinsText, reveal, revealPins, revealStep, showAll, windowLabel, windowOf, type WindowLine, type WindowState, type WindowStep,
   WINDOW_CARD,
@@ -272,8 +273,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
       if (held !== state) patch(held);
     }
   };
-  // The same area holds a short list and a long one (rows keep their place and focus as the ninth arrives); it starts at the
-  // top with more below when it begins to scroll.
+  // Scroll only a long list. Open details are stored by call id across the threshold.
   effect(() => { if (scrolls()) edges.set(START_EDGES); });
   let seen = 0;
   effect(() => {
@@ -357,7 +357,8 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
                   {(description) => <>{description()}</>}
                 </If>
               </Text>
-              <If when={exit(c())}>{(code) => <Text class="text-xs tabular-nums text-danger">{`退出码 ${code()}`}</Text>}</If>
+              <If when={c().noMatches}><Text class="text-xs text-description">无匹配</Text></If>
+              <If when={!c().noMatches && exit(c())}>{(code) => <Text class="text-xs tabular-nums text-danger">{`退出码 ${code()}`}</Text>}</If>
               <If when={state(c()) === "interrupted"}><Text class="text-xs text-description">已中断</Text></If>
               <If when={state(c()) === "unknown"}><Text class="text-xs text-description">未完成</Text></If>
               <Text class="text-xs tabular-nums text-description">{c().duration}</Text>
@@ -400,6 +401,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
                     </View>
                   )}
                 </If>
+                <If when={c().receipt}>{receipt => <ApprovalReceipt item={receipt} store={s} compact inCall />}</If>
                 <If when={c().args}>{(args) => <Args id={`call-args:${props.item().id}:${c().id}`} rows={args()} />}</If>
                 <If when={c().thought} else={
                   <If when={body(c())} else={<Text class="rounded-lg bg-fill-weak px-2.5 py-2 text-xs text-description">{out()}</Text>}>
@@ -451,20 +453,29 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
         </View>
       </If>
       <View class="relative" ref={measured(`tools-area:${props.item().id}`)}>
-        <Scroll
-          {...asGroup}
-          testID={`tools-scroll:${props.item().id}`}
-          accessibilityLabel={scrolls() || view().mode !== "all" ? windowLabel(view()) : undefined}
-          ref={(node) => { area = node; }}
-          onScroll={onScroll}
-          scrollEventThrottle={50}
-          scrollbar={scrolls()}
-          scrollable={scrolls()}
-          contentClass="gap-0.5"
-          style={{ maxHeight: scrolls() ? STEP_AREA_HEIGHT : undefined }}
-        >
-          {list()}
-        </Scroll>
+        {/* Short histories belong to the timeline. A disabled nested native scroller
+            can leave a blank viewport between the disclosure and its close button. */}
+        <If when={listScrolls(rows().length)} else={
+          <View testID={`tools-inline:${props.item().id}`} class="min-w-0 gap-0.5"
+            accessibilityLabel={view().mode !== "all" ? windowLabel(view()) : undefined}>
+            {list()}
+          </View>
+        }>
+          <Scroll
+            {...asGroup}
+            testID={`tools-scroll:${props.item().id}`}
+            accessibilityLabel={scrolls() || view().mode !== "all" ? windowLabel(view()) : undefined}
+            ref={(node) => { area = node; }}
+            onScroll={onScroll}
+            scrollEventThrottle={50}
+            scrollbar={scrolls()}
+            scrollable={scrolls()}
+            contentClass="gap-0.5"
+            style={{ maxHeight: scrolls() ? STEP_AREA_HEIGHT : undefined }}
+          >
+            {list()}
+          </Scroll>
+        </If>
         {/* The edges that have more behind them fade into the card; touches go through the strips. */}
         <If when={scrolls() && edges().top}>
           <View testID={`fade-top:${props.item().id}`} ref={measured(`fade-top:${props.item().id}`)} class="pointer-events-none absolute left-0 right-0 top-0"

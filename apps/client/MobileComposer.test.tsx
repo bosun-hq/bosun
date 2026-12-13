@@ -348,7 +348,7 @@ test("the permission button opens the permission sheet: the modes in one card, �
   await app.press("id:mode");
   await app.waitFor("id:mode-sheet");
   const body = text(app);
-  for (const s of ["权限", "只读", "本线程仅允许只读查看，不再放行改文件或执行命令", "需审批", "本线程在修改文件和执行命令前都会先询问你", "自动编辑", "本线程修改项目内文件不再询问，执行命令仍会询问", "完全放行", "不再询问"]) expect(body).toContain(s);
+  for (const s of ["权限", "只读", "可运行只读命令，不能修改文件", "需审批", "可信的只读命令", "自动编辑", "可直接编辑工作区", "完全放行", "关闭沙箱"]) expect(body).toContain(s);
   expect(app.shows("id:mode-option:auto_edit")).toBe(true);
   expect(app.shows("id:mode-option:full_access")).toBe(true);
   // A stricter mode applies at once and closes the sheet.

@@ -45,13 +45,16 @@ test("a cap hides the modes above it, and a mode the machine does not advertise 
   expect(options(app)).toEqual(["approval_required"]);
 });
 
-test("a machine without caps keeps the legacy pill and no menu", async () => {
+test("a machine without caps shows a static label and becomes interactive when caps arrive", async () => {
   const app = await start();
   await app.press("id:no-caps");
   expect(pill(app, "需审批")).toBe(true);
-  await app.press("id:mode");
-  await app.wait(300);
+  expect(app.shows("id:mode-fixed")).toBe(true);
   expect(options(app)).toEqual([]);
+  await app.press("id:cap-auto-edit");
+  await app.waitFor("id:mode-fixed", { state: "gone" });
+  await app.press("id:mode");
+  await app.waitFor("id:mode-option:auto_edit");
 });
 
 test("on an idle thread the change goes out at once and shows the effective mode", async () => {
@@ -107,7 +110,7 @@ test("完全放行 asks once per thread, and cancel changes nothing", async () =
   await app.press("id:mode");
   await app.press("id:mode-option:full_access");
   await app.waitFor("id:mode-full-confirm");
-  expect(app.shows("text:智能体会直接运行命令、修改文件，不再逐条询问。")).toBe(true);
+  expect(app.shows("text:将关闭沙箱，允许直接运行命令和修改项目外的文件，不再逐条询问。")).toBe(true);
   await app.press("id:mode-full-cancel");
   await app.wait(200);
   expect(app.shows("id:mode-full-confirm")).toBe(false);

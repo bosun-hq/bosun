@@ -61,6 +61,23 @@ async function fixture() {
   return { source, store };
 }
 
+test("worktree preparation precedes thinking, including after local id binding", async () => {
+  const { source, store } = await fixture();
+  try {
+    const sent = store.startProjectThread({ ...input, projectId: "prj_fixture", workspace: "worktree" }, "First task", location);
+    const submission = source.submissions[0]!;
+    expect(store.preparingWorktree()).toBe(true);
+    submission.prepared?.({ thread: "canonical", item: "first-user" });
+    submission.queued();
+    expect(store.displayItems()).toMatchObject([{ kind: "user", md: "First task", meta: "正在准备新工作树…" }]);
+    source.publish("canonical", "First task");
+    submission.resolve({ thread: "canonical", message: "accepted" });
+    await sent;
+    expect(store.preparingWorktree()).toBe(false);
+    expect(store.items()).toMatchObject([{ id: "first-user", kind: "user", md: "First task" }]);
+  } finally { store.dispose(); }
+});
+
 test("first send synchronously opens a pending conversation, with no transport queue notice or fabricated acceptance", async () => {
   const { source, store } = await fixture();
   try {

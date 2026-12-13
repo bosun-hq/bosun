@@ -14,8 +14,8 @@
 // - `turn_context.payload`: `model`, `cwd` of the turns that follow.
 // - `event_msg.payload.type = "token_count"`: `info.total_token_usage` (running total; may repeat) and
 //   `rate_limits` (same shape as `account/rateLimits/read`, snake_case).
-// - `token_usage_record.payload.thread_token_usage` is the same running total in newer rollouts.
-//   Usage is the delta of totals, including when both event forms report the same request.
+// - `token_usage_record.payload.thread_token_usage` is a thread-wide running total.
+//   A paired token_count can restart independently. Never subtract one counter from the other.
 //   `input_tokens` includes cache reads and writes; `output_tokens` includes reasoning.
 import { isUsageModelId, type UsageRuntime } from "@bosun/identity";
 import type { RuntimeId } from "../runtimes.ts";
@@ -181,6 +181,9 @@ export interface CodexFileContext {
   model: string | null;
   cwd: string | null;
   total: CodexTotals | null;
+  record?: boolean;
+  otherTotal?: CodexTotals;
+  unpaired?: CodexTotals;
   thread?: string;
   metaRead?: boolean;
   modelProviderIsOpenAI?: boolean;
@@ -269,9 +272,19 @@ export function parseCodexLine(line: string, ctx: CodexFileContext): ParsedLine 
   const total = codexTotals(usageRecord ? payload.thread_token_usage : info?.total_token_usage);
   const last = codexTotals(usageRecord ? payload.usage : info?.last_token_usage);
   if (!total) return result;
-  const prev = ctx.total;
+  const previous = ctx.total;
+  const switching = previous && ctx.record !== undefined && ctx.record !== usageRecord;
+  // Two consecutive representations can describe the very same request even
+  // when their totals have diverged (e.g. after compaction). Pair only once.
+  const twin = switching && last && ctx.unpaired && sameCodexCounts(last, ctx.unpaired);
+  const prev = switching ? ctx.otherTotal : previous;
   let delta: CodexTotals | null;
-  if (prev && total.input >= prev.input && total.cached >= prev.cached && total.output >= prev.output && total.reasoning >= prev.reasoning) {
+  if (switching && (twin || sameCodexCounts(previous, total))) {
+    delta = null;
+  } else if (switching && (!prev || !sameCodexCounts(prev, previous))) {
+    // The other stream may already have covered some of this counter's jump.
+    delta = prev && sameCodexCounts(prev, total) ? null : last;
+  } else if (prev && total.input >= prev.input && total.cached >= prev.cached && total.output >= prev.output && total.reasoning >= prev.reasoning) {
     delta = {
       input: total.input - prev.input,
       cached: total.cached - prev.cached,
@@ -284,7 +297,11 @@ export function parseCodexLine(line: string, ctx: CodexFileContext): ParsedLine 
     // A first or restarted running total may already include earlier requests.
     delta = last;
   }
+  if (switching) ctx.otherTotal = previous;
+  ctx.record = usageRecord;
   ctx.total = total;
+  if (delta && last && delta.input + delta.output > 0) ctx.unpaired = last;
+  else delete ctx.unpaired;
   const rawModel = str(payload.model) ?? ctx.model;
   const override = Object.hasOwn(payload, "model_provider");
   const isOpenAI = override ? payload.model_provider === "openai" : ctx.modelProviderIsOpenAI;
@@ -300,9 +317,9 @@ export function parseCodexLine(line: string, ctx: CodexFileContext): ParsedLine 
   if (!delta || delta.input + delta.output === 0) {
     // The rich record can follow its token_count twin after that count is already stored.
     // The turn, model, served provider, running totals and last request must all agree.
-    if (usageRecord && pending && prev && last && speed && str(payload.turn_id) === pending.turn &&
+    if (usageRecord && pending && previous && last && speed && str(payload.turn_id) === pending.turn &&
         thread === pending.event.thread && model === pending.event.model && publicModel === pending.event.publicModel &&
-        sameCodexCounts(prev, total) && sameCodexCounts(last, pending.last)) {
+        sameCodexCounts(previous, total) && sameCodexCounts(last, pending.last)) {
       result.speedCorrection = { ...pending.event, speed };
     }
     return result;

@@ -1,7 +1,7 @@
 import {
   compareUsageModelBuckets, isUsageModelId, LIMIT_WINDOWS, runtimeLimitIsCurrent, runtimeQuotaAccountAlias, USAGE_ACCOUNTS_PER_RUNTIME,
   USAGE_MODEL_DAY_ROWS, USAGE_MODEL_HOUR_ROWS, type UsageModelBucket, type UsageModelBreakdown,
-  USAGE_RUNTIMES, type UsageRuntime, type UsageSummary, type UsageSummaryAccount, type UsageSummaryDay, type UsageSummaryHour,
+  USAGE_QUOTA_RUNTIMES, USAGE_RUNTIMES, type UsageRuntime, type UsageSummary, type UsageSummaryAccount, type UsageSummaryDay, type UsageSummaryHour,
 } from "@bosun/identity";
 import { envelopeBytes } from "@bosun/protocol";
 import type { RateLimitState, RuntimeInventory, UsageHourRow, UsageRow } from "./types.ts";
@@ -135,6 +135,24 @@ export function fitUsageModelBreakdown(
   return hours.length || days.length ? { days, hours } : undefined;
 }
 
+/** v1 clients reject a history containing unfamiliar runtime ids. Keep their
+ * original buckets intact and send independent native counters alongside. */
+export function usageForDiscovery(report: UsageSummary): UsageSummary & { native?: UsageSummary } {
+  const { history, extended, calendar, modelBreakdown } = report;
+  const native = (row: { runtime: UsageRuntime }) => !USAGE_QUOTA_RUNTIMES.some(rt => rt === row.runtime);
+  if (!history || ![history.days, extended?.days, extended?.hours, calendar?.days].some(rows => rows?.some(native))) return report;
+  const select = (extra: boolean): UsageSummary => {
+    const keep = (row: { runtime: UsageRuntime }) => native(row) === extra;
+    return {
+      v: 1, accounts: extra ? [] : report.accounts, history: { ...history, days: history.days.filter(keep) },
+      ...(extended && { extended: { ...extended, days: extended.days.filter(keep), hours: extended.hours.filter(keep) } }),
+      ...(calendar && { calendar: { ...calendar, days: calendar.days.filter(keep) } }),
+      ...(modelBreakdown && { modelBreakdown: { days: modelBreakdown.days.filter(keep), hours: modelBreakdown.hours.filter(keep) } }),
+    };
+  };
+  return { ...select(false), native: select(true) };
+}
+
 /** Sealed discovery receives only these fields. Raw source rows and account labels stay local. */
 export function summarizeUsage(
   history: LocalUsageHistory | undefined, runtimes: RuntimeInventory[], observations: RateLimitState[],
@@ -155,13 +173,14 @@ export function summarizeUsage(
     const hourly = (history?.extended?.rows ?? []).filter(row => row.runtime === runtime);
     const observationsForRuntime = currentWindows(observations.filter(row => row.runtime === runtime), now)
       .sort((a, b) => b.at - a.at || a.account.localeCompare(b.account));
-    const ids = new Set([
+    // Native history has no verified account identity or live quota windows.
+    const ids = new Set(USAGE_QUOTA_RUNTIMES.some(rt => rt === runtime) ? [
       ...(active ? [active] : []),
       ...observationsForRuntime.map(row => row.account),
       ...[...hourly].reverse().map(row => row.account),
       ...[...recent].reverse().map(row => row.account),
       ...[...prior].reverse().map(row => row.account),
-    ].filter(id => localAccount.test(id)));
+    ].filter(id => localAccount.test(id)) : []);
     foldedAccounts ||= ids.size > USAGE_ACCOUNTS_PER_RUNTIME ||
       foldHistoryAccounts && [...recent, ...hourly, ...prior].some(row => localAccount.test(row.account));
     const aliases = new Map<string, string>();

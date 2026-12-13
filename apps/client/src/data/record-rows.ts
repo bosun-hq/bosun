@@ -57,9 +57,11 @@ const DESCRIPTION_LINE = 120;
 
 /** A command as ONE line for a row: the first line that says something, trimmed and cut, and marked when more follows (a heredoc or
  * a script written over several lines is never drawn whole). The exact source stays in the record. */
-export function commandLine(shell: string): string {
+export function commandLine(shell: string, maskToolInput = false): string {
   const lines = shell.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const first = clip(plainValue(lines[0] ?? ""), COMMAND_LINE);
+  const line = plainValue(lines[0] ?? "");
+  // Redact the whole first line before clipping. A partial token might no longer match.
+  const first = maskToolInput ? redact(line, COMMAND_LINE) : clip(line, COMMAND_LINE);
   return lines.length > 1 && !first.endsWith("…") ? `${first} …` : first;
 }
 
@@ -114,13 +116,21 @@ export function commandRow(body: RecordBody, shell: string): WorkLogItem {
   const output = terminalOutput(body);
   const shown = shell || "终端命令";
   const description = commandDescription(data);
+  // A single native ripgrep search exits 1 when nothing matched. Keep the
+  // original exit code in details. Pipelines and diagnostics remain failures.
+  const action = Array.isArray(data.commandActions) && data.commandActions.length === 1 ? object(data.commandActions[0]) : null;
+  const search = text(action?.command);
+  const noMatches = status === "failed" && exitCode === 1 && action?.type === "search" &&
+    /^(?:[\w./-]+\/)?rg\s/.test(search) && !/[|;&`$<>\r\n]/.test(search.replace(/'[^']*'/g, "")) &&
+    data.outputBytes === 0 && !output?.text && !data.outputTruncated;
   const attachments = recordAttachments(data);
   return {
     kind: "worklog", id, toolCall: true, summary: shown, steps: [],
     ...(output?.text && { terminalOutput: true }),
     call: {
-      id, status, kind: "shell", summary: "运行 ", code: commandLine(shown), duration: durationText(data),
+      id, status: noMatches ? "ok" : status, kind: "shell", summary: "运行 ", code: commandLine(shown), duration: durationText(data),
       ...(description && { description }),
+      ...(noMatches && { noMatches: true as const, output: "未找到匹配项 · 退出码 1" }),
       ...(exitCode !== undefined && { exitCode }),
       ...(output?.text && { output: clip(output.text, OUTPUT_LIMIT), terminalOutput: true,
         ...((output.truncated || output.text.length > OUTPUT_LIMIT) && { outputTruncated: true }) }),

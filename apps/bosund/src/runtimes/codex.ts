@@ -38,7 +38,7 @@ export const CODEX = {
   buildState: false,
   capabilities: {
     localRoute: true, switchEffort: true, liveSettings: true, taskTools: true, mcpTransport: "endpoint", taskToolTimeout: true,
-    subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: true, permissionModes: false,
+    subtaskTarget: true, structuredResults: true, bosunMcp: true, projectMcp: true, permissionModes: true,
     nativeHistory: true, runtimeGate: false, legacyProfileException: false,
     elicitation: "reject",
   },

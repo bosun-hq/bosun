@@ -104,6 +104,8 @@ const table = new Map<string, Entry>([
   ["task_result_delivered", hidden],
   ["peer_message", line("收到协作子任务消息")],
   // The runtime asked for something Bosun will not do for it.
+  ["runtime_auth_retry", card("warning", "运行时认证失败，正在重试", "请检查这台机器上的登录状态或代理凭据。可停止当前任务，重新登录后再发送。")],
+  ["runtime_provider_key_missing", card("warning", "当前模型缺少 API 密钥", "请在这台机器上配置所选服务的密钥，或切换到已配置的模型后重试。")],
   ["native_secret_unsupported", card("warning", "已拒绝直接索要机密", "请让智能体改用 request_secret 工具。")],
   ["mcp_elicitation_unsupported", card("warning", "已取消一个 MCP 输入请求", "Bosun 无法显示它。")],
   ["unsupported_tool_input", card("warning", "已拒绝一次无法确认的调用", "Bosun 看不清它要做什么，没有批准。")],
