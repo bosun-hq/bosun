@@ -2,13 +2,14 @@
 import { cleanup, computed, createAnimatedValue, effect, keymap, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Dialog, Popover, Sheet } from "nsh/base";
-import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
+import { RuntimeRetry } from "./RuntimeRetry";
+import { codexProbeFailed, canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
 import { Button, Icon } from "./kit";
 import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker";
 import type { ProfileId } from "@bosun/protocol";
 import type { SwitchProfile } from "../data/native-profiles";
 import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
-import { runtimeMark, runtimeShort } from "../data/runtime-registry";
+import { LOGIN_PROBE_RUNTIME, runtimeShort } from "../data/runtime-registry";
 import { runtimeRemaining } from "../data/status";
 import type { Machine } from "../data/types";
 import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
@@ -45,13 +46,13 @@ export type ModelPickerProps = {
   shortcut?: boolean;
   inventory?: Machine | null;
   onManage?: () => void;
+  onRecheck?: (id: string) => Promise<void>;
   /** Incrementing signal that requests opening the picker (used by the `/model` local command). */
   openRequest?: () => number;
 };
 
 export function RuntimeMark(props: { runtime: string; size?: number }) {
-  const mark = () => runtimeMark(props.runtime);
-  return <Icon name={mark().icon} size={props.size ?? 14} color={token(mark().color)} />;
+  return <RuntimeLogo runtime={props.runtime} size={props.size ?? 14} />;
 }
 
 /** Reserve the rail, metadata and effort controls on short windows. Only the model list scrolls. */
@@ -85,7 +86,17 @@ export function ModelPicker(props: ModelPickerProps) {
   const busy = signal(false);
   const error = signal<string | null>(null);
   // A confirmed switch can precede the new header. Keep its authenticated target visible but read-only until the epoch arrives.
-  const catalogs = () => props.catalogs.filter(c => sameRuntimeOnly() ? c.runtime === props.value.runtime : !c.disabled);
+  const needsProbe = () => codexProbeFailed(props.inventory);
+  // A diagnostic tab is display-only. It never enters the list accepted by isValidChoice.
+  const catalogs = (): ModelCatalog[] => {
+    const available = props.catalogs.filter(c => sameRuntimeOnly() ? c.runtime === props.value.runtime : !c.disabled);
+    if (!needsProbe()) return available;
+    const others = available.filter(c => c.runtime !== LOGIN_PROBE_RUNTIME.label);
+    if (!sameRuntimeOnly() || props.value.runtime === LOGIN_PROBE_RUNTIME.label) {
+      others.push({ runtime: LOGIN_PROBE_RUNTIME.label, disabled: true, models: [] });
+    }
+    return others;
+  };
   const catalog = () => catalogs().find(c => c.runtime === tab()) ?? catalogs()[0];
   const visibleChoice = () => catalogs().some(c => c.runtime === value().runtime);
   const manage = () => { open.set(false); props.onManage?.(); };
@@ -95,9 +106,10 @@ export function ModelPicker(props: ModelPickerProps) {
     canChooseRuntimeDefault(target, props.value.runtime, !props.inThread && !!props.allowRuntimeDefault, !!props.runtimeSwitch);
   const selectedModel = () => catalog()?.models.find(m => m.id === value().model && catalog()?.runtime === value().runtime);
   const disabled = () => !props.onSelect || !!props.disabledReason || busy() || !!catalog()?.disabled;
-  const parts = () => choiceParts(value(), props.catalogs, props.inThread);
+  const parts = () => needsProbe() && value().runtime === LOGIN_PROBE_RUNTIME.label
+    ? { name: LOGIN_PROBE_RUNTIME.label, effort: undefined } : choiceParts(value(), props.catalogs, props.inThread);
   const nextTurnPrefix = () => nextTurnPrefixOf({ running: !!props.running, nextTurn: props.nextTurn });
-  const label = () => !visibleChoice() ? "选择模型" : `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
+  const label = () => !visibleChoice() ? "选择模型" : needsProbe() && value().runtime === LOGIN_PROBE_RUNTIME.label ? "Codex 登录状态暂时无法确认" : `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
   effect(() => {
     const open = pending();
     if (open && !busy() && props.switchProfile?.(open.choice) &&
@@ -318,7 +330,13 @@ export function ModelPicker(props: ModelPickerProps) {
         <If when={catalog()?.loading}>
           <Text testID="model-loading" class="px-3 py-2 text-sm text-description">正在读取模型…</Text>
         </If>
-        <If when={!catalog()?.loading && !catalog()?.models.length}>
+        <If when={needsProbe() && catalog()?.runtime === LOGIN_PROBE_RUNTIME.label}>
+          <View class="min-h-9 flex-row items-center px-2">
+            <RuntimeRetry id="model-recheck-codex" offline={!props.inventory?.online || !!props.inventory.presenceUnknown}
+              onRetry={async () => props.onRecheck && props.inventory ? props.onRecheck(props.inventory.id) : manage()} />
+          </View>
+        </If>
+        <If when={!catalog()?.loading && !catalog()?.models.length && !(needsProbe() && catalog()?.runtime === LOGIN_PROBE_RUNTIME.label)}>
           <View testID="model-unavailable" tooltip={props.disabledReason ?? catalog()?.unavailable}>
             <Text class="pb-1 text-xs text-description">{catalog()?.unavailable ?? MISSING_MODEL_CATALOG}</Text>
             <Button testID="model-use-default" label="使用默认模型" variant="tertiary"

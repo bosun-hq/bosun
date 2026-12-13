@@ -2,7 +2,7 @@
 // these types are never serialized as commands or treated as a server capability.
 import type { RuntimeSummary } from "@bosun/identity";
 import type { Machine, Runtime } from "./data/types";
-import { runtimeById, runtimeNames } from "./data/runtime-registry";
+import { LOGIN_PROBE_RUNTIME, runtimeById, runtimeNames } from "./data/runtime-registry";
 import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
@@ -41,6 +41,14 @@ export function runnableRuntimes(machine: Inventory | null | undefined) {
     profileOffer(host, row.id)?.offered !== false);
 }
 
+/** A failed probe has a retry surface, but cannot grant access to prior models or quota. */
+export function codexProbeFailed(machine: Machine | null | undefined): boolean {
+  if (!machine || machine.machineSettings?.runtimePreferences?.disabled.includes(LOGIN_PROBE_RUNTIME.id)) return false;
+  return !!machine.runtimes?.some(row => row.id === LOGIN_PROBE_RUNTIME.id && !row.apiKeyAuth &&
+    (!("installed" in row) || row.installed === true) &&
+    (row.login === "unknown" && row.loginProbeFailed === true || row.login === "logged_in" && row.healthy === false));
+}
+
 /** Account usage and quota need a verified subscription login. An API key alone is insufficient. */
 export function visibleRuntimes(machine: Inventory | null | undefined) {
   return runnableRuntimes(machine).filter(row => row.login === "logged_in");
@@ -64,7 +72,7 @@ export function previewMachine(machines: Machine[], filter: string | null, kept:
   const keptMachine = machines.find(m => m.id === kept);
   if (keptMachine && installedRuntimes(keptMachine).length > 0) return keptMachine;
   const usable = machines.filter(m => installedRuntimes(m).length > 0);
-  return usable.find(m => m.online) ?? usable[0] ?? null;
+  return usable.find(m => m.online) ?? usable[0] ?? machines.find(m => m.online && m.runtimes?.some(row => row.loginProbeFailed) && codexProbeFailed(m)) ?? null;
 }
 
 /** A choice made elsewhere (another machine or before a project) that this catalog can honour as it

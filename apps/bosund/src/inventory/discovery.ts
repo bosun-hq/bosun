@@ -24,6 +24,7 @@ import type { ProjectRetirement } from "../projects/retirement.ts";
 import { relative, isAbsolute, sep } from "node:path";
 import { supportsUsageImport } from "./usage-import.ts";
 import type { InventoryService } from "./index.ts";
+import { codexLoginProbeFailed } from "./runtimes-probe.ts";
 import { QUOTA_INTERVAL_MS, QUOTA_RUNTIMES, RuntimeQuotaCadence, type QuotaProbeOutcome, type QuotaRuntime } from "./runtime-quota-cadence.ts";
 import { fitRuntimeQuota, sealableRuntimeQuota } from "./runtime-quota-state.ts";
 import { fitUsageModelBreakdown, summarizeUsage, summarizeWindows, usageForDiscovery, withoutUsagePremiums, type LocalUsageHistory } from "./usage-summary.ts";
@@ -31,7 +32,7 @@ import type { RateLimitState, RuntimeInventory } from "./types.ts";
 
 export type DiscoveryInventory = Pick<InventoryService, "refreshRuntimes" | "inventory" | "rateLimits" | "quotaSink" | "accountFor"> &
   Partial<Pick<InventoryService, "refreshUsage" | "importUsage" | "cachedUsage" | "noteClaudeUsageAccount" | "runtimeQuota" | "codexQuotaGeneration" |
-    "readCodexResetCreditDetails" | "canProbeRuntimeQuota" | "refreshRuntimeQuota" | "refreshRuntimeQuotaDetailed">>;
+    "readCodexResetCreditDetails" | "canProbeRuntimeQuota" | "refreshRuntimeQuota" | "refreshRuntimeQuotaDetailed" | "retryCodexInventory">>;
 
 export interface QuotaRefreshSummary {
   refreshed: boolean;
@@ -95,6 +96,7 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
     const executable = profiles?.(runtime);
     return {
       id, version: runtimeVersion(runtime.version), login,
+      ...(codexLoginProbeFailed(runtime) && { loginProbeFailed: true as const }),
       ...(id === CODEX.id && login === "unknown" && runtime.health.ok && runtime.apiKeyAuth && { apiKeyAuth: true as const }),
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
@@ -411,20 +413,31 @@ export class InventoryPublisher {
       const { inventory } = this.options;
       const firstScan = !this.ready && this.options.publishInitialRuntimes;
       await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota, firstScan ? onAvailable : undefined);
-      const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
-      const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
-      for (const runtime of QUOTA_RUNTIMES) {
-        if (this.quotaAccounts && this.quotaAccounts[runtime] !== accounts[runtime]) {
-          if (this.publishedQuota?.snapshot) delete this.publishedQuota.snapshot[runtime];
-          if (relayed) delete relayed[runtime];
-        }
-      }
-      this.quotaAccounts = accounts;
       this.ready = true;
-      this.refreshQuotaBindingGeneration();
+      this.updateQuotaAccounts();
       // Also repair a missed supersession or lost publication on the next scheduled probe.
       this.lastSent = undefined;
     })().finally(() => { this.refreshTask = undefined; });
+  }
+
+  async retryCodexInventory(connected: () => boolean): Promise<boolean> {
+    if (!await this.options.inventory.retryCodexInventory?.(connected)) return false;
+    this.updateQuotaAccounts();
+    return true;
+  }
+
+  private updateQuotaAccounts(): void {
+    const { inventory } = this.options;
+    const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
+    const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
+    for (const runtime of QUOTA_RUNTIMES) {
+      if (this.quotaAccounts && this.quotaAccounts[runtime] !== accounts[runtime]) {
+        if (this.publishedQuota?.snapshot) delete this.publishedQuota.snapshot[runtime];
+        if (relayed) delete relayed[runtime];
+      }
+    }
+    this.quotaAccounts = accounts;
+    this.refreshQuotaBindingGeneration();
   }
 
   private nativeUsage = new Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>();

@@ -24,6 +24,7 @@ test("限制 is the first view, with the board's sections, windows and numbers",
   expect(app.shows("id:usage-screen >> text:用量")).toBe(true);
   for (const title of ["Claude Code · 2 个账号", "Codex · 3 台机器共用"]) expect(text(app)).toContain(title);
   expect(app.shows("id:limit:Claude Code:five_hour:headline >> text:96%")).toBe(true);
+  expect(app.shows("id:limit:Claude Code:five_hour:logo")).toBe(true);
   expect(app.shows("id:limit:Claude Code:five_hour:reset >> text:3 小时 41 分钟后重置 · 今天 20:21")).toBe(true);
   expect(app.shows("id:limit:Claude Code:weekly:headline >> text:45%")).toBe(true);
   expect(app.shows(`id:limit:Claude Code:weekly:${A}:value:low >> text:7%`)).toBe(true);
@@ -269,6 +270,32 @@ test("a quota at exactly 15% leads healthy windows, native counters and relay ba
   expect(app.shows("id:usage-readings:OpenCode:0 >> text:/更新于/")).toBe(true);
   expect(app.shows("id:usage-readings:Antigravity:0 >> text:/更新于/")).toBe(true);
   expect(app.shows("id:limit-silent:OpenCode:Mac mini")).toBe(false);
+});
+
+test("Codex probe retry respects provider and machine filters and recovers the actual quota", async () => {
+  const app = await start({ variant: "probe" });
+  const retry = "id:codex-probe-retry:mac-mini";
+  await app.waitFor(retry);
+  expect(text(app)).toContain("Codex 登录状态暂时无法确认");
+  expect(app.shows("id:limit:Codex:weekly")).toBe(false);
+  await app.press("id:usage-runtime");
+  await app.press("id:choice:Claude Code");
+  await app.waitFor(retry, { state: "gone" });
+  await app.press("id:usage-runtime");
+  await app.press("id:choice:Codex");
+  await app.waitFor(retry);
+  await app.press("id:usage-machine");
+  await app.press("id:choice:dev-vm");
+  await app.waitFor(retry, { state: "gone" });
+  await app.press("id:usage-machine");
+  await app.press("id:choice:mac-mini");
+  await app.waitFor(retry);
+  await app.press("id:usage-tab:1");
+  await app.waitFor(retry);
+  await app.press(retry);
+  await app.waitFor(retry, { state: "gone" });
+  await app.press("id:usage-tab:2");
+  await app.waitFor("id:limit:Codex:weekly:headline >> text:87%");
 });
 
 test("environment and provider filters scope quotas, chart and ranking together", async () => {

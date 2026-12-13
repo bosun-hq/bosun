@@ -12,7 +12,7 @@ import { chartTargets } from "../charts/fish/chartTargets";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { compactNumber, thinLabels, yTicks } from "../charts/fish/scale";
 import { tooltipShadow } from "../charts/fish/style";
-import { RuntimeMark } from "../ModelPicker";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { followValue, opacityTransition } from "../motion";
 import { measured } from "../measure";
 
@@ -67,8 +67,8 @@ function TimeScale(props: { data: Chart; short?: boolean }) {
   );
 }
 
-function Dot(props: { runtime: string }) {
-  return <View testID={`by-runtime:${props.runtime}:dot`} class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: runtimeColor(props.runtime) }} />;
+function SeriesLogo(props: { runtime: string }) {
+  return <RuntimeLogo runtime={props.runtime} size={14} testID={`by-runtime:${props.runtime}:logo`} />;
 }
 
 const chartDuration = 220;
@@ -162,7 +162,7 @@ function Swimlanes(props: { data: Chart }) {
               <View class="flex-row items-center py-3.5" style={{ gap: gap() }}>
                 <View class="gap-0.5" style={{ width: left() }}>
                   <View class="flex-row items-center gap-2">
-                    <RuntimeMark runtime={line().key} />
+                    <SeriesLogo runtime={line().key} />
                     <Text class={heading}>{line().label}</Text>
                   </View>
                   <Text class="pl-[22px] text-[11.5px] text-description" style={num}>{`${line().requests} 次请求`}</Text>
@@ -179,7 +179,7 @@ function Swimlanes(props: { data: Chart }) {
             }>
               <View class="gap-[7px] py-[11px]">
                 <View class="flex-row items-center gap-2">
-                  <Dot runtime={line().key} />
+                  <SeriesLogo runtime={line().key} />
                   <Text class={heading}>{line().label}</Text>
                   <Text class={`min-w-0 flex-1 ${tick}`} style={num}>{line().share}</Text>
                   <Text class="text-sm font-semibold text-title" style={num}>{line().amount}</Text>
@@ -216,7 +216,8 @@ function Stacked(props: { data: Chart }) {
               class={`gap-1 rounded-[12px] border px-3 py-2.5 hover:bg-fill ${focus() === line().key ? "border-border bg-fill" : "border-fill-weak bg-fill-weak"}`}
               style={{ opacity: focus() !== null && focus() !== line().key ? 0.42 : 1, ...opacityTransition(chartDuration) }}>
               <View class="flex-row flex-wrap items-center gap-x-1.5">
-                <Dot runtime={line().key} />
+                <View testID={`by-runtime:${line().key}:dot`} class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: runtimeColor(line().key) }} />
+                <SeriesLogo runtime={line().key} />
                 <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">{line().label}</Text>
                 <Text class={tick} style={num}>{line().share}</Text>
               </View>
@@ -326,7 +327,7 @@ function Cumulative(props: { data: Chart }) {
           <View class="flex-row items-center gap-2" testID={`by-runtime:${line().key}`}
             accessible accessibilityLabel={`${line().label}，${line().amount}，${line().facts}`} tooltip={`${line().amount} · ${line().facts}`}>
             <View class="w-[92px] flex-row items-center gap-1.5">
-              <Dot runtime={line().key} />
+              <SeriesLogo runtime={line().key} />
               <Text class="min-w-0 flex-1 truncate text-xs text-subtitle">{line().label}</Text>
             </View>
             <View class="min-w-0 flex-1"><Cells data={d} runtime={line().runtime} first={false} matrix /></View>

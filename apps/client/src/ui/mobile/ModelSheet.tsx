@@ -1,12 +1,14 @@
 // A single mobile sheet for new threads and replies. The shared thread picker owns the
 // catalog, selection and handover rules. A confirmation replaces the list inside the same sheet.
-import { computed, effect, type JSX, safeArea, Scroll, type Signal, signal, Text, token, untracked, View } from "nsh";
+import { computed, effect, type JSX, safeArea, Scroll, type Signal, signal, Text, untracked, View } from "nsh";
 import { Sheet, Slider } from "nsh/base";
 import { modelHighlight } from "../ModelPicker";
 import { asGroup } from "../a11y";
 import { segmentGlide, segmentLabel } from "../segments";
-import { runtimeMark } from "../../data/runtime-registry";
-import type { ModelChoice } from "../../models";
+import { RuntimeLogo } from "../RuntimeLogo";
+import { codexProbeFailed, type ModelChoice } from "../../models";
+import type { Machine } from "../../data/types";
+import { CodexProbeRetry } from "./CodexProbeRetry";
 import {
   CHANGE_FAILED, confirmationValid, decideSelection, levelOne, levelTwo, runtimeShort, withEffort, withFast,
   type SwitchConfirmation, type ThreadPicker, confirmedProfile,
@@ -22,6 +24,7 @@ import type { ProfileId } from "@bosun/protocol";
 
 export type ModelSheetProps = {
   picker: () => ThreadPicker;
+  recovery?: { store: MobileEnv["store"]; machine: () => Machine | null | undefined };
   /** Applies a choice to the next turn (an open thread) or to the draft of the new thread; rejects when it could not. */
   apply: (choice: ModelChoice, explicitEffort: boolean, field?: "fast") => void | Promise<void>;
   /** Changes the open thread's runtime once the person confirmed; absent where the runtime cannot be switched. */
@@ -31,9 +34,9 @@ export type ModelSheetProps = {
 
 type Level = { kind: "one" } | { kind: "confirm"; confirmation: SwitchConfirmation };
 
-/** The runtime's mark in its series colour (the desktop's `RuntimeMark` at the sheet's size). */
+/** The same mark as the desktop picker, sized for the mobile sheet. */
 export function RuntimeGlyph(props: { runtime: string; size?: number }) {
-  return <Icon name={runtimeMark(props.runtime).icon} size={props.size ?? 20} color={token(runtimeMark(props.runtime).color)} />;
+  return <RuntimeLogo runtime={props.runtime} size={props.size ?? 20} />;
 }
 
 // Each stop is an equal-width segment. Keep the native adjustable gesture over the
@@ -192,12 +195,17 @@ function ModelDefaultFallback(props: {
 
 function ModelList(props: {
   picker: () => ThreadPicker;
+  recovery?: ModelSheetProps["recovery"];
   busy: () => boolean;
   tab: Signal<string>;
   onClose: () => void;
   onChoose: (choice: ModelChoice, explicitEffort?: boolean, field?: "fast") => Promise<void>;
 }) {
   const groups = computed(() => levelTwo(props.picker()));
+  const retryHost = () => {
+    const machine = props.recovery?.machine();
+    return codexProbeFailed(machine) ? machine : null;
+  };
   const runtimes = segmentGlide(6, true);
   const highlight = modelHighlight();
   const active = () => groups().find(group => group.runtime === props.tab()) ?? groups()[0];
@@ -213,9 +221,10 @@ function ModelList(props: {
           <Text class="text-[13px] font-medium text-description">完成</Text>
         </View>
       </View>
-      <If when={groups().length > 0} else={
+      <If when={retryHost()}>{host => <CodexProbeRetry store={props.recovery!.store} machine={host()} />}</If>
+      <If when={groups().length > 0} else={<If when={!retryHost()}>
         <Text testID="model-loading" class="py-3 text-sm text-description">{props.picker().loading ? "正在读取模型…" : "暂无可用运行时"}</Text>
-      }>
+      </If>}>
         <Scroll horizontal scrollbar={false} class="shrink-0" contentClass="flex-row">
           <View role="radiogroup" accessibilityLabel="运行时" testID="model-runtimes" class="relative justify-center">
             <View class={`absolute left-0 right-0 h-9 ${runtimes.railClass}`} style={{ top: 4 }} />
@@ -231,7 +240,7 @@ function ModelList(props: {
                     {...binding} testID={id} role="radio" accessibilityLabel={group().label} accessibilityState={{ checked: on() }}
                     onPress={() => { if (!on()) highlight.hide(); props.tab.set(group().runtime); }} class="shrink-0 justify-center" style={{ minWidth: TOUCH, height: TOUCH }}>
                     <View class="h-8 shrink-0 flex-row items-center justify-center gap-1.5 px-[11px]">
-                      <RuntimeGlyph runtime={group().runtime} size={14} />
+                      <RuntimeLogo runtime={group().runtime} size={14} testID={`model-logo:${group().runtime}`} />
                       <Text class={`shrink-0 text-[13px] ${segmentLabel(on())}`}>{group().label}</Text>
                     </View>
                   </View>
@@ -381,7 +390,7 @@ export function ModelPanel(props: ModelSheetProps & { level: Signal<Level> }) {
     <View testID="model-sheet" class="min-h-0 shrink">
       <If when={error()}>{(message) => <Text testID="model-error" role="alert" class="px-4 pb-2 pt-1 text-[15px] text-danger">{message()}</Text>}</If>
       <If when={level().kind === "one"}>
-        <ModelList picker={props.picker} busy={busy} tab={tab} onClose={props.onClose} onChoose={choose} />
+        <ModelList picker={props.picker} recovery={props.recovery} busy={busy} tab={tab} onClose={props.onClose} onChoose={choose} />
       </If>
       <If when={pending()}>
         {(confirmation) => <Handover confirmation={confirmation} busy={busy} onBack={back} onHandOver={handOver} />}
@@ -413,7 +422,8 @@ export function ModelSheet(props: { env: MobileEnv }) {
   const { nav } = props.env;
   const session = newThreadSession(props.env);
   return (
-    <ModelSheetFrame picker={session.modelPicker} apply={(choice, explicit) => session.select(choice, explicit)} onClose={() => nav.dismiss()} />
+    <ModelSheetFrame picker={session.modelPicker} recovery={{ store: props.env.store, machine: session.machine }}
+      apply={(choice, explicit) => session.select(choice, explicit)} onClose={() => nav.dismiss()} />
   );
 }
 
@@ -426,7 +436,8 @@ export function ThreadModelSheet(props: { env: MobileEnv }) {
   return (
     <If when={picker()}>
       {() => (
-        <ModelSheetFrame picker={() => picker()!} apply={(choice, _explicit, field) => s.changeSettings(choice, field)} switchRuntime={(choice, profile) => s.switchRuntime(choice, profile)}
+        <ModelSheetFrame picker={() => picker()!} recovery={{ store: s, machine: () => picker()?.machine }}
+          apply={(choice, _explicit, field) => s.changeSettings(choice, field)} switchRuntime={(choice, profile) => s.switchRuntime(choice, profile)}
           onClose={() => nav.dismiss()} />
       )}
     </If>

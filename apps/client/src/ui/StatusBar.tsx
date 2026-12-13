@@ -270,6 +270,18 @@ function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<t
     ? account.label === "当前账号" ? "" : account.label
     : quotaRowLabel(account, name);
   const retry = () => props.store.connection() === "connected" ? () => void props.store.refreshQuota({ manual: true }) : undefined;
+  const checking = signal<string | null>(null);
+  const recheck = async (id: string) => {
+    if (checking() || props.store.connection() !== "connected") return;
+    checking.set(id);
+    try {
+      await props.store.source.commandActions?.refreshRuntimes?.(id);
+      await props.store.reloadMachines();
+      await props.store.refreshQuota({ manual: true, machineId: id });
+    } catch {
+      // Leave the empty row available for a later retry without restoring the old account.
+    } finally { checking.set(null); }
+  };
   return (
     <View ref={measured("desk:quota-details")} testID="quota-details" class="gap-3 p-3">
       <View class="flex-row items-center justify-between">
@@ -286,6 +298,9 @@ function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<t
           return (
             <View {...hover} testID={`quota-block:${block().runtime}`} class="gap-2">
               <View class="flex-row items-center gap-2">
+                <View class="shrink-0">
+                  <RuntimeLogo runtime={block().runtime} size={16} testID={`quota-heading-logo:${block().runtime}`} />
+                </View>
                 <Text class="min-w-0 flex-1 text-[13px] font-medium text-title">{runtimeByLabel(block().runtime)?.usage.title ?? runtimeShort(block().runtime)}</Text>
                 <StatusText tone="muted">{quotaUpdatedText(block().updated || null, props.now)}</StatusText>
               </View>
@@ -296,9 +311,13 @@ function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<t
                   </If>
                   <Each of={group().readings}>{(row, i) => <View class="min-h-5 flex-row items-center gap-2">
                     <If when={row().value !== "—"} else={<>
-                      <StatusText tone="muted" class="min-w-0 flex-1">{statusBarQuotaFallback(props.store.quotaRefresh(), { now: props.now })}</StatusText>
-                      <If when={!props.store.quotaRefresh().loading && retry()}>
-                        <SmallButton testID={`quota-retry:${row().runtime}`} label="重试" variant="secondary" onPress={() => retry()?.()} />
+                      <StatusText tone="muted" class="min-w-0 flex-1">
+                        {row().recheckLogin ? checking() === group().machine ? "正在重新检测…" : "暂时无法确认登录状态" :
+                          statusBarQuotaFallback(props.store.quotaRefresh(), { now: props.now })}
+                      </StatusText>
+                      <If when={!checking() && !props.store.quotaRefresh().loading && retry()}>
+                        <SmallButton testID={`quota-retry:${row().runtime}`} label="重试" variant="secondary"
+                          onPress={() => row().recheckLogin ? void recheck(group().machine) : retry()?.()} />
                       </If>
                     </>}>
                       <Text ref={measured(`desk:quota-label:${row().runtime}:${group().machine}:${i()}`)}
@@ -517,7 +536,13 @@ export function StatusBar(props: { store: Store; width: number; relayHost?: stri
   });
   const density = () => statusDensity(props.width);
   const status = s.status;
-  const usage = computed(() => statusReadings(s.machines(), status().accounts, now()));
+  // This memory lives only for this bar. Sign-out, removal and disable clear the affected rows.
+  let lastLogins: ReadonlyMap<string, ReadonlySet<string>> | undefined;
+  const usage = computed(() => {
+    const readings = statusReadings(s.machines(), status().accounts, now(), lastLogins);
+    lastLogins = readings.logins;
+    return readings;
+  });
   // Measure the unshrinkable controls, including wide host/offline labels and
   // the reconnecting chip. A hidden reading keeps its last intrinsic width
   // until its label changes, so folding it cannot start a layout feedback loop.

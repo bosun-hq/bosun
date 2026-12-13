@@ -6,6 +6,7 @@ import {
   type DetailMode, type Metric, type TokenTypeKey,
 } from "../../data/usageModel";
 import { runtimeColor } from "../charts/fish/color";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { RatioStrip, tokenSegments } from "../usage/TokenTypeCard";
 import { segmentGlide, segmentLabel } from "../segments";
 import { UsageChart } from "../usage/UsageChart";
@@ -149,6 +150,7 @@ function Details(props: BodyProps) {
             <View class="min-w-0 flex-1 gap-1">
               <View class="flex-row items-center gap-1.5">
                 <If when={mode() === "model"}><Text class="text-[13px] text-description" style={num}>{i() + 1}</Text></If>
+                <If when={row().runtimes.length === 1}><RuntimeLogo runtime={row().runtimes[0]!} size={14} /></If>
                 <Text class="min-w-0 flex-1 text-[13px] text-title" style={num}>{row().label}</Text>
               </View>
               <If when={(row().share ?? 0) > 0}>
@@ -194,7 +196,7 @@ export function UsageCost(props: { env: MobileEnv; metric: () => Metric }) {
         <Each of={readings()} key={section => section.runtime}>{section =>
           <View testID={`usage-readings:${section().runtime}`} class="gap-2 py-2">
             <View class="flex-row items-center gap-1.5">
-              <View class="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: runtimeColor(section().runtime) }} />
+              <If when={section().runtime !== "所有运行时"}><RuntimeLogo runtime={section().runtime} size={16} /></If>
               <Text role="header" class="min-w-0 flex-1 text-sm font-medium text-title">{section().runtime}</Text>
               <Text class="text-xs text-description">来源单独上报</Text>
             </View>

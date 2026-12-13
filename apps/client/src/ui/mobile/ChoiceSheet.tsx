@@ -4,11 +4,12 @@
 import { safeArea, Scroll, Text, token, View, type JSX } from "nsh";
 import { Sheet } from "nsh/base";
 import { Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { TOUCH } from "./kit";
 import { touch } from "./touch";
 
 /** `description` is a line under the label; `note` a second one in the warning color; a `disabled` row says why in `note`. */
-export type Choice = { id: string | null; label: string; detail?: string; description?: string; note?: string; disabled?: boolean };
+export type Choice = { id: string | null; label: string; runtime?: string; detail?: string; description?: string; note?: string; disabled?: boolean };
 
 export function ChoiceSheet(props: {
   open: boolean;
@@ -67,6 +68,7 @@ export function ChoiceRows(props: {
           onPress={() => { if (choice().disabled) return; props.onSelect(choice().id); }}
           class="flex-row items-center gap-3 py-2.5 active:bg-fill-weak"
           classList={{ "border-b border-hairline": !card(), "border-t border-hairline": card() && i() > 0 }} style={{ minHeight: card() ? 48 : TOUCH, paddingHorizontal: card() ? 16 : 0 }}>
+          <If when={choice().runtime}>{runtime => <RuntimeLogo runtime={runtime()} size={18} />}</If>
           <If when={choice().description || choice().note} else={
             <Text class="min-w-0 flex-1 text-[17px] text-title" classList={{ "font-medium": props.selected === choice().id, "opacity-40": !!choice().disabled }}>{choice().label}</Text>
           }>

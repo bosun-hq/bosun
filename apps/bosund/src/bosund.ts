@@ -1033,7 +1033,10 @@ export class Bosund {
     // A quarantine or a reason to check the Antigravity CLI again changes what this machine advertises at once.
     this.agyChanges ??= this.opts.openAdapter.agy?.onChange(() => {
       this.publishInventory();
-      void this.opts.discovery?.inventory.refreshRuntimes(true).then(() => this.publishInventory())
+      void this.inventory?.refresh().then(() => {
+        this.publishInventory();
+        this.retryCodexInventory();
+      })
         .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
     });
     if (this.opts.identity.list.get(this.deviceId)?.revokedSeq !== undefined) {
@@ -1301,10 +1304,21 @@ export class Bosund {
   private publishRuntimeScan(force = false): void {
     if (this.stopping) return;
     this.publishInventory(force);
+    this.retryCodexInventory();
     void this.inventory?.refreshNativeUsage().then(() => this.publishInventory())
       .catch(error => this.log(`native usage refresh failed code=${inventoryFailureCode(error)}`));
     void this.runtimeUpdates?.refresh()
       .catch(error => this.log(`runtime update refresh failed code=${inventoryFailureCode(error)}`));
+  }
+
+  private retryCodexInventory(): void {
+    const session = this.session;
+    const connected = () => !this.stopping && session === this.session && this.devicesSynced && this.relayConnected;
+    void this.inventory?.retryCodexInventory(connected).then(updated => {
+      if (!updated || !connected()) return;
+      this.publishInventory();
+      this.refreshRuntimeQuota();
+    }).catch(error => this.log(`runtime inventory retry failed code=${inventoryFailureCode(error)}`));
   }
 
   private scheduleQuotaRetry(): void {

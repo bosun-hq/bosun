@@ -3,7 +3,7 @@ import { readRuntimeSummaries } from "@bosun/identity";
 import { runtimeDetails } from "./src/data/runtime-labels";
 import { runtimeFacts } from "./src/ui/mobile/settings/settingsModel";
 import type { Machine } from "./src/data/types";
-import { carriedChoice, choiceLabel, choiceParts, isValidChoice, installedRuntimes, previewMachine, runtimeCatalogs, validChoice, visibleRuntimes } from "./src/models";
+import { codexProbeFailed, carriedChoice, choiceLabel, choiceParts, isValidChoice, installedRuntimes, previewMachine, runtimeCatalogs, validChoice, visibleRuntimes } from "./src/models";
 import { modelCatalogs } from "./testing/modelCatalogs";
 
 test("catalog changes revalidate runtime, model, effort and fast output", () => {
@@ -64,6 +64,21 @@ const rt = (id: "claude" | "codex" | "dsh", login: "logged_in" | "logged_out" | 
   ({ id, version: null, login, accountCount: null, limits: [], ...(healthy !== undefined && { healthy }) });
 const mach = (id: string, online: boolean, runtimes: ReturnType<typeof rt>[] | null | undefined): Machine =>
   ({ id, name: id, online, lastSeen: "", ...(runtimes !== undefined && { runtimes }) });
+
+test("a failed Codex probe can be retried without becoming an available model or an account", () => {
+  const failed = { ...rt("codex", "unknown"), loginProbeFailed: true as const };
+  const host = mach("mini", true, [failed]);
+  expect(codexProbeFailed(host)).toBe(true);
+  expect(previewMachine([host], null, null)?.id).toBe("mini");
+  expect(validChoice(runtimeCatalogs(host, ["Codex"]))).toBe(null);
+  expect(visibleRuntimes(host)).toEqual([]);
+  for (const row of [{ ...failed, login: "logged_out" as const }, { ...failed, apiKeyAuth: true as const }, rt("codex", "unknown")]) {
+    expect(codexProbeFailed(mach("mini", true, [row]))).toBe(false);
+  }
+  host.machineSettings = { daemonVersion: "test", registeredProjects: 0, labelRevision: 0,
+    runtimePreferences: { revision: 5, disabled: ["codex"] } };
+  expect(codexProbeFailed(host)).toBe(false);
+});
 
 test("runtime visibility requires login and excludes disabled, unhealthy or blocked runtimes", () => {
   expect(installedRuntimes(mach("a", true, [rt("claude", "logged_in"), rt("codex", "logged_in", true), rt("dsh", "logged_in", false)])))

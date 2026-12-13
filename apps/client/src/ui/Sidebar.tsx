@@ -9,6 +9,7 @@ import type { SubtaskState, SubtaskSummary, ThreadSummary } from "../data/types"
 import type { Project } from "../data/projects";
 import { LIVE_SUBTASK, type Store } from "../store";
 import { Button, Dot, Icon, IconButton, ink, RuntimeTile, seriesColor, type TileStatus } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { createLoadPhase, SkeletonRows } from "./loadState";
 import { measured } from "./measure";
 import { type GroupHeader, groupHeader, groupPresence, machineStatus } from "./sidebarGroup";
@@ -148,8 +149,8 @@ function HoverCard(props: { thread: ThreadSummary; store: Store }) {
         <Text ref={measured("hover-card:branch")} class="min-w-0 flex-1 font-mono text-xs leading-4 text-subtitle">{l().branch}</Text>
       </View>
       <View class="min-w-0 flex-row items-start gap-2">
-        <View class="w-3.5 shrink-0 items-center pt-[5px]">
-          <Dot color={seriesColor(l().runtime)} size={8} />
+        <View class="w-3.5 shrink-0 items-center pt-0.5">
+          <RuntimeLogo runtime={l().runtime} size={14} />
         </View>
         <Text ref={measured("hover-card:model")} class="min-w-0 flex-1 text-[13px] leading-[18px] text-subtitle">{`${l().runtime} · ${l().model} · ${props.store.modeLabelOf(l())}`}</Text>
       </View>

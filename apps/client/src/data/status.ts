@@ -325,6 +325,8 @@ export type StatusReading = {
   /** Non-account readings still name their machine in the details. */
   machine?: MachineId;
   description?: string;
+  /** A subscription was verified, but the latest availability probe was inconclusive. */
+  recheckLogin?: boolean;
 };
 
 export function lowRemaining(row: StatusReading) {
@@ -371,7 +373,8 @@ function machineReadings(summary: StatusReading, samples: NativeReading[]) {
 
 /** Filter at the presentation boundary. Limit enforcement must keep its original account snapshot.
  * A login on another machine never makes a hidden machine's account visible. */
-export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number) {
+export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number,
+  previousLogins?: ReadonlyMap<MachineId, ReadonlySet<string>>) {
   const hosts = machines.map(machine => ({ machine, runtimes: visibleRuntimes(machine) }));
   const accounts = all.flatMap(account => {
     // A login alone is not a quota measurement. Only live quota readers can retry
@@ -456,13 +459,34 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
     if (!rows.has(runtime) && runtimeByLabel(runtime)?.usage.liveQuota) remember({ ...origin, at: 0, value: "—", period: "" });
   }
+  // Keep only the identity of verified runtime rows across an inconclusive probe.
+  // Never carry a percentage, account or token counter across an unknown login.
+  const logins = new Map<MachineId, Set<string>>();
+  for (const { machine, runtimes } of hosts) {
+    const known = new Set<string>();
+    for (const rt of machine.runtimes ?? []) {
+      const runtime = runtimeNames[rt.id];
+      if (!runtimeByLabel(runtime)?.usage.liveQuota || rt.apiKeyAuth || rt.login === "logged_out" ||
+          ("installed" in rt && rt.installed !== true) || machine.machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;
+      if (rt.login !== "logged_in" && !rt.loginProbeFailed && !previousLogins?.get(machine.id)?.has(rt.id)) continue;
+      known.add(rt.id);
+      if (!runtimes.includes(rt) && !rows.has(runtime)) {
+        remember({ runtime, machine: machine.id, at: 0, value: "—", period: "", recheckLogin: true });
+      }
+    }
+    if (known.size) logins.set(machine.id, known);
+  }
   // Keep any current dedicated reading, even one from a later machine.
   for (const [runtime, fallback] of fallbacks) {
     const current = rows.get(runtime);
     if (!current || (current.value === "—" && !current.limited) || (current.stale && !fallback.stale)) rows.set(runtime, fallback);
   }
+  // Rank after choosing the best value for each runtime. A pending quota should
+  // remain reachable before token-only counters, without replacing a real reading.
+  const stripPriority = (row: StatusReading) => row.value === "—" && !row.limited && runtimeByLabel(row.runtime)?.usage.liveQuota
+    ? 1.5 : priority(row);
   return {
-    accounts, rows: [...rows.values()].sort(compare),
+    accounts, logins, rows: [...rows.values()].sort((a, b) => stripPriority(b) - stripPriority(a) || compare(a, b)),
     details: (runtime: Runtime) => {
       const summary = rows.get(runtime);
       return summary ? machineReadings(summary, native.get(runtime) ?? []) : [];

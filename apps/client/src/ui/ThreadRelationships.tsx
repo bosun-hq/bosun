@@ -4,7 +4,8 @@ import { nodeOfThread, rootOf } from "../data/orchestration-map";
 import { runningRelationships, threadRelationships, type RelationshipRow } from "../data/threadRelationships";
 import type { SubtaskState } from "../data/types";
 import type { Store } from "../store";
-import { Badge, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
+import { Badge, Icon, IconButton, ink } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { subtaskLook } from "./SubtaskCard";
 
 const labels: Record<Exclude<RelationshipRow["kind"], "previous">, string> = {
@@ -82,7 +83,7 @@ export function ThreadRelationships(props: { store: Store; onReveal?: ((item: st
               role={subagent(row()) ? "button" : undefined}
               onPress={subagent(row()) ? () => openSubagent(row()) : undefined}
               classList={{ "active:bg-fill-weak": !!subagent(row()) }}>
-              <Dot color={seriesColor(row().runtime || row().title)} size={8} />
+              <RuntimeLogo runtime={row().runtime || row().title} size={14} />
               <View class="min-w-0 flex-1">
                 <Text class="truncate text-sm text-title">{row().title}</Text>
                 <Text class="truncate text-xs text-description">{subtitle(row())}</Text>
@@ -128,7 +129,7 @@ export function ThreadRelationships(props: { store: Store; onReveal?: ((item: st
               <Each of={split().previous} key={(row) => row.id}>
                 {(row) => (
                   <View class="min-h-10 flex-row items-center gap-3 pl-3">
-                    <Dot color={seriesColor(row().title)} size={8} />
+                    <RuntimeLogo runtime={row().title} size={14} />
                     <View class="min-w-0 flex-1">
                       <Text class="truncate text-sm text-title">{row().title}</Text>
                       <Text class="truncate text-xs text-description">{subtitle(row())}</Text>

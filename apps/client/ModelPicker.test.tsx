@@ -12,6 +12,32 @@ const shot = async (app: App, name: string) => {
   if (png.length) await app.screenshot(`screenshots/model-picker-${name}.png`);
 };
 
+test("a failed Codex login probe keeps a retry tab without exposing cached choices", async () => {
+  const app = await open("./testing/ModelPickerApp.tsx", { platform: "macos", width: 960, height: 780, host: { params: { probe: "1" } } });
+  await app.waitFor("text:要在 pay-gateway 里做什么？");
+  await app.press("id:runtime-pill");
+  await app.press("id:model-runtime:Codex");
+  await app.waitFor("id:model-recheck-codex");
+  expect(app.shows("id:model-option:sol")).toBe(false);
+  expect(app.shows("id:model-use-default")).toBe(false);
+  await app.press("id:model-recheck-codex");
+  await app.waitFor("id:model-option:sol");
+  expect(app.shows("id:model-recheck-codex")).toBe(false);
+  await app.press("id:model-option:sol");
+});
+
+test("a draft using the implicit Codex default cannot silently move to a different provider", async () => {
+  const app = await start();
+  await app.keyboard.press("alt+g");
+  await app.type("id:new-thread-input", "keep this on the original runtime");
+  await app.keyboard.press("alt+p");
+  await app.waitFor("id:runtime-pill >> text:Codex");
+  expect(app.enabled("id:start-project-thread")).toBe(false);
+  await app.press("id:runtime-pill");
+  await app.waitFor("id:model-recheck-codex");
+  expect(app.shows("id:model-option:sol")).toBe(false);
+});
+
 type Frame = { x: number; y: number; width: number; height: number };
 
 async function measure(app: App, attempt: number) {
@@ -66,7 +92,7 @@ test("four runtime tabs fit one row, keep the quota logos and remain reachable a
   await app.keyboard.press("mod+.");
   await app.waitFor("id:model-runtimes");
   expect(runtimeRows(await measure(app, 1), 4)).toBe(1);
-  for (const runtime of ["Codex", "Antigravity", "OpenCode"]) {
+  for (const runtime of ["Codex", "Antigravity", "OpenCode", "Grok"]) {
     expect(app.shows(`id:model-runtime:${runtime} >> id:model-logo:${runtime}`)).toBe(true);
   }
   await app.setViewport(320, 560);

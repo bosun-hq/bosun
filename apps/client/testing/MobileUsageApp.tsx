@@ -31,6 +31,10 @@ class Source extends FakeDataSource {
     const variant = host.params.variant ?? "board";
     const minute = 60_000;
     switch (variant) {
+      case "probe": return [{ ...online[0]!, runtimes: [claude([]), this.bumped
+        ? codex([{ window: "weekly", remaining: 0.87, resetAt: now + 60 * minute, observedAt: now, limited: false }])
+        : { ...codex([]), login: "unknown", accountCount: null, loginProbeFailed: true }] },
+        { ...online[1]!, runtimes: [claude([])] }];
       case "history": return usageBoardMachines(online, now).map(machine => ({
         ...machine, runtimes: machine.runtimes?.map(rt => rt.id === "codex" ? { ...rt, login: "logged_out", limits: [] } : rt),
       }));
@@ -85,6 +89,9 @@ class Source extends FakeDataSource {
 
 mount(() => {
   const source = new Source({ limits: { start: Date.now() } });
+  if (host.params.variant === "probe") Object.assign(source, { commandActions: {
+    async refreshRuntimes(id: string) { if (id === "mac-mini") source.bumped = true; },
+  } });
   source.limits.snapshot = () => ({ accounts: [], threads: {}, attempts: {}, bindings: {} });
   source.setConnection(host.params.offline ? "reconnecting" : "connected");
   if (host.params.chart) void source.chatSettings.writeDevice(readChatSettings({ usageChartStyle: host.params.chart }, null).device);

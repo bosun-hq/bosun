@@ -532,15 +532,15 @@ exports[`chartSeries 1`] = `
 exports[`marks 1`] = `
 "{
   "Claude Code": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"claude-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"claude-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -549,20 +549,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":9}]
+        "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "Codex": {
-    "desktop": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":20}],
+    "desktop": [{"tag":"Image","asset":"codex-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"codex-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -571,20 +571,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":9}]
+        "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "DSH": {
-    "desktop": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":20}],
+    "desktop": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-dsh/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-dsh","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -593,20 +593,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-dsh/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":9}]
+        "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "Antigravity": {
-    "desktop": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":20}],
+    "desktop": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -615,20 +615,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-1/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":9}]
+        "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "Cursor": {
-    "desktop": [{"tag":"Icon","color":"token:fish-2","name":"play","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-2","name":"play","size":20}],
+    "desktop": [{"tag":"Image","asset":"cursor.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"cursor.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -637,20 +637,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":9}]
+        "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "OpenCode": {
-    "desktop": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":20}],
+    "desktop": [{"tag":"Image","asset":"opencode.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"opencode.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fish-5/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:fish-5","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -659,20 +659,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-3/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":9}]
+        "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Grok": {
-    "desktop": [{"tag":"Icon","color":"token:fish-4","name":"x","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-4","name":"x","size":20}],
+    "desktop": [{"tag":"Image","asset":"grok.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"grok.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fish-4/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:fish-4","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"grok.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -681,20 +681,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-4/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":9}]
+        "children": [{"tag":"Image","asset":"grok.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Kiro": {
-    "desktop": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":20}],
+    "desktop": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -703,20 +703,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-5/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":9}]
+        "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "Pi": {
-    "desktop": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":20}],
+    "desktop": [{"tag":"Image","asset":"pi.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"pi.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"pi.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -725,20 +725,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-6/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":9}]
+        "children": [{"tag":"Image","asset":"pi.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Muse Code": {
-    "desktop": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":20}],
+    "desktop": [{"tag":"Image","asset":"muse-color.svg","style":{"width":14,"height":14}}],
+    "phone": [{"tag":"Image","asset":"muse-color.svg","style":{"width":20,"height":20}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":13,"height":13}}]
       }
     ],
     "brandTile": [
@@ -747,20 +747,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-7/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":9}]
+        "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":10,"height":10}}]
       }
     ]
   },
   "fx": {
-    "desktop": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":14}],
-    "phone": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -769,20 +769,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-8/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "zz": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -791,20 +791,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "(empty)": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -813,20 +813,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Claude": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -835,20 +835,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "claude": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -857,20 +857,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Code": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -879,20 +879,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Foo Code": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -901,20 +901,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "myCodex": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -923,20 +923,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "aClaudeB": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -945,20 +945,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "DSH2": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-dsh/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-dsh","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -967,20 +967,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-dsh/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-dsh","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "CodexClaude": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15 bg-series-claude/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -989,20 +989,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15 bg-series-claude/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"asterisk","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "ClaudeDSH": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15 bg-series-dsh/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1011,20 +1011,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-claude/15 bg-series-dsh/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "DSHCodex": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15 bg-series-dsh/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1033,20 +1033,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-series-codex/15 bg-series-dsh/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "AntigravityX": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1055,20 +1055,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"arrowUp","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "Antigravity CLI": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1077,20 +1077,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fish-2/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:fish-2","name":"arrowUp","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "DeepSeek": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1099,20 +1099,20 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   },
   "toolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolong": {
-    "desktop": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":14}],
-    "phone": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":20}],
+    "desktop": [{"tag":"Image","asset":"prompt.svg","style":{"width":14,"height":14,"tintColor":"token:body"}}],
+    "phone": [{"tag":"Image","asset":"prompt.svg","style":{"width":20,"height":20,"tintColor":"token:body"}}],
     "tile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":13,"height":13,"tintColor":"token:body"}}]
       }
     ],
     "brandTile": [
@@ -1121,7 +1121,7 @@ exports[`marks 1`] = `
         "class": "items-center justify-center",
         "classList": "bg-fill-weak",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":10,"height":10,"tintColor":"token:body"}}]
       }
     ]
   }
@@ -15800,7 +15800,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-claude/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -15857,7 +15857,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-dsh/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":21}]
+                                    "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -15914,7 +15914,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-codex/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -15971,7 +15971,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-1/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":21}]
+                                    "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16028,7 +16028,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-2/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":21}]
+                                    "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16085,7 +16085,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-3/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":21}]
+                                    "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16142,7 +16142,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-4/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":21}]
+                                    "children": [{"tag":"Image","asset":"grok.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16199,7 +16199,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-5/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":21}]
+                                    "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16256,7 +16256,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-6/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":21}]
+                                    "children": [{"tag":"Image","asset":"pi.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16313,7 +16313,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-7/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":21}]
+                                    "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16370,7 +16370,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-8/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":21}]
+                                    "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -16487,7 +16487,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-claude/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16525,7 +16525,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-codex/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16563,7 +16563,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-dsh/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":21}]
+                    "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16601,7 +16601,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-1/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":21}]
+                    "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16640,7 +16640,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-2/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":21}]
+                    "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -16679,7 +16679,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-3/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":21}]
+                    "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -16718,7 +16718,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-4/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":21}]
+                    "children": [{"tag":"Image","asset":"grok.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -16757,7 +16757,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-5/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":21}]
+                    "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16796,7 +16796,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-6/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":21}]
+                    "children": [{"tag":"Image","asset":"pi.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -16835,7 +16835,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-7/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":21}]
+                    "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -16874,7 +16874,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-8/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":21}]
+                    "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -16980,7 +16980,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-claude/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17034,7 +17034,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-dsh/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":21}]
+                                    "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17088,7 +17088,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-codex/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17142,7 +17142,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-1/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":21}]
+                                    "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17196,7 +17196,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-2/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":21}]
+                                    "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17250,7 +17250,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-3/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":21}]
+                                    "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17304,7 +17304,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-4/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":21}]
+                                    "children": [{"tag":"Image","asset":"grok.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17358,7 +17358,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-5/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":21}]
+                                    "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17412,7 +17412,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-6/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":21}]
+                                    "children": [{"tag":"Image","asset":"pi.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17466,7 +17466,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-7/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":21}]
+                                    "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17520,7 +17520,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-8/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":21}]
+                                    "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -17628,7 +17628,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-8/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":21}]
+                    "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -17667,7 +17667,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-7/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":21}]
+                    "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -17706,7 +17706,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-6/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":21}]
+                    "children": [{"tag":"Image","asset":"pi.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -17745,7 +17745,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-5/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":21}]
+                    "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -17784,7 +17784,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-4/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":21}]
+                    "children": [{"tag":"Image","asset":"grok.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -17823,7 +17823,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-3/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":21}]
+                    "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -17862,7 +17862,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-2/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":21}]
+                    "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                   },
                   {
                     "tag": "View",
@@ -17901,7 +17901,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-fish-1/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":21}]
+                    "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -17940,7 +17940,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-dsh/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":21}]
+                    "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -17978,7 +17978,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-codex/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -18016,7 +18016,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-claude/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -18113,7 +18113,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-claude/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18167,7 +18167,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-codex/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18275,7 +18275,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-claude/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -18313,7 +18313,7 @@ exports[`settingsSections 1`] = `
                     "class": "items-center justify-center",
                     "classList": "bg-series-codex/15",
                     "style": {"width":32,"height":32,"borderRadius":6},
-                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                   },
                   {
                     "tag": "View",
@@ -18427,7 +18427,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-claude/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":21}]
+                                    "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18481,7 +18481,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-dsh/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":21}]
+                                    "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18535,7 +18535,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-series-codex/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":21}]
+                                    "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18589,7 +18589,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-1/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":21}]
+                                    "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18643,7 +18643,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-2/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":21}]
+                                    "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18697,7 +18697,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-3/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":21}]
+                                    "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18751,7 +18751,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-4/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":21}]
+                                    "children": [{"tag":"Image","asset":"grok.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18805,7 +18805,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-5/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":21}]
+                                    "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18859,7 +18859,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-6/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":21}]
+                                    "children": [{"tag":"Image","asset":"pi.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18913,7 +18913,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-7/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":21}]
+                                    "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":23,"height":23}}]
                                   },
                                   {
                                     "tag": "View",
@@ -18967,7 +18967,7 @@ exports[`settingsSections 1`] = `
                                     "class": "items-center justify-center",
                                     "classList": "bg-fish-8/15",
                                     "style": {"width":32,"height":32,"borderRadius":6},
-                                    "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":21}]
+                                    "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":23,"height":23,"tintColor":"token:body"}}]
                                   },
                                   {
                                     "tag": "View",
@@ -19201,7 +19201,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-series-claude/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:series-claude","name":"asterisk","size":24}]
+              "children": [{"tag":"Image","asset":"claude-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Claude Code"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]}
@@ -19350,7 +19350,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-series-codex/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:series-codex","name":"hexagonDot","size":24}]
+              "children": [{"tag":"Image","asset":"codex-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Codex"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]}
@@ -19489,7 +19489,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-series-dsh/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:series-dsh","name":"diff","size":24}]
+              "children": [{"tag":"Image","asset":"deepseek-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["DSH"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]}
@@ -19558,7 +19558,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-1/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-1","name":"arrowUp","size":24}]
+              "children": [{"tag":"Image","asset":"antigravity-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Antigravity"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -19650,7 +19650,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-2/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-2","name":"play","size":24}]
+              "children": [{"tag":"Image","asset":"cursor.svg","style":{"width":26,"height":26,"tintColor":"token:body"}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Cursor"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -19784,7 +19784,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-3/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-3","name":"terminal","size":24}]
+              "children": [{"tag":"Image","asset":"opencode.svg","style":{"width":26,"height":26,"tintColor":"token:body"}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["OpenCode"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -19920,7 +19920,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-4/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-4","name":"x","size":24}]
+              "children": [{"tag":"Image","asset":"grok.svg","style":{"width":26,"height":26,"tintColor":"token:body"}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Grok"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -20080,7 +20080,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-5/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-5","name":"branch","size":24}]
+              "children": [{"tag":"Image","asset":"kiro-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Kiro"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -20214,7 +20214,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-6/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-6","name":"cpu","size":24}]
+              "children": [{"tag":"Image","asset":"pi.svg","style":{"width":26,"height":26,"tintColor":"token:body"}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Pi"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -20374,7 +20374,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-7/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-7","name":"bulb","size":24}]
+              "children": [{"tag":"Image","asset":"muse-color.svg","style":{"width":26,"height":26}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["Muse Code"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -20510,7 +20510,7 @@ exports[`runtimeDetails 1`] = `
               "class": "items-center justify-center",
               "classList": "bg-fish-8/15",
               "style": {"width":36,"height":36,"borderRadius":6},
-              "children": [{"tag":"Icon","color":"token:fish-8","name":"sliders","size":24}]
+              "children": [{"tag":"Image","asset":"prompt.svg","style":{"width":26,"height":26,"tintColor":"token:body"}}]
             },
             {"tag":"Text","class":"text-lg font-semibold text-title","children":["fx"]},
             {"tag":"Text","class":"font-mono text-xs tabular-nums text-description","children":["1.5.25"]},
@@ -20649,7 +20649,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"claude-color.svg","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20667,7 +20667,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"codex-color.svg","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20685,7 +20685,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "DSH 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-dsh","name":"diff","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"deepseek-color.svg","testID":"quota-logo:DSH","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["DSH"]},
               {
                 "tag": "View",
@@ -20722,7 +20722,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"claude-color.svg","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20740,7 +20740,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"codex-color.svg","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20758,7 +20758,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "DSH 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Icon","color":"token:series-dsh","name":"diff","size":13}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"deepseek-color.svg","testID":"quota-logo:DSH","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["DSH"]},
               {
                 "tag": "View",
@@ -20795,7 +20795,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"claude-color.svg","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",
@@ -20813,7 +20813,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Codex 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"codex-color.svg","testID":"quota-logo:Codex","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Codex"]},
               {
                 "tag": "View",
@@ -20850,7 +20850,7 @@ exports[`statusBar 1`] = `
             "class": "h-5 shrink-0 flex-row items-center gap-1.5",
             "accessibilityLabel": "Claude 剩余 50%",
             "children": [
-              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
+              {"tag":"View","class":"shrink-0","children":[{"tag":"Image","asset":"claude-color.svg","testID":"quota-logo:Claude Code","style":{"width":13,"height":13}}]},
               {"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["Claude"]},
               {
                 "tag": "View",

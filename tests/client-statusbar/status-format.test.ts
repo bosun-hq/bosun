@@ -329,7 +329,7 @@ test("native usage is not duplicated by empty quota accounts or unrelated retry 
     [empty("Antigravity"), empty("OpenCode"), empty("DSH"), empty("Codex")], now);
   expect(accounts.map(account => account.runtime)).toEqual(["Codex"]);
   expect(rows.map(row => [row.runtime, row.value])).toEqual([
-    ["Antigravity", "24%"], ["OpenCode", "30.2k"], ["Codex", "—"],
+    ["Antigravity", "24%"], ["Codex", "—"], ["OpenCode", "30.2k"],
   ]);
 });
 

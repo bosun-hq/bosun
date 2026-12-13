@@ -218,6 +218,48 @@ test("sending creates the thread with the chosen machine, project, model and eff
   expect(app.shows("id:new-thread-screen")).toBe(false);
 });
 
+const failedCodexSheet = async (probe: string) => {
+  const app = await start({ probe });
+  if (app.shows("id:new-thread-pick")) {
+    await app.press("id:new-thread-pick");
+    await app.waitFor("id:project-sheet");
+  } else await openPicker(app);
+  await app.press("id:project:dev-vm/prj_pay-core");
+  await app.waitFor("id:project-sheet", { state: "gone" });
+  await type(app, "keep this draft");
+  expect(app.enabled("id:send")).toBe(false);
+  expect(created(app)).toEqual({});
+  await app.press("id:runtime-chip");
+  await app.waitFor("id:codex-probe-retry:dev-vm");
+  return app;
+};
+
+for (const probe of ["mixed", "only"]) {
+  test(`Codex probe failure (${probe}) preserves the draft until the selected machine verifies its models`, async () => {
+    const app = await failedCodexSheet(probe);
+    expect(text(app)).toContain("Codex 登录状态暂时无法确认");
+    expect(app.shows("id:model-option:gpt-6-luna")).toBe(false);
+    expect(app.shows("id:model-runtime:Claude Code")).toBe(probe === "mixed");
+    await app.press("id:codex-probe-retry:dev-vm");
+    await app.waitFor("id:model-option:gpt-6-luna");
+    expect(text(app)).not.toContain("Codex 登录状态暂时无法确认");
+    await app.press("id:model-done");
+    await app.waitFor("id:model-sheet", { state: "gone" });
+    expect(app.value("id:new-thread-input")).toBe("keep this draft");
+    await app.press("id:send");
+    expect(created(app)).toMatchObject({ machineId: "dev-vm", runtime: "codex", model: "gpt-6-luna", text: "keep this draft" });
+  });
+}
+
+test("a single alternate runtime can only take a Codex draft after an explicit model choice", async () => {
+  const app = await failedCodexSheet("mixed");
+  await app.press("id:model-option:claude-sonnet-5-5");
+  await app.press("id:model-done");
+  await app.waitFor("id:model-sheet", { state: "gone" });
+  await app.press("id:send");
+  expect(created(app)).toMatchObject({ machineId: "dev-vm", runtime: "claude", model: "claude-sonnet-5-5", text: "keep this draft" });
+});
+
 test("the model sheet lists the machine's runtimes and models with Medium as the default effort", async () => {
   const app = await start();
   await app.press("id:runtime-chip");
@@ -229,6 +271,7 @@ test("the model sheet lists the machine's runtimes and models with Medium as the
   const list = text(app);
   for (const s of ["选择模型", "Claude", "DSH", "Opus 5.5", "Sonnet 5.5", "Fable 5.2", "Haiku 5.5"]) expect(list).toContain(s);
   expect(app.shows("id:model-runtime:DSH")).toBe(true);
+  expect(app.shows("id:model-runtime:DSH >> id:model-logo:DSH")).toBe(true);
   // The default effort is selected before anything is pressed: sending now carries Medium.
   await app.back();
   await type(app, "x");

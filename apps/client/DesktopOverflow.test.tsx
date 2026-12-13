@@ -78,6 +78,27 @@ for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1
   });
 }
 
+test("Codex stays in an open four-agent panel during a probe failure and recovers on retry", async () => {
+  const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 1440, height: 900,
+    host: { params: { scene: "status", mode: "bar", conn: "connected", quota: "single" } } });
+  await app.waitFor("id:quota-logo:Codex");
+  await app.press("id:status-quota");
+  await app.waitFor("id:quota-block:Codex >> text:86%");
+  await app.keyboard.press("f7");
+  await app.waitFor("id:quota-retry:Codex");
+  expect(app.shows("id:quota-block:Codex >> text:86%")).toBe(false);
+  for (const name of ["Antigravity", "Codex", "OpenCode", "Grok"]) {
+    expect(app.shows(`id:quota-heading-logo:${name}`)).toBe(true);
+  }
+  await app.press("id:quota-retry:Codex");
+  await app.waitFor("id:quota-block:Codex >> text:86%");
+  await app.keyboard.press("f8");
+  await app.waitFor("id:quota-block:Codex", { state: "gone" });
+  await app.keyboard.press("f7");
+  await app.wait(150);
+  expect(app.shows("id:quota-block:Codex")).toBe(false);
+});
+
 for (const [width, height] of [[360, 411], [1280, 900]]) {
   test(`status bar quota at ${width}pt names a single machine once and preserves every model and counter`, async () => {
     const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height,
@@ -92,6 +113,7 @@ for (const [width, height] of [[360, 411], [1280, 900]]) {
     expect(app.shows("id:quota-block:Antigravity >> text:20h30m")).toBe(true);
     expect(app.shows("id:quota-block:Antigravity >> text:55%")).toBe(true);
     expect(app.shows("id:quota-block:Codex >> text:86%")).toBe(true);
+    for (const name of ["Antigravity", "Codex", "OpenCode", "Grok"]) expect(app.shows(`id:quota-heading-logo:${name}`)).toBe(true);
     expect(app.shows("id:quota-block:OpenCode >> text:105k")).toBe(true);
     expect(app.shows("id:quota-block:OpenCode >> text:今日")).toBe(false);
     expect(app.shows("text:Expired")).toBe(false);

@@ -413,9 +413,11 @@ async function probeCodex(
   try {
     response = await read(binary, env, timeoutMs, mode, expectedLocalAccount);
   } catch (error) {
-    if (mode === "quota" && extractRateLimitWait(error, now()).rateLimited) throw error;
+    const { rateLimited } = extractRateLimitWait(error, now());
+    if (mode === "quota" && rateLimited) throw error;
     // The app-server did not answer: login state stays unknown. Bosun runs no login command of its own.
-    return { login: "unknown" as const, accounts: [], rateLimits: [], problem: "transport" as const };
+    return { login: "unknown" as const, accounts: [], rateLimits: [], problem: "transport" as const,
+      ...(mode === "inventory" && !rateLimited && !(error instanceof RpcError) && { catalogProblem: "transport" as const }) };
   }
   const result = obj(response.account) ?? {};
   const account = obj(result.account);
@@ -516,6 +518,12 @@ export async function probeClaudeRow({ binary, env, run, timeoutMs, now, options
   return { login, accounts, models };
 }
 
+/** Distinguish an unavailable login probe from an API key or a confirmed sign-out. */
+export function codexLoginProbeFailed(row: RuntimeInventory): boolean {
+  return row.id === CODEX.id && row.login === "unknown" && !row.apiKeyAuth &&
+    (row.catalogProblem === "transport" || row.health.failure?.class === "transport_error");
+}
+
 /** Codex: one app-server read of account, catalog and, unless skipped, quota. */
 export async function probeCodexRow({ binary, env, timeoutMs, now, options, rateLimits, runtimeQuota }: ProbeContext) {
   const codex = await probeCodex(binary, env, timeoutMs, options.readCodexAccount ?? readCodexAccountViaAppServer, now,
@@ -605,7 +613,7 @@ export async function probeCodexLogin(binary: string, env: Env, timeoutMs: numbe
 }
 
 /** Locate each runtime, read its version, login and account, and run a health check. */
-export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row: ProbedRuntime) => void): Promise<ProbeResult> {
+export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row: ProbedRuntime) => void, only?: RuntimeId): Promise<ProbeResult> {
   const inheritedEnv = options.env ?? process.env;
   const run = options.run ?? runArgv;
   const extraDirs = options.extraDirs ?? defaultExtraDirs(inheritedEnv);
@@ -615,7 +623,7 @@ export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row:
   const rateLimits: RateLimitObservation[] = [];
   const runtimeQuota: NativeRuntimeQuota = {};
 
-  const probes = descriptors().map(async (spec): Promise<ProbedRuntime> => {
+  const probes = descriptors().filter(spec => !only || spec.id === only).map(async (spec): Promise<ProbedRuntime> => {
     const env = spec.loginShellEnv ? options.nativeEnv ?? inheritedEnv : inheritedEnv;
     const at = now();
     const base = { id: spec.id, name: spec.name };

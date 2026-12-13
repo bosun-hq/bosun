@@ -12,9 +12,10 @@ import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-s
 import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
 import { newThreadDestination, newThreadUploadKey } from "./newThreadUpload";
 import { AttachPicker, BaseControl } from "./AttachWorkspace";
-import { runtimeNames } from "../data/runtime-labels";
+import { LOGIN_PROBE_RUNTIME, runtimeNames } from "../data/runtime-registry";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
-import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
+import { recheckRuntimes } from "./RuntimeRetry";
+import { codexProbeFailed, carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
 import { ProtocolError, type ProfileId } from "@bosun/protocol";
 import { Bullets, Modal } from "./settings/AccountPage";
@@ -156,8 +157,20 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     state.last.set(newThreadPreference(next, undefined, explicitEffort));
     s.modelChoices.rememberMachine(machineId, preference);
   };
+  // Keep a draft's implicit default while the daemon retries a failed probe. A different
+  // runtime must be explicitly selected before it can receive this message.
+  const lastDefault = signal<string | null>(null);
+  effect(() => {
+    if (codexProbeFailed(machine())) return;
+    lastDefault.set(validChoice(catalogs())?.runtime === LOGIN_PROBE_RUNTIME.label ? machine()?.id ?? null : null);
+  });
   /** The runtime and model a thread would start with; null when no runtime here can start one. Nothing is made up. */
-  const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  const selection = () => {
+    const saved = remembered(machine()?.id ?? "");
+    if (codexProbeFailed(machine()) && (saved ? saved.runtime === LOGIN_PROBE_RUNTIME.label : lastDefault() === machine()?.id)) return null;
+    return validChoice(catalogs(), saved);
+  };
+  const pickerValue = (): ModelChoice | null => selection() ?? (codexProbeFailed(machine()) ? { runtime: LOGIN_PROBE_RUNTIME.label } : null);
   // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
   const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
   const destination = () => newThreadDestination(ws.pickerChoice(), ws);
@@ -169,6 +182,13 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     attachments: s.newThreadAttachments(),
   });
   const queuedSend = createFirstMessageQueue();
+  const startupTarget = () => ({
+    machine: machine()?.id ?? p.machineFilter() ?? localDevice(),
+    filter: p.machineFilter(),
+    destination: ws.pickerChoice() ? destination() : null,
+    options: selection() ? newThreadUploadKey({ machine: machine(), destination: "", selected: selection(), mode: startMode(), attachments: [] }) : null,
+  });
+  let queuedTarget: ReturnType<typeof startupTarget> | undefined;
   const waitingUploadSend = signal<{ text: string; key: string } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const hasTodoPayload = () => !!state.draft().trim();
@@ -316,17 +336,30 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     }
   });
 
-  // P3.A.3: If the user typed and sent while local bosund was still starting, auto-send the moment it's ready!
+  // Expire a queued startup send independently of the inventory timer. Keep the draft.
+  effect(() => {
+    if (!queuedSend.pending()) return;
+    const timer = setTimeout(() => queuedSend.clear(), 20_000);
+    cleanup(() => clearTimeout(timer));
+  });
   effect(() => {
     const pending = queuedSend.pending();
     if (!pending) return;
-    // Startup may fill in a missing inventory for a text-only submission.
-    // Adding files requires an explicit send with the new payload.
-    if (readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
+    const expected = queuedTarget;
+    const current = startupTarget();
+    // Only the local service may fill in a missing target, and only with its
+    // automatic temporary directory. A project selection always needs a new send.
+    if (!expected || current.filter !== expected.filter ||
+        (expected.machine ? expected.machine !== current.machine : current.machine && current.machine !== localDevice()) ||
+        (expected.destination ? expected.destination !== current.destination : !!p.choice()) ||
+        (expected.options && current.options !== expected.options) ||
+        (!localStarting() && props.localService?.state().status !== "ready") ||
+        !["connecting", "connected"].includes(s.connection()) || timedOut() || codexProbeFailed(machine()) && !selection() ||
+        readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
       queuedSend.clear();
       return;
     }
-    if (ready()) {
+    if (ready() && props.localService?.state().status === "ready") {
       const taken = untracked(() => queuedSend.take());
       if (taken) void dispatchMessage(taken.text);
     }
@@ -338,11 +371,13 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if ((!text && attached.length === 0) || uploadsBlocked()) return;
     menu.setComposing(false);
     if (!canSubmitOrQueue()) return;
+    queuedSend.clear();
     if (attached.length && (s.newThreadUploadsOpen() || !ready())) {
       waitingUploadSend.set({ text, key: uploadKey() });
     } else if (ready()) {
       await dispatchMessage(text, attached);
     } else {
+      queuedTarget = startupTarget();
       queuedSend.enqueue(text);
     }
   };
@@ -358,7 +393,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const cardWidth = signal(0);
   const modelOpenRequest = signal(0);
   const localCommands = () => buildLocalCommands({
-    canModel: !!selection(),
+    canModel: !!pickerValue(),
     canMode: false,
     canNew: false,
     stopState: "omit",
@@ -448,14 +483,14 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 )}
               </If>
               {/* A machine with no usable runtime says so; no runtime is made up for it. */}
-              <If when={selection()} else={
+              <If when={pickerValue()} else={
                 <View testID="runtime-pill" role="button" disabled={unavailable() !== enableRuntime} accessibilityLabel={`模型：${unavailable()}`}
                   onPress={manageRuntimes} class="h-8 shrink-0 flex-row items-center rounded-full px-2.5"
                   classList={{ "bg-warning-bg": unavailable() === enableRuntime }}>
                   <Text class={`shrink-0 whitespace-nowrap text-[13px] ${unavailable() === enableRuntime ? "text-warning-fg" : "text-helper"}`}>{unavailable()}</Text>
                 </View>}>
                 {(value) => <ModelPicker testID="runtime-pill" machine={machine()?.name ?? "目标机器"} catalogs={catalogs()} value={value()}
-                  allowRuntimeDefault inventory={machine()} onManage={manageRuntimes} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
+                  allowRuntimeDefault inventory={machine()} onManage={manageRuntimes} onRecheck={id => recheckRuntimes(s, id)} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
                     const id = machine()?.id;
                     if (id) remember(id, next, explicitEffort);
                   }} />}

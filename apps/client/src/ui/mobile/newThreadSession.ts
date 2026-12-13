@@ -9,8 +9,8 @@ import type { NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { projectKey, type Project } from "../../data/projects";
 import { runtimeNames } from "../../data/runtime-labels";
-import { DEFAULT_RUNTIME } from "../../data/runtime-registry";
-import { installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, type ModelChoice } from "../../models";
+import { DEFAULT_RUNTIME, LOGIN_PROBE_RUNTIME } from "../../data/runtime-registry";
+import { codexProbeFailed, installedRuntimes, modelCatalogLoading, newThreadPreference, runtimeCatalogs, validChoice, type ModelChoice } from "../../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../../data/native-profiles";
 import type { ProfileId } from "@bosun/protocol";
 import { imeComposing } from "../ime";
@@ -50,12 +50,28 @@ export function createNewThreadSession(env: MobileEnv) {
     state.models.update((saved) => ({ ...saved, [machineId]: preference }));
     s.modelChoices.rememberMachine(machineId, preference);
   };
-  /** What the machine can run, reconciled with what was remembered; null while no runtime is usable. */
-  const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
-  const choice = (): ModelChoice => selection() ?? { runtime: runtimes()[0] ?? DEFAULT_RUNTIME };
+  const needsProbe = () => codexProbeFailed(machine());
+  const preference = () => remembered(machine()?.id ?? "");
+  // A draft can also be using the machine's default Codex without a saved model.
+  const lastDefaultCodex = signal<string | null>(null);
+  effect(() => {
+    if (needsProbe()) return;
+    lastDefaultCodex.set(validChoice(catalogs())?.runtime === LOGIN_PROBE_RUNTIME.label ? machine()?.id ?? null : null);
+  });
+  /** Never route a Codex draft to the first remaining runtime on a failed probe. */
+  const selection = () => {
+    const saved = preference();
+    if (needsProbe() && (saved ? saved.runtime === LOGIN_PROBE_RUNTIME.label : lastDefaultCodex() === machine()?.id)) return null;
+    return validChoice(catalogs(), saved);
+  };
+  const choice = (): ModelChoice => selection() ?? { runtime: needsProbe() ? LOGIN_PROBE_RUNTIME.label : runtimes()[0] ?? DEFAULT_RUNTIME };
   /** What the model sheet reads: the same picker state as an open thread's, with every runtime of the project listed. */
-  const modelPicker = () => newThreadPicker({ catalogs: catalogs(), choice: choice(), machineName: machine()?.name ?? "目标机器",
-    loading: modelCatalogLoading(machine(), s.discoveryPending()) });
+  const modelPicker = () => {
+    const model = newThreadPicker({ catalogs: catalogs(), choice: choice(), machineName: machine()?.name ?? "目标机器",
+      loading: modelCatalogLoading(machine(), s.discoveryPending()) });
+    // Even a single remaining runtime may be selected explicitly while Codex is unavailable.
+    return needsProbe() && !selection() ? { ...model, runtimeSwitch: true } : model;
+  };
   const select = (next: ModelChoice, explicitEffort?: boolean) => {
     const id = machine()?.id;
     if (id) remember(id, next, explicitEffort);
@@ -181,7 +197,7 @@ export function createNewThreadSession(env: MobileEnv) {
     return dispatchNow(open.profile);
   };
 
-  return { state, chosen, pickedProject, machine, catalogs, selection, choice, modelPicker, select, caps, modes, mode, modeLabel, requestedMode,
+  return { state, chosen, pickedProject, machine, catalogs, selection, choice, modelPicker, needsProbe, select, caps, modes, mode, modeLabel, requestedMode,
     workspace, workspaceChoice: (): NewThreadWorkspaceChoice | null => workspace.current(),
     setWorkspace: (next: NewThreadWorkspaceChoice) => workspace.set(next), placed, ready, waitingUploadSend, settleWaitingUpload, submit,
     bindPage, get paste() { return clipboard?.paste; }, consent, confirmConsent };

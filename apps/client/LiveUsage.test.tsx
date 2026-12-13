@@ -22,6 +22,7 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   expect(app.shows("text:/更新于/")).toBe(false);
   // The weekly cap is binding even though the five-hour window has 75% left.
   expect(app.shows("id:quota:Codex >> text:已达上限")).toBe(true);
+  expect(app.shows("id:quota-runtime:Codex >> id:usage-quota-logo:Codex")).toBe(true);
   expect(app.shows("id:quota-meter:Codex")).toBe(false);
   expect(app.shows("text:未能确认登录状态")).toBe(false);
   expect(app.shows("text:登录状态未知")).toBe(false);
@@ -147,6 +148,7 @@ test("model details: the cost view shows cost and its share (未定价 for an un
   const priced = "id:usage-detail:row:Codex/gpt-6.2-sol";
   const unpriced = "id:usage-detail:row:Codex/gpt-5.5";
   await app.waitFor(priced);
+  expect(app.shows("id:by-runtime:Codex >> id:by-runtime:Codex:logo")).toBe(true);
   // 费用: the share is of the total cost (US$5.50 in the headline), and a model nobody priced has none.
   expect(app.shows(`${priced} >> text:<US$0.01`)).toBe(true);
   expect(app.shows(`${priced} >> text:<0.1%`)).toBe(true);

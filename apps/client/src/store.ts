@@ -2,7 +2,7 @@ import { insertThreadEvents } from "./data/thread-events";
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource, type WorkStatus } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
-import { runtimeByLabel } from "./data/runtime-registry";
+import { LOGIN_PROBE_RUNTIME, runtimeByLabel } from "./data/runtime-registry";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
@@ -26,7 +26,7 @@ import { hasNewResult, markerPosition, readEdit, seesLatest, type ReadPosition }
 import { newerSubtaskAttempt } from "./data/task-board";
 import { canRetryAgain, retryConfirmation, retryPressKey, subtaskRetryControl, taskRetryMessage, type RetryConfirmation, type RetryControl, type RetryPress, type SubtaskCardRef, type SubtaskRetryView, type TaskRetryOutcome } from "./data/subtask-retry";
 import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskActionLabels, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
-import type { ModelChoice } from "./models";
+import { codexProbeFailed, type ModelChoice } from "./models";
 // UI state over a DataSource: the snapshot of the open thread, kept current by the source's
 // events. Streaming deltas are merged once per frame (QuickJS has no JIT).
 import { batch, Clipboard, computed, effect, Image, lifecycle, platform, type Signal, signal, Storage, untracked } from "nsh";
@@ -3143,9 +3143,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   };
 
   /** What Send does with `text` now: where it goes and how (Enter: `queue` false; ⌘Enter: true). */
+  const waitingForLogin = () => summary()?.location.runtime === LOGIN_PROBE_RUNTIME.label && codexProbeFailed(profileMachine());
   const plan = (text: string, queue: boolean): SendPlan | null => {
     const id = selectedId();
-    if (!id || readOnly() || refuseUnsettled()) return null;
+    if (!id || readOnly() || waitingForLogin() || refuseUnsettled()) return null;
     const target = replyTarget();
     const quoted = quotes().filter((quote) => !quote.ref).map((q) => (q.snapshot ?? q.label).split("\n").map((line) => `> ${line}`).join("\n")).join("\n>\n");
     // Before the run id is known (a turn was just sent) nothing can be steered: the message queues.
@@ -3361,6 +3362,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** Why a held message can no longer go as planned (it is then not sent at all), or null. */
   const stale = (p: SendPlan): string | null => {
     if (selectedId() !== p.threadId) return "已切换线程，消息没有发送";
+    if (waitingForLogin()) return "登录状态暂时无法确认，消息没有发送，请重新检测后再发送";
     if (draft() !== p.rawDraft || draft().trim() !== p.text) return "发送后改了文字，消息没有发送，请重新发送";
     if ((replyTarget()?.subtaskId ?? null) !== (p.replyTo?.subtaskId ?? null)) return "发送后改了回复对象，消息没有发送，请重新发送";
     if (!sameIds(quotes().map((q) => q.id), p.quotes.map((q) => q.id))) return "发送后改了引用，消息没有发送，请重新发送";
@@ -4896,7 +4898,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     attachments,
     failedUploads,
     /** Sending waits until no upload has failed (retry or remove it first). */
-    canSend: () => failedUploads() === 0,
+    waitingForLogin,
+    canSend: () => failedUploads() === 0 && !waitingForLogin(),
     waitingSend,
     uploadsOpen,
     /**

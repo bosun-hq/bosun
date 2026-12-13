@@ -7,7 +7,8 @@ import type { QueuedMessage, SubtaskSummary, TaskResultItem, ThreadId } from "..
 import { queuedResultText as waitText } from "../data/queue-copy";
 import type { Store } from "../store";
 import { Glyph } from "./glyphs";
-import { Dot, Icon, ink, seriesColor } from "./kit";
+import { Icon, ink } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { cardMarkdown } from "./markdown";
 import { PlainCodeBlock } from "./Code";
 import { openMessageLink } from "./links";
@@ -48,7 +49,7 @@ export function TaskResultRow(props: { item: () => TaskResultItem; store: Store;
         class="min-w-0 flex-row items-center gap-1.5 self-start rounded-md"
         classList={{ "hover:bg-fill-weak active:bg-fill": !!subtask() }}
       >
-        <If when={subtask()?.runtime}>{(runtime) => <Dot color={seriesColor(runtime())} />}</If>
+        <If when={subtask()?.runtime}>{(runtime) => <RuntimeLogo runtime={runtime()} size={14} />}</If>
         <Text class="shrink-0 text-xs text-description">子任务结果</Text>
         <If when={title()}>
           {(t) => <Text testID={`task-result-title:${props.item().id}`} class="min-w-0 shrink truncate text-xs font-medium text-subtitle">{t()}</Text>}
@@ -110,7 +111,7 @@ export function QueuedTaskResult(props: { item: () => QueuedMessage; index: () =
         onPress={subtask() ? () => s.reveal(subtask()!.id) : undefined}
         class="max-w-[80%] min-w-0 flex-row items-center gap-1.5 rounded-xl border border-dashed border-hairline px-3 py-2"
         classList={{ "hover:bg-fill-weak active:bg-fill": !!subtask() }}>
-        <If when={subtask()?.runtime}>{(runtime) => <Dot color={seriesColor(runtime())} />}</If>
+        <If when={subtask()?.runtime}>{(runtime) => <RuntimeLogo runtime={runtime()} size={14} />}</If>
         <Text testID={`queued-result-text:${props.index()}`} class="min-w-0 shrink text-xs text-description">{queuedResultText(s, props.item())}</Text>
       </View>
     </View>

@@ -152,6 +152,19 @@ const weekly = (percent: number, reset: number) => ({
   limitId: "codex", primary: { usedPercent: percent, windowDurationMins: 10_080, resetsAt: reset / 1000 },
 });
 
+test("a keyed model allowance does not erase a separate account-wide Codex window", () => {
+  const snapshot = { rateLimits: weekly(22, NEXT_RESET), rateLimitsByLimitId: {
+    codex_model: { primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: OLD_RESET / 1000 } },
+  } };
+  const read = (value: Record<string, unknown>) => codexProbeObservations("acct_a", value, EARLY_RESET)
+    .map(row => [row.native, row.utilization]);
+  expect(read(snapshot)).toEqual([["codex_model:primary", 0.4], ["codex:primary", 0.22]]);
+  expect(read({ ...snapshot, rateLimitsByLimitId: { ...snapshot.rateLimitsByLimitId, codex: weekly(30, NEXT_RESET) } }))
+    .toEqual([["codex_model:primary", 0.4], ["codex:primary", 0.3]]);
+  expect(read({ ...snapshot, rateLimits: { ...snapshot.rateLimits, limitId: "other" } }))
+    .toEqual([["codex_model:primary", 0.4]]);
+});
+
 test("Codex ordinary denial adds no second block when a probe, notification, or rollout explains it", () => {
   const at = EARLY_RESET - 5_000;
   const id = "acct_a";

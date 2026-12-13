@@ -4,6 +4,10 @@
 import { computed, effect, platform, Scroll, signal, Text, View } from "nsh";
 import { runtimeReadingSections, RuntimeUsageReadings } from "./RuntimeUsageReadings";
 import { Button } from "../kit";
+import { LOGIN_PROBE_RUNTIME } from "../../data/runtime-registry";
+import { codexProbeFailed } from "../../models";
+import { RuntimeLogo } from "../RuntimeLogo";
+import { RuntimeRetry, recheckRuntimes } from "../RuntimeRetry";
 import { asGroup } from "../a11y";
 import { usageAccounts, usageHistory } from "../../data/usage-history";
 import type { Store } from "../../store";
@@ -83,6 +87,15 @@ export function UsageView(props: { store: Store }) {
           <If when={usageStacked(s)}>
             <View ref={measured("usage-switches")} class="flex-row flex-wrap items-center gap-2"><UsageSwitches store={s} /></View>
           </If>
+          <Each of={s.machines().filter(m => (!l.usageMachine() || l.usageMachine() === m.id) &&
+            (!l.usageRuntime() || l.usageRuntime() === LOGIN_PROBE_RUNTIME.label) && codexProbeFailed(m))} key={m => m.id}>
+            {machine => <View class="flex-row items-center gap-2">
+              <RuntimeLogo runtime={LOGIN_PROBE_RUNTIME.label} size={16} />
+              <RuntimeRetry id={`usage-recheck:${machine().id}`} machine={s.machineLabel(machine().id)}
+                offline={!machine().online || !!machine().presenceUnknown || s.connection() !== "connected"}
+                onRetry={() => recheckRuntimes(s, machine().id)} />
+            </View>}
+          </Each>
           <If when={l.usageTab() !== "limits"}><HistoryImport store={s} /></If>
           <If when={l.usageTab() === "limits"} else={
             <If when={history()} else={

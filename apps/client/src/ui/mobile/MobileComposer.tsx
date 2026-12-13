@@ -9,7 +9,8 @@ import { CarryOnChip } from "../PausedActions";
 import { computed, effect, type InputRef, keyboardFrame, keymap, Picker, safeArea, signal, Text, token, View, type ViewRef, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import { createComposerPaste } from "../../data/composer-paste";
-import { runnableRuntimes } from "../../models";
+import { codexProbeFailed, runnableRuntimes } from "../../models";
+import { LOGIN_PROBE_RUNTIME } from "../../data/runtime-registry";
 import { buildLocalCommands, canMentionThreadFiles, type LocalCommandId } from "../../data/composer-menu";
 import type { Attachment, ReferenceLink } from "../../data/types";
 import type { Store } from "../../store";
@@ -135,11 +136,16 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   const failure = () => !s.heldNotice() && sendFailureThread() !== null && sendFailureThread() === s.selectedId() ? "消息发送失败。" : null;
   const expanded = () => focused();
 
+  const machine = () => {
+    const id = s.summary()?.location.machineId;
+    return id ? s.machine(id) : null;
+  };
   const hasContent = () => draft().trim() !== "" || s.quotes().length > 0 || s.attachments().length > 0;
+  const waitingForCodex = s.waitingForLogin;
   const action = () => trailing({ working: s.working(), hasContent: hasContent(), canSend: !readingPaste() && s.canSend() });
   const sendDisabled = () => { const a = action(); return a.kind === "send" && a.disabled; };
   const placeholder = () => placeholderOf({ working: s.working(), limit: limitPlaceholder(s) });
-  const choices = () => sendChoices({ working: s.working(), gated: s.limits.gated(), hasContent: hasContent() });
+  const choices = () => sendChoices({ working: s.working(), gated: s.limits.gated() || waitingForCodex(), hasContent: hasContent() });
   const picker = computed(() => storePicker(s));
   const mode = () => modeEntry(s.modePicker(), !!s.modePicker()?.canChange);
 
@@ -200,17 +206,16 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
     if (list.length === 1) choose(list[0]!.id);
     else if (list.length > 1) attaching.set(true);
   };
-  const machine = () => {
-    const id = s.summary()?.location.machineId;
-    return id ? s.machine(id) : null;
-  };
-  const noRuntime = () => !!machine() && !picker()?.loading && !runnableRuntimes(machine()).length;
+  const retryModel = () => waitingForCodex() || (codexProbeFailed(machine()) && !runnableRuntimes(machine()).length);
+  const noRuntime = () => retryModel() || (!!machine() && !picker()?.loading && !runnableRuntimes(machine()).length);
+  const missingLabel = () => retryModel() ? `${LOGIN_PROBE_RUNTIME.label} · 重新检测` : "暂无可用运行时 · 查看机器";
   const openModel = () => {
-    if (noRuntime()) nav.push({ kind: "machine", id: machine()!.id });
+    if (retryModel()) nav.present({ kind: "thread-model" });
+    else if (noRuntime()) nav.push({ kind: "machine", id: machine()!.id });
     else if (picker()?.interactive) nav.present({ kind: "thread-model" });
   };
   const localCommands = () => buildLocalCommands({
-    canModel: !!picker()?.interactive,
+    canModel: retryModel() || !!picker()?.interactive,
     canMode: !picker()?.reason && !!mode(),
     canNew: !!props.env.picker && !s.source.readOnly,
     stopState: s.working() ? "running" : "idle",
@@ -283,10 +288,10 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
   );
 
   const MachineLink = () => (
-    <View ref={touch("model")} testID="model" role="button" accessibilityLabel="暂无可用运行时 · 查看机器" onPress={openModel}
+    <View ref={touch("model")} testID="model" role="button" accessibilityLabel={missingLabel()} onPress={openModel}
       class="shrink-0 justify-center" style={{ minHeight: TOUCH }}>
       <View class="h-9 justify-center rounded-full bg-fill-weak px-2.5 active:bg-fill">
-        <Text class="text-[13px] text-subtitle">暂无可用运行时 · 查看机器</Text>
+        <Text class="text-[13px] text-subtitle">{missingLabel()}</Text>
       </View>
     </View>
   );

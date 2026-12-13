@@ -348,7 +348,7 @@ export class UsageStore {
 
   /** Scan every source once. Safe to call repeatedly; only new bytes are read. */
   async scan(sources: UsageSources): Promise<ScanStats> {
-    await this.native.scan(sources, ts => this.day(ts));
+    await this.native.scan(sources, ts => this.day(ts), this.background);
     if (sources.claudeProjects?.length) await this.backfillClaudeCopies();
     const stats: ScanStats = { files: 0, newFiles: 0, truncated: 0, replaced: 0, bytesRead: 0, events: 0, duplicates: 0, rateLimits: [] };
     const latestLimits = new Map<string, RateLimitObservation>();

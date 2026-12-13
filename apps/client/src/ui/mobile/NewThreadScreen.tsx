@@ -5,13 +5,15 @@
 import { type InputRef, keyboardFrame, Picker, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { buildLocalCommands } from "../../data/composer-menu";
+import { LOGIN_PROBE_RUNTIME } from "../../data/runtime-registry";
 import { DIRTY_WORKTREE_REASON, WORKSPACE_CHOICE_LABEL, type NewThreadWorkspaceChoice } from "../../data/new-thread-workspace";
 import { runningWarning, sharedLabel } from "../../data/workspace-sharing";
 import { scratchUnsupportedText } from "../../projects/scratch";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { offlineText } from "../../projects/picker";
 import { ComposerMenuPopup, createComposerMenu } from "../ComposerMenu";
-import { Dot, Icon, seriesColor } from "../kit";
+import { Dot, Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { measured } from "../measure";
 import { AttachmentListTray, StorageUnavailableBanner } from "../media/Attachments";
 import { sendBlockedHint } from "../media/model";
@@ -76,9 +78,11 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
           const session = newThreadSession(env);
           const project = () => session.chosen();
           const machine = () => session.machine();
+          const missingLabel = () => session.needsProbe() ? `${LOGIN_PROBE_RUNTIME.label} · 重新检测` :
+            session.modelPicker().loading ? "正在读取模型…" : "暂无可用运行时 · 查看机器";
           const openModel = () => {
             if (!session.placed()) return;
-            if (session.selection() || session.modelPicker().loading) nav.present({ kind: "model" });
+            if (session.selection() || session.needsProbe() || session.modelPicker().loading) nav.present({ kind: "model" });
             else if (machine()) nav.push({ kind: "machine", id: machine()!.id });
           };
           const note = () => {
@@ -268,13 +272,13 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                     class="max-h-[120px] min-w-0 flex-1 text-[17px] text-body placeholder:text-helper" />
                   <If when={session.placed()}>
                     <View ref={touch("runtime-chip")} role="button" testID="runtime-chip"
-                      accessibilityLabel={session.selection() ? `运行时：${runtimeShort(session.selection()!.runtime)}` : session.modelPicker().loading ? "正在读取模型…" : "暂无可用运行时 · 查看机器"}
+                      accessibilityLabel={session.selection() ? `运行时：${runtimeShort(session.selection()!.runtime)}` : missingLabel()}
                       onPress={openModel} class="shrink-0 justify-center" style={{ minHeight: TOUCH, minWidth: TOUCH }}>
                       <View class="h-9 flex-row items-center gap-1.5 rounded-full bg-fill-weak px-2.5 active:bg-fill">
                         <If when={session.selection()} else={
-                          <Text class="text-[13px] text-subtitle">{session.modelPicker().loading ? "正在读取模型…" : "暂无可用运行时 · 查看机器"}</Text>
+                          <Text class="text-[13px] text-subtitle">{missingLabel()}</Text>
                         }>{choice => <>
-                          <Dot color={seriesColor(choice().runtime)} size={8} />
+                          <RuntimeLogo runtime={choice().runtime} size={16} />
                           <Text class="text-[15px] text-title">{runtimeShort(choice().runtime)}</Text>
                           <Icon name="chevronDown" size={12} color={token("subtitle")} />
                         </>}</If>

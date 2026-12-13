@@ -11,7 +11,7 @@ import type { RuntimeId } from "../runtimes.ts";
 import { VERSION } from "../version.ts";
 import { AccountRegistry } from "./accounts.ts";
 import { RateLimitBook } from "./ratelimits.ts";
-import { currentAgyRow, type ProbeOptions, type ProbedRuntime, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
+import { codexLoginProbeFailed, currentAgyRow, type ProbeOptions, type ProbedRuntime, type ProbeResult, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
 import { extractRateLimitWait, type QuotaProbeOutcome } from "./runtime-quota-cadence.ts";
 import { currentClaudeQuota, freshQuotaTime, type CurrentRuntimeQuota } from "./runtime-quota-state.ts";
 import { normalizeClaudeQuotaEvent, type NativeClaudeQuotaWindow, type NativeRuntimeQuota } from "./runtime-quota-native.ts";
@@ -89,6 +89,8 @@ const LIVE_CLAUDE_QUOTA_CAP = 64;
 export class InventoryService {
   private runtimes: ProbedRuntime[] = [];
   private readonly firstRows = new Map<RuntimeId, ProbedRuntime>();
+  private scanGeneration = 0;
+  private codexRetryDue = false;
   private nativeQuota: NativeRuntimeQuota = {};
   private readonly claudeWindows = new Map<string, NativeClaudeQuotaWindow>();
   private codexAccountGeneration = 0;
@@ -136,12 +138,35 @@ export class InventoryService {
 
   /** Probe Claude Code, Codex, DSH and the Antigravity CLI. Labels go to the local registry only. */
   async refreshRuntimes(skipQuota = false, onAvailable?: () => void): Promise<RuntimeInventory[]> {
+    const generation = ++this.scanGeneration;
+    this.codexRetryDue = false;
     const result = await probeRuntimes({ ...this.probeOptions(), skipQuota }, onAvailable && (row => {
-      if (this.closed || this.runtimes.length || !row.installed || !row.health.ok) return;
+      if (this.closed || generation !== this.scanGeneration || this.runtimes.length || !row.installed || !row.health.ok) return;
       this.firstRows.set(row.id, row);
       onAvailable();
     }));
     if (this.closed) return [];
+    if (generation !== this.scanGeneration) return this.inventory();
+    this.codexRetryDue = skipQuota && result.runtimes.some(codexLoginProbeFailed);
+    this.applyProbe(result, skipQuota ? "inventory" : "combined");
+    return this.inventory();
+  }
+
+  /** One fresh account read after publishing the first result. Never infer login from a prior scan. */
+  async retryCodexInventory(connected: () => boolean): Promise<boolean> {
+    if (!this.codexRetryDue || this.closed || !connected()) return false;
+    this.codexRetryDue = false;
+    const generation = this.scanGeneration;
+    const current = () => !this.closed && generation === this.scanGeneration && connected();
+    await Bun.sleep(500);
+    if (!current()) return false;
+    const result = await probeRuntimes({ ...this.probeOptions(), skipQuota: true }, undefined, CODEX.id);
+    if (!current() || !result.runtimes.length) return false;
+    this.applyProbe(result, "retry");
+    return true;
+  }
+
+  private applyProbe(result: ProbeResult, mode: "inventory" | "combined" | "retry"): void {
     const codex = this.accountFor(CODEX.id);
     const claude = this.accountFor(CLAUDE.id);
     const previous = this.runtimes.find(runtime => runtime.id === CODEX.id);
@@ -157,7 +182,9 @@ export class InventoryService {
         this.options.onCodexCatalogProblem?.(problem, !!current.models);
       }
     }
-    this.runtimes = result.runtimes;
+    this.runtimes = mode === "retry" && current
+      ? this.runtimes.map(row => row.id === CODEX.id ? current : row)
+      : result.runtimes;
     this.firstRows.clear();
     if (this.accountFor(CODEX.id) !== codex) {
       this.codexAccountGeneration++;
@@ -168,13 +195,13 @@ export class InventoryService {
       this.claudeWindows.clear();
       delete this.nativeQuota.claude;
     }
-    if (!skipQuota) this.nativeQuota = result.runtimeQuota;
+    if (mode === "combined") this.nativeQuota = result.runtimeQuota;
     const at = this.now();
     for (const runtime of result.runtimes) {
       const active = runtime.accounts[0];
       if (active) {
         if (runtime.id === CODEX.id) this.noteAccount(() => this.usage.noteCodexAccount(active.id));
-        if (!skipQuota) this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
+        if (mode === "combined") this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
       }
       for (const account of runtime.accounts) {
         try {
@@ -186,7 +213,6 @@ export class InventoryService {
     }
     for (const obs of result.rateLimits) this.book.observe(obs);
     this.saveRateLimits();
-    return this.inventory();
   }
 
   /** Incremental scan of the session logs; concurrent calls share one scan. */
@@ -303,11 +329,13 @@ export class InventoryService {
     if (this.closed || !connected() || generation() !== before || this.quotaLogin(runtime)?.accounts[0]?.id !== expected.id) {
       return { ok: false };
     }
-    const legacy = result?.rateLimits ?? [];
+    // An unsuccessful read is not an authoritative list of empty windows.
+    // Keep existing observations at their original expiry and account binding.
+    if (!result) return { ok: false };
+    const legacy = result.rateLimits;
     this.book.replaceProbeWindows(runtime, expected.id, legacy);
     for (const observation of legacy) this.book.observe(observation);
     this.saveRateLimits();
-    if (!result) return { ok: false };
     this.nativeQuota = { ...this.nativeQuota, ...result.quota };
     return { ok: true };
   }

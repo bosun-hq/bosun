@@ -15,7 +15,8 @@ import { PreviewSources, ReferencePreview } from "./References";
 import { QuietRun } from "./QuietRun";
 import { RunProgress } from "./RunProgress";
 import { SafeMarkdown } from "./SafeMarkdown";
-import { Button, Dot, Icon, IconButton, seriesColor } from "./kit";
+import { Button, Icon, IconButton } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { FilePanel } from "./FilePanel";
 import { SplitBreadcrumb } from "./SplitBreadcrumb";
 import { SubagentSession } from "./SubagentSession";
@@ -61,7 +62,7 @@ function TabButton(props: { tab: SplitTab; store: Store }) {
         class="min-w-0 shrink flex-row items-center gap-1.5 rounded-lg pl-2 pr-0.5"
       >
         <If when={runtime()}>
-          {(r) => <Dot color={seriesColor(r())} label={r()} />}
+          {(r) => <RuntimeLogo runtime={r()} size={14} label={r()} />}
         </If>
         <If when={props.tab.kind === "files"}><Icon name="file" size={14} /></If>
         <If when={props.tab.kind === "pr"}><Icon name="pullRequest" size={14} /></If>

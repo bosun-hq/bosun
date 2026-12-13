@@ -6,7 +6,8 @@ import { Input } from "nsh/base";
 import type { ThreadSummary } from "../../data/types";
 import { installedRuntimes } from "../../models";
 import { advertisesScratch } from "../../projects/scratch";
-import { Dot, Icon, seriesColor } from "../kit";
+import { Dot, Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { ChoiceSheet } from "./ChoiceSheet";
 import type { MobileEnv } from "./env";
 import { ageLabel, machineIcon } from "./format";
@@ -263,7 +264,7 @@ function ThreadRow(props: { env: MobileEnv; thread: ThreadSummary; onPress: () =
           }>
             <Text class="min-w-0 flex-1 truncate text-[15px] leading-5 text-description">{waitingDetail(t())}</Text>
           </If>
-          <View class="shrink-0"><Dot color={seriesColor(t().location.runtime)} size={8} label={t().location.runtime} /></View>
+          <View class="shrink-0"><RuntimeLogo runtime={t().location.runtime} size={16} label={t().location.runtime} /></View>
         </View>
       </View>
     </View>

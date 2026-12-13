@@ -8,6 +8,7 @@ import { signInCommands } from "../../data/sign-in-commands";
 import { runnableRuntimes, runtimeAuthenticated } from "../../models";
 import type { Store } from "../../store";
 import { Button, CopyButton, Dot, Icon, ink, switchPosition } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import type { LocalService } from "../local-service/service";
 import { SignInSteps } from "../SignInSheet";
 import { openRuntimeDocs } from "../RuntimeUpdate";
@@ -156,8 +157,7 @@ function RuntimeRow(props: { rt: RuntimeSummary; model: Setup; first: boolean })
     <View class="flex-row items-center gap-3">
       <View class="h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px]"
         classList={entry().series ? { [entry().series!.tile]: true } : { "border border-hairline bg-fill-weak": true }}>
-        <Icon decorative name={entry().series ? entry().mark.icon : "terminal"} size={16}
-          color={entry().series ? token(entry().mark.color) : ink.subtitle} />
+        <RuntimeLogo runtime={entry().label} size={16} />
       </View>
       <View class="min-w-0 flex-1 gap-[3px]">
         <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">

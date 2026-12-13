@@ -226,26 +226,49 @@ test("a long catalog scrolls inside the list with the selected row revealed", as
   expect(app.texts()).toContain("Opus 5.5");
 });
 
-test("a failed probe hides the runtime entirely, including the signed selection's icon and label", async () => {
+test("a failed probe hides stale models and keeps an explicit retry for the unavailable Codex selection", async () => {
   const app = await start({ down: "dsh" });
   await openSheet(app);
   expect(app.shows("id:model-runtime:DSH")).toBe(false);
   expect(app.shows("id:model-option:dsh-1")).toBe(false);
   const missing = await start({ down: "codex" });
-  expect(missing.shows("label:模型：选择模型")).toBe(true);
+  expect(missing.shows("id:model >> text:Codex · 重新检测")).toBe(true);
   await openSheet(missing);
+  expect(text(missing)).toContain("Codex 登录状态暂时无法确认");
   expect(missing.shows("id:model-runtime:Codex")).toBe(false);
+  expect(missing.shows("id:model-option:GPT-5")).toBe(false);
   expect(missing.shows("id:model-option:Opus")).toBe(true);
   expect(calls(missing, "switch")).toEqual([]);
 });
 
 test("without any available runtime the composer leads to the thread's machine", async () => {
-  const app = await start({ only: "codex", down: "codex" });
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, host: { params: { noRuntime: "1" } } });
+  await app.waitFor("id:thread:t-sync");
+  await app.press("id:thread:t-sync");
+  await app.waitFor("id:composer");
   expect(app.shows("id:model >> text:暂无可用运行时 · 查看机器")).toBe(true);
   await app.press("id:model");
   await app.waitFor("id:machine-screen");
   expect(app.texts()).toContain("dev-vm");
   expect(app.shows("id:machine-runtimes >> text:暂无可用运行时")).toBe(true);
+});
+
+test("Codex probe retry in an open thread clears the block without sending the draft", async () => {
+  const app = await open("./testing/MobileNewThreadApp.tsx", { ...phone, host: { params: { probe: "only" } } });
+  await app.waitFor("id:thread:t-sync");
+  await app.press("id:thread:t-sync");
+  await app.waitFor("id:composer");
+  await app.type("id:composer", "still a draft");
+  expect(app.enabled("id:send")).toBe(false);
+  await app.press("id:model");
+  await app.waitFor("id:codex-probe-retry:dev-vm");
+  expect(app.shows("id:model-option:gpt-6-luna")).toBe(false);
+  await app.press("id:codex-probe-retry:dev-vm");
+  await app.waitFor("id:model-option:gpt-6-luna");
+  await app.press("id:model-done");
+  await app.waitFor("id:model-sheet", { state: "gone" });
+  expect(app.value("id:composer")).toBe("still a draft");
+  expect(app.enabled("id:send")).toBe(true);
 });
 
 test("where the machine cannot switch the runtime the list has only the current runtime's group", async () => {

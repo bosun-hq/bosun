@@ -4,7 +4,67 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fixture, until } from "../testing/e2e.ts";
 import type { DiscoveryInventory } from "./discovery.ts";
+import { InventoryService } from "./index.ts";
 import type { RuntimeInventory } from "./types.ts";
+
+for (const failure of ["account", "version"] as const) test(`failed Codex ${failure} probe publishes a retryable status before recovering quota`, async () => {
+  const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const recovered = Promise.withResolvers<void>();
+  let reads = 0;
+  let codexChecks = 0;
+  let otherChecks = 0;
+  const inventory = new InventoryService({
+    paths: null, env: { HOME: f.dir, PATH: "" }, sources: {},
+    probe: {
+      extraDirs: [], extraCandidates: { codex: [process.execPath], claude: ["/bin/sh"] },
+      run: async ([binary]) => {
+        if (binary === "/bin/sh") otherChecks++;
+        else if (++codexChecks === 1 && failure === "version") {
+          return { exitCode: 1, timedOut: true, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, timedOut: false, stdout: "0.172.0", stderr: "" };
+      },
+      readCodexAccount: async (_binary, _env, _deadline, mode) => {
+        if (mode === "inventory") {
+          if (++reads === 1 && failure === "account") throw new Error("app-server unavailable");
+          await recovered.promise;
+        }
+        return {
+          account: { account: { type: "chatgpt", planType: "pro" }, userId: "fixture", workspaceRouting: { chatgptAccountId: "test" } },
+          rateLimits: { accountId: "test", rateLimits: { limitId: "codex",
+            primary: { usedPercent: 22, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 } } },
+        };
+      },
+    },
+  });
+  const keys = new Keyring(f.account);
+  keys.add(f.accountMaterial);
+  const latest = () => {
+    const row = f.client.inbox.findLast(msg => msg.t === "disc" && msg.author === f.machine.device);
+    return row && openDiscovery(row, { list: f.client.list, accountKeys: keys }).inventory;
+  };
+  const codex = () => readRuntimeSummaries(latest()?.runtimes)?.find(rt => rt.id === "codex");
+  try {
+    await f.bosund({ discovery: { name: "Transport retry", inventory, publishInitialRuntimes: true } });
+    f.client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: f.account }));
+    await until(() => codexChecks === 2 && !latest()?.runtimeScanPending && codex()?.login === "unknown", 4000, "first scan");
+    expect(codex()?.loginProbeFailed).toBeTrue();
+    expect(latest()?.runtimes?.some(rt => rt.id === "claude")).toBeTrue();
+    expect(inventory.accountFor("codex")).toBe("unknown");
+    expect(await inventory.retryCodexInventory(() => true)).toBeFalse();
+    recovered.resolve();
+    await until(() => !!codex()?.limits.some(limit => limit.remaining === 0.78), 4000, "recovered weekly quota");
+    expect(codex()?.login).toBe("logged_in");
+    expect(codex()?.loginProbeFailed).toBeUndefined();
+    expect(otherChecks).toBe(1);
+    expect(codexChecks).toBe(2);
+    expect(reads).toBe(failure === "account" ? 2 : 1);
+  } finally {
+    recovered.resolve();
+    await f.cleanup();
+    inventory.close();
+  }
+});
 
 test("local discovery completes before CLI usage, but only after all runtime checks", async () => {
   const f = await fixture({ signedRelay: true, activatedAccountKey: true });

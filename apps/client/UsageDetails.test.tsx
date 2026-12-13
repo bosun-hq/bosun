@@ -16,6 +16,15 @@ test("history is opt-in and stays in the background across ordinary refreshes", 
   await app.waitFor("text:导入中…");
 });
 
+test("usage shows a machine-scoped retry until Codex is verified", async () => {
+  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { probe: "1" } } });
+  await app.waitFor("id:usage-recheck:mbp");
+  expect(app.shows("id:usage-recheck:mac-mini")).toBe(false);
+  await app.press("id:usage-recheck:mbp");
+  await app.waitFor("id:usage-recheck:mbp", { state: "gone" });
+  await app.waitFor("id:usage-detail");
+});
+
 type Frame = { x: number; y: number; width: number; height: number };
 
 async function measure(app: App) {

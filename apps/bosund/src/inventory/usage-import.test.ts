@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InventoryService, inventoryPaths, type UsageSources } from "./index.ts";
@@ -88,6 +88,42 @@ test("a failed import keeps the last complete snapshot and allows retry", async 
   inventory = open(sources);
   expect(await inventory.cachedUsage()).toEqual(history);
   expect((await inventory.importUsage(["codex"]))?.rows[0]?.runtime).toBe("codex");
+});
+
+test("a corrupt native source cannot replace a complete snapshot, even after restart", async () => {
+  inventory.close();
+  const opencodeDb = join(root, "opencode.db");
+  const db = new Database(opencodeDb);
+  db.run("CREATE TABLE message(id TEXT, time_created INTEGER, data TEXT)");
+  db.run("INSERT INTO message VALUES ('m', ?, ?)", [at, JSON.stringify({
+    role: "assistant", tokens: { input: 42, output: 3 }, modelID: "deepseek-v4.1-flash-free",
+  })]);
+  db.close();
+  const native = { ...sources, opencodeDb, agyConversations: [logs], grokSessions: logs };
+  inventory = open(native);
+  const selected = ["claude", "opencode", "agy", "grok"];
+  const history = await inventory.importUsage(selected);
+  expect(history?.rows.find(row => row.runtime === "opencode")?.input).toBe(42);
+  const original = readFileSync(opencodeDb);
+  for (const path of [opencodeDb, join(logs, "conversation.db"), join(logs, "usage.json")]) {
+    writeFileSync(path, "corrupt");
+    await expect(inventory.importUsage(selected)).rejects.toThrow("Local usage import failed");
+    expect(await inventory.cachedUsage()).toEqual(history);
+    inventory.close();
+    inventory = open(native);
+    expect(await inventory.cachedUsage()).toEqual(history);
+    if (path === opencodeDb) writeFileSync(path, original);
+    else rmSync(path);
+  }
+  expect(await inventory.importUsage(selected)).toEqual(history);
+});
+
+test("optional native sources that do not exist yet do not block a first import", async () => {
+  inventory.close();
+  const absent = join(root, "not-installed");
+  inventory = open({ ...sources, opencodeDb: join(absent, "opencode.db"), agyConversations: [absent], grokSessions: absent });
+  const history = await inventory.importUsage(["claude", "opencode", "agy", "grok"]);
+  expect(history?.rows.some(row => row.runtime === "claude")).toBeTrue();
 });
 
 test("an unreadable snapshot never triggers an automatic replay", async () => {

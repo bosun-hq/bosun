@@ -1,6 +1,7 @@
 import { Text, token, View } from "nsh";
 import { messageTimeParts } from "../data/reset-time";
-import { runtimeMark, tileClasses } from "../data/runtime-registry";
+import { tileClasses } from "../data/runtime-registry";
+import { RuntimeLogo } from "./RuntimeLogo";
 import type { EventChip, ThreadEvent } from "../data/thread-events";
 import { Icon, type IconName } from "./kit";
 
@@ -25,7 +26,7 @@ function ValueTag(props: { chip: EventChip }) {
 function Mark(props: { runtime: string }) {
   // Decorative: the row's own label names both runtimes.
   return <View class="h-8 w-8 items-center justify-center rounded-[9px]" classList={tileClasses(props.runtime)}>
-    <Icon decorative name={runtimeMark(props.runtime).icon} color={token(runtimeMark(props.runtime).color)} />
+    <RuntimeLogo runtime={props.runtime} size={18} />
   </View>;
 }
 

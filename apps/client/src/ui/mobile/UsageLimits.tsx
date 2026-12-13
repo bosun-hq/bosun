@@ -3,6 +3,7 @@
 import { computed, effect, Text, token, View } from "nsh";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
 import { runtimeColor } from "../charts/fish/color";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { SkeletonRows } from "../loadState";
 import { measured } from "../measure";
 import type { MobileEnv } from "./env";
@@ -52,7 +53,7 @@ function BlockView(props: { runtime: string; title: string; block: LimitBlock })
   return (
     <View testID={id()} class="gap-2 border-b border-hairline py-[13px]">
       <View class="flex-row items-center gap-1.5">
-        <View class="h-1.5 w-1.5 shrink-0 rounded-[3px]" style={{ backgroundColor: color() }} />
+        <RuntimeLogo runtime={props.runtime} size={16} testID={id(":logo")} />
         <Text role="header" class="min-w-0 flex-1 text-sm font-medium leading-5 text-title" style={num}>{`${props.title} · ${b().label}`}</Text>
         <HeadlineText headline={b().headline} testID={id(":headline")} />
       </View>
@@ -112,7 +113,9 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
   return (
     <View testID={props.id} class="gap-2 border-b border-hairline py-[13px]">
       <View class="flex-row items-start gap-1.5">
-        <View class="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-[3px]" style={{ backgroundColor: color() }} />
+        <If when={props.runtime !== "所有运行时"}>
+          <View class="mt-0.5 shrink-0"><RuntimeLogo runtime={props.runtime} size={16} /></View>
+        </If>
         <View class="min-w-0 flex-1 gap-0.5">
           <Text role="header" class="text-sm font-medium leading-5 text-title" style={num}>
             {balance() ? b().title : [props.runtime, b().caption].filter(Boolean).join(" · ")}

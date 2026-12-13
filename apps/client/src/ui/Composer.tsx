@@ -15,7 +15,8 @@ import { UnconfirmedComposerSend, type Store } from "../store";
 import { projectLabel } from "../projects/label";
 import { ComposerMentionChips, ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
 import { createDispatchPicker, DispatchPickerPopup } from "./DispatchPicker";
-import { Button, Chip, CopyButton, Dot, Icon, IconButton, ink, seriesColor } from "./kit";
+import { Button, Chip, CopyButton, Dot, Icon, IconButton, ink } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { LimitIcon } from "./limits/parts";
 import { LimitQueueChips, LimitStrip, limitPlaceholder } from "./limits/Strip";
 import { AttachmentTray, StorageUnavailableBanner } from "./media/Attachments";
@@ -25,6 +26,7 @@ import { threadPicker } from "../threadPicker";
 import { followValue } from "./motion";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
+import { recheckRuntimes } from "./RuntimeRetry";
 import { ModelPicker, type ModelPickerProps } from "./ModelPicker";
 import { ModePicker } from "./ModePicker";
 import { AdoptionNotice, ProfileChip } from "./ProfileChip";
@@ -419,7 +421,7 @@ export function Composer(props: {
             <If when={s.replyTarget()}>
               {(t) => (
                 <Chip testID="reply-target" onRemove={() => s.replyTarget.set(null)} removeLabel="改为回复主线程">
-                  <Dot color={seriesColor(t().runtime)} />
+                  <RuntimeLogo runtime={t().runtime} size={14} />
                   <Text class="text-xs text-subtitle">{t().label}</Text>
                 </Chip>
               )}
@@ -505,7 +507,7 @@ export function Composer(props: {
           <If when={location()}>
             {(l) => (
               <ModelPicker testID="runtime" machine={machine()?.name ?? "目标机器"} contextKey={JSON.stringify([l().machineId, s.selectedId(), s.loadedId(), s.summary()?.runtimeEpoch ?? 0])}
-                inventory={machine()} onManage={() => s.openSettingsSection("runtimes")}
+                inventory={machine()} onManage={() => s.openSettingsSection("runtimes")} onRecheck={id => recheckRuntimes(s, id)}
                 catalogs={props.modelPicker?.catalogs ?? picker().catalogs}
                 value={props.modelPicker?.value ?? picker().current}
                 onSelect={props.modelPicker?.onSelect ?? (s.canChangeSettings() ? choose : undefined)}

@@ -1,4 +1,4 @@
-import { cleanup, Image, keymap, mount, signal, Text, token, View } from "nsh";
+import { cleanup, host, Image, keymap, mount, signal, Text, token, View } from "nsh";
 import paperclip from "../assets/icons/paperclip.svg";
 import { Input } from "nsh/base";
 import { ProjectModelSource } from "./fixtures/projectModels";
@@ -13,15 +13,25 @@ import { Icon, ink } from "../src/ui/kit";
 import { longModelCatalogs, modelCatalogs } from "./modelCatalogs";
 
 class ModelSource extends ProjectModelSource {
+  probeFailed = !!host.params.probe;
   override async machines() {
     const machines = await super.machines();
     const other = machines.find(m => m.id === "dev-vm")?.runtimes ?? [];
+    if (this.probeFailed) return machines.map(m => ({ ...m, online: true, runtimes: [
+      ...(m.runtimes ?? []).filter(r => r.id !== "codex"),
+      { id: "codex" as const, login: "unknown" as const, loginProbeFailed: true as const, version: null, accountCount: null, limits: [] },
+    ] }));
     return machines.map(m => m.id === "mac-mini" ? { ...m, runtimes: [...(m.runtimes ?? []), ...other] } : m);
   }
 }
 
 mount(() => {
-  const store = createStore(new ModelSource());
+  const models = new ModelSource();
+  if (models.probeFailed) Object.assign(models, { commandActions: { async refreshRuntimes(id: string) {
+    if (id !== "mac-mini") throw new Error("wrong machine");
+    models.probeFailed = false;
+  } } });
+  const store = createStore(models);
   cleanup(() => store.dispose());
   void store.load();
   const source = new FakeProjectSource();
@@ -63,6 +73,7 @@ mount(() => {
   const frames = signal("");
   let probe = 0;
   keymap.bind({
+    "alt+p": () => { models.probeFailed = true; void store.reloadMachines(); },
     "alt+w": () => many.set(true),
     "alt+g": () => { value.set({ runtime: "Codex", model: "sol", effort: "medium" }); four.set(true); },
     f9: async () => { frames.set(`${++probe}:${JSON.stringify(await rectsOf("desk:"))}`); },

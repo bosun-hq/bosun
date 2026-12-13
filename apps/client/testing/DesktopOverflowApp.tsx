@@ -51,12 +51,13 @@ const LONG_MACHINE = "MacBook Pro (Staging QA) 超长机器名称_unbroken_01";
 const LONG_PROJECT = "bosun-v11-folder-picker.b2ELil.extra-long-project-name";
 
 class StressSource extends FakeDataSource {
+  codexLogin: "logged_in" | "unknown" | "logged_out" = "logged_in";
   override async machines(): Promise<Machine[]> {
     if (param("quota", "") === "single") {
       const at = this.limits.now();
       const base = { version: null, accountCount: 1, login: "logged_in" as const, limits: [] };
       return [{ id: "mac-mini", online: true, name: "qa-staging-MacBook-Pro.local", lastSeen: "", runtimes: [
-        { ...base, id: "codex", limits: [
+        { ...base, id: "codex", login: this.codexLogin, limits: [
           { window: "weekly", remaining: 0.86, limited: false, observedAt: at, resetAt: at + 86_400_000 },
         ] },
         { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
@@ -69,6 +70,8 @@ class StressSource extends FakeDataSource {
           { label: "今日输入", value: 105000, unit: "tokens", at }, { label: "今日输出", value: 9100, unit: "tokens", at },
           { label: "今日缓存读取", value: 88000, unit: "tokens", at }, { label: "今日缓存写入", value: 0, unit: "tokens", at },
         ] },
+        { ...base, id: "grok", profiles: ["grok_native_default"],
+          turnUsage: [{ day: "2026-11-25", thread: "", input: 1200000, output: 50000, cached: 0, at }] },
       ] }];
     }
     return (await super.machines()).map((m, i) => ({
@@ -128,7 +131,17 @@ function StatusAndSidebar() {
   const now = Date.UTC(2026, 10, 25, 16, 25, 0);
   const source = new StressSource({ connectDelayMs: 60_000, limits: { start: now }, permissions: createFakePermissions(["mac-mini", "dev-vm", "mbp"]) });
   source.setConnection(param("conn", "reconnecting") as "connected" | "reconnecting");
+  if (param("quota", "") === "single") Object.assign(source, {
+    commandActions: { async refreshRuntimes(machine: string) {
+      if (machine === "mac-mini") source.codexLogin = "logged_in";
+    } },
+  });
   const store = createStore(source);
+  if (param("quota", "") === "single") {
+    for (const [key, login] of [["f7", "unknown"], ["f8", "logged_out"]] as const) {
+      keymap.bind(key, () => { source.codexLogin = login; void store.reloadMachines(); }, { when: "always" });
+    }
+  }
   void store.load();
   const mode = param("mode", "bar");
   return (
