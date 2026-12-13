@@ -403,7 +403,9 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         relay: activeRelay, log: logLine,
         taskOrchestration: config,
         ...(inventory && { discovery: {
-          name: config.machineName, inventory, publishInitialRuntimes: sameHost, allowUsageImport: sameHost,
+          // Verified rows can be published to paired clients while a slower CLI is still probing.
+          // Reading external history is a separate capability restricted to the local client.
+          name: config.machineName, inventory, publishInitialRuntimes: true, allowUsageImport: sameHost,
           sshHost: env.BOSUN_SSH_HOST || hostname(), homeDirectory: userHome(env),
         } }),
         ...(inventory && { runtimeUpdates: {
