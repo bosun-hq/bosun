@@ -77,7 +77,7 @@ const TURN = FAKE ? 20_000 : 240_000;
 const line = (value: Record<string, unknown>) => console.log(JSON.stringify(value));
 
 function modelOf(runtime: Runtime): string {
-  if (FAKE) return "test/model";
+  if (FAKE) return runtime === "agy" ? "gemini-4-neon" : "test/model";
   const named = env[`BOSUN_PARTB_MODEL_${runtime.toUpperCase()}`] ?? (runtime === "claude" ? "claude-haiku-5-5" : undefined);
   if (!named) throw new Error(`Set BOSUN_PARTB_MODEL_${runtime.toUpperCase()} to a model this runtime offers`);
   return named;
@@ -214,7 +214,15 @@ async function openReal(info: Parameters<AdapterFactory>[0], config: AdapterConf
       },
     });
   };
-  const agy = info.runtime === "agy" ? { agy: { state: openAgyState({ cacheDirectory: join(scratch, "runtime-cache") }) } } : {};
+  const agyBinary = join(scratch, "fake-agy.ts");
+  if (FAKE && info.runtime === "agy") {
+    writeFileSync(agyBinary, `#!${process.execPath}\nawait import(${JSON.stringify(join(import.meta.dir, "../adapters/agy/fixture.ts"))});\n`);
+    chmodSync(agyBinary, 0o700);
+  }
+  const agy = info.runtime === "agy" ? { agy: {
+    state: openAgyState({ cacheDirectory: join(scratch, "runtime-cache") }),
+    ...(FAKE && { binary: agyBinary, env: { HOME: scratch } }),
+  } } : {};
   const sink = config.sink;
   const factory = runtimeAdapterFactory({ ...doubles, ...agy, claude: { query: traced } });
   // The fake DSH peer offers no model option, so the self-check opens it without one.
