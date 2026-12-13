@@ -15,8 +15,9 @@ export function measuredRequestCost(model: string, tokens: RequestTokens,
   const standard = tierCost(model, long, { ...tokens, fast: false });
   if (standard === null) return { cost: null, premium: null };
   if (speed !== "fast") return { cost: standard, premium: speed === "standard" ? 0 : null };
-  const multiplier = priceFor(model)?.fastMultiplier;
-  if (multiplier === undefined || long) return { cost: null, premium: null };
+  const price = priceFor(model);
+  const multiplier = long ? price?.longContext?.fastMultiplier : price?.fastMultiplier;
+  if (multiplier === undefined) return { cost: null, premium: null };
   const cost = standard * multiplier;
   return { cost, premium: Math.max(0, cost - standard) };
 }

@@ -844,6 +844,72 @@ test("Codex model backfill prices legacy dated rows and persists provider contex
   store.close();
 });
 
+test("upgrade restores Codex model and cache buckets from original labels without recounting requests", async () => {
+  const dir = join(root, "custom-codex");
+  mkdirSync(dir);
+  const logs = { codexSessions: [dir] };
+  const model = "gpt-6.3-astra";
+  const day = "2026-12-12";
+  const hour = Date.parse(day + "T09:00:00Z");
+  const file = join(dir, "rollout.jsonl");
+  const tokens = (n: number) => ({ input_tokens: 1000 * n, cached_input_tokens: 600 * n, output_tokens: 50 * n });
+  const record = (n: number, extra: object = {}) => JSON.stringify({
+    type: "token_usage_record", timestamp: new Date(hour + n * 1000).toISOString(),
+    payload: { thread_id: "thread", usage: tokens(1), thread_token_usage: tokens(n), ...extra },
+  });
+  writeFileSync(file, [
+    JSON.stringify({ type: "session_meta", payload: { id: "thread", model_provider: "custom",
+      creator_user_id: "user", creator_account_id: "account" } }),
+    JSON.stringify({ type: "turn_context", payload: { model } }),
+    record(1), record(2, { model, service_tier: "priority" }), record(3, { model: "tenant/" + model }),
+    record(4, { model: "gpt-6.2-sol" }),
+  ].join("\n") + "\n");
+  let store = open();
+  await store.scan(logs);
+  store.close();
+  const db = new Database(join(root, "usage.db"));
+  db.run("UPDATE usage_request SET public_model = '', cost_usd = NULL, fast_extra_usd = NULL");
+  db.run("UPDATE usage_request SET cost_usd = 0.25 WHERE model = 'gpt-6.2-sol'");
+  db.run("UPDATE files SET ctx = json_remove(ctx, '$.accountLinkedCustomProvider')");
+  db.run("DELETE FROM meta WHERE key = 'codexModelCatalog'");
+  db.close();
+
+  store = open();
+  expect(store.rows({ publicModels: true })).toEqual([]);
+  expect(await store.scan(logs)).toMatchObject({ events: 0, bytesRead: 0 });
+  const expected = [
+    { model: "gpt-6.2-sol", requests: 1, costUsd: 0.25 },
+    { model, requests: 2, input: 800, cacheRead: 1200, output: 100, unpricedRequests: 0 },
+  ];
+  expect(store.rows({ publicModels: true })).toMatchObject(expected);
+  expect(store.hourlyRows({ publicModels: true })).toMatchObject(expected);
+  const restored = store.rows({ publicModels: true })[1]!;
+  expect(restored.costUsd).toBeCloseTo(0.00544 * 3, 10);
+  expect(restored.fastExtraUsd).toBeCloseTo(0.00544, 10);
+  expect(store.rows().reduce((n, row) => n + row.requests, 0)).toBe(4);
+  const at = hour + 60_000;
+  const summary = summarizeUsage({
+    at, through: day, from: shiftUsageDay(day, -13), rows: store.rows(),
+    extended: { from: shiftUsageDay(day, -89), hourFrom: hour - 23 * USAGE_HOUR_MS, hourThrough: hour, rows: store.hourlyRows() },
+    publicModels: { days: store.rows({ publicModels: true }), hours: store.hourlyRows({ publicModels: true }) },
+  }, [], [], at, new Uint8Array(32));
+  const breakdown = readUsageSummary(summary, at)?.modelBreakdown;
+  expect(breakdown?.hours).toMatchObject([
+    { hour, model, input: 2000, cacheRead: 1200, output: 100 },
+    { hour, model: "gpt-6.2-sol", input: 1000, cacheRead: 600, output: 50 },
+  ]);
+  expect(breakdown?.days.map(row => row.model)).toEqual([model, "gpt-6.2-sol"]);
+  store.close();
+
+  appendFileSync(file, record(5) + "\n");
+  store = open();
+  expect(await store.scan(logs)).toMatchObject({ events: 1 });
+  expect(store.hourlyRows({ publicModels: true })[1]).toMatchObject({ model, requests: 3, cacheRead: 1800 });
+  expect(await store.scan(logs)).toMatchObject({ events: 0, bytesRead: 0 });
+  expect(store.rows().reduce((n, row) => n + row.requests, 0)).toBe(5);
+  store.close();
+});
+
 test("sealed model buckets require public provenance while legacy totals and pricing survive", async () => {
   const projects = join(root, "provenance-claude");
   const sessions = join(root, "provenance-codex");

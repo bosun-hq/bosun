@@ -25,7 +25,7 @@ import {
   parseClaudeLine,
   parseCodexLine,
 } from "./log-parsers.ts";
-import { measuredRequestCost, PRICING_AS_OF, PRICING_VERSION, requestCost } from "./pricing.ts";
+import { measuredRequestCost, PRICING_AS_OF, PRICING_VERSION } from "./pricing.ts";
 import { acceptsRateLimitObservation, type RateLimitObservation } from "./ratelimits.ts";
 import { localTimeZone } from "./reset-text.ts";
 import type { UsageHourRow, UsageRow, UsageSnapshot } from "./types.ts";
@@ -212,7 +212,15 @@ export class UsageStore {
     `);
     this.db.transaction(() => {
       const schema = this.meta("schema");
-      if (schema === SCHEMA_VERSION) return;
+      if (schema === SCHEMA_VERSION) {
+        // Raw labels are only available in the rollout. Revisit the original evidence once
+        // when the catalog changes, keeping the offsets, dedupe claims and retained totals.
+        if (this.meta("codexModelCatalog") !== PRICING_VERSION) {
+          this.db.run("DELETE FROM usage_model_file WHERE file_id IN (SELECT id FROM files WHERE runtime = 'codex')");
+          this.setMeta("codexModelCatalog", PRICING_VERSION);
+        }
+        return;
+      }
       if (schema !== null && schema !== "1" && schema !== "2" && schema !== "3") {
         throw new Error(`usage store schema ${schema} is not supported`);
       }
@@ -234,6 +242,7 @@ export class UsageStore {
       }
       // Revisit readable owned requests to recover speed without replacing their claims or unseen history.
       this.db.run("DELETE FROM usage_model_file");
+      this.setMeta("codexModelCatalog", PRICING_VERSION);
       this.setMeta("schema", SCHEMA_VERSION);
     }).immediate();
     const configuredZone = this.meta("timeZone") ?? options.timeZone ?? localTimeZone();
@@ -529,8 +538,8 @@ export class UsageStore {
   }
 
   private backfillModelEvidence(fileId: number, batch: ScanBatch, ctx?: FileContext): void {
-    const find = this.db.query<{ id: number; model: string }, (number | string | null)[]>(`
-      SELECT rowid AS id, model FROM usage_request WHERE file_id = ? AND thread IS ? AND at = ?
+    const find = this.db.query<{ id: number; model: string; speed: string | null }, (number | string | null)[]>(`
+      SELECT rowid AS id, model, speed_observed AS speed FROM usage_request WHERE file_id = ? AND thread IS ? AND at = ?
         AND request_message IS ? AND model IN (?, ?) AND project = ? AND input = ? AND cache_read = ?
         AND cache_write_5m = ? AND cache_write_1h = ? AND output = ? AND reasoning = ?
       LIMIT 2
@@ -539,10 +548,14 @@ export class UsageStore {
     const update = this.db.query(`
       UPDATE usage_request SET public_model = ?, request_key = ?, model = COALESCE(?, model),
         pricing_version = CASE WHEN cost_usd IS NULL AND ? IS NOT NULL THEN ? ELSE pricing_version END,
+        fast_extra_usd = CASE WHEN cost_usd IS NULL THEN COALESCE(?, fast_extra_usd) ELSE fast_extra_usd END,
         cost_usd = COALESCE(cost_usd, ?) WHERE rowid = ?
     `);
     this.db.transaction(() => {
-      const evidence = new Map<number, { model: string; key: string | null; canonical: string | null; cost: number | null }>();
+      const withheld = { model: "", key: null, canonical: null, cost: null, premium: null };
+      const evidence = new Map<number, {
+        model: string; key: string | null; canonical: string | null; cost: number | null; premium: number | null;
+      }>();
       for (const event of batch.events) {
         const rows = find.all(fileId, event.thread, event.ts, event.requestMessage ?? null, event.model,
           event.legacyModel ?? null, event.project,
@@ -552,16 +565,19 @@ export class UsageStore {
           const model = event.publicModel ?? "";
           const key = event.runtime === "codex" ? event.dedupKey : null;
           const canonical = row.model !== event.model ? event.model : null;
-          const cost = canonical ? requestCost(canonical, event) : null;
+          const speed = row.speed?.replace(/^copy:/, "");
+          const { cost, premium } = model
+            ? measuredRequestCost(model, event, speed === "fast" || speed === "standard" ? speed : undefined)
+            : withheld;
           const prior = evidence.get(row.id);
           evidence.set(row.id, !prior || prior.model === model && prior.key === key && prior.canonical === canonical
-            ? { model, key, canonical, cost } : { model: "", key: null, canonical: null, cost: null });
+            ? { model, key, canonical, cost, premium } : withheld);
         }
         if (event.runtime === "codex") this.refreshCodexCopy(fileId, event);
         this.rememberCopy(fileId, { ...event, dedupKey: this.claimKey(event) });
       }
-      for (const [id, { model, key, canonical, cost }] of evidence) {
-        update.run(model, key, canonical, cost, PRICING_VERSION, cost, id);
+      for (const [id, { model, key, canonical, cost, premium }] of evidence) {
+        update.run(model, key, canonical, cost, PRICING_VERSION, premium, cost, id);
       }
       this.applySpeedEvidence(fileId, batch);
       if (ctx) this.db.query("UPDATE files SET ctx = ? WHERE id = ?").run(JSON.stringify(ctx), fileId);

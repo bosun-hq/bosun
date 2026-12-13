@@ -184,6 +184,7 @@ export interface CodexFileContext {
   thread?: string;
   metaRead?: boolean;
   modelProviderIsOpenAI?: boolean;
+  accountLinkedCustomProvider?: boolean;
   turn?: string;
   pendingSpeed?: { turn: string; last: CodexTotals; event: UsageEvent };
 }
@@ -226,10 +227,14 @@ export function parseCodexLine(line: string, ctx: CodexFileContext): ParsedLine 
     const user = str(payload.creator_user_id);
     const workspace = str(payload.creator_account_id);
     ctx.account = user && workspace ? accountId("codex", codexAccountKey(user, workspace)) : null;
+    ctx.accountLinkedCustomProvider = payload.model_provider === "custom" && !!ctx.account && !!thread;
     return ctx.account ? { codexAccount: ctx.account } : {};
   }
   if (d.type === "turn_context") {
-    if (Object.hasOwn(payload, "model_provider")) ctx.modelProviderIsOpenAI = payload.model_provider === "openai";
+    if (Object.hasOwn(payload, "model_provider")) {
+      ctx.modelProviderIsOpenAI = payload.model_provider === "openai";
+      ctx.accountLinkedCustomProvider = false;
+    }
     ctx.model = str(payload.model) ?? ctx.model;
     ctx.cwd = str(payload.cwd) ?? ctx.cwd;
     const turn = str(payload.turn_id);
@@ -281,9 +286,13 @@ export function parseCodexLine(line: string, ctx: CodexFileContext): ParsedLine 
   }
   ctx.total = total;
   const rawModel = str(payload.model) ?? ctx.model;
-  const isOpenAI = Object.hasOwn(payload, "model_provider")
-    ? payload.model_provider === "openai" : ctx.modelProviderIsOpenAI;
-  const publicModel = isOpenAI ? publicModelId("codex", rawModel) : null;
+  const override = Object.hasOwn(payload, "model_provider");
+  const isOpenAI = override ? payload.model_provider === "openai" : ctx.modelProviderIsOpenAI;
+  // Some account-linked Codex rollouts use the literal provider "custom". Only an exact
+  // public catalog ID may leave these files. Never strip a gateway prefix or deployment suffix.
+  const publicModel = isOpenAI ? publicModelId("codex", rawModel)
+    : !override && ctx.accountLinkedCustomProvider && isUsageModelId("codex", rawModel) && priceFor(rawModel)
+      ? rawModel : null;
   const legacyModel = normalizeModel(rawModel);
   const model = publicModel ?? legacyModel;
   const turn = str(payload.turn_id) ?? ctx.turn;

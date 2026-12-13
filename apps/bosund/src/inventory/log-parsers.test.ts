@@ -80,7 +80,7 @@ test("Codex: a standalone usage record contributes the native request's counts b
   expect(parseCodexLine(count(100, 20), ctx).usage).toBeUndefined();
 });
 
-test("Codex: public attribution requires the OpenAI provider and a recognized canonical model", () => {
+test("Codex: OpenAI attribution requires a recognized canonical model and honors provider overrides", () => {
   const rawModel = "openai/gpt-6.2-sol-2026-11-25";
   const ctx: CodexFileContext = { account: null, model: null, cwd: "/p", total: null };
   parseCodexLine(JSON.stringify({ type: "session_meta", payload: { model_provider: "openai" } }), ctx);
@@ -98,4 +98,33 @@ test("Codex: public attribution requires the OpenAI provider and a recognized ca
   expect(parseCodexLine(count(30, 10), ctx).usage).toMatchObject({ input: 10, publicModel: null });
   const unverified: CodexFileContext = { account: null, model: "gpt-6.2-sol", cwd: "/p", total: null };
   expect(parseCodexLine(count(10, 10), unverified).usage).toMatchObject({ input: 10, publicModel: null });
+});
+
+test("Codex: account-linked custom rollouts allow only exact public IDs, never normalized gateway aliases", () => {
+  const header = { id: "thread", model_provider: "custom", creator_user_id: "user", creator_account_id: "account" };
+  const start = (extra: object = {}) => {
+    const ctx: CodexFileContext = { account: null, model: null, cwd: null, total: null };
+    parseCodexLine(JSON.stringify({ type: "session_meta", payload: { ...header, ...extra } }), ctx);
+    return ctx;
+  };
+  const record = (model: string, extra: object = {}) => JSON.stringify({
+    type: "token_usage_record", timestamp: "2026-12-12T09:00:00Z",
+    payload: { thread_id: "thread", model, usage: codexTokens(10), thread_token_usage: codexTokens(10), ...extra },
+  });
+  const model = "gpt-6.3-astra";
+  expect(parseCodexLine(record(model), start()).usage?.publicModel).toBe(model);
+  for (const alias of ["private/" + model, "openai/" + model, model + "-2026-12-11", model + "[1m]",
+    "gpt-6.3.3141-astra", "claude-sonnet-4-6", "codex-auto-review", "ft:" + model, "constructor"]) {
+    expect(parseCodexLine(record(alias), start()).usage?.publicModel).toBeNull();
+  }
+  for (const extra of [{ creator_user_id: null }, { creator_account_id: null }, { model_provider: "gateway" },
+    { model_provider: null }, { id: null }]) {
+    expect(parseCodexLine(record(model), start(extra)).usage?.publicModel).toBeNull();
+  }
+  expect(parseCodexLine(record(model, { model_provider: "private" }), start()).usage?.publicModel).toBeNull();
+  const ctx = start();
+  parseCodexLine(JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-sol" } }), ctx);
+  expect(parseCodexLine(count(10, 10), ctx).usage?.publicModel).toBe("gpt-6.2-sol");
+  parseCodexLine(JSON.stringify({ type: "turn_context", payload: { model, model_provider: "private" } }), ctx);
+  expect(parseCodexLine(count(20, 10), ctx).usage?.publicModel).toBeNull();
 });
