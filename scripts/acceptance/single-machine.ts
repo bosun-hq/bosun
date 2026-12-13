@@ -198,7 +198,19 @@ async function main() {
           async delete(key) { keys.delete(key); },
         },
         localStore: {
-          async purgeAccount() {},
+          async bindAccount(account) {
+            const owner = settings.get("projection-account-v0");
+            if (owner !== undefined && owner !== account) return false;
+            settings.set("projection-account-v0", account);
+            return true;
+          },
+          async purgeAccount(_account, _discardDrafts, replacement) {
+            settings.delete("projection-account-v0");
+            if (replacement) {
+              settings.delete("device-identity-v0");
+              settings.set("projection-account-v0", replacement);
+            }
+          },
           async getSetting(_account, key) { return settings.get(key) ?? null; },
           async setSetting(_account, key, value) { settings.set(key, value); },
           async acceptFrame(thread, author, boot, n, at, now) { return replay({ thread, author, boot, n, at, now }); },
