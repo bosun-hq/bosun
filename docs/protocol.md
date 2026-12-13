@@ -7571,6 +7571,18 @@ table stay local, and quota state follows the existing contract above.
 - **Snapshot and coverage.** The latest accepted discovery `seq` replaces the machine author's entire projection under the active account key. Readers replace buckets for that author on refresh and repeat that process under the new key after rotation. A daemon backfills from local native sources, deduplicates source records across scans, and projects only the 90 dates and 24 hours within the declared bounds. A failed scan leaves `history.at` unchanged. An absent hourly row may represent zero observed requests only for a covered hour in a fresh scan. The current hour covers observations through the scan. Hours outside the scan bounds, or absent rows once the scan is at least 30 minutes old, are unknown. If retained daily-only history could overlap the hourly range, the writer sets `hoursIncomplete: true` and readers show observed hourly rows as partial with absent hourly coverage unknown. An omitted flag needs no special handling. Readers use the five-minute signed-time skew rule above and defer a scan more than five minutes ahead of their own clock.
 - **Envelope budget.** The compact signed and sealed `disc` must fit `MAX_ENVELOPE_BYTES` (§2), including base64url ciphertext, headers, and authentication overhead. Evaluate usage before filling the optional MCP server catalog. First try the full projection with account limits as above. Next fold both daily arrays and the hourly array by runtime and bucket into `account: null`, with `foldedAccounts` set if any account breakdown was folded. Retain available quota observations. If it still does not fit, drop `extended` and restore the original 14-day account breakdown. If necessary, omit optional original history and then omit `usage` to respect the same envelope limit.
 
+**Usage calendar.** The optional `usage.calendar` object adds older daily totals
+to a valid `extended` report. Its `from` is 370 dates before `history.through`.
+Its `days` array uses the existing daily row format, account aliases and
+uniqueness rules, covering only `from <= day < extended.from`. The maximum
+is 281 dates across the existing runtime and account limits. Writers omit
+model, project, thread and speed detail for these older dates. Add the object
+only if it fits after fitting recent history, model rows and premiums. Ignore
+an invalid calendar independently and never merge it into the 90-day totals.
+The Token view shows 53 Monday-first weeks ending with the current week.
+Only observed dates have interactive values. Leave absent days blank and
+hide the entire calendar if the selection contains no observations.
+
 **Model breakdown (#247).** The optional `usage.modelBreakdown` is
 `{ days, hours }` within the existing sealed discovery. Only devices with the
 active account key can read it. `usage.v` stays 1 and earlier readers ignore

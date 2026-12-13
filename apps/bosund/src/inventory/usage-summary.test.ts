@@ -15,6 +15,33 @@ const row: UsageRow = {
   input: 11, cacheRead: 13, cacheWrite: 17, output: 19, reasoning: 7, requests: 1, costUsd: 0.25, unpricedRequests: 0,
 };
 
+test("calendar extends daily coverage without duplicating recent buckets or exposing local labels", () => {
+  const start = shiftUsageDay(through, -370);
+  const recent = shiftUsageDay(through, -89);
+  const local = {
+    at, from, through, rows: [row], publicModels: { days: [row], hours: [] },
+    extended: { from: recent, hourFrom: at - 23 * USAGE_HOUR_MS, hourThrough: at, rows: [] },
+    calendar: { from: start, rows: [
+      { ...row, day: start, fastExtraUsd: 0.1 }, { ...row, day: start }, { ...row, day: shiftUsageDay(recent, -1) },
+    ] },
+  };
+  const report = summarizeUsage(local, [], [], at, key);
+  const days = report.calendar!.days;
+  expect(readUsageSummary(report, at)).toEqual(report);
+  expect(days).toHaveLength(2);
+  expect(days[0]).toEqual({ day: start, runtime: "claude", account: report.accounts[0]!.id,
+    input: 82, output: 38, requests: 2, unpriced: 0, costUsd: 0.5 });
+  expect(report.extended?.days).toHaveLength(1);
+  expect(summarizeUsage(local, [], [], at, key, true).calendar!.days[0]!.account).toBeNull();
+  const { calendar: _, ...base } = report;
+  for (const calendar of [
+    { from: recent, days }, { from: start, days: [...days, days[0]] },
+    ...[{ day: recent }, { day: shiftUsageDay(start, -1) }, { costUsd: -1 }, { requests: 0 }, { account: "private" }]
+      .map(fields => ({ from: start, days: [{ ...days[0], ...fields }] })),
+  ]) expect(readUsageSummary({ ...report, calendar }, at)).toEqual(base);
+  expect(readUsageSummary({ ...report, extended: undefined }, at)?.calendar).toBeUndefined();
+});
+
 test("usage keeps distinct account aliases and counts cache input once in totals and model buckets", () => {
   const other = accountId("claude", "other-fixture-account");
   const rows = [

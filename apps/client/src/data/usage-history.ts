@@ -1,11 +1,11 @@
-import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS,
+import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS,
   type UsageModelBucket, type UsageRuntime, type UsageSummaryDay, type UsageSummaryHour } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
 import { visibleRuntimes } from "../models";
 import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine } from "./types";
-import { hourKey, lastHours, rangeLength, type UsageFilter, type UsageRange, type UsageTab } from "./usageModel";
+import { hourKey, lastHours, localDay, rangeLength, type UsageFilter, type UsageRange, type UsageTab } from "./usageModel";
 import { RUNTIMES, runtimeByLabel } from "./runtime-registry";
 
 /** Historical providers remain selectable after sign-out. Explicitly disabled runtimes stay hidden. */
@@ -19,6 +19,7 @@ export function usageBarRuntimes(machines: readonly Machine[], machineId: string
       ...(machine.usage?.accounts ?? []).map(row => row.runtime),
       ...(machine.usage?.extended?.days ?? machine.usage?.history?.days ?? []).map(row => row.runtime),
       ...(machine.usage?.extended?.hours ?? []).map(row => row.runtime),
+      ...(tab === "tokens" ? machine.usage?.calendar?.days ?? [] : []).map(row => row.runtime),
     ].filter(id => !machine.machineSettings?.runtimePreferences?.disabled.includes(id));
   }));
   return RUNTIMES.filter(row => seen.has(row.id)).map(row => ({ id: row.label, label: row.label }));
@@ -78,7 +79,7 @@ export function mergeUsageBuckets<T extends UsageSummaryDay | UsageSummaryHour>(
 /** Each verified machine's latest report replaces its old one. The same account on two
  * machines contributes their separate locally observed work, while filters share its alias. */
 export function usageHistory(
-  machines: readonly Machine[], filter: UsageFilter, now: number, range?: UsageRange,
+  machines: readonly Machine[], filter: UsageFilter, now: number, range?: UsageRange | "calendar",
 ): LiveUsageHistory | null {
   if (runtimeByLabel(filter.runtime)?.usage.noHistory) return null;
   const scoped = machines.filter(machine => !filter.machineId || machine.id === filter.machineId);
@@ -86,10 +87,13 @@ export function usageHistory(
     const history = machine.usage?.history;
     return history && history.at <= now + USAGE_CLOCK_SKEW_MS ? [{ machine, history }] : [];
   });
-  const through = reports.map(({ history }) => history.through).sort().at(-1);
-  if (!through) return null;
+  if (!reports.length) return null;
+  const calendar = range === "calendar";
+  const latest = reports.map(({ history }) => history.through).sort().at(-1)!;
+  // A reporting machine can already be a day ahead of this device. Keep its observed dates visible.
+  const through = calendar && localDay(now) > latest ? localDay(now) : latest;
   const hourly = range === "24h";
-  const length = range ? rangeLength(range) : USAGE_DAYS;
+  const length = calendar ? USAGE_CALENDAR_DAYS : range ? rangeLength(range) : USAGE_DAYS;
   const buckets = hourly ? lastHours(now) :
     Array.from({ length }, (_, i) => shiftUsageDay(through, i + 1 - length));
   const requested = new Set(buckets);
@@ -100,9 +104,10 @@ export function usageHistory(
   let hasPrice = false;
   for (const { machine, history } of reports) {
     const extended = machine.usage?.extended;
+    const prior = calendar && extended ? machine.usage?.calendar : undefined;
     const incompleteHours = hourly && (extended?.hoursIncomplete || now - history.at >= USAGE_STALE_MS);
     const incompleteAccount = filter.account && history.foldedAccounts;
-    const from = hourly ? extended && hourKey(extended.hourFrom) : (range ? extended?.from : undefined) ?? history.from;
+    const from = hourly ? extended && hourKey(extended.hourFrom) : prior?.from ?? (range ? extended?.from : undefined) ?? history.from;
     const to = hourly ? extended && hourKey(extended.hourThrough) : history.through;
     for (const bucket of buckets) {
       if (!incompleteHours && !incompleteAccount && from && to && bucket >= from && bucket <= to) {
@@ -112,8 +117,8 @@ export function usageHistory(
     }
     const rows = hourly ? (extended?.hours ?? []).map(row => ({ ...row, day: hourKey(row.hour) })) :
       (range ? extended?.days : undefined) ?? history.days;
-    const totals = mergeUsageBuckets(rows);
-    const breakdown = machine.usage?.modelBreakdown;
+    const totals = mergeUsageBuckets(prior ? [...prior.days, ...rows] : rows);
+    const breakdown = calendar ? undefined : machine.usage?.modelBreakdown;
     const modelRows = hourly ? (breakdown?.hours ?? []).map(row => ({ ...row, day: hourKey(row.hour) })) :
       breakdown?.days ?? [];
     const modelsByBucket = new Map<string, Map<string, UsageModelBucket>>();

@@ -3,7 +3,7 @@
 // Discovery projects a minimized summary from this machine-local service.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"; // Atomic, mode-0600 cache replacement.
 import { dirname, join, resolve } from "node:path";
-import { shiftUsageDay, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS } from "@bosun/identity";
+import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS } from "@bosun/identity";
 import { codexStateHome } from "../adapters/codex/launch.ts";
 import type { ClaudeUsageAccount, QuotaSnapshot } from "../adapters/types.ts";
 import { type Env, userHome } from "../config.ts";
@@ -202,10 +202,12 @@ export class InventoryService {
     const through = this.usage.day(at);
     const from = shiftUsageDay(through, 1 - USAGE_DAYS);
     const extendedFrom = shiftUsageDay(through, 1 - USAGE_EXTENDED_DAYS);
+    const calendarFrom = shiftUsageDay(through, 1 - USAGE_CALENDAR_DAYS);
     const hourThrough = Math.floor(at / USAGE_HOUR_MS) * USAGE_HOUR_MS;
     const hourFrom = hourThrough - (USAGE_HOURS - 1) * USAGE_HOUR_MS;
     return {
       at, from, through, rows: this.usage.rows({ sinceDay: extendedFrom, untilDay: through }),
+      calendar: { from: calendarFrom, rows: this.usage.rows({ sinceDay: calendarFrom, untilDay: shiftUsageDay(extendedFrom, -1) }) },
       publicModels: {
         days: this.usage.rows({ sinceDay: extendedFrom, untilDay: through, publicModels: true }),
         hours: this.usage.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough, publicModels: true }),

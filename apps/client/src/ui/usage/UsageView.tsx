@@ -7,6 +7,7 @@ import { asGroup } from "../a11y";
 import { usageAccounts, usageHistory } from "../../data/usage-history";
 import type { Store } from "../../store";
 import { CostTab } from "./CostTab";
+import { UsageHeatmap } from "./UsageHeatmap";
 import { LiveQuotaTab } from "./LiveQuotaTab";
 import { PAGE_MAX_WIDTH } from "./detailColumns";
 import { measured } from "../measure";
@@ -71,6 +72,7 @@ export function UsageView(props: { store: Store }) {
           }>
             <LiveQuotaTab store={s} account={l.usageAccount} sections={sections} />
           </If>
+          <If when={l.usageTab() === "tokens"}><UsageHeatmap store={s} /></If>
           <If when={l.usageTab() === "tokens" && sections().length}>
             <RuntimeUsageReadings sections={sections} quota={false} />
           </If>

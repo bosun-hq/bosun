@@ -9,6 +9,7 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   await app.press("id:usage-tab:tokens");
   await app.waitFor("id:usage-history-unavailable");
   expect(app.shows("id:usage-chart")).toBe(false);
+  expect(app.shows("id:usage-heatmap")).toBe(false);
   expect(app.shows("text:演示数据")).toBe(false);
 
   await app.press("id:usage-tab:limits");
@@ -159,6 +160,28 @@ test("model details: the cost view shows cost and its share (未定价 for an un
   expect(app.shows(`${priced} >> text:31.3%`)).toBe(true);
   expect(app.shows(`${unpriced} >> text:68.8%`)).toBe(true);
   expect(app.shows("id:usage-tokens >> text:/US\\$|\\$|未定价|费用/")).toBe(false);
+});
+
+for (const phone of [false, true]) test(`53-week token calendar on ${phone ? "phone" : "desktop"} keeps empty dates blank`, async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: phone ? "ios" : "macos", width: phone ? 390 : 1200, height: 900, host: { params: { apiKey: "history" } },
+  });
+  await app.press(phone ? "id:tab:usage" : "id:nav-usage");
+  expect(app.shows("id:usage-heatmap")).toBe(false);
+  await app.press(phone ? "id:usage-tab:1" : "id:usage-tab:tokens");
+  await app.waitFor("id:usage-heatmap");
+  const day = "id:heat-day:" + new Date().toISOString().slice(0, 10);
+  expect(app.shows("id:usage-heatmap >> text:暂无数据")).toBe(false);
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/400 token/");
+  await app.press(phone ? "id:heat-metric:1" : "id:heat-metric:requests");
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/5 次请求/");
+  await app.press(phone ? "id:heat-metric:2" : "id:heat-metric:cost");
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/US\\$5.50.*部分/");
+  await app.press(phone ? "id:usage-tab:0" : "id:usage-tab:cost");
+  await app.waitFor("id:usage-heatmap", { state: "gone" });
 });
 
 test("limited live windows and low native, relay and live readings rank together with amber bars", async () => {

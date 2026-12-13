@@ -15,6 +15,7 @@ export interface LocalUsageHistory {
   from: string;
   through: string;
   rows: UsageRow[];
+  calendar?: { from: string; rows: UsageRow[] };
   /** Token buckets with public attribution verified from the native model label. */
   publicModels?: { days: UsageRow[]; hours: UsageHourRow[] };
   extended?: { from: string; hourFrom: number; hourThrough: number; rows: UsageHourRow[]; hoursIncomplete?: true };
@@ -141,6 +142,7 @@ export function summarizeUsage(
 ): UsageSummary {
   const accounts: UsageSummaryAccount[] = [];
   const days: UsageSummaryDay[] = [];
+  const priorDays: UsageSummaryDay[] = [];
   const hours: UsageSummaryHour[] = [];
   const modelDays: UsageModelBreakdown["days"] = [];
   const modelHours: UsageModelBreakdown["hours"] = [];
@@ -149,6 +151,7 @@ export function summarizeUsage(
     const local = runtimes.find(row => row.id === runtime && row.login === "logged_in");
     const active = local?.accounts[0]?.id;
     const recent = (history?.rows ?? []).filter(row => row.runtime === runtime);
+    const prior = (history?.calendar?.rows ?? []).filter(row => row.runtime === runtime);
     const hourly = (history?.extended?.rows ?? []).filter(row => row.runtime === runtime);
     const observationsForRuntime = currentWindows(observations.filter(row => row.runtime === runtime), now)
       .sort((a, b) => b.at - a.at || a.account.localeCompare(b.account));
@@ -157,9 +160,10 @@ export function summarizeUsage(
       ...observationsForRuntime.map(row => row.account),
       ...[...hourly].reverse().map(row => row.account),
       ...[...recent].reverse().map(row => row.account),
+      ...[...prior].reverse().map(row => row.account),
     ].filter(id => localAccount.test(id)));
     foldedAccounts ||= ids.size > USAGE_ACCOUNTS_PER_RUNTIME ||
-      foldHistoryAccounts && [...recent, ...hourly].some(row => localAccount.test(row.account));
+      foldHistoryAccounts && [...recent, ...hourly, ...prior].some(row => localAccount.test(row.account));
     const aliases = new Map<string, string>();
     for (const id of [...ids].slice(0, USAGE_ACCOUNTS_PER_RUNTIME)) {
       const alias = runtimeQuotaAccountAlias(key, runtime, id);
@@ -171,6 +175,8 @@ export function summarizeUsage(
     }
     days.push(...rollUp(recent, runtime, row => row.day, aliases, foldHistoryAccounts)
       .map(({ start, ...sum }) => ({ day: start, ...sum })));
+    priorDays.push(...rollUp(prior, runtime, row => row.day, aliases, foldHistoryAccounts)
+      .map(({ start, fastExtraUsd: _premium, ...sum }) => ({ day: start, ...sum })));
     hours.push(...rollUp(hourly, runtime, row => row.hour, aliases, foldHistoryAccounts)
       .map(({ start, ...sum }) => ({ hour: start, ...sum })));
     if (history?.publicModels) {
@@ -186,6 +192,7 @@ export function summarizeUsage(
   const extension = history?.extended;
   return {
     v: 1, accounts,
+    ...(history?.calendar && extension && { calendar: { from: history.calendar.from, days: priorDays } }),
     ...(history && { history: { at: history.at, from: history.from, through: history.through, foldedAccounts,
       days: days.filter(row => row.day >= history.from) } }),
     ...(extension && { extended: {

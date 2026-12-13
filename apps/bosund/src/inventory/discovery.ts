@@ -701,15 +701,15 @@ export class InventoryPublisher {
       const rateLimits = inventory.rateLimits();
       const projection = (fold = false) => summarizeUsage(this.history, runtimes, rateLimits, at, key.secret, fold);
       let measured = projection();
-      let { modelBreakdown, ...usage } = withoutUsagePremiums(measured);
+      let { modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured);
       body.usage = usage;
       if (usage.extended && envelopeBytes(body) > budget) {
         measured = projection(true);
-        ({ modelBreakdown, ...usage } = withoutUsagePremiums(measured));
+        ({ modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured));
         body.usage = usage;
         if (envelopeBytes(body) > budget) {
           measured = projection();
-          ({ modelBreakdown, ...usage } = withoutUsagePremiums(measured));
+          ({ modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured));
           delete usage.extended;
           if (modelBreakdown && usage.history) {
             const { from } = usage.history;
@@ -738,6 +738,11 @@ export class InventoryPublisher {
           const sealed = buildDiscovery({ account, author: machine, seq, accountKey: key, inventory: candidate });
           if (envelopeBytes(sealed) <= MAX_ENVELOPE_BYTES) body.usage = candidate.usage;
         }
+      }
+      // Older daily totals must never evict recent history, model attribution or premiums.
+      if (calendar && base?.extended && body.usage) {
+        const candidate = { ...body, ...(runtimeBilling && { runtimeBilling }), usage: { ...body.usage, calendar } };
+        if (envelopeBytes(candidate) <= budget) body.usage = candidate.usage;
       }
     }
     if (runtimeBilling) body.runtimeBilling = runtimeBilling;
