@@ -33,7 +33,14 @@ export function executionReceipts() {
         if (receipt) {
           let linked = cache.get(item);
           if (linked?.call?.receipt !== receipt) {
-            linked = { ...item, members: [item.id, receipt.id], call: { ...item.call, receipt } };
+            const call = { ...item.call, receipt };
+            if (item.executionPreview?.code && item.executionPreview.digest === receipt.executionDigest) {
+              call.kind = "shell";
+              call.summary = "运行 ";
+              call.code = item.executionPreview.code;
+              delete call.after;
+            }
+            linked = { ...item, members: [item.id, receipt.id], call };
             cache.set(item, linked);
           }
           out.push(linked);

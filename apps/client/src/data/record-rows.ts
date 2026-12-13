@@ -57,9 +57,11 @@ const DESCRIPTION_LINE = 120;
 
 /** A command as ONE line for a row: the first line that says something, trimmed and cut, and marked when more follows (a heredoc or
  * a script written over several lines is never drawn whole). The exact source stays in the record. */
-export function commandLine(shell: string): string {
+export function commandLine(shell: string, maskToolInput = false): string {
   const lines = shell.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const first = clip(plainValue(lines[0] ?? ""), COMMAND_LINE);
+  const line = plainValue(lines[0] ?? "");
+  // Redact the whole first line before clipping. A partial token might no longer match.
+  const first = maskToolInput ? redact(line, COMMAND_LINE) : clip(line, COMMAND_LINE);
   return lines.length > 1 && !first.endsWith("…") ? `${first} …` : first;
 }
 

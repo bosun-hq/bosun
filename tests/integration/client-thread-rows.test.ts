@@ -38,6 +38,39 @@ test.each(["codex", "claude", "opencode", "pi", "agy", "grok", "dsh", "cursor", 
   }
 });
 
+test("a generic ACP tool with a matching execute receipt shows the command on the row", () => {
+  const { call, approval } = operation("grok");
+  const shell = "echo ready > a-long-filename-which-used-to-be-clipped.txt";
+  const action = { server: "grok", name: "tool", input: { kind: "execute", rawInput: { command: shell } } };
+  const receipt = timelineItem({ ...approval, data: { ...approval.data, action, command: { shell } } })!;
+  const tool = (command: string, server = "grok") => timelineItem({
+    ...call, kind: "tool_call", data: { server, name: "tool", input: { command, description: "Write" }, output: "done" },
+  })!;
+  const row = tool(shell);
+  const link = executionReceipts();
+  const [linked] = link([row, receipt]);
+  expect(linked).toMatchObject({ call: { kind: "shell", code: shell, output: "done", receipt } });
+  expect(linked).not.toHaveProperty("call.after");
+  expect(row).toMatchObject({ call: { kind: "mcp" } });
+  for (const other of [tool("git status"), tool(shell, "other")]) {
+    expect(link([other, receipt])[0]).toMatchObject({ call: { kind: "mcp" } });
+  }
+  // Matching uses the entire input, never the visible first line or redacted arguments.
+  const request = (line: string, actual = line) => timelineItem({
+    ...approval, data: { ...approval.data, command: { shell: line },
+      action: { ...action, input: { kind: "execute", rawInput: { command: actual } } } },
+  })!;
+  for (const prefix of ["echo " + "a".repeat(130), "echo password=", "echo first\\necho "]) {
+    expect(link([tool(prefix + "a"), request(prefix + "b")])[0]).toMatchObject({ call: { kind: "mcp" } });
+  }
+  expect(link([row, request(shell, "git status")])[0]).toMatchObject({ call: { kind: "mcp" } });
+  const secret = "echo password=hiddenvalue";
+  expect(link([tool(secret), request(secret)])[0]).toMatchObject({ call: { kind: "shell", code: "echo password=已隐藏" } });
+  expect(JSON.stringify(tool(secret))).not.toContain("hiddenvalue");
+  const crossing = "echo " + "w".repeat(100) + " GUEST00000000000000000000";
+  expect(link([tool(crossing), request(crossing)])[0]).toMatchObject({ call: { code: "echo " + "w".repeat(100) + " …" } });
+});
+
 test("ambiguous, cross-run, unbound, pending and declined receipts never disappear from the timeline", () => {
   const link = executionReceipts();
   const { call, approval } = operation("codex");

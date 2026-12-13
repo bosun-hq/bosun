@@ -433,6 +433,8 @@ export type ThoughtPart = { id: string; text?: string; ms?: number };
 
 export type WorkLogItem = {
   executionKey?: string;
+  /** Redacted first line of a native tool's input. Only a typed command receipt can promote the row. */
+  executionPreview?: { code: string; digest: string };
   kind: "worklog";
   toolCall?: boolean;
   activity?: WorkLogActivity;
@@ -480,6 +482,7 @@ export type AllowScope = "session" | "project" | "machine" | "server_readonly";
 /** The agent asks to run something: a command, a file edit, network access or an MCP tool. */
 export type ApprovalItem = {
   executionKey?: string;
+  executionDigest?: string;
   kind: "approval";
   id: string;
   actionKind?: "read" | "edit" | "create" | "command" | "mcp";
