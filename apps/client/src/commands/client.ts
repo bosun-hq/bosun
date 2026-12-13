@@ -89,7 +89,7 @@ const TASK_COMMAND_WAIT_MS = 60_000;
 // These operations address a machine, project or other resource directly. Require a
 // thread for every other command, including any new operation until its scope is known.
 const COMMANDS_WITHOUT_THREAD: ReadonlySet<string> = new Set([
-  "read_ref", "project_add", PROJECT_REMOVE, "scratch_list", "native_rule_revoke", "machine_direct_set",
+  "read_ref", "project_add", "project_folders", "project_folder_add", PROJECT_REMOVE, "scratch_list", "native_rule_revoke", "machine_direct_set",
   "runtime_refresh", "quota_refresh", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET,
   ...MACHINE_SETTINGS_NETWORK_OPS, ...WORKSPACE_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...MCP_CLIENT_OPS,
 ]);
@@ -420,6 +420,20 @@ export class CommandClient {
     onProgress?: (loadedBytes: number, totalBytes?: number) => void,
   ) {
     return this.files.request(this.seal(target, request), request, signal, onProgress);
+  }
+
+  async listProjectFolders(target: string, navigation?: import("@bosun/protocol").FolderNavigation) {
+    const result = await this.sendTo(target, { op: "project_folders", ...navigation, expiresAt: Date.now() + 30_000 },
+      Math.min(30_000, this.resultTimeoutMs));
+    if (!result.projectFolders) throw new ProtocolError("invalid", "Missing project folders");
+    return result.projectFolders;
+  }
+
+  async addProjectFolder(target: string, folder: string): Promise<string> {
+    const result = await this.sendTo(target, { op: "project_folder_add", folder, expiresAt: Date.now() + 30_000 },
+      Math.min(30_000, this.resultTimeoutMs));
+    if (!result.project) throw new ProtocolError("invalid", "Missing registered project");
+    return result.project;
   }
 
   async addProjectCandidate(target: string, candidate: string): Promise<string> {

@@ -3,7 +3,7 @@
 // path. The project shows up in the sidebar once the machine republishes its inventory. A desktop with a trusted native
 // picker and a verified challenge from its own paired bosund also offers 选择文件夹 (§11.5.2 "Local folder registration",
 // projects/localFolder.ts): the signed proof goes over the private local socket, never the relay, and the result is merged
-// into the project view at once. Everywhere else the list is all there is. Esc is handled by the shell
+// into the project view at once. Capable paired machines also offer folder navigation. Esc is handled by the shell
 // (it also owns Settings' Esc), so the dialog binds no escape of its own.
 import { batch, cleanup, effect, keymap, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import { asGroup } from "./a11y";
@@ -14,6 +14,7 @@ import { chooseFolder, identifyLocalMachine, localFolderTarget, type LocalFolder
 import { addErrorText, offlineText, type Picker } from "../projects/picker";
 import { closePolicy } from "./closePolicy";
 import { Button, Icon } from "./kit";
+import { BrowseFolders, FolderBrowser } from "./ProjectFolders";
 import { MachineFilter, Tile } from "./ProjectPicker";
 import { compositionTracker, imeComposing } from "./ime";
 
@@ -56,6 +57,7 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
   // filter names another machine. The probe closes after verification; picking uses a fresh challenge.
   const local = signal<string | undefined>(undefined);
   const choosing = signal(false);
+  const browsing = signal(false);
   const folder = signal<{ error: boolean; text: string } | null>(null);
   // A button holds focus: Enter then belongs to it, not to the highlighted candidate.
   const controlFocused = signal(false);
@@ -84,11 +86,12 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
   const timer = setTimeout(() => waited.set(true), READ_WAIT_MS);
   cleanup(() => clearTimeout(timer));
   // The filtered machine went away: back to all of them.
-  effect(() => { if (machineId() && !props.machines.some(machine => machine.id === machineId())) machineId.set(null); });
+  effect(() => { if (machineId() && !props.machines.some(machine => machine.id === machineId())) { machineId.set(null); folder.set(null); } });
   const items = () => p ? filterCandidates(p.listed(), props.machines, machineId(), query()) : [];
   const groups = () => candidateGroups(items(), props.machines);
   const flat = () => groups().flatMap(group => group.rows);
-  const empty = () => newProjectEmpty({ canAdd: !!p?.canAddDiscovered, loaded: p?.loaded() ?? false, loadFailed: p?.loadFailed() ?? false,
+  const canBrowse = () => !!p?.folders && props.machines.some(machine => machine.projectFolders);
+  const empty = () => newProjectEmpty({ canAdd: !!p?.canAddDiscovered || canBrowse(), loaded: p?.loaded() ?? false, loadFailed: p?.loadFailed() ?? false,
     waited: waited(), machines: props.machines, machineId: machineId(), query: query(), count: items().length });
   const folderTarget = () => localFolderTarget({ port: props.localFolder, local: local(), machines: props.machines, selected: machineId() });
   const chooseFolderNow = async () => {
@@ -112,33 +115,48 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
     probeLocal();
   };
   const composition = compositionTracker();
-  cleanup(keymap.bind({
-    up: () => highlight.set(moveHighlight(highlight(), -1, flat().length)),
-    down: () => highlight.set(moveHighlight(highlight(), 1, flat().length)),
-    enter: () => {
-      // The Return that ends a composition in the search field belongs to the input method.
-      if (imeComposing()) return;
-      const target = enterTarget({ choosing: choosing(), controlFocused: controlFocused(), highlighted: current()?.found ?? null, machines: props.machines });
-      if (target) void p?.addNew(target);
-    },
-  }, { when: "always" }));
+  effect(() => {
+    if (browsing()) return;
+    return keymap.bind({
+      up: () => highlight.set(moveHighlight(highlight(), -1, flat().length)),
+      down: () => highlight.set(moveHighlight(highlight(), 1, flat().length)),
+      enter: () => {
+        // The Return that ends a composition in the search field belongs to the input method.
+        if (imeComposing()) return;
+        const target = enterTarget({ choosing: choosing(), controlFocused: controlFocused(), highlighted: current()?.found ?? null, machines: props.machines });
+        if (target) void p?.addNew(target);
+      },
+    }, { when: "always" });
+  });
   return (
     <Dialog open accessibilityLabel="新建项目" onOpenChange={({ open }) => { if (!open && closePolicy({ dirty: false, via: "escape", busy: choosing() }) === "close") props.close(); }}
       backdropClass="bg-overlay"
       style={{ width: Math.min(640, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 640) / 2), marginTop: Math.max(24, (windowSize().height - 560) / 2) }}>
       <View testID="new-project-dialog" class="overflow-hidden rounded-2xl border border-hairline bg-popover shadow-lg">
-        <View class="flex-row items-center justify-between gap-3 px-4 pb-1 pt-4">
+        <If when={!browsing()} else={
+          <FolderBrowser picker={p!} machines={props.machines} selected={machineId()} back={() => browsing.set(false)}
+            onBusy={busy => choosing.set(busy)} onAdded={project => {
+              setMachine(project.machineId);
+              folder.set({ error: false, text: `已添加「${project.name}」` });
+              browsing.set(false);
+            }} />
+        }>
+        <View class="flex-row flex-wrap items-center justify-between gap-3 px-4 pb-1 pt-4">
           <Text class="min-w-0 flex-1 truncate text-base font-medium text-title">新建项目</Text>
+          <If when={p}>
+            <BrowseFolders picker={p!} machines={props.machines} selected={machineId()} onControlFocus={focus => controlFocused.set(focus)}
+              open={() => browsing.set(true)} disabled={choosing()} />
+          </If>
           <If when={folderTarget()}>
             <View class="shrink-0">
-              <Button testID="new-project-folder" label="选择文件夹" variant="secondary" compact
+              <Button testID="new-project-folder" label={canBrowse() ? "在本机选择" : "选择文件夹"} variant="secondary" compact
                 leading={<Icon name="folder" size={14} color={token("title")} />}
                 onFocus={() => controlFocused.set(true)} onBlur={() => controlFocused.set(false)}
                 disabled={choosing()} onPress={() => void chooseFolderNow()} />
             </View>
           </If>
         </View>
-        <If when={folderTarget() ? folder() : null}>
+        <If when={folder()}>
           {state => <Text testID={state().error ? "new-project-folder-error" : "new-project-folder-result"}
             class={`px-4 pb-1 text-sm ${state().error ? "text-danger" : "text-description"}`}>{state().text}</Text>}
         </If>
@@ -149,9 +167,9 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
               value={query()} onChange={({ value }) => setQuery(value)} class="min-w-0 flex-1 text-base text-body placeholder:text-helper"
               onCompositionChange={({ composing }) => composition(composing)} onBlur={() => composition(false)} />
           </View>
-          <If when={props.machines.length > 1}>
-            <View class="px-4 pb-1 pt-3"><MachineFilter value={machineId} onSelect={setMachine} machines={props.machines} /></View>
-          </If>
+        </If>
+        <If when={props.machines.length > 1 && (p?.canAddDiscovered || canBrowse())}>
+          <View class="px-4 pb-1 pt-3"><MachineFilter value={machineId} onSelect={setMachine} machines={props.machines} /></View>
         </If>
         <Scroll {...asGroup} accessibilityLabel="发现的项目" style={{ maxHeight: Math.max(160, Math.min(420, windowSize().height - 260)) }} contentClass="px-2 pb-2 pt-1">
           <Each of={groups()} key={group => group.machineId}>
@@ -173,6 +191,7 @@ export function NewProjectDialog(props: { picker?: Picker; machines: Machine[]; 
             </If>}
           </If>
         </Scroll>
+        </If>
       </View>
     </Dialog>
   );

@@ -88,6 +88,8 @@ export type Machine = {
   scratchDirectoryManagement?: true;
   /** §11.5 `projectRemoval: true` in the signed inventory: the machine serves `project_remove` (§5.2.3). Literal `true` only. */
   projectRemoval?: true;
+  /** Signed support for browsing and registering folders on this machine. */
+  projectFolders?: true;
   /** The verified writer accepts the checkout refusal detail opt-in (§5.6.3). */
   prCheckoutRefusalDetails?: true;
   /** §11.5 `threadDeletion: true` in the signed inventory: the machine serves `thread_delete` for the threads it writes (§5.2.4). Literal `true` only. */

@@ -2,10 +2,11 @@
 // machine chips (全部 and each machine with its presence dot), then the project rows of the shared picker model: one row per
 // project, a same-repository group that expands to its machines, 无项目 · 临时目录, and the directories a machine found.
 // An offline machine stays selectable: its rows say the task waits and sends when it is back.
-import { keyboardFrame, safeArea, Scroll, Text, token, View } from "nsh";
+import { keyboardFrame, safeArea, Scroll, signal, Text, token, View } from "nsh";
 import { Input, Sheet } from "nsh/base";
 import { projectKey, type DiscoveredProject } from "../../data/projects";
 import { addErrorText, discoveredKey, groupMembers, type Picker, type PickerEntry, type PickerRow } from "../../projects/picker";
+import { BrowseFolders, FolderBrowser, type FolderMachine } from "../ProjectFolders";
 import { Dot, Icon } from "../kit";
 import type { MobileEnv } from "./env";
 import { MIcon, ProjectMark, TOUCH } from "./kit";
@@ -53,12 +54,17 @@ export function ProjectSheet(props: { env: MobileEnv }) {
   );
 }
 
-function Body(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[]; onChosen: () => void }) {
+function Body(props: { picker: Picker; machines: FolderMachine[]; onChosen: () => void }) {
   const p = props.picker;
+  const browsing = signal(false);
   const query = () => p.query().trim();
   const empty = () => p.rows().length === 0 && p.discovered().length === 0;
   const bottom = () => Math.max(safeArea().bottom, 24) + keyboardFrame().height;
   return (
+    <If when={!browsing()} else={
+      <FolderBrowser picker={p} machines={props.machines} selected={p.machineFilter()} sheet
+        back={() => browsing.set(false)} onAdded={project => { p.choose({ kind: "project", project }); props.onChosen(); }} />
+    }>
     <View class="min-h-0 flex-1">
       <View class="gap-1 pb-2">
         <View class="mx-5 flex-row items-center gap-1.5 rounded-[10px] bg-fill px-2.5">
@@ -86,6 +92,7 @@ function Body(props: { picker: Picker; machines: { id: string; name: string; onl
         </Scroll>
       </View>
       <Scroll testID="project-list" keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="px-5" contentStyle={{ paddingBottom: bottom() }}>
+        <BrowseFolders picker={p} machines={props.machines} selected={p.machineFilter()} sheet open={() => browsing.set(true)} disabled={p.addBusy()} />
         <Each of={p.rows()} key={(row) => row.key}>
           {(row) => <Row picker={p} row={row()} onChosen={props.onChosen} />}
         </Each>
@@ -103,6 +110,7 @@ function Body(props: { picker: Picker; machines: { id: string; name: string; onl
         <If when={p.scratchOffered() && !query()}><NoProject picker={p} onChosen={props.onChosen} /></If>
       </Scroll>
     </View>
+    </If>
   );
 }
 

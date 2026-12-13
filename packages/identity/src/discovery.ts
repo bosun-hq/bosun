@@ -35,6 +35,7 @@ export interface Inventory {
   /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
   workspaceAttach?: true;
   projectRemoval?: true;
+  projectFolders?: true;
   prCheckoutRefusalDetails?: true;
   sendNotAfter?: true;
   threadDeletion?: true;
@@ -182,6 +183,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     if (policy) inventory.taskProfilePolicy = policy;
     else delete inventory.taskProfilePolicy;
   }
+  if (author.role !== "machine" || inventory.projectFolders !== true) delete inventory.projectFolders;
   if (author.role !== "machine" || inventory.projectRemoval !== true) delete inventory.projectRemoval;
   if (author.role !== "machine" || inventory.prCheckoutRefusalDetails !== true) delete inventory.prCheckoutRefusalDetails;
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;

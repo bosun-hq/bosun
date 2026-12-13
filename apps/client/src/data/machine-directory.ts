@@ -3,7 +3,7 @@ import { isTerminalHandle, ProtocolError, readMachineSettings, readPermissionCap
 import { isSshHost } from "../editorTargets";
 import type { ClientIdentityPort } from "../identity";
 import { isMachineName, machineName, unnamedLabel } from "./machine-name";
-import type { AddProjectResult, DiscoveredProject, Project, ProjectSource } from "./projects";
+import type { AddProjectResult, DiscoveredProject, Project, ProjectFolderPort, ProjectSource } from "./projects";
 import type { RemoveProjectOutcome } from "./project-removal";
 import { readMcpServerSummaries } from "./mcp-inventory";
 import { runtimeNames } from "./runtime-labels";
@@ -12,7 +12,7 @@ import type { DataEvent, Machine } from "./types";
 type Discovery = Awaited<ReturnType<ClientIdentityPort["openMachineDiscovery"]>>;
 type MachineSummary = Pick<Machine, "name" | "runtimes" | "runtimeScanPending" | "sshHost" | "homeDirectory" | "usage" | "runtimeBilling" | "runtimeUpdateChecks" |
   "machineSettings" | "worktreeWorkspace" | "workspaceAttach" | "workspaceCleanup" | "mcpServers" | "permissionCaps" | "clientTaskSend" | "taskOrchestrationV1" | "taskUserRetry" | "pauseActions" | "threadFork" | "taskProfileChildren" | "taskProfilePolicy" | "nativeImport" | "terminalPolicy" |
-  "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
+  "terminalInstance" | "scratchThreads" | "scratchDirectoryManagement" | "projectRemoval" | "projectFolders" | "prCheckoutRefusalDetails" | "threadDeletion"> & {
   seq: number;
   developmentPortPreviews?: true;
   directLan?: DirectLanInventory;
@@ -54,13 +54,38 @@ export class MachineDirectory implements ProjectSource {
   private readonly contact = new Map<string, { verified?: number; publication?: number }>();
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
+  readonly folders?: ProjectFolderPort;
+
   constructor(
     private readonly registerCandidate?: (machine: string, candidate: string) => Promise<string>,
     private readonly canApplyLocalProjectResult = (machine: string) => this.ids.includes(machine),
     /** Signs `project_remove` for one registration (§5.2.3). Without it the directory offers no removal. */
     removeRegistration?: (machine: string, project: string) => Promise<RemoveProjectOutcome>,
+    folders?: { list: ProjectFolderPort["list"]; add(machine: string, folder: string): Promise<string> },
   ) {
+    if (folders) this.folders = {
+      list: async (machine, navigation) => {
+        this.requireFolderMachine(machine);
+        const page = await folders.list(machine, navigation);
+        this.requireFolderMachine(machine);
+        return page;
+      },
+      add: async (machine, folder, name) => {
+        this.requireFolderMachine(machine);
+        const id = await folders.add(machine, folder);
+        const current = this.requireFolderMachine(machine);
+        if (this.retired.has(`${machine}/${id}`)) throw new ProtocolError("unknown_candidate", "Project was removed");
+        return this.inventoryProject(machine, current.projects.find(p => p.id === id) ?? { id, name });
+      },
+    };
     if (removeRegistration) this.removeProject = (machine, project) => this.remove(removeRegistration, machine, project);
+  }
+
+  private requireFolderMachine(machine: string) {
+    const summary = this.summaries.get(machine);
+    if (!this.ids.includes(machine) || !this.online?.has(machine)) throw new ProtocolError("machine_offline", "Machine is offline");
+    if (!summary?.projectFolders) throw new ProtocolError("unsupported_op", "Folder browsing is unavailable");
+    return summary;
   }
 
   /** Registrations whose removal the machine confirmed with a signed `applied` reply. A retired ID is never reused (§5.2.3), so
@@ -212,6 +237,7 @@ export class MachineDirectory implements ProjectSource {
       ...(inventory.scratchThreads === true && { scratchThreads: true as const,
         ...(inventory.scratchDirectoryManagement === true && { scratchDirectoryManagement: true as const }) }),
       // §11.5: each is advertised only by the literal `true` in the signed, encrypted inventory of a machine.
+      ...(inventory.projectFolders === true && { projectFolders: true as const }),
       ...(inventory.projectRemoval === true && { projectRemoval: true as const }),
       ...(inventory.prCheckoutRefusalDetails === true && { prCheckoutRefusalDetails: true as const }),
       ...(inventory.threadDeletion === true && { threadDeletion: true as const }),
@@ -363,6 +389,7 @@ export class MachineDirectory implements ProjectSource {
         ...(summary?.nativeImport && { nativeImport: summary.nativeImport }),
         ...(summary?.scratchThreads && { scratchThreads: true as const }),
         ...(summary?.scratchDirectoryManagement && { scratchDirectoryManagement: true as const }),
+        ...(summary?.projectFolders && { projectFolders: true as const }),
         ...(summary?.projectRemoval && { projectRemoval: true as const }),
         ...(summary?.prCheckoutRefusalDetails && { prCheckoutRefusalDetails: true as const }),
         ...(summary?.threadDeletion && { threadDeletion: true as const }),
