@@ -183,7 +183,7 @@ class Source extends FakeDataSource {
 }
 
 const scenario = String(host.params.scenario ?? "settled");
-const records = scenarios[scenario] ?? scenarios.settled!;
+const records = scenario === "commands" ? scenarios.approved!.filter(row => row.kind !== "reasoning") : scenarios[scenario] ?? scenarios.settled!;
 const items = records.flatMap(body => timelineItem(body) ?? []);
 const source = new Source({ connectDelayMs: 0, timelineFixture: (thread, fallback) => thread === "t-sync" ? items : fallback });
 

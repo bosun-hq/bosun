@@ -273,8 +273,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
       if (held !== state) patch(held);
     }
   };
-  // The same area holds a short list and a long one (rows keep their place and focus as the ninth arrives); it starts at the
-  // top with more below when it begins to scroll.
+  // Scroll only a long list. Open details are stored by call id across the threshold.
   effect(() => { if (scrolls()) edges.set(START_EDGES); });
   let seen = 0;
   effect(() => {
@@ -454,20 +453,29 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
         </View>
       </If>
       <View class="relative" ref={measured(`tools-area:${props.item().id}`)}>
-        <Scroll
-          {...asGroup}
-          testID={`tools-scroll:${props.item().id}`}
-          accessibilityLabel={scrolls() || view().mode !== "all" ? windowLabel(view()) : undefined}
-          ref={(node) => { area = node; }}
-          onScroll={onScroll}
-          scrollEventThrottle={50}
-          scrollbar={scrolls()}
-          scrollable={scrolls()}
-          contentClass="gap-0.5"
-          style={{ maxHeight: scrolls() ? STEP_AREA_HEIGHT : undefined }}
-        >
-          {list()}
-        </Scroll>
+        {/* Short histories belong to the timeline. A disabled nested native scroller
+            can leave a blank viewport between the disclosure and its close button. */}
+        <If when={listScrolls(rows().length)} else={
+          <View testID={`tools-inline:${props.item().id}`} class="min-w-0 gap-0.5"
+            accessibilityLabel={view().mode !== "all" ? windowLabel(view()) : undefined}>
+            {list()}
+          </View>
+        }>
+          <Scroll
+            {...asGroup}
+            testID={`tools-scroll:${props.item().id}`}
+            accessibilityLabel={scrolls() || view().mode !== "all" ? windowLabel(view()) : undefined}
+            ref={(node) => { area = node; }}
+            onScroll={onScroll}
+            scrollEventThrottle={50}
+            scrollbar={scrolls()}
+            scrollable={scrolls()}
+            contentClass="gap-0.5"
+            style={{ maxHeight: scrolls() ? STEP_AREA_HEIGHT : undefined }}
+          >
+            {list()}
+          </Scroll>
+        </If>
         {/* The edges that have more behind them fade into the card; touches go through the strips. */}
         <If when={scrolls() && edges().top}>
           <View testID={`fade-top:${props.item().id}`} ref={measured(`fade-top:${props.item().id}`)} class="pointer-events-none absolute left-0 right-0 top-0"

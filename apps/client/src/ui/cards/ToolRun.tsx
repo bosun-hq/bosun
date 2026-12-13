@@ -7,7 +7,7 @@
 // While the run is live and shut, its row is a ticker: the newest step (its glyph and one line) swaps in place with a short
 // slide and fade, each step staying at least a moment so a burst does not strobe (data/run-ticker.ts); the row never changes
 // height. Opened, the list shows the steps with their own state and ends in 收起. Reduced motion lands the swap without moving.
-import { computed, createMotion, effect, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { computed, createMotion, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { swapMotion, TICKER_IDLE, tickerStep, type TickerState } from "../../data/run-ticker";
 import { lastThoughtId } from "../../data/thought-row";
 import { callLabel, callState, runHeader, runMarks } from "../../data/tool-run";
@@ -104,7 +104,7 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
       </View>
       <If when={open() ? calls() : undefined}>
         {(rows) => (
-          <View class="border-l border-hairline pl-2" style={{ opacity: details.opacity }}>
+          <View class="border-l border-hairline pl-2" style={platform.os === "macos" ? undefined : { opacity: details.opacity }}>
             <ToolCalls item={() => ({ kind: "tools", id: props.item().id, calls: rows() })} store={s} auto={byItself} onClose={close} />
           </View>
         )}

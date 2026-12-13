@@ -78,7 +78,7 @@ export function fullAccessContext(store: Store, item: ApprovalItem): FullAccessC
     } else if (store.modePicker()?.effective === "full_access") {
       allowed = false;
       disabledReason = "本线程已开启「完全放行」模式";
-    } else if (location.runtime === "Codex") {
+    } else if (!store.supportsMidTurnModeSwitch()) {
       // This shortcut must change the mode before approving. Codex cannot do that mid-turn.
       allowed = false;
       disabledReason = "请先处理当前审批。可在输入框切换权限，本轮结束后生效。";

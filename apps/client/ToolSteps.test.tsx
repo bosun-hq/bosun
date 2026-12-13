@@ -219,11 +219,14 @@ test("the ninth row arriving keeps the list's rows and open details where they a
   await app.press("id:call:s1:s1");
   await app.waitFor("id:call-output:s1:s1");
   expect(app.shows("label:步骤列表")).toBe(false);
+  expect(app.shows("id:tools-inline:s1")).toBe(true);
   for (let i = 1; i <= 5; i++) {
     await app.press("id:probe-step");
     await app.waitFor(`id:call:s1:n${i}`);
   }
   await app.wait(100);
+  expect(app.shows("id:tools-scroll:s1")).toBe(true);
+  expect(app.shows("id:tools-inline:s1")).toBe(false);
   // Nine rows: the area is capped and fades at the bottom, and the opened detail is still there.
   expect(app.shows("label:步骤列表，共 9 步")).toBe(true);
   expect(app.shows("id:fade-bottom:s1") || app.shows("id:fade-top:s1")).toBe(true);

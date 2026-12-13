@@ -110,7 +110,7 @@ test("完全放行 asks once per thread, and cancel changes nothing", async () =
   await app.press("id:mode");
   await app.press("id:mode-option:full_access");
   await app.waitFor("id:mode-full-confirm");
-  expect(app.shows("text:Codex 将关闭沙箱，可运行命令、修改项目外的文件，不再逐条询问。")).toBe(true);
+  expect(app.shows("text:将关闭沙箱，允许直接运行命令和修改项目外的文件，不再逐条询问。")).toBe(true);
   await app.press("id:mode-full-cancel");
   await app.wait(200);
   expect(app.shows("id:mode-full-confirm")).toBe(false);

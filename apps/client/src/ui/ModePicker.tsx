@@ -4,7 +4,7 @@
 // and shows as pending until the thread reports it. 完全放行 asks once per thread, for this session.
 import { effect, signal, Text, token, untracked, View, windowSize } from "nsh";
 import { Dialog, Menu, MenuItem } from "nsh/base";
-import { codexFullAccessWarning, modeMenuDescription, modeMidTurnNotice, modeWaitingNotice } from "../data/modePicker";
+import { modeConfirmation, modeMenuDescription, modeMidTurnNotice, modeWaitingNotice } from "../data/modePicker";
 import { MODE_LABEL, type PermissionMode } from "../data/permissions";
 import type { Store } from "../store";
 import { Button, Icon, ink, type IconName } from "./kit";
@@ -136,7 +136,7 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
               style={{ width: Math.min(440, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 440) / 2), marginTop: Math.max(24, (windowSize().height - 220) / 2 + 16) }}
               class="max-w-full gap-4 rounded-2xl bg-surface p-6 shadow-lg">
               <Text class="text-base font-medium text-title">切换到完全放行</Text>
-              <Text class="text-sm leading-6 text-body">{s.summary()?.location.runtime === "Codex" ? codexFullAccessWarning : "智能体会直接运行命令、修改文件，不再逐条询问。"}</Text>
+              <Text class="text-sm leading-6 text-body">{modeConfirmation("full_access", s.summary()?.location.runtime) ?? "智能体会直接运行命令、修改文件，不再逐条询问。"}</Text>
               <If when={failed()}><Text testID="mode-confirm-error" class="text-sm text-danger">无法切换模式，当前模式未改变。</Text></If>
               <View class="flex-row justify-end gap-2">
                 <Button testID="mode-full-cancel" label="取消" variant="tertiary" disabled={busy()} onPress={() => asking.set(false)} />

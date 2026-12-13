@@ -10,6 +10,21 @@ const start = async (scenario: string, wait: string, params: Record<string, stri
 };
 const text = (app: App) => app.texts().join("\n");
 
+test("a completed run with three approved commands opens inline and survives closing and reopening", async () => {
+  const app = await start("commands", "id:worklog:cmd0");
+  for (const close of ["run-close:cmd0", "worklog:cmd0"]) {
+    await app.press("id:worklog:cmd0");
+    await app.waitFor("id:tools-inline:cmd0 >> id:call:cmd0:cmd2");
+    expect(app.shows("id:tools-scroll:cmd0")).toBe(false);
+    for (const label of ["git status", "无匹配", "git diff"]) expect(text(app)).toContain(label);
+    await app.press("id:call:cmd0:cmd1");
+    await app.waitFor("id:approval:receipt1");
+    await app.press("id:call:cmd0:cmd1");
+    await app.press("id:" + close);
+    await app.waitFor("id:tools-inline:cmd0", { state: "gone" });
+  }
+});
+
 test("approved commands and reasoning form one disclosure with per-command receipts", async () => {
   const app = await start("approved", "id:worklog:thought");
   expect(text(app)).toContain("已运行 3 条命令");

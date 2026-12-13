@@ -3894,7 +3894,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const subagentRows = (itemId: string): TimelineItem[] => {
     const card = subagent(itemId);
     const own = subagentItems(itemId);
-    const shown = linkReceipts(filterToolRows(own, preferences.state().value.account.toolDisplay), highlight() ?? match()?.itemId);
+    const revealed = match()?.itemId;
+    const shown = linkReceipts(filterToolRows(own, preferences.state().value.account.toolDisplay), highlight() ?? revealed);
     const brief: TimelineItem[] = card?.prompt ? [{ kind: "brief", id: `${itemId}:brief`, md: card.prompt, source: selectedId() ?? "",
       at: card.startedAt === undefined ? "" : clockText(card.startedAt),
       // The dispatcher is the main thread's run that started the subagent, not the subagent's own runtime: none when unrecorded.

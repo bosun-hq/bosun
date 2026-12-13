@@ -4,7 +4,7 @@
 // until the thread reports it. The rows and rules are `modeSheetModel.ts`; this file draws them.
 import { safeArea, Scroll, signal, Text, token, View } from "nsh";
 import { Sheet } from "nsh/base";
-import { codexFullAccessWarning, modeMenuDescription, modeWaitingNotice } from "../../data/modePicker";
+import { modeConfirmation, modeMenuDescription, modeWaitingNotice } from "../../data/modePicker";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { Icon } from "../kit";
 import type { MobileEnv } from "./env";
@@ -19,10 +19,7 @@ export function ModeSheet(props: { env: MobileEnv }) {
   const busy = signal(false);
   const failed = signal(false);
 
-  const confirmation = (mode: PermissionMode) => {
-    if (s.summary()?.location.runtime !== "Codex") return confirmCopy[mode];
-    return mode === "full_access" ? codexFullAccessWarning : modeMenuDescription(mode, false, "Codex");
-  };
+  const confirmation = (mode: PermissionMode) => modeConfirmation(mode, s.summary()?.location.runtime) ?? confirmCopy[mode];
 
   const apply = async (mode: PermissionMode) => {
     busy.set(true);

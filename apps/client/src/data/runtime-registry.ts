@@ -551,6 +551,9 @@ export const BUILTIN_SERVER: string = RUNTIMES.find(runtime => runtime.builtinTo
 // ---- names -----------------------------------------------------------------------------------------------------------
 
 /** "Claude Code" → "Claude": the boards name a runtime by its product, not by its binary. */
+/** This runtime's permission modes select a workspace sandbox and a separate approval policy. */
+export const usesWorkspaceSandbox = (label: unknown): boolean => runtimeByLabel(label)?.id === "codex";
+
 export const runtimeShort = (runtime: string): string => runtimeByLabel(runtime)?.shortLabel ?? runtime;
 /** The same name as the usage-limit surfaces spell it: the text with " Code" cut out. */
 export const withoutCodeSuffix = (runtime: string): string => runtime.replace(" Code", "");
