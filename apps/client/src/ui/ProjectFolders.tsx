@@ -5,6 +5,7 @@ import type { Project } from "../data/projects";
 import type { Machine } from "../data/types";
 import { moveHighlight } from "../projects/newProject";
 import type { Picker } from "../projects/picker";
+import { asGroup } from "./a11y";
 import { compositionTracker, imeComposing } from "./ime";
 import { PickerHint } from "./PickerHint";
 import { Button, Icon } from "./kit";
@@ -221,7 +222,7 @@ export function FolderBrowser(props: {
       <Text class="px-5 py-6 text-sm text-description">正在读取文件夹…</Text>
     </If>
     <If when={!offline() && !error() && !waiting()}>
-      <Scroll ref={ref => { scroll = ref ?? undefined; }} testID="folders-list" accessibilityLabel={target() ? "文件夹" : "机器"}
+      <Scroll {...asGroup} ref={ref => { scroll = ref ?? undefined; }} testID="folders-list" accessibilityLabel={target() ? "文件夹" : "机器"}
         keyboardShouldPersistTaps="handled" style={{ maxHeight: maxHeight() }} contentClass="px-2 py-2">
         <Each of={rows()} key={row => row.key}>
           {(item, index) => {
