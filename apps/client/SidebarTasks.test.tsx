@@ -50,42 +50,56 @@ test("in-place filter searches by ticket, branch, and machine without closing on
   expect(app.shows("id:thread:t-wait")).toBe(true);
 });
 
-test("machine filter, status pills, and group-by switcher (按项目 / 按机器 / 按状态) work together", async () => {
+test("machine filter, status pills, and group-by switcher (按项目 / 按机器 / 按状态) work together via the options popover and active chips", async () => {
   const app = await start();
-  // Filter to dev-vm only.
-  await app.press("id:sidebar-machine-filter");
+  // Sidebar keeps a single filter input; the global ⌘K input lives in its dialog.
+  expect(app.shows("id:sidebar-filter-input")).toBe(true);
+  expect(app.shows("id:search")).toBe(false);
+  expect(app.shows("id:sidebar-active-filters")).toBe(false);
+  expect(app.shows("id:sidebar-filter-options-dot")).toBe(false);
+
+  // Filter to dev-vm via the sliders options popover.
+  await app.press("id:sidebar-filter-options");
   await app.waitFor("id:sidebar-machine-choice:dev-vm");
   await app.press("id:sidebar-machine-choice:dev-vm");
   expect(app.shows("id:thread:t-wait")).toBe(true);
   expect(app.shows("id:thread:t-rev")).toBe(true);
   expect(app.shows("id:thread:t-run")).toBe(false);
   expect(app.shows("id:thread:t-billing")).toBe(false);
+  expect(app.shows("id:sidebar-filter-options-dot")).toBe(true);
+  expect(app.shows("id:sidebar-active-machine-chip >> text:dev-vm")).toBe(true);
 
-  // Clear machine back to all and filter by 待做.
-  await app.press("id:sidebar-machine-filter");
-  await app.waitFor("id:sidebar-machine-choice:all");
-  await app.press("id:sidebar-machine-choice:all");
+  // Clear machine back to all via the removable active chip and filter by 待做.
+  await app.press("id:sidebar-active-machine-chip");
+  expect(app.shows("id:sidebar-active-filters")).toBe(false);
+  expect(app.shows("id:sidebar-filter-options-dot")).toBe(false);
   await app.press("id:sidebar-status:todo");
   expect(app.shows("id:thread:t-todo")).toBe(true);
   expect(app.shows("id:thread:t-run")).toBe(false);
 
-  // Switch back to all and group by status.
+  // Switch back to all and group by status via the options popover.
   await app.press("id:sidebar-status:all");
-  await app.press("id:sidebar-group-mode");
+  await app.press("id:sidebar-filter-options");
   await app.waitFor("id:sidebar-group-mode:status");
   await app.press("id:sidebar-group-mode:status");
   await app.waitFor("id:group:status:waiting");
   expect(app.shows("id:group:status:review")).toBe(true);
   expect(app.shows("id:group:status:running")).toBe(true);
   expect(app.shows("id:group:status:todo")).toBe(true);
+  expect(app.shows("id:sidebar-active-group-chip >> text:按状态")).toBe(true);
 
-  // Group by machine.
-  await app.press("id:sidebar-group-mode");
+  // Group by machine, then reset grouping back to default project mode via the active chip.
+  await app.press("id:sidebar-filter-options");
   await app.waitFor("id:sidebar-group-mode:machine");
   await app.press("id:sidebar-group-mode:machine");
   await app.waitFor("id:group:machine:dev-vm");
   expect(app.shows("id:group:machine:mac-studio")).toBe(true);
   expect(app.shows("id:group:machine:mbp")).toBe(true);
+  expect(app.shows("id:sidebar-active-group-chip >> text:按机器")).toBe(true);
+
+  await app.press("id:sidebar-active-group-chip");
+  await app.waitFor("id:group:project:bosun");
+  expect(app.shows("id:sidebar-active-filters")).toBe(false);
 });
 
 test("quick ✓ complete archives the task, and rename dialog edits both ticket and title", async () => {

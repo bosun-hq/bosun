@@ -1,6 +1,6 @@
-// Left sidebar: window header, ⌘K search + 新项目 + 新线程, persistent in-place filter bar (query, machine filter,
-// grouping switcher: 按项目 / 按机器 / 按状态, and status quick-filters: 全部 / 待处理 / 运行中 / 待做), 等你处理,
-// grouped two-line task rows with monospace ticket badges and quick ✓ complete, per-group folding, and 已归档.
+// Left sidebar: window header, primary action row (新线程 + 新建项目 + ⌘K dialog trigger), compact single-input filter bar
+// (in-place query, sliders popover for machine filter & grouping mode, removable active filter chips, and segmented status tabs),
+// 等你处理, grouped two-line task rows with monospace ticket badges and quick ✓ complete, per-group folding, and 已归档.
 import { computed, type JSX, Scroll, type Signal, signal, Text, View } from "nsh";
 import { asGroup } from "./a11y";
 import { Input, Popover, Tooltip } from "nsh/base";
@@ -18,8 +18,9 @@ import {
   shortBranchLabel, type SidebarGroup, type SidebarGroupMode, type SidebarStatusFilter, STATUS_FILTER_LABEL,
   statusFilterCounts, TASK_STATUS_LABEL, taskDisplayTitle, type TaskStatus, threadTicket,
 } from "../data/sidebar-tasks";
-import { PaletteResults, useCommandPalette } from "./Search";
 import { compositionTracker } from "./ime";
+import { popupMotion } from "./motion";
+import { segmentGlide, segmentRail, segmentShadow } from "./segments";
 import { bindShortcut, shortcutHint } from "./shortcuts";
 import type { Appearance } from "../appearance";
 import { ThreadLimitIndicator } from "./limits/SidebarIndicator";
@@ -466,18 +467,21 @@ function Group(props: { group: () => SidebarGroup; store: Store }) {
   );
 }
 
-/** Persistent compact filter bar: in-place search, machine dropdown, group-by switcher, and 4 status pills with counts. */
+/** Persistent compact filter bar (Option C): single in-place filter input, sliders popover for machine & grouping,
+ * removable active filter chips when non-default, and a unified segmented status rail. */
 function SidebarFilterBar(props: { store: Store; threads: () => ThreadSummary[] }) {
   const s = props.store;
-  const machineOpen = signal(false);
-  const groupOpen = signal(false);
+  const optionsOpen = signal(false);
   const filterComposition = compositionTracker();
+  const statusGlide = segmentGlide();
+  const optionsMotion = computed(() => popupMotion("bottom", "end"));
   const filter = () => s.sidebarFilter();
   const machineChoices = computed(() => machineFilterChoices(s.machines(), props.threads(), s.machineLabel));
   const selectedMachineLabel = () => {
     const id = filter().machineId;
     return id ? s.machineLabel(id) : "全部机器";
   };
+  const hasExtraFilters = () => filter().machineId !== null || filter().groupBy !== "project";
   const machineScoped = computed(() => {
     const id = filter().machineId;
     return id ? props.threads().filter((t) => t.location.machineId === id) : props.threads();
@@ -487,134 +491,167 @@ function SidebarFilterBar(props: { store: Store; threads: () => ThreadSummary[] 
   const statuses: SidebarStatusFilter[] = ["all", "attention", "running", "todo"];
   return (
     <View testID="sidebar-filter-bar" class="shrink-0 gap-1.5">
-      <View class="h-7 flex-row items-center gap-1.5 rounded-lg border border-hairline bg-surface pl-2.5 pr-1">
-        <View class="shrink-0"><Icon name="search" size={12} color={ink.helper} /></View>
-        <Input
-          testID="sidebar-filter-input"
-          accessibilityLabel="筛选任务"
-          placeholder="筛选 ticket、标题、分支…"
-          autoCorrect={false}
-          value={filter().query}
-          onChange={({ value }) => s.setSidebarQuery(value)}
-          onCompositionChange={({ composing }) => filterComposition(composing)}
-          onBlur={() => filterComposition(false)}
-          class="min-w-0 flex-1 text-xs text-body placeholder:text-helper"
-        />
-        <If when={filter().query}>
-          <View
-            role="button"
-            testID="sidebar-filter-clear"
-            accessibilityLabel="清空筛选"
-            onPress={() => s.setSidebarQuery("")}
-            class="h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-fill-weak active:bg-fill"
-          >
-            <Icon name="x" size={11} color={ink.description} />
-          </View>
-        </If>
-      </View>
       <View class="flex-row items-center gap-1.5">
-        <Popover
-          open={machineOpen()}
-          onOpenChange={({ open }) => machineOpen.set(open)}
-          placement="bottom"
-          align="start"
-          trigger={
+        <View class="h-8 min-w-0 flex-1 flex-row items-center gap-1.5 rounded-lg border border-hairline bg-surface pl-2.5 pr-1">
+          <View class="shrink-0"><Icon name="filter" size={13} color={ink.helper} /></View>
+          <Input
+            testID="sidebar-filter-input"
+            accessibilityLabel="筛选任务"
+            placeholder="筛选 ticket、标题、分支…"
+            autoCorrect={false}
+            value={filter().query}
+            onChange={({ value }) => s.setSidebarQuery(value)}
+            onCompositionChange={({ composing }) => filterComposition(composing)}
+            onBlur={() => filterComposition(false)}
+            class="min-w-0 flex-1 text-xs text-body placeholder:text-helper"
+          />
+          <If when={filter().query}>
             <View
               role="button"
-              testID="sidebar-machine-filter"
-              accessibilityLabel={`筛选机器：${selectedMachineLabel()}`}
-              class="h-6 min-w-0 flex-1 flex-row items-center gap-1 rounded-md px-2 hover:bg-fill active:bg-fill-medium"
-              classList={{ "bg-fill-medium": !!filter().machineId, "bg-fill-weak": !filter().machineId }}
+              testID="sidebar-filter-clear"
+              accessibilityLabel="清空筛选"
+              onPress={() => s.setSidebarQuery("")}
+              class="h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-fill-weak active:bg-fill"
             >
-              <View class="shrink-0"><Icon name="monitor" size={11} color={filter().machineId ? ink.title : ink.description} /></View>
-              <Text class="min-w-0 flex-1 truncate text-xs" classList={{ "font-medium text-title": !!filter().machineId, "text-subtitle": !filter().machineId }}>
-                {selectedMachineLabel()}
-              </Text>
-              <View class="shrink-0"><Icon name="chevronDown" size={11} color={ink.description} /></View>
+              <Icon name="x" size={11} color={ink.description} />
             </View>
-          }
-          popupClass="w-[220px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md"
-        >
-          <Each of={machineChoices()} key={(c) => c.id ?? "__all__"}>
-            {(choice) => {
-              const selected = () => filter().machineId === choice().id;
-              return (
-                <View
-                  role="button"
-                  testID={`sidebar-machine-choice:${choice().id ?? "all"}`}
-                  accessibilityLabel={`${choice().label}，${choice().count} 个任务`}
-                  accessibilityState={{ selected: selected() }}
-                  onPress={() => { s.setSidebarMachine(choice().id); machineOpen.set(false); }}
-                  class="h-8 flex-row items-center gap-2 rounded-lg px-2.5 hover:bg-fill-weak active:bg-fill"
-                  classList={{ "bg-fill-weak": selected() }}
-                >
-                  <If when={choice().id !== null}>
-                    <Dot color={choice().online && !choice().presenceUnknown ? "bg-success" : "bg-fill-strong"} />
-                  </If>
-                  <Text class="min-w-0 flex-1 truncate text-xs" classList={{ "font-medium text-title": selected(), "text-body": !selected() }}>
-                    {choice().label}
-                  </Text>
-                  <Text class="shrink-0 text-[11px] text-description" style={{ fontVariant: ["tabular-nums"] }}>{String(choice().count)}</Text>
-                </View>
-              );
-            }}
-          </Each>
-        </Popover>
+          </If>
+        </View>
         <Popover
-          open={groupOpen()}
-          onOpenChange={({ open }) => groupOpen.set(open)}
+          open={optionsOpen()}
+          onOpenChange={({ open }) => optionsOpen.set(open)}
           placement="bottom"
           align="end"
+          popupStyle={optionsMotion().style}
+          popupStartingStyle={optionsMotion().start}
+          popupEndingStyle={optionsMotion().end}
           trigger={
             <View
               role="button"
-              testID="sidebar-group-mode"
-              accessibilityLabel={`分组方式：${GROUP_MODE_LABEL[filter().groupBy]}`}
-              class="h-6 shrink-0 flex-row items-center gap-1 rounded-md bg-fill-weak px-2 hover:bg-fill active:bg-fill-medium"
+              testID="sidebar-filter-options"
+              accessibilityLabel={`机器与分组筛选：${selectedMachineLabel()}，${GROUP_MODE_LABEL[filter().groupBy]}`}
+              tooltip="机器与分组筛选"
+              accessibilityState={{ expanded: optionsOpen() }}
+              class="relative h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-hairline hover:bg-fill active:bg-fill-medium"
+              classList={{ "bg-fill": optionsOpen() || hasExtraFilters(), "bg-fill-weak": !optionsOpen() && !hasExtraFilters() }}
             >
-              <Text class="text-xs text-subtitle">{GROUP_MODE_LABEL[filter().groupBy]}</Text>
-              <View class="shrink-0"><Icon name="chevronDown" size={11} color={ink.description} /></View>
+              <Icon name="sliders" size={14} color={optionsOpen() || hasExtraFilters() ? ink.title : ink.subtitle} />
+              <If when={hasExtraFilters()}>
+                <View testID="sidebar-filter-options-dot" class="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-warning" />
+              </If>
             </View>
           }
-          popupClass="w-[140px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md"
+          popupClass="w-[236px] gap-2.5 rounded-xl border border-hairline bg-popover p-2.5 shadow-md"
         >
-          <Each of={modes} key={(m) => m}>
-            {(mode) => {
-              const selected = () => filter().groupBy === mode();
-              return (
-                <View
-                  role="button"
-                  testID={`sidebar-group-mode:${mode()}`}
-                  accessibilityLabel={GROUP_MODE_LABEL[mode()]}
-                  accessibilityState={{ selected: selected() }}
-                  onPress={() => { s.setSidebarGroupBy(mode()); groupOpen.set(false); }}
-                  class="h-8 flex-row items-center justify-between rounded-lg px-2.5 hover:bg-fill-weak active:bg-fill"
-                  classList={{ "bg-fill-weak": selected() }}
-                >
-                  <Text class="text-xs" classList={{ "font-medium text-title": selected(), "text-body": !selected() }}>{GROUP_MODE_LABEL[mode()]}</Text>
-                  <If when={selected()}><Icon name="check" size={12} color={ink.title} /></If>
-                </View>
-              );
-            }}
-          </Each>
+          <View class="gap-1.5">
+            <Text class="px-0.5 text-[11px] font-semibold text-description">分组方式</Text>
+            <View role="radiogroup" accessibilityLabel="分组方式" class={segmentRail}>
+              <Each of={modes} key={(m) => m}>
+                {(mode) => {
+                  const selected = () => filter().groupBy === mode();
+                  return (
+                    <View
+                      role="radio"
+                      testID={`sidebar-group-mode:${mode()}`}
+                      accessibilityLabel={GROUP_MODE_LABEL[mode()]}
+                      accessibilityState={{ checked: selected(), selected: selected() }}
+                      onPress={() => { s.setSidebarGroupBy(mode()); optionsOpen.set(false); }}
+                      class="h-6 min-w-0 flex-1 items-center justify-center rounded-[6px] px-1.5"
+                      classList={{ "bg-surface-strong": selected() }}
+                      style={segmentShadow(selected())}
+                    >
+                      <Text class="truncate text-xs" classList={{ "font-medium text-title": selected(), "text-description": !selected() }}>
+                        {GROUP_MODE_LABEL[mode()]}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+          <View class="h-px bg-hairline" />
+          <View class="gap-1">
+            <Text class="px-0.5 text-[11px] font-semibold text-description">机器</Text>
+            <View class="gap-0.5">
+              <Each of={machineChoices()} key={(c) => c.id ?? "__all__"}>
+                {(choice) => {
+                  const selected = () => filter().machineId === choice().id;
+                  return (
+                    <View
+                      role="button"
+                      testID={`sidebar-machine-choice:${choice().id ?? "all"}`}
+                      accessibilityLabel={`${choice().label}，${choice().count} 个任务`}
+                      accessibilityState={{ selected: selected() }}
+                      onPress={() => { s.setSidebarMachine(choice().id); optionsOpen.set(false); }}
+                      class="h-8 flex-row items-center gap-2 rounded-lg px-2 hover:bg-fill-weak active:bg-fill"
+                      classList={{ "bg-fill-weak": selected() }}
+                    >
+                      <If when={choice().id !== null}>
+                        <Dot color={choice().online && !choice().presenceUnknown ? "bg-success" : "bg-fill-strong"} />
+                      </If>
+                      <Text class="min-w-0 flex-1 truncate text-xs" classList={{ "font-medium text-title": selected(), "text-body": !selected() }}>
+                        {choice().label}
+                      </Text>
+                      <Text class="shrink-0 text-[11px] text-description" style={{ fontVariant: ["tabular-nums"] }}>{String(choice().count)}</Text>
+                      <If when={selected()}>
+                        <View class="shrink-0"><Icon name="check" size={12} color={ink.title} /></View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
         </Popover>
       </View>
-      <View class="flex-row items-center gap-1">
+      <If when={hasExtraFilters()}>
+        <View testID="sidebar-active-filters" class="flex-row flex-wrap items-center gap-1">
+          <If when={filter().machineId}>
+            <View
+              role="button"
+              testID="sidebar-active-machine-chip"
+              accessibilityLabel={`清除机器筛选：${selectedMachineLabel()}`}
+              onPress={() => s.setSidebarMachine(null)}
+              class="h-6 max-w-full flex-row items-center gap-1 rounded-md bg-fill px-2 hover:bg-fill-medium active:bg-fill-strong"
+            >
+              <View class="shrink-0"><Icon name="monitor" size={11} color={ink.subtitle} /></View>
+              <Text class="min-w-0 shrink truncate text-[11px] font-medium text-title">{selectedMachineLabel()}</Text>
+              <View class="shrink-0"><Icon name="x" size={10} color={ink.description} /></View>
+            </View>
+          </If>
+          <If when={filter().groupBy !== "project"}>
+            <View
+              role="button"
+              testID="sidebar-active-group-chip"
+              accessibilityLabel={`重置分组方式：${GROUP_MODE_LABEL[filter().groupBy]}`}
+              onPress={() => s.setSidebarGroupBy("project")}
+              class="h-6 shrink-0 flex-row items-center gap-1 rounded-md bg-fill px-2 hover:bg-fill-medium active:bg-fill-strong"
+            >
+              <Text class="text-[11px] font-medium text-title">{GROUP_MODE_LABEL[filter().groupBy]}</Text>
+              <View class="shrink-0"><Icon name="x" size={10} color={ink.description} /></View>
+            </View>
+          </If>
+        </View>
+      </If>
+      <View role="radiogroup" accessibilityLabel="按状态筛选" class={`relative h-7 ${segmentRail}`}>
+        <View class={statusGlide.thumbClass} style={statusGlide.style()} />
         <Each of={statuses} key={(st) => st}>
           {(st) => {
             const active = () => filter().status === st();
             const count = () => counts()[st()];
+            const binding = statusGlide.item(active);
             return (
               <View
-                role="button"
+                {...binding}
+                role="radio"
                 testID={`sidebar-status:${st()}`}
                 accessibilityLabel={`${STATUS_FILTER_LABEL[st()]}，${count()} 个`}
-                accessibilityState={{ selected: active() }}
+                accessibilityState={{ checked: active(), selected: active() }}
                 onPress={() => s.setSidebarStatus(st())}
-                class="h-6 min-w-0 flex-row items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-fill active:bg-fill-medium"
-                classList={{ "bg-fill-medium": active(), "bg-fill-weak": !active(), "flex-1": st() === "attention" || st() === "running", "shrink-0": st() === "all" || st() === "todo" }}
+                class="h-6 min-w-0 flex-row items-center justify-center gap-0.5 rounded-[6px] px-1.5"
+                classList={{ "flex-1": st() === "attention" || st() === "running", "shrink-0": st() === "all" || st() === "todo" }}
               >
-                <Text class="truncate text-[11px]" classList={{ "font-medium text-title": active(), "text-description": !active() }}>
+                <Text class="truncate text-[11px]" classList={{ "font-medium text-title": active(), "text-description hover:text-body": !active() }}>
                   {STATUS_FILTER_LABEL[st()]}
                 </Text>
                 <If when={count() > 0}>
@@ -749,84 +786,64 @@ export function Sidebar(props: { store: Store; /** Registered projects: those wi
     s.findOpen.set(false);
     s.searchOpen.set(true);
   };
-  const closeSearch = () => {
-    s.search.set("");
-    s.searchOpen.set(false);
-  };
   const clearFilters = () => {
     s.setSidebarQuery("");
     s.setSidebarMachine(null);
     s.setSidebarStatus("all");
   };
-  const palette = useCommandPalette(s, {
-    appearance: props.appearance,
-    onNewThread: props.onNewThread,
-    onSettings: props.onSettings,
-    onMachines: props.onMachines,
-  }, closeSearch);
   const threadsPhase = createLoadPhase(() => !s.threadsLoaded() && s.threadsLoading() && groups().length === 0);
   const reconnectPhase = createLoadPhase(() => s.connection() === "connecting" || s.connection() === "reconnecting");
   bindShortcut("new-thread", () => { if (!s.chatSettingsOpen()) s.view.set("new"); });
-  const composition = compositionTracker();
   const showWaitingTop = () => s.waiting().length > 0 && !hasActiveFilter() && filter().groupBy !== "status";
   const sectionTitle = () => filter().groupBy === "machine" ? "机器" : filter().groupBy === "status" ? null : "项目";
 
   return (
-    <View ref={measured("desk:sidebar-root")} testID="sidebar" class="w-[280px] gap-2.5 border-r border-hairline px-3">
+    <View ref={measured("desk:sidebar-root")} testID="sidebar" class="w-[280px] gap-2 border-r border-hairline px-3">
       <SidebarHeader store={s} />
       <If when={props.returnToAccount}>
         <Button testID="return-to-account-threads" compact variant="tertiary" label="返回账号线程" onPress={props.returnToAccount} />
       </If>
-      <View class="flex-row items-center gap-1">
-        <View role="button" testID="search-toggle" accessibilityLabel={`搜索线程、消息和命令 ${shortcutHint("search")}`}
-          onPress={() => s.searchOpen() ? closeSearch() : openSearch()}
-          class="h-8 min-w-0 flex-1 flex-row items-center gap-2 rounded-full bg-fill-weak px-3">
-          <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
-          <Text class="min-w-0 flex-1 truncate text-sm text-description">搜索线程、消息和命令</Text>
-          <Text class="shrink-0 text-xs text-description">{shortcutHint("search")}</Text>
+      <View class="flex-row items-center gap-1.5">
+        <View
+          role="button"
+          testID="new-thread"
+          accessibilityLabel={`新线程 ${shortcutHint("new-thread")}`}
+          tooltip={`新线程 ${shortcutHint("new-thread")}`}
+          onPress={() => props.onNewThread ? props.onNewThread() : s.view.set("new")}
+          class="h-8 min-w-0 flex-1 flex-row items-center gap-1.5 rounded-lg bg-fill px-2.5 hover:bg-fill-medium active:bg-fill-strong"
+        >
+          <View class="shrink-0"><Icon name="edit" size={14} color={ink.title} /></View>
+          <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">新线程</Text>
+          <Text class="shrink-0 font-mono text-[11px] text-description">{shortcutHint("new-thread")}</Text>
         </View>
-        <View class="shrink-0"><IconButton testID="new-project" icon="folder" label="新建项目" onPress={props.onNewProject} /></View>
-        <View class="shrink-0"><IconButton testID="new-thread" icon="edit" label={`新线程 ${shortcutHint("new-thread")}`} onPress={() => props.onNewThread ? props.onNewThread() : s.view.set("new")} /></View>
+        <View
+          role="button"
+          testID="new-project"
+          accessibilityLabel="新建项目"
+          tooltip="新建项目"
+          onPress={props.onNewProject}
+          class="h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-fill-weak hover:bg-fill active:bg-fill-medium"
+        >
+          <Icon name="folder" size={14} color={ink.subtitle} />
+        </View>
+        <View
+          role="button"
+          testID="search-toggle"
+          accessibilityLabel={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+          tooltip={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+          onPress={openSearch}
+          class="h-8 shrink-0 flex-row items-center gap-1 rounded-lg border border-hairline bg-surface px-2 hover:bg-fill-weak active:bg-fill"
+        >
+          <View class="shrink-0"><Icon name="search" size={12} color={ink.description} /></View>
+          <Text class="shrink-0 font-mono text-[11px] font-medium text-description">{shortcutHint("search")}</Text>
+        </View>
       </View>
 
-      <If when={s.searchOpen()}>
-        <View class="h-8 flex-row items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1">
-          <View class="shrink-0"><Icon name="search" size={14} color={ink.helper} /></View>
-          <Input
-            testID="search"
-            accessibilityLabel="搜索线程、消息和命令"
-            placeholder="搜索线程、消息和命令"
-            autoFocus
-            value={s.search()}
-            onChange={({ value }) => s.search.set(value)}
-            onCompositionChange={({ composing }) => { palette.composing.set(composing); composition(composing); }}
-            onBlur={() => { palette.composing.set(false); composition(false); }}
-            onSubmit={palette.submit}
-            autoCorrect={false}
-            class="min-w-0 flex-1 text-[13px] text-body placeholder:text-helper"
-          />
-          <View role="button" accessibilityLabel="关闭搜索" onPress={closeSearch} class="h-6 w-6 shrink-0 items-center justify-center rounded-full active:bg-fill">
-            <Icon name="x" size={12} />
-          </View>
-        </View>
-      </If>
-
-      <If when={!s.searchOpen() && (activeThreads().length > 0 || hasActiveFilter())}>
+      <If when={activeThreads().length > 0 || hasActiveFilter()}>
         <SidebarFilterBar store={s} threads={activeThreads} />
       </If>
 
-      {/* ⌘K: while the overlay is open its list (threads, commands, messages) takes the tree's place; the tree stays mounted. */}
-      <If when={s.searchOpen()}>
-        <Scroll {...asGroup} ref={palette.viewportRef} accessibilityLabel="搜索结果" class="flex-1" contentClass="gap-px pb-2">
-          <PaletteResults store={s} palette={palette} archivedToggle={
-            <Button testID="search-archived" compact variant="tertiary"
-              label={s.includeArchived() ? "已包含归档" : "包含归档"}
-              onPress={() => s.includeArchived.update((include) => !include)} />
-          } />
-        </Scroll>
-      </If>
-      <Scroll {...asGroup} accessibilityLabel="线程" class="flex-1" contentClass="gap-px pb-2"
-        classList={{ hidden: s.searchOpen() }}>
+      <Scroll {...asGroup} accessibilityLabel="线程" class="flex-1" contentClass="gap-px pb-2">
         <If when={showWaitingTop()}>
           <Section testID="waiting-header" title={`等你处理 · ${s.waiting().length}`} tone="warning" first />
           <Each of={s.waiting()} key={(a) => a.key}>

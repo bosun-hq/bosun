@@ -18,8 +18,12 @@ const palette = async (app: App, query = "") => {
 
 test("an empty query lists recent threads and the commands this window can run, with their shortcuts", async () => {
   const app = await start();
-  expect(app.shows("text:搜索线程、消息和命令")).toBe(true);
+  expect(app.shows("label:搜索线程、消息和命令 ⌘K")).toBe(true);
+  expect(app.shows("id:command-palette-dialog")).toBe(false);
   await palette(app);
+  expect(app.shows("id:command-palette-dialog")).toBe(true);
+  // Opening the centered dialog does not hide the sidebar tree behind it.
+  expect(app.shows("id:thread:t-pay")).toBe(true);
   expect(app.shows("text:最近线程")).toBe(true);
   for (const id of ["t-pay", "t-release", "t-deploy", "t-berth"]) expect(app.shows(`id:palette:thread:${id}`)).toBe(true);
   expect(app.shows("id:palette >> text:修复支付签名")).toBe(true);
@@ -154,4 +158,21 @@ test("Down reveals message results beyond the bottom of the palette", async () =
   await app.press("id:match:t-long:h4969");
   await app.waitFor("id:search", { state: "gone" });
   await app.waitFor("id:timeline");
+});
+
+test("⌘K trigger button opens the centered dialog, ⌘K toggles it closed, and hidden sidebar stays hidden", async () => {
+  const app = await start();
+  await app.press("id:search-toggle");
+  await app.waitFor("id:command-palette-dialog");
+  await app.waitFor("id:search");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette-dialog", { state: "gone" });
+
+  await app.press("id:toggle-sidebar");
+  expect(app.shows("id:sidebar")).toBe(false);
+  await app.press("id:search-toggle");
+  await app.waitFor("id:command-palette-dialog");
+  expect(app.shows("id:sidebar")).toBe(false);
+  await app.press("id:search-close");
+  await app.waitFor("id:command-palette-dialog", { state: "gone" });
 });

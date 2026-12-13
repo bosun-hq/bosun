@@ -56,7 +56,11 @@ export function Desktop(props: { settingsAccount?: SettingsAccount; source: Data
   });
   bindShortcut("search", () => {
     if (store.chatSettingsOpen()) return;
-    store.sidebarOpen.set(true);
+    if (store.searchOpen()) {
+      store.search.set("");
+      store.searchOpen.set(false);
+      return;
+    }
     store.findOpen.set(false);
     store.searchOpen.set(true);
   });
