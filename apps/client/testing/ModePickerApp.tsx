@@ -27,7 +27,8 @@ mount(() => {
   const store = createStore(source);
   cleanup(() => store.dispose());
   void store.load().then(() => store.select(THREAD));
-  const caps = () => permissions.caps("dev-vm", "codex")!;
+  const initialCaps = permissions.caps("dev-vm", "codex")!;
+  const caps = () => permissions.caps("dev-vm", "codex") ?? initialCaps;
   return (
     <View class="flex-1 gap-2 p-4">
       <Text testID="open-title" class="text-sm text-title">{store.summary()?.title ?? ""}</Text>

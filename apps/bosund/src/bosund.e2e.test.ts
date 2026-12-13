@@ -90,12 +90,12 @@ test("the worktree listing is served for a project, and a bare worktree field is
   expect(store.preparedThread(thread)).toBeFalsy();
 });
 
-test("signed permission mode changes update the header and preserve creation replay", async () => {
+test.each(["claude", "codex"])("signed %s permission mode changes update the header and preserve creation replay", async runtime => {
   f = await fixture();
   const factory = runtimeAdapterFactory({ modeCap: "auto_edit" });
   const { store } = await f.bosund({ openAdapter: factory });
   const { thread, nonce } = f.newThread();
-  const create = { op: "thread_create", thread, nonce, project: f.project.id, runtime: "claude" };
+  const create = { op: "thread_create", thread, nonce, project: f.project.id, runtime };
   expect(await f.client.call(create)).toMatchObject({ outcome: "accepted" });
   await f.follow(thread);
   const change = { op: "permission_mode_set", thread, mode: "full_access" };

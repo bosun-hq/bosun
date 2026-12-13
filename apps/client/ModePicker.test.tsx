@@ -45,13 +45,16 @@ test("a cap hides the modes above it, and a mode the machine does not advertise 
   expect(options(app)).toEqual(["approval_required"]);
 });
 
-test("a machine without caps keeps the legacy pill and no menu", async () => {
+test("a machine without caps shows a static label and becomes interactive when caps arrive", async () => {
   const app = await start();
   await app.press("id:no-caps");
   expect(pill(app, "需审批")).toBe(true);
-  await app.press("id:mode");
-  await app.wait(300);
+  expect(app.shows("id:mode-fixed")).toBe(true);
   expect(options(app)).toEqual([]);
+  await app.press("id:cap-auto-edit");
+  await app.waitFor("id:mode-fixed", { state: "gone" });
+  await app.press("id:mode");
+  await app.waitFor("id:mode-option:auto_edit");
 });
 
 test("on an idle thread the change goes out at once and shows the effective mode", async () => {

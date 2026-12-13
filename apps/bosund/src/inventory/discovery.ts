@@ -608,7 +608,9 @@ export class InventoryPublisher {
           modes: PERMISSION_MODES.slice(0, PERMISSION_MODES.indexOf(cap) + 1),
           cap,
           scopes: cap === "read_only" ? ["once"] : ["once", "session", "project", "machine"],
-          rules: true,
+          // Codex accepts explicit thread modes and individual approvals, but
+          // refuses to launch with managed approval rules.
+          rules: id === CLAUDE.id,
         };
       }
     }

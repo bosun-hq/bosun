@@ -115,7 +115,9 @@ test("only an advertised project candidate can be registered by a client", async
       CODEX_HOME: join(f.dir, "fixtures", "codex"), BOSUN_HOME: join(f.dir, "state") } });
     const runtimes: RuntimeInventory[] = [{ id: "claude", name: "Claude", installed: true, version: "2.1.0",
       path: null, login: "logged_in", accounts: [], health: { ok: true, checkedAt: Date.now(), failure: null },
-      models: [{ id: "fixture-live-model", label: "Live model", default: true, efforts: ["low", "high"], fast: true }] }];
+      models: [{ id: "fixture-live-model", label: "Live model", default: true, efforts: ["low", "high"], fast: true }] },
+      { id: "codex", name: "Codex", installed: true, version: "0.172.0", path: null, login: "logged_in",
+        accounts: [], health: { ok: true, checkedAt: Date.now(), failure: null }, models: [] }];
     const daemon = await f.bosund({
       openAdapter: runtimeAdapterFactory({ modeCap: "auto_edit" }),
       projects: {
@@ -163,6 +165,7 @@ test("only an advertised project candidate can be registered by a client", async
     for (const inventory of inventories()) directory.apply(inventory);
     const permissionCaps = {
       claude: { modes: ["read_only", "approval_required", "auto_edit"], cap: "auto_edit", scopes: ["once", "session", "project", "machine"], rules: true },
+      codex: { modes: ["read_only", "approval_required", "auto_edit"], cap: "auto_edit", scopes: ["once", "session", "project", "machine"], rules: false },
     };
     expect(inventories().at(-1)?.inventory.permissionCaps).toEqual(permissionCaps);
     expect(directory.machines()[0]).toMatchObject({ permissionCaps });
@@ -174,7 +177,7 @@ test("only an advertised project candidate can be registered by a client", async
       { claude: { ...permissionCaps.claude, modes: ["full_access"] } },
       { claude: { ...permissionCaps.claude, scopes: ["once", "everywhere"] } },
       { claude: { ...permissionCaps.claude, extra: true } },
-      { ...permissionCaps, codex: permissionCaps.claude },
+      { ...permissionCaps, dsh: permissionCaps.claude },
       { ...permissionCaps, unexpectedRuntime: permissionCaps.claude },
     ];
     for (const [offset, invalid] of invalidRegistries.entries()) {

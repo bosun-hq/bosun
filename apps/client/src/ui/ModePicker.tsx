@@ -58,15 +58,19 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
       asking.set(true);
     } else void apply(mode);
   };
+  const fixedLabel = () => s.summary()?.location.mode ?? "需审批";
+  const unavailable = () => s.readOnly() ? "只读会话无法切换权限模式" : "当前机器未提供此运行时的权限切换选项";
   const size = () => props.compact ? "h-7 px-3" : "h-8 px-3.5";
 
   return (
     <If
       when={picker()}
       else={
-        // No advertised modes: the pill as it was, with the reported legacy mode.
-        <Button testID="mode" compact={props.compact} label={s.summary()?.location.mode ?? "需审批"} variant="tertiary" trailing="chevronDown"
-          leading={<Icon name="shield" size={15} color={(s.summary()?.location.mode ?? "需审批") === "需审批" ? ink.warningFg : undefined} />} />
+        <View testID="mode" accessible accessibilityLabel={`权限模式：${fixedLabel()}，${unavailable()}`} tooltip={unavailable()}
+          class={`shrink-0 flex-row items-center justify-center gap-1.5 ${size()}`}>
+          <Icon name="shield" size={15} color={fixedLabel() === "需审批" ? ink.warningFg : undefined} />
+          <Text testID="mode-fixed" class="text-sm font-medium text-subtitle">{fixedLabel()}</Text>
+        </View>
       }
     >
       {(view) => {

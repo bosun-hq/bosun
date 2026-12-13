@@ -16,8 +16,8 @@ test("the registry's ids, profiles and capabilities agree with the wire validato
   for (const profile of CHILD_PROFILES) expect(runtimeIds(entry => entry.capabilities.subtaskTarget) as string[]).toContain(PROFILE_RUNTIMES[profile]);
   // Billing preferences cover only runtimes whose mode the factory can attest.
   for (const runtime of RUNTIME_BILLING_RUNTIMES) expect(runtimeIds() as string[]).toContain(runtime);
-  // Only one runtime publishes permission caps today, and the contract allows no key beyond the three it names.
-  expect(runtimeIds(entry => entry.capabilities.permissionModes).every(id => ["claude", "codex", "dsh"].includes(id))).toBe(true);
+  // Both adapters can apply the chosen mode. Profile-only runtimes cannot.
+  expect(runtimeIds(entry => entry.capabilities.permissionModes).sort()).toEqual(["claude", "codex"]);
   // Descriptor structural invariants depended on by probe and gate paths.
   for (const entry of descriptors()) {
     if (entry.version === "first_line") expect(typeof entry.probe).toBe("function");
