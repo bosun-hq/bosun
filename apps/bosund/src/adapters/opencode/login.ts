@@ -56,6 +56,14 @@ export function parseOpencodeModels(stdout: string): RuntimeModel[] | undefined 
     round++;
   }
 
+  // OpenCode lists its models alphabetically. Keep a native -free option selectable
+  // when truncation would hide every one, without changing the default or other providers' slots.
+  const free = byProvider.get("opencode")?.find(id => id.endsWith("-free"));
+  if (free && !ordered.includes(free)) {
+    const slot = ordered.findLastIndex(id => id.startsWith("opencode/"));
+    if (slot > 0) ordered[slot] = free;
+  }
+
   return ordered.map((id, index) => {
     const slash = id.indexOf("/");
     const shortName = slash > 0 ? id.slice(slash + 1) : id;
