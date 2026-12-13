@@ -82,7 +82,17 @@ const expectNoRuntime = async (app: App) => {
   await expect(app.press("id:start-project-thread")).rejects.toThrow("disabled");
 };
 
-test("no usable runtime says so instead of offering one: no machine, a filtered machine, a chosen project", async () => {
+const expectOfflineCatalog = async (app: App) => {
+  expect(app.enabled("id:start-project-thread")).toBe(false);
+  await app.press("id:runtime-pill");
+  await app.waitFor("id:model-recheck-codex");
+  expect(app.shows("id:model-use-default")).toBe(false);
+  expect(app.shows("id:model-option:gpt-6.2-sol")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:model-picker", { state: "gone" });
+};
+
+test("no runtime opens settings, a failed probe offers retry without permission to start a thread", async () => {
   const app = await open("./testing/NewThreadNoRuntimeApp.tsx", { platform: "macos", width: 1440, height: 900, clock: {} });
   await app.waitFor("id:new-thread-view");
   await app.type("id:new-thread-input", "first task");
@@ -95,7 +105,8 @@ test("no usable runtime says so instead of offering one: no machine, a filtered 
     await app.press(`id:machine-filter:${machine}`);
     await app.keyboard.press("escape");
     expect(text(app)).toContain(`${name}\n/\n选择项目`);
-    await expectNoRuntime(app);
+    if (machine === "bad") await expectOfflineCatalog(app);
+    else await expectNoRuntime(app);
   }
   // A project there is chosen: the one with no runtime listed, and the one listing only a failing Codex.
   for (const project of ["out/prj_quiet", "bad/prj_broken"]) {
@@ -103,7 +114,8 @@ test("no usable runtime says so instead of offering one: no machine, a filtered 
     await app.waitFor("id:project-picker");
     await app.press("id:machine-filter:all");
     await app.press(`id:project:${project}`);
-    await expectNoRuntime(app);
+    if (project === "bad/prj_broken") await expectOfflineCatalog(app);
+    else await expectNoRuntime(app);
   }
 });
 
