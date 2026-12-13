@@ -13,7 +13,7 @@ import { canonicalBytes, sealBox } from "@bosun/crypto";
 import { isDeviceId, newThread, threadIdOf, type DeviceList, type openCommand } from "@bosun/identity";
 import { b64u, CAPTURE_REF, fromB64u, isPolicyRevision, isPrDiffTarget, isSpawnDigest, isTerminalPolicyMode, MAX_TERMINAL_POLICY_TTL_MS, MCP_CLIENT_OPS, ProtocolError, TASK_POLICY_CLIENT_OPS, TERMINAL_POLICY_SET, userMessageItemId, type CommandEnvelope, type LimitResume, type McpAuthResult, type PrDiffTarget, type TaskDecisionBinding, type TaskPolicyRule, type TerminalPolicyMode, type TimelineSelection } from "@bosun/protocol";
 import { parseArtifactDeleteCommand, parseArtifactReplyCommand, parseWorkspaceCommand, type WorkspaceAction, type WorkspaceCleanupAfter } from "@bosun/protocol";
-import { parseProjectWorkspacesCommand, type ProjectWorkspaces } from "@bosun/protocol";
+import { parseProjectWorkspacesCommand, WORKSPACE_CLIENT_OPS, type ProjectWorkspaces } from "@bosun/protocol";
 import type { McpRisk, McpToolSetting } from "../data/mcp-inventory";
 import { scratchListBody, scratchRemoveBody, scratchRemoveFailure, type ScratchDirectory, type ScratchRemoveOutcome } from "../data/scratch";
 import { projectRemoveBody, projectRemoveFailure, PROJECT_REMOVE, type RemoveProjectOutcome } from "../data/project-removal";
@@ -85,6 +85,14 @@ const PROJECT_REMOVE_WAIT_MS = 90_000;
 const THREAD_DELETE_WAIT_MS = 120_000;
 /** A task command is answered once the parent writer has made it durable: long enough for a busy machine, short enough that a lost reply ends as "unknown". */
 const TASK_COMMAND_WAIT_MS = 60_000;
+
+// These operations address a machine, project or other resource directly. Require a
+// thread for every other command, including any new operation until its scope is known.
+const COMMANDS_WITHOUT_THREAD: ReadonlySet<string> = new Set([
+  "read_ref", "project_add", "project_folders", "project_folder_add", PROJECT_REMOVE, "scratch_list", "native_rule_revoke", "machine_direct_set",
+  "runtime_refresh", "quota_refresh", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET,
+  ...MACHINE_SETTINGS_NETWORK_OPS, ...WORKSPACE_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...MCP_CLIENT_OPS,
+]);
 
 function commandId(): string {
   return `cmd_${b64u(crypto.getRandomValues(new Uint8Array(24)))}`;
@@ -186,12 +194,12 @@ export class CommandClient {
     return { ...result.machineStatus, lastSeenAt };
   }
 
-  /** Requests a rate-limited live quota probe on `target` (`bosund` enforces 429/Retry-After and cooldown). */
   async refreshRuntimes(target: string): Promise<void> {
     if (!isDeviceId(target)) throw new ProtocolError("invalid", "Invalid runtime refresh target");
     await this.sendTo(target, { op: "runtime_refresh" }, Math.min(30_000, this.resultTimeoutMs));
   }
 
+  /** Requests a rate-limited live quota probe on `target` (`bosund` enforces 429/Retry-After and cooldown). */
   async refreshQuota(target: string): Promise<void> {
     if (!isDeviceId(target)) throw new ProtocolError("invalid", "Invalid quota refresh target");
     await this.sendTo(target, { op: "quota_refresh" }, Math.min(20_000, this.resultTimeoutMs));
@@ -412,6 +420,20 @@ export class CommandClient {
     onProgress?: (loadedBytes: number, totalBytes?: number) => void,
   ) {
     return this.files.request(this.seal(target, request), request, signal, onProgress);
+  }
+
+  async listProjectFolders(target: string, navigation?: import("@bosun/protocol").FolderNavigation) {
+    const result = await this.sendTo(target, { op: "project_folders", ...navigation, expiresAt: Date.now() + 30_000 },
+      Math.min(30_000, this.resultTimeoutMs));
+    if (!result.projectFolders) throw new ProtocolError("invalid", "Missing project folders");
+    return result.projectFolders;
+  }
+
+  async addProjectFolder(target: string, folder: string): Promise<string> {
+    const result = await this.sendTo(target, { op: "project_folder_add", folder, expiresAt: Date.now() + 30_000 },
+      Math.min(30_000, this.resultTimeoutMs));
+    if (!result.project) throw new ProtocolError("invalid", "Missing registered project");
+    return result.project;
   }
 
   async addProjectCandidate(target: string, candidate: string): Promise<string> {
@@ -1164,12 +1186,7 @@ export class CommandClient {
   private seal(target: string, body: OutgoingBody, id = commandId()): CommandEnvelope {
     if (this.closed) throw new ProtocolError("closed", "Command client closed");
     this.requireThreadNotDeleted(body);
-    if (body.op !== "read_ref" && body.op !== "project_add" && body.op !== PROJECT_REMOVE && body.op !== "scratch_list" && body.op !== "native_rule_revoke" &&
-        body.op !== "machine_direct_set" && body.op !== TERMINAL_POLICY_SET && body.op !== RUNTIME_BILLING_SET &&
-        body.op !== RUNTIME_UPDATE_CHECKS_SET &&
-        !MACHINE_SETTINGS_NETWORK_OPS.has(body.op) && !PERMISSION_CLIENT_OPS.has(body.op) && !TASK_POLICY_CLIENT_OPS.has(body.op) && !MCP_CLIENT_OPS.has(body.op)) {
-      wireId(body.thread, "thread");
-    }
+    if (!COMMANDS_WITHOUT_THREAD.has(body.op)) wireId(body.thread, "thread");
     const envelope = this.identity.signCommand(target, id, body);
     // Authenticated envelope fields contain only ASCII, so the compact JSON length is its byte length.
     if (JSON.stringify(envelope).length > MAX_ENVELOPE_BYTES) throw new ProtocolError("too_large", "Command exceeds relay limit");

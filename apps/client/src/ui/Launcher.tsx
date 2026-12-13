@@ -3,7 +3,7 @@
 import { effect, keymap, Text, View } from "nsh";
 import { launcherEntries, launcherForKey, type LauncherEntry } from "../data/rightPanel";
 import type { Store } from "../store";
-import { Icon, ink } from "./kit";
+import { Button, Icon, ink } from "./kit";
 
 export function Launcher(props: { store: Store }) {
   const s = props.store;
@@ -48,7 +48,17 @@ export function Launcher(props: { store: Store }) {
   return (
     <View testID="launcher" class="flex-1 items-center justify-center px-6">
       <View class="w-full max-w-[288px] gap-0.5">
-        <Text class="pb-2.5 text-center text-sm font-semibold text-title">打开面板</Text>
+        <If when={entries().length > 0} else={
+          <View testID="launcher-empty" class="items-center gap-2">
+            <Text class="text-center text-sm font-semibold text-title">此线程暂无可用面板</Text>
+            <If when={s.summary()?.location.scratch}>
+              <Text class="text-center text-sm leading-[22px] text-description">临时目录未关联项目。要浏览项目文件，请切换到对应项目的线程。</Text>
+            </If>
+            <Button testID="launcher-empty-close" compact variant="tertiary" label="关闭右栏" onPress={s.split.hide} />
+          </View>
+        }>
+          <Text class="pb-2.5 text-center text-sm font-semibold text-title">打开面板</Text>
+        </If>
         <Each of={entries()} key={(entry) => entry.id}>
           {(entry) => (
             <View

@@ -19,7 +19,7 @@ export function AccountPage(props: { testID: string; header?: JSX.Element; child
     <View testID={props.testID} class="min-h-0 flex-1 bg-background"
       style={{ paddingTop: safeArea().top, paddingBottom: Math.max(safeArea().bottom, keyboardFrame().height), paddingLeft: safeArea().left, paddingRight: safeArea().right }}>
       {props.header}
-      <Scroll class="min-h-0 flex-1" contentClass="px-5 pb-6" contentStyle={props.center ? { flexGrow: 1 } : undefined}>
+      <Scroll keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="px-5 pb-6" contentStyle={props.center ? { flexGrow: 1 } : undefined}>
         {props.children}
       </Scroll>
       {props.footer}

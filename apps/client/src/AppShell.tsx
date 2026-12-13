@@ -27,6 +27,7 @@ import { createNewThreadState, NewThreadView } from "./ui/NewThread";
 import { measured } from "./ui/measure";
 import { NotificationBanners } from "./ui/Notifications";
 import { Sidebar, type LocalThreadNavigation } from "./ui/Sidebar";
+import { CommandPaletteDialog } from "./ui/Search";
 import { ThreadDeleteDialog, ThreadRenameDialog } from "./ui/ThreadMenu";
 import { SubtaskRetryDialog } from "./ui/SubtaskRetry";
 import { ProfileExplainerDialog } from "./ui/ProfileChip";
@@ -109,7 +110,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   const narrow = () => width() < DRAWER_BREAKPOINT;
   const open = () => store.view() === "thread" && store.split.layout().open;
   effect(() => {
-    const blocked = newProject() || settings() || store.threadDeleteRequest() || store.threadRenameRequest() ||
+    const blocked = newProject() || settings() || store.searchOpen() || store.threadDeleteRequest() || store.threadRenameRequest() ||
       store.lightbox() || store.preview() || store.chartFullscreen() || modalHeld();
     if (blocked) store.taskRetryRequest.set(null);
     if (blocked || !open() || store.taskRetryRequest()) right.taskRetryRequest.set(null);
@@ -121,6 +122,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   const expanded = () => docked() && store.split.expanded();
   const shellCovered = () =>
     newProject() ||
+    store.searchOpen() ||
     store.threadDeleteRequest() !== null ||
     retryStore().taskRetryRequest() !== null ||
     store.lightbox() !== null ||
@@ -344,6 +346,20 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
             addProject={picker?.canAddDiscovered ? addProject : undefined} appearance={props.appearance} />
         }</If>
       </View>
+      <If when={store.searchOpen() && !settings() && platform.desktop}>
+        <CommandPaletteDialog
+          store={store}
+          host={{
+            appearance: props.appearance,
+            onNewThread: picker ? () => {
+              store.view.set("new");
+              picker.show();
+            } : undefined,
+            onSettings: () => showSettings("chat"),
+            onMachines: () => showSettings("machines"),
+          }}
+        />
+      </If>
       <If when={newProject() && platform.desktop}>
         <NewProjectDialog picker={picker} machines={store.machines()} localFolder={store.localProjectRegistration} close={closeNewProject} onBusy={busy => { newProjectBusy = busy; }} />
       </If>

@@ -761,6 +761,27 @@ test("published rate limits omit cached Codex observations with incomplete accou
   service.close();
 });
 
+test("usage calendar reads only retained days outside the 90-day history", async () => {
+  const dir = join(root, "calendar");
+  mkdirSync(dir);
+  const day = (age: number) => new Date(NOW - age * 86_400_000).toISOString();
+  writeFileSync(join(dir, "usage.jsonl"), [0, 89, 90, 370, 371].map(age => JSON.stringify({
+    type: "assistant", sessionId: "calendar", timestamp: day(age),
+    message: { id: "m" + age, model: "claude-sonnet-4-6", usage: { input_tokens: 11, output_tokens: 2 } },
+  })).join("\n") + "\n");
+  const service = new InventoryService({ paths: null, env: env(), timeZone: "UTC", now: () => NOW,
+    sources: { claudeProjects: [dir] } });
+  try {
+    const report = (await service.refreshUsage())!;
+    const dates = (ages: number[]) => ages.map(age => day(age).slice(0, 10));
+    expect(report.calendar?.rows.map(row => row.day)).toEqual(dates([370, 90]));
+    expect(report.rows.map(row => row.day)).toEqual(dates([89, 0]));
+    expect(report.publicModels?.days.map(row => row.day)).toEqual(dates([89, 0]));
+  } finally {
+    service.close();
+  }
+});
+
 test("usage roots include custom Claude history and match the Codex launch account", () => {
   const inherited = { HOME: home, CLAUDE_CONFIG_DIR: join(root, "secondary"), CODEX_HOME: "relative-codex" };
   const launch = codexLaunch({ cwd: root, env: inherited });

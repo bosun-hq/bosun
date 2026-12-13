@@ -1,4 +1,5 @@
 // Registered projects across the account's machines (BOS-210).
+import type { FolderNavigation, ProjectFolders } from "@bosun/protocol";
 import type { RemoveProjectOutcome } from "./project-removal";
 import type { MachineId, Runtime } from "./types";
 
@@ -32,7 +33,13 @@ export type AddProjectResult = { ok: true; project: Project } | { ok: false; rea
 /** A directory a machine found (a Git checkout it has not registered). Adding it registers it there. */
 export type DiscoveredProject = { machineId: MachineId; name: string; path: string };
 
+export interface ProjectFolderPort {
+  list(machine: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
+  add(machine: MachineId, folder: string, name: string): Promise<Project>;
+}
+
 export interface ProjectSource {
+  folders?: ProjectFolderPort;
   projects(): Promise<Project[]>;
   /** Directories a machine found but has not registered. Sources without discovery omit it. */
   discovered?(): Promise<DiscoveredProject[]>;

@@ -3,10 +3,20 @@ import { join } from "node:path";
 import { LISTED } from "../../apps/bosund/src/adapters/agy/questions.fixture.ts";
 import { flowCases, permissionCases } from "./cases.ts";
 import { compare } from "./comparison.ts";
-import { runCase } from "./harness.ts";
+import { ConformanceRunError, runCase, sanitizeDiagnosticCode, type ConformanceFailureDiagnostic } from "./harness.ts";
 import { readVersion } from "./launch.ts";
 
 export const KIT = "agy-questions-v3";
+
+function failureDiagnostic(error: unknown): ConformanceFailureDiagnostic {
+  if (error instanceof ConformanceRunError) return error.diagnostic;
+  return {
+    stage: "setup",
+    durationMs: 0,
+    errorClass: sanitizeDiagnosticCode(error instanceof Error ? error.name : "Error") ?? "Error",
+    errorKind: "unexpected_error",
+  };
+}
 
 export async function execute(options: { dry: boolean; binary?: string; output: string; only?: string }) {
   const binary = options.dry ? undefined : options.binary ?? Bun.which("agy");
@@ -25,9 +35,9 @@ export async function execute(options: { dry: boolean; binary?: string; output: 
         const comparison = await compare(async advertised => {
           try {
             return await run(advertised);
-          } catch {
-            // Keep the round and its other runs when one launch or turn fails.
-            return { signature: [], shapes: [], problems: ["run_failed"] };
+          } catch (error) {
+            // Keep the round and its other runs when one launch or turn fails, with safe failure diagnostics.
+            return { signature: [], shapes: [], problems: ["run_failed"], failure: failureDiagnostic(error) };
           }
         });
         const runs = [...comparison.profiles.empty, ...comparison.profiles.form];
@@ -45,8 +55,9 @@ export async function execute(options: { dry: boolean; binary?: string; output: 
         result = { id: test.id, gate: test.gate, pass, evidence };
       }
     } catch (error) {
-      // Runtime exceptions can carry a provider response. Only report the error class.
-      result = { id: test.id, gate: test.gate, pass: false, error: error instanceof Error ? error.name : "Error" };
+      // Runtime exceptions can carry a provider response. Only report safe sanitized failure metadata.
+      const failure = failureDiagnostic(error);
+      result = { id: test.id, gate: test.gate, pass: false, error: failure.errorClass, failure };
     }
     results.push(result);
     await writeFile(join(options.output, test.id + ".json"), JSON.stringify({ version, kit: KIT, dry: options.dry, ...result }, null, 2) + "\n", { mode: 0o600 });

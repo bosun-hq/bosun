@@ -26,7 +26,7 @@ type RelayOpts = Partial<Parameters<typeof startRelay>[0]>;
 
 function sqliteRelay(extra: RelayOpts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bosun-relay-"));
-  const r = startRelay({ dbPath: join(dir, "relay.db"), devToken: "t0ken", ...extra });
+  const r = startRelay({ dbPath: join(dir, "relay.db"), hostname: "127.0.0.1", devToken: "t0ken", ...extra });
   cleanup.push(async () => { await r.stop(); rmSync(dir, { recursive: true, force: true }); });
   return r;
 }
@@ -41,7 +41,7 @@ async function relayFixture() {
   cleanup.push(database.close);
   return async (opts: RelayOpts = {}) => {
     const store = await testPostgresStore(database.url);
-    const r = serveRelay({ dbPath: ":memory:", devToken: "t0ken", ...opts }, store);
+    const r = serveRelay({ dbPath: ":memory:", hostname: "127.0.0.1", devToken: "t0ken", ...opts }, store);
     cleanup.push(r.stop);
     await r.ready;
     return { ...r, store };
@@ -795,11 +795,15 @@ test("an inbound application message shows liveness when a pong is lost", async 
 test.skipIf(Bun.env.BOSUN_RELAY_SOAK !== "1")("many clients resume without gaps after repeated packet loss", async () => {
   const rounds = 20;
   const peerCount = 24;
-  const r = await relay({ pageSize: 2 });
+  const all = records(1 + rounds * 4);
+  // All simulated devices share a development token. Budget the writer's hello
+  // and appends plus one hello and subscription per reader connection so this
+  // transport test measures packet loss independently of the host's speed.
+  const accountMessageBurst = 1 + all.length + (rounds + 1) * peerCount * 2;
+  const r = await relay({ pageSize: 2, accountMessageBurst });
   const proxy = lossProxy(r.port!);
   const w = new Client(r.port!);
   await w.connect("dev_mm");
-  const all = records(1 + rounds * 4);
   const peers = Array.from({ length: peerCount }, (_, i) => ({ device: `dev_peer_${i}`, after: 0 }));
   async function connectAll(head: number) {
     return Promise.all(peers.map(async (peer) => {
@@ -836,7 +840,10 @@ test.skipIf(Bun.env.BOSUN_RELAY_SOAK !== "1")("many clients resume without gaps 
       peers[i]!.after = start + 4;
     }));
   }
-  expect(await metrics(r.port!)).toContain("bosun_relay_handler_errors_total 0\n");
+  const snapshot = await metrics(r.port!);
+  expect(snapshot).toContain("bosun_relay_handler_errors_total 0\n");
+  expect(snapshot).toContain("bosun_relay_rate_limit_total 0\n");
+  expect(snapshot).toContain("bosun_relay_connection_limit_total 0\n");
 }, 30_000);
 
 // ---- store format: no migration; an old or invalid database is refused untouched ----

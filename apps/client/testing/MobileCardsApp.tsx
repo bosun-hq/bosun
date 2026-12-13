@@ -61,7 +61,7 @@ mount(() => {
   const rows = () => store.displayItems().filter((item) => KINDS.has(item.kind) && (!only || only.has(item.id)));
   return (
     <View class="min-h-0 flex-1 bg-background">
-      <Scroll testID="cards" class="min-h-0 flex-1" contentClass="gap-3 px-4 py-4">
+      <Scroll testID="cards" keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="gap-3 px-4 py-4">
         <Each of={rows()} key={(item) => item.id}>
           {(item) => mobileCard(store, item(), { openThread: (id) => opened.update((list) => [...list, id]) })}
         </Each>

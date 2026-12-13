@@ -66,6 +66,12 @@ test("verified command refusal preserves native allows and excludes other approv
   expect(offered({ ...params, networkApprovalContext: { host: "fixture.test", port: 443 } })?.choices)
     .toEqual(["approve_once", "cancel"]);
   expect(offered({ ...params, kind: "writeStdin" })).toBeUndefined();
+  const { kind: _, ...unspecified } = params;
+  expect(offered(unspecified)?.choices).toEqual(["approve_once", "cancel"]);
+  expect(offered({ ...params, availableDecisions: ["accept"] })?.choices).toEqual(["approve_once"]);
+  expect(offered({ ...params, availableDecisions: ["cancel"] })?.choices).toEqual(["cancel"]);
+  expect(offered({ ...params, availableDecisions: ["accept", "decline", "cancel"] })?.choices)
+    .toEqual(["approve_once", "decline", "cancel"]);
 });
 
 test("supports spawn_tasks, send_to_peer, and read_peer_inbox consent and strips nested fileKey/childKey.secret", () => {

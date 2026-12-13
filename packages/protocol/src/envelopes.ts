@@ -2,6 +2,7 @@ import { parsePrCheckoutReply, type PrCheckoutResult } from "./pr-checkout.ts";
 import type { GitHubPreview } from "./github-preview.ts";
 import { parseMcpAuthResult, type McpAuthResult } from "./mcp.ts";
 import { parseScratchDirectories, type ScratchDirectory } from "./scratch.ts";
+import { readProjectFolders, type ProjectFolders } from "./project-folders.ts";
 import { readProjectWorkspaces, type ProjectWorkspaces } from "./workspace.ts";
 import { readCodexResetCreditDetailsResult, type CodexResetCreditDetails } from "./runtime-quota.ts";
 // Envelope size budget (§2), ids derived from authenticated commands (§5.1) and command results (§5.5).
@@ -117,6 +118,7 @@ export interface CommandResultBody extends Partial<TaskPolicyResultFields> {
   githubPreview?: GitHubPreview;
   prCheckout?: PrCheckoutResult;
   retryAt?: number;
+  projectFolders?: ProjectFolders;
   projectWorkspaces?: ProjectWorkspaces;
 }
 
@@ -158,6 +160,14 @@ export function parseCommandResult(body: Record<string, unknown>): CommandResult
       return fail("result scratchDirectories");
     }
     out.scratchDirectories = parseScratchDirectories(body.scratchDirectories);
+  }
+  if (body.projectFolders !== undefined) {
+    const listing = readProjectFolders(body.projectFolders);
+    if (!listing || outcome !== "accepted" || out.disposition !== "applied" ||
+        Object.keys(body).some(key => !["op", "replyTo", "outcome", "disposition", "at", "projectFolders", "ckpt"].includes(key))) {
+      return fail("result projectFolders");
+    }
+    out.projectFolders = listing;
   }
   if (body.projectWorkspaces !== undefined) {
     const listing = readProjectWorkspaces(body.projectWorkspaces);

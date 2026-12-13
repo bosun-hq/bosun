@@ -1,5 +1,4 @@
-// 管理登录方式 in its phone presentation (bottom sheets, 44pt pills) over the scripted port, on a desktop target so the headless suite can
-// run it (the iPhone shell itself needs an iOS target: MobileSettings.test.tsx). `login=` as in SettingsTestApp. Synthetic data only.
+// Synthetic login methods, with the same page and sheets used by the iPhone settings screen.
 import { cleanup, host, mount, signal, Text, View } from "nsh";
 import { fakeLoginMethods, sampleMethods } from "../src/data/fakeLoginMethods";
 import { PageFrame } from "../src/ui/mobile/settings/parts";
@@ -9,7 +8,7 @@ mount(() => {
   const mode = (host.params.login as string | undefined) ?? "1";
   const fake = fakeLoginMethods({
     canAddPasskey: false,
-    methods: sampleMethods(),
+    methods: mode === "last" ? sampleMethods().filter(method => method.id === "pk-icloud") : sampleMethods(),
     ...(mode === "unsupported" && { support: "unsupported" as const }),
     ...(mode === "forbidden" && { support: "forbidden" as const }),
     ...(mode === "reauth" && { support: "supported" as const, reauth: { email: "user@example.test" } }),

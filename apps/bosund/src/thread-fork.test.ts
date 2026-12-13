@@ -8,7 +8,7 @@ import { timelineReferenceBody } from "./refs/index.ts";
 import type { TaskCaller } from "./subtasks/tools.ts";
 import { StaticProjectRegistry } from "./projects.ts";
 import { pausedChild } from "./testing/stop-proof.ts";
-import { TestClient } from "./testing/e2e.ts";
+import { TestClient, until } from "./testing/e2e.ts";
 import { forkFixture, holdSelfGrant, type ForkFixture } from "./testing/thread-fork.ts";
 import { setThreadForkEnabled } from "./thread-fork-switch.ts";
 import { openForkState, type ForkSeedContent } from "./thread-fork.ts";
@@ -23,6 +23,14 @@ beforeEach(async () => {
   source = await h.fx.createThread("claude");
   first = await h.turn(source, "first question");
   second = await h.turn(source, "second question");
+  // The client can see the last turn before the writer records its relay acknowledgement.
+  // sourceState includes that cursor, so take the baseline only after it catches up.
+  const { store } = h.daemon;
+  await until(() => {
+    const head = store.log.head(source);
+    const ack = store.uplink(source);
+    return head !== null && ack.epoch === head.epoch && ack.seq === head.seq;
+  }, 3000, "source thread upload acknowledged");
 });
 afterEach(() => h.cleanup());
 

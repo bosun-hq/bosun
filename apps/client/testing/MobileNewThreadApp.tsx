@@ -14,6 +14,7 @@ import { MobileShell } from "../src/ui/mobile/MobileShell";
 import { createMobileNav } from "../src/ui/mobile/nav";
 import { NewThreadScreen } from "../src/ui/mobile/NewThreadScreen";
 import { ProjectModelSource } from "./fixtures/projectModels";
+import { withFolders } from "./fixtures/project-folders";
 import { FakeProjectSource } from "./fixtures/projects";
 import { TouchProbe } from "./touchProbe";
 
@@ -42,6 +43,10 @@ mount(() => {
     const machines = models.machines.bind(models);
     models.machines = async () => (await machines()).map(m => ({ ...m, online: false }));
   }
+  if (host.params.folders) {
+    const machines = models.machines.bind(models);
+    models.machines = async () => (await machines()).map(m => ({ ...m, projectFolders: true as const }));
+  }
   if (host.params.workspace) {
     const machines = models.machines.bind(models);
     models.machines = async () => (await machines()).map(m => m.id === "mac-mini" ? { ...m, worktreeWorkspace: true as const, scratchThreads: true as const } : m);
@@ -56,6 +61,7 @@ mount(() => {
   });
   const projects: ProjectSource | undefined = host.params.bare ? undefined
     : host.params.projects === "none" ? { async projects() { return []; } } : new FakeProjectSource();
+  if (projects && host.params.folders) withFolders(projects);
   const record = <Text testID="created-input" class="absolute opacity-0">{created()}</Text>;
   if (host.params.bare) {
     // No project inventory: the page alone, as a window without a project source shows it.

@@ -2,7 +2,9 @@
 // per project with a two-letter tile (a repository on several machines is one row that expands to
 // them), ⌘1…⌘9, 发现的项目 with 添加, ↑↓ and ↵, and 添加项目 by path on a machine.
 import { segmentGlide, segmentLabel } from "./segments";
-import { keymap, Scroll, Text, token, View, windowSize } from "nsh";
+import { effect, keymap, signal, Scroll, Text, token, View, windowSize } from "nsh";
+import { PickerHint } from "./PickerHint";
+import { BrowseFolders, FolderBrowser, type FolderMachine } from "./ProjectFolders";
 import { asGroup } from "./a11y";
 import { Input } from "nsh/base";
 import { projectKey, type DiscoveredProject } from "../data/projects";
@@ -17,22 +19,6 @@ import { shortcutHint } from "./shortcuts";
 
 function Kbd(props: { text: string; strong?: boolean }) {
   return <Text class={`w-6 shrink-0 text-right font-mono text-xs ${props.strong ? "text-description" : "text-helper"}`}>{props.text}</Text>;
-}
-
-/** A key in the footer hint line: a small key cap and what it does. */
-function Hint(props: { keys: string; label: string }) {
-  return <View class="flex-row items-center gap-1.5">
-    <View class="rounded-md bg-fill-weak px-1.5 py-0.5">
-      {/* The mono font has no arrows, so a text "↑↓" falls back to a larger glyph than the letters beside it: draw them. */}
-      <If when={props.keys === "↑↓"} else={<Text class="font-mono text-[11px] text-description">{props.keys}</Text>}>
-        <View accessibilityLabel="上下箭头" class="h-4 flex-row items-center">
-          <Icon name="arrowUp" size={10} color={token("description")} />
-          <View style={{ rotate: "180deg" }}><Icon name="arrowUp" size={10} color={token("description")} /></View>
-        </View>
-      </If>
-    </View>
-    <Text class="text-xs text-description">{props.label}</Text>
-  </View>;
 }
 
 /** The classes of `TILE_TONES` (src/projects/tileTone.ts), in the same order; a test checks they agree. */
@@ -283,7 +269,7 @@ function AddForm(props: { picker: Picker; machines: { id: string; name: string; 
   );
 }
 
-function PickerBrowse(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[]; sheet?: boolean }) {
+function PickerBrowse(props: { picker: Picker; machines: FolderMachine[]; browse: () => void; sheet?: boolean }) {
   const composition = compositionTracker();
   const p = props.picker;
   const noneOption: PickerOption = { kind: "none", key: "none" };
@@ -350,10 +336,11 @@ function PickerBrowse(props: { picker: Picker; machines: { id: string; name: str
       <View ref={measured("desk:picker-footer")} class="flex-row flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2">
         <If when={!props.sheet}>
           <View class="flex-row flex-wrap items-center gap-3">
-            <Hint keys="↑↓" label="移动" /><Hint keys="Enter" label="选择" /><If when={props.machines.length > 1}><Hint keys="Tab" label="切换机器" /></If><Hint keys="Esc" label="关闭" />
+            <PickerHint keys="↑↓" label="移动" /><PickerHint keys="Enter" label="选择" /><If when={props.machines.length > 1}><PickerHint keys="Tab" label="切换机器" /></If><PickerHint keys="Esc" label="关闭" />
           </View>
         </If>
         <View class="flex-1" />
+        <BrowseFolders picker={p} machines={props.machines} selected={p.machineFilter()} open={props.browse} sheet={props.sheet} disabled={p.addBusy()} />
         <If when={p.canAddProject}>
           <Button testID="add-project-open" label="添加项目" variant="tertiary" compact
             leading={<Icon name="plus" size={14} color={token("title")} />} onPress={p.startAdding} />
@@ -363,13 +350,15 @@ function PickerBrowse(props: { picker: Picker; machines: { id: string; name: str
   );
 }
 
-export function ProjectPicker(props: { picker: Picker; machines: { id: string; name: string; online: boolean }[]; sheet?: boolean }) {
+export function ProjectPicker(props: { picker: Picker; machines: FolderMachine[]; sheet?: boolean }) {
   const p = props.picker;
+  const browsing = signal(false);
   // While an input method is composing in the search or path field, its keys (↑↓, Return, Tab, Esc) are the input method's.
   const free = (run: () => void) => () => { if (!imeComposing()) run(); };
   if (props.sheet) keymap.bind({ escape: free(() => p.adding() ? p.cancelAdding() : p.hide()) }, { when: "always" });
-  if (!props.sheet) keymap.bind(
-    {
+  if (!props.sheet) effect(() => {
+    if (browsing()) return keymap.bind({ escape: free(p.hide) }, { when: "always" });
+    return keymap.bind({
       up: free(() => p.move(-1)),
       down: free(() => p.move(1)),
       enter: free(() => (p.adding() ? void p.submitAdd() : p.activate(p.current()))),
@@ -381,15 +370,19 @@ export function ProjectPicker(props: { picker: Picker; machines: { id: string; n
       }),
       [chordOf("scratch")]: p.chooseScratch,
       ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`mod+${i + 1}`, () => p.shortcut(i + 1)])),
-    },
-    { when: "always" },
-  );
+    }, { when: "always" });
+  });
   return (
     <View ref={measured("desk:picker-root")} {...asGroup} testID="project-picker" accessibilityLabel="选择项目"
       class={`overflow-hidden ${props.sheet ? "bg-surface" : "rounded-2xl border border-hairline bg-popover shadow-lg"}`}>
       {/* Adding replaces the list, so the palette stays within the window. */}
-      <If when={!p.adding()} else={<AddForm picker={p} machines={props.machines} />}>
-        <PickerBrowse picker={p} machines={props.machines} sheet={props.sheet} />
+      <If when={browsing()} else={
+        <If when={!p.adding()} else={<AddForm picker={p} machines={props.machines} />}>
+          <PickerBrowse picker={p} machines={props.machines} sheet={props.sheet} browse={() => browsing.set(true)} />
+        </If>
+      }>
+        <FolderBrowser picker={p} machines={props.machines} selected={p.machineFilter()} sheet={props.sheet}
+          back={() => browsing.set(false)} onAdded={project => p.choose({ kind: "project", project })} />
       </If>
     </View>
   );

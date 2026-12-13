@@ -20,6 +20,17 @@ export function WindowNav(props: { store: Store; brand?: boolean; onBack?: () =>
     <IconButton testID={props.onBack ? "settings-back" : "nav-back"} icon="chevronLeft" label={props.onBack ? "返回聊天" : "后退"}
       toggle disabled={!props.onBack && !s.canGoBack()} onPress={props.onBack ?? s.back} />
     <IconButton testID="nav-forward" icon="chevronRight" label="前进" toggle disabled={!!props.onBack || !s.canGoForward()} onPress={s.forward} />
+    <If when={!props.brand && !props.onBack}>
+      <IconButton
+        testID="search-toggle"
+        icon="search"
+        label={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+        onPress={() => {
+          s.findOpen.set(false);
+          s.searchOpen.set(true);
+        }}
+      />
+    </If>
   </View>;
 }
 

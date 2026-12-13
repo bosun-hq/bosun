@@ -272,6 +272,33 @@ test("R2-H2: blank SafeMarkdown in PlanReviewCard (desktop & mobile) never unloc
   expect(recoveredMobile.enabled("id:plan-start:p0-plan")).toBe(true);
 });
 
+for (const phone of [false, true]) {
+  for (const root of ["", "/work/src"]) {
+    test(`${phone ? "phone" : "desktop"} session patch explains ${root ? "directory access" : "repeat edits"} before confirmation`, async () => {
+      const app = await start({ scene: "session-patch", ...(root && { root }) }, { phone });
+      const title = root ? "会话内允许写入此目录" : "会话内允许多次修改这些文件";
+      const note = root ? "可能涉及目录中的其他文件" : "恢复会话后可能再次询问";
+      await app.waitFor("id:allow-menu:p0-patch");
+      if (phone) expect(app.shows(`id:allow-session:p0-patch >> text:${title}`)).toBe(true);
+      await app.waitUntil(() => app.enabled("id:allow-menu:p0-patch"));
+      await app.press("id:allow-menu:p0-patch");
+      const option = "id:scope:p0-patch:session";
+      await app.waitFor(option);
+      expect(app.shows(`${option} >> text:${title}`)).toBe(true);
+      expect(app.shows(`${option} >> text:${note}`)).toBe(true);
+      expect(app.texts().join("")).not.toContain("精确操作");
+      await app.press(option);
+      await app.waitFor("id:remember-preview:p0-patch");
+      expect(app.texts().join("")).toContain(root ? "写入目录 /work/src" : "多次对 src/page.ts 应用不同的补丁");
+      expect(app.texts().join("")).toContain("恢复会话后可能再次询问");
+      await app.waitUntil(() => app.enabled("id:remember-confirm:p0-patch"));
+      await app.press("id:remember-confirm:p0-patch");
+      await app.waitFor("id:approve:p0-patch", { state: "gone" });
+      expect(app.texts().join("")).toContain(root ? "本会话 · 目录写入" : "本会话 · 可多次修改");
+    });
+  }
+}
+
 test("R2-H9: MobileCompactApproval shows remembered-scope confirmation UI with verified preview before sending", async () => {
   const app = await start({ scene: "mobile-compact-remember" }, { phone: true });
   await app.waitFor("id:allow-menu:m-sa-rem1");

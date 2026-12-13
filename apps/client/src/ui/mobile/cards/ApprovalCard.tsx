@@ -19,7 +19,7 @@ import {
 } from "../../cards/approvalChoices";
 import {
   allowItemText, approvalDecidedLine, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, canRevokeApproval,
-  approvalReceipt, profileApprovalView, revokeApproval, scopeText, wholeSummary,
+  approvalReceipt, profileApprovalView, revokeApproval, wholeSummary,
 } from "../../cards/approvalView";
 import { FullAccessConfirmDialog } from "../../cards/FullAccessConfirmDialog";
 import { approvalGuardKey, reviewedFrame } from "../../cards/reviewedFrame";
@@ -312,7 +312,7 @@ function MobileAllowMorePanel(props: {
           <View ref={touch(`scope:${id()}:${x().scope}`)} role="button" testID={`scope:${id()}:${x().scope}`} disabled={locked()}
             onPress={() => { onCloseMore(); x().open(); }} class={rowClass}>
             <Text class="text-[15px] font-medium text-title">{allowItemText[x().scope].title(item())}</Text>
-            <If when={allowItemText[x().scope].note}>{(note) => <Caption>{note()}</Caption>}</If>
+            <Caption>{allowItemText[x().scope].note(item())}</Caption>
           </View>
         )}
       </Each>
@@ -490,7 +490,7 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
           <If when={scopes().length > 0 && !remember.asking()}>
             <View class="-mb-1">
               <Each of={scopes()} key={(x) => x.scope}>
-                {(x) => <LinkRow testID={`allow-${x().scope}:${id()}`} label={scopeText[x().scope].title(item())} onPress={x().open} />}
+                {(x) => <LinkRow testID={`allow-${x().scope}:${id()}`} label={allowItemText[x().scope].title(item())} onPress={x().open} />}
               </Each>
             </View>
           </If>

@@ -6,6 +6,8 @@ export const USAGE_RUNTIMES = ["claude", "codex"] as const;
 export type UsageRuntime = typeof USAGE_RUNTIMES[number];
 export const USAGE_DAYS = 14;
 export const USAGE_EXTENDED_DAYS = 90;
+export const USAGE_CALENDAR_WEEKS = 53;
+export const USAGE_CALENDAR_DAYS = USAGE_CALENDAR_WEEKS * 7;
 export const USAGE_HOURS = 24;
 export const USAGE_HOUR_MS = 3_600_000;
 export const USAGE_ACCOUNTS_PER_RUNTIME = 16;
@@ -74,6 +76,8 @@ export interface UsageSummary {
     days: UsageSummaryDay[];
   };
   extended?: UsageSummaryExtension;
+  /** Earlier complete days only, ending just before extended.from. */
+  calendar?: { from: string; days: UsageSummaryDay[] };
   modelBreakdown?: UsageModelBreakdown;
 }
 
@@ -278,11 +282,17 @@ export function readUsageSummary(value: unknown, publishedAt: number): UsageSumm
   if (!rows) return null;
   const legacy = { at, from, through, foldedAccounts, days: rows };
   const extended = readExtension(body.extended, legacy, ids);
+  const calendar = extended && object(body.calendar);
+  const earliest = shiftUsageDay(through, 1 - USAGE_CALENDAR_DAYS);
+  const prior = extended && calendar?.from === earliest && readBuckets(calendar.days, "day",
+    USAGE_CALENDAR_DAYS - USAGE_EXTENDED_DAYS,
+    (day): day is string => validDay(day) && day >= earliest && day < extended.from, ids);
   const models = object(body.modelBreakdown);
   const daysByModel = models && readModelBuckets<"day", string>(models.days, "day", USAGE_MODEL_DAY_ROWS, extended?.days ?? rows);
   const hoursByModel = models && readModelBuckets<"hour", number>(models.hours, "hour", USAGE_MODEL_HOUR_ROWS, extended?.hours ?? []);
   return {
     v: 1, accounts, history: legacy, ...(extended && { extended }),
+    ...(prior && { calendar: { from: earliest, days: prior } }),
     ...(daysByModel && hoursByModel && { modelBreakdown: { days: daysByModel, hours: hoursByModel } }),
   };
 }

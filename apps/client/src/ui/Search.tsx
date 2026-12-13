@@ -1,5 +1,6 @@
-import { batch, computed, effect, type JSX, type ScrollRef, type ViewRef, keymap, platform, Scroll, signal, Text, untracked, View } from "nsh";
-import { Input } from "nsh/base";
+import { batch, computed, effect, type JSX, type ScrollRef, type ViewRef, keymap, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Dialog, Input } from "nsh/base";
+import { asGroup } from "./a11y";
 import type { SearchHit } from "../data/types";
 import type { Store } from "../store";
 import { threadDisplayTitle } from "../data/threadTitle";
@@ -9,7 +10,7 @@ import type { Appearance } from "../appearance";
 import {
   messageKey, moveSelection, paletteSections, type PaletteCommandId, type PaletteRow, type PaletteState, selectableKeys, settleSelection,
 } from "../data/command-palette";
-import { Icon, IconButton, ink } from "./kit";
+import { Button, Icon, IconButton, ink, RuntimeTile } from "./kit";
 import { compositionTracker } from "./ime";
 import { goToNextWaiting } from "./waitingWalk";
 
@@ -76,8 +77,8 @@ export function SearchResults(props: {
             onPress={() => props.onPick(hit())}
             onMouseEnter={() => props.onHover?.(messageKey(hit().threadId, hit().itemId))}
             accessibilityState={props.selected ? { selected: props.selected() === messageKey(hit().threadId, hit().itemId) } : undefined}
-            class="min-w-0 gap-0.5 rounded-lg px-2 py-1.5 hover:bg-fill-weak active:bg-fill"
-            classList={{ "bg-fill-weak": !!props.selected && props.selected() === messageKey(hit().threadId, hit().itemId) }}
+            class={props.global ? "min-w-0 gap-0.5 rounded-xl px-2.5 py-2 hover:bg-fill-weak active:bg-fill" : "min-w-0 gap-0.5 rounded-lg px-2 py-1.5 hover:bg-fill-weak active:bg-fill"}
+            classList={{ [props.global ? "bg-fill" : "bg-fill-weak"]: !!props.selected && props.selected() === messageKey(hit().threadId, hit().itemId) }}
           >
             <If when={props.global}>
               <Text class="truncate text-xs text-description">
@@ -149,6 +150,7 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
       threads: s.threads().filter((thread) => !thread.relationshipHeader?.codexChild).map((thread) => ({
         id: thread.id,
         title: thread.title,
+        runtime: thread.location.runtime,
         ticket: threadTicket(thread),
         branch: thread.workspace?.branch ?? thread.location.branch,
         project: thread.location.project || "无项目",
@@ -268,13 +270,14 @@ export function useCommandPalette(store: Store, host: PaletteHost, close: () => 
 export type CommandPalette = ReturnType<typeof useCommandPalette>;
 
 function PaletteHeader(props: { title: string; first: boolean }) {
-  return <Text class="px-2 pb-1 text-[11px] font-semibold leading-4 tracking-[0.04em] text-description"
-    classList={{ "pt-1": props.first, "pt-3.5": !props.first }}>{props.title}</Text>;
+  return <Text class="px-2.5 pb-1 text-[11px] font-semibold leading-4 tracking-[0.04em] text-description"
+    classList={{ "pt-1": props.first, "pt-3": !props.first }}>{props.title}</Text>;
 }
 
 function PaletteRowView(props: { palette: CommandPalette; row: PaletteRow }) {
   const p = props.palette;
   const selected = () => p.selected() === props.row.key;
+  const runtime = () => props.row.kind === "thread" ? props.row.thread.runtime : undefined;
   const ticket = () => props.row.kind === "thread" ? props.row.thread.ticket ?? null : null;
   const label = () => props.row.kind === "thread" ? taskDisplayTitle(props.row.thread.title, ticket()) : props.row.command.label;
   const detail = () => props.row.kind === "thread"
@@ -290,23 +293,38 @@ function PaletteRowView(props: { palette: CommandPalette; row: PaletteRow }) {
       accessibilityState={{ selected: selected() }}
       onMouseEnter={() => p.selected.set(props.row.key)}
       onPress={() => p.runRow(props.row)}
-      class="min-h-8 min-w-0 flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-fill-weak active:bg-fill"
-      classList={{ "bg-fill-weak": selected() }}
+      class="min-h-9 min-w-0 flex-row items-center gap-2.5 rounded-xl px-2.5 py-2 hover:bg-fill-weak active:bg-fill"
+      classList={{ "bg-fill": selected() }}
     >
-      <View class="min-w-0 flex-1 gap-0.5">
-        <View class="min-w-0 flex-row items-center gap-1.5">
-          <If when={ticket()}>
-            {(key) => (
-              <View class="max-w-[92px] shrink-0 rounded bg-fill px-1 py-px">
-                <Text class="truncate font-mono text-[11px] font-medium text-subtitle">{key()}</Text>
-              </View>
-            )}
-          </If>
-          <Text class="min-w-0 flex-1 truncate text-[13px] text-body">{label()}</Text>
-        </View>
-        <If when={detail()}>{(line) => <Text class="truncate text-xs text-description">{line()}</Text>}</If>
+      <If when={runtime()}>
+        {(rt) => (
+          <View class="shrink-0">
+            <RuntimeTile runtime={rt()} size={18} />
+          </View>
+        )}
+      </If>
+      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+        <If when={ticket()}>
+          {(key) => (
+            <View class="max-w-[96px] shrink-0 rounded bg-fill-weak px-1.5 py-px">
+              <Text class="truncate font-mono text-[11px] font-medium text-subtitle">{key()}</Text>
+            </View>
+          )}
+        </If>
+        <Text class="min-w-0 flex-1 truncate text-[13px]" classList={{ "font-medium text-title": selected(), "text-body": !selected() }}>
+          {label()}
+        </Text>
       </View>
-      <If when={shortcut()}>{(keys) => <Text class="shrink-0 font-mono text-xs text-description">{keys()}</Text>}</If>
+      <If when={detail()}>
+        {(line) => <Text class="max-w-[42%] shrink truncate text-xs text-description">{line()}</Text>}
+      </If>
+      <If when={shortcut()}>
+        {(keys) => (
+          <View class="shrink-0 rounded border border-hairline bg-fill-weak px-1.5 py-0.5">
+            <Text class="font-mono text-[11px] text-description">{keys()}</Text>
+          </View>
+        )}
+      </If>
     </View>
   );
 }
@@ -326,12 +344,107 @@ export function PaletteResults(props: { store: Store; palette: CommandPalette; a
         )}
       </Each>
       <If when={s.search().trim()}>
-        <View class="flex-row items-center justify-between">
+        <View class="flex-row items-center justify-between pr-1">
           <PaletteHeader title="匹配消息" first={p.sections().length === 0} />
           {props.archivedToggle}
         </View>
         <SearchResults store={s} search={p.matches} global rowRef={p.rowRef} selected={p.selected} onHover={(key) => p.selected.set(key)} onPick={p.pickHit} />
       </If>
     </View>
+  );
+}
+
+/** Centered ⌘K command palette dialog: searches threads, runs window commands, and finds messages without disturbing the sidebar.
+ * Escape is owned by Desktop.tsx's shortcut registry layer so IME composition and layered Esc dismissal stay ordered. */
+export function CommandPaletteDialog(props: { store: Store; host: PaletteHost }) {
+  const s = props.store;
+  const close = () => {
+    s.search.set("");
+    s.searchOpen.set(false);
+  };
+  const palette = useCommandPalette(s, props.host, close);
+  const composition = compositionTracker();
+  const width = () => Math.min(580, windowSize().width - 32);
+  const marginLeft = () => Math.max(16, (windowSize().width - width()) / 2);
+  const marginTop = () => Math.max(24, Math.min(96, (windowSize().height - 520) / 2));
+  const maxListHeight = () => Math.max(180, Math.min(400, windowSize().height - marginTop() - 120));
+  return (
+    <Dialog
+      open
+      testID="command-palette-dialog"
+      accessibilityLabel="搜索线程、消息和命令"
+      closeOnEscape={false}
+      backdropClass="bg-overlay"
+      onOpenChange={({ open }) => { if (!open) close(); }}
+      style={{ width: width(), marginLeft: marginLeft(), marginTop: marginTop() }}
+    >
+      <View class="overflow-hidden rounded-2xl border border-hairline bg-popover shadow-lg">
+        <View class="h-12 flex-row items-center gap-3 border-b border-hairline px-4">
+          <View class="shrink-0"><Icon name="search" size={16} color={ink.helper} /></View>
+          <Input
+            testID="search"
+            accessibilityLabel="搜索线程、消息和命令"
+            placeholder="搜索线程、消息和命令…"
+            autoFocus
+            autoCorrect={false}
+            value={s.search()}
+            onChange={({ value }) => s.search.set(value)}
+            onCompositionChange={({ composing }) => { palette.composing.set(composing); composition(composing); }}
+            onBlur={() => { palette.composing.set(false); composition(false); }}
+            onSubmit={palette.submit}
+            class="min-w-0 flex-1 text-[15px] text-body placeholder:text-helper"
+          />
+          <If when={s.search()}>
+            <View
+              role="button"
+              testID="search-clear"
+              accessibilityLabel="清空搜索"
+              onPress={() => s.search.set("")}
+              class="h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-fill-weak active:bg-fill"
+            >
+              <Icon name="x" size={12} color={ink.description} />
+            </View>
+          </If>
+          <View
+            role="button"
+            testID="search-close"
+            accessibilityLabel="关闭搜索"
+            onPress={close}
+            class="h-6 shrink-0 items-center justify-center rounded-md border border-hairline bg-fill-weak px-1.5 hover:bg-fill active:bg-fill-medium"
+          >
+            <Text class="font-mono text-[11px] text-description">Esc</Text>
+          </View>
+        </View>
+        <Scroll
+          {...asGroup}
+          ref={palette.viewportRef}
+          accessibilityLabel="搜索结果"
+          style={{ maxHeight: maxListHeight() }}
+          contentClass="gap-px p-2"
+        >
+          <PaletteResults
+            store={s}
+            palette={palette}
+            archivedToggle={
+              <Button
+                testID="search-archived"
+                compact
+                variant="tertiary"
+                label={s.includeArchived() ? "已包含归档" : "包含归档"}
+                onPress={() => s.includeArchived.update((include) => !include)}
+              />
+            }
+          />
+        </Scroll>
+        <View class="flex-row items-center justify-between border-t border-hairline bg-fill-weak px-4 py-2">
+          <View class="flex-row items-center gap-3">
+            <Text class="text-[11px] text-description">↑↓ 选择</Text>
+            <Text class="text-[11px] text-description">↵ 打开 / 执行</Text>
+            <Text class="text-[11px] text-description">Esc 关闭</Text>
+          </View>
+          <Text class="text-[11px] text-helper">输入关键词可同时搜索历史消息</Text>
+        </View>
+      </View>
+    </Dialog>
   );
 }

@@ -135,3 +135,27 @@ test("status tips share hover warmth across the whole strip and yield to the tas
   expect(app.shows("id:status-task:a1 >> text:等你允许")).toBe(true);
   app.dispose();
 });
+
+test("pointer hits inside the status strip open the parent popup, even over a warm tooltip", async () => {
+  const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 1100, height: 680,
+    colorScheme: "dark", clock: {}, host: { params: { scene: "status", mode: "bar", conn: "connected" } } });
+  try {
+    await app.waitFor("id:status-quota-more");
+    await app.hover("id:quota:Antigravity");
+    await app.waitFor("id:status-tip:Antigravity");
+    // A stationary pointer gesture exercises native hit testing. press() can skip an
+    // inner node that consumes press-down without handling the completed click.
+    for (const target of ["quota:Antigravity", "quota-logo:Antigravity", "quota-meter:Antigravity", "quota:OpenCode", "status-quota-more",
+      "status-machines", "status-relay"]) {
+      const panel = target === "status-machines" || target === "status-relay" ? "connection-details" : "quota-details";
+      await app.drag("id:" + target, { x: 0, y: 0 });
+      await app.waitFor("id:" + panel);
+      expect(app.shows("id:status-tip:Antigravity")).toBe(false);
+      if (panel === "quota-details") expect(app.shows("id:quota-block:OpenCode")).toBe(true);
+      await app.keyboard.press("escape");
+      await app.waitFor("id:" + panel, { state: "gone" });
+    }
+  } finally {
+    app.dispose();
+  }
+});

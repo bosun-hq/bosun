@@ -88,6 +88,8 @@ export type Machine = {
   scratchDirectoryManagement?: true;
   /** §11.5 `projectRemoval: true` in the signed inventory: the machine serves `project_remove` (§5.2.3). Literal `true` only. */
   projectRemoval?: true;
+  /** Signed support for browsing and registering folders on this machine. */
+  projectFolders?: true;
   /** The verified writer accepts the checkout refusal detail opt-in (§5.6.3). */
   prCheckoutRefusalDetails?: true;
   /** §11.5 `threadDeletion: true` in the signed inventory: the machine serves `thread_delete` for the threads it writes (§5.2.4). Literal `true` only. */
@@ -504,8 +506,10 @@ export type ApprovalItem = {
   /** tool: the runtime's tool-use id of the call the approval is for. A subagent's card carries the same id, so the
    * approval of the call that spawned it is known (it belongs to the parent run, not to the subagent's transcript). */
   toolUse?: string;
-  /** Paths covered by a native Codex patch session approval, including rename destinations. */
+  /** Files in a native Codex session patch request, including rename destinations. */
   codexSessionFiles?: string[];
+  /** Optional root under which the native request asks for write access. */
+  codexSessionRoot?: string;
   /** tool: the complete input the approval is bound to (the confirmation of a remembered scope shows all of it). */
   toolInput?: unknown;
   /** tool `SandboxNetworkAccess`: the host (and port) the sandbox asks to reach, as plain text for the card's main line, and

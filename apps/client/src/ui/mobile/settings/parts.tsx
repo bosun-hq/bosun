@@ -1,7 +1,7 @@
 // Pieces the iPhone settings pages share: the pushed page's frame, a captioned group, the row kinds of the boards
 // (value row, switch row, picker row) and the bottom sheets (a list of actions, a confirmation). Colors, sizes and
 // spacing are the boards' and come from the shell's kit; nothing here is a raw color.
-import { keyboardFrame, safeArea, Scroll, Text, token, View, type JSX } from "nsh";
+import { keyboardFrame, platform, safeArea, Scroll, Text, token, View, type JSX } from "nsh";
 import { Sheet } from "nsh/base";
 import { Icon } from "../../kit";
 import { SettingsIcon } from "../../settings/icons";
@@ -158,7 +158,8 @@ export function SheetFrame(props: {
   const close = () => { if (guarded) guard.request("button"); else props.onClose(); };
   // Read once: a child that is an element is made on each read of `props.children`.
   const body = () => { const children = props.children; return typeof children === "function" ? children(close) : children; };
-  const bottom = () => Math.max(safeArea().bottom, 20) + keyboardFrame().height;
+  // UIKit already raises the login-method sheet. A second keyboard inset can push the fields offscreen.
+  const bottom = () => Math.max(safeArea().bottom, 20) + (platform.os === "ios" && props.stepLayout ? 0 : keyboardFrame().height);
   return (
     <Sheet open={props.open} accessibilityLabel={props.title} {...(guarded ? guardedSheet : { closeOnSwipe: true })}
       popupClass="max-h-[85%] rounded-t-[20px] bg-background"

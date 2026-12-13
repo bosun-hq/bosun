@@ -67,6 +67,7 @@ import cpu from "../../assets/icons/cpu.svg";
 import bulb from "../../assets/icons/bulb.svg";
 
 import sliders from "../../assets/icons/sliders.svg";
+import filter from "../../assets/icons/filter.svg";
 
 import arrowRight from "../../assets/icons/arrow-right.svg";
 
@@ -76,6 +77,7 @@ const icons = {
   wifiOff,
   arrowRight,
   sliders,
+  filter,
   bulb,
   cpu,
   file,

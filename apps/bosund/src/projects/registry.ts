@@ -469,6 +469,14 @@ export class FileProjectRegistry implements ProjectRegistry {
     return result.ok ? { id: result.project.id, duplicate: !result.created } : null;
   }
 
+  /** A daemon-issued folder handle has a different authority from a local socket proof.
+   * Keep the same pin, retirement checks and exclusion from automatic history import. */
+  async addBrowsedDirectory(path: string, directory: DirectoryIdentity, authorize: () => void) {
+    const result = await this.register(path, { source: "picked" }, { kind: "picked", directory, authorize });
+    if (!result.ok) throw new CommandError(result.reason === "busy" ? "busy" : "not_readable");
+    return { id: result.project.id, duplicate: !result.created };
+  }
+
   /** Called only with a verified local selection. Recheck its authority before committing. */
   async addPickedDirectory(path: string, directory: DirectoryIdentity, authorize: (writing: boolean) => void,
     release?: () => void): Promise<PickedProjectResult> {

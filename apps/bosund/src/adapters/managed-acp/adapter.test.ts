@@ -70,3 +70,62 @@ process.stdin.on("data", chunk => {
     rmSync(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("unexpected child exit reports exit status and unsubscribes quarantine listener", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bosun-managed-acp-exit-"));
+  const binary = join(dir, "exit-acp");
+  writeFileSync(binary, `#!${process.execPath}
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", chunk => {
+  buffer += chunk;
+  for (;;) {
+    const nl = buffer.indexOf("\\n");
+    if (nl < 0) break;
+    const line = buffer.slice(0, nl).trim();
+    buffer = buffer.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { protocolVersion: 1, agentInfo: { name: "mock", version: "1.5.25" }, agentCapabilities: { sessionCapabilities: { resume: {} } } },
+      }) + "\\n");
+    } else if (msg.method === "session/new") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: msg.id,
+        result: { sessionId: "sess_exit", modes: { currentModeId: "default" }, configOptions: [] },
+      }) + "\\n");
+      setTimeout(() => process.exit(17), 30);
+    }
+  }
+});
+`);
+  chmodSync(binary, 0o700);
+  const state = new ManagedAcpState(AGY_DIALECT, { cacheDirectory: null });
+  const notices: string[] = [];
+  let exitInfo: { exitCode: number | null; signalCode: string | null } | undefined;
+  try {
+    const adapter = await openManagedAcpAdapter(AGY_DIALECT, {
+      thread: "thr_exit",
+      cwd: dir,
+      runtimeGen: "gen_exit",
+      binary,
+      env: { PATH: "/usr/bin:/bin", HOME: dir },
+      state,
+      timing: { openMs: 10_000 },
+      onProcessExit: info => { exitInfo = info; },
+      sink: { record(r) { if (r.kind === "notice") notices.push(String(r.data.code)); }, frame() {} },
+    });
+    const deadline = Date.now() + 3_000;
+    while (!exitInfo && Date.now() < deadline) await Bun.sleep(10);
+    expect(adapter.isClosed).toBe(true);
+    expect(exitInfo).toEqual({ exitCode: 17, signalCode: null });
+    // After an unexpected exit, the adapter must already be unsubscribed from quarantine broadcasts.
+    state.quarantine.quarantine("1.5.25", { name: "run_command", kind: "execute" });
+    expect(notices).toEqual([]);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15_000);

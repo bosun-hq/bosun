@@ -43,17 +43,17 @@ afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f(); 
 
 function sqliteRelay(dbPath?: string, extra: Partial<Parameters<typeof startRelay>[0]> = {}) {
   const dir = dbPath ? undefined : mkdtempSync(join(tmpdir(), "bosun-relay-id-"));
-  const r = startRelay({ dbPath: dbPath ?? join(dir!, "relay.db"), devToken: "t0ken", ...extra });
+  const r = startRelay({ dbPath: dbPath ?? join(dir!, "relay.db"), hostname: "127.0.0.1", devToken: "t0ken", ...extra });
   cleanup.push(async () => { await r.stop(); if (dir) rmSync(dir, { recursive: true, force: true }); });
   return r;
 }
 
 async function relay(extra: Partial<Parameters<typeof startRelay>[0]> = {}, sharedToken = true) {
-  const opts = { dbPath: ":memory:", ...(sharedToken && { devToken: "t0ken" }), ...extra };
+  const opts = { dbPath: ":memory:", hostname: "127.0.0.1", ...(sharedToken && { devToken: "t0ken" }), ...extra };
   if (!testPostgresUrl) {
     const r = startRelay(opts);
     cleanup.push(r.stop);
-    if (extra.pushGateway) await r.ready;
+    await r.ready;
     return r;
   }
   const database = await testPostgresDatabase(testPostgresUrl);

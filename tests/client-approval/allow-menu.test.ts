@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import type { ApprovalItem } from "../../apps/client/src/data/types";
 import { confirmText } from "../../apps/client/src/data/approval-confirm";
 import { allowMenu } from "../../apps/client/src/ui/cards/approvalChoices";
-import { allowItemText, allowKeyHint, allowTriggerLabel, scopeText } from "../../apps/client/src/ui/cards/approvalView";
+import { allowItemText, allowKeyHint, allowTriggerLabel } from "../../apps/client/src/ui/cards/approvalView";
 
 const command = (scopes: string[], patch: Partial<ApprovalItem> = {}): ApprovalItem => ({
   kind: "approval", id: "a1", request: "apr_1", approvalBind: "bind_1", type: "command", who: "Claude Code · Mac mini", cwd: ".",
@@ -55,13 +55,20 @@ test("no single-key shortcut hint is shown for always-allow", () => {
 test("item labels name the scope and the one exact action, and never a class of actions", () => {
   const item = command(["session", "project", "machine"]);
   expect(allowItemText.session.title(item)).toBe("本次会话总是允许");
+  expect(allowItemText.session.note(item)).toBe("仅记住本会话内的这一个精确操作");
   expect(allowItemText.project.title(item)).toBe("本项目总是允许");
   expect(allowItemText.machine.title(item)).toBe("本机总是允许");
   for (const scope of ["session", "project", "machine"] as const) expect(allowItemText[scope].title(item)).not.toContain("此类");
   expect(allowItemText.server_readonly.title(tool(["server_readonly"], false))).toBe("信任 berth 的所有只读工具");
-  // A native Codex patch session grant covers the named files, not one exact action: the label and the confirmation agree.
+});
+
+test("a native patch describes repeat edits or a requested write root in both the menu and confirmation", () => {
   const patch = command(["session"], { type: "file_change", command: "修改 2 个文件", codexSessionFiles: ["src/a.ts", "src/b.ts"] });
-  expect(allowItemText.session.title(patch)).toBe("本会话内允许对这些文件应用补丁");
-  expect(confirmText(patch, "session")).toContain("Codex 可直接对 src/a.ts、src/b.ts 应用补丁");
-  expect(scopeText.session.title(item)).toBe("本次会话总是允许");
+  expect(allowItemText.session.title(patch)).toBe("会话内允许多次修改这些文件");
+  expect(allowItemText.session.note(patch)).toBe("恢复会话后可能再次询问");
+  expect(confirmText(patch, "session")).toContain("Codex 可多次对 src/a.ts、src/b.ts 应用不同的补丁");
+  const directory = { ...patch, codexSessionRoot: "/work/src" };
+  expect(allowItemText.session.title(directory)).toBe("会话内允许写入此目录");
+  expect(allowItemText.session.note(directory)).toContain("其他文件");
+  expect(confirmText(directory, "session")).toContain("写入目录 /work/src");
 });

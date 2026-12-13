@@ -164,7 +164,7 @@ export function confirmText(item: ApprovalItem, scope: DurableScope): string | u
     return item.tool ? `将记住：信任 ${item.tool.server} 的所有只读工具 · 范围：${SCOPE_LABEL[scope]}` : undefined;
   }
   if (scope === "session" && item.codexSessionFiles?.length) {
-    return SESSION_PATCH_TEXT(item.codexSessionFiles);
+    return SESSION_PATCH_TEXT(item.codexSessionFiles, item.codexSessionRoot);
   }
   const action = exactAction(item);
   return action ? `将记住这一个精确操作：${action} · 范围：${SCOPE_LABEL[scope]}` : undefined;

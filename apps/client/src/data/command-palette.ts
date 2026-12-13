@@ -11,6 +11,7 @@ import { shortcutText, type ShortcutActionId } from "./shortcuts";
 export type PaletteThread = {
   id: string;
   title: string;
+  runtime?: string;
   ticket?: string | null;
   branch?: string;
   project: string;

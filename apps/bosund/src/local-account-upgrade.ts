@@ -6,6 +6,7 @@ import { bosunPaths, type BosunPaths } from "./config.ts";
 import { slotLock } from "./enrollment.ts";
 import { SqliteEventLog } from "./eventlog.ts";
 import { loadMachineKey, MachineIdentity, pairedRelay, persistMachinePair, pinnedAccount, readStoredDeviceList } from "./identity.ts";
+import { RuntimePreferences } from "./machine-settings.ts";
 import { readPairDeviceList, withPairDevice } from "./pair-relay.ts";
 import { relayEndpoint, type RelaySettings } from "./relay-client.ts";
 import { DaemonStore } from "./store.ts";
@@ -13,7 +14,7 @@ import { DaemonStore } from "./store.ts";
 export type LocalAccountUpgrade = { account: string; relay: string; daemonInstanceId: string } & (
   | { action: "prepare" }
   | { action: "detach" }
-  | { action: "commit"; checkpoint: Checkpoint }
+  | { action: "commit"; checkpoint: Checkpoint; local: { account: string; device: string } }
 );
 
 export interface LocalAccountUpgradeResult {
@@ -233,7 +234,18 @@ export class LocalAccountAttachment {
         if (trustedRelay) list.checkTrusted(readStoredDeviceList(db, account).checkpoint());
         await requireAccountGrant(relay.url, list, slot.machine, active);
         active.throwIfAborted();
-        if (!trustedRelay) persistMachinePair(db, { account, relay: relay.url, ckpt: request.checkpoint, list });
+        if (!trustedRelay) {
+          const { local } = request;
+          persistMachinePair(db, { account, relay: relay.url, ckpt: request.checkpoint, list }, () => {
+            // Onboarding configures the local identity before sign-in. Only carry its opt-outs
+            // into a fresh slot. Existing preferences (including explicit enables) belong to that slot.
+            if (pinnedAccount(this.opts.db) !== local.account || pairedRelay(this.opts.db)) return;
+            const target = new RuntimePreferences(db, account, proof.device);
+            if (target.snapshot().revision !== 0) return;
+            const source = new RuntimePreferences(this.opts.db, local.account, local.device);
+            for (const [revision, runtime] of source.snapshot().disabled.entries()) target.set(runtime, false, revision);
+          });
+        }
         if (!existing) {
           const started = await this.start(slot, relay);
           try {

@@ -251,7 +251,7 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
   // inventory lists it, so a refresh in between never drops the choice or offers it a second time.
   // It does not vanish: past the grace period it is shown as not confirmed, until it is listed or its
   // machine is gone.
-  const added = new Map<string, { project: Project; path: string; at: number }>();
+  const added = new Map<string, { project: Project; path?: string; at: number }>();
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   const refreshAdded = () => {
     const keys = [...added.keys()];
@@ -513,6 +513,12 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
     registration(project: Project): "pending" | "unconfirmed" | null {
       const key = projectKey(project);
       return stale().has(key) ? "unconfirmed" : waiting().has(key) ? "pending" : null;
+    },
+    folders: source.folders,
+    rememberFolder(project: Project) {
+      added.set(projectKey(project), { project, at: now() });
+      refreshAdded();
+      void load();
     },
     addDiscovered,
     /** Every directory the machines propose, for the 新建项目 dialog. */

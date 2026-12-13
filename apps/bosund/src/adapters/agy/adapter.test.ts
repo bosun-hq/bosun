@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
 import { AGENT_METHODS, SESSION_UPDATES, TOOL_CONTENT } from "../acp/acp.ts";
+import { AcpRpcError } from "../acp/peer.ts";
 import { computeBind, type BindInput } from "../bind.ts";
 import { NativeSessionMissing, type RecordBody, type RuntimeAdapter, type StartRunInput } from "../types.ts";
-import { AgyUnavailable, openAgyAdapter } from "./adapter.ts";
+import { agyStateKey, AgyUnavailable, openAgyAdapter } from "./adapter.ts";
 import { AGY_AGENT_METHODS, AGY_SESSION_UPDATES, AGY_TOOL_CONTENT, ERROR_CODES, STOP_REASONS } from "./outcome.ts";
 import { AgyState, openAgyState } from "./state.ts";
 
@@ -860,4 +861,36 @@ test("reports the delivery of a receipt-required turn", async () => {
   if (result.ok) await result.done;
   await adapter.close();
   expect(await start("hello", { requireNativeReceipt: true })).toMatchObject({ ok: false, code: "closed", delivery: "refused" });
+});
+
+test("agyStateKey resolves against env.HOME and falls back to os.homedir when HOME is unset", () => {
+  expect(agyStateKey({ HOME: "/tmp/custom-home" })).toBe("agy:" + resolve("/tmp/custom-home", ".gemini", "antigravity-cli"));
+  expect(agyStateKey({})).toBe("agy:" + resolve(homedir(), ".gemini", "antigravity-cli"));
+  expect(agyStateKey({ HOME: "" })).toBe("agy:" + resolve(homedir(), ".gemini", "antigravity-cli"));
+});
+
+test("session/resume internal error (-32603) is not misclassified as definitive NativeSessionMissing", async () => {
+  const cwd = realpathSync(await mkdtemp(join(tmpdir(), "bosun-agy-resume-err-")));
+  cleanup.push(() => rm(cwd, { recursive: true, force: true }));
+  const binary = join(cwd, "resume-err-agy.ts");
+  await writeFile(binary, `#!${process.execPath}
+import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.30" }, agentCapabilities: { sessionCapabilities: { resume: {} } } } }));
+  } else if (msg.method === "session/resume") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Failed to read session missing-id; retry, or load it with session/load" } }));
+  }
+}
+`);
+  await chmod(binary, 0o700);
+  const state = openAgyState({ cacheDirectory: null });
+  const error = await openAgyAdapter({
+    thread: "thread", cwd, runtimeGen: "gen", binary, env: process.env, state, timing, resume: "missing-id",
+    sink: { record: () => {}, frame: () => {} },
+  }).catch(e => e);
+  expect(error).toBeInstanceOf(AcpRpcError);
+  expect(error).not.toBeInstanceOf(NativeSessionMissing);
+  expect((error as AcpRpcError).code).toBe(-32603);
 });

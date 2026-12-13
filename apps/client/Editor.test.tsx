@@ -184,6 +184,8 @@ test("a launcher that fails says so honestly, and an unreachable bosund is named
     await app.press("id:toggle-details");
     await app.waitFor("id:reveal-folder");
     await app.press("id:reveal-folder");
+    // The button starts an async identity check and launcher call before showing the dialog.
+    await app.waitUntil(() => shown !== "");
     expect(shown).toMatch(expected);
   }
 });

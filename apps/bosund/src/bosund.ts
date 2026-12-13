@@ -112,6 +112,7 @@ import { appendMessageReference, appendTerminalReference, type TerminalSelection
 import type { DeviceInfo, IdentityProvider, OpenedCommand } from "./identity.ts";
 import { type DiscoveryOptions, InventoryPublisher } from "./inventory/discovery.ts";
 import { inventoryFailureCode, isBoundedLogId, relayLogCode } from "./log-fields.ts";
+import { ProjectFolderBrowser } from "./projects/browser.ts";
 import { FileProjectRegistry, type Project, type ProjectRegistry } from "./projects.ts";
 import { ProjectRetirement } from "./projects/retirement.ts";
 import type { TerminalAccount } from "./terminal/account.ts";
@@ -280,6 +281,7 @@ export class Bosund {
   private session = 0;
   private identityReady = false;
   readonly mcp: McpManagement;
+  private readonly projectFolders?: ProjectFolderBrowser;
   private readonly inventory: InventoryPublisher | undefined;
   /** The native execution profiles this machine executes until the next start. */
   private readonly profileMachine: ProfileMachine;
@@ -656,6 +658,10 @@ export class Bosund {
       });
     }
     if (opts.discovery && relay) {
+      if (this.grantFirst && opts.projects instanceof FileProjectRegistry && opts.discovery.homeDirectory &&
+          (process.platform === "darwin" || process.platform === "linux")) {
+        this.projectFolders = new ProjectFolderBrowser(opts.projects, opts.discovery.homeDirectory, opts.home, this.now);
+      }
       const inventoryProjects = () => readProjectSummaries(opts.projects instanceof FileProjectRegistry
         ? opts.projects.list(true) : opts.projects.list?.());
       // Constructed first: with checks not effective, its cache is cleared before anything is published.
@@ -677,6 +683,7 @@ export class Bosund {
         ...opts.discovery, allowLegacyAccountKey: opts.relay?.token !== undefined,
         ...(developmentPorts && { developmentPortPreviews: true }),
         projects: inventoryProjects,
+        projectFolders: () => !!this.projectFolders && this.projectRetirementReady,
         projectRemoval: () => this.projectRetirementReady,
         contextUsage: () => reportedUsage.contexts(),
         turnUsage: () => reportedUsage.turns(),
@@ -3403,7 +3410,21 @@ export class Bosund {
           this.wakeTasks();
         } else {
           if (sender.role !== "client") throw new CommandError("not_client");
-          if (op === "project_add") {
+          if (op === "project_folders" || op === "project_folder_add") {
+            if (!this.projectFolders || !this.projectRetirementReady) throw new CommandError("unsupported_op");
+            const reply = await this.projectFolders.run(operation, sender.device, session, () => {
+              if (session !== this.session || this.stopping || !this.identityReady || !this.relayConnected ||
+                  this.opts.enrollmentFenced) throw new CommandError("unavailable");
+              this.authorizeCommand(opened);
+            });
+            if ("id" in reply) {
+              result = { outcome: "accepted", disposition: "applied", project: reply.id };
+              persist({ kind: "final", result });
+              if (!reply.duplicate) this.publishInventory();
+            } else {
+              result = { outcome: "accepted", disposition: "applied", projectFolders: reply };
+            }
+          } else if (op === "project_add") {
             if (typeof operation.candidate !== "string" || !/^cand_[a-z2-7]{26}$/.test(operation.candidate) ||
                 Object.keys(operation).some(field => field !== "op" && field !== "candidate" && field !== "ckpt")) {
               throw new CommandError("invalid");
@@ -5136,7 +5157,7 @@ export class Bosund {
       op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;
@@ -6090,6 +6111,13 @@ export class Bosund {
     if (card?.kind !== "subagent" || card.native?.provider !== CODEX.id || card.native.thread !== binding.parentSession ||
         card.data.origin !== "native" || card.data.parent !== binding.parentSession || card.data.nativeChild !== binding.child) return;
 
+    if (info.project === null) {
+      if (card.data.childThread !== undefined || !this.scratchValid(info)) return;
+      // Scratch has a single owner. Observe verified turns for approvals on that parent,
+      // without creating another thread with its private cwd or publishing worker content.
+      return { thread: null, record() {}, frame() {} };
+    }
+
     let thread: string;
     if (typeof card.data.childThread === "string") {
       thread = card.data.childThread;
@@ -6364,7 +6392,7 @@ export class Bosund {
         }
       } }),
       frame: (thread, body) => this.sendFrame(thread, body),
-      ...(project !== null && { nativeChild: (binding, writer) => this.nativeChild(info, binding, writer) }),
+      ...((project !== null || info.scratch) && { nativeChild: (binding, writer) => this.nativeChild(info, binding, writer) }),
       log: line => this.log(this.scratchPrivacy.get(info.thread)?.text(line) ?? line),
       now: this.now,
       canWrite: () => this.opts.identity.canWriteThread(info.thread),

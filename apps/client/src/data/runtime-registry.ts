@@ -43,7 +43,7 @@ export type RecordTraits = {
   /** The tool that returns a generated image. */
   imageTool?: string;
   /** What approving for the session adds, when the request offers it for the files it changes. */
-  sessionPatchText?: (files: readonly string[]) => string;
+  sessionPatchText?: (files: readonly string[], root?: string) => string;
 };
 
 /** A runtime whose own permission requests Bosun mediates under a signed execution profile (§10.5): each card shows its bound
@@ -117,6 +117,8 @@ type RuntimeSpec = {
   experimental?: true;
   /** Signed API-key authentication can enable dispatch without a subscription account. */
   apiKeyAuth?: true;
+  /** Status bar brand asset. Other runtimes keep their registry glyph. */
+  statusLogo?: "antigravityLogo" | "claudeLogo" | "codexLogo" | "cursorLogo" | "openCodeLogo";
   /** The mark in the model pickers. */
   mark: { icon: MarkGlyph; color: MarkColor; tile: string };
   series?: RuntimeSeries;
@@ -195,6 +197,7 @@ function experimentalStatement(name: string, machine: string): string[] {
 const ENTRIES = {
   claude: {
     label: "Claude Code",
+    statusLogo: "claudeLogo",
     shortLabel: "Claude",
     mark: { icon: "asterisk", color: "series-claude", tile: "bg-series-claude/15" },
     series: { match: "Claude", precedence: 1, dot: "bg-series-claude", tile: "bg-series-claude/15", ink: "series-claude", chart: "fish-6",
@@ -225,6 +228,7 @@ const ENTRIES = {
   },
   codex: {
     label: "Codex",
+    statusLogo: "codexLogo",
     shortLabel: "Codex",
     apiKeyAuth: true,
     mark: { icon: "hexagonDot", color: "series-codex", tile: "bg-series-codex/15" },
@@ -254,7 +258,9 @@ const ENTRIES = {
       addDiffIsContent: true,
       namesNativeChildren: true,
       imageTool: "imageGeneration",
-      sessionPatchText: files => `本会话内，Codex 可直接对 ${files.join("、")} 应用补丁`,
+      sessionPatchText: (files, root) => root
+        ? `Codex 请求在本会话内写入目录 ${root}。除本次修改的 ${files.join("、")} 外，还可能写入该目录中的其他文件。恢复会话后可能再次询问。`
+        : `本会话内，Codex 可多次对 ${files.join("、")} 应用不同的补丁。恢复会话后可能再次询问。`,
     },
     notices: [{ code: "thread_writer_conflict", tone: "warning", title: "此线程在另一个 Codex 客户端中打开", body: "先在那里关闭，再重试。" }],
   },
@@ -285,6 +291,7 @@ const ENTRIES = {
   },
   agy: {
     label: "Antigravity",
+    statusLogo: "antigravityLogo",
     shortLabel: "Antigravity",
     experimental: true,
     mark: { icon: "arrowUp", color: "fish-1", tile: "bg-fish-1/15" },
@@ -344,6 +351,7 @@ const ENTRIES = {
   },
   cursor: {
     label: "Cursor",
+    statusLogo: "cursorLogo",
     shortLabel: "Cursor",
     experimental: true,
     mark: { icon: "play", color: "fish-2", tile: "bg-fish-2/15" },
@@ -362,6 +370,7 @@ const ENTRIES = {
   },
   opencode: {
     label: "OpenCode",
+    statusLogo: "openCodeLogo",
     shortLabel: "OpenCode",
     experimental: true,
     mark: { icon: "terminal", color: "fish-3", tile: "bg-fish-3/15" },

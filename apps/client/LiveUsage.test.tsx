@@ -9,6 +9,7 @@ test("the live usage page shows reported quota while keeping unavailable data ex
   await app.press("id:usage-tab:tokens");
   await app.waitFor("id:usage-history-unavailable");
   expect(app.shows("id:usage-chart")).toBe(false);
+  expect(app.shows("id:usage-heatmap")).toBe(false);
   expect(app.shows("text:演示数据")).toBe(false);
 
   await app.press("id:usage-tab:limits");
@@ -161,6 +162,28 @@ test("model details: the cost view shows cost and its share (未定价 for an un
   expect(app.shows("id:usage-tokens >> text:/US\\$|\\$|未定价|费用/")).toBe(false);
 });
 
+for (const phone of [false, true]) test(`53-week token calendar on ${phone ? "phone" : "desktop"} keeps empty dates blank`, async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: phone ? "ios" : "macos", width: phone ? 390 : 1200, height: 900, host: { params: { apiKey: "history" } },
+  });
+  await app.press(phone ? "id:tab:usage" : "id:nav-usage");
+  expect(app.shows("id:usage-heatmap")).toBe(false);
+  await app.press(phone ? "id:usage-tab:1" : "id:usage-tab:tokens");
+  await app.waitFor("id:usage-heatmap");
+  const day = "id:heat-day:" + new Date().toISOString().slice(0, 10);
+  expect(app.shows("id:usage-heatmap >> text:暂无数据")).toBe(false);
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/400 token/");
+  await app.press(phone ? "id:heat-metric:1" : "id:heat-metric:requests");
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/5 次请求/");
+  await app.press(phone ? "id:heat-metric:2" : "id:heat-metric:cost");
+  await app.press(day);
+  await app.waitFor("id:usage-heatmap >> text:/US\\$5.50.*部分/");
+  await app.press(phone ? "id:usage-tab:0" : "id:usage-tab:cost");
+  await app.waitFor("id:usage-heatmap", { state: "gone" });
+});
+
 test("limited live windows and low native, relay and live readings rank together with amber bars", async () => {
   const app = await open("./testing/LiveUsageApp.tsx", {
     platform: "macos", width: 1280, height: 1000, host: { params: { warnings: "1" } },
@@ -180,3 +203,46 @@ test("limited live windows and low native, relay and live readings rank together
   expect(fill("five_hour")).not.toEqual(fill("weekly"));
   app.dispose();
 });
+
+for (const platform of ["macos", "ios"] as const) {
+  const phone = platform === "ios";
+  const detail = async (apiKey: string) => {
+    const app = await open("./testing/LiveUsageApp.tsx", {
+      platform, width: phone ? 390 : 1440, height: phone ? 844 : 1100, host: { params: { apiKey } },
+    });
+    await app.press(phone ? "id:tab:settings" : "id:settings");
+    const page = phone ? "id:machine-row:mini" : "id:settings-nav:runtimes";
+    await app.waitFor(page);
+    await app.press(page);
+    await app.waitFor("id:settings-runtime:mini:codex");
+    expect(app.shows("label:Codex，API 密钥授权，详情")).toBe(true);
+    await app.press("id:settings-runtime:mini:codex");
+    await app.waitFor("id:runtime-detail:codex");
+    expect(app.texts().join(" ")).toContain("API 密钥授权");
+    return app;
+  };
+
+  if (!phone) test("a runtime detail left open across the hour rechecks the last day before navigating", async () => {
+    const app = await detail("rollover");
+    await app.waitFor("label:查看用量");
+    await app.press("id:fixture-next-hour");
+    await app.press("label:查看用量");
+    await app.waitFor("id:usage-runtime >> text:Codex");
+    await app.waitFor("id:tile-total >> text:US$5.50");
+  });
+
+  test(`${platform}: a key-only runtime without history cannot link to other providers' limits`, async () => {
+    const app = await detail("accounts");
+    expect(app.shows("label:查看用量")).toBe(false);
+  });
+
+  test(`${platform}: a key-only runtime with history opens its own usage, not subscription limits`, async () => {
+    const app = await detail("history");
+    await app.press("label:查看用量");
+    await app.waitFor("id:usage-view");
+    await app.waitFor("id:usage-runtime >> text:Codex");
+    expect(app.shows("id:usage-machine >> text:Fixture Mini")).toBe(true);
+    await app.waitFor(phone ? "id:usage-total-value >> text:US$5.50" : "id:tile-total >> text:US$5.50");
+    expect(app.shows("id:usage-limits")).toBe(false);
+  });
+}

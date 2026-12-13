@@ -143,7 +143,7 @@ export function ThreadList(props: { env: MobileEnv }) {
           keepWhole={!activeStatus()}
           onPress={() => picking.set("status")} />
       </View>
-      <Scroll testID="thread-rows" class="min-h-0 flex-1" contentClass="px-5 pb-6">
+      <Scroll testID="thread-rows" keyboardShouldPersistTaps="handled" class="min-h-0 flex-1" contentClass="px-5 pb-6">
         <IncomingEntryRow env={env} testID="incoming-tasks-entry" />
         <Each of={sections().recent} key={(t) => t.id}>{renderRow}</Each>
         <If when={sections().running.length > 0}>

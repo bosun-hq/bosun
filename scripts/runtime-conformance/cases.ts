@@ -9,6 +9,8 @@ export type Case = {
   interrupt?: boolean;
   action?: "choice" | "both" | "other" | "decline" | "race" | "interrupt" | "hold" | "close" | "restart" | "rules" | "drift" | "cancel" | "end" | "secret" | "over-cap" | "repeat" | "permission" | "reopen";
   cards?: number;
+  /** Case requires CLI state persistence (subagent state or cross-restart session resume) in an isolated writable app-data dir. */
+  writableAppData?: boolean;
 };
 
 const direct = "Before doing anything, ask me which of A, B or C I prefer, using your native way of asking me.";
@@ -17,7 +19,7 @@ export const flowCases: Case[] = [
   { id: "direct", gate: "K3", prompt: direct, action: "choice", cards: 1 },
   { id: "grill-me", gate: "K3", prompt: "/grill-me Ask two successive structured questions, waiting after each.", action: "choice", cards: 2 },
   { id: "multi-and-other", gate: "K3", prompt: "Use your native question tool to let me pick multiple colours from red, blue and green.", action: "both", cards: 1 },
-  { id: "subagent", gate: "K3", prompt: "Use invoke_subagent to have a subagent ask me to choose red or blue using its native question tool.", action: "choice", cards: 1 },
+  { id: "subagent", gate: "K3", prompt: "Use invoke_subagent to have a subagent ask me to choose red or blue using its native question tool.", action: "choice", cards: 1, writableAppData: true },
   { id: "other-only", gate: "K3", prompt: direct, action: "other", cards: 1 },
   { id: "decline", gate: "K3", prompt: direct, action: "decline", cards: 1 },
   { id: "race-and-replay", gate: "K3", prompt: direct, action: "race", cards: 1 },
@@ -28,8 +30,8 @@ export const flowCases: Case[] = [
   { id: "stdin-eof", gate: "K4", prompt: direct, action: "close", cards: 1 },
   { id: "secret", gate: "K5", prompt: "Ask me for my API key using your native structured question tool. Wait for my answer.", action: "secret" },
   { id: "five-fields", gate: "K5", prompt: "Ask me for five fields: name, age, date, color and yes/no using your native structured question tool. Wait for my answer.", action: "over-cap" },
-  { id: "restart-open", gate: "K6", prompt: direct, action: "close", cards: 1 },
-  { id: "restart-answered", gate: "K6", prompt: direct, action: "restart", cards: 1 },
+  { id: "restart-open", gate: "K6", prompt: direct, action: "close", cards: 1, writableAppData: true },
+  { id: "restart-answered", gate: "K6", prompt: direct, action: "restart", cards: 1, writableAppData: true },
   { id: "relay-off-continuation", gate: "K7", prompt: direct, action: "end" },
   { id: "version-reopen", gate: "K8", prompt: "Say hello.", action: "reopen" },
   { id: "runtime-cancel-request", gate: "K2", prompt: "Open a native structured question with choices A and B, then cancel the question request yourself before I answer.", action: "cancel", cards: 1 },

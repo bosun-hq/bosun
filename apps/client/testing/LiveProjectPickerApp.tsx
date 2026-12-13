@@ -1,4 +1,5 @@
-import { mount, signal, Text } from "nsh";
+import { withFolders } from "./fixtures/project-folders";
+import { host, mount, signal, Text } from "nsh";
 import type { RuntimeSummary } from "@bosun/identity";
 import { AppShell } from "../src/AppShell";
 import type { CommandActions } from "../src/commands/types";
@@ -36,6 +37,10 @@ const projectSource: ProjectSource = {
 };
 
 mount(() => {
+  if (host.params.folders) {
+    withFolders(projectSource);
+    for (const machine of machines) machine.projectFolders = true;
+  }
   const route = signal("");
   async function unavailable(): Promise<never> { throw new Error("unused fixture action"); }
   const commandActions: CommandActions = {
@@ -53,6 +58,6 @@ mount(() => {
   });
   const store = createStore(source);
   void store.load().then(() => store.view.set("new"));
-  store.sidebarOpen.set(false);
+  store.sidebarOpen.set(!!host.params.sidebar);
   return <><AppShell store={store} /><Text testID="fixture-route">{route()}</Text></>;
 });

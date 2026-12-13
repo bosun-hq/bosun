@@ -5,7 +5,9 @@
 // Fast rates checked 2026-11-28: https://platform.claude.com/docs/en/build-with-claude/fast-mode
 // OpenAI Fast (short context): https://developers.openai.com/api/docs/pricing?latest-pricing=fast
 // The estimates cover tokens only and exclude service-tier discounts and tool fees.
-export const PRICING_AS_OF = "2026-11-28";
+// GPT-6.3 Astra, including long-context Fast rates, checked 2026-12-13:
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+export const PRICING_AS_OF = "2026-12-13";
 const SHORT_CACHE_WRITE_MULTIPLIER = 1.25;
 
 export interface PriceTier {
@@ -13,13 +15,13 @@ export interface PriceTier {
   /** Cache read (Claude) / cached input (OpenAI). */
   cacheRead: number;
   output: number;
+  /** A Fast rate must be verified separately for each context tier. */
+  fastMultiplier?: number;
 }
 
 export interface ModelPrice extends PriceTier {
   /** Prompts with more input tokens than this use `long`. */
   longContext?: { thresholdTokens: number } & PriceTier;
-  /** Published fast multiplier. A separate long-context tier needs its own verified rate. */
-  fastMultiplier?: number;
 }
 
 const claude = (input: number, output: number, cacheRead: number, extra: Partial<ModelPrice> = {}): ModelPrice => ({
@@ -51,6 +53,13 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
   }),
   "claude-haiku-4-5": claude(1, 5, 0.1),
   // OpenAI (Codex)
+  "gpt-6.3-astra": {
+    fastMultiplier: 2,
+    input: 8,
+    cacheRead: 0.4,
+    output: 40,
+    longContext: { thresholdTokens: 272_000, input: 16, cacheRead: 0.8, output: 60, fastMultiplier: 2 },
+  },
   "gpt-6.2-astra": {
     fastMultiplier: 2,
     input: 8,
@@ -138,7 +147,7 @@ export function tierCost(model: string, long: boolean, tokens: RequestTokens): n
     tokens.cacheWrite5m * tier.input * SHORT_CACHE_WRITE_MULTIPLIER +
     tokens.cacheWrite1h * tier.input * 2 +
     tokens.output * tier.output;
-  const multiplier = tokens.fast ? (price.fastMultiplier ?? 1) : 1;
+  const multiplier = tokens.fast ? (tier.fastMultiplier ?? 1) : 1;
   return (perToken * multiplier) / 1_000_000;
 }
 

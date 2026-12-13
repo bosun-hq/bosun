@@ -80,6 +80,7 @@ export function ThreadTimeline(props: { store: Store; nav?: MobileNav; cards?: M
               ref={(ref) => { s.timeline.ref = ref; props.onList?.(ref); }}
               onScroll={(event) => { s.noteScroll(); if (mine === current) props.onScrollOffset(event.offset.y); }}
               testID="timeline"
+              keyboardShouldPersistTaps="handled"
               each={s.displayItems()}
               keyExtractor={(item) => item.id}
               estimatedItemSize={96}

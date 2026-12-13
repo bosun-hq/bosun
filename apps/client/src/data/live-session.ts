@@ -151,6 +151,10 @@ export class LiveSession {
     (machine, candidate) => this.commands.addProjectCandidate(machine, candidate),
     machine => this.identity.canApplyLocalProjectResult?.(machine) === true,
     (machine, project) => this.commands.projectRemove(machine, project),
+    {
+      list: (machine, navigation) => this.commands.listProjectFolders(machine, navigation),
+      add: (machine, folder) => this.commands.addProjectFolder(machine, folder),
+    },
   );
   private readonly unsubscribeConnection: () => void;
 

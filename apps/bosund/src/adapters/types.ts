@@ -98,7 +98,8 @@ export interface NativeChildBinding {
   child: string;
   card: string;
 }
-export type NativeChildSink = Pick<AdapterSink, "record" | "frame"> & { thread: string };
+/** A null thread observes a verified worker for parent approvals only, without a separate history. */
+export type NativeChildSink = Pick<AdapterSink, "record" | "frame"> & { thread: string | null };
 
 /** Durable attachment metadata as written into `user_message.data.attachments` (protocol §3.3). */
 export interface AttachmentMeta {

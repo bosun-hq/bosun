@@ -198,7 +198,7 @@ export function approvalBinding(
       };
       // Persistent exec/network policy amendments have no signed v0 decision.
       offered = Array.isArray(params.availableDecisions) ? params.availableDecisions : ["accept", "decline", "cancel"];
-      // Verified on 0.172.0: decline rejects just the ordinary command, even
+      // Verified on 0.172.0 and 0.174.0: decline rejects just the ordinary command, even
       // when the native UI offers only cancel. Keep both decisions in the bind.
       if (canDeclineCommand && method === "item/commandExecution/requestApproval" && params.kind === "command" &&
           params.networkApprovalContext == null && params.additionalPermissions == null &&

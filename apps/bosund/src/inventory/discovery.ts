@@ -62,6 +62,7 @@ export type DiscoveryOptions = {
   scratchThreads?(): boolean;
   scratchDirectoryManagement?(): boolean;
   projectRemoval?(): boolean;
+  projectFolders?(): boolean;
   threadDeletion?(): boolean;
   /** This machine applies `task_retry` as a parent writer (§8.8). */
   taskUserRetry?(): boolean;
@@ -627,6 +628,7 @@ export class InventoryPublisher {
       ...(sshHost && { sshHost }), ...(homeDirectory && { homeDirectory }),
       ...(scratchThreads && { scratchThreads: true as const,
         ...(this.options.scratchDirectoryManagement?.() && { scratchDirectoryManagement: true as const }) }),
+      ...(this.options.projectFolders?.() && { projectFolders: true as const }),
       ...(this.options.projectRemoval?.() && { projectRemoval: true as const }),
       ...(this.options.threadDeletion?.() === true && { threadDeletion: true as const }),
       ...(this.nativeImport && { nativeImport: this.nativeImport }),
@@ -701,15 +703,15 @@ export class InventoryPublisher {
       const rateLimits = inventory.rateLimits();
       const projection = (fold = false) => summarizeUsage(this.history, runtimes, rateLimits, at, key.secret, fold);
       let measured = projection();
-      let { modelBreakdown, ...usage } = withoutUsagePremiums(measured);
+      let { modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured);
       body.usage = usage;
       if (usage.extended && envelopeBytes(body) > budget) {
         measured = projection(true);
-        ({ modelBreakdown, ...usage } = withoutUsagePremiums(measured));
+        ({ modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured));
         body.usage = usage;
         if (envelopeBytes(body) > budget) {
           measured = projection();
-          ({ modelBreakdown, ...usage } = withoutUsagePremiums(measured));
+          ({ modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured));
           delete usage.extended;
           if (modelBreakdown && usage.history) {
             const { from } = usage.history;
@@ -739,6 +741,11 @@ export class InventoryPublisher {
           if (envelopeBytes(sealed) <= MAX_ENVELOPE_BYTES) body.usage = candidate.usage;
         }
       }
+      // Older daily totals must never evict recent history, model attribution or premiums.
+      if (calendar && base?.extended && body.usage) {
+        const candidate = { ...body, ...(runtimeBilling && { runtimeBilling }), usage: { ...body.usage, calendar } };
+        if (envelopeBytes(candidate) <= budget) body.usage = candidate.usage;
+      }
     }
     if (runtimeBilling) body.runtimeBilling = runtimeBilling;
     if (Array.isArray(servers) && envelopeBytes(body) + 32 <= budget) {
@@ -756,7 +763,7 @@ export class InventoryPublisher {
     // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
     const updates = this.options.runtimeUpdates?.();
     if (updates) attachRuntimeUpdates(body, updates, budget);
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.runtimeScanPending, body.projects, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.runtimeScanPending, body.projects, body.projectFolders, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

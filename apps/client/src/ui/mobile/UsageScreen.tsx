@@ -11,6 +11,7 @@ import { HeaderButton, TOUCH } from "./kit";
 import { touch } from "./touch";
 import { UsageCost, HitSegmented } from "./UsageCost";
 import { UsageLimits } from "./UsageLimits";
+import { UsageHeatmap } from "../usage/UsageHeatmap";
 
 const tabs: readonly { id: UsageTab; title: string }[] = [
   { id: "cost", title: "费用" },
@@ -37,7 +38,8 @@ function FilterButton(props: { id: Filter; label: string; onPress: () => void })
 export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   const { store } = props.env;
   const limits = store.limits;
-  limits.usageTab.set("limits");
+  // A pushed runtime detail has already selected the appropriate tab and filters.
+  if (!props.withHeader) limits.usageTab.set("limits");
   const choosing = signal<Filter | null>(null);
   const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
   const providers = computed(() => [
@@ -83,6 +85,7 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
         <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
           <UsageLimits env={props.env} />
         </If>
+        <If when={limits.usageTab() === "tokens"}><UsageHeatmap store={store} mobile /></If>
       </Scroll>
       <ChoiceSheet open={choosing() !== null} title={titles[choosing() ?? "range"]} choices={options[choosing() ?? "range"]()}
         selected={values[choosing() ?? "range"]()} onSelect={choose} onClose={() => choosing.set(null)} />

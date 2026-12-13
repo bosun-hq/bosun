@@ -20,9 +20,10 @@ test("opens on the newest thread with sidebar, details and connection status", a
   await app.press("id:toggle-details");
   await app.waitFor("id:details-machine");
   const t = text(app);
-  // Sidebar: brand row, 新线程, the tree (等你处理, 项目, T3 imports).
+  // Sidebar: brand row, 新线程, ⌘K dialog trigger, the tree (等你处理, 项目, T3 imports).
   expect(app.shows("label:新线程 ⌘N")).toBe(true);
-  for (const s of ["Bosun", "搜索", "⌘K", "等你处理 · 7", "项目", "pay-gateway", "berth", "pay-core", "platform-web"]) {
+  expect(app.shows("label:搜索线程、消息和命令 ⌘K")).toBe(true);
+  for (const s of ["Bosun", "新线程", "⌘K", "等你处理 · 7", "项目", "pay-gateway", "berth", "pay-core", "platform-web"]) {
     expect(t).toContain(s);
   }
   expect(app.shows("label:机器与设备，2 台在线，共 3 台")).toBe(true);
@@ -117,13 +118,15 @@ test("brand row: machines, usage with a low-limit dot, ⌘N and ⌘K", async () 
   await app.press("id:settings-back");
   await app.keyboard.press("mod+n");
   await app.waitFor("id:new-thread-view");
-  // ⌘K opens search; it lists threads by title (CommandPalette.test.tsx covers its commands and keys).
+  // ⌘K opens the centered command palette dialog; it lists threads by title (CommandPalette.test.tsx covers its commands and keys).
   await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette-dialog");
   await app.waitFor("id:search");
   await app.type("id:search", "berth");
   expect(app.shows("id:palette:thread:t-berth")).toBe(true);
   expect(app.shows("id:palette:thread:t-pay")).toBe(false);
-  await app.press("id:search-toggle");
+  await app.press("id:search-close");
+  await app.waitFor("id:command-palette-dialog", { state: "gone" });
   expect(app.shows("id:search")).toBe(false);
   expect(app.shows("id:thread:t-pay")).toBe(true);
 });
@@ -493,7 +496,11 @@ test("global search works with the sidebar hidden and in-thread find uses a thre
   const app = await open("./DemoApp.tsx", { platform: "macos", width: 1440, height: 900 });
   await app.waitFor("id:timeline");
   await app.press("id:toggle-sidebar");
+  expect(app.shows("id:sidebar")).toBe(false);
   await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette-dialog");
+  // Opening the ⌘K dialog keeps a hidden sidebar hidden instead of forcing it open.
+  expect(app.shows("id:sidebar")).toBe(false);
   await app.type("id:search", "同步一下");
   await app.waitFor("id:match:t-sync:sync-u1");
   await app.press("id:match:t-sync:sync-u1");

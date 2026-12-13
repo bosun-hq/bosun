@@ -8,7 +8,7 @@ import { TASK_CANCEL, TASK_REOPEN, parseTaskCommandReply } from "../data/subtask
 import { TASK_RETRY, TASK_RETRY_REJECTIONS } from "../data/subtask-retry";
 import { CONTINUE_IMPORT } from "./import-continuation";
 import { MACHINE_SETTINGS_NETWORK_OPS, parseCommandResult, MCP_CLIENT_OPS, PERMISSION_CLIENT_OPS, parseMcpAuthResult, parseTaskPolicyResult, ProtocolError, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET, TERMINAL_POLICY_SET, type McpAuthResult, type TaskPolicyResultFields, type CommandEnvelope } from "@bosun/protocol";
-import { readProjectWorkspaces, type HandoffPreview, type ProjectWorkspaces } from "@bosun/protocol";
+import { readProjectWorkspaces, type HandoffPreview, type ProjectFolders, type ProjectWorkspaces } from "@bosun/protocol";
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
@@ -54,7 +54,7 @@ export function resultCommandId({ from, to, id }: Pick<CommandEnvelope, "from" |
   return `res_${base32(hash).slice(0, 26)}`;
 }
 
-type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number; projectWorkspaces?: ProjectWorkspaces; handoff?: HandoffPreview };
+type ResultDetails = Partial<TaskPolicyResultFields> & { machineStatus?: { inventorySeq: number }; thread?: string; item?: string; run?: string; project?: string; removed?: boolean; already?: boolean; replyTo: string; at: number; mcpAuth?: McpAuthResult; reference?: Record<string, unknown>; pr?: Record<string, unknown>; permissions?: unknown; scratchDirectories?: ScratchDirectory[]; githubPreview?: GitHubPreview; prCheckout?: PrCheckoutResult; detail?: PrCheckoutRefusalDetail; retryAt?: number; projectFolders?: ProjectFolders; projectWorkspaces?: ProjectWorkspaces; handoff?: HandoffPreview };
 
 export type CommandResult = ResultDetails & (
   | { outcome: "accepted"; disposition: "queued" | "dispatched" | "applied" }
@@ -155,6 +155,15 @@ export function parseResult(body: Record<string, unknown>, op?: string, attempt?
   if (body.blob !== undefined || body.file !== undefined) throw new ProtocolError("invalid", "Unexpected framed result");
   if (!Number.isSafeInteger(at) || typeof at !== "number" || at < 0) throw new ProtocolError("invalid", "Invalid result timestamp");
   const result: ResultDetails = { replyTo: wireId(body.replyTo, "replyTo"), at, ...parseTaskPolicyResult(body, op, attempt) };
+  if (op === "project_folders" && outcome === "accepted") {
+    const listing = parseCommandResult(body).projectFolders;
+    if (!listing) throw new ProtocolError("invalid", "Invalid folder listing");
+    result.projectFolders = listing;
+  } else if (body.projectFolders !== undefined) throw new ProtocolError("invalid", "Unexpected folder listing");
+  if (op === "project_folder_add" && outcome === "accepted") {
+    if (disposition !== "applied" || !isProjectId(body.project)) throw new ProtocolError("invalid", "Invalid folder registration");
+    result.project = body.project;
+  }
   if (op === "project_add" && (outcome === "accepted" || reason === "duplicate")) {
     if (!isProjectId(body.project)) throw new ProtocolError("invalid", "Invalid registered project reply");
     result.project = body.project;

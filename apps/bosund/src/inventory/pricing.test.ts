@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
-import { PRICES, isLongContext, normalizeModel, requestCost, tierCost } from "./pricing.ts";
+import { PRICES, isLongContext, measuredRequestCost, normalizeModel, requestCost, tierCost } from "./pricing.ts";
 
 const zero = { input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0 };
 
@@ -46,6 +46,17 @@ test("long-context tiers switch on the whole prompt size", () => {
   expect(isLongContext("claude-haiku-5-5", { ...zero, input: 100_001 })).toBe(true);
 });
 
+test("GPT-6.3 Astra uses the whole prompt for its long-context threshold, including fast mode", () => {
+  const model = "gpt-6.3-astra";
+  const base = { ...zero, input: 200_000, cacheRead: 72_000, output: 1_000 };
+  expect(measuredRequestCost(model, base, undefined)).toEqual({ cost: 1.6688, premium: null });
+  expect(measuredRequestCost(model, base, "fast")).toEqual({ cost: 3.3376, premium: 1.6688 });
+  const long = { ...base, input: 200_001 };
+  expect(measuredRequestCost(model, long, "standard")).toEqual({ cost: 3.317616, premium: 0 });
+  expect(measuredRequestCost(model, long, "fast")).toEqual({ cost: 6.635232, premium: 3.317616 });
+  expect(measuredRequestCost("gpt-6.2-astra", long, "fast").cost).toBeNull();
+});
+
 test("tier cost is linear, so summed requests price the same as each request", () => {
   const a = { ...zero, input: 1_234, cacheRead: 5_678, output: 90 };
   const b = { ...zero, input: 4_321, cacheRead: 8_765, output: 9 };
@@ -70,6 +81,7 @@ test.each([
   ["claude-fable-5-2", 8, 40, 0.20, 10],
   ["gpt-6.2-sol", 2, 10, 0.10, 2.5],
   ["gpt-6.2-astra", 8, 40, 0.40, 10],
+  ["gpt-6.3-astra", 8, 40, 0.40, 10],
   ["gpt-6-luna", 0.10, 0.50, 0.01, 0.125],
 ] as const)("%s bucket estimate uses the published standard rates", (model, input, output, read, write) => {
   const million = 1_000_000;

@@ -12,6 +12,7 @@ import { measured } from "../measure";
 import { PillButton, TOUCH } from "../mobile/kit";
 import { ActionRow, DangerPill, SheetFrame } from "../mobile/settings/parts";
 import { touch } from "../mobile/touch";
+import { decisionGuard } from "../decisionGuard";
 import { holdModal } from "../modalGuard";
 import { RecoveryCodePanel } from "../enrollment/OnboardingForms";
 import { Bullets, DangerButton, Glyph, MenuItem, Modal, type GlyphName } from "./AccountPage";
@@ -449,15 +450,20 @@ function VerifyDialog(props: { reauth: NonNullable<LoginMethodsPort["reauth"]>; 
 }
 
 function DeletePasskeyDialog(props: {
-  port: LoginMethodsPort; id: string; name: string; close: () => void;
+  port: LoginMethodsPort; id: string; name: string; last: boolean; close: () => void;
   refresh: () => Promise<boolean>; has: (id: string) => boolean; blocked: () => void; onReauth?: () => void;
 }) {
+  // UIKit cannot present a second sheet as the menu dismisses. Keep one sheet and change its contents.
+  const phone = onSheet();
+  const menu = signal(phone);
+  const blocked = signal(false);
+  const removal = phone ? decisionGuard({ key: () => `passkey:${props.id}:${menu() ? "menu" : "confirm"}`, delayMs: () => 700 }) : null;
   const busy = signal(false);
   const error = signal<string | null>(null);
   const controller = new AbortController();
   cleanup(() => controller.abort());
   const confirm = async () => {
-    if (busy()) return;
+    if (busy() || menu() || blocked() || removal?.locked()) return;
     busy.set(true);
     error.set(null);
     try {
@@ -467,44 +473,68 @@ function DeletePasskeyDialog(props: {
     } catch (failure) {
       const kind = classifyLoginMethodsError(failure);
       if (kind === "reauth_required" && props.onReauth) { props.onReauth(); return; }
-      if (kind === "last_method") { await props.refresh(); props.blocked(); return; }
+      if (kind === "last_method") {
+        await props.refresh();
+        if (phone) { busy.set(false); blocked.set(true); }
+        else props.blocked();
+        return;
+      }
       // Already gone on the service (another device removed it), or a lost reply that was applied: the list decides.
       if ((kind === "gone" || !isDefinite(kind)) && await props.refresh() && !props.has(props.id)) { props.close(); return; }
       error.set(loginMethodsErrorText(kind, "remove"));
       busy.set(false);
     }
   };
-  return <Dlg id="login-delete-dialog" title={`删除通行密钥「${props.name}」?`} close={props.close} height={238} dismissable={!busy()}>{request => <>
-    <Fields>
-      <Bullets lines={["之后不能再用它登录 Bosun", "密码管理器里的那条记录需要你自己删除", "已经登录的设备不受影响"]} />
-      <If when={error()}>{text => <ErrorLine id="login-delete-error" text={text()} />}</If>
-    </Fields>
-    <Actions
-      desktop={<>
-        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
-        <Danger id="login-delete-confirm" label="删除" text={busy() ? "正在删除…" : "删除"} busy={busy()} onPress={() => void confirm()} />
-      </>}
-      mobile={<>
-        <Danger id="login-delete-confirm" label="删除" text={busy() ? "正在删除…" : "删除"} busy={busy()} onPress={() => void confirm()} />
-        <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
-      </>} />
+  const title = () => menu() ? props.name : blocked() ? "无法删除" : `删除通行密钥「${props.name}」?`;
+  const id = () => menu() ? `login-passkey-actions:${props.id}` : blocked() ? "login-blocked-dialog" : "login-delete-dialog";
+  return <Dlg id={id()} title={title()} close={props.close} height={238} dismissable={!busy()}>{request => <>
+    <If when={menu()}>
+      <View style={{ opacity: props.last ? 0.45 : 1 }}>
+        <ActionRow label="删除" danger testID={`login-passkey-delete:${props.id}`} onPress={() => { blocked.set(props.last); menu.set(false); }} />
+      </View>
+    </If>
+    <If when={!menu() && blocked()}>
+      <BlockedBody what="passkey" name={props.name} canAddPasskey={props.port.canAddPasskey} close={request} />
+    </If>
+    <If when={!menu() && !blocked()}>
+      <Fields>
+        <Bullets lines={["之后不能再用它登录 Bosun", "密码管理器里的那条记录需要你自己删除", "已经登录的设备不受影响"]} />
+        <If when={error()}>{text => <ErrorLine id="login-delete-error" text={text()} />}</If>
+      </Fields>
+      <Actions
+        desktop={<>
+          <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
+          <Danger id="login-delete-confirm" label="删除" text={busy() ? "正在删除…" : "删除"} busy={busy()} onPress={() => void confirm()} />
+        </>}
+        mobile={<>
+          <DangerPill testID="login-delete-confirm" label={busy() ? "正在删除…" : "删除"} busy={busy() || removal?.locked()}
+            onPress={() => void confirm()} press={removal?.press("confirm", () => void confirm())} />
+          <Btn testID="login-delete-cancel" label="取消" variant="tertiary" onPress={request} disabled={busy()} />
+        </>} />
+    </If>
   </>}</Dlg>;
 }
 
-function BlockedDialog(props: { what: "passkey" | "github"; name: string; canAddPasskey: boolean; close: () => void }) {
+function BlockedBody(props: { what: "passkey" | "github"; name: string; canAddPasskey: boolean; close: () => void }) {
   const body = () => props.what === "github"
     ? `「${props.name}」是你唯一的登录方式。请先添加一个通行密钥，再取消关联它。`
     : props.canAddPasskey
       ? `「${props.name}」是你唯一的登录方式。请先添加另一个通行密钥，或者关联 GitHub，再删除它。`
       : `「${props.name}」是你唯一的登录方式。请先在另一台设备上添加通行密钥，或者关联 GitHub，再删除它。`;
-  return <Dlg id="login-blocked-dialog" title={props.what === "github" ? "无法取消关联" : "无法删除"} close={props.close} height={176}>{request => <>
+  return <>
     <Fields>
       <Text testID="login-blocked-body" class={"text-subtitle " + (onSheet() ? "text-sm leading-[22px]" : "text-sm leading-5")}>{body()}</Text>
     </Fields>
     <Actions
-      desktop={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={request} />}
-      mobile={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={request} />} />
-  </>}</Dlg>;
+      desktop={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={props.close} />}
+      mobile={<Btn testID="login-blocked-ok" label="知道了" variant="primary" onPress={props.close} />} />
+  </>;
+}
+
+function BlockedDialog(props: { what: "passkey" | "github"; name: string; canAddPasskey: boolean; close: () => void }) {
+  return <Dlg id="login-blocked-dialog" title={props.what === "github" ? "无法取消关联" : "无法删除"} close={props.close} height={176}>
+    {request => <BlockedBody what={props.what} name={props.name} canAddPasskey={props.canAddPasskey} close={request} />}
+  </Dlg>;
 }
 
 function RegenerateShowStep(props: {
@@ -936,17 +966,10 @@ function PasskeyRow(props: { method: Extract<LoginMethod, { kind: "passkey" }>; 
   const name = () => passkeyName(props.method);
   const phone = onSheet();
   return <MethodRow id={`login-passkey:${props.method.id}`} glyph="key" name={name()} meta={methodMeta(props.method, Date.now())} first={props.first}>
-    <If when={!phone} else={<>
-      <View ref={touch(`login-passkey-menu:${props.method.id}`)} testID={`login-passkey-menu:${props.method.id}`} role="button" accessibilityLabel={`${name()} 的更多操作`} onPress={() => menu.set(true)}
+    <If when={!phone} else={
+      <View ref={touch(`login-passkey-menu:${props.method.id}`)} testID={`login-passkey-menu:${props.method.id}`} role="button" accessibilityLabel={`${name()} 的更多操作`} onPress={props.onDelete}
         class="shrink-0 items-center justify-center rounded-full active:bg-fill" style={{ width: 44, height: 44 }}><Glyph name="more" size={18} tint="subtitle" /></View>
-      <If when={menu()}>
-        <SheetFrame open title={name()} onClose={() => menu.set(false)} testID={`login-passkey-actions:${props.method.id}`}>
-          <View style={{ opacity: props.last ? 0.45 : 1 }}>
-            <ActionRow label="删除" danger testID={`login-passkey-delete:${props.method.id}`} onPress={() => { menu.set(false); props.onDelete(); }} />
-          </View>
-        </SheetFrame>
-      </If>
-    </>}>
+    }>
       <Popover open={menu()} onOpenChange={({ open }) => menu.set(open)} placement="bottom" align="end"
         trigger={<View testID={`login-passkey-menu:${props.method.id}`} role="button" accessibilityLabel={`${name()} 的更多操作`}
           class="h-8 w-8 items-center justify-center rounded-full hover:bg-fill-weak active:bg-fill"><Glyph name="more" size={18} tint="subtitle" /></View>}
@@ -1245,7 +1268,7 @@ function Live(props: { port: LoginMethodsPort }) {
     dialog.set(null);
   };
   const askDelete = (method: Extract<LoginMethod, { kind: "passkey" }>) => {
-    if (removalDecision(list(), method.id) === "last") dialog.set({ kind: "blocked", what: "passkey", name: passkeyName(method) });
+    if (!onSheet() && only(method.id)) dialog.set({ kind: "blocked", what: "passkey", name: passkeyName(method) });
     else dialog.set({ kind: "delete", id: method.id, name: passkeyName(method) });
   };
   const unlink = async (method: Extract<LoginMethod, { kind: "github" }>) => {
@@ -1296,7 +1319,7 @@ function Live(props: { port: LoginMethodsPort }) {
         hasEmail={address => emails().some(method => method.address.trim().toLowerCase() === address.trim().toLowerCase())} />
     </If>
     <If when={(() => { const d = current(); return d?.kind === "delete" ? d : null; })()}>{d =>
-      <DeletePasskeyDialog port={port} id={d().id} name={d().name} close={close} refresh={refresh} has={id => list().some(method => method.id === id)} onReauth={reverify}
+      <DeletePasskeyDialog port={port} id={d().id} last={only(d().id)} name={d().name} close={close} refresh={refresh} has={id => list().some(method => method.id === id)} onReauth={reverify}
         blocked={() => dialog.set({ kind: "blocked", what: "passkey", name: d().name })} />}</If>
     <If when={(() => { const d = current(); return d?.kind === "blocked" ? d : null; })()}>{d =>
       <BlockedDialog what={d().what} name={d().name} canAddPasskey={port.canAddPasskey} close={close} />}</If>

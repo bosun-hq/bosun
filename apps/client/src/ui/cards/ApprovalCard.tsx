@@ -123,7 +123,7 @@ function AllowMoreMenu(props: {
               class="min-h-9 flex-col justify-center rounded-lg px-2.5 py-1.5 hover:bg-fill-weak focus:bg-fill-weak active:bg-fill-weak disabled:opacity-[.45]"
             >
               <Text class="text-sm font-medium text-title">{allowItemText[scope()].title(props.item())}</Text>
-              <If when={allowItemText[scope()].note}>{(note) => <Text class="text-xs text-description">{note()}</Text>}</If>
+              <Text class="text-xs text-description">{allowItemText[scope()].note(props.item())}</Text>
             </MenuItem>
           )}
         </Each>
