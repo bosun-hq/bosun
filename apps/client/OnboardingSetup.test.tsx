@@ -114,6 +114,8 @@ test("a usable partial CLI list cannot finish setup until the completed inventor
   const app = await start("partial");
   await app.waitFor("text:开发机 MacBook Pro");
   await app.waitFor("id:onboarding-scanning");
+  await app.waitFor("id:onboarding-runtime:claude");
+  expect(app.shows("text:已检测到 1 个运行时，正在检查其他 CLI…")).toBe(true);
   expect(app.shows("id:onboarding-empty")).toBe(false);
   for (const id of ["onboarding-continue", "onboarding-step:2"]) {
     await expect(app.press("id:" + id)).rejects.toThrow(/disabled/);

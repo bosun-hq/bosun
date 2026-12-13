@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { newThread } from "@bosun/identity";
-import { resultCommandId, userMessageItemId } from "@bosun/protocol";
+import { addEntry, buildCommand, createDevice, deviceSigner, joinRequest, newThread, openCommand } from "@bosun/identity";
+import { resultCommandId, userMessageItemId, type CommandEnvelope } from "@bosun/protocol";
+import { CommandClient } from "../../apps/client/src/commands/client";
 import {
   FirstMessageJournal, firstMessageCommand, type FirstMessageInput,
 } from "../../apps/client/src/commands/first-message-journal";
 import type { CommandResult } from "../../apps/client/src/commands/result";
 import type { ChatSettingsBridge } from "../../apps/client/src/data/chatSettings";
+import { createFakeClientIdentity } from "../../apps/client/src/identity/fake";
 
 const account = "acc_" + "a".repeat(26);
 const deviceId = "dev_" + "b".repeat(26);
@@ -50,6 +52,46 @@ function resultFor(entry: FirstMessageInput, phase: "create" | "send") {
   };
   return { envelope, result };
 }
+
+test("the first send waits for a verified device-list write, then signs and delivers exactly one create and one message", async () => {
+  const { client: identity, machine, inviter, list } = await createFakeClientIdentity();
+  const journal = new FirstMessageJournal(new Settings(), identity);
+  const sent: CommandEnvelope[] = [];
+  const commands = new CommandClient(identity, {
+    send(envelope) {
+      const { body } = openCommand(envelope, { list, me: machine });
+      sent.push(envelope);
+      const reply = buildCommand({
+        list, from: machine, to: identity.deviceId, id: resultCommandId(envelope),
+        body: {
+          op: "command_result", replyTo: envelope.id, outcome: "accepted", at: Date.now(), thread: body.thread,
+          ...(body.op === "send" ? { disposition: "dispatched", item: userMessageItemId(envelope) } : { disposition: "applied" }),
+        },
+      });
+      void commands.receiveResult(reply);
+      return true;
+    },
+  }, 2_000, journal);
+  try {
+    const entry = addEntry(list, deviceSigner(inviter), joinRequest(createDevice("client"), identity.account), 4);
+    list.append(entry);
+    const committing = identity.applyDeviceEntry(entry);
+    expect(identity.status).toBe("list_behind");
+    const prepared: { thread: string; item?: string }[] = [];
+    const first = commands.startProjectThread({
+      machineId: machine.device, projectId: "prj_test", runtime: "codex",
+    }, "首次发送", undefined, value => prepared.push(value));
+    expect(sent).toHaveLength(0);
+    const [, result] = await Promise.all([committing, first]);
+    expect(result.message).toBe("accepted");
+    expect(sent).toHaveLength(2);
+    const [create, send] = sent.map(raw => openCommand(raw, { list, me: machine }).body);
+    expect(create).toMatchObject({ op: "thread_create", thread: result.thread, project: "prj_test", runtime: "codex" });
+    expect(send).toMatchObject({ op: "send", thread: result.thread, text: "首次发送", delivery: "new" });
+    expect(prepared).toEqual([{ thread: result.thread, item: userMessageItemId(sent[1]!) }]);
+    expect(await journal.list()).toEqual([]);
+  } finally { commands.close(); }
+});
 
 test("reopening retains both commands and advances only after durable results", async () => {
   const store = new Settings();

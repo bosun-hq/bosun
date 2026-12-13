@@ -5,7 +5,8 @@ import { Sheet } from "nsh/base";
 import { runningRelationships, threadRelationships, type RelationshipRow } from "../../data/threadRelationships";
 import type { SubtaskState } from "../../data/types";
 import type { Store } from "../../store";
-import { Dot, Icon, seriesColor } from "../kit";
+import { Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { subtaskLook } from "../SubtaskCard";
 import { StatePill, TOUCH } from "./kit";
 import { touch } from "./touch";
@@ -64,7 +65,7 @@ export function RelationshipsSheet(props: { store: Store; open: boolean; onClose
                 <View ref={touch(`child:${row().id}`)} role={target() ? "button" : undefined} accessible testID={`child:${row().id}`}
                   accessibilityLabel={row().title} onPress={target() ? () => reveal(target()!) : undefined}
                   class="flex-row items-center gap-3 border-b border-hairline py-2.5 active:bg-fill-weak" style={{ minHeight: 52 }}>
-                  <Dot color={seriesColor(row().runtime || row().title)} size={8} />
+                  <RuntimeLogo runtime={row().runtime || row().title} size={16} />
                   <View class="min-w-0 flex-1 gap-0.5">
                     <Text class="truncate text-[17px] text-title">{row().title}</Text>
                     <Text class="truncate text-[13px] text-description">{[s.machineLabel(row().machine), row().runtime].filter(Boolean).join(" · ")}</Text>

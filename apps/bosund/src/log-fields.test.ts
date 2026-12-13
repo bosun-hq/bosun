@@ -128,12 +128,11 @@ test("inventory refresh and cache filesystem failures emit one line with only a 
       readFileSync(join(home, multiline, "missing"));
       return [];
     };
-    inventory.refreshUsage = async () => { throw Object.assign(new Error(multiline), { code: multiline }); };
+    inventory.refreshUsage = async () => { throw new Error("A runtime tick must not start a history scan"); };
     receiver.refreshRuntimeInventory();
     // refreshRuntimeInventory schedules promise callbacks, just as its periodic production caller does.
     await Bun.sleep(0);
     expect([...logs].sort()).toEqual([
-      "local usage scan failed code=unknown",
       "runtime inventory refresh failed code=path_unavailable",
     ]);
     expect(logs.every(oneLine)).toBe(true);

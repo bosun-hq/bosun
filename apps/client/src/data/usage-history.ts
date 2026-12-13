@@ -1,18 +1,19 @@
 import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_CLOCK_SKEW_MS, USAGE_DAYS, USAGE_STALE_MS,
   type UsageModelBucket, type UsageRuntime, type UsageSummaryDay, type UsageSummaryHour } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
-import { visibleRuntimes } from "../models";
+import { codexProbeFailed, visibleRuntimes } from "../models";
 import type { UsageDay } from "./limits";
 import { runtimeNames } from "./runtime-labels";
 import type { Machine } from "./types";
 import { hourKey, lastHours, localDay, rangeLength, type UsageFilter, type UsageRange, type UsageTab } from "./usageModel";
-import { RUNTIMES, runtimeByLabel } from "./runtime-registry";
+import { LOGIN_PROBE_RUNTIME, RUNTIMES, runtimeByLabel } from "./runtime-registry";
 
 /** Historical providers remain selectable after sign-out. Explicitly disabled runtimes stay hidden. */
 export function usageBarRuntimes(machines: readonly Machine[], machineId: string | null, tab: UsageTab) {
   const scoped = machines.filter(machine => !machineId || machineId === machine.id);
   const seen = new Set(scoped.flatMap(machine => {
     const active = visibleRuntimes(machine).map(row => row.id);
+    if (codexProbeFailed(machine)) active.push(LOGIN_PROBE_RUNTIME.id);
     if (tab === "limits") return active;
     return [
       ...active,

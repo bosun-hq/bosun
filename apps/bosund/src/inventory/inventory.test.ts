@@ -738,6 +738,90 @@ test("a Codex paid route preserves native window denial without marking the acco
 });
 
 
+test("an unavailable Codex quota read preserves the verified weekly balance only until its original reset", async () => {
+  fakeBinary("codex", 'echo "codex-cli 0.172.0"');
+  let at = NOW;
+  let fail = false;
+  const service = new InventoryService({
+    paths: null, sources: {}, env: env(), now: () => at,
+    probe: { ...hermetic, now: () => at, readCodexAccount: async () => {
+      if (fail) throw new Error("app-server probe timed out");
+      return codexAccount;
+    } },
+  });
+  try {
+    await service.refreshRuntimes(true);
+    expect(await service.refreshRuntimeQuota("codex", () => true)).toBeTrue();
+    const previous = service.rateLimits();
+    expect(previous).toMatchObject([{ window: "weekly", at, utilization: 0.13 }]);
+    at += 30_000;
+    fail = true;
+    expect(await service.refreshRuntimeQuota("codex", () => true)).toBeFalse();
+    expect(service.rateLimits()).toEqual(previous);
+    at = previous[0]!.resetAt!;
+    expect(service.rateLimits()[0]?.utilization).toBeNull();
+  } finally { service.close(); }
+});
+
+test("a retry cannot restore a signed-out account, outlive a connection or retry a valid login response", async () => {
+  const delayed = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  let mode = "signed-in";
+  const service = new InventoryService({
+    paths: null, sources: {}, env: env(),
+    probe: { ...hermetic, extraCandidates: { codex: [process.execPath] },
+      run: async () => ({ exitCode: 0, timedOut: false, stdout: "0.172.0", stderr: "" }),
+      readCodexAccount: async () => {
+        calls++;
+        if (mode === "timeout") throw new Error("transport");
+        if (mode === "429") throw Object.assign(new Error("HTTP 429"), { status: 429 });
+        if (mode === "account_changed") return { account: null, rateLimits: null, catalogProblem: "account_changed" };
+        if (mode === "signed-out") return { account: { account: null }, rateLimits: null };
+        if (mode === "apiKey") return { account: { account: { type: "apiKey" } }, rateLimits: null };
+        if (mode === "delayed") { started.resolve(); await delayed.promise; }
+        return codexAccount;
+      },
+    },
+  });
+  const retry = () => service.retryCodexInventory(() => true);
+  try {
+    await service.refreshRuntimes(true);
+    expect(service.accountFor("codex")).not.toBe("unknown");
+    mode = "timeout";
+    await service.refreshRuntimes(true);
+    expect(service.accountFor("codex")).toBe("unknown");
+    mode = "delayed";
+    const pending = retry();
+    await started.promise;
+    mode = "signed-out";
+    await service.refreshRuntimes(true);
+    delayed.resolve();
+    expect(await pending).toBeFalse();
+    expect(service.inventory().find(row => row.id === "codex")?.login).toBe("logged_out");
+    expect(service.accountFor("codex")).toBe("unknown");
+    expect(await retry()).toBeFalse();
+    for (const scenario of ["apiKey", "429", "account_changed"]) {
+      mode = scenario;
+      await service.refreshRuntimes(true);
+      expect(await retry()).toBeFalse();
+      expect(service.accountFor("codex")).toBe("unknown");
+    }
+    mode = "timeout";
+    await service.refreshRuntimes(true);
+    let connected = true;
+    const disconnected = service.retryCodexInventory(() => connected);
+    connected = false;
+    expect(await disconnected).toBeFalse();
+    expect(await retry()).toBeFalse();
+    await service.refreshRuntimes(true);
+    const closing = retry();
+    service.close();
+    expect(await closing).toBeFalse();
+    expect(calls).toBe(9);
+  } finally { delayed.resolve(); service.close(); }
+});
+
 test("refreshing a known account drops previous probe quotas when the runtime no longer reports them", async () => {
   fakeBinary("codex", `[ "$1" = "--version" ] && echo "codex-cli 0.169.0"`);
   let response: Awaited<ReturnType<CodexAccountReader>> = codexAccount;

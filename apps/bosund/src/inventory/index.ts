@@ -3,7 +3,6 @@
 // Discovery projects a minimized summary from this machine-local service.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"; // Atomic, mode-0600 cache replacement.
 import { dirname, join, resolve } from "node:path";
-import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS } from "@bosun/identity";
 import { codexStateHome } from "../adapters/codex/launch.ts";
 import type { ClaudeUsageAccount, QuotaSnapshot } from "../adapters/types.ts";
 import { type Env, userHome } from "../config.ts";
@@ -12,11 +11,12 @@ import type { RuntimeId } from "../runtimes.ts";
 import { VERSION } from "../version.ts";
 import { AccountRegistry } from "./accounts.ts";
 import { RateLimitBook } from "./ratelimits.ts";
-import { currentAgyRow, type ProbeOptions, type ProbedRuntime, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
+import { codexLoginProbeFailed, currentAgyRow, type ProbeOptions, type ProbedRuntime, type ProbeResult, probeRuntimeQuota, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
 import { extractRateLimitWait, type QuotaProbeOutcome } from "./runtime-quota-cadence.ts";
 import { currentClaudeQuota, freshQuotaTime, type CurrentRuntimeQuota } from "./runtime-quota-state.ts";
 import { normalizeClaudeQuotaEvent, type NativeClaudeQuotaWindow, type NativeRuntimeQuota } from "./runtime-quota-native.ts";
 import type { LocalUsageHistory } from "./usage-summary.ts";
+import { runUsageJob, selectedUsageSources } from "./usage-import.ts";
 import { type ScanStats, UsageStore, type UsageSources } from "./usage-store.ts";
 import {
   INVENTORY_SNAPSHOT_VERSION,
@@ -89,6 +89,8 @@ const LIVE_CLAUDE_QUOTA_CAP = 64;
 export class InventoryService {
   private runtimes: ProbedRuntime[] = [];
   private readonly firstRows = new Map<RuntimeId, ProbedRuntime>();
+  private scanGeneration = 0;
+  private codexRetryDue = false;
   private nativeQuota: NativeRuntimeQuota = {};
   private readonly claudeWindows = new Map<string, NativeClaudeQuotaWindow>();
   private codexAccountGeneration = 0;
@@ -99,6 +101,10 @@ export class InventoryService {
   private readonly now: () => number;
   private readonly sources: UsageSources;
   private scanning: Promise<ScanStats> | null = null;
+  private readonly usageLifetime = new AbortController();
+  private importing: { key: string; task: Promise<LocalUsageHistory | undefined> } | undefined;
+  private loadingCache: Promise<LocalUsageHistory | undefined> | undefined;
+  private imported: LocalUsageHistory | undefined;
   private closed = false;
 
   constructor(private readonly options: InventoryServiceOptions) {
@@ -122,6 +128,7 @@ export class InventoryService {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.usageLifetime.abort();
     const scanning = this.scanning;
     if (scanning) {
       const close = () => this.usage.close();
@@ -131,12 +138,35 @@ export class InventoryService {
 
   /** Probe Claude Code, Codex, DSH and the Antigravity CLI. Labels go to the local registry only. */
   async refreshRuntimes(skipQuota = false, onAvailable?: () => void): Promise<RuntimeInventory[]> {
+    const generation = ++this.scanGeneration;
+    this.codexRetryDue = false;
     const result = await probeRuntimes({ ...this.probeOptions(), skipQuota }, onAvailable && (row => {
-      if (this.closed || this.runtimes.length || !row.installed || !row.health.ok) return;
+      if (this.closed || generation !== this.scanGeneration || this.runtimes.length || !row.installed || !row.health.ok) return;
       this.firstRows.set(row.id, row);
       onAvailable();
     }));
     if (this.closed) return [];
+    if (generation !== this.scanGeneration) return this.inventory();
+    this.codexRetryDue = skipQuota && result.runtimes.some(codexLoginProbeFailed);
+    this.applyProbe(result, skipQuota ? "inventory" : "combined");
+    return this.inventory();
+  }
+
+  /** One fresh account read after publishing the first result. Never infer login from a prior scan. */
+  async retryCodexInventory(connected: () => boolean): Promise<boolean> {
+    if (!this.codexRetryDue || this.closed || !connected()) return false;
+    this.codexRetryDue = false;
+    const generation = this.scanGeneration;
+    const current = () => !this.closed && generation === this.scanGeneration && connected();
+    await Bun.sleep(500);
+    if (!current()) return false;
+    const result = await probeRuntimes({ ...this.probeOptions(), skipQuota: true }, undefined, CODEX.id);
+    if (!current() || !result.runtimes.length) return false;
+    this.applyProbe(result, "retry");
+    return true;
+  }
+
+  private applyProbe(result: ProbeResult, mode: "inventory" | "combined" | "retry"): void {
     const codex = this.accountFor(CODEX.id);
     const claude = this.accountFor(CLAUDE.id);
     const previous = this.runtimes.find(runtime => runtime.id === CODEX.id);
@@ -152,7 +182,9 @@ export class InventoryService {
         this.options.onCodexCatalogProblem?.(problem, !!current.models);
       }
     }
-    this.runtimes = result.runtimes;
+    this.runtimes = mode === "retry" && current
+      ? this.runtimes.map(row => row.id === CODEX.id ? current : row)
+      : result.runtimes;
     this.firstRows.clear();
     if (this.accountFor(CODEX.id) !== codex) {
       this.codexAccountGeneration++;
@@ -163,13 +195,13 @@ export class InventoryService {
       this.claudeWindows.clear();
       delete this.nativeQuota.claude;
     }
-    if (!skipQuota) this.nativeQuota = result.runtimeQuota;
+    if (mode === "combined") this.nativeQuota = result.runtimeQuota;
     const at = this.now();
     for (const runtime of result.runtimes) {
       const active = runtime.accounts[0];
       if (active) {
-        if (runtime.id === CODEX.id) this.usage.noteCodexAccount(active.id);
-        if (!skipQuota) this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
+        if (runtime.id === CODEX.id) this.noteAccount(() => this.usage.noteCodexAccount(active.id));
+        if (mode === "combined") this.book.replaceProbeWindows(runtime.id, active.id, result.rateLimits);
       }
       for (const account of runtime.accounts) {
         try {
@@ -181,11 +213,11 @@ export class InventoryService {
     }
     for (const obs of result.rateLimits) this.book.observe(obs);
     this.saveRateLimits();
-    return this.inventory();
   }
 
   /** Incremental scan of the session logs; concurrent calls share one scan. */
   async scanUsage(): Promise<ScanStats> {
+    if (this.importing) await this.importing.task;
     this.scanning ??= (async () => {
       try {
         const stats = await this.usage.scan(this.sources);
@@ -202,31 +234,65 @@ export class InventoryService {
   async refreshUsage(): Promise<LocalUsageHistory | undefined> {
     await this.scanUsage();
     if (this.closed) return undefined;
-    const at = this.now();
-    const through = this.usage.day(at);
-    const from = shiftUsageDay(through, 1 - USAGE_DAYS);
-    const extendedFrom = shiftUsageDay(through, 1 - USAGE_EXTENDED_DAYS);
-    const calendarFrom = shiftUsageDay(through, 1 - USAGE_CALENDAR_DAYS);
-    const hourThrough = Math.floor(at / USAGE_HOUR_MS) * USAGE_HOUR_MS;
-    const hourFrom = hourThrough - (USAGE_HOURS - 1) * USAGE_HOUR_MS;
-    return {
-      at, from, through, rows: this.usage.rows({ sinceDay: extendedFrom, untilDay: through }),
-      calendar: { from: calendarFrom, rows: this.usage.rows({ sinceDay: calendarFrom, untilDay: shiftUsageDay(extendedFrom, -1) }) },
-      publicModels: {
-        days: this.usage.rows({ sinceDay: extendedFrom, untilDay: through, publicModels: true }),
-        hours: this.usage.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough, publicModels: true }),
-      },
-      extended: { from: extendedFrom, hourFrom, hourThrough,
-        rows: this.usage.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough }),
-        ...(this.usage.hasLegacyDailyRows(this.usage.day(hourFrom), through) && { hoursIncomplete: true }) },
-    };
+    return this.usage.history(this.now());
+  }
+
+  /** No history scan, directory walk or worker startup on a fresh installation. */
+  async cachedUsage(): Promise<LocalUsageHistory | undefined> {
+    if (this.closed) return;
+    if (this.imported) return this.imported;
+    const path = this.options.paths?.usageDb;
+    if (!path || !this.usage.hasImport()) return;
+    this.loadingCache ??= runUsageJob({ path }, this.usageLifetime.signal)
+      .then(cached => this.imported ??= cached?.history, error => {
+        // A damaged snapshot must not prevent startup or trigger a fallback scan.
+        this.options.onPersistenceError?.(inventoryFailureCode(error));
+        return undefined;
+      })
+      .finally(() => { this.loadingCache = undefined; });
+    return this.loadingCache;
+  }
+
+  async importUsage(enabled: readonly string[]): Promise<LocalUsageHistory | undefined> {
+    if (this.closed) return;
+    const selection = selectedUsageSources(enabled, this.sources);
+    if (!selection.ids.length) return;
+    const key = selection.ids.join(",");
+    if (this.importing) {
+      if (this.importing.key === key) return this.importing.task;
+      throw new Error("A usage import is already running");
+    }
+    const task = (async () => {
+      if (this.scanning) await this.scanning;
+      const result = await runUsageJob({
+        path: this.options.paths?.usageDb ?? ":memory:", scan: { ...selection, at: this.now() },
+        ...(this.options.timeZone && { timeZone: this.options.timeZone }),
+      }, this.usageLifetime.signal);
+      if (this.closed || !result) return;
+      for (const obs of result.rateLimits) this.book.observe(obs);
+      this.saveRateLimits();
+      this.imported = result.history;
+      return this.imported;
+    })().finally(() => { this.importing = undefined; });
+    this.importing = { key, task };
+    return task;
   }
 
   noteClaudeUsageAccount(binding: ClaudeUsageAccount): void {
+    this.noteAccount(() => this.usage.noteClaudeUsageAccount(binding));
+  }
+
+  /** Never block the daemon waiting for the worker's WAL write lock. Retry a contended binding after it closes. */
+  private noteAccount(write: () => void): void {
     if (this.closed) return;
     try {
-      this.usage.noteClaudeUsageAccount(binding);
+      write();
     } catch (error) {
+      if (this.importing && (error as { code?: string }).code === "SQLITE_BUSY") {
+        const retry = () => this.noteAccount(write);
+        void this.importing.task.then(retry, retry);
+        return;
+      }
       this.options.onPersistenceError?.(inventoryFailureCode(error));
     }
   }
@@ -263,11 +329,13 @@ export class InventoryService {
     if (this.closed || !connected() || generation() !== before || this.quotaLogin(runtime)?.accounts[0]?.id !== expected.id) {
       return { ok: false };
     }
-    const legacy = result?.rateLimits ?? [];
+    // An unsuccessful read is not an authoritative list of empty windows.
+    // Keep existing observations at their original expiry and account binding.
+    if (!result) return { ok: false };
+    const legacy = result.rateLimits;
     this.book.replaceProbeWindows(runtime, expected.id, legacy);
     for (const observation of legacy) this.book.observe(observation);
     this.saveRateLimits();
-    if (!result) return { ok: false };
     this.nativeQuota = { ...this.nativeQuota, ...result.quota };
     return { ok: true };
   }

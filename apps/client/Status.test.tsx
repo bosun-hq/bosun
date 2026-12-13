@@ -48,6 +48,7 @@ test("quota summary and detail show resets, limits, scheduled continues and stal
   // 30 minutes (#553) is named on its own account even under a fresh block, and nothing says 更新时间未知.
   for (const [runtime, title] of [["Claude Code", "Claude 额度"], ["Codex", "Codex 额度"], ["DSH", "DSH 用量"]]) {
     expect(app.shows(`id:quota-block:${runtime} >> text:${title}`)).toBe(true);
+    expect(app.shows(`id:quota-heading-logo:${runtime}`)).toBe(true);
   }
   expect(app.texts().filter((t) => t.startsWith("更新于")).length).toBe(4); // three block headers and the 3 h old Claude account
   expect(app.texts()).not.toContain("更新时间未知");

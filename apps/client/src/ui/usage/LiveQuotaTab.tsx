@@ -14,7 +14,7 @@ import { RUNTIMES } from "../../data/runtime-registry";
 import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import type { FishToken } from "../charts/fish/palette";
-import { fishColor } from "../charts/fish/style";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { Button } from "../kit";
 import { createLoadPhase, SkeletonBar, SkeletonRows } from "../loadState";
@@ -167,7 +167,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
         <If when={row().live}>{group => (
           <View testID={`quota-runtime:${group().runtime}`} class="gap-1">
             <View class="flex-row flex-wrap items-center gap-2">
-              <View class="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: fishColor(runtimeToken(group().runtime)) }} />
+              <RuntimeLogo runtime={group().runtime} size={16} testID={`usage-quota-logo:${group().runtime}`} />
               <Text class="text-[14.5px] font-semibold leading-5 text-title">{group().runtime}</Text>
               <If when={group().accounts > 0}>
                 <Text class="text-[13px] text-description" style={num}>

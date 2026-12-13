@@ -5,7 +5,8 @@ import shieldCheck from "../../../assets/icons/shield-check.svg";
 import shieldMinus from "../../../assets/icons/shield-minus.svg";
 import shieldX from "../../../assets/icons/shield-x.svg";
 import type { Store } from "../../store";
-import { Badge, Dot, Icon, type IconName, ink, seriesColor } from "../kit";
+import { Badge, Icon, type IconName, ink } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import type { PressProps } from "../decisionGuard";
 import { RawLines } from "../RawLines";
 import type { ReceiptTone } from "./approvalView";
@@ -103,7 +104,7 @@ export function ChoiceButton(props: {
   );
 }
 
-/** "提问 · Mac mini · ● Claude Code" — truncates the title/machine segment before squeezing the badge on narrow columns. */
+/** "提问 · Mac mini · Claude Code" — truncates the title/machine segment before squeezing the badge on narrow columns. */
 export function Origin(props: { what: string; machine: string; runtime: string }) {
   const lead = () => [props.what, props.machine].filter(Boolean).join(" · ");
   return (
@@ -111,7 +112,7 @@ export function Origin(props: { what: string; machine: string; runtime: string }
       <Text class="min-w-0 shrink truncate line-clamp-1 text-[13px] text-subtitle">{lead()}</Text>
       <If when={props.runtime}>
         <Text class="shrink-0 text-[13px] text-subtitle">·</Text>
-        <View class="shrink-0"><Dot color={seriesColor(props.runtime)} size={7} /></View>
+        <View class="shrink-0"><RuntimeLogo runtime={props.runtime} size={14} /></View>
         <Text class="min-w-0 shrink truncate line-clamp-1 text-[13px] text-subtitle">{props.runtime}</Text>
       </If>
     </View>

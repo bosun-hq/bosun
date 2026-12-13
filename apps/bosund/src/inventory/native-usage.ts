@@ -73,6 +73,8 @@ function fields(bytes: Uint8Array) {
 function* agy(db: Database): Generator<Reading> {
   // steps.metadata: 1 = creation timestamp, 9 = model usage. The cache
   // count is additional to the uncached prompt. Output already includes reasoning.
+  // The conversations glob can also match unrelated SQLite databases.
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'").get()) return;
   const models = new Map<string, string>();
   const decoder = new TextDecoder();
   if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gen_metadata'").get()) {
@@ -103,8 +105,10 @@ function* agy(db: Database): Generator<Reading> {
 
 function* opencode(db: Database): Generator<Reading> {
   // The v2 migration retains the old table. Both copies have the same message id.
+  let found = false;
   for (const table of ["session_message", "message"]) {
     if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+    found = true;
     const modern = table === "session_message";
     const rows = db.query<{ id: string; ts: number; model: string; tokens: string; cost: number | null }, []>(`
       SELECT id, time_created AS ts, json_extract(data, '${modern ? "$.model.id" : "$.modelID"}') AS model,
@@ -122,13 +126,14 @@ function* opencode(db: Database): Generator<Reading> {
       } catch { /* No usable counters. */ }
     }
   }
+  if (!found) throw new Error("Unsupported OpenCode usage database");
 }
 
 async function grok(path: string): Promise<Reading[]> {
   const file = Bun.file(path);
-  if (file.size > 16 * 1024 ** 2) return [];
+  if (file.size > 16 * 1024 ** 2) throw new Error("Usage file too large");
   const { sessionId, turns } = await file.json();
-  if (typeof sessionId !== "string" || !sessionId || !Array.isArray(turns)) return [];
+  if (typeof sessionId !== "string" || !sessionId || !Array.isArray(turns)) throw new Error("Unsupported usage file");
   const result: Reading[] = [];
   // usage.json repeats the session sum. Only timestamped turns enter history.
   for (const turn of turns) {
@@ -143,11 +148,15 @@ async function grok(path: string): Promise<Reading[]> {
   return result;
 }
 
-async function paths(root: string, pattern: string): Promise<string[]> {
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+
+async function paths(root: string, pattern: string, strict: boolean): Promise<string[]> {
   const out: string[] = [];
   try {
     for await (const path of new Glob(pattern).scan({ cwd: root, absolute: true, onlyFiles: true, followSymlinks: false })) out.push(path);
-  } catch { /* This runtime may never have been installed. */ }
+  } catch (error) {
+    if (strict && !missing(error)) throw error;
+  }
   return out;
 }
 
@@ -173,7 +182,7 @@ export class NativeUsage {
   days: UsageRow[] = [];
   hours: UsageHourRow[] = [];
 
-  async scan(sources: NativeUsageSources, dayOf: (ts: number) => string) {
+  async scan(sources: NativeUsageSources, dayOf: (ts: number) => string, strict = false) {
     const days = new Map<string, UsageRow>();
     const hours = new Map<string, UsageHourRow>();
     const seen = new Set<string>();
@@ -182,14 +191,22 @@ export class NativeUsage {
       const cached = this.cache.get(path);
       let snapshot = cached;
       try {
-        const wal = runtime === GROK.id ? "" : await stamp(path + "-wal").catch(() => "");
+        const wal = runtime === GROK.id ? "" : await stamp(path + "-wal").catch(error => {
+          if (!missing(error)) throw error;
+          return "";
+        });
         const version = await stamp(path) + ":" + wal;
         if (!cached || cached.stamp !== version) {
           const rows = runtime === GROK.id ? await grok(path) : readDb(path, !!wal, runtime === AGY.id ? agy : opencode);
           snapshot = { stamp: version, rows: rows.map(r => ({ ...r, key: hash(runtime + "/" + r.key),
             model: isUsageModelId(runtime, r.model) ? r.model : "unknown" })) };
         }
-      } catch { /* A busy or upgrading database must not blank unrelated history. */ }
+      } catch (error) {
+        // A fresh import worker has no in-memory fallback. Never replace its last
+        // complete snapshot with partial totals when a selected source fails.
+        // OpenCode's fixed path, unlike files found by the globs, may not exist yet.
+        if (strict && !(runtime === OPENCODE.id && missing(error))) throw error;
+      }
       if (!snapshot) return;
       next.set(path, snapshot);
       for (const row of snapshot.rows) {
@@ -221,10 +238,10 @@ export class NativeUsage {
       }
     };
     for (const root of sources.agyConversations ?? []) {
-      for (const path of await paths(root, "*.db")) await collect(AGY.id, path);
+      for (const path of await paths(root, "*.db", strict)) await collect(AGY.id, path);
     }
     if (sources.opencodeDb) await collect(OPENCODE.id, sources.opencodeDb);
-    if (sources.grokSessions) for (const path of await paths(sources.grokSessions, "**/usage.json")) await collect(GROK.id, path);
+    if (sources.grokSessions) for (const path of await paths(sources.grokSessions, "**/usage.json", strict)) await collect(GROK.id, path);
     this.cache = next;
     this.days = [...days.values()];
     this.hours = [...hours.values()];

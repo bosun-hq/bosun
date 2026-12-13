@@ -156,7 +156,7 @@ export function usageForDiscovery(report: UsageSummary): UsageSummary & { native
 /** Sealed discovery receives only these fields. Raw source rows and account labels stay local. */
 export function summarizeUsage(
   history: LocalUsageHistory | undefined, runtimes: RuntimeInventory[], observations: RateLimitState[],
-  now: number, key: Uint8Array, foldHistoryAccounts = false,
+  now: number, key: Uint8Array, foldHistoryAccounts = false, disabled: readonly string[] = [],
 ): UsageSummary {
   const accounts: UsageSummaryAccount[] = [];
   const days: UsageSummaryDay[] = [];
@@ -168,9 +168,12 @@ export function summarizeUsage(
   for (const runtime of USAGE_RUNTIMES) {
     const local = runtimes.find(row => row.id === runtime && row.login === "logged_in");
     const active = local?.accounts[0]?.id;
-    const recent = (history?.rows ?? []).filter(row => row.runtime === runtime);
-    const prior = (history?.calendar?.rows ?? []).filter(row => row.runtime === runtime);
-    const hourly = (history?.extended?.rows ?? []).filter(row => row.runtime === runtime);
+    // Do not republish cached history after the operator disables its source.
+    // Live limit accounts must still participate in enforcement.
+    const visible = disabled.includes(runtime) ? undefined : history;
+    const recent = (visible?.rows ?? []).filter(row => row.runtime === runtime);
+    const prior = (visible?.calendar?.rows ?? []).filter(row => row.runtime === runtime);
+    const hourly = (visible?.extended?.rows ?? []).filter(row => row.runtime === runtime);
     const observationsForRuntime = currentWindows(observations.filter(row => row.runtime === runtime), now)
       .sort((a, b) => b.at - a.at || a.account.localeCompare(b.account));
     // Native history has no verified account identity or live quota windows.
@@ -198,10 +201,10 @@ export function summarizeUsage(
       .map(({ start, fastExtraUsd: _premium, ...sum }) => ({ day: start, ...sum })));
     hours.push(...rollUp(hourly, runtime, row => row.hour, aliases, foldHistoryAccounts)
       .map(({ start, ...sum }) => ({ hour: start, ...sum })));
-    if (history?.publicModels) {
-      const from = history.extended?.from ?? history.from;
-      const reportDays = history.publicModels.days.filter(row => row.runtime === runtime && row.day >= from);
-      const reportHours = history.extended ? history.publicModels.hours.filter(row => row.runtime === runtime) : [];
+    if (visible?.publicModels) {
+      const from = visible.extended?.from ?? visible.from;
+      const reportDays = visible.publicModels.days.filter(row => row.runtime === runtime && row.day >= from);
+      const reportHours = visible.extended ? visible.publicModels.hours.filter(row => row.runtime === runtime) : [];
       modelDays.push(...rollUpModels(reportDays, runtime, row => row.day, aliases, foldHistoryAccounts)
         .map(({ start, ...sum }) => ({ day: start, ...sum })));
       modelHours.push(...rollUpModels(reportHours, runtime, row => row.hour, aliases, foldHistoryAccounts)

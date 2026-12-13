@@ -117,8 +117,9 @@ type RuntimeSpec = {
   experimental?: true;
   /** Signed API-key authentication can enable dispatch without a subscription account. */
   apiKeyAuth?: true;
-  /** Status bar brand asset. Other runtimes keep their registry glyph. */
-  statusLogo?: "antigravityLogo" | "claudeLogo" | "codexLogo" | "cursorLogo" | "openCodeLogo";
+  /** Shared brand asset. Runtimes without a verified logo use a neutral terminal mark. */
+  statusLogo?: "antigravityLogo" | "claudeLogo" | "codexLogo" | "cursorLogo" | "deepSeekLogo" |
+    "grokLogo" | "kiroLogo" | "museLogo" | "openCodeLogo" | "piLogo";
   /** The mark in the model pickers. */
   mark: { icon: MarkGlyph; color: MarkColor; tile: string };
   series?: RuntimeSeries;
@@ -266,6 +267,7 @@ const ENTRIES = {
   },
   dsh: {
     label: "DSH",
+    statusLogo: "deepSeekLogo",
     shortLabel: "DSH",
     mark: { icon: "diff", color: "series-dsh", tile: "bg-series-dsh/15" },
     series: { match: "DSH", precedence: 2, dot: "bg-series-dsh", tile: "bg-series-dsh/15", ink: "series-dsh", chart: "fish-3" },
@@ -399,6 +401,7 @@ const ENTRIES = {
   },
   grok: {
     label: "Grok",
+    statusLogo: "grokLogo",
     shortLabel: "Grok",
     experimental: true,
     mark: { icon: "x", color: "fish-4", tile: "bg-fish-4/15" },
@@ -425,6 +428,7 @@ const ENTRIES = {
   },
   kiro: {
     label: "Kiro",
+    statusLogo: "kiroLogo",
     shortLabel: "Kiro",
     experimental: true,
     mark: { icon: "branch", color: "fish-5", tile: "bg-fish-5/15" },
@@ -447,6 +451,7 @@ const ENTRIES = {
   },
   pi: {
     label: "Pi",
+    statusLogo: "piLogo",
     shortLabel: "Pi",
     experimental: true,
     mark: { icon: "cpu", color: "fish-6", tile: "bg-fish-6/15" },
@@ -480,6 +485,7 @@ const ENTRIES = {
   },
   muse: {
     label: "Muse Code",
+    statusLogo: "museLogo",
     shortLabel: "Muse",
     experimental: true,
     mark: { icon: "bulb", color: "fish-7", tile: "bg-fish-7/15" },
@@ -543,6 +549,8 @@ export const runtimeNames = Object.fromEntries(RUNTIMES.map(runtime => [runtime.
 
 /** What a header written before runtimes were named runs, and what a new thread falls back to. */
 export const DEFAULT_RUNTIME: Runtime = ENTRIES.claude.label;
+/** Only this provider currently advertises recoverable login probe failures in signed inventory. */
+export const LOGIN_PROBE_RUNTIME = { id: "codex", label: ENTRIES.codex.label } as const;
 const defaultMark = ENTRIES.claude.mark;
 
 /** The id under which a runtime's built-in tools are recorded. */

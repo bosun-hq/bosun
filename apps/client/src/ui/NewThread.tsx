@@ -12,11 +12,12 @@ import { runningWarning, sharedLabel, SHARING_LIMITS } from "../data/workspace-s
 import { createWorkspaceChoice, type WorkspaceChoiceModel } from "./newThreadWorkspace";
 import { newThreadDestination, newThreadUploadKey } from "./newThreadUpload";
 import { AttachPicker, BaseControl } from "./AttachWorkspace";
-import { runtimeNames } from "../data/runtime-labels";
+import { LOGIN_PROBE_RUNTIME, runtimeNames } from "../data/runtime-registry";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
-import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
+import { recheckRuntimes } from "./RuntimeRetry";
+import { codexProbeFailed, carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
-import type { ProfileId } from "@bosun/protocol";
+import { ProtocolError, type ProfileId } from "@bosun/protocol";
 import { Bullets, Modal } from "./settings/AccountPage";
 import { threadTarget, type Picker } from "../projects/picker";
 import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../projects/scratch";
@@ -65,10 +66,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const c = p.choice();
     return c?.kind === "project" ? c.project : null;
   };
-  /** 新工作树 · 主目录 · 临时对话 over the picker's choice (ui/newThreadWorkspace). */
-  const ws = createWorkspaceChoice(s, () => p);
-  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
-  const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   // The machine a thread would run on. Before a project is chosen the composer already shows that
   // machine’s runtimes. Explicit choices win, then this Mac, then the last usable preview.
   const localDevice = () => props.localService?.device();
@@ -89,8 +86,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (none?.machineId) return s.machine(none.machineId);
     return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto(), localDevice());
   };
+  /** 新工作树 · 主目录 · 临时对话 over the picker's choice (ui/newThreadWorkspace). */
+  const ws = createWorkspaceChoice(s, () => p, () => {
+    const id = machine()?.id;
+    return id && (id === localDevice() || id === p.machineFilter() || s.machines().length === 1) ? id : undefined;
+  });
+  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
+  const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   /** The choice can be sent: a project, or 临时对话 on a machine that still advertises scratch threads. */
-  const placed = () => !!placedProject() || (ws.scratch() && !!(scratch()?.machineId ?? chosen()?.machineId) && advertisesScratch(machine()));
+  const placed = () => !!placedProject() || (ws.scratch() && ws.machine()?.id === machine()?.id && advertisesScratch(machine()));
   const available = (): Runtime[] => placedProject()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
   const catalogs = () => (props.catalogs
     ? withProfileOffers(props.catalogs(machine()?.id ?? ""), machine()).filter(c => available().includes(c.runtime))
@@ -153,11 +157,23 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     state.last.set(newThreadPreference(next, undefined, explicitEffort));
     s.modelChoices.rememberMachine(machineId, preference);
   };
+  // Keep a draft's implicit default while the daemon retries a failed probe. A different
+  // runtime must be explicitly selected before it can receive this message.
+  const lastDefault = signal<string | null>(null);
+  effect(() => {
+    if (codexProbeFailed(machine())) return;
+    lastDefault.set(validChoice(catalogs())?.runtime === LOGIN_PROBE_RUNTIME.label ? machine()?.id ?? null : null);
+  });
   /** The runtime and model a thread would start with; null when no runtime here can start one. Nothing is made up. */
-  const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
+  const selection = () => {
+    const saved = remembered(machine()?.id ?? "");
+    if (codexProbeFailed(machine()) && (saved ? saved.runtime === LOGIN_PROBE_RUNTIME.label : lastDefault() === machine()?.id)) return null;
+    return validChoice(catalogs(), saved);
+  };
+  const pickerValue = (): ModelChoice | null => selection() ?? (codexProbeFailed(machine()) ? { runtime: LOGIN_PROBE_RUNTIME.label } : null);
   // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
   const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
-  const destination = () => newThreadDestination(p.choice(), ws);
+  const destination = () => newThreadDestination(ws.pickerChoice(), ws);
   const { paste, pending: readingPaste } = createComposerPaste(s, {
     draft: state.draft, machine: () => machine()?.id, identity: destination,
   });
@@ -166,16 +182,24 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     attachments: s.newThreadAttachments(),
   });
   const queuedSend = createFirstMessageQueue();
+  const startupTarget = () => ({
+    machine: machine()?.id ?? p.machineFilter() ?? localDevice(),
+    filter: p.machineFilter(),
+    destination: ws.pickerChoice() ? destination() : null,
+    options: selection() ? newThreadUploadKey({ machine: machine(), destination: "", selected: selection(), mode: startMode(), attachments: [] }) : null,
+  });
+  let queuedTarget: ReturnType<typeof startupTarget> | undefined;
   const waitingUploadSend = signal<{ text: string; key: string } | null>(null);
   const hasPayload = () => !!state.draft().trim() || s.newThreadAttachments().length > 0;
   const hasTodoPayload = () => !!state.draft().trim();
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
-  const canSaveTodo = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
+  const canSaveTodo = () => s.newThreadAttachments().length === 0 && !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
-  const canSubmitOrQueue = () => ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
   const savingTodo = signal(false);
+  const canSubmitOrQueue = () => !savingTodo() && (ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked()));
+  const needsProject = () => !p.choice() && !ws.scratch() && !awaitingInventory() && !!selection() && hasPayload() && !localStarting();
   const todoError = signal<string | null>(null);
 
   const attach = async () => {
@@ -274,16 +298,24 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     ws.remember(ws.current() ?? "shared");
     savingTodo.set(true);
     todoError.set(null);
+    const savedDraft = state.draft();
     try {
       await s.createTodoThread({
         thread: input,
         ...(titleValue && { title: titleValue }),
         ...(ticketValue && { ticket: ticketValue }),
-        ...(state.draft().trim() && { notes: state.draft().trim() }),
+        ...(savedDraft.trim() && { notes: savedDraft.trim() }),
       });
-      state.draft.set("");
-    } catch {
-      todoError.set("没能保存待做任务，请重试。");
+      if (state.draft() === savedDraft) state.draft.set("");
+    } catch (error) {
+      const code = error instanceof ProtocolError ? error.code : "";
+      switch (code) {
+        case "list_behind": todoError.set("设备列表仍在同步，请稍后再保存待做任务。"); break;
+        case "unknown_project": todoError.set("项目已不可用，请重新选择项目。"); break;
+        case "not_readable": todoError.set("机器无法读取项目目录，请检查访问权限。"); break;
+        case "busy": case "mailbox_full": case "not_sent": todoError.set("机器或连接暂时繁忙，请稍后再保存。"); break;
+        default: todoError.set("待做任务保存结果未确认，请先查看任务列表。");
+      }
     } finally {
       savingTodo.set(false);
     }
@@ -304,17 +336,30 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     }
   });
 
-  // P3.A.3: If the user typed and sent while local bosund was still starting, auto-send the moment it's ready!
+  // Expire a queued startup send independently of the inventory timer. Keep the draft.
+  effect(() => {
+    if (!queuedSend.pending()) return;
+    const timer = setTimeout(() => queuedSend.clear(), 20_000);
+    cleanup(() => clearTimeout(timer));
+  });
   effect(() => {
     const pending = queuedSend.pending();
     if (!pending) return;
-    // Startup may fill in a missing inventory for a text-only submission.
-    // Adding files requires an explicit send with the new payload.
-    if (readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
+    const expected = queuedTarget;
+    const current = startupTarget();
+    // Only the local service may fill in a missing target, and only with its
+    // automatic temporary directory. A project selection always needs a new send.
+    if (!expected || current.filter !== expected.filter ||
+        (expected.machine ? expected.machine !== current.machine : current.machine && current.machine !== localDevice()) ||
+        (expected.destination ? expected.destination !== current.destination : !!p.choice()) ||
+        (expected.options && current.options !== expected.options) ||
+        (!localStarting() && props.localService?.state().status !== "ready") ||
+        !["connecting", "connected"].includes(s.connection()) || timedOut() || codexProbeFailed(machine()) && !selection() ||
+        readingPaste() || s.newThreadAttachments().length || state.draft().trim() !== pending.text) {
       queuedSend.clear();
       return;
     }
-    if (ready()) {
+    if (ready() && props.localService?.state().status === "ready") {
       const taken = untracked(() => queuedSend.take());
       if (taken) void dispatchMessage(taken.text);
     }
@@ -326,17 +371,19 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if ((!text && attached.length === 0) || uploadsBlocked()) return;
     menu.setComposing(false);
     if (!canSubmitOrQueue()) return;
+    queuedSend.clear();
     if (attached.length && (s.newThreadUploadsOpen() || !ready())) {
       waitingUploadSend.set({ text, key: uploadKey() });
     } else if (ready()) {
       await dispatchMessage(text, attached);
     } else {
+      queuedTarget = startupTarget();
       queuedSend.enqueue(text);
     }
   };
   const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
   const locationLabel = () => {
-    const c = p.choice();
+    const c = ws.pickerChoice();
     if (!c) return machineName() ? `${machineName()}，选择项目` : "选择项目";
     if (c.kind === "none" || ws.scratch()) return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
     return `${p.displayName(c.project)}，${machine()?.name ?? ""}`;
@@ -346,7 +393,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const cardWidth = signal(0);
   const modelOpenRequest = signal(0);
   const localCommands = () => buildLocalCommands({
-    canModel: !!selection(),
+    canModel: !!pickerValue(),
     canMode: false,
     canNew: false,
     stopState: "omit",
@@ -436,14 +483,14 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 )}
               </If>
               {/* A machine with no usable runtime says so; no runtime is made up for it. */}
-              <If when={selection()} else={
+              <If when={pickerValue()} else={
                 <View testID="runtime-pill" role="button" disabled={unavailable() !== enableRuntime} accessibilityLabel={`模型：${unavailable()}`}
                   onPress={manageRuntimes} class="h-8 shrink-0 flex-row items-center rounded-full px-2.5"
                   classList={{ "bg-warning-bg": unavailable() === enableRuntime }}>
                   <Text class={`shrink-0 whitespace-nowrap text-[13px] ${unavailable() === enableRuntime ? "text-warning-fg" : "text-helper"}`}>{unavailable()}</Text>
                 </View>}>
                 {(value) => <ModelPicker testID="runtime-pill" machine={machine()?.name ?? "目标机器"} catalogs={catalogs()} value={value()}
-                  allowRuntimeDefault inventory={machine()} onManage={manageRuntimes} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
+                  allowRuntimeDefault inventory={machine()} onManage={manageRuntimes} onRecheck={id => recheckRuntimes(s, id)} openRequest={modelOpenRequest} onSelect={(next, explicitEffort) => {
                     const id = machine()?.id;
                     if (id) remember(id, next, explicitEffort);
                   }} />}
@@ -465,6 +512,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               </View>
             </View>
           </View>
+          <If when={needsProject()}>
+            <Button testID="new-thread-pick-destination" label={p.scratchOffered() ? "选择项目或临时目录后发送" : "选择项目后发送"} compact variant="tertiary" onPress={p.show} />
+          </If>
           <If when={todoError()}>
             {(err) => <Text testID="new-thread-todo-error" class="px-3 text-xs text-danger">{err()}</Text>}
           </If>

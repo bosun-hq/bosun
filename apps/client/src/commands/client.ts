@@ -90,7 +90,7 @@ const TASK_COMMAND_WAIT_MS = 60_000;
 // thread for every other command, including any new operation until its scope is known.
 const COMMANDS_WITHOUT_THREAD: ReadonlySet<string> = new Set([
   "read_ref", "project_add", "project_folders", "project_folder_add", PROJECT_REMOVE, "scratch_list", "native_rule_revoke", "machine_direct_set",
-  "runtime_refresh", "quota_refresh", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET,
+  "runtime_refresh", "quota_refresh", "usage_history_import", TERMINAL_POLICY_SET, RUNTIME_BILLING_SET, RUNTIME_UPDATE_CHECKS_SET,
   ...MACHINE_SETTINGS_NETWORK_OPS, ...WORKSPACE_CLIENT_OPS, ...PERMISSION_CLIENT_OPS, ...TASK_POLICY_CLIENT_OPS, ...MCP_CLIENT_OPS,
 ]);
 
@@ -192,6 +192,11 @@ export class CommandClient {
     if (lastSeenAt >= expiresAt) throw new ProtocolError("expired", "Machine status reply expired");
     if (!result.machineStatus) throw new ProtocolError("invalid", "Missing machine status");
     return { ...result.machineStatus, lastSeenAt };
+  }
+
+  async importUsageHistory(target: string): Promise<void> {
+    if (!isDeviceId(target)) throw new ProtocolError("invalid", "Invalid usage import target");
+    await this.sendTo(target, { op: "usage_history_import", expiresAt: Date.now() + 30_000 }, Math.min(30_000, this.resultTimeoutMs));
   }
 
   async refreshRuntimes(target: string): Promise<void> {
@@ -462,8 +467,10 @@ export class CommandClient {
   }
 
   async createThread(input: NewThread, onQueued?: () => void, descriptor?: NewThreadDescriptor): Promise<string> {
-    const resolved = this.resolveNewThreadDescriptor(input.machineId, descriptor);
-    await this.sendTo(input.machineId, threadCreateBody(input, resolved), this.resultTimeoutMs, onQueued);
+    const target = input.machineId;
+    const resolved = this.resolveNewThreadDescriptor(target, descriptor);
+    const body = threadCreateBody(input, resolved);
+    await this.sendTo(target, body, this.resultTimeoutMs, onQueued);
     return resolved.thread;
   }
 
@@ -528,7 +535,7 @@ export class CommandClient {
       const { thread, nonce } = this.resolveNewThreadDescriptor(machineId, descriptor);
       const createId = commandId(), sendId = commandId();
       // Validate the user's original send before journalling or creating its thread.
-      const send = this.seal(machineId, { op: "send", thread, text, delivery: "new", ...attached }, sendId);
+      const send = await this.sealForDelivery(machineId, { op: "send", thread, text, delivery: "new", ...attached }, sendId);
       const entry = await this.firstMessages.prepare({
         machineId, ...project, runtime, mode, ...(model === undefined ? {} : { model }),
         ...(effort === undefined ? {} : { effort }), ...(fast === undefined ? {} : { fast }),
@@ -1193,6 +1200,18 @@ export class CommandClient {
     return envelope;
   }
 
+  /** A short device-list write can block signing even on an active connection.
+   * Keep the id stable and wait only before a signed envelope exists. */
+  private sealForDelivery(target: string, body: OutgoingBody, id = commandId(), attempt = 0): CommandEnvelope | Promise<CommandEnvelope> {
+    try { return this.seal(target, body, id); }
+    catch (error) {
+      const delay = [25, 75, 150, 300, 600][attempt];
+      if (delay === undefined || !(error instanceof ProtocolError) || error.code !== "list_behind" ||
+          (body.op !== "thread_create" && body.op !== "send" && body.op !== "usage_history_import")) throw error;
+      return new Promise(resolve => setTimeout(resolve, delay)).then(() => this.sealForDelivery(target, body, id, attempt + 1));
+    }
+  }
+
   private async sendTo(target: string, body: OutgoingBody, timeoutMs = this.resultTimeoutMs,
     onQueued?: () => void, command?: string, advance?: (next?: FirstMessageEntry) => void,
     sealed?: (envelope: CommandEnvelope) => void | Promise<void>,
@@ -1206,7 +1225,8 @@ export class CommandClient {
             ? "This client device was revoked" : "The recipient machine was revoked");
         }
       }
-      envelope = message?.restored ?? this.seal(target, body, command ?? message?.id);
+      const signed = message?.restored ?? this.sealForDelivery(target, body, command ?? message?.id);
+      envelope = signed instanceof Promise ? await signed : signed;
     } catch (error) {
       if (!message) throw error;
       const code = error instanceof ProtocolError

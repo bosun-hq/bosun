@@ -12,6 +12,32 @@ const shot = async (app: App, name: string) => {
   if (png.length) await app.screenshot(`screenshots/model-picker-${name}.png`);
 };
 
+test("a failed Codex login probe keeps a retry tab without exposing cached choices", async () => {
+  const app = await open("./testing/ModelPickerApp.tsx", { platform: "macos", width: 960, height: 780, host: { params: { probe: "1" } } });
+  await app.waitFor("text:要在 pay-gateway 里做什么？");
+  await app.press("id:runtime-pill");
+  await app.press("id:model-runtime:Codex");
+  await app.waitFor("id:model-recheck-codex");
+  expect(app.shows("id:model-option:sol")).toBe(false);
+  expect(app.shows("id:model-use-default")).toBe(false);
+  await app.press("id:model-recheck-codex");
+  await app.waitFor("id:model-option:sol");
+  expect(app.shows("id:model-recheck-codex")).toBe(false);
+  await app.press("id:model-option:sol");
+});
+
+test("a draft using the implicit Codex default cannot silently move to a different provider", async () => {
+  const app = await start();
+  await app.keyboard.press("alt+g");
+  await app.type("id:new-thread-input", "keep this on the original runtime");
+  await app.keyboard.press("alt+p");
+  await app.waitFor("id:runtime-pill >> text:Codex");
+  expect(app.enabled("id:start-project-thread")).toBe(false);
+  await app.press("id:runtime-pill");
+  await app.waitFor("id:model-recheck-codex");
+  expect(app.shows("id:model-option:sol")).toBe(false);
+});
+
 type Frame = { x: number; y: number; width: number; height: number };
 
 async function measure(app: App, attempt: number) {
@@ -45,20 +71,64 @@ for (const [width, height, theme] of [[1440, 900, "light"], [960, 600, "dark"], 
   });
 }
 
-test("six runtime labels retain their intrinsic width inside a horizontal rail", async () => {
+function runtimeRows(frames: Record<string, Frame>, count: number) {
+  const picker = frames["model-picker"]!;
+  const tabs = Object.entries(frames).filter(([key]) => key.startsWith("model-runtime:")).map(([, frame]) => frame);
+  expect(tabs.length).toBe(count);
+  for (const tab of tabs) {
+    expect(tab.width).toBeGreaterThan(44);
+    expect(tab.height).toBeGreaterThanOrEqual(28);
+    expect(tab.x).toBeGreaterThanOrEqual(picker.x + 12);
+    expect(tab.x + tab.width).toBeLessThanOrEqual(picker.x + picker.width - 12);
+    expect(tab.y + tab.height).toBeLessThanOrEqual(picker.y + picker.height);
+  }
+  return new Set(tabs.map(tab => tab.y)).size;
+}
+
+test("four runtime tabs fit one row, keep the quota logos and remain reachable after resizing", async () => {
+  const app = await start();
+  await app.keyboard.press("alt+t");
+  await app.keyboard.press("alt+g");
+  await app.keyboard.press("mod+.");
+  await app.waitFor("id:model-runtimes");
+  expect(runtimeRows(await measure(app, 1), 4)).toBe(1);
+  for (const runtime of ["Codex", "Antigravity", "OpenCode", "Grok"]) {
+    expect(app.shows(`id:model-runtime:${runtime} >> id:model-logo:${runtime}`)).toBe(true);
+  }
+  await app.setViewport(320, 560);
+  await app.waitFor("id:model-runtimes");
+  const narrow = await measure(app, 2);
+  expect(runtimeRows(narrow, 4)).toBe(2);
+  expect(narrow["model-runtime:Codex"]!.y).toBe(narrow["model-runtime:Antigravity"]!.y);
+  expect(narrow["model-runtime:OpenCode"]!.y).toBe(narrow["model-runtime:Grok"]!.y);
+  for (const runtime of ["Antigravity", "OpenCode", "Grok"]) {
+    await app.press(`id:model-runtime:${runtime}`);
+    await app.waitFor(`id:model-option:${runtime}`);
+  }
+  await app.keyboard.press("alt+1");
+  await app.waitFor("id:model-switch-confirm");
+  await app.press("id:model-switch-cancel");
+  expect(app.shows("label:fixture:0:sol")).toBe(true);
+});
+
+test("six runtime labels wrap within the picker and preserve keyboard selection", async () => {
   const app = await start();
   await app.keyboard.press("alt+t");
   await app.keyboard.press("alt+w");
   await app.keyboard.press("mod+.");
   await app.waitFor("id:model-runtimes");
   const frames = await measure(app, 1);
-  const items = Object.entries(frames).filter(([key]) => key.startsWith("model-runtime:"));
-  expect(items.length).toBe(6);
+  expect(runtimeRows(frames, 6)).toBe(2);
   expect(frames["model-runtime:Antigravity"]!.width).toBeGreaterThan(88);
-  expect(items.reduce((sum, [, frame]) => sum + frame.width, 0)).toBeGreaterThan(frames["model-picker"]!.width);
   for (const label of ["Claude", "Codex", "Antigravity", "Cursor", "OpenCode", "DSH"]) {
     expect(app.shows(`id:model-runtimes >> text:${label}`)).toBe(true);
   }
+  await app.press("id:model-runtime:DSH");
+  await app.waitFor("id:model-use-default");
+  await app.press("id:model-runtime:Claude Code");
+  await app.keyboard.press("alt+2");
+  await app.keyboard.press("right");
+  expect(app.shows("id:model-picker-trigger >> text:Sonnet 5.5 高")).toBe(true);
 });
 
 test("six board states and keyboard model/effort/fast controls", async () => {

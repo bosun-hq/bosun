@@ -262,6 +262,24 @@ const fresh = async (thread: string, tokensPerSecond = 100) => {
   return s;
 };
 
+test("a failed login probe while uploading preserves the message and attachment for explicit retry", async () => {
+  const s = await fresh("t-sync");
+  await s.addAttachments([uploading("shot")]);
+  const before = userCount(s);
+  s.draft.set("检查附件");
+  await s.sendWhenUploaded("检查附件", false);
+  expect(s.waitingSend()?.text).toBe("检查附件");
+  s.machines.update(list => list.map(m => m.id === "dev-vm" ? { ...m, runtimes: [
+    { id: "codex", login: "unknown", loginProbeFailed: true, limits: [], accountCount: null, version: null },
+  ] } : m));
+  expect(s.canSend()).toBe(false);
+  await until(() => s.waitingSend() === null);
+  expect(userCount(s)).toBe(before);
+  expect(s.draft()).toBe("检查附件");
+  expect(s.attachments().map(a => [a.id, a.status])).toEqual([["shot", "encrypted"]]);
+  expect(s.heldNotice()).toContain("登录状态暂时无法确认");
+});
+
 test("changing the reply target after Send does not redirect the held message", async () => {
   const s = await fresh("t-sync");
   await s.addAttachments([uploading("img")]);

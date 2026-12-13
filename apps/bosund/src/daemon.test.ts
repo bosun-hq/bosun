@@ -201,6 +201,45 @@ test("operator sign-out closes the signed relay connection and removes only this
   }
 }, 25_000);
 
+test("a paired relay receives the first checked CLI while a second CLI is blocked, without import access", async () => {
+  const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const release = join(root, "release-probe");
+  try {
+    const log = new SqliteEventLog(paths.stateDb);
+    const { client } = f;
+    const list = client.list;
+    persistMachinePair(log.db, { account: f.account, ckpt: list.checkpoint(), list, relay: relayUrl(f.relay.port!) });
+    log.close();
+    writeFileSync(join(paths.home, "machine-key.json"), JSON.stringify(exportDevice(f.machine)), { mode: 0o600 });
+    await Bun.write(paths.config, JSON.stringify({
+      version: 1, machineName: "Test machine", taskApprovalCap: "read_only",
+      device: { id: f.machine.device, placeholder: false }, relay: null,
+    }));
+    writeFileSync(join(root, "dsh"), "#!/bin/sh\necho 1.0.0\n", { mode: 0o700 });
+    writeFileSync(join(root, "codex"), `#!/bin/sh
+while [ -d "$HOME" ] && [ ! -e "$HOME/release-probe" ]; do sleep 0.05; done
+exit 1
+`, { mode: 0o700 });
+    await client.fetchGrants();
+    client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: f.account }));
+    const latest = () => {
+      const msg = client.inbox.findLast(m => m.t === "disc" && m.author === f.machine.device);
+      return msg && openDiscovery(msg, { list, accountKeys: client.keyrings.get(f.account)! }).inventory;
+    };
+    const daemon = startDaemon({ PATH: root + ":/usr/bin:/bin" });
+    await until(() => latest()?.runtimes?.some(r => r.id === "dsh") === true, 6500, "partial discovery over relay");
+    expect(latest()?.runtimeScanPending).toBeTrue();
+    expect(latest()?.runtimes?.some(r => r.id === "codex")).toBeFalse();
+    expect(latest()?.usageImport).toBeUndefined();
+    writeFileSync(release, "");
+    daemon.kill("SIGTERM");
+    await daemon.exited;
+  } finally {
+    if (!existsSync(release)) writeFileSync(release, "");
+    await f.cleanup();
+  }
+}, 15_000);
+
 test("signed machine Settings publishes revisions and clears an online revoked enrollment", async () => {
   const f = await fixture({ signedRelay: true, activatedAccountKey: true });
   try {

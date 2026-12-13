@@ -9,7 +9,8 @@ import { Input } from "nsh/base";
 import { type QueueAction, queueActionError } from "../data/queue-copy";
 import type { Attachment, QueuedMessage, ReferenceLink } from "../data/types";
 import type { Store } from "../store";
-import { Dot, Icon, IconButton, seriesColor } from "./kit";
+import { Icon, IconButton } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { animateTo, EASE, MOTION } from "./motion";
 import { measured } from "./measure";
 import { MESSAGE_ACTION_HEIGHT, MessageAttachments } from "./Timeline";
@@ -100,7 +101,7 @@ function Bubble(props: { leaving?: boolean; onGone?: () => void; acknowledged?: 
         <If when={props.reply}>
           {(t) => (
             <View class="min-w-0 flex-row items-center gap-1">
-              <Dot color={seriesColor(t().runtime)} />
+              <RuntimeLogo runtime={t().runtime} size={14} />
               <Text class="min-w-0 truncate text-xs text-subtitle">{t().label.replace("回复子任务 · ", "→ ")}</Text>
             </View>
           )}

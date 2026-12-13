@@ -36,6 +36,8 @@ export interface RuntimeSummary {
   login: "logged_in" | "logged_out" | "unknown";
   /** Explicit Codex API-key sign-in. Grants no subscription, billing permission or quota. */
   apiKeyAuth?: true;
+  /** A transient probe failure. Never a credential or permission to use the runtime. */
+  loginProbeFailed?: true;
   nativeUsage?: { label: string; value: number; unit: "%" | "tokens" | "次"; at: number; resetAt?: number }[];
   /** Latest runtime reading. Older senders omit the thread and cannot populate thread details. */
   contextUsage?: { threadId?: string; used: number; size: number; at: number };
@@ -155,6 +157,8 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     const update = readRuntimeUpdate(row.update, { id, version }, at);
     return [{ id, version, login, accountCount: count, limits,
       ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
+      ...(id === "codex" && row.login === "unknown" && row.apiKeyAuth !== true && row.loginProbeFailed === true &&
+        { loginProbeFailed: true as const }),
       ...(contextUsage && { contextUsage }),
       ...(Array.isArray(row.contextUsages) && {contextUsages: row.contextUsages.slice(0, 128).flatMap(entry => {
         const context = readContext(entry);

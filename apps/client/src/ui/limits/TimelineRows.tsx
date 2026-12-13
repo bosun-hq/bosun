@@ -17,8 +17,10 @@ import {
   windowShort,
 } from "../../data/limits";
 import type { SubtaskItem, TimelineItem } from "../../data/types";
+import { targetParts } from "../../data/subtask-target";
 import type { Store } from "../../store";
-import { Badge, Dot, seriesColor } from "../kit";
+import { Badge } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { ReassignTrigger } from "./Picker";
 import { LimitIcon, limitInk, SmallButton } from "./parts";
 
@@ -173,7 +175,7 @@ function Group(props: { item: () => LimitGroupItem; store: Store; onShowDetails?
               class="min-h-8 flex-row items-center gap-2 rounded-lg px-2 py-1.5"
               classList={{ "bg-fill-weak": s.match()?.itemId === m().id }}
             >
-              <Dot color={seriesColor(m().target)} size={8} />
+              <RuntimeLogo runtime={targetParts(m().target).runtime} size={14} />
               <Text class="flex-1 truncate text-[13px] text-body">{m().title}</Text>
               <If when={parent() ? s.limitCancelRefusal(parent()!, m()) : undefined}>
                 {(f) => <Text testID={`group-error:${m().id}`} class="text-xs text-danger">{f()}</Text>}

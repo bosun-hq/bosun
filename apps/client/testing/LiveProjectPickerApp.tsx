@@ -38,7 +38,7 @@ const projectSource: ProjectSource = {
 
 mount(() => {
   if (host.params.folders) {
-    withFolders(projectSource);
+    withFolders(projectSource, "mini");
     for (const machine of machines) machine.projectFolders = true;
   }
   const route = signal("");

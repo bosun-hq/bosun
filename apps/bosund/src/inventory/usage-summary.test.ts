@@ -15,6 +15,15 @@ const row: UsageRow = {
   input: 11, cacheRead: 13, cacheWrite: 17, output: 19, reasoning: 7, requests: 1, costUsd: 0.25, unpricedRequests: 0,
 };
 
+test("disabling an imported runtime hides its cached daily and model buckets", () => {
+  const local = { at, from, through, rows: [row], publicModels: { days: [row], hours: [] } };
+  const visible = summarizeUsage(local, [], [], at, key);
+  expect(visible.history?.days).toHaveLength(1);
+  const hidden = summarizeUsage(local, [], [], at, key, false, ["claude"]);
+  expect(hidden.history?.days).toEqual([]);
+  expect(JSON.stringify(hidden)).not.toContain(row.model);
+});
+
 test("calendar extends daily coverage without duplicating recent buckets or exposing local labels", () => {
   const start = shiftUsageDay(through, -370);
   const recent = shiftUsageDay(through, -89);

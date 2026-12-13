@@ -2,16 +2,18 @@
 import { cleanup, computed, createAnimatedValue, effect, keymap, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import { asGroup } from "./a11y";
 import { Dialog, Popover, Sheet } from "nsh/base";
-import { canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
+import { RuntimeRetry } from "./RuntimeRetry";
+import { codexProbeFailed, canChooseRuntimeDefault, choiceLabel, choiceParts, chooseModel, isValidChoice, MISSING_MODEL_CATALOG, withDefaultEffort, type ModelCatalog, type ModelChoice } from "../models";
 import { Button, Icon } from "./kit";
 import { nextTurnPrefix as nextTurnPrefixOf, switchCopy } from "../threadPicker";
 import type { ProfileId } from "@bosun/protocol";
 import type { SwitchProfile } from "../data/native-profiles";
 import { EXPERIMENTAL_RUNTIMES } from "../data/runtime-labels";
-import { runtimeMark, runtimeShort } from "../data/runtime-registry";
+import { LOGIN_PROBE_RUNTIME, runtimeShort } from "../data/runtime-registry";
 import { runtimeRemaining } from "../data/status";
 import type { Machine } from "../data/types";
-import { segmentGlide, segmentLabel, segmentRail } from "./segments";
+import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } from "./segments";
+import { RuntimeLogo } from "./RuntimeLogo";
 import { animateTo, followValue, MOTION, popupMotion } from "./motion";
 import { glidingHighlight } from "./glidingHighlight";
 import { measured } from "./measure";
@@ -44,13 +46,13 @@ export type ModelPickerProps = {
   shortcut?: boolean;
   inventory?: Machine | null;
   onManage?: () => void;
+  onRecheck?: (id: string) => Promise<void>;
   /** Incrementing signal that requests opening the picker (used by the `/model` local command). */
   openRequest?: () => number;
 };
 
 export function RuntimeMark(props: { runtime: string; size?: number }) {
-  const mark = () => runtimeMark(props.runtime);
-  return <Icon name={mark().icon} size={props.size ?? 14} color={token(mark().color)} />;
+  return <RuntimeLogo runtime={props.runtime} size={props.size ?? 14} />;
 }
 
 /** Reserve the rail, metadata and effort controls on short windows. Only the model list scrolls. */
@@ -84,7 +86,17 @@ export function ModelPicker(props: ModelPickerProps) {
   const busy = signal(false);
   const error = signal<string | null>(null);
   // A confirmed switch can precede the new header. Keep its authenticated target visible but read-only until the epoch arrives.
-  const catalogs = () => props.catalogs.filter(c => sameRuntimeOnly() ? c.runtime === props.value.runtime : !c.disabled);
+  const needsProbe = () => codexProbeFailed(props.inventory);
+  // A diagnostic tab is display-only. It never enters the list accepted by isValidChoice.
+  const catalogs = (): ModelCatalog[] => {
+    const available = props.catalogs.filter(c => sameRuntimeOnly() ? c.runtime === props.value.runtime : !c.disabled);
+    if (!needsProbe()) return available;
+    const others = available.filter(c => c.runtime !== LOGIN_PROBE_RUNTIME.label);
+    if (!sameRuntimeOnly() || props.value.runtime === LOGIN_PROBE_RUNTIME.label) {
+      others.push({ runtime: LOGIN_PROBE_RUNTIME.label, disabled: true, models: [] });
+    }
+    return others;
+  };
   const catalog = () => catalogs().find(c => c.runtime === tab()) ?? catalogs()[0];
   const visibleChoice = () => catalogs().some(c => c.runtime === value().runtime);
   const manage = () => { open.set(false); props.onManage?.(); };
@@ -94,9 +106,10 @@ export function ModelPicker(props: ModelPickerProps) {
     canChooseRuntimeDefault(target, props.value.runtime, !props.inThread && !!props.allowRuntimeDefault, !!props.runtimeSwitch);
   const selectedModel = () => catalog()?.models.find(m => m.id === value().model && catalog()?.runtime === value().runtime);
   const disabled = () => !props.onSelect || !!props.disabledReason || busy() || !!catalog()?.disabled;
-  const parts = () => choiceParts(value(), props.catalogs, props.inThread);
+  const parts = () => needsProbe() && value().runtime === LOGIN_PROBE_RUNTIME.label
+    ? { name: LOGIN_PROBE_RUNTIME.label, effort: undefined } : choiceParts(value(), props.catalogs, props.inThread);
   const nextTurnPrefix = () => nextTurnPrefixOf({ running: !!props.running, nextTurn: props.nextTurn });
-  const label = () => !visibleChoice() ? "选择模型" : `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
+  const label = () => !visibleChoice() ? "选择模型" : needsProbe() && value().runtime === LOGIN_PROBE_RUNTIME.label ? "Codex 登录状态暂时无法确认" : `${nextTurnPrefix()}${choiceLabel(value(), props.catalogs, " ", props.inThread)}`;
   effect(() => {
     const open = pending();
     if (open && !busy() && props.switchProfile?.(open.choice) &&
@@ -181,7 +194,7 @@ export function ModelPicker(props: ModelPickerProps) {
   });
   const Trigger = () => <View ref={measured("desk:model-trigger")} role="button" testID={props.testID ?? "model-picker-trigger"} accessibilityLabel={`模型：${label()}`}
         onPress={narrow() ? toggle : undefined} accessibilityState={{ expanded: open() }} tooltip={label()} style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2.5 active:bg-fill-weak focus:bg-fill" classList={{ "bg-fill-weak": open() }}>
-        <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If>
+        <If when={visibleChoice()}><View class="shrink-0"><RuntimeLogo runtime={value().runtime} size={14} /></View></If>
         {/* The model's name in the subtitle color, the effort beside it dimmer (Desktop-Model-Picker). */}
         <Text style={{ opacity: labelOpacity }} class="min-w-0 shrink truncate text-sm font-medium text-subtitle">
           {visibleChoice() ? `${nextTurnPrefix()}${parts().name}` : label()}
@@ -191,6 +204,9 @@ export function ModelPicker(props: ModelPickerProps) {
       </View>;
   const Contents = () => {
     const runtimes = segmentGlide();
+    // Let whole buttons move to another line. The gliding thumb only travels horizontally.
+    const railHeight = signal(32);
+    const extraHeight = () => catalogs().length > 1 ? Math.max(0, railHeight() - 32) : 0;
     const efforts = segmentGlide();
     const highlight = modelHighlight();
     const cursor = signal<string | undefined>(undefined);
@@ -230,28 +246,33 @@ export function ModelPicker(props: ModelPickerProps) {
         <If when={catalogs().length > 1} else={
           <If when={catalog()}>
             {c => <View testID="model-runtime-title" class="h-6 shrink-0 flex-row items-center gap-1.5">
-              <RuntimeMark runtime={c().runtime} size={13} />
-              <Text class="shrink-0 whitespace-nowrap text-[13px] font-medium text-title">{runtimeShort(c().runtime)}</Text>
+              <RuntimeLogo runtime={c().runtime} size={13} />
+              <Text tooltip={c().runtime} class="min-w-0 shrink truncate text-[13px] font-medium text-title">{runtimeShort(c().runtime)}</Text>
             </View>}
           </If>
         }>
-          <Scroll horizontal role="radiogroup" testID="model-runtimes" class="h-8 shrink-0 rounded-[8px]"
-            contentClass={segmentRail} accessibilityLabel="运行时">
-            <View class={runtimes.thumbClass} style={runtimes.style()} />
+          <View role="radiogroup" testID="model-runtimes" class={`relative shrink-0 flex-wrap ${segmentRail}`}
+            onLayout={({ bounds }) => railHeight.set(bounds.size.height)} accessibilityLabel="运行时">
+            <If when={!extraHeight()}><View class={runtimes.thumbClass} style={runtimes.style()} /></If>
             <Each of={catalogs()} key={c => c.runtime}>{c => {
               const active = () => catalog()?.runtime === c().runtime;
               const binding = runtimes.item(active);
-              const measure = measured(`desk:model-runtime:${c().runtime}`);
+              const raised = () => !!extraHeight() && active();
               return <View role="radio" testID={`model-runtime:${c().runtime}`}
-                ref={v => { measure(v); if (active()) v?.reveal({ animated: false }); }}
+                ref={measured(`desk:model-runtime:${c().runtime}`)} tooltip={c().runtime}
                 accessibilityLabel={c().runtime} accessibilityState={{ checked: active() }}
                 {...binding} onPress={() => { if (!active()) highlight.hide(); cursor.set(undefined); tab.set(c().runtime); }}
-                class="h-7 shrink-0 flex-row items-center gap-1.5 rounded-[6px] px-2.5 focus:bg-fill">
-                <RuntimeMark runtime={c().runtime} size={13} />
-                <Text class={`shrink-0 text-[12.5px] ${segmentLabel(active())}`}>{runtimeShort(c().runtime)}</Text>
+                style={{ ...segmentShadow(raised()),
+                  // Balance four tabs on narrow sheets and leave room for two per row in large catalogs.
+                  minWidth: catalogs().length === 4 && windowSize().width < 360 ? "34%" : undefined,
+                  maxWidth: catalogs().length > 5 ? "49%" : "100%",
+                }}
+                class={`min-h-7 grow shrink-0 flex-row items-center justify-center gap-1 px-1.5 focus:bg-fill ${segmentThumb(raised())}`}>
+                <RuntimeLogo runtime={c().runtime} size={13} testID={`model-logo:${c().runtime}`} />
+                <Text class={`min-w-0 shrink truncate text-[12.5px] ${segmentLabel(active())}`}>{runtimeShort(c().runtime)}</Text>
               </View>;
             }}</Each>
-          </Scroll>
+          </View>
         </If>
         <View class="h-6 shrink-0 flex-row items-center gap-2">
           <If when={catalog()?.version}>{version =>
@@ -273,7 +294,7 @@ export function ModelPicker(props: ModelPickerProps) {
           </If>
         </View>
       </View>
-      <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height) }} contentClass="gap-0.5 px-2 py-1.5">
+      <Scroll {...asGroup} testID="model-list" accessibilityLabel="模型" style={{ maxHeight: modelListMaxHeight(windowSize().height - extraHeight()) }} contentClass="gap-0.5 px-2 py-1.5">
         <View class="relative gap-0.5" onMouseLeave={() => cursor.set(undefined)}>
           <View class="absolute top-0 rounded-lg bg-fill-weak" style={highlight.style()} />
           <Each of={catalog()?.models ?? []} key={m => `${catalog()?.runtime}:${m.id}`}>{(m, i) => {
@@ -309,7 +330,13 @@ export function ModelPicker(props: ModelPickerProps) {
         <If when={catalog()?.loading}>
           <Text testID="model-loading" class="px-3 py-2 text-sm text-description">正在读取模型…</Text>
         </If>
-        <If when={!catalog()?.loading && !catalog()?.models.length}>
+        <If when={needsProbe() && catalog()?.runtime === LOGIN_PROBE_RUNTIME.label}>
+          <View class="min-h-9 flex-row items-center px-2">
+            <RuntimeRetry id="model-recheck-codex" offline={!props.inventory?.online || !!props.inventory.presenceUnknown}
+              onRetry={async () => props.onRecheck && props.inventory ? props.onRecheck(props.inventory.id) : manage()} />
+          </View>
+        </If>
+        <If when={!catalog()?.loading && !catalog()?.models.length && !(needsProbe() && catalog()?.runtime === LOGIN_PROBE_RUNTIME.label)}>
           <View testID="model-unavailable" tooltip={props.disabledReason ?? catalog()?.unavailable}>
             <Text class="pb-1 text-xs text-description">{catalog()?.unavailable ?? MISSING_MODEL_CATALOG}</Text>
             <Button testID="model-use-default" label="使用默认模型" variant="tertiary"
@@ -323,7 +350,7 @@ export function ModelPicker(props: ModelPickerProps) {
         <View class="shrink-0 flex-row items-center gap-2 border-t border-hairline px-3 py-2.5">
           <If when={selectedModel()?.efforts?.length}>
             <Text class="shrink-0 whitespace-nowrap text-xs text-body" tooltip="←→ 切换思考强度">思考强度</Text>
-            <Scroll horizontal role="radiogroup" class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
+            <Scroll horizontal scrollbar={false} role="radiogroup" class="h-7 min-w-0 shrink" contentClass={segmentRail} accessibilityLabel="思考强度">
               <View testID={`model-effort:${value().effort}:thumb`} class={efforts.thumbClass} style={efforts.style()} />
               <Each of={selectedModel()?.efforts ?? []} key={e => e.id}>{e => {
                 const active = () => value().effort === e().id;
@@ -363,7 +390,7 @@ export function ModelPicker(props: ModelPickerProps) {
   // A thread whose source cannot change settings shows the model as plain text, not a control.
   const Static = () => <View testID={props.testID ?? "model-picker-trigger"} class="h-8 min-w-0 shrink flex-row items-center gap-1.5 px-2.5"
     style={{ maxWidth: Math.min(320, Math.max(88, windowSize().width - 128)) }}>
-    <If when={visibleChoice()}><View class="shrink-0"><RuntimeMark runtime={value().runtime} /></View></If><Text class="min-w-0 shrink truncate text-sm text-description">{label()}</Text>
+    <If when={visibleChoice()}><View class="shrink-0"><RuntimeLogo runtime={value().runtime} size={14} /></View></If><Text class="min-w-0 shrink truncate text-sm text-description">{label()}</Text>
   </View>;
   return <If when={noOptions()} else={<If when={props.inThread && !props.onSelect} else={<>
     <If when={narrow()} else={<Popover closeOnEscape={!imeComposing()} placement={props.inThread ? "top" : "bottom"} align="end" offset={8} open={open()}

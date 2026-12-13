@@ -38,6 +38,19 @@ mount(() => {
   };
   const first = host.params.firstThread;
   const models = new ProjectModelSource({ permissions, connectDelayMs: 0, empty: !!first });
+  if (host.params.probe) {
+    const machines = models.machines.bind(models);
+    let failed = true;
+    models.machines = async () => {
+      const rows = await machines();
+      const codex = rows.find(m => m.id === "dev-vm")!.runtimes![0]!;
+      return rows.map(m => m.id !== "dev-vm" ? m : { ...m, runtimes: [
+        failed ? { ...codex, login: "unknown" as const, loginProbeFailed: true as const, accountCount: null } : codex,
+        ...(host.params.probe === "mixed" ? rows.find(m => m.id === "mac-mini")!.runtimes!.slice(0, 1) : []),
+      ] });
+    };
+    commandActions.refreshRuntimes = async id => { if (id === "dev-vm") failed = false; };
+  }
   if (first === "unpaired" || first === "pending") models.machines = async () => [];
   if (first === "offline") {
     const machines = models.machines.bind(models);
@@ -54,6 +67,7 @@ mount(() => {
   const source: DataSource = Object.assign(models, { commandActions });
   if (first === "pending") Object.assign(source, { projectSource: { projects: async () => [], discoveryPending: () => true } });
   const store = createStore(source);
+  if (host.params.probe) store.modelChoices.rememberMachine("dev-vm", { runtime: "Codex", model: "gpt-6-luna" });
   void store.load().then(() => {
     if (host.params.noRuntime) store.machines.update(machines => machines.map(m => ({
       ...m, runtimes: m.runtimes?.map(rt => ({ ...rt, login: "logged_out" as const })) ?? null,
@@ -61,6 +75,10 @@ mount(() => {
   });
   const projects: ProjectSource | undefined = host.params.bare ? undefined
     : host.params.projects === "none" ? { async projects() { return []; } } : new FakeProjectSource();
+  if (host.params.probe === "mixed" && projects) {
+    const list = projects.projects.bind(projects);
+    projects.projects = async () => (await list()).map(p => p.id === "prj_pay-core" ? { ...p, runtimes: ["Codex", "Claude Code"] } : p);
+  }
   if (projects && host.params.folders) withFolders(projects);
   const record = <Text testID="created-input" class="absolute opacity-0">{created()}</Text>;
   if (host.params.bare) {

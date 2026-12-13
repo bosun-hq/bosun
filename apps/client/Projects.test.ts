@@ -415,6 +415,32 @@ test("picker: a directory already registered from the palette is shown as added 
   expect(p.newStatus().size).toBe(0);
 });
 
+test("picker: repeated clicks and reopening while registering share one command per machine and path", async () => {
+  const fish = { machineId: "mac-mini", name: "fish", path: "~/Desktop/project/fish" };
+  const project = { ...projects[0]!, id: "prj_fish", machineId: fish.machineId, name: fish.name };
+  let calls = 0;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const p = createPicker({
+    projects: async () => [], discovered: async () => [fish],
+    addDiscovered: async () => { calls++; await gate; return { ok: true, project }; },
+  }, () => machines, false);
+  await p.load();
+  p.openNew();
+  const adding = p.addNew(fish);
+  await p.addNew(fish);
+  p.resetNew();
+  p.openNew();
+  const reopened = p.addNew(fish);
+  expect(calls).toBe(1);
+  finish();
+  await Promise.all([adding, reopened]);
+  await p.addNew(fish);
+  expect(calls).toBe(1);
+  expect(p.projects()).toEqual([project]);
+  expect(p.newStatus().get("found:mac-mini:~/Desktop/project/fish")).toBe("added");
+});
+
 test("picker: a candidate that vanishes mid-add keeps its row and its result; a refused one is dropped on the next read", async () => {
   const fish = { machineId: "mac-mini", name: "fish", path: "~/Desktop/project/fish" };
   const honk = { machineId: "mac-mini", name: "honk", path: "~/Desktop/project/honk" };

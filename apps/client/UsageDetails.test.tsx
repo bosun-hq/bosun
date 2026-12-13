@@ -4,6 +4,27 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
+test("history is opt-in and stays in the background across ordinary refreshes", async () => {
+  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { history: "1" } } });
+  await app.waitFor("id:usage-import-start");
+  await app.press("id:usage-refresh");
+  await app.waitFor("text:导入历史用量");
+  await app.press("id:usage-import-start");
+  await app.waitFor("text:正在后台导入历史用量，可以离开此页。");
+  expect(app.enabled("id:usage-import-start")).toBe(false);
+  await app.press("id:usage-refresh");
+  await app.waitFor("text:导入中…");
+});
+
+test("usage shows a machine-scoped retry until Codex is verified", async () => {
+  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { probe: "1" } } });
+  await app.waitFor("id:usage-recheck:mbp");
+  expect(app.shows("id:usage-recheck:mac-mini")).toBe(false);
+  await app.press("id:usage-recheck:mbp");
+  await app.waitFor("id:usage-recheck:mbp", { state: "gone" });
+  await app.waitFor("id:usage-detail");
+});
+
 type Frame = { x: number; y: number; width: number; height: number };
 
 async function measure(app: App) {

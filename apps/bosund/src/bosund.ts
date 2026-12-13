@@ -1033,7 +1033,10 @@ export class Bosund {
     // A quarantine or a reason to check the Antigravity CLI again changes what this machine advertises at once.
     this.agyChanges ??= this.opts.openAdapter.agy?.onChange(() => {
       this.publishInventory();
-      void this.opts.discovery?.inventory.refreshRuntimes(true).then(() => this.publishInventory())
+      void this.inventory?.refresh().then(() => {
+        this.publishInventory();
+        this.retryCodexInventory();
+      })
         .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
     });
     if (this.opts.identity.list.get(this.deviceId)?.revokedSeq !== undefined) {
@@ -1288,14 +1291,34 @@ export class Bosund {
       void refreshProjects();
     }
     void this.inventory?.refresh(() => this.publishInventory()).then(() => {
-      void this.runtimeUpdates?.refresh();
-      this.publishInventory();
+      this.publishRuntimeScan();
       this.refreshRuntimeQuota();
     })
       .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
     void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => this.publishInventory()).catch(() => this.log("usage source refresh failed"));
     void this.inventory?.refreshUsage().then(() => this.publishInventory())
       .catch(error => this.log(`local usage scan failed code=${inventoryFailureCode(error)}`));
+  }
+
+  /** Publish the checked login and model inventory before starting optional CLI and update lookups. */
+  private publishRuntimeScan(force = false): void {
+    if (this.stopping) return;
+    this.publishInventory(force);
+    this.retryCodexInventory();
+    void this.inventory?.refreshNativeUsage().then(() => this.publishInventory())
+      .catch(error => this.log(`native usage refresh failed code=${inventoryFailureCode(error)}`));
+    void this.runtimeUpdates?.refresh()
+      .catch(error => this.log(`runtime update refresh failed code=${inventoryFailureCode(error)}`));
+  }
+
+  private retryCodexInventory(): void {
+    const session = this.session;
+    const connected = () => !this.stopping && session === this.session && this.devicesSynced && this.relayConnected;
+    void this.inventory?.retryCodexInventory(connected).then(updated => {
+      if (!updated || !connected()) return;
+      this.publishInventory();
+      this.refreshRuntimeQuota();
+    }).catch(error => this.log(`runtime inventory retry failed code=${inventoryFailureCode(error)}`));
   }
 
   private scheduleQuotaRetry(): void {
@@ -2810,7 +2833,7 @@ export class Bosund {
                  (!(scratchOperation || operation.op === CAPTURE_REF) || !rejection || known.outcome.startsWith("rejected:")) &&
                  (!(isPrReadOperation(operation.op) || isGitHubPreviewOp(operation.op)) || known.outcome !== "accepted:applied") &&
                  (!known.resultQueued || FORK_CLIENT_OPS.has(operation.op) || operation.op === "send" || operation.op === "task_send" || operation.op === "limit_resume" || operation.op === "session_restart" || operation.op === "thread_runtime_switch" || operation.op === "thread_continue_import" || operation.op === "artifact_reply" || operation.op === "artifact_delete" ||
-                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "runtime_refresh" || operation.op === "quota_refresh" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
+                   operation.op === "machine_direct_set" || operation.op === TERMINAL_POLICY_SET || operation.op === RUNTIME_BILLING_SET || operation.op === RUNTIME_UPDATE_CHECKS_SET || operation.op === CODEX_RESET_CREDIT_DETAILS || operation.op === "runtime_refresh" || operation.op === "quota_refresh" || operation.op === "usage_history_import" || MACHINE_SETTINGS_NETWORK_OPS.has(operation.op) || WORKSPACE_CLIENT_OPS.has(signedBody.op) || TASK_POLICY_CLIENT_OPS.has(signedBody.op) || permissionOperation || scratchOperation ||
                    (operation.op === "thread_create" && typeof operation.thread === "string" && store.scratchRemoval(operation.thread)) ||
                     operation.op === PROJECT_REMOVE || operation.op === RECALL_GRANT || checkout || deletion || isGitHubPreviewOp(operation.op))) {
         this.sendMailbox(known.result);
@@ -2994,6 +3017,19 @@ export class Bosund {
       } else if (op === CODEX_RESET_CREDIT_DETAILS) {
         if (rejection) throw new CommandError(rejection);
         result = await this.readCodexResetCredits(opened, session);
+      } else if (op === "usage_history_import") {
+        if (rejection) throw new CommandError(rejection);
+        this.authorizeCommand(opened);
+        const { expiresAt } = signedBody;
+        if (Object.keys(signedBody).some(key => key !== "op" && key !== "ckpt" && key !== "expiresAt") ||
+            typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt > this.now() + 60_000) {
+          throw new CommandError("invalid");
+        }
+        if (expiresAt <= this.now()) throw new CommandError("expired");
+        if (!this.inventory?.startUsageImport(this.runtimePrefs.snapshot().disabled, () => this.publishInventory(true))) {
+          throw new CommandError("unavailable");
+        }
+        result = { outcome: "accepted", disposition: "applied" };
       } else if (op === "quota_refresh" || op === "runtime_refresh") {
         if (rejection) throw new CommandError(rejection);
         const refreshKey = JSON.stringify([sender.device, envelope.id]);
@@ -3676,8 +3712,7 @@ export class Bosund {
           if (Object.keys(opened.body).some(key => key !== "op" && key !== "ckpt")) throw new CommandError("invalid");
           if (!this.inventory) throw new CommandError("unavailable");
           await this.inventory.refresh();
-          await this.runtimeUpdates?.refresh();
-          if (session === this.session && !this.stopping) this.publishInventory(true);
+          if (session === this.session) this.publishRuntimeScan(true);
           result = { outcome: "accepted", disposition: "applied" };
         } else {
           result = await this.handleQuotaRefreshCommand(opened, session);
@@ -5159,7 +5194,7 @@ export class Bosund {
       op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" || op === "usage_history_import" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;

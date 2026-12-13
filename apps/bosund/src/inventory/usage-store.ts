@@ -13,6 +13,7 @@
 // aggregates survive when the underlying file is no longer available to replay.
 import { watchSynchronousPhase } from "../event-loop-watchdog.ts";
 import { Database } from "bun:sqlite";
+import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_DAYS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS } from "@bosun/identity";
 import type { ClaudeUsageAccount } from "../adapters/types.ts";
 import { chmodSync, createReadStream } from "node:fs";
 import { createZstdDecompress } from "node:zlib";
@@ -30,6 +31,7 @@ import { measuredRequestCost, PRICING_AS_OF, PRICING_VERSION } from "./pricing.t
 import { acceptsRateLimitObservation, type RateLimitObservation } from "./ratelimits.ts";
 import { localTimeZone } from "./reset-text.ts";
 import type { UsageHourRow, UsageRow, UsageSnapshot } from "./types.ts";
+import type { LocalUsageHistory } from "./usage-summary.ts";
 
 import { NativeUsage, type NativeUsageSources } from "./native-usage.ts";
 
@@ -57,9 +59,12 @@ export interface UsageStoreOptions {
   timeZone?: string;
   /** Read granularity; tests use small chunks to exercise line splitting. */
   chunkBytes?: number;
+  /** An isolated import needs compact discovery totals, not project names or thread ids. */
+  importRuntimes?: readonly string[];
 }
 
 const HEAD_BYTES = 4096;
+const IMPORT_MAX_LINE = 32 * 1024 ** 2;
 const SCHEMA_VERSION = "4";
 const CODEX_NORMALIZATION_VERSION = 2;
 const HOUR_MS = 3_600_000;
@@ -168,12 +173,22 @@ export class UsageStore {
   private readonly timeZone: string;
   private readonly chunkBytes: number;
   private readonly dayFormat: Intl.DateTimeFormat;
+  private readonly background: boolean;
+  private readonly runtimeFilter: string;
+  private sliceStarted = performance.now();
 
   constructor(path: string, options: UsageStoreOptions = {}) {
-    this.chunkBytes = options.chunkBytes ?? 8 * 1024 * 1024;
+    this.background = !!options.importRuntimes;
+    // Only the two JSONL readers persist requests here. Native rows come from this scan's selected sources.
+    const claude = options.importRuntimes?.includes("claude"), codex = options.importRuntimes?.includes("codex");
+    this.runtimeFilter = !this.background || (claude && codex) ? "" :
+      claude ? "AND f.runtime = 'claude'" : codex ? "AND f.runtime = 'codex'" : "AND 0";
+    this.chunkBytes = options.chunkBytes ?? (this.background ? 256 * 1024 : 8 * 1024 * 1024);
     this.db = new Database(path, { create: true });
     // Rows hold project paths: owner-only, before WAL/SHM files (which copy this mode) exist.
     if (path !== ":memory:") chmodSync(path, 0o600);
+    // The worker may wait for a writer. The daemon must stay responsive even during a long replay.
+    if (this.background) this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -271,6 +286,49 @@ export class UsageStore {
     this.db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
   }
 
+  history(at: number): LocalUsageHistory {
+    const through = this.day(at);
+    const from = shiftUsageDay(through, 1 - USAGE_DAYS);
+    const extendedFrom = shiftUsageDay(through, 1 - USAGE_EXTENDED_DAYS);
+    const calendarFrom = shiftUsageDay(through, 1 - USAGE_CALENDAR_DAYS);
+    const hourThrough = Math.floor(at / USAGE_HOUR_MS) * USAGE_HOUR_MS;
+    const hourFrom = hourThrough - (USAGE_HOURS - 1) * USAGE_HOUR_MS;
+    return {
+      at, from, through, rows: this.rows({ sinceDay: extendedFrom, untilDay: through }),
+      calendar: { from: calendarFrom, rows: this.rows({ sinceDay: calendarFrom, untilDay: shiftUsageDay(extendedFrom, -1) }) },
+      publicModels: {
+        days: this.rows({ sinceDay: extendedFrom, untilDay: through, publicModels: true }),
+        hours: this.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough, publicModels: true }),
+      },
+      extended: { from: extendedFrom, hourFrom, hourThrough,
+        rows: this.hourlyRows({ sinceHour: hourFrom, untilHour: hourThrough }),
+        ...(this.hasLegacyDailyRows(this.day(hourFrom), through) && { hoursIncomplete: true }) },
+    };
+  }
+
+  hasImport(): boolean {
+    return !!this.db.query("SELECT 1 FROM meta WHERE key = 'import-v1'").get();
+  }
+
+  static cachedHistory(path: string): LocalUsageHistory | undefined {
+    const db = new Database(path, { readonly: true });
+    try {
+      const saved = db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'import-v1'").get();
+      return saved ? JSON.parse(saved.value) : undefined;
+    } finally { db.close(); }
+  }
+
+  /** Publish only a complete import, including the native readers' in-memory aggregates. */
+  saveHistory(history: LocalUsageHistory): void {
+    this.setMeta("import-v1", JSON.stringify(history));
+  }
+
+  private async yieldIfBusy(): Promise<void> {
+    if (performance.now() - this.sliceStarted < 16) return;
+    await Bun.sleep(8);
+    this.sliceStarted = performance.now();
+  }
+
   /** Record only identifiers derived from a complete Codex user and workspace pair. */
   noteCodexAccount(id: string): void {
     this.db.query("INSERT OR IGNORE INTO codex_accounts VALUES (?)").run(id);
@@ -290,11 +348,10 @@ export class UsageStore {
 
   /** Scan every source once. Safe to call repeatedly; only new bytes are read. */
   async scan(sources: UsageSources): Promise<ScanStats> {
-    await this.native.scan(sources, ts => this.day(ts));
-    await this.backfillClaudeCopies();
+    await this.native.scan(sources, ts => this.day(ts), this.background);
+    if (sources.claudeProjects?.length) await this.backfillClaudeCopies();
     const stats: ScanStats = { files: 0, newFiles: 0, truncated: 0, replaced: 0, bytesRead: 0, events: 0, duplicates: 0, rateLimits: [] };
     const latestLimits = new Map<string, RateLimitObservation>();
-    const jobs: { runtime: RuntimeId; path: string }[] = [];
     for (const [runtime, roots] of [
       ["claude", sources.claudeProjects ?? []],
       ["codex", sources.codexSessions ?? []],
@@ -311,12 +368,12 @@ export class UsageStore {
         }
         // Session files before their subagent files, so `session-owner` is usually known first.
         paths.sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
-        for (const path of paths) jobs.push({ runtime, path });
+        for (const path of paths) {
+          if (this.background) await this.yieldIfBusy();
+          stats.files++;
+          await this.scanFile(runtime, path, stats, latestLimits);
+        }
       }
-    }
-    for (const job of jobs) {
-      stats.files++;
-      await this.scanFile(job.runtime, job.path, stats, latestLimits);
     }
     stats.rateLimits = [...latestLimits.values()];
     return stats;
@@ -410,11 +467,13 @@ export class UsageStore {
     let chunk = this.chunkBytes;
     const decoder = new TextDecoder();
     while (offset < size) {
+      if (this.background) await this.yieldIfBusy();
       const end = Math.min(size, offset + chunk);
       const bytes = await file.slice(offset, end).bytes();
       const lastNewline = bytes.lastIndexOf(10);
       if (lastNewline < 0) {
         if (end >= size) break; // partial last line: wait for the writer
+        if (this.background && chunk >= IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
         chunk *= 2; // one line longer than the chunk
         continue;
       }
@@ -451,11 +510,12 @@ export class UsageStore {
     let head: Uint8Array;
     try {
       for await (const chunk of input.pipe(stream)) {
+        if (this.background) await this.yieldIfBusy();
         length += chunk.length;
         if (length > 1024 ** 3) return;
         const lines = (tail + decoder.decode(chunk, { stream: true })).split("\n");
         tail = lines.pop()!;
-        if (tail.length > 32 * 1024 ** 2) return;
+        if (tail.length > IMPORT_MAX_LINE) return;
         this.parseLines("codex", lines, context, batch, limits);
       }
       if (tail) this.parseLines("codex", [tail + decoder.decode()], context, batch, limits);
@@ -474,7 +534,7 @@ export class UsageStore {
       if (row.offset) this.resetFile(row.id);
       this.commitChunk("codex", row.id, batch, size, marker, stats);
       this.db.query("UPDATE files SET head = ?, head_len = ? WHERE id = ?").run(hashBytes(head), head.length, row.id);
-    })();
+    }).immediate();
     stats.bytesRead += size;
     for (const [key, obs] of limits) {
       const prev = latestLimits.get(key);
@@ -536,6 +596,7 @@ export class UsageStore {
     let partial = "";
     let read = 0;
     for await (const bytes of file.slice(0, row.offset).stream()) {
+      if (this.background) await this.yieldIfBusy();
       if (read < head.length) {
         head.set(bytes.subarray(0, head.length - read), read);
         if (read + bytes.length >= head.length && hashBytes(head) !== row.head) return null;
@@ -543,6 +604,7 @@ export class UsageStore {
       read += bytes.length;
       const lines = (partial + decoder.decode(bytes, { stream: true })).split("\n");
       partial = lines.pop()!;
+      if (this.background && partial.length > IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
       watchSynchronousPhase("usage_parse", () => this.parseLines(runtime, lines, ctx, batch, latestLimits));
     }
     return read === row.offset && !partial.length ? { ctx, batch } : null;
@@ -640,7 +702,7 @@ export class UsageStore {
       this.applySpeedEvidence(fileId, batch);
       if (ctx) this.db.query("UPDATE files SET ctx = ? WHERE id = ?").run(JSON.stringify(ctx), fileId);
       this.db.query("INSERT OR IGNORE INTO usage_model_file VALUES (?)").run(fileId);
-    })();
+    }).immediate();
   }
 
   private async readCodexHeaderAccount(file: ReturnType<typeof Bun.file>, offset: number): Promise<string | undefined> {
@@ -649,6 +711,7 @@ export class UsageStore {
     let start = 0;
     let line = "";
     while (start < offset) {
+      if (this.background && start >= IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
       const end = Math.min(offset, start + chunk);
       const bytes = await file.slice(start, end).bytes();
       const newline = bytes.indexOf(10);
@@ -704,7 +767,7 @@ export class UsageStore {
       if (runtime === "codex") this.db.query("INSERT OR REPLACE INTO codex_normalized_file VALUES (?, ?)")
         .run(fileId, CODEX_NORMALIZATION_VERSION);
       this.db.query("UPDATE files SET offset = ?, ctx = ? WHERE id = ?").run(offset, JSON.stringify(ctx), fileId);
-    })();
+    }).immediate();
   }
 
   private claimKey(event: UsageEvent, replayFile?: number): string | null {
@@ -831,14 +894,16 @@ export class UsageStore {
       const ctx: ClaudeFileContext = { account: null };
       let partial = "";
       for await (const bytes of file.slice(0, row.offset).stream()) {
+        if (this.background) await this.yieldIfBusy();
         const lines = (partial + decoder.decode(bytes, { stream: true })).split("\n");
         partial = lines.pop()!;
+        if (this.background && partial.length > IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
         this.db.transaction(() => {
           for (const line of lines) {
             const { usage } = parseClaudeLine(line, ctx);
             if (usage) this.rememberCopy(row.id, { ...usage, dedupKey: this.claimKey(usage) });
           }
-        })();
+        }).immediate();
       }
     }
     this.setMeta("claudeCopies", "1");
@@ -868,7 +933,7 @@ export class UsageStore {
       this.db
         .query("UPDATE files SET offset = 0, head = '', head_len = 0, ctx = ? WHERE id = ?")
         .run(JSON.stringify(freshContext()), fileId);
-    })();
+    }).immediate();
   }
 
   /** Aggregated rows (day × runtime × model × project × account) with estimated cost. */
@@ -889,10 +954,10 @@ export class UsageStore {
     }
     // Legacy files that cannot be replayed have daily totals but no known hours or thread ids.
     const retained = filter.publicModels ? [] : this.db.query<Aggregation & { day: string; tier: string; fast: number }, [string, string]>(`
-      SELECT c.day, f.runtime, c.model, c.project, ${RESOLVE_ACCOUNT},
+      SELECT c.day, f.runtime, c.model, ${this.background ? "'unknown'" : "c.project"} AS project, ${RESOLVE_ACCOUNT},
         c.tier, c.fast, ${TOKEN_SUMS}, SUM(c.requests) AS requests
       FROM contrib c JOIN files f ON f.id = c.file_id ${ACCOUNT_LOOKUP}
-      WHERE c.day BETWEEN ? AND ?
+      WHERE c.day BETWEEN ? AND ? ${this.runtimeFilter}
       GROUP BY 1, 2, 3, 4, 5, 6, 7
     `).all(since, until);
     for (const r of retained) {
@@ -923,7 +988,7 @@ export class UsageStore {
 
   /** Unreplayed daily aggregates have no known hour, even after a successful scan. */
   hasLegacyDailyRows(sinceDay: string, untilDay: string): boolean {
-    return this.db.query("SELECT 1 FROM contrib WHERE day BETWEEN ? AND ? LIMIT 1").get(sinceDay, untilDay) !== null;
+    return this.db.query(`SELECT 1 FROM contrib c JOIN files f ON f.id = c.file_id WHERE c.day BETWEEN ? AND ? ${this.runtimeFilter} LIMIT 1`).get(sinceDay, untilDay) !== null;
   }
 
   private requestAggregates<Bucket extends string | number>(
@@ -935,9 +1000,9 @@ export class UsageStore {
     // Choose the earliest recorded file/row for old Claude duplicates. Keep every observation
     // in storage so a truncated winner can fall back to a retained copy, even across day bounds.
     const model = publicModels ? "c.public_model" : "c.model";
-    const thread = bucket === "hour" ? "c.thread" : "NULL";
+    const thread = !this.background && bucket === "hour" ? "c.thread" : "NULL";
     return this.db.query<RequestAggregation<Bucket>, [Bucket, Bucket]>(`
-      SELECT c.${bucket} AS bucket, f.runtime, ${model} AS model, c.project,
+      SELECT c.${bucket} AS bucket, f.runtime, ${model} AS model, ${this.background ? "'unknown'" : "c.project"} AS project,
         CASE
           WHEN f.runtime = 'codex' THEN COALESCE(a.id, 'unknown')
           WHEN c.account LIKE '?session:%' THEN COALESCE(s.account, observed.account, 'unknown')
@@ -949,7 +1014,7 @@ export class UsageStore {
       FROM usage_request c JOIN files f ON f.id = c.file_id ${ACCOUNT_LOOKUP}
       LEFT JOIN claude_request_accounts observed ON f.runtime = 'claude' AND
         observed.session = c.thread AND observed.message = c.request_message AND c.at >= observed.started_at
-      WHERE c.${bucket} BETWEEN ? AND ?
+      WHERE c.${bucket} BETWEEN ? AND ? ${this.runtimeFilter}
         ${publicModels ? "AND c.public_model <> ''" : ""}
         AND (f.runtime <> 'claude' OR c.request_message IS NULL OR NOT EXISTS (
           SELECT 1 FROM usage_request other JOIN files owner ON owner.id = other.file_id

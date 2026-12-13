@@ -131,6 +131,9 @@ test("P3 startup >300ms shows thin non-blocking status and failed state offers i
   expect(app.texts().join(" ")).toContain("已暂存消息");
 
   await tryCapture(app, "p3-startup-banner-light.png");
+  // Editing the draft cancels the old deferred send even if the original text is restored.
+  await app.type("id:new-thread-input", " more");
+  expect(app.texts().join(" ")).not.toContain("已暂存消息");
 
   // Finish startup -> banner disappears automatically!
   await app.press("id:fixture-finish-start");

@@ -12,6 +12,7 @@ import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
 import { ChromeBar } from "../WindowChrome";
 import { Icon, IconButton, ink } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { SIDEBAR_WIDTH } from "../Sidebar";
 import { measured } from "../measure";
 import { availableWidth, toolbarLayout } from "./toolbarLayout";
@@ -58,6 +59,7 @@ export function SegGroup(props: { label: string; children: JSX.Element }) {
 
 function FilterMenu(props: {
   testID: string;
+  showRuntime?: boolean;
   all: string;
   value: () => string | null;
   options: () => { id: string; label: string }[];
@@ -73,6 +75,7 @@ function FilterMenu(props: {
       popupClass="min-w-[180px] max-w-[280px] rounded-xl border border-hairline bg-popover p-1 shadow-md"
       trigger={
         <View role="button" testID={props.testID} accessibilityLabel={`筛选：${label()}`} desktop={{ windowDrag: false }} class="h-7 min-w-0 max-w-[180px] shrink flex-row items-center gap-1 rounded-full px-2.5 active:bg-fill-weak">
+          <If when={props.showRuntime && props.value() && label() !== props.all}><RuntimeLogo runtime={label()} size={14} /></If>
           <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-title">{label()}</Text>
           <View class="shrink-0"><Icon name="chevronDown" size={12} color={ink.subtitle} /></View>
         </View>
@@ -85,6 +88,7 @@ function FilterMenu(props: {
         <Each of={props.options()} key={(o) => o.id}>
           {(o) => (
             <MenuItem testID={`${props.testID}:${o().id}`} role="menuitemradio" checked={props.value() === o().id} onSelect={() => props.onChange(o().id)} class={item}>
+              <If when={props.showRuntime}><RuntimeLogo runtime={o().label} size={14} /></If>
               <Text class="min-w-0 flex-1 truncate text-[13px] text-body">{o().label}</Text>
             </MenuItem>
           )}
@@ -151,6 +155,7 @@ export function UsageBar(props: { store: Store }) {
         <Text class="shrink-0 text-sm text-helper">/</Text>
         <FilterMenu
           testID="usage-runtime"
+          showRuntime
           all="所有运行时"
           value={l.usageRuntime}
           options={runtimes}

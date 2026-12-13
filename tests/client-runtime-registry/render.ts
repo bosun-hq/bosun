@@ -3,7 +3,7 @@
 // its own process (golden-main.ts), so none of this reaches another test.
 import { plugin } from "bun";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export const SRC = join(import.meta.dir, "../../apps/client/src");
 
@@ -93,6 +93,10 @@ export function render(input: unknown): (Node | string)[] {
 
 function node(tag: string, props: Record<string, unknown>, children: (Node | string)[]): Node {
   const out: Node = { tag };
+  // Distinguish equal-sized logos without recording the local checkout path.
+  if (tag === "Image" && typeof props.src === "string" && (props.src.includes(join("brand", "runtimes")) || basename(props.src) === "prompt.svg")) {
+    out.asset = basename(props.src);
+  }
   for (const key of KEPT) {
     let value = props[key];
     if (value === undefined || typeof value === "function") continue;

@@ -8,7 +8,7 @@ import { quotaUpdatedText } from "../../data/status";
 import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
 import { asGroup } from "../a11y";
-import { runtimeColor } from "../charts/fish/color";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { resetText } from "../settings/machine-model";
 import { LOW_REMAINING } from "../../data/usage-quota-groups";
@@ -132,7 +132,7 @@ export function RuntimeUsageReadings(props: { sections: () => ReturnType<ReturnT
   return <Each of={props.sections()} key={s => s.runtime}>{s =>
     <View {...asGroup} testID={`usage-readings:${s().runtime}`} accessibilityLabel={s().runtime} class="gap-1">
       <View class="flex-row items-center gap-2">
-        <View class="h-2 w-2 rounded-full" style={{ backgroundColor: runtimeColor(s().runtime) }} />
+        <If when={s().runtime !== "所有运行时"}><RuntimeLogo runtime={s().runtime} size={16} /></If>
         <Text class="text-[14.5px] font-semibold text-title">{s().runtime}</Text>
         <Text class="text-xs text-description">{props.quota ? "来源上报" : "来源单独上报"}</Text>
       </View>

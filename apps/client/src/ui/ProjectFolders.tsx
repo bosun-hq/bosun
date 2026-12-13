@@ -4,7 +4,7 @@ import type { FolderNavigation, ProjectFolders } from "@bosun/protocol";
 import type { Project } from "../data/projects";
 import type { Machine } from "../data/types";
 import { moveHighlight } from "../projects/newProject";
-import type { Picker } from "../projects/picker";
+import { discoveredKey, type Picker } from "../projects/picker";
 import { asGroup } from "./a11y";
 import { compositionTracker, imeComposing } from "./ime";
 import { PickerHint } from "./PickerHint";
@@ -26,7 +26,7 @@ export function BrowseFolders(props: {
 }
 
 type Level = { name: string; pages: ProjectFolders[] };
-type Row = { label: string; key: string; machine?: FolderMachine; navigation?: FolderNavigation };
+type Row = { label: string; key: string; machine?: FolderMachine; navigation?: FolderNavigation; candidate?: boolean };
 const rowHeight = 44;
 
 /** The palette, new-project dialog and phone sheet share one drill-down. Never
@@ -44,6 +44,10 @@ export function FolderBrowser(props: {
   const level = () => stack().at(-1);
   const page = () => level()?.pages.at(-1);
   const path = () => "~/" + stack().slice(1).map(item => item.name).join("/");
+  const registeredOrBusy = (machineId: string, path: string) => {
+    const state = props.picker.newStatus().get(discoveredKey({ machineId, path }));
+    return state === "adding" || state === "added";
+  };
   const pathLabel = () => {
     const text = Array.from(path());
     return text.length > (props.sheet ? 24 : 52) ? "…/" + level()!.name : path();
@@ -72,8 +76,14 @@ export function FolderBrowser(props: {
     if (!target()) {
       for (const m of props.machines) if (matches(m.name)) result.push({ machine: m, label: m.name, key: m.id });
     } else {
+      const id = target()!;
+      const prefix = path() + (stack().length > 1 ? "/" : "");
       for (const group of level()?.pages ?? []) group.names.forEach((name, child) => {
-        if (matches(name)) result.push({ key: group.folder + child, label: name, navigation: { folder: group.folder, child } });
+        if (!matches(name)) return;
+        // A discovery match only changes the affordance. Registration still requires opening this exact child
+        // and receiving a fresh, addable directory handle from the selected machine.
+        const candidate = props.picker.hasCandidate(id, prefix + name) && !registeredOrBusy(id, prefix + name);
+        result.push({ key: group.folder + child, label: name, navigation: { folder: group.folder, child }, candidate });
       });
       if (page()?.more) result.push({ key: "more", label: "加载更多文件夹", navigation: { folder: page()!.folder, next: true } });
     }
@@ -92,7 +102,7 @@ export function FolderBrowser(props: {
       code === "not_readable" ? "无法访问这个文件夹，请检查目标机器的目录权限" :
       code === "busy" ? "文件夹检查正忙，请稍后重试" : "暂时无法访问这台机器，请重试");
   };
-  const read = async (navigation?: FolderNavigation, name = "") => {
+  const read = async (navigation?: FolderNavigation, name = "", addAfterOpen = false) => {
     const id = target();
     if (!id || !online() || adding()) return;
     const current = ++request;
@@ -113,8 +123,12 @@ export function FolderBrowser(props: {
           reset();
         }
       });
+      if (addAfterOpen && next.canAdd) {
+        loading.set(false);
+        await add();
+      }
     } catch (reason) {
-      if (current === request) fail(reason, () => void read(navigation, name));
+      if (current === request) fail(reason, () => void read(navigation, name, addAfterOpen));
     } finally {
       if (current === request) loading.set(false);
     }
@@ -132,15 +146,16 @@ export function FolderBrowser(props: {
       else props.back();
     });
   };
-  const open = (row?: Row) => {
+  const open = (row?: Row, browseOnly = false) => {
     if (!row || loading() || adding() || error()) return;
     if (row.machine) {
       if (!row.machine.online || !row.machine.projectFolders) return;
       batch(() => { target.set(row.machine!.id); reset(); });
     }
-    void read(row.navigation, row.label);
+    void read(row.navigation, row.label, !browseOnly && row.candidate === true);
   };
-  const canAdd = () => !!page()?.canAdd && stack().length > 1 && online() && !loading() && !adding() && !error();
+  const canAdd = () => !!page()?.canAdd && stack().length > 1 && !!online() && !loading() && !adding() && !error()
+    && !registeredOrBusy(target()!, path());
   const retryAdd = () => { error.set(""); void add(); };
   const add = async () => {
     if (!canAdd()) return;
@@ -152,7 +167,7 @@ export function FolderBrowser(props: {
     try {
       const project = await port.add(id, folder, name);
       if (!alive || project.machineId !== id || id !== target() || !online()) return;
-      props.picker.rememberFolder(project);
+      props.picker.rememberFolder(project, path());
       props.onAdded(project);
     } catch (reason) {
       if (alive) fail(reason, retryAdd);
@@ -168,7 +183,7 @@ export function FolderBrowser(props: {
   };
   cleanup(keymap.bind({
     up: () => move(-1), down: () => move(1),
-    enter: () => { if (!imeComposing() && !focused()) open(rows()[highlight()]); },
+    enter: () => { if (!imeComposing() && !focused()) open(rows()[highlight()], true); },
     "mod+enter": () => { if (!imeComposing()) void add(); },
   }, { when: "always" }));
   effect(() => {
@@ -186,19 +201,27 @@ export function FolderBrowser(props: {
         class="h-11 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring">
         <Icon name="chevronLeft" size={18} color={token("title")} />
       </View>
-      <View class="min-w-0 flex-1 gap-0.5">
-        <If when={target()} else={<Text class="text-base font-medium text-title">选择机器</Text>}>
-          <Text class="truncate text-xs text-description">{machine()?.name ?? "机器已移除"}</Text>
-          <Text testID="folders-path" class="truncate text-sm font-medium text-title" tooltip={path()}>
-            {pathLabel()}
-          </Text>
-        </If>
-      </View>
-      <If when={target()}>
-        <Button testID="folders-add" label="添加" accessibilityLabel="添加当前文件夹" variant="primary"
-          hint={props.sheet ? undefined : platform.os === "macos" ? "⌘ Enter" : "Ctrl Enter"}
-          touch={props.sheet} minWidth={props.sheet ? 64 : undefined} disabled={!canAdd()} busy={adding()} onPress={() => void add()}
-          onFocus={() => focused.set(true)} onBlur={() => focused.set(false)} />
+      <If when={target()} else={<Text class="text-base font-medium text-title">选择机器</Text>}>
+        <View role="button" testID="folders-add" disabled={!canAdd()}
+          accessibilityLabel={`添加当前文件夹，${machine()?.name ?? "机器已移除"}，${path()}`}
+          accessibilityState={{ disabled: !canAdd(), busy: adding() }}
+          onPress={() => void add()} onFocus={() => focused.set(true)} onBlur={() => focused.set(false)}
+          class="h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-lg focus-visible:ring-2 focus-visible:ring-ring"
+          classList={{ "hover:bg-fill-weak active:bg-fill": canAdd() }}>
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class="truncate text-xs text-description">{machine()?.name ?? "机器已移除"}</Text>
+            <Text testID="folders-path" class="truncate text-sm font-medium text-title" tooltip={path()}>
+              {pathLabel()}
+            </Text>
+          </View>
+          <View class={`shrink-0 flex-row items-center justify-center gap-1.5 rounded-full bg-primary ${props.sheet ? "h-11 min-w-[64px] px-3" : "h-8 px-3.5"}`}
+            classList={{ "opacity-[.45]": !canAdd() && !adding() }}>
+            <Text class="text-sm font-medium text-primary-foreground">{adding() ? "添加中" : "添加"}</Text>
+            <If when={!props.sheet}>
+              <Text class="text-xs text-primary-foreground opacity-70">{platform.os === "macos" ? "⌘ Enter" : "Ctrl Enter"}</Text>
+            </If>
+          </View>
+        </View>
       </If>
     </View>
     <View class="h-11 shrink-0 flex-row items-center gap-3 border-y border-hairline px-4">
@@ -228,19 +251,31 @@ export function FolderBrowser(props: {
           {(item, index) => {
             const disabled = () => !!item().machine && (!item().machine!.projectFolders || !item().machine!.online);
             const selected = () => highlight() === index();
-            return <View testID={item().machine ? "folders-machine:" + item().key : "folders-row:" + item().label}
-              role="button" accessibilityLabel={item().label} disabled={disabled() || adding()}
-              accessibilityState={{ selected: selected(), disabled: disabled() || adding() }}
-              onMouseEnter={() => highlight.set(index())} onPress={() => open(item())}
-              onFocus={() => highlight.set(index())}
-              class="flex-row items-center gap-3 rounded-xl px-2.5 active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
-              style={{ height: rowHeight }} classList={{ "bg-fill-weak": selected(), "opacity-50": disabled() }}>
-              <Icon name={item().machine ? "monitor" : item().key === "more" ? "chevronDown" : "folder"} size={16} color={token("description")} />
-              <Text class={`min-w-0 flex-1 truncate text-title ${props.sheet ? "text-base" : "text-sm"}`} tooltip={item().label}>
-                {loading() && item().key === "more" ? "正在加载…" : item().label}
-              </Text>
-              <If when={disabled()} else={<Icon name="chevronRight" size={14} color={token("helper")} />}>
-                <Text class="text-xs text-description">{item().machine?.online ? "需更新 Bosun" : "离线"}</Text>
+            return <View class="flex-row items-center rounded-xl" style={{ height: rowHeight }}
+              classList={{ "bg-fill-weak": selected(), "opacity-50": disabled() }} onMouseEnter={() => highlight.set(index())}>
+              <View testID={item().machine ? "folders-machine:" + item().key : "folders-row:" + item().label}
+                role="button" accessibilityLabel={item().candidate ? "添加 " + item().label : item().label} disabled={disabled() || adding()}
+                accessibilityState={{ selected: selected(), disabled: disabled() || adding() }}
+                onPress={() => open(item())}
+                onFocus={() => highlight.set(index())}
+                class="h-11 min-w-0 flex-1 flex-row items-center gap-3 rounded-xl px-2.5 active:bg-fill focus-visible:ring-2 focus-visible:ring-ring">
+                <Icon name={item().machine ? "monitor" : item().key === "more" ? "chevronDown" : "folder"} size={16} color={token("description")} />
+                <Text class={`min-w-0 flex-1 truncate text-title ${props.sheet ? "text-base" : "text-sm"}`} tooltip={item().label}>
+                  {loading() && item().key === "more" ? "正在加载…" : item().label}
+                </Text>
+                <If when={disabled()}>
+                  <Text class="text-xs text-description">{item().machine?.online ? "需更新 Bosun" : "离线"}</Text>
+                </If>
+                <If when={item().candidate}><Text class="shrink-0 text-sm font-medium text-title">添加</Text></If>
+                <If when={!item().candidate && !disabled()}><Icon name="chevronRight" size={14} color={token("helper")} /></If>
+              </View>
+              <If when={item().candidate}>
+                <View role="button" testID={`folders-open:${item().label}`} accessibilityLabel={`进入 ${item().label}`}
+                  tooltip="进入文件夹" disabled={adding()} onPress={() => open(item(), true)}
+                  onFocus={() => focused.set(true)} onBlur={() => focused.set(false)}
+                  class="h-11 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-fill active:bg-fill-strong focus-visible:ring-2 focus-visible:ring-ring">
+                  <Icon name="chevronRight" size={14} color={token("description")} />
+                </View>
               </If>
             </View>;
           }}

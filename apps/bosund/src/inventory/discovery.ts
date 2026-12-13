@@ -22,15 +22,17 @@ import { probeTerminalDirectory } from "../terminal/cwd.ts";
 import type { ProjectCandidate } from "../projects/discover.ts";
 import type { ProjectRetirement } from "../projects/retirement.ts";
 import { relative, isAbsolute, sep } from "node:path";
+import { supportsUsageImport } from "./usage-import.ts";
 import type { InventoryService } from "./index.ts";
+import { codexLoginProbeFailed } from "./runtimes-probe.ts";
 import { QUOTA_INTERVAL_MS, QUOTA_RUNTIMES, RuntimeQuotaCadence, type QuotaProbeOutcome, type QuotaRuntime } from "./runtime-quota-cadence.ts";
 import { fitRuntimeQuota, sealableRuntimeQuota } from "./runtime-quota-state.ts";
 import { fitUsageModelBreakdown, summarizeUsage, summarizeWindows, usageForDiscovery, withoutUsagePremiums, type LocalUsageHistory } from "./usage-summary.ts";
 import type { RateLimitState, RuntimeInventory } from "./types.ts";
 
 export type DiscoveryInventory = Pick<InventoryService, "refreshRuntimes" | "inventory" | "rateLimits" | "quotaSink" | "accountFor"> &
-  Partial<Pick<InventoryService, "refreshUsage" | "noteClaudeUsageAccount" | "runtimeQuota" | "codexQuotaGeneration" |
-    "readCodexResetCreditDetails" | "canProbeRuntimeQuota" | "refreshRuntimeQuota" | "refreshRuntimeQuotaDetailed">>;
+  Partial<Pick<InventoryService, "refreshUsage" | "importUsage" | "cachedUsage" | "noteClaudeUsageAccount" | "runtimeQuota" | "codexQuotaGeneration" |
+    "readCodexResetCreditDetails" | "canProbeRuntimeQuota" | "refreshRuntimeQuota" | "refreshRuntimeQuotaDetailed" | "retryCodexInventory">>;
 
 export interface QuotaRefreshSummary {
   refreshed: boolean;
@@ -51,6 +53,8 @@ export type DiscoveryOptions = {
   name: string;
   inventory: DiscoveryInventory;
   publishInitialRuntimes?: boolean;
+  /** Only a local-mode daemon accepts explicit history reads from its local client. */
+  allowUsageImport?: boolean;
   sshHost?: string;
   homeDirectory?: string;
   developmentPortPreviews?: true;
@@ -92,6 +96,7 @@ function summarize(runtimes: RuntimeInventory[], observations: RateLimitState[],
     const executable = profiles?.(runtime);
     return {
       id, version: runtimeVersion(runtime.version), login,
+      ...(codexLoginProbeFailed(runtime) && { loginProbeFailed: true as const }),
       ...(id === CODEX.id && login === "unknown" && runtime.health.ok && runtime.apiKeyAuth && { apiKeyAuth: true as const }),
       accountCount: login === "logged_out" ? 0 : active ? accounts.length : null, healthy: runtime.health.ok, limits,
       ...(models && { models }),
@@ -137,8 +142,11 @@ export class InventoryPublisher {
   private lastSent: { seq: number; summary: string; retired: readonly string[]; at: number } | undefined;
   private readonly pendingRetirements = new Map<number, { key: string; projects: readonly string[] }>();
   private refreshTask: Promise<void> | undefined;
+  private nativeUsageTask: Promise<void> | undefined;
   private usageTask: Promise<void> | undefined;
   private history: LocalUsageHistory | undefined;
+  private usageImport: "idle" | "running" | "complete" | "failed" = "idle";
+  private cacheLoaded = false;
   private nativeImport: NativeImportReport | undefined;
   private candidates: ProjectCandidate[] = [];
   private projectScan: Promise<void> | undefined;
@@ -405,24 +413,44 @@ export class InventoryPublisher {
       const { inventory } = this.options;
       const firstScan = !this.ready && this.options.publishInitialRuntimes;
       await inventory.refreshRuntimes(!!inventory.refreshRuntimeQuota, firstScan ? onAvailable : undefined);
-      this.nativeUsage = await this.options.nativeUsage?.(inventory.inventory()) ?? new Map();
-      const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
-      const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
-      for (const runtime of QUOTA_RUNTIMES) {
-        if (this.quotaAccounts && this.quotaAccounts[runtime] !== accounts[runtime]) {
-          if (this.publishedQuota?.snapshot) delete this.publishedQuota.snapshot[runtime];
-          if (relayed) delete relayed[runtime];
-        }
-      }
-      this.quotaAccounts = accounts;
       this.ready = true;
-      this.refreshQuotaBindingGeneration();
+      this.updateQuotaAccounts();
       // Also repair a missed supersession or lost publication on the next scheduled probe.
       this.lastSent = undefined;
     })().finally(() => { this.refreshTask = undefined; });
   }
 
+  async retryCodexInventory(connected: () => boolean): Promise<boolean> {
+    if (!await this.options.inventory.retryCodexInventory?.(connected)) return false;
+    this.updateQuotaAccounts();
+    return true;
+  }
+
+  private updateQuotaAccounts(): void {
+    const { inventory } = this.options;
+    const accounts = { claude: inventory.accountFor(CLAUDE.id), codex: inventory.accountFor(CODEX.id) };
+    const relayed = this.peers.get(this.identity.machine.device)?.inventory.runtimeQuota;
+    for (const runtime of QUOTA_RUNTIMES) {
+      if (this.quotaAccounts && this.quotaAccounts[runtime] !== accounts[runtime]) {
+        if (this.publishedQuota?.snapshot) delete this.publishedQuota.snapshot[runtime];
+        if (relayed) delete relayed[runtime];
+      }
+    }
+    this.quotaAccounts = accounts;
+    this.refreshQuotaBindingGeneration();
+  }
+
   private nativeUsage = new Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>();
+
+  /** CLI usage commands can take seconds. They never decide whether setup has the full runtime list. */
+  refreshNativeUsage(): Promise<void> {
+    const { inventory, nativeUsage } = this.options;
+    if (!this.ready || !nativeUsage) return Promise.resolve();
+    return this.nativeUsageTask ??= (async () => {
+      this.nativeUsage = await nativeUsage(inventory.inventory());
+    })().finally(() => { this.nativeUsageTask = undefined; });
+  }
+
   private contexts: ReturnType<NonNullable<DiscoveryOptions["contextUsage"]>> = [];
   private turnUsage: ReturnType<NonNullable<DiscoveryOptions["turnUsage"]>> = [];
 
@@ -430,8 +458,33 @@ export class InventoryPublisher {
     return this.usageTask ??= (async () => {
       this.contexts = this.options.contextUsage?.() ?? [];
       this.turnUsage = this.options.turnUsage?.() ?? [];
-      this.history = await this.options.inventory.refreshUsage?.();
+      // This runs on startup and on every inventory tick. Never walk external
+      // session trees here. Only restore the last completed local import once.
+      if (!this.cacheLoaded && this.options.allowUsageImport && this.usageImport === "idle") {
+        const cached = await this.options.inventory.cachedUsage?.();
+        this.cacheLoaded = true;
+        if (cached && this.usageImport === "idle") {
+          this.history = cached;
+          this.usageImport = "complete";
+        }
+      }
     })().finally(() => { this.usageTask = undefined; });
+  }
+
+  /** The signed command acknowledges scheduling. Completion is a later inventory update. */
+  startUsageImport(disabled: readonly string[], publish: () => void): boolean {
+    const { inventory, allowUsageImport } = this.options;
+    if (!allowUsageImport || !inventory.importUsage || !this.ready) return false;
+    if (this.usageImport === "running") return true;
+    const enabled = inventory.inventory().filter(rt => rt.installed && supportsUsageImport(rt.id) && !disabled.includes(rt.id)).map(rt => rt.id);
+    if (!enabled.length) return false;
+    this.usageImport = "running";
+    publish();
+    void inventory.importUsage(enabled).then(history => {
+      if (history) this.history = history;
+      this.usageImport = history ? "complete" : "failed";
+    }, () => { this.usageImport = "failed"; }).then(publish);
+    return true;
   }
 
   refreshProjects(): Promise<void> {
@@ -584,7 +637,7 @@ export class InventoryPublisher {
       if (machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;
       const rows = this.turnUsage.filter(row => row.runtime === rt.id).map(({runtime, ...row}) => row);
       const nativeUsage = this.nativeUsage.get(rt.id);
-      if (nativeUsage?.length) rt.nativeUsage = nativeUsage;
+      if (nativeUsage?.length && rt.login === "logged_in" && rt.healthy) rt.nativeUsage = nativeUsage;
       const contexts = this.contexts.filter(c => c.runtime === rt.id).map(({runtime, ...context}) => context);
       if (contexts[0]) {
         rt.contextUsage = contexts[0];
@@ -633,6 +686,9 @@ export class InventoryPublisher {
       ...(this.options.projectFolders?.() && { projectFolders: true as const }),
       ...(this.options.projectRemoval?.() && { projectRemoval: true as const }),
       ...(this.options.threadDeletion?.() === true && { threadDeletion: true as const }),
+      ...(this.options.allowUsageImport && this.options.inventory.importUsage && this.ready &&
+        runtimes?.some(rt => supportsUsageImport(rt.id) && !runtimePreferences?.disabled.includes(rt.id)) &&
+        { usageImport: this.usageImport }),
       ...(this.nativeImport && { nativeImport: this.nativeImport }),
       // A writer that enforces profiles accepts spawn version 3 (§8.4.1). The flag is a writer's pre-check only.
       ...(workspaceCleanup && { worktreeWorkspace: true, workspaceAttach: true, workspaceCleanup, ...(profilesEnforced() && { worktreeBaseExact: true }) }),
@@ -703,7 +759,7 @@ export class InventoryPublisher {
     if (inventory.refreshUsage) {
       const runtimes = inventory.inventory();
       const rateLimits = inventory.rateLimits();
-      const projection = (fold = false) => summarizeUsage(this.history, runtimes, rateLimits, at, key.secret, fold);
+      const projection = (fold = false) => summarizeUsage(this.history, runtimes, rateLimits, at, key.secret, fold, body.runtimePreferences?.disabled);
       let measured = projection();
       let { modelBreakdown, calendar, ...usage } = withoutUsagePremiums(measured);
       body.usage = usage;
@@ -777,7 +833,7 @@ export class InventoryPublisher {
     // Attached last: one synchronous reading of the setting and the cache, sealed and sent from this body.
     const updates = this.options.runtimeUpdates?.();
     if (updates) attachRuntimeUpdates(body, updates, budget);
-    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.runtimeScanPending, body.projects, body.projectFolders, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
+    const summarize = () => JSON.stringify([key.key, body.name, body.machineSettings, body.runtimePreferences, body.usageSources, body.usageSourceActions, body.runtimes, body.runtimeScanPending, body.usageImport, body.projects, body.projectFolders, body.projectRemoval, body.policy, body.sshHost, body.homeDirectory, body.taskRefCopies, body.taskOrchestrationV1, body.taskUserRetry, body.pauseActions, body.threadFork, body.taskProfileChildren, body.taskProfilePolicy, body.sendNotAfter, body.worktreeWorkspace, body.worktreeBaseExact, body.workspaceAttach, body.workspaceCleanup, body.terminalInstance, body.terminalPolicy, body.runtimeBilling, body.directLan, body.developmentPortPreviews, body.scratchThreads, body.scratchDirectoryManagement, body.threadDeletion, body.permissionCaps, body.usage, body.discovered, body.mcpServers, this.projectScanReady, body.nativeImport, body.runtimeQuotaV1, body.runtimeUpdateChecks]);
     const last = this.lastSent;
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));

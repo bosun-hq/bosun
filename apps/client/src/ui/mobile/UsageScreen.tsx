@@ -2,7 +2,11 @@
 import { computed, effect, Scroll, signal, Text, token, View } from "nsh";
 import { asGroup } from "../a11y";
 import { Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { usageBarRuntimes } from "../../data/usage-history";
+import { codexProbeFailed } from "../../models";
+import { LOGIN_PROBE_RUNTIME } from "../../data/runtime-registry";
+import { CodexProbeRetry } from "./CodexProbeRetry";
 import { USAGE_RANGES, type Metric, type UsageRange } from "../../data/usageModel";
 import type { UsageTab } from "../../limitStore";
 import { ChoiceSheet } from "./ChoiceSheet";
@@ -22,12 +26,13 @@ const tabs: readonly { id: UsageTab; title: string }[] = [
 type Filter = "machine" | "runtime" | "range";
 const titles = { machine: "环境", runtime: "提供方", range: "时间范围" };
 
-function FilterButton(props: { id: Filter; label: string; onPress: () => void }) {
+function FilterButton(props: { id: Filter; label: string; runtime?: string | null; onPress: () => void }) {
   const id = `usage-${props.id}`;
   return (
     <View testID={id} ref={touch(id)} role="button" accessibilityLabel={`${titles[props.id]}：${props.label}`}
       onPress={props.onPress} class="shrink-0 justify-center" style={{ minHeight: TOUCH, minWidth: TOUCH }}>
       <View class="h-7 shrink-0 flex-row items-center gap-1 rounded-[8px] bg-fill-weak px-2 active:bg-fill-medium">
+        <If when={props.runtime}>{runtime => <RuntimeLogo runtime={runtime()} size={14} />}</If>
         <Text class="shrink-0 whitespace-nowrap text-xs font-medium text-title" style={{ fontVariant: ["tabular-nums"] }}>{props.label}</Text>
         <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("description")} /></View>
       </View>
@@ -41,10 +46,13 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   // A pushed runtime detail has already selected the appropriate tab and filters.
   if (!props.withHeader) limits.usageTab.set("limits");
   const choosing = signal<Filter | null>(null);
+  const retryHosts = computed(() => !limits.usageRuntime() || limits.usageRuntime() === LOGIN_PROBE_RUNTIME.label
+    ? store.machines().filter(m => (!limits.usageMachine() || limits.usageMachine() === m.id) && codexProbeFailed(m))
+    : []);
   const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
   const providers = computed(() => [
     { id: null, label: "所有提供方" },
-    ...usageBarRuntimes(store.machines(), limits.usageMachine(), limits.usageTab()),
+    ...usageBarRuntimes(store.machines(), limits.usageMachine(), limits.usageTab()).map(row => ({ ...row, runtime: row.label })),
   ]);
   const options = { machine: machines, runtime: providers, range: () => USAGE_RANGES };
   const values = { machine: limits.usageMachine, runtime: limits.usageRuntime, range: limits.usageRange };
@@ -68,7 +76,7 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
         <If when={!props.withHeader}><Text role="header" class="shrink-0 text-[21px] font-semibold text-title">用量</Text></If>
         <Scroll horizontal scrollbar={false} class="min-w-0 flex-1" contentClass="grow flex-row items-center justify-end gap-1.5">
           <FilterButton id="machine" label={label("machine")} onPress={() => choosing.set("machine")} />
-          <FilterButton id="runtime" label={label("runtime")} onPress={() => choosing.set("runtime")} />
+          <FilterButton id="runtime" label={label("runtime")} runtime={limits.usageRuntime()} onPress={() => choosing.set("runtime")} />
           <If when={limits.usageTab() !== "limits"}>
             <FilterButton id="range" label={label("range")} onPress={() => choosing.set("range")} />
           </If>
@@ -82,6 +90,9 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
       </View>
       <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-[18px] pt-2"
         contentStyle={{ paddingBottom: Math.max(props.env.bottomInset(), 24) }}>
+        <Each of={retryHosts()} key={machine => machine.id}>{machine =>
+          <CodexProbeRetry store={store} machine={machine()} showName={store.machines().length > 1} />
+        }</Each>
         <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
           <UsageLimits env={props.env} />
         </If>

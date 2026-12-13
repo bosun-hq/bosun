@@ -34,8 +34,9 @@ test("adding a directory registers it, marks the row and lists the project in th
   await app.keyboard.press("alt+h");
   await app.press("id:new-project");
   await app.waitFor("id:new-project-dialog");
-  await app.press(`id:new-project-add:${fish}`);
+  await app.press(`id:new-project-row:${fish} >> text:fish`);
   await app.waitFor(`id:new-project-add:${fish} >> text:已添加`);
+  expect(app.enabled(`id:new-project-add:${fish}`)).toBe(false);
   // The other row is untouched and the dialog stays for another one.
   expect(app.shows(`id:new-project-add:${honk} >> text:添加`)).toBe(true);
   expect(app.shows(`id:new-project-add:${honk} >> text:已添加`)).toBe(false);

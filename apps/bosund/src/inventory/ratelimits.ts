@@ -299,6 +299,11 @@ export function codexSpendControl(limits: Record<string, unknown>): boolean | nu
 export function codexProbeObservations(account: string, limits: Record<string, unknown>, at: number): RateLimitObservation[] {
   const buckets = codexBuckets(limits);
   const legacy = codexObject(limits.rateLimits);
+  // Some versions send only per-model buckets in the map. The explicitly
+  // account-wide snapshot still applies unless the same key is in the map.
+  if (buckets.length && legacy?.limitId === "codex" && !buckets.some(([id]) => id === "codex")) {
+    buckets.push(["codex", legacy]);
+  }
   const windows = buckets.length
     ? buckets.flatMap(([bucket, raw]) => codexRateLimitObservations(account, raw, at, "probe", bucket))
     : codexRateLimitObservations(account, legacy, at, "probe");

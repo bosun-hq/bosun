@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Env } from "./config.ts";
 import type { Runner } from "./exec.ts";
-import { CODEX_APP_BINARY, defaultExtraCandidates, discoverRuntimes, findBinary, fishUserPaths, parseVersion } from "./runtimes.ts";
+import { runtimeAdapterFactory } from "./adapters/factory.ts";
+import { CODEX_APP_BINARY, defaultExtraCandidates, discoverRuntimes, findBinary, fishUserPaths, parseVersion, type RuntimeId } from "./runtimes.ts";
 
 let root: string;
 let bin: string;
@@ -35,6 +36,74 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
+});
+
+test("a cold Codex turn does not probe the other CLIs or wait for a concurrent Claude check", async () => {
+  const shellBin = join(root, "login bin");
+  const codex = fakeBinary(shellBin, "codex", "exit 1");
+  const claude = fakeBinary(shellBin, "claude", "exit 1");
+  const dsh = fakeBinary(bin, "dsh", "exit 1");
+  const slow = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const run: Runner = async ([binary]) => {
+    calls.push(binary!);
+    if (binary === claude) await slow.promise;
+    return { exitCode: 0, stdout: "0.172.0", stderr: "", timedOut: false };
+  };
+  const options = { ...hermetic, env: env(), nativeEnv: env({ PATH: shellBin }), run };
+  const factory = runtimeAdapterFactory({
+    discover: only => discoverRuntimes({ ...options, only }),
+    claude: { env: options.nativeEnv },
+    codex: { argv: [process.execPath, join(import.meta.dir, "adapters/codex/fake-app-server.ts"), "live-stream",
+      join(root, "first-token")], env: options.nativeEnv },
+  });
+  const checking = factory.claudeNativeFork!();
+  try {
+    expect(calls).toEqual([claude]);
+    const thread = "thr_cold_codex";
+    const adapter = await factory({ thread, runtime: "codex", cwd: root, mode: "approval_required",
+      model: null, nativeThread: null, project: null, createdAt: Date.now() }, {
+      thread, cwd: root, runtimeGen: "cold", sink: { record() {}, frame() {} },
+    });
+    try {
+      const result = await adapter.startRun({ run: "run_cold", trigger: "user", delivery: "new",
+        message: { item: "itm_cold", text: "fixture", origin: "user", from: "dev_cold" } });
+      expect(result.ok).toBe(true);
+      if (result.ok) expect((await result.done).status).toBe("completed");
+      expect(calls).toEqual([claude, codex]);
+    } finally { await adapter.close(); }
+  } finally {
+    slow.resolve();
+    await checking;
+  }
+  // DSH deliberately uses the daemon PATH, not the login shell.
+  expect(await discoverRuntimes({ ...options, only: "dsh" })).toMatchObject([{ id: "dsh", path: dsh }]);
+  expect(calls).toEqual([claude, codex, dsh]);
+});
+
+test("adapter discovery shares successful probes, retries failures and notices a newly installed CLI", async () => {
+  let checks = 0;
+  const run: Runner = async () => {
+    checks++;
+    if (checks === 1) throw new Error("spawn failed");
+    return { exitCode: 0, timedOut: checks === 2, stdout: "0.172.0", stderr: "" };
+  };
+  const discover = (only: RuntimeId) => discoverRuntimes({ ...hermetic, env: env(), only, run });
+  const factory = runtimeAdapterFactory({ discover });
+  const probe = factory.codexNativeFork!;
+  expect(await probe()).toBeUndefined();
+  const executable = fakeBinary(bin, "codex", "exit 1");
+  await expect(probe()).rejects.toThrow("spawn failed");
+  expect(await probe()).toBeUndefined(); // Version check timed out.
+  const [a, b] = await Promise.all([probe(), probe()]);
+  expect(a).toMatchObject({ executable, version: "0.172.0" });
+  expect(b).toEqual(a);
+  expect(await probe()).toEqual(a);
+  expect(checks).toBe(3);
+  const noCache = runtimeAdapterFactory({ discover, discoveryTtlMs: 0 }).codexNativeFork!;
+  await Promise.all([noCache(), noCache()]);
+  await noCache();
+  expect(checks).toBe(5);
 });
 
 test("reports nothing installed on an empty PATH", async () => {

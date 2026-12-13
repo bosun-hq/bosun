@@ -5,7 +5,8 @@ import { Scroll, Text, View, windowSize } from "nsh";
 import { Popover, Sheet } from "nsh/base";
 import type { PickerOption, ResumeTarget } from "../../data/limits";
 import type { Store } from "../../store";
-import { Button, type ButtonVariant, Dot, seriesColor } from "../kit";
+import { Button, type ButtonVariant, seriesColor } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { SmallButton, type SmallVariant } from "./parts";
 
 function Toggle(props: { on: boolean; label: string; testID?: string; onPress: () => void }) {
@@ -40,7 +41,7 @@ function OptionRow(props: { option: () => PickerOption; first: boolean; onPick: 
           accessibilityState={{ disabled: true }}
           class="min-h-9 flex-row items-center gap-2 rounded-[10px] px-2.5 py-2 opacity-55"
         >
-          <Dot color={seriesColor(o().account.runtime)} size={8} />
+          <RuntimeLogo runtime={o().account.runtime} size={14} />
           <Text class="min-w-0 flex-1 text-[13px] text-title">{o().title}</Text>
           <Text class="shrink-0 text-xs text-warning-fg">{o().disabled ?? ""}</Text>
         </View>
@@ -54,7 +55,7 @@ function OptionRow(props: { option: () => PickerOption; first: boolean; onPick: 
         class="flex-row items-center gap-2 rounded-[10px] px-2.5 py-2 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
         classList={{ "bg-fill-weak": props.first }}
       >
-        <Dot color={seriesColor(o().account.runtime)} size={8} />
+        <RuntimeLogo runtime={o().account.runtime} size={14} />
         <View class="min-w-0 flex-1 gap-1">
           <Text class="text-[13px] text-title">{o().online ? o().title : `${o().title} · 离线`}</Text>
           <If

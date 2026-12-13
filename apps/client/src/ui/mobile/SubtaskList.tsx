@@ -2,7 +2,8 @@
 // row layout (Mobile-Home). A row opens the parent thread, where the subtask's card and its approval live.
 import { computed, Scroll, Text, token, View } from "nsh";
 import { LIVE_SUBTASK } from "../../store";
-import { Dot, Icon, seriesColor } from "../kit";
+import { Icon } from "../kit";
+import { RuntimeLogo } from "../RuntimeLogo";
 import { subtaskLook } from "../SubtaskCard";
 import type { MobileEnv } from "./env";
 import { ageLabel, machineIcon } from "./format";
@@ -46,7 +47,7 @@ export function SubtaskList(props: { env: MobileEnv }) {
                       <Text class="min-w-0 shrink truncate text-[15px] leading-5 text-description">{store.machineLabel(row().subtask.machine)}</Text>
                       <Text class="shrink-0 text-[15px] text-helper">{ageLabel(row().subtask.updatedAt ?? row().thread.updatedAt, now())}</Text>
                     </View>
-                    <View class="shrink-0"><Dot color={seriesColor(row().subtask.runtime)} size={8} label={row().subtask.runtime} /></View>
+                    <View class="shrink-0"><RuntimeLogo runtime={row().subtask.runtime} size={16} label={row().subtask.runtime} /></View>
                   </View>
                 </View>
               </View>

@@ -34,8 +34,8 @@ export interface FactoryOptions {
   localBillingCredential?(runtime: RuntimeBillingRuntime): LocalBillingCredential | undefined;
   /** This machine's cap for every thread it writes (hard rule 4: modes only narrow). */
   modeCap?: BosunMode;
-  /** Runtime discovery, cached for `discoveryTtlMs`. */
-  discover?: () => Promise<RuntimeStatus[]>;
+  /** Probes for a runtime are shared across its threads and native forks. */
+  discover?: (only: RuntimeId) => Promise<RuntimeStatus[]>;
   discoveryTtlMs?: number;
   /** Extra Claude options (tests inject `query`). */
   claude?: Partial<ClaudeAdapterConfig>;
@@ -57,12 +57,21 @@ export interface FactoryOptions {
 }
 
 export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory {
-  const discover = opts.discover ?? (() => discoverRuntimes());
+  const discover = opts.discover ?? ((only: RuntimeId) => discoverRuntimes({ only }));
   const ttl = opts.discoveryTtlMs ?? 60_000;
-  let cached: { at: number; runtimes: Promise<RuntimeStatus[]> } | null = null;
-  const runtimes = () => {
-    if (!cached || Date.now() - cached.at > ttl) cached = { at: Date.now(), runtimes: discover() };
-    return cached.runtimes;
+  const cache = new Map<RuntimeId, { expires: number; status: Promise<RuntimeStatus | undefined> }>();
+  const statusOf = (id: RuntimeId) => {
+    const existing = cache.get(id);
+    if (existing && existing.expires > Date.now()) return existing.status;
+    const status = discover(id).then(rows => rows.find(row => row.id === id));
+    // Share the in-flight probe even across a TTL boundary. A failure or new install can retry immediately.
+    const entry = { expires: Infinity, status };
+    cache.set(id, entry);
+    void status.then(row => {
+      if (row?.installed && !row.error) entry.expires = Date.now() + ttl;
+      else cache.delete(id);
+    }, () => { cache.delete(id); });
+    return status;
   };
   const factory: AdapterFactory = async (thread, config) => {
     // A runtime with Bosun permission modes runs the mode a parent thread explicitly chose, up to full access.
@@ -75,7 +84,7 @@ export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory
     if (!runtime) throw new Error(`runtime ${thread.runtime} has no adapter yet`);
     return runtime.open({
       thread, config, mode, modeCap, options: opts,
-      status: async () => (await runtimes()).find(status => status.id === runtime.id),
+      status: () => statusOf(runtime.id),
     });
   };
   if (opts.claude?.attestBilling || opts.codex?.attestBilling) {
@@ -88,7 +97,8 @@ export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory
   factory.permissionModeCap = runtime => can(runtime, "permissionModes") ? normalizeApprovalMode(opts.modeCap ?? "full_access") : undefined;
   factory.creationModeCap = () => opts.modeCap ?? "approval_required";
   factory.claudeNativeFork = async () => {
-    const binary = (await runtimes()).find(runtime => runtime.id === CLAUDE.id && runtime.installed)?.path;
+    const status = await statusOf(CLAUDE.id);
+    const binary = status?.installed && status.path;
     if (!binary) return;
     const env = opts.claude?.env ?? process.env;
     const policy = opts.claude?.launchPolicy;
@@ -96,7 +106,7 @@ export function runtimeAdapterFactory(opts: FactoryOptions = {}): AdapterFactory
       async () => (await probeClaude(binary, env, runArgv, 5_000, policy)).accounts[0]?.id ?? null);
   };
   factory.codexNativeFork = async (): Promise<CodexForkRuntime | undefined> => {
-    const status = (await runtimes()).find(runtime => runtime.id === CODEX.id);
+    const status = await statusOf(CODEX.id);
     if (opts.codex?.argv || !status?.installed || !status.path || status.version !== "0.172.0") return;
     return { executable: opts.codex?.executable ?? status.path, version: status.version, env: opts.codex?.env ?? runtimeEnv(process.env) };
   };
