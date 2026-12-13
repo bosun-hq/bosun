@@ -217,7 +217,7 @@ test("only an advertised project candidate can be registered by a client", async
 });
 
 
-test("daemon startup authenticates and publishes presence before any registered project or worktree folder access", async () => {
+test.each(["denied", "granted"])("daemon startup authenticates and publishes presence before any registered project or worktree folder access (%s)", async access => {
   const f = await fixture({ signedRelay: true, activatedAccountKey: true });
   const unlock = Promise.withResolvers<void>();
   try {
@@ -234,16 +234,14 @@ test("daemon startup authenticates and publishes presence before any registered 
     const file = join(f.dir, "projects.json");
     let blockDesktop = false;
     const events: string[] = [];
-    const probeDirectory = (path: string) => probeTerminalDirectory(
-      path,
-      blockDesktop && path === blockedDesktop
-        ? () => {
-          events.push("folder_open_started");
-          return unlock.promise.then(() => { throw Object.assign(new Error(), { code: "EACCES" }); });
-        }
-        : undefined,
-      folderProbeRoot(path, f.dir, join(f.dir, "state")),
-    );
+    const probeDirectory = async (path: string) => {
+      if (blockDesktop && path === blockedDesktop) {
+        events.push("folder_open_started");
+        await unlock.promise;
+        if (access === "denied") return { status: "folder_access" as const };
+      }
+      return probeTerminalDirectory(path, undefined, folderProbeRoot(path, f.dir, join(f.dir, "state")));
+    };
     const projects = new FileProjectRegistry(file, {
       env: { ...process.env, HOME: f.dir, BOSUN_HOME: join(f.dir, "state") },
       probeDirectory,
@@ -291,13 +289,18 @@ test("daemon startup authenticates and publishes presence before any registered 
     f.client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: f.account }));
     await until(() => f.client.inbox.some(message => message.t === "disc" && message.author === f.machine.device),
       3_000, "discovery inventory while Desktop worktree is blocked");
+    await until(() => events.includes("folder_open_started"), 3_000, "deferred Desktop worktree probe");
+    // Hold the probe until the healthy reply. Its normal two-second timeout must not mask a queue stall.
     expect(await f.client.call({ op: "send", thread: healthyThread, text: "healthy turn", delivery: "new" }))
       .toMatchObject({ outcome: "accepted" });
 
-    // The blocked Desktop worktree failure stays scoped to prj_locked.
-    await until(() => events.includes("folder_open_started"), 3_000, "deferred Desktop worktree probe");
-    expect(await f.client.call({ op: "send", thread: blockedWorktreeThread, text: "locked turn", delivery: "new" }))
-      .toMatchObject({ outcome: "rejected", reason: "not_readable" });
+    // A late success must trigger a fresh check without a command to wake this thread.
+    unlock.resolve();
+    if (access === "granted") {
+      await until(() => events.filter(e => e === "folder_open_started").length >= 2, 3_000, "fresh worktree check");
+    }
+    const result = await f.client.call({ op: "send", thread: blockedWorktreeThread, text: "locked turn", delivery: "new" });
+    expect(result).toMatchObject(access === "granted" ? { outcome: "accepted" } : { outcome: "rejected", reason: "not_readable" });
   } finally {
     unlock.resolve();
     await f.cleanup();

@@ -2003,7 +2003,9 @@ export class Bosund {
       this.recovering.add(rt.thread);
       const repairGenesis = !store.log.head(rt.thread);
       if (repairGenesis || this.workspaces.bound(rt.thread)) {
-        await this.verifyRuntimeFolder(rt.info);
+        // On relay startup a slow checkout must not hold unrelated mailbox commands.
+        const background = this.relay && !retry && !repairGenesis;
+        await this.verifyRuntimeFolder(rt.info, background ? rt : undefined);
         if (this.stopping || this.threads.get(rt.thread) !== rt || !identity.canWriteThread(rt.thread)) return;
         if (!this.runtimeProjectMatches(rt.info, repairGenesis)) throw new CommandError("unavailable");
       }
@@ -5637,7 +5639,7 @@ export class Bosund {
     }
   }
 
-  private async verifyRuntimeFolder(info: ThreadInfo): Promise<void> {
+  private async verifyRuntimeFolder(info: ThreadInfo, background?: ThreadRuntime): Promise<void> {
     if (!info.project) {
       await this.verifyProjectFolders(null, [info.cwd]);
       return;
@@ -5645,7 +5647,8 @@ export class Bosund {
     const checkout = this.opts.projects.resolve(info.project)?.path;
     if (!checkout) throw new CommandError("unknown_project");
     if (this.workspaces.attached(info.thread)) return this.verifyAttachedFolder(info, info.project, checkout);
-    const probes = await this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
+    const checking = this.verifyProjectFolders(info.project, [...new Set([checkout, info.cwd])]);
+    const probes = await (background ? this.recoveryFolderCheck(background, checking) : checking);
     const verified = await this.workspaces.verifyRuntimeRoot(info.thread, checkout).catch(error => {
       if (error instanceof ProtocolError && (error.code === "not_readable" || error.code === "busy")) {
         throw new CommandError(error.code);
@@ -5656,6 +5659,31 @@ export class Bosund {
         this.opts.projects.resolve(info.project)?.path !== checkout) throw new CommandError("unavailable");
     const root = probes.find(probe => probe.status === "ready" && probe.directory.path === info.cwd);
     if (root?.status === "ready") this.workspaces.recordRoot(info.thread, root.directory);
+  }
+
+  /** Budget only the read-only probes on the shared startup queue. No recovery writes,
+   * reservations or verified roots can outlive that queue. An explicit send still runs
+   * the full check, sharing any pending open via scheduleFolderProbe. */
+  private async recoveryFolderCheck<T>(rt: ThreadRuntime, checking: Promise<T>): Promise<T> {
+    const slow = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      slow.reject(new CommandError("busy"));
+      // When a slow open eventually succeeds, re-enter the command queue and redo
+      // all checks under a fresh reservation. Never trust an old probe after rotation.
+      void checking.then(() => {
+        if (this.stopping) return;
+        this.enqueue(async () => {
+          if (this.identityReady && this.threads.get(rt.thread) === rt && this.recoveryFailed.has(rt.thread)) {
+            await this.recoverWritableThread(rt, this.opts, true);
+          }
+        });
+      }, () => {});
+    }, 200);
+    try {
+      return await Promise.race([checking, slow.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async verifyAttachedFolder(info: ThreadInfo, project: string, checkout: string): Promise<void> {
