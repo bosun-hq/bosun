@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
 import { type UsageSources, UsageStore } from "./usage-store.ts";
-import { summarizeUsage } from "./usage-summary.ts";
+import { summarizeUsage, usageForDiscovery } from "./usage-summary.ts";
 
 // Fixtures are synthetic: they copy the shape of real Claude Code / Codex session logs (keys, nesting,
 // duplicated content-block lines, running Codex totals) with made-up ids, paths and text.
@@ -138,6 +138,77 @@ function totals(store: UsageStore) {
     reasoning: sum("reasoning"), requests: sum("requests"), costUsd: sum("costUsd"),
   };
 }
+
+test("compressed Codex rollouts deduplicate a live copy and independent token counters across compaction", async () => {
+  const dir = join(root, "compressed");
+  mkdirSync(dir);
+  const line = (type: string, payload: object, n: number) =>
+    JSON.stringify({ type, timestamp: new Date(Date.UTC(2026, 10, 25, 9, 0, n)).toISOString(), payload });
+  const usage = (n: number) => ({ input_tokens: n * 1000, cached_input_tokens: n * 100, output_tokens: n * 10 });
+  const lines = [line("session_meta", { id: "zstd-session" }, 0), ...[1, 2].flatMap(n => [
+    line("token_usage_record", { thread_id: "zstd-session", usage: usage(1), thread_token_usage: usage(99 + n) }, n),
+    line("event_msg", { type: "token_count", info: { total_token_usage: usage(n), last_token_usage: usage(1) } }, n),
+  ])].join("\n") + "\n";
+  writeFileSync(join(dir, "rollout.jsonl.zst"), Bun.zstdCompressSync(Buffer.from(lines)));
+  const store = open();
+  const src = { codexSessions: [dir] };
+  try {
+    await store.scan(src);
+    expect(totals(store)).toMatchObject({ requests: 2, input: 1800, cacheRead: 200, output: 20 });
+    expect(await store.scan(src)).toMatchObject({ bytesRead: 0, events: 0 });
+    writeFileSync(join(dir, "copy.jsonl"), lines);
+    writeFileSync(join(dir, "corrupt.jsonl.zst"), "invalid frame");
+    await store.scan(src);
+    expect(totals(store)).toMatchObject({ requests: 2, input: 1800, cacheRead: 200, output: 20 });
+  } finally { store.close(); }
+});
+
+test("native history counts each request once, without publishing unknown labels or manufacturing quota accounts", async () => {
+  const dir = join(root, "native");
+  mkdirSync(dir);
+  const agy = new Database(join(dir, "conversation.db"));
+  agy.run("CREATE TABLE steps(metadata BLOB)");
+  // timestamp 60, usage (10 input + 5 cached, 2 output), request 'A', repeated in two steps.
+  const step = Uint8Array.of(10, 2, 8, 60, 74, 9, 16, 10, 24, 2, 40, 5, 58, 1, 65);
+  agy.run("INSERT INTO steps VALUES (?), (?), (?)", [step, step, step.slice(0, -1)]);
+  agy.close();
+  const opencodeDb = join(root, "opencode.db");
+  const oc = new Database(opencodeDb);
+  const tokens = { input: 10, output: 3, reasoning: 2, cache: { read: 12, write: 3 } };
+  for (const table of ["session_message", "message"]) {
+    oc.run("CREATE TABLE " + table + "(id TEXT, time_created INTEGER, type TEXT, data TEXT)");
+    oc.run("INSERT INTO " + table + " VALUES ('m', 60000, 'assistant', ?)",
+      [JSON.stringify({ role: "assistant", tokens, model: { id: "deepseek-v4.1-flash-free" }, modelID: "private-deployment", cost: 0 })]);
+  }
+  oc.close();
+  const turn = { turnNumber: 1, endedAt: new Date(60000).toISOString(), inputTokens: 20, cachedReadTokens: 5,
+    outputTokens: 4, primaryModelId: "private-deployment", modelCalls: 2 };
+  writeFileSync(join(dir, "usage.json"), JSON.stringify({ sessionId: "S", inputTokens: 20, turns: [turn, turn] }));
+  const store = open();
+  try {
+    for (let n = 0; n < 2; n++) {
+      await store.scan({ agyConversations: [dir], opencodeDb, grokSessions: dir });
+      const rows = store.rows();
+      expect(rows).toMatchObject([
+        { runtime: "agy", requests: 1, input: 10, cacheRead: 5, output: 2 },
+        { runtime: "grok", requests: 2, input: 15, cacheRead: 5, output: 4, model: "unknown" },
+        { runtime: "opencode", requests: 1, input: 10, cacheRead: 12, cacheWrite: 3, output: 5, reasoning: 2, unpricedRequests: 0 },
+      ]);
+      expect(store.hourlyRows({ sinceHour: 0, untilHour: 0 })).toHaveLength(3);
+      expect(store.hourlyRows({ sinceHour: USAGE_HOUR_MS })).toHaveLength(0);
+      expect(store.rows({ publicModels: true }).map(r => r.model)).toEqual(["deepseek-v4.1-flash-free"]);
+      const at = 60000, through = "1970-01-01", from = shiftUsageDay(through, -13);
+      const summary = summarizeUsage({ at, from, through, rows }, [], [], at, new Uint8Array(32));
+      expect(JSON.stringify(summary)).not.toContain("private-deployment");
+      const wire = usageForDiscovery(summary);
+      expect(wire.history?.days).toEqual([]);
+      const parsed = readUsageSummary(wire, at);
+      expect(parsed).toEqual(summary);
+      expect(parsed?.accounts).toEqual([]);
+      expect(parsed?.history?.days.map(r => r.input + r.output).sort((a, b) => a - b)).toEqual([17, 24, 30]);
+    }
+  } finally { store.close(); }
+});
 
 test("parses the synthetic Claude and Codex logs into per-day, runtime, model, project and account rows", async () => {
   const store = open();

@@ -114,13 +114,21 @@ export function commandRow(body: RecordBody, shell: string): WorkLogItem {
   const output = terminalOutput(body);
   const shown = shell || "终端命令";
   const description = commandDescription(data);
+  // A single native ripgrep search exits 1 when nothing matched. Keep the
+  // original exit code in details. Pipelines and diagnostics remain failures.
+  const action = Array.isArray(data.commandActions) && data.commandActions.length === 1 ? object(data.commandActions[0]) : null;
+  const search = text(action?.command);
+  const noMatches = status === "failed" && exitCode === 1 && action?.type === "search" &&
+    /^(?:[\w./-]+\/)?rg\s/.test(search) && !/[|;&`$<>\r\n]/.test(search.replace(/'[^']*'/g, "")) &&
+    data.outputBytes === 0 && !output?.text && !data.outputTruncated;
   const attachments = recordAttachments(data);
   return {
     kind: "worklog", id, toolCall: true, summary: shown, steps: [],
     ...(output?.text && { terminalOutput: true }),
     call: {
-      id, status, kind: "shell", summary: "运行 ", code: commandLine(shown), duration: durationText(data),
+      id, status: noMatches ? "ok" : status, kind: "shell", summary: "运行 ", code: commandLine(shown), duration: durationText(data),
       ...(description && { description }),
+      ...(noMatches && { noMatches: true as const, output: "未找到匹配项 · 退出码 1" }),
       ...(exitCode !== undefined && { exitCode }),
       ...(output?.text && { output: clip(output.text, OUTPUT_LIMIT), terminalOutput: true,
         ...((output.truncated || output.text.length > OUTPUT_LIMIT) && { outputTruncated: true }) }),

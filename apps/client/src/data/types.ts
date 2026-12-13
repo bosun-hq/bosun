@@ -432,6 +432,7 @@ export type WorkLogActivity = {
 export type ThoughtPart = { id: string; text?: string; ms?: number };
 
 export type WorkLogItem = {
+  executionKey?: string;
   kind: "worklog";
   toolCall?: boolean;
   activity?: WorkLogActivity;
@@ -478,6 +479,7 @@ export type AllowScope = "session" | "project" | "machine" | "server_readonly";
 
 /** The agent asks to run something: a command, a file edit, network access or an MCP tool. */
 export type ApprovalItem = {
+  executionKey?: string;
   kind: "approval";
   id: string;
   actionKind?: "read" | "edit" | "create" | "command" | "mcp";
@@ -622,6 +624,8 @@ export type ToolKind = "read" | "search" | "list" | "shell" | "edit" | "web" | "
 
 /** Consecutive tool calls and commands, one row each (`tool_call`, `command`). */
 export type ToolCall = {
+  receipt?: ApprovalItem;
+  noMatches?: true;
   id: string;
   /** `interrupted`: a stop or the session's end cut the call short; it is neither a failure nor a success. */
   status: "ok" | "failed" | "running" | "interrupted";

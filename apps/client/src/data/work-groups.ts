@@ -2,9 +2,49 @@
 // "工作记录 · 3 步（读取日志、grep、创建子任务）" (Desktop-Thread). The line takes the id of the first
 // record it holds, so its row stays put as the run adds steps; opened, it lists the steps as the
 // tool-call rows of Desktop-Interactions.
-import type { TimelineItem, ToolCall, TurnRollup, WorkLogItem } from "./types";
+import type { ApprovalItem, TimelineItem, ToolCall, TurnRollup, WorkLogItem } from "./types";
 
 const clip = (value: string, max: number) => value.length > max ? `${value.slice(0, max - 1)}…` : value;
+
+/** Keep the signed decision inside its call's disclosure. Missing, ambiguous,
+ * actionable and directly navigated receipts retain their own timeline row. */
+export function executionReceipts() {
+  const cache = new WeakMap<WorkLogItem, WorkLogItem>();
+  return (items: TimelineItem[], reveal?: string | null): TimelineItem[] => {
+    const operations = new Map<string, WorkLogItem | null>();
+    const receipts = new Map<string, ApprovalItem | null>();
+    for (const item of items) {
+      if (item.kind === "worklog" && item.executionKey && item.call && !item.call.generatedImage) {
+        operations.set(item.executionKey, operations.has(item.executionKey) ? null : item);
+      } else if (item.kind === "approval" && item.executionKey) {
+        const fold = item.state === "approved" && item.decision?.decision === "approve_once" &&
+          !item.rule && !item.feedback && !item.profile && !item.networkHost &&
+          !item.decision.remembered && item.id !== reveal && !receipts.has(item.executionKey);
+        receipts.set(item.executionKey, fold ? item : null);
+      }
+    }
+    if (!receipts.size) return items;
+    const out: TimelineItem[] = [];
+    for (const item of items) {
+      if (item.kind === "approval" && item.executionKey && receipts.get(item.executionKey) === item &&
+          operations.get(item.executionKey)) continue;
+      if (item.kind === "worklog" && item.executionKey && item.call && operations.get(item.executionKey) === item) {
+        const receipt = receipts.get(item.executionKey);
+        if (receipt) {
+          let linked = cache.get(item);
+          if (linked?.call?.receipt !== receipt) {
+            linked = { ...item, members: [item.id, receipt.id], call: { ...item.call, receipt } };
+            cache.set(item, linked);
+          }
+          out.push(linked);
+          continue;
+        }
+      }
+      out.push(item);
+    }
+    return out;
+  };
+}
 
 /** A reasoning row the runtime is still streaming has no record yet; the store knows it by id. */
 type IsThought = (item: WorkLogItem) => boolean;

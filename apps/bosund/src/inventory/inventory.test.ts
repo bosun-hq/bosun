@@ -6,7 +6,7 @@ import { codexLaunch } from "../adapters/codex/launch.ts";
 import type { Env } from "../config.ts";
 import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
 import { defaultUsageSources, InventoryService, inventoryPaths } from "./index.ts";
-import { type CodexAccountReader, probeClaude, probeRuntimes, readCodexResetCreditDetails } from "./runtimes-probe.ts";
+import { type CodexAccountReader, matchedCodexQuota, probeClaude, probeRuntimes, readCodexAccountViaAppServer, readCodexResetCreditDetails } from "./runtimes-probe.ts";
 import { normalizeModelCatalog, readClaudeModels } from "./model-catalog.ts";
 
 let root: string;
@@ -325,6 +325,43 @@ esac`,
   expect(codex?.catalogProblem).toBe(problem);
   expect(rateLimits).toHaveLength(["changed-account", "account-notice", "routing-ready"].includes(scenario) ? 0 : 1);
 });
+
+test.each(["ready", "switch", "repeated", "late", "identity-change", "wrong-workspace"])(
+  "quota rechecks the expected owner only for a single initial routing notice (%s)", async scenario => {
+    const server = join(root, "quota-server.ts");
+    const calls = join(root, "calls");
+    writeFileSync(server, `
+      import { appendFileSync } from "node:fs";
+      const send = frame => console.log(JSON.stringify(frame));
+      const scenario = ${JSON.stringify(scenario)};
+      let reads = 0;
+      for await (const line of console) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        const notice = () => send({ method: "account/updated", params: {
+          reason: scenario === "switch" ? "accountChanged" : "workspaceRoutingReady",
+        }});
+        if (method === "account/read") {
+          appendFileSync(${JSON.stringify(calls)}, "A");
+          if (++reads === 1 || (reads === 2 && scenario === "repeated")) notice();
+          const result = ${JSON.stringify(codexAccount.account)};
+          if (scenario === "identity-change" && reads === 2) result.userId = "somebody-else";
+          send({ id, result });
+        } else if (method === "account/rateLimits/read") {
+          appendFileSync(${JSON.stringify(calls)}, "Q");
+          if (scenario === "late") notice();
+          send({ id, result: { ...${JSON.stringify(codexAccount.rateLimits)},
+            accountId: scenario === "wrong-workspace" ? "other" : "acct-fixture" } });
+        } else send({ id, result: { userAgent: "fixture" } });
+      }
+    `);
+    const path = fakeBinary("codex", `exec "${process.execPath}" "${server}"`);
+    const account = accountId("codex", codexAccountKey("user-fixture", "acct-fixture"));
+    const result = await readCodexAccountViaAppServer(path, env(), 5000, "quota", account);
+    expect(await Bun.file(calls).text()).toBe(scenario === "switch" ? "A" :
+      scenario === "identity-change" || scenario === "repeated" ? "AA" : "AAQA");
+    expect(!!matchedCodexQuota(result)).toBe(scenario === "ready");
+  });
 
 test("Codex catalog refresh retains the last good list only across failures for the same account and binary", async () => {
   fakeBinary("codex", 'echo "codex-cli 0.172.0"');
@@ -789,5 +826,8 @@ test("usage roots include custom Claude history and match the Codex launch accou
   expect(defaultUsageSources(inherited)).toEqual({
     claudeProjects: [join(home, ".claude", "projects"), join(root, "secondary", "projects")],
     codexSessions: [join(launch.env.CODEX_HOME!, "sessions"), join(launch.env.CODEX_HOME!, "archived_sessions")],
+    agyConversations: ["antigravity", "antigravity-cli", "antigravity-ide"].map(name => join(home, ".gemini", name, "conversations")),
+    opencodeDb: join(home, ".local", "share", "opencode", "opencode.db"),
+    grokSessions: join(home, ".grok", "sessions"),
   });
 });

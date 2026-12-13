@@ -2,7 +2,8 @@
 import { isPublicClaudeModelId } from "@bosun/protocol";
 import { LIMIT_WINDOWS, type RuntimeLimitSummary } from "./runtime-inventory.ts";
 
-export const USAGE_RUNTIMES = ["claude", "codex"] as const;
+export const USAGE_QUOTA_RUNTIMES = ["claude", "codex"] as const;
+export const USAGE_RUNTIMES = [...USAGE_QUOTA_RUNTIMES, "agy", "opencode", "grok"] as const;
 export type UsageRuntime = typeof USAGE_RUNTIMES[number];
 export const USAGE_DAYS = 14;
 export const USAGE_EXTENDED_DAYS = 90;
@@ -86,6 +87,13 @@ const CODEX_MODEL_ID = /^(gpt-[0-9]{1,4}(\.[0-9]{1,4}){0,2}(-(codex(-(mini|spark
 export function isUsageModelId(runtime: UsageRuntime, value: unknown): value is string {
   if (typeof value !== "string" || value.length > 96) return false;
   if (runtime === "claude") return isPublicClaudeModelId(value);
+  // Custom deployments can contain private names. Native history may publish
+  // only these public catalog labels. Other models still count in totals.
+  if (runtime === "agy") return ["gemini-4-neon", "gemini-4-hydrogen-tiered-high", "gemini-4-carbon",
+    "gemini-3.8-flash"].includes(value);
+  if (runtime === "opencode") return ["deepseek-v4.1-flash-free", "minimaxai/minimax-m3.1-flash",
+    "muse-ember-1.1-free"].includes(value);
+  if (runtime === "grok") return value === "grok-4.7-build";
   const match = CODEX_MODEL_ID.exec(value);
   return match?.[0] === value;
 }
@@ -125,7 +133,7 @@ function timestamp(value: unknown): value is number {
 }
 
 function knownRuntime(value: unknown): value is UsageRuntime {
-  return value === "claude" || value === "codex";
+  return USAGE_RUNTIMES.some(runtime => runtime === value);
 }
 
 function alias(value: unknown): value is string {
@@ -236,15 +244,43 @@ function readModelBuckets<Key extends "day" | "hour", Start extends string | num
 
 /** Call after discovery signature, key, role and sequence verification. */
 export function readUsageSummary(value: unknown, publishedAt: number): UsageSummary | null {
+  const report = readReport(value, publishedAt);
+  const native = object(value)?.native;
+  if (!report?.history || !native) return report;
+  const extra = readReport(native, publishedAt);
+  if (!extra?.history || extra.accounts.length || extra.history.at !== report.history.at ||
+      extra.history.through !== report.history.through || !!extra.extended !== !!report.extended) return report;
+  const legacy = (row: { runtime: UsageRuntime }) => USAGE_QUOTA_RUNTIMES.some(rt => rt === row.runtime);
+  const buckets = (part: UsageSummary) => [part.history?.days, part.extended?.days, part.extended?.hours, part.calendar?.days];
+  if (buckets(extra).some(rows => rows?.some(legacy)) || buckets(report).some(rows => rows?.some(row => !legacy(row)))) return report;
+  report.history.days.push(...extra.history.days);
+  if (report.extended && extra.extended) {
+    report.extended.days.push(...extra.extended.days);
+    report.extended.hours.push(...extra.extended.hours);
+  }
+  if (report.calendar && extra.calendar) report.calendar.days.push(...extra.calendar.days);
+  if (extra.modelBreakdown) {
+    const models = report.modelBreakdown ?? { days: [], hours: [] };
+    report.modelBreakdown = {
+      days: [...models.days, ...extra.modelBreakdown.days]
+        .sort((a, b) => b.day.localeCompare(a.day) || compareUsageModelBuckets(a, b)).slice(0, USAGE_MODEL_DAY_ROWS),
+      hours: [...models.hours, ...extra.modelBreakdown.hours]
+        .sort((a, b) => b.hour - a.hour || compareUsageModelBuckets(a, b)).slice(0, USAGE_MODEL_HOUR_ROWS),
+    };
+  }
+  return report;
+}
+
+function readReport(value: unknown, publishedAt: number): UsageSummary | null {
   const body = object(value);
   if (body?.v !== 1 || !timestamp(publishedAt) || !Array.isArray(body.accounts) ||
-      body.accounts.length > USAGE_RUNTIMES.length * USAGE_ACCOUNTS_PER_RUNTIME) return null;
+      body.accounts.length > USAGE_QUOTA_RUNTIMES.length * USAGE_ACCOUNTS_PER_RUNTIME) return null;
   const accounts: UsageSummaryAccount[] = [];
   const ids = new Map<string, UsageRuntime>();
   const byRuntime = new Map<UsageRuntime, number>();
   for (const entry of body.accounts) {
     const row = object(entry);
-    if (!row || !knownRuntime(row.runtime) || !alias(row.id) || ids.has(row.id) ||
+    if (!row || !knownRuntime(row.runtime) || !USAGE_QUOTA_RUNTIMES.some(rt => rt === row.runtime) || !alias(row.id) || ids.has(row.id) ||
         !Array.isArray(row.windows) || row.windows.length > LIMIT_WINDOWS.length) return null;
     const size = (byRuntime.get(row.runtime) ?? 0) + 1;
     if (size > USAGE_ACCOUNTS_PER_RUNTIME) return null;

@@ -427,6 +427,15 @@ function planReviewItem(body: RecordBody, context?: RecordWriterContext): PlanRe
 export function timelineItem(body: RecordBody, context?: RecordWriterContext): TimelineItem | undefined {
   const item = projectedItem(body, context);
   const subagent = subagentTag(body.data);
+  // Pair by the originating operation, never by command text or adjacency.
+  if (((body.kind === "command" || body.kind === "tool_call") && item?.kind === "worklog" && item.call && !item.call.generatedImage) ||
+      (item?.kind === "approval" && (item.recordType === "command" || item.recordType === "tool"))) {
+    const n = body.native;
+    // ACP and several native runtimes identify calls within a thread without a turn id.
+    if (body.run && n?.provider && n.thread && n.item) {
+      item.executionKey = JSON.stringify([body.run, subagent ?? null, n.provider, n.thread, n.turn ?? null, n.item]);
+    }
+  }
   return item && subagent ? { ...item, subagent } : item;
 }
 

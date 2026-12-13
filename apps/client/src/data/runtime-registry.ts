@@ -297,7 +297,8 @@ const ENTRIES = {
     mark: { icon: "arrowUp", color: "fish-1", tile: "bg-fish-1/15" },
     // An experimental runtime is not shown as missing everywhere.
     settings: { rank: 3, onlyWhenReported: true },
-    usage: { title: "Antigravity 用量" },
+    usage: { title: "Antigravity 用量", series: true },
+    series: { match: "Antigravity", precedence: 3, dot: "bg-fish-2", tile: "bg-fish-2/15", ink: "fish-2", chart: "fish-2", tileGlyph: "arrowUp" },
     subtaskTarget: false,
     // Gated and unpinnable: no command is ever shown for it.
     updates: { docs: "https://antigravity.google/docs/cli/install" },
@@ -375,7 +376,8 @@ const ENTRIES = {
     experimental: true,
     mark: { icon: "terminal", color: "fish-3", tile: "bg-fish-3/15" },
     settings: { rank: 5, onlyWhenReported: true },
-    usage: { title: "OpenCode 用量" },
+    usage: { title: "OpenCode 用量", series: true },
+    series: { match: "OpenCode", precedence: 4, dot: "bg-fish-5", tile: "bg-fish-5/15", ink: "fish-5", chart: "fish-5", tileGlyph: "terminal" },
     subtaskTarget: false,
     signIn: [{ command: "opencode auth login" }],
     updates: {
@@ -401,7 +403,8 @@ const ENTRIES = {
     experimental: true,
     mark: { icon: "x", color: "fish-4", tile: "bg-fish-4/15" },
     settings: { rank: 6, onlyWhenReported: true },
-    usage: { title: "Grok 用量" },
+    usage: { title: "Grok 用量", series: true },
+    series: { match: "Grok", precedence: 5, dot: "bg-fish-4", tile: "bg-fish-4/15", ink: "fish-4", chart: "fish-4", tileGlyph: "x" },
     subtaskTarget: false,
     signIn: [
       { command: "grok login" },

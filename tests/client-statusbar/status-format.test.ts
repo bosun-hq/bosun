@@ -228,7 +228,7 @@ test("turn counters use only the latest explicit UTC daily total, never a capped
   for (const order of [turns, [...turns].reverse()]) {
     expect(read(order)).toMatchObject({ runtime: "DSH", at: now, value: "225", period: "12-10", description: "输入与输出" });
   }
-  expect(read(turns.filter(row => row.thread))).toMatchObject({ value: "—", period: "" });
+  expect(read(turns.filter(row => row.thread))).toBeUndefined();
 });
 
 describe("status bar HTTP readings", () => {
@@ -307,6 +307,30 @@ test("relay balances retain cents and all-runtime sources only fill missing read
     machine.machineSettings!.usageSources = order;
     expect(readings().find(r => r.runtime === "Claude Code")).toMatchObject({ value: "$42.80", period: "余额" });
   }
+});
+
+test("native usage is not duplicated by empty quota accounts or unrelated retry placeholders", () => {
+  const now = Date.now();
+  const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };
+  const machine: Machine = { id: "mac", online: true, name: "Mac", lastSeen: "", runtimes: [
+    { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+      { label: "Gemini Models", value: 24, unit: "%", at: now },
+    ] },
+    { ...base, id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+      { label: "今日输入", value: 30200, unit: "tokens", at: now },
+    ] },
+    { ...base, id: "dsh", profiles: ["dsh_native_default"] },
+    { ...base, id: "grok", profiles: ["grok_native_default"] },
+    { ...base, id: "codex" },
+  ] };
+  const empty = (runtime: StatusAccount["runtime"]): StatusAccount => ({ runtime, account: runtime,
+    label: "当前账号", machines: ["mac"], billing: "window", limited: null, updatedAt: null, windows: [] });
+  const { accounts, rows } = statusReadings([machine],
+    [empty("Antigravity"), empty("OpenCode"), empty("DSH"), empty("Codex")], now);
+  expect(accounts.map(account => account.runtime)).toEqual(["Codex"]);
+  expect(rows.map(row => [row.runtime, row.value])).toEqual([
+    ["Antigravity", "24%"], ["OpenCode", "30.2k"], ["Codex", "—"],
+  ]);
 });
 
 test("only verified logins on the reporting machine contribute account, native and model readings", () => {

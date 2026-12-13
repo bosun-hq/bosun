@@ -25,7 +25,7 @@ import { relative, isAbsolute, sep } from "node:path";
 import type { InventoryService } from "./index.ts";
 import { QUOTA_INTERVAL_MS, QUOTA_RUNTIMES, RuntimeQuotaCadence, type QuotaProbeOutcome, type QuotaRuntime } from "./runtime-quota-cadence.ts";
 import { fitRuntimeQuota, sealableRuntimeQuota } from "./runtime-quota-state.ts";
-import { fitUsageModelBreakdown, summarizeUsage, summarizeWindows, withoutUsagePremiums, type LocalUsageHistory } from "./usage-summary.ts";
+import { fitUsageModelBreakdown, summarizeUsage, summarizeWindows, usageForDiscovery, withoutUsagePremiums, type LocalUsageHistory } from "./usage-summary.ts";
 import type { RateLimitState, RuntimeInventory } from "./types.ts";
 
 export type DiscoveryInventory = Pick<InventoryService, "refreshRuntimes" | "inventory" | "rateLimits" | "quotaSink" | "accountFor"> &
@@ -745,6 +745,18 @@ export class InventoryPublisher {
       if (calendar && base?.extended && body.usage) {
         const candidate = { ...body, ...(runtimeBilling && { runtimeBilling }), usage: { ...body.usage, calendar } };
         if (envelopeBytes(candidate) <= budget) body.usage = candidate.usage;
+      }
+      if (body.usage) {
+        const split = usageForDiscovery(body.usage as UsageSummary);
+        if (split.native) {
+          body.usage = split;
+          // Near the wire limit, drop older days before sacrificing recent usage.
+          if (envelopeBytes(body) > budget) {
+            delete split.calendar;
+            delete split.native.calendar;
+            if (envelopeBytes(body) > budget) delete split.native;
+          }
+        }
       }
     }
     if (runtimeBilling) body.runtimeBilling = runtimeBilling;

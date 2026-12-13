@@ -39,11 +39,14 @@ test("unknown runtimes take the free Fish slots in order by name, then Other", (
   const names = ["Zed", "Aider", "Amp", "Goose", "Cline", "Cursor", "Opencode"];
   const map = runtimeTokens(["Claude Code", ...names]);
   expect(map.get("Claude Code")).toBe("fish-6");
-  // Alphabetical: Aider, Amp, Cline, Cursor, Goose take 2, 4, 5, 7, 8; Opencode and Zed are Other.
-  expect(["Aider", "Amp", "Cline", "Cursor", "Goose"].map((n) => map.get(n))).toEqual(["fish-2", "fish-4", "fish-5", "fish-7", "fish-8"]);
+  const extra = ["Antigravity", "Grok", "OpenCode"].map(runtimeToken);
+  expect(extra).toEqual(["fish-2", "fish-4", "fish-5"]);
+  expect(["Aider", "Amp", "Cline", "Cursor", "Goose"].map((n) => map.get(n))).toEqual([
+    "fish-7", "fish-8", "fish-other", "fish-other", "fish-other",
+  ]);
   expect(map.get("Opencode")).toBe("fish-other");
   expect(map.get("Zed")).toBe("fish-other");
-  const taken = new Set(["fish-6", "fish-1", "fish-3"]);
+  const taken = new Set(["fish-6", "fish-1", "fish-3", ...extra]);
   for (const n of ["Aider", "Amp", "Cline", "Cursor", "Goose"]) expect(taken.has(map.get(n)!)).toBe(false);
   expect(runtimeToken("Nobody")).toBe("fish-other");
 });

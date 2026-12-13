@@ -3,15 +3,15 @@
 | Runtime | Interface and measurement |
 | --- | --- |
 | Claude | Existing local session history for tokens and estimated cost, plus existing quota inventory. |
-| Codex | Existing local session history for tokens and estimated cost, plus account limits from its app server. |
-| Antigravity | ACP prompt counters and context updates, plus quota and reset windows from `agy usage --json`. |
+| Codex | Local live and archived session logs (`.jsonl` and `.jsonl.zst`) for tokens and estimated cost, plus account limits from its app server. |
+| Antigravity | Local conversation database step counters for history, ACP prompt counters and context updates, plus quota and reset windows from `agy usage --json`. |
 | Cursor | ACP prompt response usage and session usage updates. |
-| Grok | ACP prompt response usage and session usage updates. |
+| Grok | Per-turn counters in local `usage.json` files for history, plus ACP prompt response usage and session usage updates. |
 | Kiro | ACP prompt response usage and session usage updates. |
 | Muse | ACP prompt response usage and session usage updates. |
 | FX | ACP prompt response usage and session usage updates. |
 | DSH | ACP prompt response usage and session usage updates. |
-| OpenCode | The adapter records session usage and step events. The local `opencode stats --days 0 --json` summary supplies today's input, output, cache reads and cache writes. |
+| OpenCode | Local `session_message` and legacy `message` counters supply history, deduplicated by message ID. The adapter records session usage and step events. The local `opencode stats --days 0 --json` summary supplies today's input, output, cache reads and cache writes. |
 | Pi | The existing RPC adapter records the final assistant message's usage. [Pi message events](https://docs.pi.dev/latest/json) |
 
 The Kiro and Cursor `/usage` commands run inside chat. Inventory uses their existing ACP streams. [Kiro slash commands](https://kiro.dev/docs/cli/reference/slash-commands/) and [Cursor CLI announcement](https://forum.cursor.com/t/cursor-cli-jan-16-2026-cli-agent-modes-and-cloud-handoff/149171)

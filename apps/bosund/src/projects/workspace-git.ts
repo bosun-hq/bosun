@@ -20,7 +20,15 @@ function gitEnv(): Record<string, string> {
 
 export function workspaceGit(cwd: string, run: Runner = runArgv) {
   // Have Git enter the checkout after spawning. spawn's cwd setup can block in the caller.
-  return (...args: string[]) => run(projectGit(cwd, gitArgs(args)), { env: gitEnv(), cwd: "/" });
+  return (...args: string[]) => {
+    // A checkout populates the entire tree. Killing Git at the metadata
+    // probe deadline can strand an "initializing" lock across all retries.
+    const checkout = args[0] === "worktree" && args[1] === "add";
+    const command = checkout ? ["-c", "checkout.workers=4", ...args] : args;
+    return run(projectGit(cwd, gitArgs(command)), {
+      env: gitEnv(), cwd: "/", ...(checkout && { timeoutMs: 180_000 }),
+    });
+  };
 }
 
 export function within(root: string, path: string): boolean {

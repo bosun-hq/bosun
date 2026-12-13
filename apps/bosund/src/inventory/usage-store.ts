@@ -14,7 +14,8 @@
 import { watchSynchronousPhase } from "../event-loop-watchdog.ts";
 import { Database } from "bun:sqlite";
 import type { ClaudeUsageAccount } from "../adapters/types.ts";
-import { chmodSync } from "node:fs";
+import { chmodSync, createReadStream } from "node:fs";
+import { createZstdDecompress } from "node:zlib";
 import { Glob } from "bun";
 import type { RuntimeId } from "../runtimes.ts";
 import {
@@ -30,7 +31,9 @@ import { acceptsRateLimitObservation, type RateLimitObservation } from "./rateli
 import { localTimeZone } from "./reset-text.ts";
 import type { UsageHourRow, UsageRow, UsageSnapshot } from "./types.ts";
 
-export interface UsageSources {
+import { NativeUsage, type NativeUsageSources } from "./native-usage.ts";
+
+export interface UsageSources extends NativeUsageSources {
   /** Claude Code `projects` directories (e.g. `~/.claude/projects`). */
   claudeProjects?: readonly string[];
   /** Codex session roots (e.g. `~/.codex/sessions`, `~/.codex/archived_sessions`). */
@@ -58,7 +61,7 @@ export interface UsageStoreOptions {
 
 const HEAD_BYTES = 4096;
 const SCHEMA_VERSION = "4";
-const CODEX_NORMALIZATION_VERSION = 1;
+const CODEX_NORMALIZATION_VERSION = 2;
 const HOUR_MS = 3_600_000;
 
 interface FileRow {
@@ -161,6 +164,7 @@ function freshContext(): FileContext {
 
 export class UsageStore {
   private readonly db: Database;
+  private readonly native = new NativeUsage();
   private readonly timeZone: string;
   private readonly chunkBytes: number;
   private readonly dayFormat: Intl.DateTimeFormat;
@@ -286,6 +290,7 @@ export class UsageStore {
 
   /** Scan every source once. Safe to call repeatedly; only new bytes are read. */
   async scan(sources: UsageSources): Promise<ScanStats> {
+    await this.native.scan(sources, ts => this.day(ts));
     await this.backfillClaudeCopies();
     const stats: ScanStats = { files: 0, newFiles: 0, truncated: 0, replaced: 0, bytesRead: 0, events: 0, duplicates: 0, rateLimits: [] };
     const latestLimits = new Map<string, RateLimitObservation>();
@@ -297,7 +302,7 @@ export class UsageStore {
       for (const root of roots) {
         const paths: string[] = [];
         try {
-          for await (const path of new Glob("**/*.jsonl").scan({ cwd: root, absolute: true, onlyFiles: true, followSymlinks: false })) {
+          for await (const path of new Glob(runtime === "codex" ? "**/*.{jsonl,jsonl.zst}" : "**/*.jsonl").scan({ cwd: root, absolute: true, onlyFiles: true, followSymlinks: false })) {
             paths.push(path);
           }
         } catch (error) {
@@ -376,6 +381,9 @@ export class UsageStore {
       );
       row = { id, runtime, path, dev, ino, offset: 0, head: "", head_len: 0, ctx };
     }
+    if (runtime === "codex" && path.endsWith(".jsonl.zst")) {
+      return this.scanArchive(row, st.mtimeMs, size, stats, latestLimits);
+    }
     if (runtime === "codex") await this.restoreCodexModelEvidence(file, path, row, size);
     let ctx = JSON.parse(row.ctx) as FileContext;
     const detailed = this.db.query("SELECT 1 FROM usage_detail_file WHERE file_id = ?").get(row.id) !== null;
@@ -421,6 +429,56 @@ export class UsageStore {
       const headLen = Math.min(HEAD_BYTES, offset);
       const head = hashBytes(await file.slice(0, headLen).bytes());
       this.db.query("UPDATE files SET head = ?, head_len = ? WHERE id = ?").run(head, headLen, row.id);
+    }
+  }
+
+  /** Codex rotates completed rollouts into zstd frames. Offsets in these files
+   * are compressed bytes. Publish only after the decoder verifies the entire
+   * stream, sharing the request keys of live, archived and copied rollouts. */
+  private async scanArchive(row: FileRow, mtime: number, size: number, stats: ScanStats,
+    latestLimits: Map<string, RateLimitObservation>): Promise<void> {
+    const marker = { archiveMtime: mtime, version: CODEX_NORMALIZATION_VERSION, pricing: PRICING_VERSION };
+    if (row.offset === size && row.ctx === JSON.stringify(marker)) return;
+    const context = freshContext();
+    const batch = emptyBatch();
+    const limits = new Map<string, RateLimitObservation>();
+    const decoder = new TextDecoder();
+    const input = createReadStream(row.path);
+    const stream = createZstdDecompress({ chunkSize: 256 * 1024 });
+    input.on("error", error => stream.destroy(error));
+    let tail = "";
+    let length = 0;
+    let head: Uint8Array;
+    try {
+      for await (const chunk of input.pipe(stream)) {
+        length += chunk.length;
+        if (length > 1024 ** 3) return;
+        const lines = (tail + decoder.decode(chunk, { stream: true })).split("\n");
+        tail = lines.pop()!;
+        if (tail.length > 32 * 1024 ** 2) return;
+        this.parseLines("codex", lines, context, batch, limits);
+      }
+      if (tail) this.parseLines("codex", [tail + decoder.decode()], context, batch, limits);
+      const file = Bun.file(row.path);
+      head = await file.slice(0, HEAD_BYTES).bytes();
+      const after = await file.stat();
+      if (after.size !== size || after.mtimeMs !== mtime || Number(after.ino) !== row.ino) return;
+    } catch {
+      // A corrupt or still rotating archive must not interrupt other runtimes.
+      return;
+    } finally {
+      input.destroy();
+      stream.destroy();
+    }
+    this.db.transaction(() => {
+      if (row.offset) this.resetFile(row.id);
+      this.commitChunk("codex", row.id, batch, size, marker, stats);
+      this.db.query("UPDATE files SET head = ?, head_len = ? WHERE id = ?").run(hashBytes(head), head.length, row.id);
+    })();
+    stats.bytesRead += size;
+    for (const [key, obs] of limits) {
+      const prev = latestLimits.get(key);
+      if (!prev || acceptsRateLimitObservation(prev, obs)) latestLimits.set(key, obs);
     }
   }
 
@@ -844,7 +902,8 @@ export class UsageStore {
       }, r.fast === 1 ? "fast" : undefined, r.tier === "long");
       addUsage(dailyRow(r.day, r), r, cost ?? 0, cost === null ? r.requests : 0, premium);
     }
-    return [...out.values()].sort(
+    const native = this.native.days.filter(r => r.day >= since && r.day <= until && (!filter.publicModels || r.model !== "unknown"));
+    return [...out.values(), ...native.map(row => ({ ...row }))].sort(
       (a, b) => a.day.localeCompare(b.day) || a.runtime.localeCompare(b.runtime) || a.model.localeCompare(b.model) ||
         a.project.localeCompare(b.project) || a.account.localeCompare(b.account),
     );
@@ -852,11 +911,14 @@ export class UsageStore {
 
   /** Both bounds are inclusive UTC hour starts in Unix milliseconds. */
   hourlyRows(filter: { sinceHour?: number; untilHour?: number; publicModels?: true } = {}): UsageHourRow[] {
-    return this.requestAggregates("hour", filter.sinceHour ?? 0, filter.untilHour ?? 8.64e15, filter.publicModels).map(r => {
+    const since = filter.sinceHour ?? 0;
+    const until = filter.untilHour ?? 8.64e15;
+    const native = this.native.hours.filter(r => r.hour >= since && r.hour <= until && (!filter.publicModels || r.model !== "unknown"));
+    return this.requestAggregates("hour", since, until, filter.publicModels).map(r => {
       const row = { hour: r.bucket, thread: r.thread, ...emptyUsage(r) };
       addUsage(row, r, r.cost_usd, r.unpriced, r.fast_extra_usd);
       return row;
-    });
+    }).concat(native.map(row => ({ ...row })));
   }
 
   /** Unreplayed daily aggregates have no known hour, even after a successful scan. */

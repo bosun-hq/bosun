@@ -724,6 +724,8 @@ class CodexAdapter implements RuntimeAdapter {
         threadId: this.nativeThreadId, input, clientUserMessageId: message.item,
         ...(expectedTurn ? { expectedTurnId: expectedTurn } : {
           turnTrigger: submission.start?.resumes ? "agent" : message.origin,
+          // Ask for the model's public summary. Some models provide none.
+          summary: "auto",
           ...(this.options.expectedSession?.codexFork && this.nativeImportTurnPolicy()),
           ...((showProjectRead || showTaskResult) && {
             additionalContext: {

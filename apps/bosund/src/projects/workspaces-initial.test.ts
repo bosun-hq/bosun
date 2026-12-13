@@ -11,7 +11,21 @@ import { StaticProjectRegistry } from "../projects.ts";
 import { DaemonStore } from "../store.ts";
 import { fixtureGit as git, fixtureRepo } from "../testing/worktree-tasks.ts";
 import { ThreadWriter } from "../writer.ts";
+import { workspaceGit } from "./workspace-git.ts";
 import { type InitialObservation, Workspaces } from "./workspaces.ts";
+
+test("only worktree creation gets a checkout deadline and parallel workers", async () => {
+  const runs: { argv: readonly string[]; timeoutMs: number | undefined }[] = [];
+  const git = workspaceGit("/test", async (argv, options) => {
+    runs.push({ argv, timeoutMs: options?.timeoutMs });
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  });
+  await git("worktree", "add", "--detach", "--", "/test/checkout");
+  await git("worktree", "list", "--porcelain");
+  await git("rev-parse", "HEAD");
+  expect(runs.map(run => run.timeoutMs)).toEqual([180_000, undefined, undefined]);
+  expect(runs.map(run => run.argv.includes("checkout.workers=4"))).toEqual([true, false, false]);
+});
 
 const thread = "thr_exact_child";
 const project = "prj_fixture";

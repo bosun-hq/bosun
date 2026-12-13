@@ -468,10 +468,10 @@ exports[`colours 1`] = `
   "Claude Code": {"seriesColor":"bg-series-claude","seriesInk":"token:series-claude","chartToken":"fish-6","chartTokenKnown":"fish-6","chartColor":"token:fish-6"},
   "Codex": {"seriesColor":"bg-series-codex","seriesInk":"token:series-codex","chartToken":"fish-1","chartTokenKnown":"fish-1","chartColor":"token:fish-1"},
   "DSH": {"seriesColor":"bg-series-dsh","seriesInk":"token:series-dsh","chartToken":"fish-3","chartTokenKnown":"fish-3","chartColor":"token:fish-3"},
-  "Antigravity": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
+  "Antigravity": {"seriesColor":"bg-fish-2","seriesInk":"token:fish-2","chartToken":"fish-2","chartTokenKnown":"fish-2","chartColor":"token:fish-2"},
   "Cursor": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
-  "OpenCode": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
-  "Grok": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
+  "OpenCode": {"seriesColor":"bg-fish-5","seriesInk":"token:fish-5","chartToken":"fish-5","chartTokenKnown":"fish-5","chartColor":"token:fish-5"},
+  "Grok": {"seriesColor":"bg-fish-4","seriesInk":"token:fish-4","chartToken":"fish-4","chartTokenKnown":"fish-4","chartColor":"token:fish-4"},
   "Kiro": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
   "Pi": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
   "Muse Code": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
@@ -488,8 +488,8 @@ exports[`colours 1`] = `
   "CodexClaude": {"seriesColor":"bg-series-codex","seriesInk":"token:series-codex","chartToken":"fish-6","chartTokenKnown":"fish-6","chartColor":"token:fish-6"},
   "ClaudeDSH": {"seriesColor":"bg-series-claude","seriesInk":"token:series-claude","chartToken":"fish-6","chartTokenKnown":"fish-6","chartColor":"token:fish-6"},
   "DSHCodex": {"seriesColor":"bg-series-codex","seriesInk":"token:series-codex","chartToken":"fish-1","chartTokenKnown":"fish-1","chartColor":"token:fish-1"},
-  "AntigravityX": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
-  "Antigravity CLI": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
+  "AntigravityX": {"seriesColor":"bg-fish-2","seriesInk":"token:fish-2","chartToken":"fish-2","chartTokenKnown":"fish-2","chartColor":"token:fish-2"},
+  "Antigravity CLI": {"seriesColor":"bg-fish-2","seriesInk":"token:fish-2","chartToken":"fish-2","chartTokenKnown":"fish-2","chartColor":"token:fish-2"},
   "DeepSeek": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"},
   "toolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolong": {"seriesColor":"bg-description","seriesInk":"token:description","chartToken":"fish-other","chartTokenKnown":null,"chartColor":"token:fish-other"}
 }"
@@ -502,30 +502,30 @@ exports[`chartSeries 1`] = `
     "Codex": "fish-1",
     "DSH": "fish-3",
     "Antigravity": "fish-2",
-    "Cursor": "fish-4",
-    "Grok": "fish-5",
-    "Kiro": "fish-7",
-    "Muse Code": "fish-8",
-    "OpenCode": "fish-other",
+    "OpenCode": "fish-5",
+    "Grok": "fish-4",
+    "Cursor": "fish-7",
+    "Kiro": "fish-8",
+    "Muse Code": "fish-other",
     "Pi": "fish-other",
     "fx": "fish-other",
     "zz": "fish-other"
   },
   "reversed": {
+    "Grok": "fish-4",
+    "OpenCode": "fish-5",
+    "Antigravity": "fish-2",
     "DSH": "fish-3",
     "Codex": "fish-1",
     "Claude Code": "fish-6",
-    "Antigravity": "fish-2",
-    "Cursor": "fish-4",
-    "Grok": "fish-5",
-    "Kiro": "fish-7",
-    "Muse Code": "fish-8",
-    "OpenCode": "fish-other",
+    "Cursor": "fish-7",
+    "Kiro": "fish-8",
+    "Muse Code": "fish-other",
     "Pi": "fish-other",
     "fx": "fish-other",
     "zz": "fish-other"
   },
-  "unknownOnly": {"Antigravity":"fish-2","aaa":"fish-4","bbb":"fish-5","ccc":"fish-7","ddd":"fish-8","nova":"fish-other","zz":"fish-other"}
+  "unknownOnly": {"Antigravity":"fish-2","aaa":"fish-7","bbb":"fish-8","ccc":"fish-other","ddd":"fish-other","nova":"fish-other","zz":"fish-other"}
 }"
 `;
 
@@ -604,9 +604,9 @@ exports[`marks 1`] = `
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
       }
     ],
     "brandTile": [
@@ -648,9 +648,9 @@ exports[`marks 1`] = `
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-5/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Icon","color":"token:fish-5","name":"prompt","size":12}]
       }
     ],
     "brandTile": [
@@ -670,9 +670,9 @@ exports[`marks 1`] = `
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-4/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Icon","color":"token:fish-4","name":"prompt","size":12}]
       }
     ],
     "brandTile": [
@@ -1044,18 +1044,18 @@ exports[`marks 1`] = `
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
       }
     ],
     "brandTile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-2/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Icon","color":"token:fish-2","name":"arrowUp","size":9}]
       }
     ]
   },
@@ -1066,18 +1066,18 @@ exports[`marks 1`] = `
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-2/15",
         "style": {"width":18,"height":18,"borderRadius":6},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":12}]
+        "children": [{"tag":"Icon","color":"token:fish-2","name":"prompt","size":12}]
       }
     ],
     "brandTile": [
       {
         "tag": "View",
         "class": "items-center justify-center",
-        "classList": "bg-fill-weak",
+        "classList": "bg-fish-2/15",
         "style": {"width":14,"height":14,"borderRadius":4},
-        "children": [{"tag":"Icon","color":"token:description","name":"prompt","size":9}]
+        "children": [{"tag":"Icon","color":"token:fish-2","name":"arrowUp","size":9}]
       }
     ]
   },
@@ -14744,35 +14744,14 @@ exports[`notices 1`] = `
 
 exports[`usageSeries 1`] = `
 "{
-  "series": [{"runtime":"Claude Code"},{"runtime":"Codex"},{"runtime":"DSH"}],
+  "series": [{"runtime":"Claude Code"},{"runtime":"Codex"},{"runtime":"DSH"},{"runtime":"Antigravity"},{"runtime":"OpenCode"},{"runtime":"Grok"}],
   "byRuntime": [
-    {
-      "key": "Antigravity",
-      "label": "Antigravity",
-      "value": 7,
-      "share": 0.12962962962962962,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":7,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
-    },
     {
       "key": "Cursor",
       "label": "Cursor",
       "value": 6,
       "share": 0.1111111111111111,
       "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":6,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
-    },
-    {
-      "key": "OpenCode",
-      "label": "OpenCode",
-      "value": 5,
-      "share": 0.09259259259259259,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":5,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
-    },
-    {
-      "key": "Grok",
-      "label": "Grok",
-      "value": 4,
-      "share": 0.07407407407407407,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":4,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
     },
     {
       "key": "Kiro",
@@ -14829,6 +14808,27 @@ exports[`usageSeries 1`] = `
       "value": 8,
       "share": 0.14814814814814814,
       "parts": {"Claude Code":0,"Codex":0,"DSH":8,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+    },
+    {
+      "key": "Antigravity",
+      "label": "Antigravity",
+      "value": 7,
+      "share": 0.12962962962962962,
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":7,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+    },
+    {
+      "key": "OpenCode",
+      "label": "OpenCode",
+      "value": 5,
+      "share": 0.09259259259259259,
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":5,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+    },
+    {
+      "key": "Grok",
+      "label": "Grok",
+      "value": 4,
+      "share": 0.07407407407407407,
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":4,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
     }
   ],
   "perDay": [
@@ -14843,10 +14843,7 @@ exports[`usageSeries 1`] = `
     }
   ],
   "cost": [
-    {"runtime":"Antigravity","share":0.12962962962962962,"flex":7,"amount":"US$7.00","facts":"占费用的 13.0% · 14 token"},
     {"runtime":"Cursor","share":0.1111111111111111,"flex":6,"amount":"US$6.00","facts":"占费用的 11.1% · 12 token"},
-    {"runtime":"OpenCode","share":0.09259259259259259,"flex":5,"amount":"US$5.00","facts":"占费用的 9.3% · 10 token"},
-    {"runtime":"Grok","share":0.07407407407407407,"flex":4,"amount":"US$4.00","facts":"占费用的 7.4% · 8 token"},
     {"runtime":"Kiro","share":0.05555555555555555,"flex":3,"amount":"US$3.00","facts":"占费用的 5.6% · 6 token"},
     {"runtime":"Pi","share":0.037037037037037035,"flex":2,"amount":"US$2.00","facts":"占费用的 3.7% · 4 token"},
     {"runtime":"Muse Code","share":0.018518518518518517,"flex":1,"amount":"US$1.00","facts":"占费用的 1.9% · 2 token"},
@@ -14854,13 +14851,13 @@ exports[`usageSeries 1`] = `
     {"runtime":"zz","share":-0.018518518518518517,"flex":-1,"amount":"US$-1.00","facts":"占费用的 -1.9% · -2 token"},
     {"runtime":"Claude Code","share":0.18518518518518517,"flex":10,"amount":"US$10.00","facts":"占费用的 18.5% · 20 token"},
     {"runtime":"Codex","share":0.16666666666666666,"flex":9,"amount":"US$9.00","facts":"占费用的 16.7% · 18 token"},
-    {"runtime":"DSH","share":0.14814814814814814,"flex":8,"amount":"US$8.00","facts":"占费用的 14.8% · 16 token"}
+    {"runtime":"DSH","share":0.14814814814814814,"flex":8,"amount":"US$8.00","facts":"占费用的 14.8% · 16 token"},
+    {"runtime":"Antigravity","share":0.12962962962962962,"flex":7,"amount":"US$7.00","facts":"占费用的 13.0% · 14 token"},
+    {"runtime":"OpenCode","share":0.09259259259259259,"flex":5,"amount":"US$5.00","facts":"占费用的 9.3% · 10 token"},
+    {"runtime":"Grok","share":0.07407407407407407,"flex":4,"amount":"US$4.00","facts":"占费用的 7.4% · 8 token"}
   ],
   "lines": [
-    {"key":"Antigravity","label":"Antigravity","flex":7,"amount":"US$7.00","facts":"占费用的 13.0% · 14 token","fastExtraUsd":null},
     {"key":"Cursor","label":"Cursor","flex":6,"amount":"US$6.00","facts":"占费用的 11.1% · 12 token","fastExtraUsd":null},
-    {"key":"OpenCode","label":"OpenCode","flex":5,"amount":"US$5.00","facts":"占费用的 9.3% · 10 token","fastExtraUsd":null},
-    {"key":"Grok","label":"Grok","flex":4,"amount":"US$4.00","facts":"占费用的 7.4% · 8 token","fastExtraUsd":null},
     {"key":"Kiro","label":"Kiro","flex":3,"amount":"US$3.00","facts":"占费用的 5.6% · 6 token","fastExtraUsd":null},
     {"key":"Pi","label":"Pi","flex":2,"amount":"US$2.00","facts":"占费用的 3.7% · 4 token","fastExtraUsd":null},
     {"key":"Muse Code","label":"Muse Code","flex":1,"amount":"US$1.00","facts":"占费用的 1.9% · 2 token","fastExtraUsd":null},
@@ -14868,7 +14865,10 @@ exports[`usageSeries 1`] = `
     {"key":"zz","label":"zz","flex":-1,"amount":"US$-1.00","facts":"占费用的 -1.9% · -2 token","fastExtraUsd":null},
     {"key":"Claude Code","label":"Claude Code","flex":10,"amount":"US$10.00","facts":"占费用的 18.5% · 20 token","fastExtraUsd":null},
     {"key":"Codex","label":"Codex","flex":9,"amount":"US$9.00","facts":"占费用的 16.7% · 18 token","fastExtraUsd":null},
-    {"key":"DSH","label":"DSH","flex":8,"amount":"US$8.00","facts":"占费用的 14.8% · 16 token","fastExtraUsd":null}
+    {"key":"DSH","label":"DSH","flex":8,"amount":"US$8.00","facts":"占费用的 14.8% · 16 token","fastExtraUsd":null},
+    {"key":"Antigravity","label":"Antigravity","flex":7,"amount":"US$7.00","facts":"占费用的 13.0% · 14 token","fastExtraUsd":null},
+    {"key":"OpenCode","label":"OpenCode","flex":5,"amount":"US$5.00","facts":"占费用的 9.3% · 10 token","fastExtraUsd":null},
+    {"key":"Grok","label":"Grok","flex":4,"amount":"US$4.00","facts":"占费用的 7.4% · 8 token","fastExtraUsd":null}
   ],
   "detail": [
     [],
@@ -14876,7 +14876,7 @@ exports[`usageSeries 1`] = `
       {
         "key": "dev_a",
         "label": "dev_a",
-        "runtimes": ["zz","fx","Muse Code","Pi","Kiro","Grok","OpenCode","Cursor","Antigravity","Claude Code","Codex","DSH"],
+        "runtimes": ["zz","fx","Muse Code","Pi","Kiro","Cursor","Claude Code","Codex","DSH","Antigravity","OpenCode","Grok"],
         "tokens": "108",
         "share": "100.0%",
         "shareMuted": false,
@@ -14888,7 +14888,7 @@ exports[`usageSeries 1`] = `
       {
         "key": "2026-12-09",
         "label": "12 月 9 日",
-        "runtimes": ["zz","fx","Muse Code","Pi","Kiro","Grok","OpenCode","Cursor","Antigravity","Claude Code","Codex","DSH"],
+        "runtimes": ["zz","fx","Muse Code","Pi","Kiro","Cursor","Claude Code","Codex","DSH","Antigravity","OpenCode","Grok"],
         "tokens": "108",
         "share": "100.0%",
         "shareMuted": false,
@@ -14900,7 +14900,7 @@ exports[`usageSeries 1`] = `
 }"
 `;
 
-exports[`statusAccounts 1`] = `"{"compact":["Claude Code","Codex","DSH","Antigravity","Cursor"],"blocks":["Claude Code","Codex","DSH"]}"`;
+exports[`statusAccounts 1`] = `"{"compact":["Claude Code","Codex","DSH","Antigravity","Cursor"],"blocks":["Claude Code","Codex","DSH","Antigravity"]}"`;
 
 exports[`usageQuota 1`] = `
 "{
@@ -15226,6 +15226,72 @@ exports[`usageQuota 1`] = `
     },
     {
       "runtime": "DSH",
+      "machines": ["Mac mini"],
+      "accounts": 1,
+      "shared": false,
+      "windows": [
+        {
+          "key": "five_hour",
+          "bars": [
+            {
+              "key": "machine:dev_a",
+              "label": "Mac mini",
+              "window": "five_hour",
+              "limit": {"window":"five_hour","remaining":0.5,"resetAt":1796907600000,"observedAt":1796903999000,"limited":false}
+            }
+          ],
+          "remaining": 0.5,
+          "limited": false
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "runtime": "Antigravity",
+      "machines": ["Mac mini"],
+      "accounts": 1,
+      "shared": false,
+      "windows": [
+        {
+          "key": "five_hour",
+          "bars": [
+            {
+              "key": "machine:dev_a",
+              "label": "Mac mini",
+              "window": "five_hour",
+              "limit": {"window":"five_hour","remaining":0.5,"resetAt":1796907600000,"observedAt":1796903999000,"limited":false}
+            }
+          ],
+          "remaining": 0.5,
+          "limited": false
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "runtime": "OpenCode",
+      "machines": ["Mac mini"],
+      "accounts": 1,
+      "shared": false,
+      "windows": [
+        {
+          "key": "five_hour",
+          "bars": [
+            {
+              "key": "machine:dev_a",
+              "label": "Mac mini",
+              "window": "five_hour",
+              "limit": {"window":"five_hour","remaining":0.5,"resetAt":1796907600000,"observedAt":1796903999000,"limited":false}
+            }
+          ],
+          "remaining": 0.5,
+          "limited": false
+        }
+      ],
+      "gaps": []
+    },
+    {
+      "runtime": "Grok",
       "machines": ["Mac mini"],
       "accounts": 1,
       "shared": false,
@@ -20632,12 +20698,12 @@ exports[`statusBar 1`] = `
             "tag": "View",
             "testID": "status-quota-more",
             "class": "h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5",
-            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+8"]}]
+            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+2"]}]
           }
         ]
       }
     ],
-    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量","OpenCode 用量","Grok 用量","Kiro 用量","Pi 用量","Muse Code 用量","fx 用量"]
+    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量"]
   },
   {
     "width": 1000,
@@ -20705,12 +20771,12 @@ exports[`statusBar 1`] = `
             "tag": "View",
             "testID": "status-quota-more",
             "class": "h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5",
-            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+8"]}]
+            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+2"]}]
           }
         ]
       }
     ],
-    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量","OpenCode 用量","Grok 用量","Kiro 用量","Pi 用量","Muse Code 用量","fx 用量"]
+    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量"]
   },
   {
     "width": 800,
@@ -20760,12 +20826,12 @@ exports[`statusBar 1`] = `
             "tag": "View",
             "testID": "status-quota-more",
             "class": "h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5",
-            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+9"]}]
+            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+3"]}]
           }
         ]
       }
     ],
-    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量","OpenCode 用量","Grok 用量","Kiro 用量","Pi 用量","Muse Code 用量","fx 用量"]
+    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量"]
   },
   {
     "width": 600,
@@ -20797,12 +20863,12 @@ exports[`statusBar 1`] = `
             "tag": "View",
             "testID": "status-quota-more",
             "class": "h-5 shrink-0 justify-center rounded-md bg-fill-weak px-1.5",
-            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+10"]}]
+            "children": [{"tag":"Text","class":"text-[11px] leading-4 tabular-nums text-subtitle shrink-0 whitespace-nowrap","children":["+4"]}]
           }
         ]
       }
     ],
-    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量","OpenCode 用量","Grok 用量","Kiro 用量","Pi 用量","Muse Code 用量","fx 用量"]
+    "titles": ["Claude 额度","Codex 额度","DSH 用量","Antigravity 用量","Cursor 用量"]
   }
 ]"
 `;

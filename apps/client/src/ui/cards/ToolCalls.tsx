@@ -10,6 +10,7 @@
 // goes on, unless the reader scrolled away from it.
 import { computed, effect, platform, Scroll, type ScrollEvent, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { asGroup } from "../a11y";
+import { ApprovalReceipt } from "./ApprovalReceipt";
 import {
   followTail, holdTail, lineLabel, lineText, pinsLabel, pinsText, reveal, revealPins, revealStep, showAll, windowLabel, windowOf, type WindowLine, type WindowState, type WindowStep,
   WINDOW_CARD,
@@ -357,7 +358,8 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
                   {(description) => <>{description()}</>}
                 </If>
               </Text>
-              <If when={exit(c())}>{(code) => <Text class="text-xs tabular-nums text-danger">{`退出码 ${code()}`}</Text>}</If>
+              <If when={c().noMatches}><Text class="text-xs text-description">无匹配</Text></If>
+              <If when={!c().noMatches && exit(c())}>{(code) => <Text class="text-xs tabular-nums text-danger">{`退出码 ${code()}`}</Text>}</If>
               <If when={state(c()) === "interrupted"}><Text class="text-xs text-description">已中断</Text></If>
               <If when={state(c()) === "unknown"}><Text class="text-xs text-description">未完成</Text></If>
               <Text class="text-xs tabular-nums text-description">{c().duration}</Text>
@@ -400,6 +402,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
                     </View>
                   )}
                 </If>
+                <If when={c().receipt}>{receipt => <ApprovalReceipt item={receipt} store={s} compact inCall />}</If>
                 <If when={c().args}>{(args) => <Args id={`call-args:${props.item().id}:${c().id}`} rows={args()} />}</If>
                 <If when={c().thought} else={
                   <If when={body(c())} else={<Text class="rounded-lg bg-fill-weak px-2.5 py-2 text-xs text-description">{out()}</Text>}>

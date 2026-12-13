@@ -6,7 +6,7 @@ import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
-import { RUNTIMES, runtimeNames, USAGE_RUNTIMES } from "./runtime-registry";
+import { RUNTIMES, runtimeByLabel, runtimeNames, USAGE_RUNTIMES } from "./runtime-registry";
 import { visibleRuntimes } from "../models";
 import { sourceBalance } from "./usageModel";
 import { compactNumber } from "../ui/charts/fish/scale";
@@ -353,6 +353,10 @@ const shortPeriod = (label: string) => /周|weekly/i.test(label) ? "周" :
 export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number) {
   const hosts = machines.map(machine => ({ machine, runtimes: visibleRuntimes(machine) }));
   const accounts = all.flatMap(account => {
+    // A login alone is not a quota measurement. Only live quota readers can retry
+    // a missing window. Native usage and configured sources are collected below.
+    if (!runtimeByLabel(account.runtime)?.usage.liveQuota && !account.windows.length &&
+        !account.limited && !account.spentToday && !account.scheduledContinues?.length) return [];
     const ids = account.machines.filter(id => hosts.some(h => h.machine.id === id &&
       h.runtimes.some(rt => runtimeNames[rt.id] === account.runtime)));
     return ids.length ? [{ ...account, machines: ids }] : [];
@@ -421,7 +425,7 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
       else if (used !== undefined) report(compactCount(used), "已用");
     }
     // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
-    if (!rows.has(runtime)) remember({ ...origin, at: 0, value: "—", period: "" });
+    if (!rows.has(runtime) && runtimeByLabel(runtime)?.usage.liveQuota) remember({ ...origin, at: 0, value: "—", period: "" });
   }
   // Keep any current dedicated reading, even one from a later machine.
   for (const [runtime, fallback] of fallbacks) {

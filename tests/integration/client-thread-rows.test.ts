@@ -4,11 +4,70 @@ import { expect, test } from "bun:test";
 import { parseRecordBody, type RecordBody } from "@bosun/protocol";
 import { batchGroups } from "../../apps/client/src/data/approval-batch.ts";
 import { timelineItem } from "../../apps/client/src/data/record-view.ts";
-import { dedupeApprovals, workGrouper } from "../../apps/client/src/data/work-groups.ts";
+import { dedupeApprovals, executionReceipts, workGrouper } from "../../apps/client/src/data/work-groups.ts";
 
 function body(item: string, kind: RecordBody["kind"], data: RecordBody["data"]) {
   return parseRecordBody({ item, kind, data, status: "completed", ts: 1, run: "run_1" });
 }
+
+function operation(provider: string, tool = false) {
+  const native = { provider, thread: "thread", ...(provider === "codex" && { turn: "turn" }), item: "tool-id" };
+  const command = { shell: "git status" };
+  const action = { server: provider, name: tool ? "list" : "bash", input: tool ? { path: "." } : { command: command.shell } };
+  const approval = body("itm_request", "approval_request", {
+    request: "apr_request", type: !tool && ["codex", "claude"].includes(provider) ? "command" : "tool",
+    action, ...(!tool && { command, actionKind: "command" }), choices: ["approve_once", "decline"], scope: ["once"],
+    resolution: { decision: "approve_once", by: "dev_test", at: 1 },
+  });
+  const call = tool ? body("itm_call", "tool_call", { ...action, output: "ok" }) : body("itm_call", "command", { command, exitCode: 0 });
+  return { call: { ...call, native }, approval: { ...approval, native } };
+}
+
+test.each(["codex", "claude", "opencode", "pi", "agy", "grok", "dsh", "cursor", "kiro", "muse", "fx"])("%s folds only the matching once receipt into a command or tool", provider => {
+  const link = executionReceipts();
+  for (const tool of [true, false]) {
+    const { call, approval } = operation(provider, tool);
+    const row = timelineItem(call)!;
+    const receipt = timelineItem(approval)!;
+    expect(receipt).toMatchObject({ kind: "approval", state: "approved" });
+    const linked = link([receipt, row]);
+    expect(linked).toHaveLength(1);
+    expect(linked[0]).toMatchObject({ id: call.item, members: [call.item, approval.item], call: { receipt } });
+    expect(link([row, receipt])[0]).toBe(linked[0]!);
+    expect(link([row, receipt], receipt.id)).toEqual([row, receipt]);
+  }
+});
+
+test("ambiguous, cross-run, unbound, pending and declined receipts never disappear from the timeline", () => {
+  const link = executionReceipts();
+  const { call, approval } = operation("codex");
+  const row = timelineItem(call)!;
+  const receipt = timelineItem(approval)!;
+  for (const other of [
+    { ...approval, run: "run_2" }, { ...approval, native: {} },
+    ...["provider", "thread", "turn", "item"].map(key => ({ ...approval, native: { ...approval.native, [key]: "different" } })),
+    { ...approval, status: "waiting" as const }, { ...approval, status: "cancelled" as const },
+    { ...approval, status: "failed" as const }, { ...approval, data: { ...approval.data, subagent: "itm_child" } },
+    { ...approval, data: { ...approval.data, resolution: { decision: "approve_session", by: "dev_test" } } },
+  ]) {
+    const separate = timelineItem(other)!;
+    expect(link([row, separate])).toEqual([row, separate]);
+  }
+  expect(link([receipt, row, row])).toHaveLength(3);
+  expect(link([receipt, row, receipt])).toHaveLength(3);
+  expect(link([receipt])).toEqual([receipt]);
+});
+
+test("only an empty single ripgrep search is a no-match result", () => {
+  const search = (command: string, extra: RecordBody["data"] = {}) =>
+    timelineItem(withStatus("itm_search", "command", "failed", { command: { shell: command }, exitCode: 1, outputBytes: 0,
+      commandActions: [{ type: "search", command, query: "a|b" }], ...extra }));
+  expect(search("rg 'a|b' file")).toMatchObject({ call: { status: "ok", exitCode: 1, noMatches: true } });
+  for (const result of [search("rg a | sort"), search("rg a && false"), search("rg a", { outputBytes: 5 }),
+    search("rg a", { outputTruncated: true }), search("rg a", { exitCode: 2 }), search("other a")]) {
+    expect(result).toMatchObject({ call: { status: "failed" } });
+  }
+});
 
 test("a reasoning record is a 思考过程 row that carries its text", () => {
   expect(timelineItem(body("itm_r1", "reasoning", { summary: ["Looking at the signature path", "Checking the log"], text: null }))).toEqual({
