@@ -181,6 +181,15 @@ test("允许更多 -> 本线程不再询问 switches mode FIRST then approves cu
   expect(capped.shows("id:allow-full-access:fa-ap-1 >> text:受本机权限上限限制，无法开启")).toBe(true);
 });
 
+test("pending Codex approvals cannot switch immediately through the approve-and-widen shortcut", async () => {
+  const app = await start({ scene: "mode-codex-pending", withCard: "true" });
+  await app.waitFor("id:allow-menu:mx-ap-1");
+  await app.press("id:allow-menu:mx-ap-1");
+  await app.waitFor("id:allow-full-access:mx-ap-1");
+  expect(app.enabled("id:allow-full-access:mx-ap-1")).toBe(false);
+  expect(app.shows("id:allow-full-access:mx-ap-1 >> text:/请先处理当前审批/")).toBe(true);
+});
+
 test("mode selector shows 1-sentence descriptions and Codex pending waiting notice", async () => {
   const app = await start({ scene: "mode-codex-pending" });
   await app.waitFor("id:mode");

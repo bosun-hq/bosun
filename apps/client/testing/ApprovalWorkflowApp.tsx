@@ -436,7 +436,7 @@ mount(() => {
   const targetThread = scene === "mode-codex-pending" ? "t-sync" : "t-pay";
   void store.load().then(() => store.select(targetThread));
 
-  if (scene === "mode-codex-pending") {
+  if (scene === "mode-codex-pending" && params.withCard !== "true") {
     return (
       <View class="flex-1 gap-3 bg-background p-4">
         <Text testID="event-log" class="text-xs text-description">{events().join(" | ")}</Text>

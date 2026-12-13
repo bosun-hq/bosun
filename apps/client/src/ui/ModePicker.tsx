@@ -4,7 +4,7 @@
 // and shows as pending until the thread reports it. 完全放行 asks once per thread, for this session.
 import { effect, signal, Text, token, untracked, View, windowSize } from "nsh";
 import { Dialog, Menu, MenuItem } from "nsh/base";
-import { modeMenuDescription, modeMidTurnNotice, modeWaitingNotice } from "../data/modePicker";
+import { codexFullAccessWarning, modeMenuDescription, modeMidTurnNotice, modeWaitingNotice } from "../data/modePicker";
 import { MODE_LABEL, type PermissionMode } from "../data/permissions";
 import type { Store } from "../store";
 import { Button, Icon, ink, type IconName } from "./kit";
@@ -58,6 +58,7 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
       asking.set(true);
     } else void apply(mode);
   };
+  const description = (mode: PermissionMode) => modeMenuDescription(mode, s.supportsMidTurnModeSwitch(), s.summary()?.location.runtime);
   const fixedLabel = () => s.summary()?.location.mode ?? "需审批";
   const unavailable = () => s.readOnly() ? "只读会话无法切换权限模式" : "当前机器未提供此运行时的权限切换选项";
   const size = () => props.compact ? "h-7 px-3" : "h-8 px-3.5";
@@ -101,7 +102,7 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
                 <Each of={view().options} key={(mode) => mode}>
                   {(mode) => (
                     <MenuItem testID={`mode-option:${mode()}`} role="menuitemradio" checked={view().shown === mode()} disabled={busy()}
-                      accessibilityLabel={`${MODE_LABEL[mode()]}，${modeMenuDescription(mode(), s.supportsMidTurnModeSwitch())}`}
+                      accessibilityLabel={`${MODE_LABEL[mode()]}，${description(mode())}`}
                       onSelect={() => choose(mode())}
                       class="min-h-11 flex-row items-start gap-2 rounded-lg px-2 py-1.5 active:bg-fill-weak"
                       classList={{ "bg-fill-weak": view().shown === mode() }}>
@@ -109,7 +110,7 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
                       <View class="min-w-0 flex-1 gap-0.5">
                         <Text class="text-sm font-medium text-title">{MODE_LABEL[mode()]}</Text>
                         <Text testID={`mode-desc:${mode()}`} class="text-xs leading-4 text-description">
-                          {modeMenuDescription(mode(), s.supportsMidTurnModeSwitch())}
+                          {description(mode())}
                         </Text>
                       </View>
                       <View class="mt-0.5 w-5 shrink-0 items-center">
@@ -135,7 +136,7 @@ export function ModePicker(props: { store: Store; compact?: boolean; openRequest
               style={{ width: Math.min(440, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 440) / 2), marginTop: Math.max(24, (windowSize().height - 220) / 2 + 16) }}
               class="max-w-full gap-4 rounded-2xl bg-surface p-6 shadow-lg">
               <Text class="text-base font-medium text-title">切换到完全放行</Text>
-              <Text class="text-sm leading-6 text-body">智能体会直接运行命令、修改文件，不再逐条询问。</Text>
+              <Text class="text-sm leading-6 text-body">{s.summary()?.location.runtime === "Codex" ? codexFullAccessWarning : "智能体会直接运行命令、修改文件，不再逐条询问。"}</Text>
               <If when={failed()}><Text testID="mode-confirm-error" class="text-sm text-danger">无法切换模式，当前模式未改变。</Text></If>
               <View class="flex-row justify-end gap-2">
                 <Button testID="mode-full-cancel" label="取消" variant="tertiary" disabled={busy()} onPress={() => asking.set(false)} />

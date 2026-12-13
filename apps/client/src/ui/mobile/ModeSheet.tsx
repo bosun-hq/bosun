@@ -4,7 +4,7 @@
 // until the thread reports it. The rows and rules are `modeSheetModel.ts`; this file draws them.
 import { safeArea, Scroll, signal, Text, token, View } from "nsh";
 import { Sheet } from "nsh/base";
-import { modeMenuDescription, modeWaitingNotice } from "../../data/modePicker";
+import { codexFullAccessWarning, modeMenuDescription, modeWaitingNotice } from "../../data/modePicker";
 import { MODE_LABEL, type PermissionMode } from "../../data/permissions";
 import { Icon } from "../kit";
 import type { MobileEnv } from "./env";
@@ -18,6 +18,11 @@ export function ModeSheet(props: { env: MobileEnv }) {
   const asking = signal<PermissionMode | null>(null);
   const busy = signal(false);
   const failed = signal(false);
+
+  const confirmation = (mode: PermissionMode) => {
+    if (s.summary()?.location.runtime !== "Codex") return confirmCopy[mode];
+    return mode === "full_access" ? codexFullAccessWarning : modeMenuDescription(mode, false, "Codex");
+  };
 
   const apply = async (mode: PermissionMode) => {
     busy.set(true);
@@ -43,7 +48,7 @@ export function ModeSheet(props: { env: MobileEnv }) {
   };
 
   const Row = (rowProps: { row: ModeRow; first: boolean; canChange: boolean }) => {
-    const desc = () => modeMenuDescription(rowProps.row.mode, s.supportsMidTurnModeSwitch());
+    const desc = () => modeMenuDescription(rowProps.row.mode, s.supportsMidTurnModeSwitch(), s.summary()?.location.runtime);
     return (
       <View ref={touch(`mode-option:${rowProps.row.mode}`)} role="radio" testID={`mode-option:${rowProps.row.mode}`}
         accessibilityLabel={`${rowProps.row.label}，${desc()}`}
@@ -107,7 +112,7 @@ export function ModeSheet(props: { env: MobileEnv }) {
           }>
             {(mode) => (
               <View testID="mode-confirm" class="gap-4 px-1">
-                <Text class="text-[17px] leading-6 text-body">{confirmCopy[mode()]}</Text>
+                <Text class="text-[17px] leading-6 text-body">{confirmation(mode())}</Text>
                 <If when={failed()}><Text testID="mode-error" class="text-[15px] text-danger">无法切换模式，当前模式未改变。</Text></If>
                 <View class="gap-2">
                   <PillButton testID="mode-confirm-apply" label={`切换到${MODE_LABEL[mode()]}`} variant="primary" disabled={busy()}
