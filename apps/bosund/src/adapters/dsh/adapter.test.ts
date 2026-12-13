@@ -424,9 +424,21 @@ test("maps each ACP error code of the table before the HTTP status heuristics", 
   expect(unknown.logs).toEqual(["dsh acp unhandled error_code -1 thread=thread run=run"]);
 }));
 
+test("a missing provider key before acceptance is refused with a safe notice", () => withPeer(async ({ adapter, records }) => {
+  const message = 'Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official" (private)';
+  const result = await adapter.startRun({
+    run: "run", trigger: "user", delivery: "new", requireNativeReceipt: true,
+    message: { item: "user", text: script({ end: { error: { code: -32603, message } } }), origin: "user", from: "device" },
+  });
+  expect(result).toMatchObject({ ok: false, delivery: "refused", failure: { class: "runtime_unavailable", retryable: false } });
+  expect(records.filter(r => r.kind === "notice").map(r => r.data.code)).toEqual(["runtime_provider_key_missing"]);
+  expect(JSON.stringify([records, result])).not.toContain("private");
+}));
+
 test.each([
   ["a receipt", { send: [chunk("agent_message_chunk", { type: "text", text: "a" })] }, "accepted"],
   ["a rejection before execution", { end: { error: { code: -32602, message: "bad params" } } }, "refused"],
+  ["a generic missing-key message", { end: { error: { code: -32603, message: "no API key for provider route" } } }, "unknown"],
   ["an internal error", { end: { error: { code: -32603, message: "failed" } } }, "unknown"],
 ] as const)("reports the delivery of a receipt-required turn: %s", (_name, steps, delivery) => withPeer(async ({ adapter }) => {
   const result = await adapter.startRun({

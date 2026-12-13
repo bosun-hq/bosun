@@ -338,8 +338,20 @@ class DshAdapter implements RuntimeAdapter {
         failure = mapped.failure;
       } else if (mapped.kind === "rpc") {
         if (run.pendingMessage && run.accepted && mapped.error.sessionFailure) run.sessionFailure = mapped.error.sessionFailure;
-        if (run.accepted && run.evidence && rejectedBeforeExecution(mapped.error)) run.evidence.rejected = true;
-        failure = mapped.failure;
+        // A missing route credential is a local preflight failure. An arbitrary
+        // -32603 can follow execution and must retain the unknown-delivery fence.
+        const missingKey = !!run.accepted && mapped.error.code === -32603 && mapped.error.status === undefined &&
+          typeof mapped.error.detail === "string" &&
+          /^Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official"/.test(mapped.error.detail);
+        if (run.accepted && run.evidence && (missingKey || rejectedBeforeExecution(mapped.error))) run.evidence.rejected = true;
+        if (missingKey) {
+          this.emit(this.record(run, "notice", "completed", {
+            level: "warning", code: "runtime_provider_key_missing", text: "Configure an API key for the selected provider before retrying.",
+          }));
+        }
+        failure = missingKey
+          ? { class: "runtime_unavailable", retryable: false, message: "Selected provider has no API key" }
+          : mapped.failure;
         if (mapped.unknownCode) this.trace(run, `error_code ${mapped.unknownCode}`);
       } else {
         failure = mapped.failure;

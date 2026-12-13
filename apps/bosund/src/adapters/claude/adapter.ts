@@ -283,6 +283,7 @@ function nativeMessageId(item: string): ReturnType<typeof crypto.randomUUID> {
 }
 
 interface RunState {
+  authRetryReported?: boolean;
   portLaunch?: () => PortLaunch | undefined;
   settings?: StartRunInput["settings"];
   id: string;
@@ -1435,6 +1436,15 @@ export class ClaudeAdapter implements RuntimeAdapter {
 
   private handleSystem(r: RunState, m: Extract<SDKMessage, { type: "system" }>): void {
     switch (m.subtype) {
+      case "api_retry":
+        // The SDK may recover. Surface one bounded warning without logging the provider response.
+        if (!r.authRetryReported && (m.error_status === 401 || m.error === "authentication_failed")) {
+          r.authRetryReported = true;
+          this.put(r, this.newId("ntc"), "notice", "completed", {
+            level: "warning", code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying.",
+          });
+        }
+        return;
       case "init":
         this.reportedModel = m.model;
         return;

@@ -646,6 +646,23 @@ describe("Claude adapter: messages", () => {
     });
   });
 
+  test("a repeated authentication retry warns once and allows the SDK to recover", async () => {
+    const t = setup(async (q) => {
+      await q.nextInput();
+      q.emit(
+        sdk.init("sess_1"),
+        sdk.system("api_retry", { error_status: 503, error: "server_error" }),
+        sdk.system("api_retry", { error_status: 401, error: "authentication_failed", detail: "private" }),
+        sdk.system("api_retry", { error_status: 401, error: "authentication_failed" }),
+        sdk.result(),
+      );
+    });
+    await start(t);
+    expect(t.ofKind("notice").map(record => record.data.code)).toEqual(["runtime_auth_retry"]);
+    expect(JSON.stringify(t.ofKind("notice"))).not.toContain("private");
+    expect(t.ofKind("run").at(-1)?.status).toBe("completed");
+  });
+
   test("compaction and rate limits", async () => {
     const t = setup(async (q) => {
       await q.nextInput();
