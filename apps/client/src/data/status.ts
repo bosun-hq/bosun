@@ -481,10 +481,9 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     const current = rows.get(runtime);
     if (!current || (current.value === "—" && !current.limited) || (current.stale && !fallback.stale)) rows.set(runtime, fallback);
   }
-  // Rank after choosing the best value for each runtime. A pending quota should
-  // remain reachable before token-only counters, without replacing a real reading.
-  const stripPriority = (row: StatusReading) => row.value === "—" && !row.limited && runtimeByLabel(row.runtime)?.usage.liveQuota
-    ? 1.5 : priority(row);
+  // Surface a failed sign-in check for recovery, but ordinary empty quota
+  // windows must not displace measured counters from the three visible slots.
+  const stripPriority = (row: StatusReading) => row.recheckLogin ? 1.5 : priority(row);
   return {
     accounts, logins, rows: [...rows.values()].sort((a, b) => stripPriority(b) - stripPriority(a) || compare(a, b)),
     details: (runtime: Runtime) => {

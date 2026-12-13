@@ -32,9 +32,12 @@ function read(host: Machine, at = now, connection: ConnectionState = "connected"
 function expectRecoverable(data: ReturnType<typeof read>, recheckLogin = false) {
   const strip = data.rows.slice(0, statusSlots(1440));
   expect(strip[0]).toMatchObject({ runtime: "Antigravity", value: "24%" });
-  expect(strip[1]).toMatchObject({ runtime: "Codex", value: "—" });
-  expect(strip[1]?.remaining == null).toBe(true);
-  expect(!!strip[1]?.recheckLogin).toBe(recheckLogin);
+  const codex = data.rows.find(r => r.runtime === "Codex");
+  expect(codex?.value).toBe("—");
+  expect(codex?.remaining == null).toBe(true);
+  expect(!!codex?.recheckLogin).toBe(recheckLogin);
+  if (recheckLogin) expect(strip[1]).toBe(codex);
+  expect(strip.some(r => r.runtime === "OpenCode")).toBe(true);
   expect(data.rows.map(r => r.runtime).sort()).toEqual(["Antigravity", "Codex", "Grok", "OpenCode"]);
   expect(data.rows.find(r => r.runtime === "OpenCode")?.value).toBe("30.2k");
   expect(data.rows.find(r => r.runtime === "Grok")?.value).toBe("7.2k");
