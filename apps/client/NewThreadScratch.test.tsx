@@ -12,6 +12,16 @@ const start = async (params: Record<string, string> = {}, width = 1440): Promise
 };
 const text = (app: App) => app.texts().join("\n");
 
+test("fresh install sends the first message in the displayed temporary directory without a picker detour", async () => {
+  const app = await start();
+  await app.waitFor("label:位置：临时目录，Mac mini");
+  await app.type("id:new-thread-input", "你的模型ID是");
+  expect(app.enabled("id:start-project-thread")).toBe(true);
+  await app.keyboard.press("enter");
+  await app.waitFor("id:new-thread-view", { state: "gone" });
+  expect(await fixtureProjectRoute(app)).toMatchObject({ machineId: "mini", projectId: null, text: "你的模型ID是" });
+});
+
 test("an advertising machine offers 无项目 and the first send is a project-less creation that opens the thread page", async () => {
   const app = await start();
   // The runtime is visible before anything is chosen.

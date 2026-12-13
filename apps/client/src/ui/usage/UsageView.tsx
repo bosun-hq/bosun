@@ -1,8 +1,9 @@
 // The usage page (#53; Usage-Cost and Usage-Limits boards): the content of the workspace panel. The
 // breadcrumb, filters, range, view switch, refresh and close live in the window's top bar
 // (UsageBar); nothing else sits above the content.
-import { computed, effect, platform, Scroll, Text, View } from "nsh";
+import { computed, effect, platform, Scroll, signal, Text, View } from "nsh";
 import { runtimeReadingSections, RuntimeUsageReadings } from "./RuntimeUsageReadings";
+import { Button } from "../kit";
 import { asGroup } from "../a11y";
 import { usageAccounts, usageHistory } from "../../data/usage-history";
 import type { Store } from "../../store";
@@ -12,6 +13,43 @@ import { LiveQuotaTab } from "./LiveQuotaTab";
 import { PAGE_MAX_WIDTH } from "./detailColumns";
 import { measured } from "../measure";
 import { UsageSwitches, usageCompact, usageStacked } from "./UsageBar";
+
+function HistoryImport(props: { store: Store }) {
+  const { store } = props;
+  const sending = signal(false);
+  const failed = signal(false);
+  const target = () => store.machines().find(m => m.usageImport &&
+    (!store.limits.usageMachine() || m.id === store.limits.usageMachine()));
+  const active = () => target()?.usageImport === "running";
+  const busy = () => sending() || active();
+  const offline = () => !target()?.online || store.connection() !== "connected";
+  const start = async () => {
+    const machine = target();
+    const actions = store.source.commandActions;
+    if (!machine || !actions?.importUsageHistory || busy() || offline()) return;
+    sending.set(true);
+    failed.set(false);
+    try {
+      await actions.importUsageHistory(machine.id);
+      await store.reloadMachines().catch(() => {});
+    } catch { failed.set(true); }
+    finally { sending.set(false); }
+  };
+  const message = () => {
+    if (offline()) return "本机服务离线，恢复连接后可导入。";
+    if (active()) return "正在后台导入历史用量，可以离开此页。";
+    if (failed() || target()?.usageImport === "failed") return "历史用量导入失败，可重试。";
+    if (target()?.usageImport === "complete") return "上次导入已完成。再次导入可更新历史统计。";
+    return "仅在导入时读取本机已启用 Agent 的历史用量，不导入对话。";
+  };
+  return <If when={target() && store.source.commandActions?.importUsageHistory && !store.source.readOnly}>
+    <View testID="usage-import" class="flex-row flex-wrap items-center gap-3">
+      <Text role="summary" class="min-w-0 flex-1 text-xs leading-5 text-description">{message()}</Text>
+      <Button compact testID="usage-import-start" variant="secondary" disabled={busy() || offline()}
+        label={busy() ? "导入中…" : "导入历史用量"} onPress={() => void start()} />
+    </View>
+  </If>;
+}
 
 export function UsageView(props: { store: Store }) {
   const s = props.store;
@@ -45,6 +83,7 @@ export function UsageView(props: { store: Store }) {
           <If when={usageStacked(s)}>
             <View ref={measured("usage-switches")} class="flex-row flex-wrap items-center gap-2"><UsageSwitches store={s} /></View>
           </If>
+          <If when={l.usageTab() !== "limits"}><HistoryImport store={s} /></If>
           <If when={l.usageTab() === "limits"} else={
             <If when={history()} else={
               <Text testID="usage-history-unavailable" class={note}>{empty()}</Text>

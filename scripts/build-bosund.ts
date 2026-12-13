@@ -16,6 +16,7 @@ const cwd = join(import.meta.dir, "../apps/bosund");
 const binary = output ? resolve(output) : join(cwd, "dist", `bosun-${target}`);
 const manifest = `${binary}.build.json`;
 const watchdogEntry = "src/event-loop-watchdog-worker.ts";
+const usageEntry = "src/inventory/usage-worker.ts";
 const commit = process.env.BOSUN_BUILD_COMMIT;
 if (commit !== undefined && !/^[a-f0-9]{40}$/.test(commit)) throw new Error("Invalid bosund build commit");
 rmSync(manifest, { force: true });
@@ -35,13 +36,16 @@ try {
     // Internal terminal sessions start in a project directory.
     "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig",
     "src/cli.ts", "src/files/worker.ts", "src/adapters/claude/history-worker.ts", "src/projects/folder-worker.ts",
-    watchdogEntry,
+    watchdogEntry, usageEntry,
     "--outfile", binary,
   ], { cwd, stdout: "inherit", stderr: "inherit" });
   if (build.exitCode !== 0) throw new Error("Bosund compilation failed");
   const graph = await Bun.file(graphPath).json() as { outputs: Record<string, { entryPoint?: string }> };
   if (!Object.values(graph.outputs).some(({ entryPoint }) => entryPoint === watchdogEntry)) {
     throw new Error("Compiled event loop watchdog entry is missing");
+  }
+  if (!Object.values(graph.outputs).some(({ entryPoint }) => entryPoint === usageEntry)) {
+    throw new Error("Compiled usage worker entry is missing");
   }
   if (identity) {
     const id = stagingHelper ? "dev.bosun.bosund.staging" : "dev.bosun.bosund";

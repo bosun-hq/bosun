@@ -5,7 +5,7 @@
 // machine's mailbox until it comes online.
 import { batch, computed, signal } from "nsh";
 import { isProjectId } from "@bosun/identity";
-import { type AddProjectError, type DiscoveredProject, type Project, projectKey, type ProjectSource } from "../data/projects";
+import { type AddProjectError, type AddProjectResult, type DiscoveredProject, type Project, projectKey, type ProjectSource } from "../data/projects";
 import type { Machine, MachineId } from "../data/types";
 import { disambiguatedName } from "./label";
 import { candidateKey, keepListed, type CandidateStatus } from "./newProject";
@@ -269,6 +269,17 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
   let addRequest = 0;
   const addProject = source.addProject?.bind(source);
   const registerDiscovered = source.addDiscovered?.bind(source) ?? addProject;
+  // Closing the palette cancels its selection, not a registration the machine has already received.
+  // A second press after reopening either picker shares that command until it settles.
+  const registering = new Map<string, Promise<AddProjectResult>>();
+  const registerOnce = (item: DiscoveredProject) => {
+    const key = discoveredKey(item);
+    const pending = registering.get(key);
+    if (pending) return pending;
+    const request = registerDiscovered!(item.machineId, item.path).finally(() => registering.delete(key));
+    registering.set(key, request);
+    return request;
+  };
   const load = async () => {
     const current = ++loadRequest;
     const [list, discoveredList] = await Promise.all([
@@ -420,7 +431,7 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
       foundError.set(null);
     });
     try {
-      const result = await registerDiscovered(item.machineId, item.path);
+      const result = await registerOnce(item);
       if (!result.ok) {
         if (current === addRequest) foundError.set({ key: discoveredKey(item), reason: result.reason });
         return;
@@ -450,7 +461,7 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
       setNewStatus(key, "adding");
     });
     try {
-      const result = await registerDiscovered(item.machineId, item.path);
+      const result = await registerOnce(item);
       if (!result.ok) {
         // The refusal shows on the row until the next read, which drops it if the machine stopped proposing it.
         if (current()) batch(() => { keptListed.delete(key); setNewStatus(key, result.reason); });
@@ -515,8 +526,17 @@ export function createPicker(source: ProjectSource, machines: () => Machine[], a
       return stale().has(key) ? "unconfirmed" : waiting().has(key) ? "pending" : null;
     },
     folders: source.folders,
-    rememberFolder(project: Project) {
-      added.set(projectKey(project), { project, at: now() });
+    /** Folder browsing has its own search. Match the whole path on this machine, never just the directory name. */
+    hasCandidate(machineId: MachineId, path: string) {
+      return found().some(item => item.machineId === machineId && item.path === path);
+    },
+    rememberFolder(project: Project, path: string) {
+      added.set(projectKey(project), { project, path, at: now() });
+      const key = discoveredKey({ machineId: project.machineId, path });
+      if (dialogOpen && listed().some(item => discoveredKey(item) === key)) {
+        keptListed.add(key);
+        setNewStatus(key, "added");
+      }
       refreshAdded();
       void load();
     },

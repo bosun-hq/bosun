@@ -4771,7 +4771,9 @@ esac
       },
     });
     live.start();
-    const daemon = await f.bosund({ discovery: { name: "Usage fixture", inventory: usage }, now: () => now });
+    // Restore the two explicitly imported sources, including historical Codex sessions without an installed CLI.
+    await usage.importUsage(["claude", "codex"]);
+    const daemon = await f.bosund({ discovery: { name: "Usage fixture", inventory: usage, allowUsageImport: true }, now: () => now });
     const machinesWithHistory = (changedFrom?: string) => waitFor(async () => {
       const machines = await live!.source.machines();
       const machine = machines.find(m => m.id === f.machine.device);

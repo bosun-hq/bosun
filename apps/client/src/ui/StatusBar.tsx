@@ -1,10 +1,10 @@
-import { cleanup, computed, createAnimatedValue, effect, Image, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, type JSX, lifecycle, platform, reduceMotion, Scroll, signal, Storage, Text, View, windowSize } from "nsh";
 import { Popover, Switch, Tooltip } from "nsh/base";
 import { bindKeepAwake, KEEP_AWAKE_KEY } from "../keepAwake";
 import { formatLimitReset } from "../data/limitReset";
 import { statusBarQuotaFallback, type QuotaRefreshState } from "../data/loading-copy";
 import { resetText } from "../data/reset-time";
-import { runtimeByLabel, runtimeShort, runtimeMark } from "../data/runtime-registry";
+import { runtimeByLabel, runtimeShort } from "../data/runtime-registry";
 import { DRAWER_BREAKPOINT } from "../data/split";
 import {
   ageText, limitedRowText, lowRemaining, offlineFor, offlineNote, quotaRowLabel, quotaStaleLine, quotaState, quotaUpdatedText,
@@ -19,19 +19,7 @@ import { glidingHighlight } from "./glidingHighlight";
 import { SmallButton } from "./limits/parts";
 import { animateTo, EASE, MOTION, opacityTransition, popupMotion, tooltipWarmGroup } from "./motion";
 import { measured } from "./measure";
-import antigravityLogo from "../../assets/brand/runtimes/antigravity-color.svg";
-import claudeLogo from "../../assets/brand/runtimes/claude-color.svg";
-import codexLogo from "../../assets/brand/runtimes/codex-color.svg";
-import cursorLogo from "../../assets/brand/runtimes/cursor.svg";
-import openCodeLogo from "../../assets/brand/runtimes/opencode.svg";
-
-const statusLogos = {
-  antigravityLogo: { src: antigravityLogo, mono: false },
-  claudeLogo: { src: claudeLogo, mono: false },
-  codexLogo: { src: codexLogo, mono: false },
-  cursorLogo: { src: cursorLogo, mono: true },
-  openCodeLogo: { src: openCodeLogo, mono: true },
-};
+import { RuntimeLogo } from "./RuntimeLogo";
 
 export { KEEP_AWAKE_KEY };
 const statusLabel: Record<ConnectionState, string> = {
@@ -126,11 +114,6 @@ function QuotaLine(props: {
   // measurement associated with the live label even if its width is unchanged.
   const intrinsic = signal(0);
   effect(() => { if (intrinsic()) props.onWidth(row(), intrinsic()); });
-  const mark = () => runtimeMark(row().runtime);
-  const logo = () => {
-    const key = runtimeByLabel(row().runtime)?.statusLogo;
-    return key && statusLogos[key];
-  };
   const tone = () => lowRemaining(row()) ? "warning" : row().stale ? "muted" : "normal";
   const description = () => [runtimeShort(row().runtime), row().limited ? "已达上限" : row().remaining != null ? "剩余" : row().description,
     row().limited && row().remaining == null ? "" : row().value, row().period].filter(Boolean).join(" ");
@@ -162,10 +145,7 @@ function QuotaLine(props: {
       onLayout={({ bounds }) => intrinsic.set(bounds.size.width)}
       class="h-5 shrink-0 flex-row items-center gap-1.5" accessible accessibilityLabel={description()}>
       <View class="shrink-0">
-        <If when={logo()} else={<Icon decorative name={mark().icon} size={13} color={token(mark().color)} />}>
-          {asset => <Image testID={`quota-logo:${row().runtime}`} accessibilityElementsHidden importantForAccessibility="no"
-            src={asset().src} style={{ width: 13, height: 13, tintColor: asset().mono ? token("body") : undefined }} />}
-        </If>
+        <RuntimeLogo runtime={row().runtime} size={13} testID={`quota-logo:${row().runtime}`} />
       </View>
       <If when={props.width >= 360}><StatusText>{runtimeShort(row().runtime)}</StatusText></If>
       <If when={row().remaining != null && props.width >= 360}>
@@ -212,27 +192,22 @@ const Meter = (props: { used: number | null; runtime: Runtime; width: string }) 
   </View>
 );
 
-// Desktop-Statusbar 3, 额度: one block per runtime, one row per account and window: the bar, the share, the window and
-// its time to reset. The machine and account name stands once at the first row of the account.
+// The machine/account caption has its own line so it cannot crowd a quota window.
 function AccountRows(props: { account: StatusAccount; label: string; now: number; openTask: (id: string) => void; refresh?: QuotaRefreshState; onRetry?: () => void }) {
   const a = () => props.account;
   const state = () => quotaState(a());
   const figures = () => a().billing !== "metered" && a().windows.length > 0;
-  const Label = (p: { text?: string }) => <Text class="w-[112px] shrink-0 truncate text-xs tabular-nums text-body">{p.text ?? ""}</Text>;
   return (
     <View testID={`quota-account:${a().account}`} class="gap-1.5">
+      <If when={props.label}>{label => <Text class="text-xs leading-4 text-body">{label()}</Text>}</If>
       {/* The last figures are drawn even when they are old (the age line says so); without figures, show loading/error/unavailable wording + retry. */}
       <If when={figures()} else={
         <If when={state() === "unknown"} else={
           <If when={a().billing === "metered"}>
-            <View class="min-h-5 flex-row items-center gap-2">
-              <Label text={props.label} />
-              <View class="flex-1 items-end"><StatusText>{`今天 ${a().spentToday}`}</StatusText></View>
-            </View>
+            <StatusText>{`今天 ${a().spentToday}`}</StatusText>
           </If>
         }>
           <View class="min-h-5 flex-row flex-wrap items-center gap-2">
-            <Label text={props.label} />
             <StatusText tone={props.refresh?.error ? "danger" : "muted"} class="min-w-0 flex-1">
               {statusBarQuotaFallback(props.refresh, { now: props.now })}
             </StatusText>
@@ -243,39 +218,33 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
         </If>
       }>
         <Each of={a().windows} key={(w) => w.window}>
-          {(w, index) => (
-            <View>
-              <View class="min-h-5 flex-row items-center gap-2">
-                <Label text={index() === 0 ? props.label : ""} />
-                <Meter used={w().used} runtime={a().runtime} width="w-12" />
-                <View class="w-10 shrink-0 items-end">
-                  <StatusText tone={w().used === null ? "muted" : w().used! >= 0.85 ? "warning" : "normal"} testID={w().used === null ? `quota-unknown:${a().account}:${w().window}` : undefined}>{quotaWindowRow(w(), windowName(w()), props.now).percent}</StatusText>
-                </View>
-                <StatusText tone="muted" class="min-w-0 flex-1">{quotaWindowRow(w(), windowName(w()), props.now).reset}</StatusText>
+          {w => (
+            <View class="min-h-5 flex-row items-center gap-2">
+              <Meter used={w().used} runtime={a().runtime} width="w-12" />
+              <View class="w-10 shrink-0 items-end">
+                <StatusText tone={w().used === null ? "muted" : w().used! >= 0.85 ? "warning" : "normal"} testID={w().used === null ? `quota-unknown:${a().account}:${w().window}` : undefined}>{quotaWindowRow(w(), windowName(w()), props.now).percent}</StatusText>
               </View>
-              {/* The row has no room left for a date beside the countdown: it stands under it, past the label column. */}
-              <If when={formatLimitReset(w().resetAt, props.now).date}>
-                {(date) => (
-                  <View testID={`quota-reset-date:${a().account}:${w().window}`} class="flex-row gap-2">
-                    <View class="w-[112px] shrink-0" />
-                    <StatusText tone="muted">{date()}</StatusText>
-                  </View>
-                )}
-              </If>
+              <View class="min-w-0 flex-1 flex-row flex-wrap justify-between gap-x-2">
+                <StatusText tone="muted" class="max-w-full">{quotaWindowRow(w(), windowName(w()), props.now).reset}</StatusText>
+                <If when={formatLimitReset(w().resetAt, props.now).date}>
+                  {date => <View testID={`quota-reset-date:${a().account}:${w().window}`} class="max-w-full">
+                    <StatusText tone="muted" class="max-w-full">{date()}</StatusText>
+                  </View>}
+                </If>
+              </View>
             </View>
           )}
         </Each>
       </If>
       <If when={quotaStaleLine(a(), props.now)}>
-        {(text) => <View testID={`quota-stale:${a().account}`} class="flex-row gap-2"><View class="w-[112px] shrink-0" /><StatusText tone="muted" class="min-w-0 flex-1">{text()}</StatusText></View>}
+        {(text) => <StatusText testID={`quota-stale:${a().account}`} tone="muted">{text()}</StatusText>}
       </If>
       <If when={state() === "limited"}>
-        <View class="flex-row gap-2"><View class="w-[112px] shrink-0" /><StatusText tone="warning" class="min-w-0 flex-1">{limitedRowText(a(), props.now)}</StatusText></View>
+        <StatusText tone="warning" class="min-w-0">{limitedRowText(a(), props.now)}</StatusText>
       </If>
       <Each of={a().scheduledContinues ?? []} key={(entry) => entry.threadId}>
         {(entry) => (
           <View role="button" onPress={() => props.openTask(entry().threadId)} class="flex-row gap-2 rounded-md py-0.5 active:bg-fill">
-            <View class="w-[112px] shrink-0" />
             <Text class="min-w-0 flex-1 truncate text-xs text-info-fg">{`${resetText(entry().resumeAt, props.now)} 自动继续 · ${entry().title}`}</Text>
           </View>
         )}
@@ -287,41 +256,61 @@ function AccountRows(props: { account: StatusAccount; label: string; now: number
 function QuotaDetail(props: { store: Store; now: number; usageData: ReturnType<typeof statusReadings>; openTask: (id: string) => void; usage: () => void }) {
   const highlight = glidingHighlight();
   const name = (id: string) => props.store.machineLabel(id);
+  const blocks = computed(() => props.usageData.rows.map(row => {
+    const groups = props.usageData.details(row.runtime);
+    const accounts = props.usageData.accounts.filter(a => a.runtime === row.runtime);
+    const updated = Math.max(row.at, ...accounts.map(a => a.updatedAt ?? 0), ...groups.flatMap(g => g.readings.map(r => r.at)));
+    return { runtime: row.runtime, groups, accounts, updated };
+  }));
+  const sharedMachine = computed(() => {
+    const ids = new Set(blocks().flatMap(b => [...b.groups.map(g => g.machine), ...b.accounts.flatMap(a => a.machines)]));
+    return ids.size === 1 ? [...ids][0] : undefined;
+  });
+  const accountLabel = (account: StatusAccount) => sharedMachine()
+    ? account.label === "当前账号" ? "" : account.label
+    : quotaRowLabel(account, name);
   const retry = () => props.store.connection() === "connected" ? () => void props.store.refreshQuota({ manual: true }) : undefined;
   return (
-    <View testID="quota-details" class="gap-3 p-3">
+    <View ref={measured("desk:quota-details")} testID="quota-details" class="gap-3 p-3">
       <View class="flex-row items-center justify-between">
         <Text class="text-sm font-medium text-title">已启用运行时用量</Text>
         <StatusText tone="muted">剩余额度</StatusText>
       </View>
-      <Scroll style={{ maxHeight: Math.min(440, windowSize().height - 160) }} contentClass="relative gap-4" onMouseLeave={highlight.hide}>
+      <Scroll testID="quota-scroll" style={{ maxHeight: Math.max(64, Math.min(440, windowSize().height - 176)) }} contentClass="relative gap-4" onMouseLeave={highlight.hide}>
+        <If when={sharedMachine()}>
+          {id => <Text ref={measured("desk:quota-machine")} testID="quota-machine" class="text-xs leading-4 text-description">{name(id())}</Text>}
+        </If>
         <View testID="quota-highlight" class={highlight.class()} style={highlight.style()} />
-        <Each of={props.usageData.rows} key={r => r.runtime}>{row => {
-          const accounts = () => props.usageData.accounts.filter(a => a.runtime === row().runtime);
-          const updated = () => Math.max(row().at, ...accounts().map(a => a.updatedAt ?? 0));
+        <Each of={blocks()} key={r => r.runtime}>{block => {
           const hover = highlight.item();
           return (
-            <View {...hover} testID={`quota-block:${row().runtime}`} class="gap-2.5">
+            <View {...hover} testID={`quota-block:${block().runtime}`} class="gap-2">
               <View class="flex-row items-center gap-2">
-                <Text class="min-w-0 flex-1 truncate text-[13px] font-medium text-title">{runtimeByLabel(row().runtime)?.usage.title ?? runtimeShort(row().runtime)}</Text>
-                <StatusText tone="muted">{quotaUpdatedText(updated() || null, props.now)}</StatusText>
+                <Text class="min-w-0 flex-1 text-[13px] font-medium text-title">{runtimeByLabel(block().runtime)?.usage.title ?? runtimeShort(block().runtime)}</Text>
+                <StatusText tone="muted">{quotaUpdatedText(block().updated || null, props.now)}</StatusText>
               </View>
-              <If when={row().machine}>
-                {machine => <View class="min-h-5 flex-row items-center gap-2">
-                  <Text class="min-w-0 flex-1 truncate text-xs text-body">{[name(machine()), row().description].filter(Boolean).join(" · ")}</Text>
-                  <If when={row().value !== "—"} else={<>
-                    <StatusText tone="muted">{statusBarQuotaFallback(props.store.quotaRefresh(), { now: props.now })}</StatusText>
-                    <If when={!props.store.quotaRefresh().loading && retry()}>
-                      <SmallButton testID={`quota-retry:${row().runtime}`} label="重试" variant="secondary" onPress={() => retry()?.()} />
-                    </If>
-                  </>}>
-                    <StatusText tone={lowRemaining(row()) ? "warning" : "normal"}>{row().value}</StatusText>
-                    <StatusText tone="muted">{row().period}</StatusText>
+              <Each of={block().groups} key={g => g.machine}>
+                {group => <View testID={`quota-host:${block().runtime}:${group().machine}`} class="gap-1">
+                  <If when={!sharedMachine()}>
+                    <Text class="text-xs leading-4 text-description">{name(group().machine)}</Text>
                   </If>
+                  <Each of={group().readings}>{(row, i) => <View class="min-h-5 flex-row items-center gap-2">
+                    <If when={row().value !== "—"} else={<>
+                      <StatusText tone="muted" class="min-w-0 flex-1">{statusBarQuotaFallback(props.store.quotaRefresh(), { now: props.now })}</StatusText>
+                      <If when={!props.store.quotaRefresh().loading && retry()}>
+                        <SmallButton testID={`quota-retry:${row().runtime}`} label="重试" variant="secondary" onPress={() => retry()?.()} />
+                      </If>
+                    </>}>
+                      <Text ref={measured(`desk:quota-label:${row().runtime}:${group().machine}:${i()}`)}
+                        class="min-w-0 flex-1 text-xs leading-4 text-body">{row().description ?? ""}</Text>
+                      <StatusText tone={lowRemaining(row()) ? "warning" : "normal"}>{row().value}</StatusText>
+                      <If when={row().period}>{period => <StatusText tone="muted">{period()}</StatusText>}</If>
+                    </If>
+                  </View>}</Each>
                 </View>}
-              </If>
-              <Each of={accounts()} key={a => a.account}>
-                {a => <AccountRows account={a()} label={quotaRowLabel(a(), name)} now={props.now} openTask={props.openTask}
+              </Each>
+              <Each of={block().accounts} key={a => a.account}>
+                {a => <AccountRows account={a()} label={accountLabel(a())} now={props.now} openTask={props.openTask}
                   refresh={props.store.quotaRefresh()} onRetry={retry()} />}
               </Each>
             </View>

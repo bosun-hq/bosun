@@ -52,6 +52,25 @@ const LONG_PROJECT = "bosun-v11-folder-picker.b2ELil.extra-long-project-name";
 
 class StressSource extends FakeDataSource {
   override async machines(): Promise<Machine[]> {
+    if (param("quota", "") === "single") {
+      const at = this.limits.now();
+      const base = { version: null, accountCount: 1, login: "logged_in" as const, limits: [] };
+      return [{ id: "mac-mini", online: true, name: "qa-staging-MacBook-Pro.local", lastSeen: "", runtimes: [
+        { ...base, id: "codex", limits: [
+          { window: "weekly", remaining: 0.86, limited: false, observedAt: at, resetAt: at + 86_400_000 },
+        ] },
+        { ...base, id: "agy", profiles: ["agy_native_default"], nativeUsage: [
+          { label: "Gemini Models · weekly 剩余", value: 22, unit: "%", at, resetAt: at + 1230 * 60_000 },
+          { label: "Gemini Models · weekly 剩余", value: 22, unit: "%", at, resetAt: at + 1230 * 60_000 },
+          { label: "Other model group with a substantially longer name · five_hour 剩余", value: 55, unit: "%", at },
+          { label: "Expired", value: 2, unit: "%", at, resetAt: at - 1 },
+        ] },
+        { ...base, id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+          { label: "今日输入", value: 105000, unit: "tokens", at }, { label: "今日输出", value: 9100, unit: "tokens", at },
+          { label: "今日缓存读取", value: 88000, unit: "tokens", at }, { label: "今日缓存写入", value: 0, unit: "tokens", at },
+        ] },
+      ] }];
+    }
     return (await super.machines()).map((m, i) => ({
       ...m,
       name: i === 0 ? "Mac mini (Production Staging Long Name)" : i === 1 ? "dev-vm-eu-central-1.staging-release.example.test" : LONG_MACHINE,

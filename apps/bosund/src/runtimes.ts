@@ -22,6 +22,8 @@ export interface RuntimeStatus {
 }
 
 export interface DiscoveryOptions {
+  /** Adapter opens probe just their runtime. Inventory and CLI status still scan all descriptors. */
+  only?: RuntimeId;
   env?: Env;
   /** Claude and Codex launches and probes share the writer login shell PATH. */
   nativeEnv?: Env;
@@ -144,7 +146,7 @@ export function parseVersion(output: string): string | null {
   return lines[0]!.slice(0, 80);
 }
 
-type ResolvedOptions = Required<Omit<DiscoveryOptions, "nativeEnv" | "claudeLaunchPolicy">> &
+type ResolvedOptions = Required<Omit<DiscoveryOptions, "only" | "nativeEnv" | "claudeLaunchPolicy">> &
   Pick<DiscoveryOptions, "claudeLaunchPolicy">;
 
 async function discoverOne(spec: RuntimeDescriptor, options: ResolvedOptions): Promise<RuntimeStatus> {
@@ -180,7 +182,7 @@ async function discoverOne(spec: RuntimeDescriptor, options: ResolvedOptions): P
   return { ...base, installed: true, path: binary, version, login, error };
 }
 
-/** Locate Claude Code, Codex, DSH and the Antigravity CLI, read their versions and login state. */
+/** Locate the requested CLIs, read their versions and login state. */
 export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<RuntimeStatus[]> {
   const env = options.env ?? process.env;
   const resolved: ResolvedOptions = {
@@ -191,6 +193,7 @@ export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<
     extraCandidates: options.extraCandidates ?? defaultExtraCandidates(env),
     timeoutMs: options.timeoutMs ?? 10_000,
   };
-  return Promise.all(descriptors().map(spec => discoverOne(spec, spec.loginShellEnv && options.nativeEnv
+  const selected = descriptors().filter(spec => options.only === undefined || spec.id === options.only);
+  return Promise.all(selected.map(spec => discoverOne(spec, spec.loginShellEnv && options.nativeEnv
     ? { ...resolved, env: options.nativeEnv } : resolved)));
 }

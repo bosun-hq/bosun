@@ -1681,7 +1681,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     return null;
   };
   /** Apply initial encrypted metadata right after thread creation, tolerating brief thread-head / key-grant propagation. */
-  const applyInitialTaskMeta = (threadId: ThreadId, input: { title?: string; ticket?: string; workStatus?: WorkStatus }) => {
+  const applyInitialTaskMeta = (threadId: ThreadId, input: { title?: string; ticket?: string; workStatus?: WorkStatus },
+    onFailure?: () => void) => {
     const parsedTitle = input.title ? titleEdit(input.title) : null;
     const parsedTicket = input.ticket ? ticketEdit(input.ticket) : null;
     const cleanTitle = parsedTitle?.ok ? parsedTitle.title : undefined;
@@ -1698,12 +1699,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       for (let attempt = 0; attempt <= delays.length; attempt++) {
         if (disposed) return;
         try { await fn(); return; } catch (error) {
-          const retryable = error instanceof ProtocolError && (error.code === "unknown_thread" || error.code === "missing_key");
+          const retryable = error instanceof ProtocolError &&
+            (error.code === "unknown_thread" || error.code === "missing_key" || error.code === "list_behind");
           if (retryable && attempt < delays.length) {
             await new Promise(resolve => setTimeout(resolve, delays[attempt]!));
             continue;
           }
           setEdit(threadId, rollback, false);
+          onFailure?.();
           return;
         }
       }
@@ -1726,12 +1729,21 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   }): Promise<ThreadId> => {
     const threadId = await commands().createThread(input.thread);
     const cleanNotes = input.notes?.trim();
+    // The machine already created this thread. A later metadata failure must not prompt another creation.
+    const warn = () => {
+      if (disposed) return;
+      const message = "线程已创建，部分任务信息未同步。请检查标题和待做状态。";
+      setFailure(threadId, message);
+      if (selectedId() === threadId) heldNotice.set(message);
+    };
+    const opening = open(threadId);
     void applyInitialTaskMeta(threadId, {
       ...(input.title ? { title: input.title } : {}),
       ...(input.ticket ? { ticket: input.ticket } : {}),
       workStatus: "todo",
-    });
-    await open(threadId);
+    }, warn).catch(warn);
+    if (!source.setThreadWorkStatus) warn();
+    await opening;
     // Write through `draft.set` after `open` so live `composerDrafts` and fallback `paneDraft` both keep the notes.
     if (cleanNotes && selectedId() === threadId) draft.set(cleanNotes);
     return threadId;

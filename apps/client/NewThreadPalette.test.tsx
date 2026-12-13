@@ -86,11 +86,13 @@ test("an effort the user picked travels with the model; one that was only a defa
   expect(app.shows("id:runtime-pill >> text:Sonnet 5.5 高")).toBe(true);
 });
 
-test("添加 on a discovered project registers it and chooses it", async () => {
+test("pressing a discovered project's name in search registers it and chooses it", async () => {
   const app = await start();
   await app.press("id:new-thread");
   await app.waitFor("id:project-picker");
-  await app.press("id:add-found:found:mac-mini:~/Desktop/project/fish");
+  await app.type("id:project-search", "fish");
+  expect(app.shows("id:project-empty")).toBe(false);
+  await app.press("id:found:found:mac-mini:~/Desktop/project/fish >> text:fish");
   await app.waitFor("text:要在 fish 里做什么？");
   expect(text(app)).toContain("fish\n/\n新线程");
   await app.press("id:location-pill");

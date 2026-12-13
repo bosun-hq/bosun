@@ -389,7 +389,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
           } catch { return undefined; }
         } }),
         openAdapter: runtimeAdapterFactory({
-          discover: () => discoverRuntimes({ nativeEnv }),
+          discover: only => discoverRuntimes({ nativeEnv, only }),
           codex: { developmentPorts, env: runtimeEnv(nativeEnv) },
           claude: { developmentPorts, env: nativeEnv }, dsh: { developmentPorts, log: logLine },
           ...(agyState && { agy: { state: agyState, env: nativeEnv, log: logLine } }),
@@ -403,7 +403,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         relay: activeRelay, log: logLine,
         taskOrchestration: config,
         ...(inventory && { discovery: {
-          name: config.machineName, inventory, publishInitialRuntimes: sameHost,
+          name: config.machineName, inventory, publishInitialRuntimes: sameHost, allowUsageImport: sameHost,
           sshHost: env.BOSUN_SSH_HOST || hostname(), homeDirectory: userHome(env),
         } }),
         ...(inventory && { runtimeUpdates: {

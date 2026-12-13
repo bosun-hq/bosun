@@ -15,7 +15,7 @@ import { addErrorText, offlineText, type Picker } from "../projects/picker";
 import { closePolicy } from "./closePolicy";
 import { Button, Icon } from "./kit";
 import { BrowseFolders, FolderBrowser } from "./ProjectFolders";
-import { MachineFilter, Tile } from "./ProjectPicker";
+import { DiscoveredRow, MachineFilter } from "./ProjectPicker";
 import { compositionTracker, imeComposing } from "./ime";
 
 function Candidate(props: { picker: Picker; row: CandidateRow; machine: Machine | null; selected: boolean; onHover: () => void; onControlFocus: (focused: boolean) => void }) {
@@ -25,25 +25,16 @@ function Candidate(props: { picker: Picker; row: CandidateRow; machine: Machine 
     const state = status();
     return state && state !== "adding" && state !== "added" ? addErrorText[state] : null;
   };
-  const offline = () => knownOffline(props.machine);
+  const progress = () => {
+    const state = status();
+    return state === "adding" || state === "added" ? state : undefined;
+  };
   return (
-    <View {...asGroup} testID={`new-project-row:${props.row.key}`} accessibilityLabel={props.row.found.name} onMouseEnter={props.onHover}
-      class="h-11 flex-row items-center gap-3 rounded-xl px-2.5" classList={{ "bg-fill-weak": props.selected }}>
-      <Tile name={props.row.found.name} />
-      <View class="min-w-0 flex-1 flex-row items-center gap-1.5" tooltip={props.row.found.path}>
-        <Text class="min-w-0 max-w-[60%] shrink truncate text-sm font-medium text-title">{props.row.found.name}</Text>
-        <If when={failure() ?? (props.row.ambiguous ? props.row.found.path : null)}>
-          {text => <Text testID={failure() ? "new-project-error" : undefined} class={`min-w-0 shrink truncate text-sm ${failure() ? "text-danger" : "text-description"}`}>{text()}</Text>}
-        </If>
-      </View>
-      {/* One button for every state, so keyboard focus stays on it when the row turns 已添加. */}
-      <View class="shrink-0">
-        <Button testID={`new-project-add:${props.row.key}`}
-          label={status() === "added" ? "已添加" : status() === "adding" ? "添加中" : "添加"}
-          variant={status() === "added" ? "tertiary" : "secondary"} compact
-          disabled={offline() && status() !== "added"} onPress={() => void p.addNew(props.row.found)}
-          onFocus={() => props.onControlFocus(true)} onBlur={() => props.onControlFocus(false)} />
-      </View>
+    <View testID={`new-project-row:${props.row.key}`}>
+      <DiscoveredRow testID={`new-project-add:${props.row.key}`} found={props.row.found} selected={props.selected}
+        disabled={knownOffline(props.machine)} status={progress()} failure={failure()}
+        detail={props.row.ambiguous ? props.row.found.path : undefined} onHover={props.onHover}
+        onPress={() => void p.addNew(props.row.found)} onControlFocus={props.onControlFocus} />
     </View>
   );
 }

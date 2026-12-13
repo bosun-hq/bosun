@@ -295,8 +295,8 @@ export function OnboardingRuntimes(props: { model: Setup }) {
     <If when={model.localError()}>{error =>
       <Text role="alert" class="mt-6 text-sm leading-5 text-danger">{error()}</Text>
     }</If>
-    <If when={model.scanning()}><Scanning slow={model.slow()} /></If>
-    <If when={!model.localError() && !model.scanning()}>
+    <If when={model.scanning() && !model.rows().length}><Scanning slow={model.slow()} /></If>
+    <If when={!model.localError() && (!model.scanning() || model.rows().length > 0)}>
       <If when={model.rows().length > 0} else={
         <View testID="onboarding-empty" class="mt-6 gap-3.5 rounded-2xl border border-hairline bg-surface px-6 py-7">
           <View class="h-9 w-9 items-center justify-center rounded-[10px] border border-hairline bg-fill-weak">
@@ -314,18 +314,22 @@ export function OnboardingRuntimes(props: { model: Setup }) {
           </View>
         </View>
       }>
-        <View testID="onboarding-ready">
+        <View testID={model.scanning() ? "onboarding-scanning" : "onboarding-ready"}>
           <Group model={model} experimental={false} />
           <Group model={model} experimental />
-          <View class="mt-3.5 flex-row items-start gap-2.5 rounded-xl bg-fill-weak px-3.5 py-[11px]">
-            <Icon name="help" color={ink.description} decorative />
-            <Text class="min-w-0 flex-1 text-[12.5px] leading-[18px] tabular-nums text-subtitle">
-              {`${missing() > 0 ? `未安装的 ${missing()} 个其他运行时已自动隐藏。` : ""}可随时在「设置 › 运行时」中重新检测、启停或查看安装说明。`}
-            </Text>
-          </View>
+          <If when={model.scanning()} else={
+            <View class="mt-3.5 flex-row items-start gap-2.5 rounded-xl bg-fill-weak px-3.5 py-[11px]">
+              <Icon name="help" color={ink.description} decorative />
+              <Text class="min-w-0 flex-1 text-[12.5px] leading-[18px] tabular-nums text-subtitle">
+                {`${missing() > 0 ? `未安装的 ${missing()} 个其他运行时已自动隐藏。` : ""}可随时在「设置 › 运行时」中重新检测、启停或查看安装说明。`}
+              </Text>
+            </View>
+          }>
+            <Text role="summary" class="mt-3 text-[13px] text-description">{`已检测到 ${model.rows().length} 个运行时，正在检查其他 CLI…`}</Text>
+          </If>
         </View>
       </If>
-      <InstallHelp />
+      <If when={!model.scanning()}><InstallHelp /></If>
     </If>
     <If when={model.refreshFailed()}><Text role="alert" class="mt-3 text-xs text-danger">重新检测失败，请稍后重试。</Text></If>
     <If when={model.failed() && !model.rows().some(row => row.id === model.failed())}>

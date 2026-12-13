@@ -68,9 +68,43 @@ for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1
       await app.press("id:status-quota");
       await app.waitFor("id:quota-block:OpenCode");
       expect(app.shows("id:quota-block:OpenCode >> text:72.5k")).toBe(true);
+      for (const machine of ["mac-mini", "dev-vm", "mbp"]) {
+        expect(app.shows(`id:quota-host:OpenCode:${machine} >> text:今日输入`)).toBe(true);
+      }
+      expect(app.shows("id:quota-machine")).toBe(false);
       expect(app.shows("id:quota-block:Cursor")).toBe(false);
       expect(app.texts().join(" ")).not.toContain("72513tokens");
     }
+  });
+}
+
+for (const [width, height] of [[360, 411], [1280, 900]]) {
+  test(`status bar quota at ${width}pt names a single machine once and preserves every model and counter`, async () => {
+    const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height,
+      host: { params: { scene: "status", mode: "bar", conn: "connected", quota: "single" } } });
+    await app.waitFor("id:status-quota");
+    await app.press("id:status-quota");
+    await app.waitFor("id:quota-machine");
+    for (const label of ["qa-staging-MacBook-Pro.local", "Gemini Models · weekly 剩余", "今日输入", "今日输出", "今日缓存读取", "今日缓存写入"]) {
+      expect(app.texts().filter(text => text === label).length).toBe(1);
+    }
+    expect(app.shows("id:quota-block:Antigravity >> text:22%")).toBe(true);
+    expect(app.shows("id:quota-block:Antigravity >> text:20h30m")).toBe(true);
+    expect(app.shows("id:quota-block:Antigravity >> text:55%")).toBe(true);
+    expect(app.shows("id:quota-block:Codex >> text:86%")).toBe(true);
+    expect(app.shows("id:quota-block:OpenCode >> text:105k")).toBe(true);
+    expect(app.shows("id:quota-block:OpenCode >> text:今日")).toBe(false);
+    expect(app.shows("text:Expired")).toBe(false);
+    const f = await readFrames(app, "desk:quota-machine", true);
+    const panel = f["desk:quota-details"]!;
+    expect(panel.h).toBeLessThan(height);
+    expect(inside(f["desk:quota-machine"]!, panel)).toBe(true);
+    const long = f["desk:quota-label:Antigravity:mac-mini:1"]!;
+    expect(inside(long, panel)).toBe(true);
+    expect(long.h).toBeGreaterThan(16);
+    if (width === 360) await app.scroll("id:quota-scroll", 1500);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:quota-details", { state: "gone" });
   });
 }
 

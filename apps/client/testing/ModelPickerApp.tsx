@@ -50,8 +50,12 @@ mount(() => {
   const notice = signal<ModelChoice | null>(null);
   const longCatalog = signal(false);
   const many = signal(false);
+  const four = signal(false);
+  const fourCatalogs: ModelCatalog[] = [modelCatalogs[1]!, ...(["Antigravity", "OpenCode", "Grok"] as const).map(runtime =>
+    ({ runtime, models: [{ id: runtime, name: `${runtime} model` }] }))];
   const extra: ModelCatalog[] = (["Antigravity", "Cursor", "OpenCode", "DSH"] as const).map(runtime => ({ runtime, models: [] }));
   const catalogs = () => {
+    if (four()) return fourCatalogs;
     if (many()) return [...modelCatalogs, ...extra];
     const all = longCatalog() ? longModelCatalogs : modelCatalogs;
     return changedCatalog() ? all.filter(c => c.runtime === "Claude Code") : all;
@@ -60,6 +64,7 @@ mount(() => {
   let probe = 0;
   keymap.bind({
     "alt+w": () => many.set(true),
+    "alt+g": () => { value.set({ runtime: "Codex", model: "sol", effort: "medium" }); four.set(true); },
     f9: async () => { frames.set(`${++probe}:${JSON.stringify(await rectsOf("desk:"))}`); },
     "alt+t": () => thread.set(true),
     "alt+r": () => running.set(true),

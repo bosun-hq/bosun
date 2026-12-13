@@ -58,6 +58,7 @@ export type Machine = {
   directLanEnabled?: boolean;
   /** Early CLI rows are usable, but setup must wait for the complete installed list. */
   runtimeScanPending?: true;
+  usageImport?: "idle" | "running" | "complete" | "failed";
   installedRuntimes?: RuntimeSummary[];
   runtimes?: RuntimeSummary[] | null;
   usage?: UsageSummary;

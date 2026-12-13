@@ -333,6 +333,31 @@ test("native usage is not duplicated by empty quota accounts or unrelated retry 
   ]);
 });
 
+test("quota details keep each machine's latest model windows, exclude invalid samples and retain the strip's one priority reading", () => {
+  const now = Date.now();
+  const sample = { label: "A · weekly 剩余", unit: "%" as const, value: 60, at: now, resetAt: now + HOUR };
+  const machine = (id: string, login: "logged_in" | "logged_out" = "logged_in"): Machine => ({
+    id, name: id, online: true, lastSeen: "", runtimes: [{
+      id: "agy", version: null, login, accountCount: 1, profiles: ["agy_native_default"], limits: [],
+      nativeUsage: [sample, { ...sample, value: 70, at: now - MIN },
+        { ...sample, label: "B · weekly 剩余", value: 10, at: now + MIN },
+        { ...sample, label: "expired", resetAt: now }, { ...sample, label: "future", at: now + USAGE_CLOCK_SKEW_MS + 1 },
+        { ...sample, label: "negative", value: -1 }, { ...sample, label: "over", value: 120 },
+        { ...sample, label: "nan", value: NaN }, { ...sample, label: "   " }],
+    }],
+  });
+  const result = statusReadings([machine("one"), machine("two"), machine("hidden", "logged_out")], [], now);
+  expect(result.rows.map(row => row.value)).toEqual(["10%"]);
+  expect(result.details("Antigravity").map(g => [g.machine, ...g.readings.map(r => r.value)])).toEqual([
+    ["one", "60%", "10%"], ["two", "60%", "10%"],
+  ]);
+  const limited: StatusAccount = { runtime: "Antigravity", account: "a", label: "账号 1", machines: ["one"],
+    billing: "window", limited: { window: "weekly", resetAt: now + HOUR }, windows: [], updatedAt: now };
+  const quotaWins = statusReadings([machine("one")], [limited], now);
+  expect(quotaWins.rows[0]?.limited).toBe(true);
+  expect(quotaWins.details("Antigravity")[0]?.readings.map(r => r.value)).toEqual(["60%", "10%"]);
+});
+
 test("only verified logins on the reporting machine contribute account, native and model readings", () => {
   const now = Date.now();
   const base = { version: null, accountCount: 1, limits: [], login: "logged_in" as const };

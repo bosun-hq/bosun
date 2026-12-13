@@ -348,6 +348,27 @@ const compactCount = compactNumber;
 const shortPeriod = (label: string) => /周|weekly/i.test(label) ? "周" :
   /5h|five_hour/i.test(label) ? "5h" : /今日|今天|today/i.test(label) ? "今日" : "";
 
+type NativeReading = { row: StatusReading & { machine: MachineId }; unit: "%" | "tokens" | "次"; resetAt: number | undefined };
+
+/** The strip picks one reading. The popover keeps each machine's model windows and counters,
+ * including when an account window wins the strip. Never repeat its winning native sample. */
+function machineReadings(summary: StatusReading, samples: NativeReading[]) {
+  const groups = new Map<MachineId, Map<string, StatusReading>>();
+  const add = (machine: MachineId, key: string, row: StatusReading) => {
+    const readings = groups.get(machine) ?? new Map<string, StatusReading>();
+    const old = readings.get(key);
+    if (!old || row.at > old.at) readings.set(key, row);
+    groups.set(machine, readings);
+  };
+  if (summary.machine && !samples.some(sample => sample.row === summary)) add(summary.machine, "summary", summary);
+  for (const { row, unit, resetAt } of samples) {
+    // The counter already says 今日输入/今日输出; the unit adds more information than a second 今日.
+    const period = resetAt || row.stale ? row.period : unit === "%" ? "" : unit === "tokens" ? "token" : "次";
+    add(row.machine, `${unit}:${row.description}`, { ...row, period });
+  }
+  return [...groups].map(([machine, readings]) => ({ machine, readings: [...readings.values()] }));
+}
+
 /** Filter at the presentation boundary. Limit enforcement must keep its original account snapshot.
  * A login on another machine never makes a hidden machine's account visible. */
 export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number) {
@@ -362,6 +383,7 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     return ids.length ? [{ ...account, machines: ids }] : [];
   });
   const rows = new Map<Runtime, StatusReading>();
+  const native = new Map<Runtime, NativeReading[]>();
   const fallbacks = new Map<Runtime, StatusReading>();
   // A current limit outranks a token counter, even if the counter was just sampled.
   const priority = (row: StatusReading) => row.stale || row.value === "—" && !row.limited ? 0 :
@@ -395,14 +417,21 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
       remember({ ...origin, at: context.at, value: percent(clampShare(context.used / context.size)), period: "上下文", description: "已用上下文" });
     }
     for (const item of rt.nativeUsage ?? []) {
-      if (item.resetAt != null && item.resetAt <= now) continue;
+      if (!item.label.trim() || !Number.isFinite(item.value) || item.value < 0 || (item.unit === "%" && item.value > 100) ||
+          !Number.isSafeInteger(item.at) || item.at <= 0 || item.at > now + USAGE_CLOCK_SKEW_MS ||
+          (item.resetAt != null && !runtimeLimitIsCurrent({ resetAt: item.resetAt }, now))) continue;
       const shared = { ...origin, at: item.at, description: item.label };
       const period = item.resetAt ? resetIn(item.resetAt, now) : shortPeriod(item.label);
+      let row: NativeReading["row"];
       if (item.unit === "%") {
         const remaining = clampShare(item.value / 100);
         const stale = item.resetAt == null && staleObservation(item.at, now);
-        remember({ ...shared, remaining, stale, value: percent(remaining), period: stale ? "上次" : period });
-      } else remember({ ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") });
+        row = { ...shared, remaining, stale, value: percent(remaining), period: stale ? "上次" : period };
+      } else row = { ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") };
+      remember(row);
+      const samples = native.get(runtime) ?? [];
+      samples.push({ row, unit: item.unit, resetAt: item.resetAt });
+      native.set(runtime, samples);
     }
     for (const source of machine.machineSettings?.usageSources ?? []) {
       const { at } = source;
@@ -432,5 +461,11 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     const current = rows.get(runtime);
     if (!current || (current.value === "—" && !current.limited) || (current.stale && !fallback.stale)) rows.set(runtime, fallback);
   }
-  return { accounts, rows: [...rows.values()].sort(compare) };
+  return {
+    accounts, rows: [...rows.values()].sort(compare),
+    details: (runtime: Runtime) => {
+      const summary = rows.get(runtime);
+      return summary ? machineReadings(summary, native.get(runtime) ?? []) : [];
+    },
+  };
 }

@@ -16,7 +16,7 @@ import { runtimeNames } from "../data/runtime-labels";
 import type { Machine, PendingAttachment, Runtime } from "../data/types";
 import { carriedChoice, installedRuntimes, modelCatalogLoading, newThreadPreference, previewMachine, runtimeCatalogs, validChoice, withProfileOffers, type ModelCatalog, type ModelChoice } from "../models";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
-import type { ProfileId } from "@bosun/protocol";
+import { ProtocolError, type ProfileId } from "@bosun/protocol";
 import { Bullets, Modal } from "./settings/AccountPage";
 import { threadTarget, type Picker } from "../projects/picker";
 import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../projects/scratch";
@@ -65,10 +65,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const c = p.choice();
     return c?.kind === "project" ? c.project : null;
   };
-  /** 新工作树 · 主目录 · 临时对话 over the picker's choice (ui/newThreadWorkspace). */
-  const ws = createWorkspaceChoice(s, () => p);
-  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
-  const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   // The machine a thread would run on. Before a project is chosen the composer already shows that
   // machine’s runtimes. Explicit choices win, then this Mac, then the last usable preview.
   const localDevice = () => props.localService?.device();
@@ -89,8 +85,15 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     if (none?.machineId) return s.machine(none.machineId);
     return project ? s.machine(project.machineId) : previewMachine(s.machines(), p.machineFilter(), auto(), localDevice());
   };
+  /** 新工作树 · 主目录 · 临时对话 over the picker's choice (ui/newThreadWorkspace). */
+  const ws = createWorkspaceChoice(s, () => p, () => {
+    const id = machine()?.id;
+    return id && (id === localDevice() || id === p.machineFilter() || s.machines().length === 1) ? id : undefined;
+  });
+  /** The project the thread would run in: none while 临时对话 is chosen, even when the picker still names one. */
+  const placedProject = (): Project | null => ws.scratch() ? null : chosen();
   /** The choice can be sent: a project, or 临时对话 on a machine that still advertises scratch threads. */
-  const placed = () => !!placedProject() || (ws.scratch() && !!(scratch()?.machineId ?? chosen()?.machineId) && advertisesScratch(machine()));
+  const placed = () => !!placedProject() || (ws.scratch() && ws.machine()?.id === machine()?.id && advertisesScratch(machine()));
   const available = (): Runtime[] => placedProject()?.runtimes ?? (machine() ? installedRuntimes(machine()!) : []);
   const catalogs = () => (props.catalogs
     ? withProfileOffers(props.catalogs(machine()?.id ?? ""), machine()).filter(c => available().includes(c.runtime))
@@ -157,7 +160,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const selection = () => validChoice(catalogs(), remembered(machine()?.id ?? ""));
   // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
   const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
-  const destination = () => newThreadDestination(p.choice(), ws);
+  const destination = () => newThreadDestination(ws.pickerChoice(), ws);
   const { paste, pending: readingPaste } = createComposerPaste(s, {
     draft: state.draft, machine: () => machine()?.id, identity: destination,
   });
@@ -172,10 +175,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const uploadsBlocked = () => s.failedNewThreadUploads() > 0;
   const ready = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasPayload() && !uploadsBlocked();
-  const canSaveTodo = () => !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
+  const canSaveTodo = () => s.newThreadAttachments().length === 0 && !readingPaste() && s.canStartThread() && s.connection() === "connected" && !!machine()
     && placed() && ws.complete() && !!selection() && hasTodoPayload() && !uploadsBlocked();
-  const canSubmitOrQueue = () => ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked());
   const savingTodo = signal(false);
+  const canSubmitOrQueue = () => !savingTodo() && (ready() || (!readingPaste() && localStarting() && !timedOut() && hasPayload() && !uploadsBlocked()));
+  const needsProject = () => !p.choice() && !ws.scratch() && !awaitingInventory() && !!selection() && hasPayload() && !localStarting();
   const todoError = signal<string | null>(null);
 
   const attach = async () => {
@@ -274,16 +278,24 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     ws.remember(ws.current() ?? "shared");
     savingTodo.set(true);
     todoError.set(null);
+    const savedDraft = state.draft();
     try {
       await s.createTodoThread({
         thread: input,
         ...(titleValue && { title: titleValue }),
         ...(ticketValue && { ticket: ticketValue }),
-        ...(state.draft().trim() && { notes: state.draft().trim() }),
+        ...(savedDraft.trim() && { notes: savedDraft.trim() }),
       });
-      state.draft.set("");
-    } catch {
-      todoError.set("没能保存待做任务，请重试。");
+      if (state.draft() === savedDraft) state.draft.set("");
+    } catch (error) {
+      const code = error instanceof ProtocolError ? error.code : "";
+      switch (code) {
+        case "list_behind": todoError.set("设备列表仍在同步，请稍后再保存待做任务。"); break;
+        case "unknown_project": todoError.set("项目已不可用，请重新选择项目。"); break;
+        case "not_readable": todoError.set("机器无法读取项目目录，请检查访问权限。"); break;
+        case "busy": case "mailbox_full": case "not_sent": todoError.set("机器或连接暂时繁忙，请稍后再保存。"); break;
+        default: todoError.set("待做任务保存结果未确认，请先查看任务列表。");
+      }
     } finally {
       savingTodo.set(false);
     }
@@ -336,7 +348,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   };
   const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
   const locationLabel = () => {
-    const c = p.choice();
+    const c = ws.pickerChoice();
     if (!c) return machineName() ? `${machineName()}，选择项目` : "选择项目";
     if (c.kind === "none" || ws.scratch()) return `${SCRATCH_LABEL}，${machine()?.name ?? ""}`;
     return `${p.displayName(c.project)}，${machine()?.name ?? ""}`;
@@ -465,6 +477,9 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               </View>
             </View>
           </View>
+          <If when={needsProject()}>
+            <Button testID="new-thread-pick-destination" label={p.scratchOffered() ? "选择项目或临时目录后发送" : "选择项目后发送"} compact variant="tertiary" onPress={p.show} />
+          </If>
           <If when={todoError()}>
             {(err) => <Text testID="new-thread-todo-error" class="px-3 text-xs text-danger">{err()}</Text>}
           </If>

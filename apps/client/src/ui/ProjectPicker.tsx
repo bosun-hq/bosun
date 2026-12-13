@@ -150,7 +150,39 @@ function Row(props: { picker: Picker; row: () => PickerRow; sheet?: boolean }) {
   );
 }
 
-/** A directory a machine found: 添加 registers it there and chooses it. */
+/** The entire row is a single action, including the title and trailing status. */
+export function DiscoveredRow(props: {
+  testID: string; found: DiscoveredProject; selected: boolean; disabled: boolean;
+  detail?: string; failure?: string | null; status?: "adding" | "added";
+  onHover: () => void; onPress: () => void; onControlFocus?: (focused: boolean) => void;
+}) {
+  const label = () => props.status === "added" ? "已添加" : props.status === "adding" ? "添加中" : "添加";
+  const detail = () => props.failure || props.detail;
+  const blocked = () => props.disabled || !!props.status;
+  return (
+    <View role="button" testID={props.testID} disabled={blocked()}
+      accessibilityLabel={`${label()} ${props.found.name}${detail() ? "，" + detail() : ""}`}
+      accessibilityState={{ selected: props.selected, disabled: blocked(), busy: props.status === "adding" }}
+      onMouseEnter={props.onHover} onPress={() => { if (!blocked()) props.onPress(); }}
+      onFocus={() => props.onControlFocus?.(true)} onBlur={() => props.onControlFocus?.(false)}
+      class="h-11 flex-row items-center gap-3 rounded-xl px-2.5 active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
+      classList={{ "bg-fill-weak": props.selected, "opacity-[.45]": props.disabled && !props.status }}>
+      <Tile name={props.found.name} />
+      <View class="min-w-0 flex-1 flex-row items-center gap-1.5" tooltip={props.found.path}>
+        <Text class="min-w-0 max-w-[60%] shrink truncate text-sm font-medium text-title">{props.found.name}</Text>
+        <If when={detail()}>
+          {text => <Text testID={props.failure ? "new-project-error" : undefined}
+            class={`min-w-0 shrink truncate text-sm ${props.failure ? "text-danger" : "text-description"}`}>{text()}</Text>}
+        </If>
+      </View>
+      <View class="h-7 shrink-0 justify-center rounded-full px-3" classList={{ "bg-fill": props.status !== "added" }}>
+        <Text class="text-sm font-medium text-title">{label()}</Text>
+      </View>
+    </View>
+  );
+}
+
+/** Register the directory on its own machine and choose it. */
 function Found(props: { picker: Picker; found: DiscoveredProject; machine: string }) {
   const p = props.picker;
   const key = () => discoveredKey(props.found);
@@ -159,18 +191,10 @@ function Found(props: { picker: Picker; found: DiscoveredProject; machine: strin
   const at = () => p.options().findIndex((o) => o.key === key());
   const selected = () => p.current()?.key === key();
   return (
-    <View {...asGroup} testID={`found:${key()}`} accessibilityLabel={`${props.found.name}，${props.machine}`}
-      onMouseEnter={() => p.highlight.set(at())}
-      class="h-11 flex-row items-center gap-3 rounded-xl px-2.5" classList={{ "bg-fill-weak": selected() }}>
-      <Tile name={props.found.name} />
-      <View class="min-w-0 flex-1 flex-row items-center gap-1.5" tooltip={props.found.path}>
-        <Text class="min-w-0 max-w-[60%] shrink truncate text-sm font-medium text-title">{props.found.name}</Text>
-        <Text class={`min-w-0 shrink truncate text-sm ${failed() ? "text-danger" : "text-description"}`}>{failed() ?? props.machine}</Text>
-      </View>
-      <View class="shrink-0">
-        <Button testID={`add-found:${key()}`} label="添加" variant="secondary" compact disabled={p.addBusy()}
-          onPress={() => { p.highlight.set(at()); p.activate(option()); }} />
-      </View>
+    <View testID={`found:${key()}`}>
+      <DiscoveredRow testID={`add-found:${key()}`} found={props.found} selected={selected()} disabled={p.addBusy()}
+        detail={props.machine} failure={failed()} onHover={() => p.highlight.set(at())}
+        onPress={() => { p.highlight.set(at()); p.activate(option()); }} />
     </View>
   );
 }
@@ -320,7 +344,7 @@ function PickerBrowse(props: { picker: Picker; machines: FolderMachine[]; browse
             <Text testID="project-load-failed" class="px-2.5 py-3 text-sm text-description">暂时无法读取项目</Text>
           </If>
         </If>
-        <If when={p.rows().length === 0 && !!p.query().trim()}>
+        <If when={p.rows().length === 0 && (!p.canAddDiscovered || p.discovered().length === 0) && !!p.query().trim()}>
           <View testID="project-empty" class="px-2.5 py-3">
             <Button label="清除搜索" variant="tertiary" onPress={() => p.setQuery("")} />
           </View>

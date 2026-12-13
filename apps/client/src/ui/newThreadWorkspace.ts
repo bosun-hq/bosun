@@ -19,10 +19,22 @@ import { advertisesScratch } from "../projects/scratch";
 import type { Picker } from "../projects/picker";
 import type { Store } from "../store";
 
-export function createWorkspaceChoice(store: Store, picker: () => Picker | undefined) {
+export function createWorkspaceChoice(store: Store, picker: () => Picker | undefined, preview?: () => MachineId | undefined) {
   const overrides = signal<Record<string, NewThreadWorkspaceChoice>>({});
   const lastProject = signal<Record<MachineId, Project>>({});
-  const pickerChoice = () => picker()?.choice() ?? null;
+  // A fresh install can send straight to a visible temporary directory. Never
+  // fall through to a different machine or switch a vanished project to scratch.
+  let hadChoice = false;
+  const pickerChoice = () => {
+    const p = picker();
+    const choice = p?.choice();
+    if (choice) hadChoice = true;
+    if (choice || hadChoice || !preview || !p?.loaded() || store.newThreadRequest()) return choice ?? null;
+    const machineId = preview();
+    if (!machineId || p.projects().some(project => project.machineId === machineId) ||
+        !p.scratchOffered() || !advertisesScratch(store.machine(machineId))) return null;
+    return { kind: "none" as const, machineId };
+  };
   const project = (): Project | null => { const c = pickerChoice(); return c?.kind === "project" ? c.project : null; };
   /** The picker's 无项目 choice, with the machine it names (absent only for the demo source). */
   const none = () => { const c = pickerChoice(); return c?.kind === "none" ? c : null; };
@@ -120,7 +132,7 @@ export function createWorkspaceChoice(store: Store, picker: () => Picker | undef
   const sharers = () => { const target = returnProject(); return target ? checkoutSharers(target.machineId, target.id, store.workspaceSharing()) : []; };
 
   return {
-    current, scratch, set, caps, machine, returnProject,
+    current, scratch, set, caps, machine, returnProject, pickerChoice,
     options: () => workspaceOptions(caps()),
     /** The control is shown while a project is chosen, or 无项目 with a project to return to. */
     shown: () => !!project() || !!returnProject(),
