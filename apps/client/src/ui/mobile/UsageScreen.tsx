@@ -16,6 +16,7 @@ import { touch } from "./touch";
 import { UsageCost, HitSegmented } from "./UsageCost";
 import { UsageLimits } from "./UsageLimits";
 import { UsageHeatmap } from "../usage/UsageHeatmap";
+import { UsageConsentDenied, UsageConsentPrompt } from "../usage/UsageConsent";
 
 const tabs: readonly { id: UsageTab; title: string }[] = [
   { id: "cost", title: "费用" },
@@ -46,13 +47,23 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
   // A pushed runtime detail has already selected the appropriate tab and filters.
   if (!props.withHeader) limits.usageTab.set("limits");
   const choosing = signal<Filter | null>(null);
+  const usageMachines = store.usageConsent.machinesForUsage;
+  const scopedMachines = () => limits.usageTab() === "limits"
+    ? usageMachines() : store.usageConsent.allMachinesForUsage();
   const retryHosts = computed(() => !limits.usageRuntime() || limits.usageRuntime() === LOGIN_PROBE_RUNTIME.label
-    ? store.machines().filter(m => (!limits.usageMachine() || limits.usageMachine() === m.id) && codexProbeFailed(m))
+    ? usageMachines().filter(m => (!limits.usageMachine() || limits.usageMachine() === m.id) && codexProbeFailed(m))
     : []);
-  const machines = computed(() => [{ id: null, label: "所有环境" }, ...store.machines().map(m => ({ id: m.id, label: m.name }))]);
+  const machines = computed(() => [
+    { id: null, label: "所有环境" },
+    ...store.machines().map(m => ({ id: m.id, label: m.name })),
+    ...(limits.usageTab() === "limits" ? [] : store.inactiveMachines().map(entry => ({
+      id: entry.machine.id,
+      label: `${entry.machine.name}（${entry.reason === "superseded" ? "已合并" : "已停用"}）`,
+    }))),
+  ]);
   const providers = computed(() => [
     { id: null, label: "所有提供方" },
-    ...usageBarRuntimes(store.machines(), limits.usageMachine(), limits.usageTab()).map(row => ({ ...row, runtime: row.label })),
+    ...(store.usageConsent.canReadUsage() ? usageBarRuntimes(scopedMachines(), limits.usageMachine(), limits.usageTab(), store.verifiedLogins()).map(row => ({ ...row, runtime: row.label })) : []),
   ]);
   const options = { machine: machines, runtime: providers, range: () => USAGE_RANGES };
   const values = { machine: limits.usageMachine, runtime: limits.usageRuntime, range: limits.usageRange };
@@ -82,7 +93,12 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
           </If>
         </Scroll>
         <HeaderButton icon="refresh" label="刷新" testID="usage-refresh"
-          onPress={() => { limits.refreshUsage(); void store.reloadMachines(); void store.refreshQuota({ manual: true }); }} />
+          onPress={() => {
+            if (!store.usageConsent.canReadUsage()) return;
+            limits.refreshUsage();
+            void store.reloadMachines();
+            void store.refreshQuota({ manual: true });
+          }} />
       </View>
       <View class="px-[18px]">
         <HitSegmented testID="usage-tab" label="视图" items={tabs.map(t => t.title)} selected={tabs.findIndex(t => t.id === limits.usageTab())}
@@ -90,13 +106,27 @@ export function UsageScreen(props: { env: MobileEnv; withHeader?: boolean }) {
       </View>
       <Scroll {...asGroup} testID="usage-scroll" accessibilityLabel="用量" class="min-h-0 flex-1" contentClass="px-[18px] pt-2"
         contentStyle={{ paddingBottom: Math.max(props.env.bottomInset(), 24) }}>
-        <Each of={retryHosts()} key={machine => machine.id}>{machine =>
-          <CodexProbeRetry store={store} machine={machine()} showName={store.machines().length > 1} />
-        }</Each>
-        <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
-          <UsageLimits env={props.env} />
+        <If when={store.usageConsent.needsPrompt()}>
+          <UsageConsentPrompt store={store} mobile />
         </If>
-        <If when={limits.usageTab() === "tokens"}><UsageHeatmap store={store} mobile /></If>
+        <If when={store.usageConsent.denied()}>
+          <UsageConsentDenied
+            store={store}
+            mobile
+            onOpenSettings={() => props.env.nav.push({ kind: "settings", page: "usage-consent" })}
+          />
+        </If>
+        <If when={store.usageConsent.canReadUsage()}>
+          <>
+            <Each of={retryHosts()} key={machine => machine.id}>{machine =>
+              <CodexProbeRetry store={store} machine={machine()} showName={store.machines().length > 1} />
+            }</Each>
+            <If when={limits.usageTab() === "limits"} else={<UsageCost env={props.env} metric={metric} />}>
+              <UsageLimits env={props.env} />
+            </If>
+            <If when={limits.usageTab() === "tokens"}><UsageHeatmap store={store} mobile /></If>
+          </>
+        </If>
       </Scroll>
       <ChoiceSheet open={choosing() !== null} title={titles[choosing() ?? "range"]} choices={options[choosing() ?? "range"]()}
         selected={values[choosing() ?? "range"]()} onSelect={choose} onClose={() => choosing.set(null)} />

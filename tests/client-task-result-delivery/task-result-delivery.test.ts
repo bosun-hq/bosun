@@ -113,4 +113,31 @@ describe("summaries and the task board", () => {
     const delivered = summarize("thr_parent", "dev_mac", [header, card("done"), receipt()]);
     expect(taskResultNote(taskBoard({ threads: [delivered], now: 100 }).ended[0]?.resultDelivery)).toBeUndefined();
   });
+
+  test("Rust bosund canonical notice wire format (`{ level: info, code: task_result_delivered, task, attempt }`) clears the warning via parseRecordBody", async () => {
+    const { parseRecordBody } = await import("@bosun/protocol");
+    const rawRustNotice = {
+      item: "ntc_task_result_tsk_1.a1",
+      kind: "notice",
+      run: "run_parent_2",
+      ts: 22,
+      status: "completed",
+      data: {
+        level: "info",
+        code: "task_result_delivered",
+        task: "tsk_1",
+        attempt: "tsk_1.a1",
+      },
+    };
+    const parsed = parseRecordBody(rawRustNotice);
+    expect(parsed).not.toBeNull();
+    // Without the Rust notice, completed `itm_task_result` stays honestly "unknown".
+    const withoutNotice = summarize("thr_parent", "dev_mac", [header, card("done"), result("completed")]);
+    expect(withoutNotice.subtasks[0]?.resultDelivery).toBe("unknown");
+    expect(taskResultNote(withoutNotice.subtasks[0]?.resultDelivery)).toBe("子任务的结果已交给 agent，未收到确认，不会重复发送");
+    // With the exact parsed Rust notice, it resolves to "delivered" and clears the warning.
+    const withNotice = summarize("thr_parent", "dev_mac", [header, card("done"), result("completed"), parsed!]);
+    expect(withNotice.subtasks[0]?.resultDelivery).toBe("delivered");
+    expect(taskResultNote(taskBoard({ threads: [withNotice], now: 100 }).ended[0]?.resultDelivery)).toBeUndefined();
+  });
 });

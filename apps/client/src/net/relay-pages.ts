@@ -91,6 +91,23 @@ export class ThreadPages {
 
   get committedEpoch(): number { return this.cursor.epoch; }
 
+  get committedSeq(): number { return this.cursor.seq; }
+
+  /**
+   * Whether a catch-up record can safely be batched ahead of `page_end` without
+   * bypassing any `accept()` invariant (`MAX_PAGE`, `nextEpoch`, `recordsComplete`,
+   * sequential `seq`, or first-record `prev` hash check).
+   */
+  canBatchNext(record: RelayRecord, queuedCount: number, expectedSeq: number): boolean {
+    if (this.live || this.confirmHead || this.bootstrapping || this.recordsComplete) return false;
+    if (this.nextEpoch !== undefined) return false;
+    if (this.start && record.epoch !== this.start.epoch) return false;
+    if (record.epoch !== this.cursor.epoch || record.seq !== expectedSeq) return false;
+    if (this.count + queuedCount >= MAX_PAGE) return false;
+    if (queuedCount === 0 && record.prev !== this.cursor.headHash) return false;
+    return true;
+  }
+
   metadataHandoff(records: unknown): void {
     if (!this.waitForMeta || !this.recordsComplete || this.live) throw new RelayIssue("invalid_message", this.thread);
     const head = readHead(records, this.thread);

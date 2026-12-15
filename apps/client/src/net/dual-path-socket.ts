@@ -79,17 +79,15 @@ export function envelopeDedupeKey(raw: string): string | null {
 
 export class BoundedDedupeSet {
   private readonly seen = new Set<string>();
-  private readonly order: string[] = [];
 
   constructor(private readonly maxEntries = 4096) {}
 
-  /** Returns true if key was already seen; otherwise records it and returns false. */
+  /** Returns true if key was already seen; otherwise records it and returns false (O(1) LRU eviction). */
   hasOrAdd(key: string): boolean {
     if (this.seen.has(key)) return true;
     this.seen.add(key);
-    this.order.push(key);
-    while (this.order.length > this.maxEntries) {
-      const oldest = this.order.shift();
+    if (this.seen.size > this.maxEntries) {
+      const oldest = this.seen.values().next().value;
       if (oldest !== undefined) this.seen.delete(oldest);
     }
     return false;
@@ -338,6 +336,9 @@ export class LocalSocketWebSocket {
     this.pollTimer = setTimeout(() => { void this.pollOnce(); }, delayMs);
   }
 
+  private welcomeChecked = false;
+  private idleStreak = 0;
+
   private async pollOnce(): Promise<void> {
     this.pollTimer = null;
     if (this.closed || this.handle === null) return;
@@ -348,20 +349,31 @@ export class LocalSocketWebSocket {
         const line = await this.bridge.receive(id);
         if (line === null) break;
         drained++;
-        if (this.opts.expectedInstanceId) {
+        if (this.opts.expectedInstanceId && !this.welcomeChecked) {
           try {
             const parsed = JSON.parse(line) as { t?: unknown; daemonInstanceId?: unknown };
-            if (parsed.t === "welcome" && parsed.daemonInstanceId !== this.opts.expectedInstanceId) {
-              const observed = typeof parsed.daemonInstanceId === "string" ? parsed.daemonInstanceId : undefined;
-              this.opts.onInstanceFenced?.(observed);
-              this.close(4409, "instance_fenced");
-              return;
+            if (parsed.t === "welcome") {
+              this.welcomeChecked = true;
+              if (parsed.daemonInstanceId !== this.opts.expectedInstanceId) {
+                const observed = typeof parsed.daemonInstanceId === "string" ? parsed.daemonInstanceId : undefined;
+                this.opts.onInstanceFenced?.(observed);
+                this.close(4409, "instance_fenced");
+                return;
+              }
             }
           } catch { /* pass through to protocol parser */ }
         }
         this.emit("message", { type: "message", data: line });
       }
-      this.schedulePoll(drained > 0 ? 1 : (this.opts.pollMs ?? 8));
+      if (drained > 0) {
+        this.idleStreak = 0;
+        this.schedulePoll(1);
+      } else {
+        this.idleStreak = Math.min(this.idleStreak + 1, 64);
+        const base = this.opts.pollMs ?? 8;
+        const delay = this.opts.pollMs !== undefined ? base : (this.idleStreak > 32 ? 32 : base);
+        this.schedulePoll(delay);
+      }
     } catch {
       this.finishClose(1006, "local_relay_closed");
     }
@@ -373,6 +385,12 @@ export class LocalSocketWebSocket {
     }
     const text = typeof data === "string" ? data : new TextDecoder().decode(data);
     const id = this.handle;
+    this.idleStreak = 0;
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+      this.schedulePoll(1);
+    }
     this.sendChain = this.sendChain.then(async () => {
       if (this.closed || this.handle !== id) return;
       try {

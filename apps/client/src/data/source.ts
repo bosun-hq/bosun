@@ -16,6 +16,7 @@ import type { FileMatch, FileNode, FilePreview, FileSearchMode } from "./files";
 import type { PermissionSource } from "./permissions";
 import type { AddProjectResult, ProjectSource } from "./projects";
 import type { NativeHistoryPort } from "./native-history-consent";
+import type { UsageConsentPreference } from "./usage-consent";
 import type { ServerDiscoverySource } from "./server-discovery";
 import type { StatusSnapshot } from "./status";
 import type { ContinueMethod, ContinueResult, T3ImportReport } from "./t3";
@@ -137,6 +138,8 @@ export interface DataSource extends ServerDiscoverySource {
     allow(machine: string, project: string): Promise<void>;
   } | undefined;
   readonly chatSettings?: ChatSettingsRepository | undefined;
+  /** Test-fixture-only default usage consent when no stored preference or machine setting exists. Live sources omit this. */
+  readonly initialUsageConsent?: UsageConsentPreference | undefined;
   readonly composerDraftStorage?: ComposerDraftStorage | undefined;
   /** True when the subtask card itself may approve or decline (a source without signed approvals that
    * still applies the decision). False or absent: the decision is made from the child thread, or not at all. */
@@ -158,8 +161,8 @@ export interface DataSource extends ServerDiscoverySource {
   readonly retryMachineDiscovery?: (() => void) | undefined;
   threads(): Promise<ThreadIndexEntry[]>;
   thread(id: ThreadId): Promise<ThreadSnapshot>;
-  /** Resolves a parent timeline item to its verified child thread, when available. */
-  resolveSubtaskThread?(parentId: ThreadId, itemId: string): Promise<ThreadId | undefined>;
+  /** Resolves the verified child. Navigation can wait briefly for its authenticated header to sync. */
+  resolveSubtaskThread?(parentId: ThreadId, itemId: string, options?: { hydrate?: boolean }): Promise<ThreadId | undefined>;
   /** Read the current card and recent child activity. Re-read on parent/child timeline events. */
   subtaskActivity?(parentId: ThreadId, itemId: string): Promise<SubtaskActivity | undefined>;
   subtaskContext?(parentId: ThreadId, itemId: string): Promise<SubtaskContext | undefined>;

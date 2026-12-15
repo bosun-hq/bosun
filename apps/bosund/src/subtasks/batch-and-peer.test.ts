@@ -494,26 +494,41 @@ test("peer mailbox queues when target is busy, wakes when target is idle or wait
   expect(wrapped).toContain("Please also add pagination cursor");
 });
 
-test("observeAck(done) drains all pending undelivered peer messages in FIFO order and cross-machine peers are rejected", async () => {
+test("observeAck(done) drains all pending undelivered peer messages in FIFO order and allows active cross-machine peers while rejecting unknown targets", async () => {
   using db = new Database(":memory:");
-  const { tasks, call, childCaller, ack } = fixture(db);
+  const { tasks, call, childCaller, ack } = fixture(db, { maxActiveChildren: 10 });
+  const unknownTarget = createDevice("machine").device;
 
-  // Cross-machine peers rejected in spawn_task and spawn_tasks without creating partial tasks
+  // Cross-machine peers are allowed between active verified targets (local <-> remote and remote <-> remote)
   const localSeed = await call("spawn_task", baseSpec);
-  expect(await call("spawn_task", { ...remoteSpec, peers: [localSeed.task] })).toEqual({ error: "unsupported_target" });
-  expect(await call("spawn_tasks", {
+  const remoteWithLocalPeer = await call("spawn_task", { ...remoteSpec, peers: [localSeed.task] });
+  expect(remoteWithLocalPeer).toMatchObject({ state: "requested", peers: [localSeed.task] });
+  const crossBatch = await call("spawn_tasks", {
     tasks: [
       { ...remoteSpec, clientKey: "r1", peers: ["r2"] },
       { ...remoteSpec, clientKey: "r2", peers: ["r1"] },
     ],
-  })).toEqual({ error: "unsupported_target" });
-  expect(await call("spawn_tasks", {
+  });
+  expect(crossBatch.tasks).toHaveLength(2);
+  expect(crossBatch.tasks[0]).toMatchObject({ state: "requested", peers: [crossBatch.tasks[1].task] });
+  const mixedBatch = await call("spawn_tasks", {
     tasks: [
       { ...baseSpec, clientKey: "loc", peers: ["rem"] },
-      { ...remoteSpec, clientKey: "rem" },
+      { ...remoteSpec, clientKey: "rem", peers: ["loc"] },
     ],
-  })).toEqual({ error: "unsupported_target" });
-  expect(tasks.journal.parents()).toHaveLength(1);
+  });
+  expect(mixedBatch.tasks).toHaveLength(2);
+  expect(mixedBatch.tasks[0]).toMatchObject({ peers: [mixedBatch.tasks[1].task] });
+
+  // Unknown / unverified machine targets are still rejected atomically without partial creation
+  const beforeCount = tasks.journal.parents().length;
+  expect(await call("spawn_tasks", {
+    tasks: [
+      { ...baseSpec, clientKey: "ok", peers: ["ghost"] },
+      { ...baseSpec, target: unknownTarget, clientKey: "ghost" },
+    ],
+  })).toEqual({ error: "unknown_target" });
+  expect(tasks.journal.parents()).toHaveLength(beforeCount);
 
   // Queue 3 peer messages while target is running, then ack(done) -> ALL 3 get peer_message wake effects!
   const batch = await call("spawn_tasks", {

@@ -461,31 +461,34 @@ export type SourceApprovalNames = {
   target: (id: string) => Pick<Machine, "machineSettings" | "taskProfilePolicy"> | undefined;
 };
 
-const EXPECTATION_TEXT: Readonly<Record<TargetProfileExpectation, (machine: string) => string>> = {
-  accept: machine => `${machine} 的接单策略已允许 ${SUBTASK.name}，任务符合其他接单条件时会直接接单。`,
+const EXPECTATION_TEXT: Readonly<Record<TargetProfileExpectation, (machine: string, runtime: string, name: string) => string>> = {
+  accept: (machine, _runtime, name) => `${machine} 的接单策略已允许 ${name}，任务符合其他接单条件时会直接接单。`,
   ask: machine => `如果任务符合 ${machine} 的接单条件，它还会请那边的用户单独批准这一次。`,
   reject: machine => `${machine} 的接单策略会拒绝来自当前机器的任务，这个任务不会运行。`,
-  not_allowed: machine => `${machine} 的接单策略不接受 ${SUBTASK.runtime} 的任务，这个任务不会运行。`,
+  not_allowed: (machine, runtime) => `${machine} 的接单策略不接受 ${runtime} 的任务，这个任务不会运行。`,
   unknown: machine => `无法根据已公布的接单策略判断 ${machine} 是否还会单独请求批准。`,
 };
 
 /** Everything the source approval card says about the profile it binds. */
 export function sourceApprovalView(profile: Extract<ApprovalProfile, { state: "bound" }>, names: SourceApprovalNames): SourceApprovalView {
+  const rt = runtimeOfProfile(profile.profile) ?? SUBTASK_PROFILE_RUNTIME;
+  const runtimeLabel = rt.label;
+  const pName = rt.profile.name;
   const targets = profile.entries.map(entry => {
-    const where = `${names.machine(entry.target)} · ${SUBTASK.runtime} · ${names.project(entry.target, entry.project)}`;
-    if (!profile.batch) return `子任务将在 ${where} 上运行，使用 ${SUBTASK.name}。`;
+    const where = `${names.machine(entry.target)} · ${runtimeLabel} · ${names.project(entry.target, entry.project)}`;
+    if (!profile.batch) return `子任务将在 ${where} 上运行，使用 ${pName}。`;
     return `“${entry.title || "未命名任务"}” · ${where}${entry.covered ? "" : "（要等前置任务完成，派发时会另外请你批准）"}`;
   });
   const machines = [...new Set(profile.entries.map(entry => entry.target))];
   const first = machines[0];
   return {
-    title: `派发 ${SUBTASK.runtime} 子任务 · 执行配置需你批准`,
-    targets: profile.batch ? [`这批任务中有 ${profile.entries.length} 个使用 ${SUBTASK.name}：`, ...targets] : targets,
-    statement: dshStatement(first === undefined ? "目标机器" : names.machine(first)),
+    title: `派发 ${runtimeLabel} 子任务 · 执行配置需你批准`,
+    targets: profile.batch ? [`这批任务中有 ${profile.entries.length} 个使用 ${pName}：`, ...targets] : targets,
+    statement: profileStatement(profile.profile, first === undefined ? "目标机器" : names.machine(first)),
     once: profile.batch
       ? "这次批准只对上面这些现在就派发的任务有效。每次派发、每次重试都需要重新批准，不能记住。"
       : "这次批准只对这一次派发有效。每次派发、每次重试都需要重新批准，不能记住。",
-    expectations: machines.map(machine => EXPECTATION_TEXT[targetProfileExpectation(names.target(machine), names.source, profile.profile)](names.machine(machine))),
+    expectations: machines.map(machine => EXPECTATION_TEXT[targetProfileExpectation(names.target(machine), names.source, profile.profile)](names.machine(machine), runtimeLabel, pName)),
     approve: "批准这一次",
     decline: "拒绝",
   };
@@ -503,10 +506,11 @@ export type IncomingProfileView = { title: string; statement: string[]; footer: 
 
 /** The incoming card of a request that names a profile: who asks, the statement for this machine, and that it is once only. */
 export function incomingProfileView(input: { source: string; target: string; profile: ProfileId }): IncomingProfileView {
+  const name = profileName(input.profile) ?? "执行配置";
   return {
-    title: `${input.source} 请求在 ${input.target} 上用 ${profileName(input.profile) ?? "执行配置"}运行任务`,
-    statement: dshStatement(input.target),
-    footer: `这次决定只对这一次尝试有效，不能记住。如需以后自动接受，请在 设置 → 机器 → 接单权限 中允许 ${SUBTASK.name}。`,
+    title: `${input.source} 请求在 ${input.target} 上用 ${name}运行任务`,
+    statement: profileStatement(input.profile, input.target),
+    footer: `这次决定只对这一次尝试有效，不能记住。如需以后自动接受，请在 设置 → 机器 → 接单权限 中允许 ${name}。`,
     accept: "仅允许这一次",
     decline: "拒绝",
   };

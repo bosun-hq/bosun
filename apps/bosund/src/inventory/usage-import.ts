@@ -2,7 +2,7 @@ import type { ScanStats, UsageSources } from "./usage-store.ts";
 import type { LocalUsageHistory } from "./usage-summary.ts";
 
 const roots = {
-  claude: "claudeProjects", codex: "codexSessions", agy: "agyConversations", grok: "grokSessions", opencode: "opencodeDb",
+  claude: "claudeProjects", codex: "codexSessions",
 } as const;
 
 export const supportsUsageImport = (id: string) => Object.hasOwn(roots, id);

@@ -167,7 +167,7 @@ test("a tool call is a row with its name and two short arguments, never raw JSON
 
 test("notice, error and compaction records are status lines", () => {
   expect(timelineItem(body("itm_n1", "notice", { level: "info", code: "server_restarted", text: "bosund restarted; the run was cancelled." })))
-    .toEqual({ kind: "notice", id: "itm_n1", tone: "neutral", icon: "stop", title: "守护进程已重启", body: "进行中的运行已停止。" });
+    .toEqual({ kind: "notice", id: "itm_n1", run: "run_1", tone: "neutral", icon: "stop", title: "守护进程已重启", body: "进行中的运行已停止。" });
   expect(timelineItem(body("itm_n2", "notice", { level: "warn", code: "something_new", text: "Heads up" })))
     .toMatchObject({ tone: "warning", icon: "alert", title: "Heads up", body: "" });
   // The limit rows (§5.7) say a usage limit; the notice and an error of that class would repeat them.
@@ -175,6 +175,9 @@ test("notice, error and compaction records are status lines", () => {
   expect(timelineItem(withStatus("itm_e1", "error", "failed", { class: "usage_limit", message: "limit", retryable: true }))).toBeUndefined();
   expect(timelineItem(withStatus("itm_e2", "error", "failed", { class: "transport_error", message: "codex app-server exited", retryable: true })))
     .toEqual({ kind: "notice", id: "itm_e2", tone: "danger", icon: "alert", title: "与运行时的连接中断", body: "codex app-server exited" });
+  const message = "无法启动运行时，请检查工作目录和运行时安装状态后重试。";
+  expect(timelineItem(withStatus("itm_start", "error", "completed", { class: "runtime_unavailable", message, retryable: true })))
+    .toEqual({ kind: "notice", id: "itm_start", tone: "danger", icon: "alert", title: "运行时不可用", body: message });
   expect(timelineItem(body("itm_k1", "compaction", { beforeTokens: 182000, afterTokens: 24000 })))
     .toMatchObject({ kind: "notice", title: "上下文已压缩", body: "上下文从约 182,000 个 token 压缩到 24,000，原始记录仍可查看。" });
   expect(timelineItem(body("itm_k2", "compaction", {}))).toMatchObject({ title: "上下文已压缩", body: "原始记录仍可查看。" });

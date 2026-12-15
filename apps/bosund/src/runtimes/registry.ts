@@ -156,9 +156,14 @@ export interface RuntimeDescriptor {
 /** The id of every runtime this daemon knows; `descriptors()` holds exactly one descriptor for each. */
 export type RuntimeId = "claude" | "codex" | "dsh" | "agy" | "cursor" | "opencode" | "grok" | "kiro" | "pi" | "muse" | "fx";
 
+/** V1 active runtimes: Claude Code, Codex, and Antigravity. Other runtimes are hidden from discovery and UI in V1. */
+export const ACTIVE_RUNTIME_IDS: readonly RuntimeId[] = ["claude", "codex", "agy"] as const;
+const ACTIVE_RUNTIME_SET: ReadonlySet<unknown> = new Set(ACTIVE_RUNTIME_IDS);
+
 type Descriptors = readonly RuntimeDescriptor[];
 
 let known: Descriptors | undefined;
+let active: Descriptors | undefined;
 
 /**
  * Every runtime this daemon knows, in discovery order. The list is built on first use: the per-runtime modules import
@@ -166,6 +171,15 @@ let known: Descriptors | undefined;
  */
 export function descriptors(): Descriptors {
   return known ??= [CLAUDE, CODEX, DSH, AGY, CURSOR, OPENCODE, GROK, KIRO, PI, MUSE, FX];
+}
+
+/** The V1 active runtimes probed and advertised by default (Claude Code, Codex, Antigravity). */
+export function activeDescriptors(): Descriptors {
+  return active ??= [CLAUDE, CODEX, AGY];
+}
+
+export function isActiveRuntime(id: unknown): id is RuntimeId {
+  return ACTIVE_RUNTIME_SET.has(id);
 }
 
 /** The descriptor of `id`, or undefined for a runtime this daemon does not know. */

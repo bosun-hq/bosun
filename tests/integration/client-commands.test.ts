@@ -35,7 +35,7 @@ function record(item: string, kind: RecordBody["kind"], data: RecordBody["data"]
 }
 
 function fixture(beforeRecord?: (thread: string, item: string) => Promise<void>, threadLive?: (thread: string) => boolean, clientTaskSend = true,
-  directory?: MachineDirectory) {
+  directory?: MachineDirectory, waitForChildHeader?: (thread: string, writer: string) => Promise<RecordBody | undefined>) {
   const list = DeviceList.verify(fixtureEntries().entries.slice(0, ACTIVE), { account: account.account });
   const identity: CommandIdentity = {
     account: account.account,
@@ -54,6 +54,7 @@ function fixture(beforeRecord?: (thread: string, item: string) => Promise<void>,
   };
   const sent: CommandEnvelope[] = [];
   const records = new Map<string, RecordBody>();
+  const versions = new Map<string, { sourceEpoch: number; sourceSeq: number }>();
   const readRefs: string[] = [];
   const subscribers = new Set<(event: DataEvent) => void>();
   const put = (body: RecordBody, thread = THREAD) => {
@@ -118,12 +119,14 @@ function fixture(beforeRecord?: (thread: string, item: string) => Promise<void>,
       return records.get(`${thread}/${item}`);
     },
     ...(threadLive && { threadLive }),
+    ...(waitForChildHeader && { waitForChildHeader }),
     committedRecord: (thread, item) => records.get(`${thread}/${item}`),
     initialMessage: async (thread) => records.get(`${thread}/itm_initial`),
     activeRun: async () => RUN,
     timelineVersion: async (thread, item) => {
       const record = records.get(`${thread}/${item}`);
-      return record && { record, machine: mini.device, epoch: 0, sourceEpoch: 0, sourceSeq: 2 };
+      return record && { record, machine: mini.device, epoch: 0, sourceEpoch: 0, sourceSeq: 2,
+        ...versions.get(`${thread}/${item}`) };
     },
     waitForReference: async (thread, ref) => {
       const record = records.get(`${thread}/${ref}`);
@@ -169,7 +172,7 @@ function fixture(beforeRecord?: (thread: string, item: string) => Promise<void>,
 
   const take = () => next(read++);
   const drop = (thread: string, item: string) => records.delete(`${thread}/${item}`);
-  return { client, source, list, put, drop, readRefs, sent, identity, connection, result, next, take, completes };
+  return { client, source, list, put, drop, readRefs, sent, identity, connection, result, next, take, completes, versions };
 }
 
 test("a native answer is checkpointed before publish and replays the original request after restart", async () => {
@@ -831,6 +834,76 @@ describe("signed client commands", () => {
     expect(body).toEqual({ op: "approve", thread: CHILD, request: "apr_1", bind: BIND, decision, scope: "once" });
   });
 
+  test("a legacy daemon Bosun approval cannot sign after its exact parent run ended", async () => {
+    const f = fixture();
+    const approval = record("itm_legacy_delegate", "approval_request", {
+      type: "tool", tool: "spawn_task", native: null, request: "apr_delegate", bind: BIND,
+      scope: ["once"], choices: ["approve_once", "decline"],
+      action: { server: "bosun", name: "spawn_task", input: { text: "Read fixture" } },
+    });
+    const parent = record(RUN, "run", {}, "completed");
+    f.put(approval);
+    f.put(parent);
+    f.versions.set(`${THREAD}/${RUN}`, { sourceEpoch: 1, sourceSeq: 8 });
+    const current = await f.completes(f.source.approve(THREAD, approval.item, "approve_once"));
+    expect(current.body).toMatchObject({ op: "approve", request: "apr_delegate", decision: "approve_once" });
+
+    f.versions.set(`${THREAD}/${RUN}`, { sourceEpoch: 0, sourceSeq: 8 });
+    await expect(f.source.approve(THREAD, approval.item, "approve_once")).rejects.toMatchObject({ code: "expired" });
+    expect(f.sent).toHaveLength(1);
+  });
+
+  test("native browser consent refuses unsupported feedback without settling the approval", async () => {
+    const f = fixture();
+    const approval = record("itm_native_browser", "approval_request", {
+      type: "tool", actionKind: "mcp", tool: "mcp:chrome-devtools.new_page", request: "apr_browser", bind: BIND,
+      scope: ["once"], choices: ["approve_once", "decline"],
+      action: { server: "chrome-devtools", name: "new_page", input: { url: "https://example.test/" }, inputDigest: "A".repeat(43) },
+    });
+    f.put(approval);
+    await expect(f.source.approve(THREAD, approval.item, "decline", { feedback: "Please stop here" }))
+      .rejects.toMatchObject({ code: "feedback_unsupported" });
+    expect(f.sent).toHaveLength(0);
+    const declined = await f.completes(f.source.approve(THREAD, approval.item, "decline"));
+    expect(declined.body).toEqual({
+      op: "approve", thread: THREAD, request: "apr_browser", bind: BIND, decision: "decline", scope: "once",
+    });
+  });
+
+  test.each(["command", "tool"] as const)("native Codex %s signs explicit next-turn decline feedback", async type => {
+    const f = fixture();
+    const native = { provider: "codex", thread: "native_thread", item: "native_item" };
+    const data = {
+      type, request: "apr_native_feedback", bind: BIND,
+      tool: type === "tool" ? "mcp:chrome-devtools.new_page" : "Bash",
+      scope: ["once"], choices: ["approve_once", "decline"],
+      action: type === "tool" ? {
+        server: "chrome-devtools", name: "new_page", inputDigest: "A".repeat(43),
+        input: { url: "https://example.test/" }, declineFeedback: "next_turn",
+      } : { command: { shell: "echo fixture" }, declineFeedback: "next_turn" },
+    };
+    const approval = { ...record("itm_native_feedback", "approval_request", data), native };
+    f.put(approval);
+    expect(timelineItem(approval)).toMatchObject({ declineFeedbackAsMessage: true });
+    const feedback = "先检查测试结果";
+    await expect(f.source.approve(THREAD, approval.item, "approve_once", { feedback }))
+      .rejects.toMatchObject({ code: "feedback_unsupported" });
+    await expect(f.source.approve(THREAD, approval.item, "decline", { feedback: "大".repeat(1366) }))
+      .rejects.toMatchObject({ code: "invalid" });
+    expect(f.sent).toHaveLength(0);
+    const signed = await f.completes(f.source.approve(THREAD, approval.item, "decline", { feedback }));
+    expect(signed.body).toEqual({
+      op: "approve", thread: THREAD, request: "apr_native_feedback", bind: BIND,
+      scope: "once", decision: "decline", feedback,
+    });
+    expect(JSON.stringify(signed.envelope)).not.toContain(feedback);
+
+    const settled = { ...approval, status: "declined" as const, data: { ...data,
+      resolution: { decision: "decline", feedback, feedbackDelivery: "queued" } } };
+    expect(timelineItem(settled)).toMatchObject({ state: "declined", feedback });
+    expect(timelineItem({ ...settled, native: {} })).not.toHaveProperty("feedback");
+  });
+
   test("managed MCP translates approval scopes and signs decline feedback", async () => {
     const f = fixture();
     const data = {
@@ -1139,6 +1212,35 @@ describe("signed client commands", () => {
     expect(f.sent).toHaveLength(0);
   });
 
+  test("opening a completed child waits for its authenticated header while ordinary reads stay cold", async () => {
+    const checks: [string, string][] = [];
+    const f = fixture(undefined, undefined, true, undefined, async (thread, writer) => {
+      checks.push([thread, writer]);
+      return record("itm_thread", "thread", { parent: CHILD_PARENT }, "completed");
+    });
+    f.put(record("itm_task", "task", { ...TASK_DATA, state: "done" }, "completed"));
+    expect(await f.source.resolveSubtaskThread!(THREAD, "itm_task")).toBeUndefined();
+    expect(checks).toEqual([]);
+    expect(await f.source.resolveSubtaskThread!(THREAD, "itm_task", { hydrate: true })).toBe(CHILD);
+    expect(checks).toEqual([[CHILD, vm.device]]);
+    expect(f.sent).toHaveLength(0);
+  });
+
+  test("a retry during child history sync cannot open the old attempt", async () => {
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    let ready!: (body: RecordBody) => void;
+    const header = new Promise<RecordBody>(resolve => { ready = resolve; });
+    const f = fixture(undefined, undefined, true, undefined, () => { started(); return header; });
+    f.put(record("itm_task", "task", { ...TASK_DATA, state: "done" }, "completed"));
+    const opening = f.source.resolveSubtaskThread!(THREAD, "itm_task", { hydrate: true });
+    await pending;
+    f.put(record("itm_task", "task", { ...TASK_DATA, attempt: "tsk_1.a3", childThread: "thr_new", state: "running" }));
+    ready(record("itm_thread", "thread", { parent: CHILD_PARENT }, "completed"));
+    expect(await opening).toBeUndefined();
+    expect(f.sent).toHaveLength(0);
+  });
+
   test("opens an older signed child without an attempt on either side and still requires an attempt to reply", async () => {
     const f = fixture();
     const { attempt: _attempt, ...oldTask } = TASK_DATA;
@@ -1316,6 +1418,44 @@ describe("signed client commands", () => {
     f.identity.openCommand = open;
     expect(await f.client.receiveResult(raw)).toBe("handled");
     await expect(pending).rejects.toMatchObject({ code: "internal_error" });
+  });
+
+  test("cold device-list sync longer than the short write window signs and submits exactly once", async () => {
+    const f = fixture();
+    const sign = f.identity.signCommand;
+    const ids: string[] = [];
+    f.identity.signCommand = (to, id, body) => {
+      ids.push(id);
+      if (ids.length <= 6) throw new ProtocolError("list_behind", "startup");
+      return sign(to, id, body);
+    };
+    const submitted: string[] = [];
+    f.connection.send = command => {
+      submitted.push(command.id);
+      void f.client.receiveResult(f.result(command));
+      return true;
+    };
+    await f.source.sendMessage(THREAD, "Cold launch");
+    expect(ids).toHaveLength(7);
+    expect([...new Set(ids)]).toEqual(submitted);
+    expect(submitted).toHaveLength(1);
+  });
+
+  test("a closed session or a device fork during cold sync never sends", async () => {
+    for (const code of ["closed", "fork"] as const) {
+      const f = fixture();
+      let attempts = 0;
+      f.identity.signCommand = () => {
+        if (++attempts === 1) {
+          if (code === "closed") f.client.close();
+          throw new ProtocolError("list_behind", "startup");
+        }
+        throw new ProtocolError("fork", "conflicting checkpoint");
+      };
+      await expect(f.source.sendMessage(THREAD, "Never submit")).rejects.toMatchObject({ code });
+      expect(attempts).toBe(code === "closed" ? 1 : 2);
+      expect(f.sent).toHaveLength(0);
+    }
   });
 
   test("a result can arrive before a relay acknowledgement", async () => {

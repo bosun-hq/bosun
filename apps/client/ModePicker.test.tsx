@@ -66,29 +66,27 @@ test("on an idle thread the change goes out at once and shows the effective mode
   expect(sent(app, "auto_edit")).toBe(true);
 });
 
-test("during a run a change waits as pending and goes out when the thread is idle", async () => {
+test("during a Codex run a change goes out immediately instead of waiting for end of turn", async () => {
   const app = await start();
   await app.press("id:run");
   await app.press("id:mode");
   await app.press("id:mode-option:auto_edit");
-  await app.waitFor("id:mode >> text:待切换 自动编辑");
-  expect(sent(app, "")).toBe(true);
-  await app.press("id:mode");
-  await app.waitFor("id:mode-waiting");
-  expect(app.shows("text:将在本轮结束后切换")).toBe(true);
-  await app.keyboard.press("escape");
   await app.waitFor("id:mode >> text:自动编辑");
   expect(pill(app, "待切换 自动编辑")).toBe(false);
   expect(sent(app, "auto_edit")).toBe(true);
 });
 
-test("a busy answer keeps the change pending and retries at the next idle moment", async () => {
+test("a busy answer keeps the change pending with a waiting notice and retries at the next idle moment", async () => {
   const app = await start();
   await app.press("id:busy");
   await app.press("id:mode");
   await app.press("id:mode-option:auto_edit");
   await app.waitFor("text:sent:auto_edit");
   expect(pill(app, "待切换 自动编辑")).toBe(true);
+  await app.press("id:mode");
+  await app.waitFor("id:mode-waiting");
+  expect(app.shows("text:将在本轮结束后切换")).toBe(true);
+  await app.keyboard.press("escape");
   await app.press("id:not-busy");
   await app.press("id:run");
   await app.waitFor("text:sent:auto_edit,auto_edit");

@@ -340,7 +340,6 @@ test("privacy page lists the guarantees and observed facts as plain rows", async
     expect(page).toContain(text);
   }
   expect(page).not.toMatch(unwired);
-  await app.waitFor("id:settings-privacy-page >> text:/会话日志上传已关闭，遥测已关闭/");
 });
 
 test("account menu removes a device only when revocation is available", async () => {

@@ -62,7 +62,11 @@ export interface CodexOptions extends AdapterConfig {
   /** Transport fixture override. */
   argv?: readonly string[];
   readQuota?: (server: Pick<import("./rpc.ts").AppServer, "request">) => Promise<CodexAccountResponse>;
+  /** Release an idle app-server session after this long without turns. Defaults to 5 min. */
+  idleReleaseMs?: number;
 }
+
+export const CODEX_IDLE_RELEASE_MS = 5 * 60_000;
 
 const unsupportedRules: Failure = {
   class: "permission_error", retryable: false, message: "This Codex runtime cannot enforce Bosun approval rules.",
@@ -203,6 +207,7 @@ class CodexAdapter implements RuntimeAdapter {
   readonly steerSemantics = "same_turn" as const;
   readonly batchInput = true;
   readonly runtimeGen: string;
+  readonly idleReleaseMs: number;
   private readonly now: () => number;
   private readonly newId: (prefix: string) => string;
   private server!: SharedCodexServer;
@@ -270,6 +275,7 @@ class CodexAdapter implements RuntimeAdapter {
 
   private constructor(private readonly options: CodexOptions, resume: boolean) {
     this.runtimeGen = options.runtimeGen;
+    this.idleReleaseMs = options.idleReleaseMs ?? CODEX_IDLE_RELEASE_MS;
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? defaultNewId;
     this.totalUsage = resume ? undefined : zeroUsage;

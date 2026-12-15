@@ -126,6 +126,7 @@ function parseFcmRegistration(message: Record<string, unknown>): Replacement | n
 export class RelayPush {
   readonly ready: Promise<void>;
   private readonly activities = new Map<string, Activity>();
+  private readonly activitiesByAccount = new Map<string, Set<string>>();
   private readonly activityInFlight = new Set<string>();
   private readonly wakes = new Map<string, Set<Wake>>();
   private readonly budgets = new Map<string, { start: number; count: number }>();
@@ -270,8 +271,29 @@ export class RelayPush {
     return reachable;
   }
 
+  private setActivity(id: string, activity: Activity) {
+    this.activities.set(id, activity);
+    let ids = this.activitiesByAccount.get(activity.account);
+    if (!ids) {
+      ids = new Set();
+      this.activitiesByAccount.set(activity.account, ids);
+    }
+    ids.add(id);
+  }
+
+  private deleteActivity(id: string) {
+    const existing = this.activities.get(id);
+    if (!existing) return;
+    this.activities.delete(id);
+    const ids = this.activitiesByAccount.get(existing.account);
+    if (ids) {
+      ids.delete(id);
+      if (!ids.size) this.activitiesByAccount.delete(existing.account);
+    }
+  }
+
   async revoke(account: string, device: string): Promise<void> {
-    this.activities.delete(`${account}/${device}`);
+    this.deleteActivity(`${account}/${device}`);
     this.dropWakes(account, wake => wake.writer === device || wake.recipient === device);
     const previous = await this.registration(account, device);
     if (previous) await this.clearRevoked(account, device, previous);
@@ -302,7 +324,7 @@ export class RelayPush {
     const activity = this.activities.get(id);
     if (!activity) return;
     if (!state.activity) {
-      this.activities.delete(id);
+      this.deleteActivity(id);
       return;
     }
     if (previous.activity?.key !== state.activity.key || previous.provider !== state.provider) {
@@ -444,13 +466,13 @@ export class RelayPush {
     if ((current && at <= current.at) || (!current && activity.rows.size >= MAX_ROWS)) return;
     activity.rotating.delete(device);
     activity.rows.set(device, { writer: device, active, alert, at, sealed });
-    this.activities.set(id, activity);
+    this.setActivity(id, activity);
     this.deliverActivity(activity, state, list);
     return;
   }
 
   accounts(): string[] {
-    return [...new Set([...this.wakes.keys(), ...[...this.activities.values()].map(activity => activity.account)])];
+    return [...new Set([...this.wakes.keys(), ...this.activitiesByAccount.keys()])];
   }
 
   async sweep({ enabled, list }: AccountState): Promise<void> {
@@ -461,14 +483,16 @@ export class RelayPush {
     for (const wake of this.wakes.get(account) ?? []) {
       this.deliverWake(account, wake, list, registered?.get(wake.recipient));
     }
-    for (const [id, activity] of this.activities) if (activity.account === account) {
+    for (const id of [...(this.activitiesByAccount.get(account) ?? [])]) {
+      const activity = this.activities.get(id);
+      if (!activity) continue;
       const state = registered?.get(activity.device);
       if (!state?.activity || !verifyActivityKey(list, activity.device, state.activity, now)) {
-        this.activities.delete(id);
+        this.deleteActivity(id);
         continue;
       }
       this.deliverActivity(activity, state, list);
-      if (!activity.rows.size && !activity.rotating.size && !state.update && !this.activityInFlight.has(id)) this.activities.delete(id);
+      if (!activity.rows.size && !activity.rotating.size && !state.update && !this.activityInFlight.has(id)) this.deleteActivity(id);
     }
   }
 

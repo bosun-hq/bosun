@@ -291,6 +291,22 @@ export class DeviceList {
     if (!isAccountId(account)) throw new ProtocolError("invalid", "not an account id");
   }
 
+  /** Structural clone of a verified list without re-verifying historical signatures from genesis. */
+  clone(): DeviceList {
+    const copy = new DeviceList(this.account);
+    for (let i = 0; i < this.entryList.length; i++) copy.entryList.push(this.entryList[i]!);
+    for (let i = 0; i < this.hashes.length; i++) copy.hashes.push(this.hashes[i]!);
+    for (const [id, info] of this.devices) copy.devices.set(id, { ...info });
+    for (const [k, v] of this.accountKeyCommits) copy.accountKeyCommits.set(k, v);
+    if (this.latestAccountKey) copy.latestAccountKey = { ...this.latestAccountKey };
+    if (this.accountKeyActivation) copy.accountKeyActivation = { ...this.accountKeyActivation };
+    copy.lastRevokeSeq = this.lastRevokeSeq;
+    for (const [dev, map] of this.cutoffs) copy.cutoffs.set(dev, new Map(map));
+    for (let i = 0; i < this.recoveryKeys.length; i++) copy.recoveryKeys.push(this.recoveryKeys[i]!);
+    copy.forkedBy = this.forkedBy ? { ...this.forkedBy } : null;
+    return copy;
+  }
+
   /**
    * Verifies a complete list from genesis. With `trusted` (the head this device verified before, or the inviter's
    * checkpoint from pairing), a list that is shorter (`rollback`) or that does not contain that exact entry (`fork`)

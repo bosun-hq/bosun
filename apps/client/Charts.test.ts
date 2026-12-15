@@ -164,6 +164,11 @@ test("table cells: inline Markdown is read like GitHub does, and code is verbati
   expect(inlineText(parseInline("`open_code…"))).toBe("`open_code…");
   // Links show their label (code and emphasis inside it still style), images their alt text, <br> a space.
   expect(kinds("[`a_b` **c**](http://x) ![alt](http://i) x<br>y")).toEqual([["a_b", "code"], [" "], ["c", "strong"], [" alt x y"]]);
+  // Links carry their href on each span (including balanced parentheses), while images stay inert.
+  expect(parseInline("[FA-1030](https://linear.app/team/issue/FA-1030_(1)) ![img](https://example.com/a.png)")).toEqual([
+    { text: "FA-1030", link: "https://linear.app/team/issue/FA-1030_(1)" },
+    { text: " img" },
+  ]);
   // An escaped pipe is a pipe, also inside code.
   expect(parseMarkdownTable("| a | b |\n|---|---|\n| `x\\|y` | p \\| q |")!.rows[0]).toEqual(["x|y", "p | q"]);
 });

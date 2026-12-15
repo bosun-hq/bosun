@@ -162,3 +162,41 @@ jobs:
             cargo check --locked --workspace --target "$target"
             cargo check --manifest-path live-activity/Cargo.toml --target "$target"
           done
+  bosund-rust:
+    # Drafts skip CI until marked ready.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null; then
+            rustup toolchain install 1.100.0 --profile minimal
+          else
+            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
+            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
+              --output "$rustup_dir/rustup-init.sh"
+            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+            rm -rf -- "$rustup_dir"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      - name: Test native Rust bosund
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --locked --manifest-path crates/bosund/Cargo.toml
+      - name: Build and smoke-check release bosund
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path crates/bosund/Cargo.toml --bin bosund
+          expected_version=$(python3 -c 'import json; print(json.load(open("apps/bosund/package.json"))["version"])')
+          actual_version=$(crates/bosund/target/release/bosund version)
+          echo "bosund version: $actual_version"
+          test "$actual_version" = "bosun $expected_version"
+          crates/bosund/target/release/bosund __check-event-loop-watchdog

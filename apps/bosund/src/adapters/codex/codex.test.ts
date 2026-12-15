@@ -12,7 +12,7 @@ import { serveTaskMcp } from "../../subtasks/mcp.ts";
 import type { ChildObservation } from "../../run-progress.ts";
 import type { AdapterSink, DeltaFrame, QuotaSnapshot, RuntimeAdapter, StartRunInput, UserInput } from "../types.ts";
 import { ChildTranscript } from "./child-transcript.ts";
-import { openCodexAdapter } from "./index.ts";
+import { CODEX_IDLE_RELEASE_MS, openCodexAdapter } from "./index.ts";
 import { codexLaunch, createCodexBunPath, findInstalledBun } from "./launch.ts";
 import { digest } from "./records.ts";
 
@@ -1607,5 +1607,32 @@ test.each([
     expect(new Set(h.records.filter(record => record.kind === "user_message").map(record => record.item)).size).toBe(delivery === "accepted" ? 1 : 0);
   } finally {
     await adapter.close();
+  }
+});
+
+test("exposes 5-min default idleReleaseMs (configurable) and resumes cleanly after idle close", async () => {
+  expect(CODEX_IDLE_RELEASE_MS).toBe(5 * 60_000);
+  const h = harness("writer-close-first");
+  const first = await openCodexAdapter(h);
+  try {
+    expect(first.idleReleaseMs).toBe(5 * 60_000);
+    const nativeId = first.nativeThreadId;
+    expect(nativeId).toBeTruthy();
+    expect((await (await start(first, message("idle-1", "first"))).done).status).toBe("completed");
+    await first.close();
+    expect(first.isClosed).toBe(true);
+
+    const resumed = await openCodexAdapter({
+      ...harness("resume"), resume: nativeId!, runtimeGen: "generation-resumed", idleReleaseMs: 1_500,
+    });
+    try {
+      expect(resumed.idleReleaseMs).toBe(1_500);
+      expect(resumed.nativeThreadId).toBe(nativeId);
+      expect((await (await start(resumed, message("idle-2", "second"))).done).status).toBe("completed");
+    } finally {
+      await resumed.close();
+    }
+  } finally {
+    await first.close();
   }
 });

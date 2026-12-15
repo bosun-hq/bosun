@@ -4,10 +4,10 @@ import { classifyReadAttachmentError } from "../data/attachment-storage";
 import { matchesTimelineItem } from "../data/limits";
 import { messageTimeParts } from "../data/reset-time";
 import { withoutCodeSuffix } from "../data/runtime-registry";
-import { cleanup, Clipboard, computed, type JSX, signal, Text, token, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, type JSX, signal, Text, token, untracked, View } from "nsh";
 import type { MenuItem } from "nsh/desktop";
 import type { Store } from "../store";
-import { opens, thoughtPartsRow } from "../data/thought-row";
+import { lastThoughtId, liveThoughtPreview, opens, thoughtDuration, thoughtPartsRow } from "../data/thought-row";
 import type { AssistantItem, Attachment, BriefItem, ThoughtPart, TimelineItem, UserItem, WorkLogItem } from "../data/types";
 import { type BlockContext, REPLY_EXTENSIONS, renderReplyBlock } from "./charts/ChartBlock";
 import { fenceTables, openFence } from "./charts/markdown";
@@ -22,7 +22,7 @@ import { QuestionCard } from "./cards/QuestionCard";
 import { SecretCard } from "./cards/SecretCard";
 import { GeneratedImage } from "./cards/GeneratedImage";
 import { ToolCalls } from "./cards/ToolCalls";
-import { disclosure, DisclosureArrow, stepArrivals } from "./cards/CardMotion";
+import { disclosure, DisclosureArrow, stepArrivals, ThinkingDot } from "./cards/CardMotion";
 import { ToolRun } from "./cards/ToolRun";
 import { Glyph } from "./glyphs";
 import { Button, Chip, Icon, ink } from "./kit";
@@ -434,12 +434,53 @@ function mobileSelectionMenuFor(
   return items.length ? items : undefined;
 }
 
+function desktopSelectionMenuFor(
+  getItem: () => UserItem | AssistantItem,
+  store: Store,
+  streaming: boolean,
+): MenuItem[] | undefined {
+  const item = getItem();
+  const items: MenuItem[] = [];
+  const selected = store.messageSelection();
+  if (!streaming && selected?.itemId === item.id && selected.text.trim().length > 0 && store.canQuoteMessage(item.id)) {
+    items.push({ label: "引用选中文字", onSelect: () => { void store.quoteMessage(item.id); } });
+  }
+  if (item.md.length > 0) {
+    items.push({ label: "复制整条消息", onSelect: () => { const cur = getItem(); copyMessageMarkdown(cur.id, cur.md); } });
+  }
+  if (!streaming) {
+    if (!store.readOnly() && item.md.trim().length > 0 && !(item.kind === "user" && item.failed)) {
+      items.push({ label: "引用到输入框", onSelect: () => { store.quoteMessageItem(getItem()); } });
+    }
+    if (item.kind === "user" && item.failed && store.canRetryMessage(item.id)) {
+      items.push({ label: "重试", onSelect: () => { void store.retryFailedMessage(getItem().id); } });
+    }
+    const kind = store.forkKind(item.id);
+    if (kind) items.push({ label: FORK_COPY.fork, onSelect: () => { void store.openFork(getItem().id, false); } });
+    if (kind === "message") items.push({ label: FORK_COPY.restart, onSelect: () => { void store.openFork(getItem().id, true); } });
+  }
+  return items.length ? items : undefined;
+}
+
+function desktopLinkExtraFor(getItem: () => UserItem | AssistantItem, store: Store, streaming: boolean): MenuItem[] {
+  const item = getItem();
+  const extra: MenuItem[] = [];
+  if (item.md.length > 0) {
+    extra.push({ label: "复制整条消息", onSelect: () => { const cur = getItem(); copyMessageMarkdown(cur.id, cur.md); } });
+  }
+  if (!streaming && !store.readOnly() && item.md.trim().length > 0 && !(item.kind === "user" && item.failed)) {
+    extra.push({ label: "引用到输入框", onSelect: () => { store.quoteMessageItem(getItem()); } });
+  }
+  return extra;
+}
+
 function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; rowHovered?: () => boolean; onMessageMenu?: (item: UserItem | AssistantItem) => void }) {
   const hovered = signal<string | null>(null);
   const sending = () => props.item().deliveryStatus === "sending";
   const sendPhase = createLoadPhase(sending, () => props.item().id);
   const displayMeta = () => {
-    if (!sending() || sendPhase() !== "slow") return props.item().meta;
+    const meta = props.item().meta || undefined;
+    if (!sending() || sendPhase() !== "slow") return meta;
     return props.store.preparingWorktree() ? "正在准备新工作树，完成后自动发送…" : "正在等待机器确认发送…";
   };
   const menuSig = computed(() =>
@@ -447,7 +488,11 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
   );
   const canMenu = () => menuSig().length > 0;
   const a11yActions = computed(() => mobileAccessibilityActionsFor(menuSig()));
-  const selectionMenu = computed(() => mobileSelectionMenuFor(menuSig(), props.item, props.store, props.onMessageMenu));
+  const selectionMenu = computed(() =>
+    props.phone
+      ? mobileSelectionMenuFor(menuSig(), props.item, props.store, props.onMessageMenu)
+      : desktopSelectionMenuFor(props.item, props.store, sending()),
+  );
   const openMenuIfIdle = () => {
     // Keep active text selection handles undisturbed; iOS's native edit menu exposes message actions via `selectionMenu`.
     if (props.store.messageSelection()?.itemId === props.item().id) return;
@@ -496,9 +541,9 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
         <If when={props.item().md}>
           <View
             testID={`msg-bubble:${props.item().id}`}
-            selectable={!!props.phone}
+            selectable
             selectionMenu={selectionMenu()}
-            onSelectionChange={props.phone ? ({ text }) => props.store.selectMessageText(props.item().id, text) : undefined}
+            onSelectionChange={({ text }) => props.store.selectMessageText(props.item().id, text)}
             class="border px-3.5 py-2.5"
             classList={{
               "border-hairline bg-fill-weak": sending(),
@@ -512,10 +557,10 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
               scope={props.item().id}
               markdown={props.item().md}
               selectable
-              onSelectionChange={!props.phone ? ({ text }) => props.store.selectMessageText(props.item().id, text) : undefined}
               classes={props.phone ? phoneBubbleMarkdown : bubbleMarkdown}
               renderCodeBlock={PlainCodeBlock}
               onLinkPress={(event) => openMessageLink(props.store, event.url)}
+              linkMenuExtra={!props.phone ? () => desktopLinkExtraFor(props.item, props.store, sending()) : undefined}
             />
           </View>
         </If>
@@ -562,7 +607,7 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
           <If when={!props.item().failed && displayMeta()}>
             {(meta) => <Text class="text-right text-xs text-description">{meta()}</Text>}
           </If>
-          <If when={!props.item().failed && !props.item().meta ? time() : null}>
+          <If when={!props.item().failed && !displayMeta() ? time() : null}>
             {(t) => <Text testID={`msg-time:${props.item().id}`} class="text-right text-xs tabular-nums text-description">{t().compact}</Text>}
           </If>
         </If>
@@ -571,14 +616,40 @@ function UserRow(props: { item: () => UserItem; store: Store; phone?: boolean; r
   );
 }
 
-/** The quiet "thinking" line: a pulsing dot and one word (motion.md: a background state; the pulse
+/** Live elapsed duration text ("1 秒", "3 分 35 秒") while `active()` is true; empty under 1s so short flashes stay quiet.
+ * Uses `originMs()` when available so long thinking timers survive virtualized list recycles. */
+function useLiveElapsed(active: () => boolean, originMs?: () => number | undefined) {
+  const localStart = signal<number | null>(null);
+  const now = signal(Date.now());
+  effect(() => {
+    if (!active()) {
+      localStart.set(null);
+      return;
+    }
+    const start = originMs?.() ?? untracked(localStart) ?? Date.now();
+    localStart.set(start);
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  return () => {
+    const start = originMs?.() ?? localStart();
+    if (start === null) return "";
+    const elapsed = now() - start;
+    return elapsed >= 1000 ? thoughtDuration(elapsed) : "";
+  };
+}
+
+/** The quiet "thinking" line: a pulsing dot, label, and live elapsed timer (motion.md: a background state; the pulse
  * is opacity only and stands still for reduced motion). A fixed 24pt line, so the row that replaces it
  * does not move what is above it. */
 function WorkingMark() {
+  const elapsed = useLiveElapsed(() => true);
   return (
     <View accessible testID="working" accessibilityLabel="思考中" class="h-6 flex-row items-center gap-2">
-      <View class="h-1.5 w-1.5 rounded-full bg-helper animate-pulse motion-reduce:animate-none" />
+      <ThinkingDot />
       <Text class="text-sm text-description">思考中</Text>
+      <If when={elapsed()}>{(text) => <Text class="text-xs tabular-nums text-helper">{text()}</Text>}</If>
     </View>
   );
 }
@@ -595,7 +666,11 @@ function AssistantRow(props: { item: () => AssistantItem; store: Store; phone?: 
   );
   const canMenu = () => menuSig().length > 0;
   const a11yActions = computed(() => mobileAccessibilityActionsFor(menuSig()));
-  const selectionMenu = computed(() => mobileSelectionMenuFor(menuSig(), props.item, props.store, props.onMessageMenu));
+  const selectionMenu = computed(() =>
+    props.phone
+      ? mobileSelectionMenuFor(menuSig(), props.item, props.store, props.onMessageMenu)
+      : desktopSelectionMenuFor(props.item, props.store, isStreaming()),
+  );
   const time = () => messageTimeParts(props.item().ts);
   // A reply row that exists but has no text yet is the agent still thinking: the mark takes the
   // place of the first line (unless reasoning is already shown above it).
@@ -617,9 +692,11 @@ function AssistantRow(props: { item: () => AssistantItem; store: Store; phone?: 
   };
   // Charts, stat tiles and tables render natively (./charts): Markdown tables are fenced as
   // ```bosun-table first, and a block the reply is still writing shows a placeholder.
+  const streamLive = () => Boolean(live() || props.item().streaming);
   const blocks: BlockContext = {
     store: props.store,
     itemId: () => props.item().id,
+    streaming: streamLive,
     streamingOpen: (lang, text) => {
       const l = live();
       const open = l ? openFence(l.md) : null;
@@ -652,9 +729,9 @@ function AssistantRow(props: { item: () => AssistantItem; store: Store; phone?: 
         class="gap-1.5"
       >
         <View
-          selectable={!!props.phone}
+          selectable
           selectionMenu={selectionMenu()}
-          onSelectionChange={props.phone ? ({ text }) => props.store.selectMessageText(props.item().id, text) : undefined}
+          onSelectionChange={({ text }) => props.store.selectMessageText(props.item().id, text)}
         >
           <SafeMarkdown
             pullRequests={props.store}
@@ -663,12 +740,12 @@ function AssistantRow(props: { item: () => AssistantItem; store: Store; phone?: 
             markdown={fenceTables(live()?.md ?? props.item().md)}
             extensions={REPLY_EXTENSIONS}
             renderCustom={(node) => renderReplyBlock(node, blocks)}
-            streaming={!!live()}
+            streaming={streamLive()}
             selectable
-            onSelectionChange={!props.phone ? ({ text }) => props.store.selectMessageText(props.item().id, text) : undefined}
             classes={props.phone ? phoneReplyMarkdown : replyMarkdown}
             renderCodeBlock={PlainCodeBlock}
             onLinkPress={(event) => openMessageLink(props.store, event.url)}
+            linkMenuExtra={!props.phone ? () => desktopLinkExtraFor(props.item, props.store, isStreaming()) : undefined}
           />
         </View>
         <QuoteSelection itemId={props.item().id} store={props.store} />
@@ -738,11 +815,18 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
     return known && !props.item().calls ? thoughtPartsRow(all, frameOf) : undefined;
   };
   const thoughtText = () => { const row = line(); return row && opens(row) ? row.text : undefined; };
+  const liveHeading = () => streaming() && !open() ? liveThoughtPreview(thoughtText()) : undefined;
   const title = () => {
     const row = line();
     return row ? (row.mode === "none" ? "" : row.label) : props.item().summary;
   };
   const fixed = () => { const row = line(); return !!row && !opens(row); };
+  const streaming = () => line()?.mode === "streaming";
+  const elapsed = useLiveElapsed(streaming, () => {
+    const first = parts()[0]?.id ?? props.item().id;
+    const last = lastThoughtId(props.item());
+    return frameOf(first)?.startedAt ?? frameOf(last)?.startedAt;
+  });
   return (
     <View ref={details.ref} class="min-w-0 gap-1.5 overflow-hidden">
       <If when={fixed()} else={
@@ -754,22 +838,31 @@ function WorkLogRow(props: { item: () => WorkLogItem; store: Store; phone?: bool
           class="self-start"
         >
           <If when={props.phone} else={
-            // One 24pt line: the chevron and the label, as the run line's (cards/ToolRun).
+            // One 24pt line: flush-left pulsing dot while streaming (or chevron when settled), label, and elapsed timer.
             <View class="min-h-6 flex-row items-center gap-1.5">
-              <DisclosureArrow open={open()} size={12} />
-              <Text class="text-sm tabular-nums text-description">{title()}</Text>
+              <If when={streaming()} else={<DisclosureArrow open={open()} size={12} />}>
+                <ThinkingDot />
+              </If>
+              <Text class="shrink-0 text-sm tabular-nums text-description">{title()}</Text>
+              <If when={liveHeading()}>{(heading) => <Text class="min-w-0 shrink truncate text-xs text-helper">· {heading()}</Text>}</If>
+              <If when={streaming() && elapsed()}>{(t) => <Text class="shrink-0 text-xs tabular-nums text-helper">{t()}</Text>}</If>
+              <If when={streaming()}><DisclosureArrow open={open()} size={12} /></If>
             </View>
           }>
             {/* Mobile-Thread: "工作记录 · 3 步 ›", the names of the steps stay in the opened row. */}
-            <View class="min-h-11 flex-row items-center gap-1">
+            <View class="min-h-11 flex-row items-center gap-1.5">
+              <If when={streaming()}><ThinkingDot /></If>
               <Text class="text-[15px] text-subtitle">{title().replace(/（.*）$/, "")}</Text>
+              <If when={streaming() && elapsed()}>{(t) => <Text class="text-xs tabular-nums text-helper">{t()}</Text>}</If>
               <DisclosureArrow open={open()} size={12} />
             </View>
           </If>
         </View>
       }>
-        <View testID={`thought:${props.item().id}`} class="min-h-6 justify-center self-start" classList={{ "pl-[18px]": !props.phone }}>
-          <Text class={props.phone ? "text-[15px] text-subtitle" : "text-sm text-description"}>{title()}</Text>
+        <View testID={`thought:${props.item().id}`} class="min-h-6 flex-row items-center gap-1.5 self-start">
+          <If when={streaming()}><ThinkingDot /></If>
+          <Text class={props.phone ? "text-[15px] text-subtitle" : "text-sm tabular-nums text-description"}>{title()}</Text>
+          <If when={streaming() && elapsed()}>{(t) => <Text class="text-xs tabular-nums text-helper">{t()}</Text>}</If>
         </View>
       </If>
       <If when={props.item().terminalOutput && props.store.canOpenTerminal(props.item().id)}>
@@ -903,7 +996,9 @@ export function TimelineRow(props: {
       class="w-full max-w-[808px] self-center rounded-2xl"
       classList={{
         "px-3": !!props.compact, "px-5": !!props.phone, "px-6": !props.compact && !props.phone,
-        "py-1": isCard(held(), props.phone), "py-1.5": held().kind === "thread_event", "py-2.5": held().kind !== "thread_event" && !isCard(held(), props.phone),
+        "py-1": isCard(held(), props.phone),
+        "py-1.5": held().kind === "thread_event" || held().kind === "worklog" || held().kind === "working",
+        "py-2.5": held().kind !== "thread_event" && held().kind !== "worklog" && held().kind !== "working" && !isCard(held(), props.phone),
         "bg-info-bg": matchesTimelineItem(held(), s.highlight() ?? undefined) || matchesTimelineItem(held(), s.match()?.itemId),
       }}
     >

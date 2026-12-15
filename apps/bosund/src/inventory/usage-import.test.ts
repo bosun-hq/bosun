@@ -49,26 +49,18 @@ test("only selected sources are accessed or aggregated, including on legacy data
   } finally { db.close(); }
 });
 
-test("a restart restores all native aggregates and model buckets without opening a history source", async () => {
+test("a restart restores cached Claude/Codex aggregates without opening a history source, and never imports agy/opencode/grok private DBs", async () => {
   inventory.close();
   const agy = new Database(join(logs, "conversation.db"));
   agy.run("CREATE TABLE steps(metadata BLOB)");
   agy.run("INSERT INTO steps VALUES (?)", [Uint8Array.of(10, 2, 8, 60, 74, 9, 16, 10, 24, 2, 40, 5, 58, 1, 65)]);
   agy.close();
-  const opencodeDb = join(logs, "opencode.db");
-  const oc = new Database(opencodeDb);
-  oc.run("CREATE TABLE message(id TEXT, time_created INTEGER, type TEXT, data TEXT)");
-  oc.run("INSERT INTO message VALUES ('m', 60000, 'assistant', ?)", [JSON.stringify({
-    role: "assistant", tokens: { input: 10, output: 3 }, modelID: "deepseek-v4.1-flash-free", cost: 0,
-  })]);
-  oc.close();
-  const turn = { turnNumber: 1, endedAt: new Date(60000).toISOString(), inputTokens: 20, outputTokens: 4, modelCalls: 2 };
-  writeFileSync(join(logs, "usage.json"), JSON.stringify({ sessionId: "S", turns: [turn] }));
-  inventory = open({ agyConversations: [logs], opencodeDb, grokSessions: logs }, 60000);
-  const history = await inventory.importUsage(["agy", "opencode", "grok"]);
-  expect(history?.rows.map(row => [row.runtime, row.requests])).toEqual([["agy", 1], ["grok", 2], ["opencode", 1]]);
-  expect(history?.extended?.rows).toHaveLength(3);
-  expect(history?.publicModels?.days.map(row => row.model)).toEqual(["deepseek-v4.1-flash-free"]);
+  inventory = open(sources);
+  // Antigravity private DBs and hidden runtimes (opencode, grok) are strictly off-limits in V1.
+  expect(await inventory.importUsage(["agy", "opencode", "grok"])).toBeUndefined();
+  const history = await inventory.importUsage(["claude", "codex"]);
+  expect(history?.rows.length).toBeGreaterThan(0);
+  expect(history?.rows.every(row => row.runtime === "claude" || row.runtime === "codex")).toBe(true);
   inventory.close();
   rmSync(logs, { recursive: true });
   inventory = open(new Proxy({}, { get() { throw new Error("unexpected scan"); } }));
@@ -90,38 +82,23 @@ test("a failed import keeps the last complete snapshot and allows retry", async 
   expect((await inventory.importUsage(["codex"]))?.rows[0]?.runtime).toBe("codex");
 });
 
-test("a corrupt native source cannot replace a complete snapshot, even after restart", async () => {
+test("corrupt files outside Claude/Codex sources are ignored and never affect a cached snapshot", async () => {
   inventory.close();
-  const opencodeDb = join(root, "opencode.db");
-  const db = new Database(opencodeDb);
-  db.run("CREATE TABLE message(id TEXT, time_created INTEGER, data TEXT)");
-  db.run("INSERT INTO message VALUES ('m', ?, ?)", [at, JSON.stringify({
-    role: "assistant", tokens: { input: 42, output: 3 }, modelID: "deepseek-v4.1-flash-free",
-  })]);
-  db.close();
-  const native = { ...sources, opencodeDb, agyConversations: [logs], grokSessions: logs };
-  inventory = open(native);
+  inventory = open(sources);
   const selected = ["claude", "opencode", "agy", "grok"];
   const history = await inventory.importUsage(selected);
-  expect(history?.rows.find(row => row.runtime === "opencode")?.input).toBe(42);
-  const original = readFileSync(opencodeDb);
-  for (const path of [opencodeDb, join(logs, "conversation.db"), join(logs, "usage.json")]) {
+  expect(history?.rows.some(row => row.runtime === "claude")).toBe(true);
+  for (const path of [join(logs, "conversation.db"), join(logs, "usage.json")]) {
     writeFileSync(path, "corrupt");
-    await expect(inventory.importUsage(selected)).rejects.toThrow("Local usage import failed");
+    expect(await inventory.importUsage(selected)).toEqual(history);
     expect(await inventory.cachedUsage()).toEqual(history);
-    inventory.close();
-    inventory = open(native);
-    expect(await inventory.cachedUsage()).toEqual(history);
-    if (path === opencodeDb) writeFileSync(path, original);
-    else rmSync(path);
+    rmSync(path);
   }
-  expect(await inventory.importUsage(selected)).toEqual(history);
 });
 
-test("optional native sources that do not exist yet do not block a first import", async () => {
+test("unsupported runtime ids alongside Claude do not block a first import", async () => {
   inventory.close();
-  const absent = join(root, "not-installed");
-  inventory = open({ ...sources, opencodeDb: join(absent, "opencode.db"), agyConversations: [absent], grokSessions: absent });
+  inventory = open(sources);
   const history = await inventory.importUsage(["claude", "opencode", "agy", "grok"]);
   expect(history?.rows.some(row => row.runtime === "claude")).toBeTrue();
 });

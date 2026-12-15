@@ -6,7 +6,9 @@ import { FakeDataSource } from "./testing/fixtures/fake";
 import { createStore, type Store } from "./src/store";
 import type { ApprovalItem } from "./src/data/types";
 import { approvalAlerts, noteArrival } from "./src/ui/cards/approvalQueue";
-import { approvalReceipt, approvalResult, askedSummary, knownDevice, layoutClamps, receiptSentence } from "./src/ui/cards/approvalView";
+import { approvalProject, approvalReceipt, approvalResult, askedSummary, knownDevice, layoutClamps, receiptSentence, resultLabel } from "./src/ui/cards/approvalView";
+import { summarize, timelineItem } from "./src/data/record-view";
+import { workspaceChip } from "./src/data/workspace-chip";
 import { heldKeyGuard } from "./src/ui/cards/heldKey";
 
 const OWN = "dev_me";
@@ -201,4 +203,88 @@ test("arrivals are announced once, together when they come together, and never a
   } finally {
     approvalAlerts.announce = original;
   }
+});
+
+test("worktree approvalProject includes worktree branch while main directory keeps project name", () => {
+  const worktreeSummary = summarize("thr_wt_demo", "dev_m1", [
+    {
+      item: "itm_thread", kind: "thread", ts: 1, status: "completed",
+      data: {
+        project: { id: "prj_demo", name: "cleanup-demo", path: "/tmp/state/worktrees/thr_wt_demo" },
+        branch: "bosun/thr_wt_demo",
+        runtime: "codex",
+      },
+    },
+    {
+      item: "itm_workspace", kind: "workspace", ts: 2, status: "completed",
+      data: {
+        id: "thr_wt_demo",
+        owner: "dev_m1",
+        branch: "bosun/thr_wt_demo",
+        baseCommit: "0123456789abcdef0123456789abcdef01234567",
+        pinned: false,
+        state: "active",
+        cleanAt: null,
+      },
+    },
+  ]);
+  const chip = workspaceChip(worktreeSummary);
+  expect(chip?.kind).toBe("owned");
+  expect(chip?.kindLabel).toBe("新工作树");
+  expect(chip?.text).toBe("bosun/thr_wt_demo · 新工作树");
+
+  const wtStore = { summary: () => worktreeSummary } as unknown as Store;
+  expect(approvalProject(wtStore, item({ cwd: "/tmp/state/worktrees/thr_wt_demo" }))).toBe("cleanup-demo · bosun/thr_wt_demo");
+  expect(approvalProject(wtStore, item({ cwd: "/tmp/state/worktrees/thr_wt_demo/src" }))).toBe("cleanup-demo · bosun/thr_wt_demo/src");
+  expect(approvalProject(wtStore, item({ cwd: "/private/tmp/outside" }))).toBe("/private/tmp/outside");
+
+  const mainSummary = summarize("thr_main_demo", "dev_m1", [
+    {
+      item: "itm_thread", kind: "thread", ts: 1, status: "completed",
+      data: {
+        project: { id: "prj_demo", name: "cleanup-demo", path: "/tmp/cleanup-demo" },
+        runtime: "codex",
+      },
+    },
+  ]);
+  const mainStore = { summary: () => mainSummary } as unknown as Store;
+  expect(workspaceChip(mainSummary)?.kindLabel).toBe("主目录");
+  expect(approvalProject(mainStore, item({ cwd: "/tmp/cleanup-demo" }))).toBe("cleanup-demo");
+});
+
+test("reconciled orphaned approval renders distinct expired label and is excluded from waiting inbox", async () => {
+  const store = await open();
+  const expiredRec = {
+    item: "itm_orphan_1",
+    kind: "approval_request" as const,
+    ts: 100,
+    status: "cancelled" as const,
+    data: {
+      request: "apr_orphan_1",
+      type: "command",
+      command: { shell: "pwd" },
+      cwd: "/tmp",
+      reason: "daemon_restarted",
+      expired: true,
+      resolution: { decision: "cancel", by: "system", reason: "daemon_restarted", at: 100 },
+    },
+  };
+  const projected = timelineItem(expiredRec);
+  expect(projected?.kind).toBe("approval");
+  const apr = projected as ApprovalItem;
+  expect(apr.state).toBe("cancelled");
+  expect(apr.expired).toBe(true);
+  expect(resultLabel(apr)).toBe("已失效");
+  expect(approvalReceipt(store, apr)).toMatchObject({
+    tone: "withdrawn",
+    lead: "已失效",
+    trail: "（运行时已重启）",
+  });
+  expect(approvalResult(store, apr)).toContain("守护进程或运行时已重启");
+
+  const summary = summarize("thr_orphan_test", "dev_m1", [
+    { item: "itm_thread", kind: "thread", ts: 1, status: "completed", data: { runtime: "codex" } },
+    expiredRec,
+  ]);
+  expect(summary.waiting).toEqual([]);
 });

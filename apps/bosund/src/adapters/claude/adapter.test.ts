@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { evaluateApprovalPolicy, type ApprovalPolicyRule } from "../../approval-policy.ts";
 import { computeBind, computePlanBind, computeQuestionBind, planHash } from "../bind.ts";
 import type { DeltaFrame, QuotaSnapshot, UserInput } from "../types.ts";
-import { ClaudeAdapter, type ClaudeAdapterConfig, openClaudeAdapter } from "./adapter.ts";
+import { CLAUDE_IDLE_RELEASE_MS, ClaudeAdapter, type ClaudeAdapterConfig, openClaudeAdapter } from "./adapter.ts";
 import { type FakeQuery, fakeQueryFn, sdk } from "./fake-query.ts";
 import { claudeLaunchEnv, hasTerminalResume } from "./launch.ts";
 import { policyAction } from "./map.ts";
@@ -2652,4 +2652,35 @@ describe("delivery of a receipt-required turn", () => {
       await t.adapter.close();
     }
   });
+});
+
+test("exposes 5-min default idleReleaseMs (configurable), closes cleanly on idle, and passes --resume on reopen", async () => {
+  expect(CLAUDE_IDLE_RELEASE_MS).toBe(5 * 60_000);
+  const first = setup(async (q) => {
+    await q.nextInput();
+    q.emit(sdk.init("sess_idle"), sdk.assistant("msg_1", [sdk.text("ok")], { session: "sess_idle" }), sdk.result({ session: "sess_idle" }));
+  }, {}, true);
+  try {
+    expect(first.adapter.idleReleaseMs).toBe(5 * 60_000);
+    expect((await (await start(first, "run_idle_1")).status)).toBe("completed");
+    const sessionId = first.adapter.nativeThreadId;
+    expect(sessionId).toBe("sess_idle");
+    await first.adapter.close();
+    expect(first.adapter.isClosed).toBe(true);
+    expect(first.calls[0]!.closed).toBe(true);
+
+    const resumed = setup(async (q) => {
+      await q.nextInput();
+      q.emit(sdk.init(sessionId), sdk.assistant("msg_2", [sdk.text("resumed")], { session: sessionId }), sdk.result({ session: sessionId }));
+    }, { resume: sessionId, idleReleaseMs: 2_000 });
+    try {
+      expect(resumed.adapter.idleReleaseMs).toBe(2_000);
+      expect((await (await start(resumed, "run_idle_2")).status)).toBe("completed");
+      expect(resumed.calls[0]!.options.resume).toBe(sessionId);
+    } finally {
+      await resumed.adapter.close();
+    }
+  } finally {
+    await first.adapter.close();
+  }
 });

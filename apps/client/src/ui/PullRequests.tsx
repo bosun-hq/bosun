@@ -4,6 +4,7 @@ import { checkSummaryText, pullRequestSubtitleParts } from "../data/detailsRows"
 import { canMergePullRequest, type PullRequest, type PullRequestCheck, type PullRequestRef } from "../data/types";
 import type { Store } from "../store";
 import { hasGitHubOpener, openGitHub } from "./github-opener";
+import { popupLinkContextMenu } from "./context-menus";
 import { openExternalLink } from "./web-url";
 import { Badge, Button, Icon, ink, type Tone } from "./kit";
 
@@ -116,6 +117,9 @@ export function PullRequestMessageLink(props: { refTarget: PullRequestRef; url: 
       accessibilityLabel={label()}
       tooltip={interactive ? preview() : undefined}
       onPress={interactive ? open : undefined}
+      onContextMenu={interactive && platform.desktop
+        ? (e) => popupLinkContextMenu({ store: props.store, url: props.url, label: label(), onOpen: open, canOpen: true, at: e.pagePosition })
+        : undefined}
     >
       <Text class="text-sm text-primary underline">{label()}</Text>
     </View>

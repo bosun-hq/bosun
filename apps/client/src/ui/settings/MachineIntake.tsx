@@ -139,6 +139,7 @@ export function IntakeSections(props: { machine: Machine; store: Store; editor: 
   const controls = () => editor.controls();
   const policy = () => controls().policy;
   const locked = () => !controls().policyEnabled || editor.busy();
+  const trustedSameAccount = () => policy()?.default.decision === "accept";
   const policyEdit = (key: EditKey, patch: MachineTaskPolicyPatch | undefined) => {
     const send = editor.actions()?.setMachineTaskPolicy;
     if (patch && send) void editor.run(key, (id, revision) => send(id, patch, revision));
@@ -149,6 +150,28 @@ export function IntakeSections(props: { machine: Machine; store: Store; editor: 
   const terminal = () => controls().terminal;
   return <>
     <Section title="接单权限">
+      <SettingRow
+        label="信任同账号机器（一键自动接单）"
+        note={
+          <Text
+            testID="settings-intake-trust-status"
+            class="text-[12.5px] leading-[18px]"
+            classList={{ "text-success-fg": trustedSameAccount(), "text-description": !trustedSameAccount() }}
+          >
+            {policy()
+              ? (trustedSameAccount() ? "已开启：同账号机器派发自动接单" : "未开启：新任务需手动确认")
+              : "等待读取机器接单策略。"}
+          </Text>
+        }
+      >
+        <Toggle
+          id="settings-intake-trust-account"
+          label="信任同账号机器（一键自动接单）"
+          value={trustedSameAccount()}
+          disabled={locked()}
+          onChange={on => policyEdit("decision", decisionPatch(on ? "accept" : "ask"))}
+        />
+      </SettingRow>
       <SettingRow label="接受其他机器派来的任务" detail="第一次批准某台机器后，可以设为以后自动接受。" note={<EditNote editor={editor} edit="decision" />}>
         <Choice id="settings-intake-policy" label="接受其他机器派来的任务" value={(policy()?.default.decision ?? "") as Decision} empty={none}
           disabled={locked()} options={policy() ? decisionOptions : []} onOpen={() => editor.opened("decision")} onChange={value => policyEdit("decision", decisionPatch(value))} />
@@ -205,6 +228,11 @@ export function IntakeSections(props: { machine: Machine; store: Store; editor: 
         </SettingRow>
       </Section>}</If>
     <View class="border-t border-hairline">
+      <If when={!props.machine.online && !props.machine.presenceUnknown && !props.store.inactiveMachines().some(entry => entry.machine.id === props.machine.id)}>
+        <SettingRow label="停用此离线设备" detail="从在线统计与额度视图中隐藏此旧设备，保留历史对话与用量，随时可恢复。">
+          <Button testID="settings-machine-retire" label="停用并隐藏" variant="secondary" compact onPress={() => props.store.retireMachine(props.machine.id)} />
+        </SettingRow>
+      </If>
       <SettingRow label="移除这台机器" detail="签发撤销记录并轮换所有线程密钥。已发出的旧内容不会重新加密。" last>
         <Button testID="settings-machine-remove" label="移除…" compact disabled={!controls().removeEnabled || !props.onRemove} onPress={() => props.onRemove?.({ id: props.machine.id, name: props.machine.name })} />
       </SettingRow>

@@ -147,3 +147,68 @@ test("queues pushes when a fresh APNs connection admits one stream", async () =>
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test("multiplexes concurrent streams and isolates single-stream errors without killing siblings", async () => {
+  const { config } = await providerIdentity();
+  const server = createServer({ settings: { maxConcurrentStreams: 8 } });
+  let active = 0;
+  let maxConcurrent = 0;
+  const held: Array<() => void> = [];
+  server.on("stream", (stream: ServerHttp2Stream, headers) => {
+    stream.resume();
+    stream.on("end", () => {
+      const path = String(headers[":path"] ?? "");
+      if (path.endsWith("/" + "ee".repeat(32))) {
+        stream.respond({ ":status": 400 });
+        stream.end("x".repeat(2048)); // exceeds MAX_APNS_RESPONSE_BYTES
+        return;
+      }
+      active++;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      held.push(() => {
+        active--;
+        stream.respond({ ":status": 200 });
+        stream.end();
+      });
+      if (held.length >= 4) {
+        for (const release of held.splice(0)) release();
+      }
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const sessions: ClientHttp2Session[] = [];
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Mock APNs failed to bind");
+    const send = await createApnsTransport(config, {
+      openSession() {
+        const s = connect(`http://127.0.0.1:${address.port}`);
+        sessions.push(s);
+        return s;
+      },
+    });
+    const base = { topic: "dev.bosun.client", type: "background" as const, priority: 5 as const, body: "{}" };
+    // Prime session so remoteSettings (maxConcurrentStreams: 8) is received.
+    const prime = send({ ...base, token: "00".repeat(32) });
+    // Release prime once it arrives.
+    while (held.length < 1) await new Promise(r => setTimeout(r, 5));
+    held.shift()!();
+    expect(await prime).toEqual({ status: 200 });
+
+    // Launch 4 concurrent healthy pushes plus 1 oversized failing stream on the same session.
+    const good = Array.from({ length: 4 }, (_, i) => send({ ...base, token: `0${i + 1}`.repeat(32) }));
+    const bad = send({ ...base, token: "ee".repeat(32) });
+    const [badResult, ...goodResults] = await Promise.allSettled([bad, ...good]);
+    expect(badResult?.status).toBe("rejected");
+    if (badResult?.status === "rejected") {
+      expect(String(badResult.reason)).toContain("APNs request failed");
+    }
+    expect(goodResults).toEqual(Array.from({ length: 4 }, () => ({ status: "fulfilled", value: { status: 200 } })));
+    expect(maxConcurrent).toBeGreaterThanOrEqual(4);
+    expect(sessions).toHaveLength(1);
+  } finally {
+    for (const s of sessions) s.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

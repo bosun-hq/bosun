@@ -28,7 +28,7 @@ const rows = [
     changes: [{ path: "math.ts", kind: "update", additions: 2, deletions: 1, diff: "--- a/math.ts\n+++ b/math.ts\n@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n" }] }),
   record("itm_ap5", "approval_request", "waiting", { request: "apr_5", type: "command", tool: "Bash", reason: null, cwd: "scripts",
     choices: ["approve_once", "decline", "cancel"], scope: ["once"],
-    command: { shell: ["echo one", "echo two", "echo three", "echo four-hidden-line"].join("\n") }, action: {} }),
+    command: { shell: ["echo one", "echo two", "echo three", "echo four", "echo five", "echo six", "echo seven-hidden-line"].join("\n") }, action: {} }),
   // A registered MCP tool: its "machine" rule is signed as approve_once with that scope (protocol §5.3).
   record("itm_ap9", "approval_request", "waiting", { request: "apr_9", bind: "bind_9", type: "tool", tool: "mcp__berth__deploy", reason: null,
     choices: ["approve_once", "approve_session", "decline"], scope: ["once", "session", "machine"],

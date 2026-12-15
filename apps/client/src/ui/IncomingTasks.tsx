@@ -118,7 +118,7 @@ function IncomingTaskCard(props: {
     };
   });
   effect(() => { if (!vm().ready || !vm().canRemember) remember.set(false); });
-  const decide = decisionGuard({ key: () => `${incomingReviewKey(request)}|${vm().pending}|${vm().ready}` });
+  const decide = decisionGuard({ key: () => `incoming-card|${mobile ? "mobile" : "desktop"}|${incomingReviewKey(request)}|${vm().pending}|${vm().ready}` });
   const { rowRef, onLayout } = decide;
   const disabled = () => decide.locked() || !vm().ready || (remember() && !vm().canRemember);
   const press = (decision: TaskDecision) => decide.press(decision, () => void inbox.decide(request, decision, remember()), decision === "decline" ? { narrow: true } : undefined);

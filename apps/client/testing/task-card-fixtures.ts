@@ -38,7 +38,7 @@ export const subtaskBoardStates = [
   { id: "waiting_input", wire: "waiting_input", badge: "等你回复", buttons: 1 },
   { id: "stalled", wire: "stalled", badge: "失联", buttons: 0 },
   { id: "cancelling", wire: "cancelling", badge: "正在取消", buttons: 0 },
-  { id: "done", wire: "done", badge: "完成", buttons: 1 },
+  { id: "done", wire: "done", badge: "完成", buttons: 2 },
   { id: "failed", wire: "failed", badge: "失败", buttons: 0 },
   { id: "declined", wire: "declined", badge: "已拒绝", buttons: 0 },
   { id: "cancelled", wire: "cancelled", badge: "已取消", buttons: 0 },

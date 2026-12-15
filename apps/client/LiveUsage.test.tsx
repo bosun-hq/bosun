@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { quotaBlocks, sourceBlock } from "./src/ui/usage/RuntimeUsageReadings";
 
 test("the live usage page shows reported quota while keeping unavailable data explicit", async () => {
   const app = await open("./testing/LiveUsageApp.tsx", { platform: "macos", width: 1000, height: 900 });
@@ -248,3 +249,173 @@ for (const platform of ["macos", "ios"] as const) {
     expect(app.shows("id:usage-limits")).toBe(false);
   });
 }
+
+test("RuntimeUsageReadings fixes inverted HTTP remaining bar, filters expired readings, renders quotaGroups with notStarted, and excludes raw tokens/次 in quota mode", () => {
+  const now = Date.UTC(2026, 11, 13, 10, 0);
+  const hour = 3_600_000;
+
+  // HTTP { used: 17.2, limit: 20 } must yield 14% remaining share (not inverted 86%).
+  const activeHttp = sourceBlock({
+    id: "relay", host: "relay.example", runtime: "all", at: now,
+    values: { balance: 42.8, used: 17.2, limit: 20, reset: now + hour },
+  }, true, now);
+  expect(activeHttp?.lines[0]?.label).toBe("已用");
+  expect(activeHttp?.lines[0]?.remaining).toBe(true);
+  expect(Math.round(activeHttp?.lines[0]?.percent ?? -1)).toBe(14);
+
+  // Expired HTTP resetAt <= now must be filtered out in quota mode.
+  const expiredHttp = sourceBlock({
+    id: "expired", host: "old.example", runtime: "codex", at: now - hour,
+    values: { used: 18, limit: 20, reset: now },
+  }, true, now);
+  expect(expiredHttp).toBeNull();
+
+  // Structured quotaGroups render with remaining share and notStarted -> 未开始.
+  const structured = quotaBlocks({
+    id: "agy", version: "1.6.0", login: "logged_in", accountCount: 1, limits: [],
+    quotaGroups: [{
+      key: "gemini", label: "Gemini 模型",
+      windows: [
+        { window: "five_hour", remaining: 1, resetAt: now + 5 * hour, observedAt: now, limited: false, notStarted: true },
+        { window: "weekly", remaining: 0.22, resetAt: now + 19 * hour, observedAt: now, limited: false },
+        { window: "secondary", remaining: 0.5, resetAt: now, observedAt: now - hour, limited: false },
+      ],
+    }],
+    nativeUsage: [
+      { label: "今日输入", value: 144_000, unit: "tokens", at: now },
+      { label: "今日请求", value: 33, unit: "次", at: now },
+    ],
+  }, now);
+  expect(structured).toHaveLength(2);
+  expect(structured[0]).toMatchObject({ title: "Gemini 模型", headline: "100%", unit: "剩余" });
+  expect(structured[0]!.lines[0]!.value).toContain("未开始");
+  expect(structured[0]!.lines[0]!.marker).toBeNull();
+  expect(structured[1]).toMatchObject({ title: "Gemini 模型", headline: "22%", unit: "剩余" });
+
+  // Legacy nativeUsage fallback never emits tokens or 次 counters in quota mode, and drops expired resetAt <= now.
+  const legacy = quotaBlocks({
+    id: "agy", version: "1.5.25", login: "logged_in", accountCount: 1, limits: [],
+    nativeUsage: [
+      { label: "今日输入", value: 144_000, unit: "tokens", at: now },
+      { label: "今日请求", value: 33, unit: "次", at: now },
+      { label: "Expired · weekly 剩余", value: 10, unit: "%", at: now - hour, resetAt: now },
+      { label: "Gemini · weekly 剩余", value: 25, unit: "%", at: now, resetAt: now + hour },
+    ],
+  }, now);
+  expect(legacy).toHaveLength(1);
+  expect(legacy[0]).toMatchObject({ title: "Gemini", headline: "25%", unit: "剩余" });
+});
+
+test("UsageView labels excluded unresolved legacy machines in All Machines, hides empty aliases from 所有账号, and preserves per-device legacy history", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: "macos", width: 1200, height: 900, host: { params: { legacy: "1" } },
+  });
+  await app.press("id:nav-usage");
+  // Confirmed multi-machine total = $2.00 + $1.00 = $3.00 (legacy $1.00 excluded!).
+  await app.waitFor("id:tile-total >> text:US$3.00");
+  await app.waitFor("id:usage-history-legacy-excluded");
+  expect(app.shows("text:/已从多机合计中排除缺少来源校验的旧版记录：Fixture Mini Legacy/")).toBe(true);
+
+  // 所有账号 only exposes the single active canonical account (`账号 1`), hiding the empty alias and excluded legacy alias!
+  await app.press("id:usage-account");
+  await app.waitFor("id:usage-account:use_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+  expect(app.shows("id:usage-account:use_eeeeeeeeeeeeeeeeeeeeeeeeee")).toBe(false);
+  expect(app.shows("id:usage-account:use_bbbbbbbbbbbbbbbbbbbbbbbbbb")).toBe(false);
+  await app.press("id:usage-account:all");
+
+  // Switching to the legacy machine individually preserves its full $1.00 history with no exclusion banner!
+  await app.press("id:usage-machine");
+  await app.press("id:usage-machine:mini-legacy");
+  await app.waitFor("id:tile-total >> text:US$1.00");
+  expect(app.shows("id:usage-history-legacy-excluded")).toBe(false);
+});
+
+test("Antigravity transient unknown-login stays visible on Usage Limits and runtime picker without stale balance and recovers live via scoped recheck", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: "macos", width: 1200, height: 900, host: { params: { agyFlap: "1" } },
+  });
+  await app.press("id:nav-usage");
+  await app.press("id:usage-tab:limits");
+  // Under All Runtimes: Antigravity stays visible with explicit unavailable/recheck state and ZERO stale 91% balance!
+  await app.waitFor("id:quota-runtime:Antigravity");
+  await app.waitFor("id:quota-recheck:Antigravity:dev_mbp_agy_test");
+  expect(app.shows("id:quota-runtime:Antigravity >> text:未能确认登录状态")).toBe(true);
+  expect(app.shows("text:/剩余 91%/")).toBe(false);
+
+  // Runtime picker keeps Antigravity selectable (does not vanish or kick back to All Runtimes).
+  await app.press("id:usage-runtime");
+  await app.waitFor("id:usage-runtime:Antigravity");
+  await app.press("id:usage-runtime:Antigravity");
+  await app.waitFor("id:usage-runtime >> text:Antigravity");
+  await app.waitFor("id:quota-recheck:Antigravity:dev_mbp_agy_test");
+  expect(app.shows("id:quota-runtime:Codex")).toBe(false);
+
+  // Clicking scoped 重新检测 triggers refreshRuntimes(machineId) and recovers live weekly 91%!
+  await app.press("id:quota-recheck:Antigravity:dev_mbp_agy_test");
+  await app.waitFor("id:quota-runtime:Antigravity >> text:/剩余 91%/");
+  expect(app.shows("id:quota-recheck:Antigravity:dev_mbp_agy_test")).toBe(false);
+});
+
+test("same-name duplicate offline Mac mini can be safely retired and restored while keeping online count, quota offline status, and history consistent", async () => {
+  const app = await open("./testing/LiveUsageApp.tsx", {
+    platform: "macos", width: 1200, height: 900, host: { params: { dupMini: "1" } },
+  });
+  // Before retiring: separate same-name hosts are disambiguated (never merged by name!), StatusBar shows 2/3, Usage Limits shows offline row.
+  await app.waitFor("id:status-machines >> text:2/3 台");
+  await app.press("id:nav-usage");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("id:quota-machine:dev_mini0000000000000000000mc63");
+  expect(app.shows("text:demo-Mac-mini.local (mc63)")).toBe(true);
+
+  // Open Settings -> Machines & Services -> select offline legacy Mac mini -> retire reversibly.
+  await app.press("id:settings");
+  await app.press("id:settings-nav:machines");
+  await app.waitFor("id:settings-machine:dev_mini0000000000000000000mc63");
+  await app.press("id:settings-machine:dev_mini0000000000000000000mc63");
+  await app.waitFor("id:settings-machine-retire");
+  await app.press("id:settings-machine-retire");
+  await app.waitFor("id:settings-machine-retired-banner");
+  await app.waitFor("id:settings-machine-restore");
+  await app.press("id:chat-settings-close");
+
+  // StatusBar online count (2/2) and Usage Limits offline row (gone!) now agree.
+  await app.waitFor("id:status-machines >> text:2/2 台");
+  expect(app.shows("id:quota-machine:dev_mini0000000000000000000mc63")).toBe(false);
+
+  // StatusBar Codex shared quota popover uses canonical unadorned `demo-Mac-mini.local` (ZERO `(lvus)`!).
+  await app.press("id:status-quota");
+  await app.waitFor("id:quota-details");
+  expect(app.shows("id:quota-details >> text:Fixture MacBook、demo-Mac-mini.local")).toBe(true);
+  expect(app.shows("id:quota-details >> text:/demo-Mac-mini\\.local \\(lvus\\)/")).toBe(false);
+  await app.press("id:status-quota");
+
+  // Usage Cost preserves canonical unadorned active Mini AND disambiguated retired history!
+  await app.press("id:usage-tab:cost");
+  await app.waitFor("id:tile-total >> text:US$3.00");
+  await app.press("id:usage-machine");
+  await app.waitFor("id:usage-machine:dev_mini0000000000000000000lvus >> text:demo-Mac-mini.local");
+  expect(app.shows("id:usage-machine:dev_mini0000000000000000000lvus >> text:/\\(lvus\\)/")).toBe(false);
+  await app.waitFor("id:usage-machine:dev_mini0000000000000000000mc63 >> text:demo-Mac-mini.local (mc63)（已停用）");
+  await app.press("id:usage-machine:dev_mini0000000000000000000mc63");
+  await app.waitFor("id:tile-total >> text:US$1.00");
+
+  // While retired, if presence becomes unknown it explicitly says 在线状态未知 (never 此离线设备!).
+  await app.press("id:fixture-dup-presence-unknown");
+  await app.press("id:settings");
+  await app.press("id:settings-nav:machines");
+  await app.waitFor("id:settings-inactive-machines");
+  expect(app.shows("id:settings-inactive-machines >> text:状态未知 · 已停用")).toBe(true);
+  await app.press("id:settings-machine:dev_mini0000000000000000000mc63");
+  await app.waitFor("id:settings-machine-retired-banner >> text:已停用并隐藏（在线状态未知）");
+  expect(app.shows("text:此离线设备已停用并隐藏")).toBe(false);
+
+  // Restoring with presenceUnknown=true explicitly shows presence unknown in Usage Limits (never offline!).
+  await app.waitFor("id:settings-machine-restore");
+  await app.press("id:settings-machine-restore");
+  await app.waitFor("id:settings-machine-retired-banner", { state: "gone" });
+  expect(app.shows("id:settings-machine-retire")).toBe(false);
+  await app.press("id:chat-settings-close");
+  await app.press("id:usage-tab:limits");
+  await app.waitFor("id:quota-machine:dev_mini0000000000000000000mc63 >> text:在线状态未知，当前额度不可用");
+  expect(app.shows("id:quota-machine:dev_mini0000000000000000000mc63 >> text:机器离线，当前额度不可用")).toBe(false);
+});

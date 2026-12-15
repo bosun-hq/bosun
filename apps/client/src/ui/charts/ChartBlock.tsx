@@ -2,11 +2,13 @@
 // line, area and ranking primitives of ./fish, views for tiles and tables. Nothing from the reply runs: blocks are
 // JSON read by ./spec.ts. While a block is still streaming it shows a placeholder; a block that does not read
 // falls back to a table of what does, with the reason and the raw data.
-import { Clipboard, computed, OffscreenCanvas, Scroll, signal, Text, token, View, windowSize } from "nsh";
+import { Clipboard, computed, OffscreenCanvas, platform, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import { Dialog, type TextViewCustomNode } from "nsh/base";
 import type { Store } from "../../store";
+import { popupLinkContextMenu, popupTableCellContextMenu } from "../context-menus";
 import { Glyph, type GlyphName } from "../glyphs";
 import { Button, ink } from "../kit";
+import { openMessageLink } from "../links";
 import { measured } from "../measure";
 import { countMake } from "../makes";
 import { markStreamed, tableStateKey, wasStreamed } from "../streamed";
@@ -43,6 +45,8 @@ import {
 export type BlockContext = {
   store: Store;
   itemId: () => string;
+  /** The reply is still streaming (used to avoid native ScrollView remount churn on live tables). */
+  streaming?: () => boolean;
   /** The reply is still streaming and ends inside this block. */
   streamingOpen: (lang: string, text: string) => boolean;
 };
@@ -60,18 +64,43 @@ function flash(store: Store, key: string, text: string) {
 export const TABLE_COLLAPSE_AFTER = 15;
 export const TABLE_COLLAPSED_ROWS = 10;
 
-const runClass = (run: Span) => [run.code && "font-mono text-xs text-code-fg", run.strong && "font-semibold", run.em && "italic", run.del && "line-through"].filter(Boolean).join(" ");
+const runClass = (run: Span) => [
+  run.code && "font-mono text-xs text-code-fg",
+  run.strong && "font-semibold",
+  run.em && "italic",
+  run.del && "line-through",
+  run.link && "text-primary underline",
+].filter(Boolean).join(" ");
 
-/** A cell's text: its inline Markdown as styled runs (code as a chip like the paragraphs', content verbatim), or plain text. */
-function CellRuns(props: { spans?: Span[]; text: string }) {
-  const styled = () => !!props.spans && props.spans.some((run) => run.code || run.strong || run.em || run.del);
+/** A cell's text: its inline Markdown as styled runs (code as a chip like the paragraphs', links clickable and right-clickable), or plain text. */
+function CellRuns(props: { spans?: Span[]; text: string; store: Store; csv?: () => string }) {
+  const styled = () => !!props.spans && props.spans.some((run) => run.code || run.strong || run.em || run.del || run.link);
   return (
     <If when={styled() ? props.spans : undefined} else={<>{props.text}</>}>
       {(spans) => (
         <Each of={spans()} key="index">
-          {(run) => (
-            <Text class={runClass(run())} style={run().code ? { backgroundColor: token("fill") } : undefined}>{run().text}</Text>
-          )}
+          {(run) => {
+            const href = () => run().link;
+            return (
+              <Text
+                role={href() ? "link" : undefined}
+                class={runClass(run())}
+                style={run().code ? { backgroundColor: token("fill") } : undefined}
+                onPress={href() ? () => openMessageLink(props.store, href()!) : undefined}
+                onContextMenu={platform.desktop && href()
+                  ? (e) => popupLinkContextMenu({
+                      store: props.store,
+                      url: href()!,
+                      label: run().text,
+                      at: e.pagePosition,
+                      extra: props.csv ? [{ label: "复制表格（CSV）", onSelect: () => { void Clipboard.writeText(props.csv!()).catch(() => {}); } }] : undefined,
+                    })
+                  : undefined}
+              >
+                {run().text}
+              </Text>
+            );
+          }}
         </Each>
       )}
     </If>
@@ -81,7 +110,7 @@ function CellRuns(props: { spans?: Span[]; text: string }) {
 /** A sortable table: numbers right-aligned in tabular figures, signed numbers in the up / down
  * colors, the first column fixed while the others scroll sideways. Columns are laid out as columns
  * (every cell of a column in one stack) so widths agree without measuring. */
-export function DataTable(props: { table: () => TableData; stateKey: () => string; store: Store; testID?: string }) {
+export function DataTable(props: { table: () => TableData; stateKey: () => string; store: Store; testID?: string; streaming?: () => boolean }) {
   const s = props.store;
   countMake(`table:${props.stateKey()}`);
   const t = () => props.table();
@@ -106,6 +135,8 @@ export function DataTable(props: { table: () => TableData; stateKey: () => strin
     const n = v.trim();
     return /^[+]/.test(n) ? colors().up : /^[-−–]/.test(n) ? colors().down : undefined;
   };
+  const csv = () => toCsv(t());
+  const tableHeight = () => 35 + shown().length * 37;
   const Column = (cp: { c: number; grow: boolean }) => {
     const right = () => t().align[cp.c] === "right";
     const center = () => t().align[cp.c] === "center";
@@ -121,36 +152,84 @@ export function DataTable(props: { table: () => TableData; stateKey: () => strin
           classList={{ "items-end": right(), "items-center": center() }}
         >
           <Text class={`${cp.grow ? "" : "truncate "}text-xs font-semibold text-description`}>
-            <CellRuns spans={t().headSpans?.[cp.c]} text={t().head[cp.c] ?? ""} />
+            <CellRuns spans={t().headSpans?.[cp.c]} text={t().head[cp.c] ?? ""} store={s} csv={csv} />
             {arrow()}
           </Text>
         </View>
         <Each of={shown()} key="index">
-          {(at) => (
-            <View class="h-[37px] justify-center border-b border-hairline px-2" classList={{ "items-end": right(), "items-center": center() }}>
-              <Text
-                class={`${cp.grow ? "" : "truncate "}text-[13px] text-body`}
-                style={{ color: cellColor(cp.c, t().rows[at()]?.[cp.c] ?? ""), fontVariant: t().numeric[cp.c] ? ["tabular-nums"] : undefined }}
+          {(at) => {
+            const cellText = () => t().rows[at()]?.[cp.c] ?? "";
+            const cellSpans = () => t().rowSpans?.[at()]?.[cp.c];
+            const soleLink = () => {
+              const spans = cellSpans();
+              if (!spans) return undefined;
+              const links = spans.filter((run) => run.link);
+              return links.length === 1 && spans.every((run) => run.link || !run.text.trim()) ? links[0] : undefined;
+            };
+            return (
+              <View
+                class="h-[37px] justify-center border-b border-hairline px-2"
+                classList={{ "items-end": right(), "items-center": center() }}
+                onContextMenu={platform.desktop ? (e) => {
+                  const link = soleLink();
+                  if (link?.link) {
+                    popupLinkContextMenu({
+                      store: s,
+                      url: link.link,
+                      label: link.text,
+                      at: e.pagePosition,
+                      extra: [{ label: "复制表格（CSV）", onSelect: () => { void Clipboard.writeText(csv()).catch(() => {}); } }],
+                    });
+                  } else {
+                    popupTableCellContextMenu({ text: cellText(), csv, at: e.pagePosition });
+                  }
+                } : undefined}
               >
-                <CellRuns spans={t().rowSpans?.[at()]?.[cp.c]} text={t().rows[at()]?.[cp.c] ?? ""} />
-              </Text>
-            </View>
-          )}
+                <Text
+                  class={`${cp.grow ? "" : "truncate "}text-[13px] text-body`}
+                  style={{ color: cellColor(cp.c, cellText()), fontVariant: t().numeric[cp.c] ? ["tabular-nums"] : undefined }}
+                >
+                  <CellRuns spans={cellSpans()} text={cellText()} store={s} csv={csv} />
+                </Text>
+              </View>
+            );
+          }}
         </Each>
       </View>
     );
   };
+  const restCols = () => (
+    <Each of={t().head.slice(1)} key="index">
+      {(_, i) => <Column c={i() + 1} grow />}
+    </Each>
+  );
+  // While the reply is still streaming, each delta remounts the custom node; drawing columns directly without a native
+  // horizontal ScrollView avoids macOS NSScrollView sizing/paint churn that hid columns 1..N until the stream settled.
   return (
     <View testID={props.testID} class="w-full gap-1.5">
       <View class="w-full flex-row">
         <Column c={0} grow={false} />
-        <Scroll ref={measured(`desk:table-scroll:${props.testID ?? "table"}`)} horizontal scrollbar={false} class="min-w-0 flex-1" contentStyle={{ flexGrow: 1 }}>
-          <View class="flex-1 flex-row">
-            <Each of={t().head.slice(1)} key="index">
-              {(_, i) => <Column c={i() + 1} grow />}
-            </Each>
-          </View>
-        </Scroll>
+        <If
+          when={!props.streaming?.()}
+          else={
+            <View class="min-w-0 flex-1 flex-row overflow-hidden">
+              {restCols()}
+            </View>
+          }
+        >
+          <Scroll
+            ref={measured(`desk:table-scroll:${props.testID ?? "table"}`)}
+            horizontal
+            scrollbar={false}
+            class="min-w-0 flex-1"
+            style={{ height: tableHeight() }}
+            contentStyle={{ flexGrow: 1 }}
+          >
+            <View class="flex-row" style={{ flexGrow: 1, minWidth: "100%" }}>
+              {restCols()}
+            </View>
+          </Scroll>
+        </If>
       </View>
       <If when={long()}>
         <View
@@ -171,7 +250,7 @@ export function DataTable(props: { table: () => TableData; stateKey: () => strin
 
 /** Two titled tables (a gainers and a losers table): side by side where the column holds both at their least width, one under the other where not.
  * Each keeps the id and the state it would have as a table of its own. */
-function TablePair(props: { text: string; store: Store; stateKey: () => string; itemId: string; testID: string }) {
+function TablePair(props: { text: string; store: Store; stateKey: () => string; itemId: string; testID: string; streaming?: () => boolean }) {
   // A pair that streamed in front of the reader keeps both of its tables open (./streamed.ts marks the pair's own key).
   const parts = readTablePair(props.text).map((p, i) => {
     if (wasStreamed(props.stateKey())) markStreamed(`${props.stateKey()}:${i}`);
@@ -193,6 +272,7 @@ function TablePair(props: { text: string; store: Store; stateKey: () => string; 
                   stateKey={() => `${props.stateKey()}:${i()}`}
                   store={props.store}
                   testID={`bosun-table:${blockKey(props.itemId, "bosun-table", part().text)}`}
+                  streaming={props.streaming}
                 />
               )}
             </If>
@@ -459,17 +539,17 @@ function ReplyBlock(props: { name: ChartLang; text: string; ctx: BlockContext; f
   const streaming = () => props.name !== "bosun-table" && props.name !== "bosun-tables" && props.ctx.streamingOpen(props.name, props.text);
   return (
     <If when={!streaming()} else={<ChartPlaceholder testID="chart-placeholder" />}>
-      <BlockBody name={props.name} text={props.text} store={store} stateKey={key} testID={id()} itemId={props.ctx.itemId()} full={props.full} />
+      <BlockBody name={props.name} text={props.text} store={store} stateKey={key} testID={id()} itemId={props.ctx.itemId()} full={props.full} streaming={props.ctx.streaming} />
     </If>
   );
 }
 
-function BlockBody(props: { name: ChartLang; text: string; store: Store; stateKey: () => string; testID: string; itemId?: string; full?: boolean }) {
-  if (props.name === "bosun-tables") return <TablePair text={props.text} store={props.store} stateKey={props.stateKey} itemId={props.itemId ?? ""} testID={props.testID} />;
+function BlockBody(props: { name: ChartLang; text: string; store: Store; stateKey: () => string; testID: string; itemId?: string; full?: boolean; streaming?: () => boolean }) {
+  if (props.name === "bosun-tables") return <TablePair text={props.text} store={props.store} stateKey={props.stateKey} itemId={props.itemId ?? ""} testID={props.testID} streaming={props.streaming} />;
   if (props.name === "bosun-table") {
     const t = parseMarkdownTable(props.text);
     if (!t) return <Text class="font-mono text-xs text-code-fg">{props.text}</Text>;
-    return <DataTable table={() => t} stateKey={props.stateKey} store={props.store} testID={props.testID} />;
+    return <DataTable table={() => t} stateKey={props.stateKey} store={props.store} testID={props.testID} streaming={props.streaming} />;
   }
   if (props.name === "bosun-stats") {
     const r = parseStats(props.text);

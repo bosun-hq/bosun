@@ -59,15 +59,70 @@ export interface UsageStoreOptions {
   timeZone?: string;
   /** Read granularity; tests use small chunks to exercise line splitting. */
   chunkBytes?: number;
+  /** Maximum bytes buffered for a single JSONL line before skipping it. Defaults to 16 MiB. */
+  maxLineBytes?: number;
   /** An isolated import needs compact discovery totals, not project names or thread ids. */
   importRuntimes?: readonly string[];
 }
 
 const HEAD_BYTES = 4096;
-const IMPORT_MAX_LINE = 32 * 1024 ** 2;
+export const MAX_USAGE_LINE_BYTES = 16 * 1024 * 1024;
+const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
 const SCHEMA_VERSION = "4";
 const CODEX_NORMALIZATION_VERSION = 2;
 const HOUR_MS = 3_600_000;
+
+class BoundedLineReader {
+  private partial = "";
+  private skipping = false;
+
+  constructor(private readonly maxLineBytes: number) {}
+
+  get hasPartial(): boolean {
+    return this.partial.length > 0 || this.skipping;
+  }
+
+  push(text: string): string[] {
+    const out: string[] = [];
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      if (this.skipping) {
+        if (nl < 0) return out;
+        this.skipping = false;
+        pos = nl + 1;
+        continue;
+      }
+      if (nl < 0) {
+        const rem = text.length - pos;
+        if (this.partial.length + rem > this.maxLineBytes) {
+          this.partial = "";
+          this.skipping = true;
+        } else {
+          this.partial += pos === 0 ? text : text.slice(pos);
+        }
+        return out;
+      }
+      const segLen = nl - pos;
+      if (this.partial.length + segLen <= this.maxLineBytes) {
+        out.push(this.partial.length > 0 ? this.partial + text.slice(pos, nl) : text.slice(pos, nl));
+      }
+      this.partial = "";
+      pos = nl + 1;
+    }
+    return out;
+  }
+
+  flush(tail = ""): string[] {
+    const lines = tail ? this.push(tail) : [];
+    if (!this.skipping && this.partial.length > 0 && this.partial.length <= this.maxLineBytes) {
+      lines.push(this.partial);
+    }
+    this.partial = "";
+    this.skipping = false;
+    return lines;
+  }
+}
 
 interface FileRow {
   id: number;
@@ -172,24 +227,42 @@ export class UsageStore {
   private readonly native = new NativeUsage();
   private readonly timeZone: string;
   private readonly chunkBytes: number;
+  private readonly maxLineBytes: number;
+  private readonly persistent: boolean;
   private readonly dayFormat: Intl.DateTimeFormat;
   private readonly background: boolean;
   private readonly runtimeFilter: string;
+  private checkpointTimer: ReturnType<typeof setInterval> | undefined;
+  private closed = false;
   private sliceStarted = performance.now();
 
   constructor(path: string, options: UsageStoreOptions = {}) {
     this.background = !!options.importRuntimes;
+    this.persistent = path !== ":memory:";
     // Only the two JSONL readers persist requests here. Native rows come from this scan's selected sources.
     const claude = options.importRuntimes?.includes("claude"), codex = options.importRuntimes?.includes("codex");
     this.runtimeFilter = !this.background || (claude && codex) ? "" :
       claude ? "AND f.runtime = 'claude'" : codex ? "AND f.runtime = 'codex'" : "AND 0";
     this.chunkBytes = options.chunkBytes ?? (this.background ? 256 * 1024 : 8 * 1024 * 1024);
+    this.maxLineBytes = Math.max(1, options.maxLineBytes ?? MAX_USAGE_LINE_BYTES);
     this.db = new Database(path, { create: true });
     // Rows hold project paths: owner-only, before WAL/SHM files (which copy this mode) exist.
-    if (path !== ":memory:") chmodSync(path, 0o600);
+    if (this.persistent) chmodSync(path, 0o600);
     // The worker may wait for a writer. The daemon must stay responsive even during a long replay.
     if (this.background) this.db.exec("PRAGMA busy_timeout = 5000");
     this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA cache_size = -8000");
+    this.db.exec("PRAGMA temp_store = MEMORY");
+    if (this.persistent) {
+      this.db.exec("PRAGMA journal_size_limit = 33554432");
+      if (!this.background) {
+        this.checkpointTimer = setInterval(() => {
+          if (this.closed) return;
+          try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* busy or closing */ }
+        }, WAL_CHECKPOINT_INTERVAL_MS);
+        this.checkpointTimer.unref?.();
+      }
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS files (
@@ -274,6 +347,16 @@ export class UsageStore {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    if (this.persistent) {
+      try {
+        this.db.exec("PRAGMA busy_timeout = 0");
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } catch { /* another connection may hold a write lock */ }
+    }
     this.db.close();
   }
 
@@ -464,7 +547,9 @@ export class UsageStore {
     if (row.offset >= size) return;
 
     let offset = row.offset;
-    let chunk = this.chunkBytes;
+    const maxBuf = this.maxLineBytes + 1;
+    const baseChunk = Math.min(this.chunkBytes, maxBuf);
+    let chunk = baseChunk;
     const decoder = new TextDecoder();
     while (offset < size) {
       if (this.background) await this.yieldIfBusy();
@@ -473,15 +558,37 @@ export class UsageStore {
       const lastNewline = bytes.lastIndexOf(10);
       if (lastNewline < 0) {
         if (end >= size) break; // partial last line: wait for the writer
-        if (this.background && chunk >= IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
-        chunk *= 2; // one line longer than the chunk
+        if (chunk >= maxBuf) {
+          // Oversized single line: skip forward in bounded slices to the next newline instead of doubling unboundedly.
+          const skipStep = Math.min(Math.max(baseChunk, 64 * 1024), maxBuf);
+          let scan = end;
+          let nextOffset = -1;
+          while (scan < size) {
+            if (this.background) await this.yieldIfBusy();
+            const sliceEnd = Math.min(size, scan + skipStep);
+            const slice = await file.slice(scan, sliceEnd).bytes();
+            const nl = slice.indexOf(10);
+            if (nl >= 0) {
+              nextOffset = scan + nl + 1;
+              break;
+            }
+            scan = sliceEnd;
+          }
+          if (nextOffset < 0) break; // still-incomplete oversized trailing line: wait for the writer
+          stats.bytesRead += nextOffset - offset;
+          offset = nextOffset;
+          chunk = baseChunk;
+          watchSynchronousPhase("usage_commit", () => this.commitChunk(runtime, row.id, emptyBatch(), offset, ctx, stats));
+          continue;
+        }
+        chunk = Math.min(chunk * 2, maxBuf); // one line longer than the chunk, capped at maxLineBytes
         continue;
       }
       const batch = emptyBatch();
       watchSynchronousPhase("usage_parse", () => this.parseLines(runtime, decoder.decode(bytes.subarray(0, lastNewline)).split("\n"), ctx, batch, latestLimits));
       offset += lastNewline + 1;
       stats.bytesRead += lastNewline + 1;
-      chunk = this.chunkBytes;
+      chunk = baseChunk;
       watchSynchronousPhase("usage_commit", () => this.commitChunk(runtime, row.id, batch, offset, ctx, stats));
     }
     if (row.head_len < HEAD_BYTES && offset > 0) {
@@ -505,7 +612,7 @@ export class UsageStore {
     const input = createReadStream(row.path);
     const stream = createZstdDecompress({ chunkSize: 256 * 1024 });
     input.on("error", error => stream.destroy(error));
-    let tail = "";
+    const reader = new BoundedLineReader(this.maxLineBytes);
     let length = 0;
     let head: Uint8Array;
     try {
@@ -513,12 +620,11 @@ export class UsageStore {
         if (this.background) await this.yieldIfBusy();
         length += chunk.length;
         if (length > 1024 ** 3) return;
-        const lines = (tail + decoder.decode(chunk, { stream: true })).split("\n");
-        tail = lines.pop()!;
-        if (tail.length > IMPORT_MAX_LINE) return;
-        this.parseLines("codex", lines, context, batch, limits);
+        const lines = reader.push(decoder.decode(chunk, { stream: true }));
+        if (lines.length) this.parseLines("codex", lines, context, batch, limits);
       }
-      if (tail) this.parseLines("codex", [tail + decoder.decode()], context, batch, limits);
+      const remaining = reader.flush(decoder.decode());
+      if (remaining.length) this.parseLines("codex", remaining, context, batch, limits);
       const file = Bun.file(row.path);
       head = await file.slice(0, HEAD_BYTES).bytes();
       const after = await file.stat();
@@ -593,7 +699,7 @@ export class UsageStore {
     const batch = emptyBatch();
     const decoder = new TextDecoder();
     const head = new Uint8Array(row.head_len);
-    let partial = "";
+    const reader = new BoundedLineReader(this.maxLineBytes);
     let read = 0;
     for await (const bytes of file.slice(0, row.offset).stream()) {
       if (this.background) await this.yieldIfBusy();
@@ -602,12 +708,10 @@ export class UsageStore {
         if (read + bytes.length >= head.length && hashBytes(head) !== row.head) return null;
       }
       read += bytes.length;
-      const lines = (partial + decoder.decode(bytes, { stream: true })).split("\n");
-      partial = lines.pop()!;
-      if (this.background && partial.length > IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
-      watchSynchronousPhase("usage_parse", () => this.parseLines(runtime, lines, ctx, batch, latestLimits));
+      const lines = reader.push(decoder.decode(bytes, { stream: true }));
+      if (lines.length) watchSynchronousPhase("usage_parse", () => this.parseLines(runtime, lines, ctx, batch, latestLimits));
     }
-    return read === row.offset && !partial.length ? { ctx, batch } : null;
+    return read === row.offset && !reader.hasPartial ? { ctx, batch } : null;
   }
 
   /** A backup copy at an indexed owner path can supersede a provisional archive label. */
@@ -711,7 +815,7 @@ export class UsageStore {
     let start = 0;
     let line = "";
     while (start < offset) {
-      if (this.background && start >= IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
+      if (start >= this.maxLineBytes) return undefined;
       const end = Math.min(offset, start + chunk);
       const bytes = await file.slice(start, end).bytes();
       const newline = bytes.indexOf(10);
@@ -892,12 +996,11 @@ export class UsageStore {
       if (row.head_len && head !== row.head) continue;
       const decoder = new TextDecoder();
       const ctx: ClaudeFileContext = { account: null };
-      let partial = "";
+      const reader = new BoundedLineReader(this.maxLineBytes);
       for await (const bytes of file.slice(0, row.offset).stream()) {
         if (this.background) await this.yieldIfBusy();
-        const lines = (partial + decoder.decode(bytes, { stream: true })).split("\n");
-        partial = lines.pop()!;
-        if (this.background && partial.length > IMPORT_MAX_LINE) throw new Error("Usage log line exceeds the import limit");
+        const lines = reader.push(decoder.decode(bytes, { stream: true }));
+        if (!lines.length) continue;
         this.db.transaction(() => {
           for (const line of lines) {
             const { usage } = parseClaudeLine(line, ctx);

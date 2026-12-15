@@ -3,9 +3,9 @@
 import { describe, expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
 import type { IncomingTask, IncomingTaskEntry } from "../../apps/client/src/data/incoming-tasks";
-import { summarize } from "../../apps/client/src/data/record-view";
+import { summarize, taskItem } from "../../apps/client/src/data/record-view";
 import { SUBTASK_STATE_LABEL } from "../../apps/client/src/data/subtask-copy";
-import { attemptNumber, nextTaskBoardChange, taskBoard, taskBoardNeedsYou, taskGroup, type TaskBoard } from "../../apps/client/src/data/task-board";
+import { attemptNumber, nextTaskBoardChange, settleTaskItem, terminalTaskUpdates, taskBoard, taskBoardNeedsYou, taskGroup, type TaskBoard } from "../../apps/client/src/data/task-board";
 import type { Machine, SubtaskState, ThreadSummary } from "../../apps/client/src/data/types";
 
 const MAC = "dev_mac";
@@ -214,10 +214,150 @@ describe("the inbox", () => {
       resolved(request("tsk_dec"), "decline"),
       resolved(request("tsk_acc"), "accept"),
     ] });
-    expect(board.ended.map((c) => c.label).sort()).toEqual(["已拒绝", "已过期"]);
-    expect(board.pending).toMatchObject([{ label: "已接单", needsYou: false }]);
+    expect(board.ended.map((c) => c.label).sort()).toEqual(["已拒绝", "已接单", "已过期"]);
+    expect(board.ended.find(c => c.offer === "accepted")).toMatchObject({ state: null, needsYou: false });
+    expect(board.pending).toEqual([]);
     expect(board.active).toEqual([]);
   });
+
+  test.each(["claude", "codex"] as const)("a completed %s child settles a standalone accepted card", runtime => {
+    const task = "tsk_remote";
+    const attempt = task + ".a1";
+    const childId = "thr_target_child";
+    const signedHeader = header(childId, { thread: "thr_absent_parent", task, attempt });
+    const child = summarize(childId, VM, [
+      { ...signedHeader, data: { ...signedHeader.data, runtime } },
+      { item: "run_remote", kind: "run", ts: NOW - 1, status: "completed", data: { runtime } },
+    ]);
+    const accepted = resolved(request(task, 1, { runtime }), "accept");
+    const board = taskBoard({ threads: [child], incoming: [accepted], now: NOW });
+    expect(board.pending).toEqual([]);
+    expect(board.active).toEqual([]);
+    expect(board.ended).toMatchObject([{ state: "done", label: "完成",
+      childThreadId: childId, offer: "accepted", updatedAt: NOW - 1, needsYou: false }]);
+  });
+
+  test("a stale admitted parent accepts only unambiguous terminal evidence for the exact child", () => {
+    const id = "tsk_exact";
+    const binding = { task: id, attempt: id + ".a1", thread: "thr_p" };
+    const receipt = resolved(request(id), "accept");
+    const parent = thread("thr_p", MAC, [task(id, "accepted", { child: "thr_target" })]);
+    const child = summarize("thr_target", VM, [
+      { ...header("thr_target", binding), data: { parent: binding, runtime: "codex" } },
+      { item: "run", kind: "run", ts: NOW, status: "completed", data: { runtime: "codex" } },
+    ]);
+    const board = (threads: ThreadSummary[], incoming: IncomingTaskEntry[] = [receipt]) =>
+      taskBoard({ threads, incoming, now: NOW });
+    for (const entries of [[receipt], []]) {
+      expect(board([parent, child], entries).ended).toMatchObject([{ state: "done", needsYou: false, updatedAt: NOW }]);
+    }
+    for (const threads of [
+      [parent, child, { ...child, id: "thr_other" }],
+      [parent, { ...child, id: "thr_other" }],
+      [parent, { ...child, relationshipHeader: { ...child.relationshipHeader!, parent: { ...binding, attempt: id + ".a2" } } }],
+      [parent, { ...child, relationshipHeader: { ...child.relationshipHeader!, parent: { ...binding, thread: "thr_other" } } }],
+      [parent, { ...child, location: { ...child.location, machineId: MAC } }],
+      [parent, { ...child, writerRevoked: true as const }],
+      [parent, { ...child, historyUnavailable: true as const }],
+      [parent, { ...child, delegatedRun: { status: "interrupted" as const, at: NOW } }],
+    ]) expect(board(threads).pending).toMatchObject([{ state: "accepted" }]);
+    expect(board([parent, child], [resolved(request(id), "decline")]).pending).toMatchObject([{ state: "accepted" }]);
+    const cancelled = thread("thr_p", MAC, [task(id, "cancelled", { child: child.id })]);
+    expect(board([cancelled, child]).ended).toMatchObject([{ state: "cancelled" }]);
+  });
+
+  test("board, parent controls and timeline derive the same terminal receipt without changing the parent record", () => {
+    const id = "tsk_parent_receipt";
+    const binding = { thread: "thr_parent", task: id, attempt: id + ".a1" };
+    const record = task(id, "requested", { child: "thr_target", summary: "Waiting for target machine" });
+    const parent = thread(binding.thread, MAC, [record]);
+    const item = taskItem(record);
+    const receipt = resolved(request(id), "accept");
+    const child = summarize("thr_target", VM, [
+      { ...header("thr_target", binding), data: { parent: binding, runtime: "codex" } },
+      { item: "run", kind: "run", ts: NOW, status: "completed", data: { runtime: "codex" } },
+    ]);
+    for (const [status, state] of [["completed", "done"], ["failed", "failed"], ["cancelled", "cancelled"]] as const) {
+      const input = { threads: [parent, { ...child, delegatedRun: { status, at: NOW } }], incoming: [receipt], now: NOW };
+      const update = terminalTaskUpdates(input).get(parent.id)?.get(item.id);
+      const card = taskBoard(input).ended[0]!;
+      expect(card.state).toBe(state);
+      expect(card.parent?.subtask.state).toBe(state);
+      expect(card.latest).not.toBe(item.body);
+      expect(settleTaskItem(item, update)).toMatchObject({ state, body: card.latest, childThreadId: child.id });
+      expect(item.state).toBe("sending");
+      expect(parent.subtasks[0]!.state).toBe("sending");
+      for (const other of [
+        { ...item, attempt: id + ".a2" }, { ...item, task: "tsk_another" }, { ...item, id: "other" },
+        { ...item, childThreadId: "thr_other" }, { ...item, machineId: MAC }, { ...item, target: VM + " · Claude Code" },
+        { ...item, state: "waiting_approval" as const }, { ...item, state: "waiting_input" as const },
+        { ...item, state: "cancelled" as const }, { ...item, awaitingApproval: true as const },
+      ]) expect(settleTaskItem(other, update)).toBe(other);
+    }
+    const input = { threads: [parent, child], incoming: [receipt], now: NOW };
+    for (const incoming of [[], [pending(request(id))], [resolved(request(id), "decline")],
+      [receipt, pending(request(id, 2))], [resolved(request(id, 1, { source: VM }), "accept")]]) {
+      expect(terminalTaskUpdates({ ...input, incoming }).size).toBe(0);
+    }
+    // Neither an ambiguous match, a revoked writer nor a reused child thread during a retry is proof.
+    for (const threads of [
+      [parent, child, { ...child, id: "thr_duplicate" }], [{ ...parent, writerRevoked: true as const }, child],
+      [parent, { ...child, historyUnavailable: true as const }], [parent, { ...child, waiting: ["approval" as const] }],
+      [thread(parent.id, MAC, [record, task(id, "requested", { item: "item2", attempt: 2, child: child.id })]), child],
+    ]) expect(terminalTaskUpdates({ ...input, threads }).size).toBe(0);
+  });
+
+  test("active child evidence and queued parent evidence are kept, but nearby attempts cannot settle a receipt", () => {
+    const taskId = "tsk_remote";
+    const receipt = resolved(request(taskId), "accept");
+    const binding = { thread: "thr_p", task: taskId, attempt: taskId + ".a1" };
+    const run = { item: "run_remote", kind: "run", ts: NOW - 1, status: "running", data: {} } as const;
+    const child = thread("thr_target", VM, [run], binding);
+    const parent = thread("thr_p", MAC, [task(taskId, "queued", { child: child.id })]);
+    expect(taskBoard({ threads: [child], incoming: [receipt], now: NOW }).active).toMatchObject([
+      { state: "running", childThreadId: child.id },
+    ]);
+    expect(taskBoard({ threads: [child, parent], incoming: [receipt], now: NOW }).pending).toMatchObject([
+      { state: "queued", parent: { threadId: parent.id } },
+    ]);
+
+    const complete = { ...run, status: "completed" } as const;
+    const exact = thread("thr_target", VM, [complete], binding);
+    const otherAttempt = thread("thr_other_attempt", VM, [complete], { ...binding, attempt: taskId + ".a2" });
+    const wrongWriter = thread("thr_other_writer", MAC, [complete], binding);
+    const conflicting = thread("thr_conflicting", VM, [complete], binding);
+    const wrongParent = thread("thr_p", "dev_unrelated", []);
+    for (const threads of [[otherAttempt], [wrongWriter], [{ ...exact, writerRevoked: true as const }],
+      [exact, conflicting], [exact, wrongParent]]) {
+      const board = taskBoard({ threads, incoming: [receipt], now: NOW });
+      expect(board.pending).toEqual([]);
+      expect(board.active).toEqual([]);
+      expect(board.ended).toMatchObject([{ state: null, label: "已接单", needsYou: false }]);
+      expect(board.ended[0]!.childThreadId).toBeUndefined();
+    }
+  });
+
+  test.each([["approval_request", "waiting_approval"], ["question", "waiting_input"]] as const)(
+    "a verified %s on the child is counted even before the parent catches up", (kind, expected) => {
+      const taskId = "tsk_waiting";
+      const attempt = taskId + ".a2";
+      const parentId = "thr_p";
+      const child = thread("thr_target", VM, [
+        { item: "run_remote", kind: "run", ts: NOW - 2, status: "waiting", data: {} },
+        { item: "pending", kind, ts: NOW - 1, status: "waiting", data: {} },
+      ], { thread: parentId, task: taskId, attempt });
+      const offer = resolved(request(taskId, 2), "accept");
+      const parent = thread(parentId, MAC, [task(taskId, "waiting_approval")]);
+      for (const threads of [[child], [parent, child]]) {
+        const board = taskBoard({ threads, incoming: [offer], now: NOW });
+        expect(board.pending).toMatchObject([{ attempt, state: expected, childThreadId: child.id, needsYou: true }]);
+        expect(taskBoardNeedsYou(board)).toBe(1);
+      }
+      const other = { ...offer, request: request(taskId, 3) };
+      const unmatched = taskBoard({ threads: [child], incoming: [other], now: NOW });
+      expect(taskBoardNeedsYou(unmatched)).toBe(0);
+    },
+  );
 
   test("of several requests for one task, the latest attempt is the card", () => {
     const board = taskBoard({ threads: [], now: NOW, incoming: [

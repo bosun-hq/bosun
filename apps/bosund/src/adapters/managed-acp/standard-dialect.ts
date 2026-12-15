@@ -4,7 +4,7 @@ import { AcpRpcError } from "../acp/peer.ts";
 import type { ManagedAcpDialect } from "./dialect.ts";
 
 export const STANDARD_CLOSE = { termAfterMs: 2_000, killAfterMs: 2_000 } as const;
-export const STANDARD_IDLE_RELEASE_MS = 10 * 60_000;
+export const STANDARD_IDLE_RELEASE_MS = 5 * 60_000;
 export const STANDARD_LOGIN_TTL_MS = 10 * 60_000;
 
 export const STANDARD_SESSION_UPDATES = withTiers<"rendered" | "consumed" | "unhandled", typeof SESSION_UPDATES>(SESSION_UPDATES, {

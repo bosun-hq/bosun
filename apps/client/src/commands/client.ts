@@ -247,6 +247,11 @@ export class CommandClient {
     await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
   }
 
+  async setUsageConsent(target: string, allowedRuntimes: string[], ifRevision: number): Promise<void> {
+    const body = parseMachineSettingsCommand({ op: "machine_usage_consent_set", allowedRuntimes, ifRevision, expiresAt: Date.now() + 30_000 });
+    await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
+  }
+
   async renameMachine(target: string, name: string, ifRevision: number): Promise<void> {
     const body = parseMachineSettingsCommand({ op: "machine_rename", name, ifRevision, expiresAt: Date.now() + 30_000 });
     await this.sendTo(target, body, Math.min(30_000, this.resultTimeoutMs));
@@ -914,7 +919,7 @@ export class CommandClient {
       ...(mode === undefined ? {} : { mode }),
       ...(feedback === undefined ? {} : { feedback }),
       ...(profile === undefined ? {} : { profile }),
-    });
+    }, Math.min(30_000, this.resultTimeoutMs));
   }
 
   answer(target: string, thread: string, item: string, { request, bind }: RequestBinding, answer: QuestionAnswer,
@@ -1041,31 +1046,32 @@ export class CommandClient {
         }
       }
       if (!pending || pending.target !== envelope.from || pending.resultId !== envelope.id) return "drop";
+      let result: CommandResult;
       try {
-        const result = parseResult(body, pending.op, pending.attempt, pending.thread, pending.project,
+        result = parseResult(body, pending.op, pending.attempt, pending.thread, pending.project,
           pending.checkRowVersion, pending.checkoutRefusalDetails);
-        if (this.composerDrafts && (pending.op === "send" || pending.op === "answer" || pending.op === "task_send")) {
-          try {
-            const receipt = await this.composerDrafts.expected(envelope.id);
-            if (receipt && !await this.composerDrafts.record(receipt, result)) return "drop";
-          } catch {
-            // Resolve the live send from its verified result. Leave the reply in the
-            // mailbox so the encrypted checkpoint can learn the outcome on reconnect.
-            pending.finish(result);
-            throw new Error("Could not persist composer send result");
-          }
-        }
-        pending.finish(result);
       } catch (error) {
-        if (pending.op === TERMINAL_POLICY_SET || pending.op === RUNTIME_BILLING_SET || pending.op === RUNTIME_UPDATE_CHECKS_SET || pending.op === CONTINUE_IMPORT || pending.op === PR_CHECKOUT ||
-            pending.op === PROJECT_REMOVE || pending.op === THREAD_DELETE || pending.op === TASK_CANCEL || pending.op === TASK_REOPEN ||
-            pending.op === TASK_RETRY) {
-          pending.fail(error);
-          return "drop";
-        }
-        if (!MACHINE_SETTINGS_NETWORK_OPS.has(pending.op) && !TASK_POLICY_CLIENT_OPS.has(pending.op) && pending.op !== "pr.diff" && !isGitHubPreviewOp(pending.op) && !MCP_CLIENT_OPS.has(pending.op) && !pending.op.startsWith("scratch_")) throw error;
+        if (pending.op === "send") throw error;
         pending.fail(error);
+        if (MACHINE_SETTINGS_NETWORK_OPS.has(pending.op) || TASK_POLICY_CLIENT_OPS.has(pending.op) ||
+            pending.op === "pr.diff" || isGitHubPreviewOp(pending.op) || MCP_CLIENT_OPS.has(pending.op) ||
+            pending.op.startsWith("scratch_")) {
+          return "handled";
+        }
+        return "drop";
       }
+      if (this.composerDrafts && (pending.op === "send" || pending.op === "answer" || pending.op === "task_send")) {
+        try {
+          const receipt = await this.composerDrafts.expected(envelope.id);
+          if (receipt && !await this.composerDrafts.record(receipt, result)) return "drop";
+        } catch {
+          // Resolve the live send from its verified result. Leave the reply in the
+          // mailbox so the encrypted checkpoint can learn the outcome on reconnect.
+          pending.finish(result);
+          throw new Error("Could not persist composer send result");
+        }
+      }
+      pending.finish(result);
       return "handled";
     } catch (error) {
       if (!(error instanceof ProtocolError) || error.code === "list_behind") throw error;
@@ -1200,15 +1206,23 @@ export class CommandClient {
     return envelope;
   }
 
-  /** A short device-list write can block signing even on an active connection.
-   * Keep the id stable and wait only before a signed envelope exists. */
-  private sealForDelivery(target: string, body: OutgoingBody, id = commandId(), attempt = 0): CommandEnvelope | Promise<CommandEnvelope> {
+  /** A cold launch may need the local helper to reconnect before the device
+   * list can be verified. Wait only before signing. Each attempt checks the
+   * original recipient, membership, thread lifetime and client shutdown. */
+  private sealForDelivery(target: string, body: OutgoingBody, id = commandId(), attempt = 0,
+    until = Date.now() + 20_000): CommandEnvelope | Promise<CommandEnvelope> {
     try { return this.seal(target, body, id); }
     catch (error) {
-      const delay = [25, 75, 150, 300, 600][attempt];
-      if (delay === undefined || !(error instanceof ProtocolError) || error.code !== "list_behind" ||
-          (body.op !== "thread_create" && body.op !== "send" && body.op !== "usage_history_import")) throw error;
-      return new Promise(resolve => setTimeout(resolve, delay)).then(() => this.sealForDelivery(target, body, id, attempt + 1));
+      if (!(error instanceof ProtocolError) || error.code !== "list_behind") throw error;
+      const startup = body.op === "thread_create" || body.op === "send";
+      if (!startup && body.op !== "usage_history_import") throw error;
+      const backoff = [25, 75, 150, 300, 600][attempt] ?? (startup ? 500 : 0);
+      const delay = Math.min(backoff, until - Date.now());
+      if (delay <= 0 || attempt >= 44) throw error;
+      return new Promise(resolve => setTimeout(resolve, delay)).then(() => {
+        if (Date.now() > until) throw error;
+        return this.sealForDelivery(target, body, id, attempt + 1, until);
+      });
     }
   }
 

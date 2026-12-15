@@ -92,6 +92,13 @@
       "when": 1797001938887,
       "tag": "0012_account_key_vaults",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797304367039,
+      "tag": "0013_perf_indexes",
+      "breakpoints": true
     }
   ]
 }

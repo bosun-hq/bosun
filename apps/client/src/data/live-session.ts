@@ -2,7 +2,7 @@ import type { InteractivePreviewPlatform } from "./preview-bridge";
 import { LiveGitHubPreviews } from "./github-previews";
 import type { GitHubTarget } from "@bosun/protocol";
 import { AccountSettingsSubscription } from "@bosun/identity/account-settings";
-import { isStorageId } from "@bosun/crypto";
+import { isStorageId, type BlobReference } from "@bosun/crypto";
 import { createArtifactPublishPort, type PublishVault } from "./artifact-publish";
 import { hereNowPublisher, type PublishRequest } from "./here-now";
 import { verifyArtifactPlaintext, type ArtifactSourcePort, type ArtifactHostModule, type ArtifactStorageStore } from "./artifacts";
@@ -16,8 +16,9 @@ import {
   classifyUploadError,
   type AttachmentReadStage,
   type AttachmentStorageAvailability,
+  type WriterLocalAttachmentReader,
 } from "./attachment-storage";
-import { authenticateThreadMeta, isDeviceId, newThread, verifyMetadataCheckpoint, type CutoffItem, type ThreadMetaView } from "@bosun/identity";
+import { authenticateThreadMeta, isDeviceId, newThread, verifyMetadataCheckpoint, waitForPair, type CutoffItem, type ThreadMetaView } from "@bosun/identity";
 import { compareReadPosition, equalMetaCursor, HlcClock, isTerminalEnvelopeId, normalizePermissionMode, parseArtifactRecord, parseMetaCheckpoint, parseMetaEnvelope, ProtocolError, TICKET_MAX, type MetaDraft, type MetaStreamCursor, type MetaUpdate, type ReadPosition, type WorkStatus } from "@bosun/protocol";
 import { CommandClient } from "../commands/client";
 import { FirstMessageJournal } from "../commands/first-message-journal";
@@ -28,6 +29,7 @@ import { RelayConnection, type RelayConnectionOptions, type RelayMessage } from 
 import { sqliteChatSettings, type ChatSettingsBridge } from "./chatSettings";
 import { ComposerDraftJournal } from "./composer-draft-journal";
 import { LiveIncomingTasks } from "./live-incoming-tasks";
+import { isInboxHeader } from "./cached";
 import { LiveDevelopmentPorts } from "./live-development-ports";
 import { LiveFilePreviews } from "./live-files";
 import { LiveTerminalTransport, type TerminalAvailability, type TerminalTarget } from "./live-terminal";
@@ -56,7 +58,12 @@ type Options = Pick<RelayConnectionOptions, "url" | "liveRelayUrl" | "token" | "
   publishPlatform?: { vault: PublishVault; request: PublishRequest; scope: string };
   artifactPlatform?: { host?: ArtifactHostModule; storage?: ArtifactStorageStore };
   blobFetch?: typeof fetch;
+  writerLocalAttachment?: WriterLocalAttachmentReader;
   metadataCompactionRows?: number;
+  /** Maximum number of already-synced idle threads followed eagerly on startup; older idle threads follow on demand. Default: 12. */
+  maxEagerFollowThreads?: number;
+  /** Maximum number of threads kept fully hydrated in RecordProjection RAM. Default: 5. */
+  maxHotThreads?: number;
   removeMachine?: CommandActions["removeMachine"];
   localTerminalAccess?: DataSource["localTerminalAccess"];
   desktopProjectPicker?: DesktopProjectPicker;
@@ -69,6 +76,32 @@ const META_COMPACTION_TRIES = 3;
 const META_COMPACTION_RETRY_MS = 1_000;
 const SETTING_ACK_TIMEOUT_MS = 10_000;
 const S3_DELETE_OUTBOX_KEY = "s3.delete.outbox.v1";
+export const DEFAULT_MAX_EAGER_FOLLOW_THREADS = 12;
+const ACTIVE_SUBTASK_STATES = new Set(["running", "waiting", "waiting_approval", "waiting_input", "pending_policy"]);
+
+type CachedThreadHeader = {
+  id: string;
+  archived?: boolean;
+  header?: unknown;
+};
+
+function cachedHeaderUrgent(row: CachedThreadHeader): boolean {
+  const index = object(object(row.header).cachedIndex);
+  const status = object(index.status);
+  const badge = status.badge ?? index.badge;
+  if (badge === "running" || badge === "waiting_approval") return true;
+  if (Array.isArray(status.waiting) && status.waiting.length > 0) return true;
+  if (Array.isArray(status.subtasks) && status.subtasks.some(t => ACTIVE_SUBTASK_STATES.has(String(object(t).state)))) return true;
+  return false;
+}
+
+function cachedHeaderUpdatedAt(row: CachedThreadHeader): number {
+  const h = object(row.header);
+  const index = object(h.cachedIndex);
+  if (typeof index.updatedAt === "number") return index.updatedAt;
+  if (typeof h.updatedAt === "number") return h.updatedAt;
+  return 0;
+}
 
 type PendingS3DeleteItem = S3AttachmentRef & { attempts: number; failed: boolean };
 type PendingSettingAck = {
@@ -100,8 +133,14 @@ export class LiveSession {
   private readonly relay: RelayConnection;
   private pushRegistration: { settle(value: PushRegistrationResult): void } | undefined;
   private readonly identity: ClientIdentityPort;
+  private readonly store: ProjectionStore & Partial<ChatSettingsBridge>;
   private readonly onJoinAnnouncement: Options["onJoinAnnouncement"];
   private readonly projection: RecordProjection;
+  private readonly maxEagerFollowThreads: number;
+  private readonly deferredFollowThreads = new Set<string>();
+  private startupHeaders: Map<string, CachedThreadHeader> | null = null;
+  private startupEagerThreads: Set<string> | null = null;
+  private activeThreadId: string | null = null;
   private readonly publishLifetime = new AbortController();
   private readonly artifactPlatform?: Options["artifactPlatform"];
   private readonly unsubscribeArtifacts?: () => void;
@@ -162,16 +201,40 @@ export class LiveSession {
     return this.projection.verifiedRemovalCutoff(writer, thread => this.identity.recordContext(thread), sign);
   }
 
+  async readLocalAttachmentBlob(reference: BlobReference, signal: AbortSignal): Promise<Uint8Array> {
+    if (!this.localOnly) return unsupported();
+    if (this.relay.connection() !== "connected") {
+      let unsubscribe = () => {};
+      const connected = new Promise<void>(resolve => {
+        unsubscribe = this.relay.subscribe(event => {
+          if (event.type === "connection" && event.state === "connected") resolve();
+        });
+      });
+      try {
+        await waitForPair(connected, AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
+      } finally {
+        unsubscribe();
+      }
+    }
+    return this.blobs.legacy.download(reference, { signal });
+  }
+
   constructor(options: Options) {
-    const { identity, store, rasterizePdf, previewPlatform, artifactPlatform, publishPlatform, blobFetch, metadataCompactionRows, onJoinAnnouncement, localTerminalAccess, desktopProjectPicker, nativeHistoryConsent, ...transport } = options;
+    const { identity, store, rasterizePdf, previewPlatform, artifactPlatform, publishPlatform, blobFetch, writerLocalAttachment, metadataCompactionRows, maxEagerFollowThreads, maxHotThreads, onJoinAnnouncement, localTerminalAccess, desktopProjectPicker, nativeHistoryConsent, ...transport } = options;
     this.identity = identity;
+    this.store = store;
     this.artifactPlatform = artifactPlatform;
     this.compactionRows = metadataCompactionRows ?? META_COMPACTION_ROWS;
+    this.maxEagerFollowThreads = Math.max(1, maxEagerFollowThreads ?? DEFAULT_MAX_EAGER_FOLLOW_THREADS);
     const settingsClock = new HlcClock(identity.deviceId);
     this.onJoinAnnouncement = onJoinAnnouncement;
     this.legacyMetadata = transport.requestMetaHistory === true;
-    const projection = this.projection = new RecordProjection(store,
-      thread => this.blobs.snapshot(thread), (thread, writer) => identity.writerRevocation(thread, writer));
+    const projection = this.projection = new RecordProjection(
+      store,
+      thread => this.blobs.snapshot(thread),
+      (thread, writer) => identity.writerRevocation(thread, writer),
+      maxHotThreads !== undefined ? { maxHotThreads } : undefined,
+    );
     if (artifactPlatform) {
       this.unsubscribeArtifacts = projection.subscribe(event => {
         if (event.type === "item" && event.item.kind === "artifact" && event.item.state === "deleted") {
@@ -191,6 +254,7 @@ export class LiveSession {
     const forgetKey = identity.retireThreadKeys?.bind(identity);
     this.relay = new RelayConnection({
       ...transport,
+      activeThread: () => this.activeThreadId,
       log: line => console.warn(line),
       identity,
       ...(verifyDeletion && forgetKey && store.threadDeletionState && store.commitThreadDeletions && {
@@ -210,6 +274,7 @@ export class LiveSession {
       }),
       projection: {
         threads: () => projection.threads(),
+        recoveryThreadIds: () => projection.recoveryThreadIds(),
         thread: (thread) => projection.thread(thread),
         subscribe: (listener) => projection.subscribe(listener),
         cursor: (thread) => projection.cursor(thread),
@@ -226,6 +291,21 @@ export class LiveSession {
           }
           await this.refreshInbox(record.thread);
           return cursor;
+        },
+        applyRecords: async (records) => {
+          const thread = records[0]!.thread;
+          const previousEpoch = projection.committedTerminalThread(thread)?.epoch;
+          const cursors = await projection.applyRecordBatch(records, identity.recordContext(thread));
+          const lastCursor = cursors[cursors.length - 1]!;
+          metadata.head(thread, lastCursor.epoch);
+          if (previousEpoch !== lastCursor.epoch) void this.githubPreviews?.revalidate().catch(() => {});
+          this.terminals?.recheck();
+          if (sync && this.metadataEpochs.get(thread) !== lastCursor.epoch) {
+            this.metadataEpochs.set(thread, lastCursor.epoch);
+            await this.flushMetadata(thread);
+          }
+          await this.refreshInbox(thread);
+          return cursors;
         },
         applyFrame: (frame) => projection.applyFrame(frame.thread, (epoch, key) => identity.openFrame(frame.thread, frame, epoch, key))
           .catch((error: unknown) => {
@@ -304,6 +384,7 @@ export class LiveSession {
         this.relay.revalidatePrivateRoutes();
         this.ports?.recheck();
         this.terminals?.recheck();
+        this.emitInbox();
         this.userS3.refresh();
       },
       onThreadLive: () => {
@@ -733,15 +814,24 @@ export class LiveSession {
         return threads;
       },
       thread: async (thread) => {
+        this.activeThreadId = thread;
+        projection.setActiveThread(thread);
+        this.ensureFollowed(thread);
         const snapshot = await projection.thread(thread);
         metadata.observe(thread);
         void projection.attachmentBlobs(thread).then(ids =>
           projection.isDeleted(thread) ? undefined : this.blobs.touch(thread, ids)).catch(() => {});
         return snapshot;
       },
-      timeline: (...args) => projection.timeline(...args),
+      timeline: (id, ...rest) => {
+        this.ensureFollowed(id);
+        return projection.timeline(id, ...rest);
+      },
       workLogActivity: (...args) => projection.workLogActivity(...args),
-      around: (...args) => projection.around(...args),
+      around: (id, ...rest) => {
+        this.ensureFollowed(id);
+        return projection.around(id, ...rest);
+      },
       searchMessages: (...args) => projection.searchMessages(...args),
       status: () => projection.status(),
       watchWorktreeAccess: (listener) => files.watchWorktreeAccess(listener),
@@ -837,7 +927,7 @@ export class LiveSession {
         let stage: AttachmentReadStage = "record";
         try {
           signal?.throwIfAborted();
-          const record = await projection.record(thread, item);
+          const record = await projection.attachmentRecord(thread, item, attachmentId);
           signal?.throwIfAborted();
           if (!record) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
           if ((record.kind !== "user_message" && record.kind !== "tool_call" && record.kind !== "command" && record.kind !== "assistant_message") ||
@@ -846,13 +936,25 @@ export class LiveSession {
           }
           const attachment = record.data.attachments.map(object).find(value => value.id === attachmentId);
           if (!attachment) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
-          const { name, mime, size, blob, fileKey, storageId } = attachment;
+          const { name, mime, size, blob, fileKey, storageId, writerLocal } = attachment;
           if (typeof name !== "string" || typeof mime !== "string" || typeof size !== "number" ||
               typeof blob !== "string" || typeof fileKey !== "string") {
             throw new ProtocolError("attachment_corrupted", "校验失败（内容不一致）");
           }
           let bytes: Uint8Array;
-          if (storageId !== undefined) {
+          if (writerLocal === true) {
+            stage = "writer_local";
+            if (storageId !== undefined || (record.kind !== "tool_call" && record.kind !== "assistant_message")) {
+              throw new ProtocolError("attachment_corrupted", "校验失败（内容不一致）");
+            }
+            const writer = projection.committedWriter(thread);
+            const readSignal = signal ? AbortSignal.any([signal, this.publishLifetime.signal]) : this.publishLifetime.signal;
+            const local = writer && writerLocalAttachment && await writerLocalAttachment({
+              account: identity.account, relay: transport.url, writer, reference: { size, blob, fileKey },
+            }, readSignal);
+            if (!local) throw new ProtocolError("attachment_writer_local", "仅保存在生成它的设备上");
+            bytes = local;
+          } else if (storageId !== undefined) {
             stage = "external_s3";
             if (!isStorageId(storageId) || !this.userS3.knowsStorageId(storageId)) {
               throw new ProtocolError("unsupported_storage", "需要更新 Bosun");
@@ -868,6 +970,16 @@ export class LiveSession {
           }
           signal?.throwIfAborted();
           if (projection.isDeleted(thread)) throw new ProtocolError("attachment_expired", "附件已过期");
+          // A revocation or replacement can commit while the bytes are in flight.
+          if (record.kind === "tool_call" && record.status === "completed" && projection.isThreadHot(thread)) {
+            const current = projection.committedRecord(thread, item);
+            const refs = current?.data.attachments;
+            if (current !== record && !(current?.kind === "tool_call" && current.status === "completed" &&
+                Array.isArray(refs) && refs.map(object).some(ref => ref.id === attachmentId && ref.blob === blob &&
+                  ref.fileKey === fileKey && ref.storageId === storageId && ref.writerLocal === writerLocal))) {
+              throw new ProtocolError("attachment_not_synced", "附件已更新，请重新读取");
+            }
+          }
           return { bytes, name, mime };
         } catch (error) {
           if (signal?.aborted) throw new ProtocolError("cancelled", "已取消读取");
@@ -909,6 +1021,22 @@ export class LiveSession {
       },
       activeRun: (thread) => projection.activeRun(thread),
       record: (thread, item) => projection.record(thread, item),
+      waitForChildHeader: async (thread, expectedWriter) => {
+        if (projection.isDeleted(thread) || identity.writerRevocation(thread) || this.relay.connection() === "offline") return;
+        // Only a verified key grant can release a deferred subscription. Fresh
+        // grants arrive through the normal account stream and follow there.
+        try {
+          const writer = identity.cachedMetaContext(thread).keyring.writer;
+          if (writer && writer !== expectedWriter) return;
+          if (writer) this.ensureFollowed(thread);
+        } catch (error) {
+          if (!(error instanceof ProtocolError) || error.code !== "missing_key") throw error;
+        }
+        return projection.waitForThreadHeader(thread).catch(error => {
+          if (!(error instanceof ProtocolError) || error.code !== "unavailable") throw error;
+          return undefined;
+        });
+      },
       threadRecords: (thread) => projection.threadRecords(thread),
       timelineVersion: async (thread, item) => {
         const version = await projection.timelineVersion(thread, item);
@@ -1018,8 +1146,63 @@ export class LiveSession {
     }, Math.max(0, request.retryAt - Date.now()));
   }
 
+  /** Number of idle background threads deferred for on-demand relay subscription until selected. */
+  deferredFollowCount(): number {
+    return this.deferredFollowThreads.size;
+  }
+
+  /** Whether `thread` is currently deferred for on-demand relay subscription. */
+  isDeferredFollow(thread: string): boolean {
+    return this.deferredFollowThreads.has(thread);
+  }
+
+  private ensureFollowed(thread: string): void {
+    if (!this.deferredFollowThreads.delete(thread)) return;
+    if (this.projection.isDeleted(thread)) return;
+    if (this.identity.writerRevocation(thread)) return;
+    this.relay.follow(thread);
+    this.relay.retryRevokedHistory(thread);
+    void this.flushMetadata(thread).catch(() => {});
+  }
+
+  private async prepareStartupFollowPlan(): Promise<void> {
+    const raw = await this.store.listThreads().catch(() => []) as CachedThreadHeader[];
+    const headers = new Map<string, CachedThreadHeader>();
+    const eager = new Set<string>();
+    const idleCandidates: CachedThreadHeader[] = [];
+    for (const row of raw) {
+      if (!row || typeof row.id !== "string" || this.projection.isDeleted(row.id)) continue;
+      headers.set(row.id, row);
+      const urgent = row.id === this.activeThreadId || isInboxHeader(row) || cachedHeaderUrgent(row);
+      const hasPendingMeta = !urgent && this.metaSync ? (await this.metaSync.pending(row.id).catch(() => [])).length > 0 : false;
+      if (urgent || hasPendingMeta) eager.add(row.id);
+      else idleCandidates.push(row);
+    }
+    // Follow the most recent non-archived threads first, up to the eager follow cap.
+    idleCandidates.sort((a, b) => Number(a.archived === true) - Number(b.archived === true)
+      || cachedHeaderUpdatedAt(b) - cachedHeaderUpdatedAt(a));
+    for (const row of idleCandidates) {
+      if (eager.size >= this.maxEagerFollowThreads) break;
+      eager.add(row.id);
+    }
+    this.startupHeaders = headers;
+    this.startupEagerThreads = eager;
+  }
+
+  private shouldFollowDuringStartup(thread: string): { eager: boolean; checkInbox: boolean } {
+    const headers = this.startupHeaders;
+    const eagerSet = this.startupEagerThreads;
+    if (!headers || !eagerSet) return { eager: true, checkInbox: true };
+    const cached = headers.get(thread);
+    if (!cached) return { eager: true, checkInbox: true };
+    const inbox = isInboxHeader(cached);
+    const eager = thread === this.activeThreadId || inbox || eagerSet.has(thread);
+    return { eager, checkInbox: inbox };
+  }
+
   /** Accept local ownership of a signed edit until the relay returns a matching outcome. */
   async writeMeta(thread: string, update: MetaUpdate): Promise<void> {
+    this.ensureFollowed(thread);
     const cursor = await this.projection.metaWriteContext(thread);
     if (!cursor.seq) throw new ProtocolError("unknown_thread", "Metadata requires an applied thread head");
     const envelope = this.identity.signMeta(thread, cursor.epoch, update, cursor.parentThread);
@@ -1175,6 +1358,10 @@ export class LiveSession {
   setRelayForeground(foreground: boolean): void { this.relay.setForeground(foreground); }
 
   stop(): void {
+    this.deferredFollowThreads.clear();
+    this.startupHeaders = null;
+    this.startupEagerThreads = null;
+    this.activeThreadId = null;
     this.publishLifetime.abort();
     this.rejectPendingSettingAcks("Session stopped before storage setting acknowledgement");
     this.compactionRequests.clear();
@@ -1370,6 +1557,8 @@ export class LiveSession {
 
   private retireThreads(threads: readonly string[]): void {
     for (const thread of threads) {
+      this.deferredFollowThreads.delete(thread);
+      if (this.activeThreadId === thread) this.activeThreadId = null;
       this.blobs.retire(thread);
       this.identity.retireThreadKeys?.(thread);
       this.metadata.retire(thread);
@@ -1503,19 +1692,33 @@ export class LiveSession {
         this.discRefresh = false;
         this.directory.sync(identity.discoveryDirectory());
         this.directory.welcome(message.online);
+        await this.prepareStartupFollowPlan();
         const startCursor = !this.usedEnrollmentGrantCursor ? (identity.grantCursor?.() ?? 0) : 0;
         this.usedEnrollmentGrantCursor = true;
         if (startCursor > 0) {
-          for (const thread of identity.hydratedThreads?.() ?? []) {
+          const hydrated = [...(identity.hydratedThreads?.() ?? [])];
+          const active = this.activeThreadId;
+          const selected = active ? hydrated.indexOf(active) : -1;
+          if (selected > 0) hydrated.unshift(...hydrated.splice(selected, 1));
+          for (const thread of hydrated) {
             if (this.projection.isDeleted(thread)) continue;
             this.metadata.invalidate(thread);
-            if (identity.writerRevocation(thread)) this.revokedGrantThreads.add(thread);
-            else {
+            if (identity.writerRevocation(thread)) {
+              this.revokedGrantThreads.add(thread);
+              await this.refreshInbox(thread);
+              await this.flushMetadata(thread);
+              continue;
+            }
+            const plan = this.shouldFollowDuringStartup(thread);
+            if (plan.eager) {
+              this.deferredFollowThreads.delete(thread);
               this.relay.follow(thread);
               this.relay.retryRevokedHistory(thread);
+              if (plan.checkInbox) await this.refreshInbox(thread);
+              await this.flushMetadata(thread);
+            } else {
+              this.deferredFollowThreads.add(thread);
             }
-            await this.refreshInbox(thread);
-            await this.flushMetadata(thread);
           }
         }
         this.requestGrants(startCursor);
@@ -1568,13 +1771,22 @@ export class LiveSession {
           this.ports?.recheck();
           if (typeof thread === "string" && thread.startsWith("thr_") && identity.recordContext(thread).keyring.writer) {
             this.metadata.invalidate(thread);
-            if (this.initialGrants && identity.writerRevocation(thread)) this.revokedGrantThreads.add(thread);
-            else {
-              this.relay.follow(thread);
-              this.relay.retryRevokedHistory(thread);
+            if (this.initialGrants && identity.writerRevocation(thread)) {
+              this.revokedGrantThreads.add(thread);
+              await this.refreshInbox(thread);
+              await this.flushMetadata(thread);
+            } else {
+              const plan = this.initialGrants ? this.shouldFollowDuringStartup(thread) : { eager: true, checkInbox: true };
+              if (plan.eager) {
+                this.deferredFollowThreads.delete(thread);
+                this.relay.follow(thread);
+                this.relay.retryRevokedHistory(thread);
+                if (plan.checkInbox) await this.refreshInbox(thread);
+                await this.flushMetadata(thread);
+              } else {
+                this.deferredFollowThreads.add(thread);
+              }
             }
-            await this.refreshInbox(thread);
-            await this.flushMetadata(thread);
           }
         } catch (error) {
           // Unverifiable grants carry no usable key. Only a verified fork or a
@@ -1599,6 +1811,8 @@ export class LiveSession {
         if (more) this.requestGrants(next);
         else {
           this.initialGrants = false;
+          this.startupHeaders = null;
+          this.startupEagerThreads = null;
           for (const thread of this.revokedGrantThreads) {
             this.relay.follow(thread);
             this.relay.retryRevokedHistory(thread);

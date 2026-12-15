@@ -386,6 +386,53 @@ test("list_targets shows a profile runtime only where it can be delegated to, na
   expect((await call("list_targets", {})).machines[0].runtimes).toEqual(hidden.machines[0].runtimes);
 });
 
+test("Antigravity appears in list_targets and spawns with signed agy_native_default consent when advertised", async () => {
+  const { tasks, cards, caller } = fixture("agy-source");
+  // Enable agy_native_default on the target's agy runtime row
+  const agyTarget: TaskTarget = {
+    ...peer(),
+    runtimes: [
+      { id: "codex", models: ["test/model"], loggedIn: true, limited: false },
+      { id: "agy", models: ["gemini-4-neon"], loggedIn: true, limited: false, profiles: ["agy_native_default"] },
+      { id: "cursor", models: [], loggedIn: true, limited: false, profiles: ["cursor_native_default"] },
+    ],
+  };
+  const tools = new TaskTools(tasks, {
+    account, targets: () => [agyTarget], cap: () => "full_access",
+    authorize: (c, action, details, commit) => new Promise(resolve => {
+      cards.push({ action, details, caller: c, settle: answer => {
+        if (answer === "decline") return resolve(false);
+        commit(approver);
+        resolve(true);
+      } });
+    }),
+    send: async () => ({ outcome: "queued" }), read: async () => ({}), preflight: () => {}, wake: () => {},
+  });
+  let seq = 0;
+  const bound = tools.bind({ thread: "thr_parent", run: "run_parent", runtimeGen: "gen", mode: "full_access",
+    signal: new AbortController().signal, current: () => true, toolTimeoutSec: 180 });
+  const call: Call = async (tool, args) => JSON.parse((await bound(tool, args, ++seq, new AbortController().signal)).content[0]!.text);
+
+  const listed = await call("list_targets", {});
+  expect(listed.machines[0].runtimes).toEqual([
+    { id: "codex", models: ["test/model"], loggedIn: true, limited: false },
+    { id: "agy", models: ["gemini-4-neon"], loggedIn: true, limited: false, profile: "agy_native_default", userApproval: true },
+  ]);
+  // Non-child profile runtime (cursor) is still rejected
+  expect(await call("spawn_task", { target, project: "project", runtime: "cursor", text: "Nope" })).toEqual({ error: "unsupported_target" });
+
+  // Antigravity spawns under agy_native_default in approval_required with signed client consent
+  const pending = call("spawn_task", { target, project: "project", runtime: "agy", mode: "full_access", text: "Run on Antigravity" });
+  const card = await nextCard(cards, 1);
+  expect(card).toMatchObject({ action: "spawn_task", details: { runtime: "agy", profile: "agy_native_default", mode: "approval_required", orchestrationVersion: 1 } });
+  card.settle("approve");
+  const spawned = await pending;
+  expect(spawned).toMatchObject({ state: "requested" });
+  expect(tasks.parent(spawned.task)).toMatchObject({ profile: "agy_native_default", effectiveMode: "approval_required" });
+  expect(tasks.journal.profileAuthorization(spawned.attempt)).toMatchObject({ profile: "agy_native_default", client: approver, source: "approval" });
+  void caller;
+});
+
 test("a late signed dispatch rolls back approval but still settles expired", async () => {
   const { tasks, cards, caller, finish } = fixture("late");
   const { call } = caller("full_access");

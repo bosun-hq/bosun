@@ -357,7 +357,7 @@ test("R5-H3 mobile: mod+enter selects open @ menu item instead of sending", asyn
   expect(app.shows("id:timeline >> text:/@READ/")).toBe(false);
 });
 
-test("R5-H4: submitting after a dangling IME composition resets menu composing state", async () => {
+test("R5-H4: submitting after a dangling IME composition resets menu and global composing state", async () => {
   const app = await open("./testing/ComposerMenuApp.tsx", desktop);
   await app.waitFor("id:composer");
   await app.type("id:composer", "先发一条");
@@ -368,6 +368,20 @@ test("R5-H4: submitting after a dangling IME composition resets menu composing s
   // Menu must work immediately afterwards (not stuck in composing=true!)
   await app.type("id:composer", "/");
   await app.waitFor("id:composer-menu-cmd:model");
+  await app.clear("id:composer");
+
+  // Desktop native onSubmit (which only arrives when !hasMarkedText) clears stale IME state and sends,
+  // and subsequent mod+enter also works because global imeComposing was cleared.
+  await app.type("id:composer", "回车直发");
+  await app.compose("id:composer", "huiche");
+  await app.submit("id:composer");
+  await app.waitUntil(() => app.value("id:composer") === "");
+  await app.waitFor("id:timeline >> text:回车直发");
+
+  await app.type("id:composer", "命令回车发送");
+  await app.keyboard.press("mod+enter");
+  await app.waitUntil(() => app.value("id:composer") === "");
+  await app.waitFor("id:timeline >> text:命令回车发送");
 });
 
 test("R5-H5: directory drill-in works for directory names containing spaces", async () => {

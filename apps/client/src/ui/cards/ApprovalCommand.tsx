@@ -48,8 +48,8 @@ const readLines = (
 export function ApprovalCommand(props: {
   text: string;
   testID?: string;
-  /** Called with `text` ONLY once complete visible rendering is verified; called with `null` whenever unverified/clamped/reset. */
-  onRendered?: (text: string | null) => void;
+  /** Called with `text` ONLY once complete visible rendering is verified; called with `null` whenever unverified/clamped/failed/reset. */
+  onRendered?: (text: string | null, reason?: "failed" | "clamped" | "verifying") => void;
   /** Optional line clamp for collapsed preview of a short command; never unlocks when layout clamps past this count. */
   clampLines?: number;
   onClamp?: (clamped: boolean) => void;
@@ -81,8 +81,8 @@ export function ApprovalCommand(props: {
     watchdog = undefined;
   };
 
-  const lock = () => {
-    props.onRendered?.(null);
+  const lock = (reason: "failed" | "clamped" | "verifying" = "verifying") => {
+    props.onRendered?.(null, reason);
   };
 
   const startWatchdog = (gen: number, expectedText: string, currentMode: "single" | "lines") => {
@@ -96,7 +96,7 @@ export function ApprovalCommand(props: {
         enterFallback(expectedText);
       } else {
         status.set("failed");
-        lock();
+        lock("failed");
       }
     }, delay);
   };
@@ -104,7 +104,7 @@ export function ApprovalCommand(props: {
   const enterFallback = (expectedText: string) => {
     if (untracked(() => mode()) === "lines") {
       status.set("failed");
-      lock();
+      lock("failed");
       return;
     }
     generation++;
@@ -211,7 +211,7 @@ export function ApprovalCommand(props: {
     const clamp = props.clampLines;
     if (!expectedText) {
       status.set("failed");
-      lock();
+      lock("failed");
       return;
     }
     const lines = readLines(rawLines, { testID: props.testID, mode: "single", text: expectedText });
@@ -222,7 +222,7 @@ export function ApprovalCommand(props: {
       pendingSingle = null;
       status.set("clamped");
       props.onClamp?.(true);
-      lock();
+      lock("clamped");
       return;
     }
     if (clamp !== undefined) props.onClamp?.(false);
@@ -278,7 +278,7 @@ export function ApprovalCommand(props: {
       chunkPending.delete(index);
       clearWatchdog();
       status.set("failed");
-      lock();
+      lock("failed");
       return;
     }
     chunkPending.delete(index);
@@ -305,7 +305,7 @@ export function ApprovalCommand(props: {
         chunkLast.delete(index);
         clearWatchdog();
         status.set("failed");
-        lock();
+        lock("failed");
         return;
       }
       chunkPending.set(index, { text: chunk.text, metrics });
@@ -378,7 +378,7 @@ export function ApprovalCommand(props: {
   };
 
   const baseTextClass = () => props.textClass ?? "select-text font-mono text-[13px] leading-[18px] text-title";
-  const singleTextClass = () => props.clampLines === 3 ? `line-clamp-3 ${baseTextClass()}` : baseTextClass();
+  const singleTextClass = () => props.clampLines === 6 ? `line-clamp-6 ${baseTextClass()}` : props.clampLines === 3 ? `line-clamp-3 ${baseTextClass()}` : baseTextClass();
 
   return (
     <View

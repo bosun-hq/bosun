@@ -9,11 +9,12 @@ import {
   DeviceList, genesisEntry, isAccountId, isDeviceId, joinRequest, keyActiveEntry, keyCommit,
   keyEntry, newKey, openGrant, waitForPair, type DeviceEntry, type DeviceIdentity, type JoinRequest,
 } from "@bosun/identity";
-import { ProtocolError } from "@bosun/protocol";
+import { ProtocolError, type RecordBody } from "@bosun/protocol";
 import type { ArtifactHostModule, ArtifactStorageStore } from "../data/artifacts";
 import { LiveSession } from "../data/live-session";
 import type { PdfRasterizer } from "../data/pdf-preview";
 import type { InteractivePreviewPlatform } from "../data/preview-bridge";
+import { searchable } from "../data/record-view";
 import { ClientIdentity, type IdentitySettings } from "../identity";
 import { loadDeviceKeys, type DeviceKeyStore, type KeySlot } from "../identity/device-keys";
 import {
@@ -66,7 +67,8 @@ type StoredLocalRecord = Position & {
   threadId: string;
   itemId: string;
   item: unknown;
-  searchable: string;
+  /** Only stored for non-RecordBody rows; RecordBody rows derive search text lazily to avoid duplicating message text in RAM. */
+  searchable?: string;
 };
 
 type StoredLocalCursor = {
@@ -76,8 +78,80 @@ type StoredLocalCursor = {
   frameKey?: string | null;
 };
 
+export const DEFAULT_LOCAL_STORE_MAX_HOT_THREADS = 5;
+
+export interface IsolatedLocalModeStoreOptions {
+  /** Maximum hot threads retaining sorted row caches (and full record maps when `evictable` is true). Default: 5. */
+  maxHotThreads?: number;
+  /**
+   * True only when a durable backing store or relay can re-sync evicted threads on demand.
+   * When false (default in pure in-memory mode), full records are never discarded so unrecoverable data is never lost,
+   * while duplicate `searchable` text copies and cold sorted caches are still eliminated.
+   */
+  evictable?: boolean;
+  /** Invoked after a cold thread's in-RAM records and cursors are evicted (when `evictable: true`). */
+  onEvictThread?: (threadId: string) => void;
+}
+
+export type IsolatedLocalModeStore = ProjectionStore & ChatSettingsBridge & IdentitySettings & {
+  threadIds(): readonly string[];
+  setActiveThread(threadId: string | null): void;
+  hotRecordThreadCount(): number;
+  sortedCacheCount(): number;
+  recordCount(threadId: string): number;
+};
+
 function comparePos(a: Position & { itemId: string }, b: Position & { itemId: string }): number {
   return a.epoch - b.epoch || a.seq - b.seq || a.itemId.localeCompare(b.itemId);
+}
+
+function isRecordBodyLike(value: unknown): value is RecordBody {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return typeof obj.item === "string" && typeof obj.kind === "string" && typeof obj.status === "string" &&
+    obj.data !== null && typeof obj.data === "object" && !Array.isArray(obj.data);
+}
+
+function rowSearchable(row: StoredLocalRecord): string {
+  if (row.searchable !== undefined) return row.searchable;
+  if (!isRecordBodyLike(row.item)) return "";
+  try { return searchable(row.item); } catch { return ""; }
+}
+
+function patchSortedLocalRows(rows: StoredLocalRecord[], prev: StoredLocalRecord | undefined, next: StoredLocalRecord): void {
+  if (prev) {
+    let oldIdx = rows.length > 0 && rows[rows.length - 1]!.itemId === prev.itemId ? rows.length - 1 : -1;
+    if (oldIdx < 0) {
+      let lo = 0;
+      let hi = rows.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const diff = comparePos(rows[mid]!, prev);
+        if (diff === 0) { oldIdx = mid; break; }
+        if (diff < 0) lo = mid + 1;
+        else hi = mid - 1;
+      }
+    }
+    if (oldIdx >= 0) {
+      if (comparePos(prev, next) === 0 || (oldIdx === rows.length - 1 && (rows.length <= 1 || comparePos(rows[rows.length - 2]!, next) < 0))) {
+        rows[oldIdx] = next;
+        return;
+      }
+      rows.splice(oldIdx, 1);
+    }
+  }
+  if (rows.length === 0 || comparePos(rows[rows.length - 1]!, next) < 0) {
+    rows.push(next);
+    return;
+  }
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (comparePos(rows[mid]!, next) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  rows.splice(lo, 0, next);
 }
 
 /**
@@ -90,17 +164,29 @@ function comparePos(a: Position & { itemId: string }, b: Position & { itemId: st
 export function createIsolatedLocalModeStore(
   baseSettings: Pick<ChatSettingsBridge, "getSetting" | "setSetting">,
   prefix: string,
-): ProjectionStore & ChatSettingsBridge & IdentitySettings & { threadIds(): readonly string[] } {
+  options?: IsolatedLocalModeStoreOptions,
+): IsolatedLocalModeStore {
+  const maxHotThreads = Math.max(1, options?.maxHotThreads ?? DEFAULT_LOCAL_STORE_MAX_HOT_THREADS);
+  const evictable = options?.evictable === true;
+  const onEvictThread = options?.onEvictThread;
   const threads = new Map<string, StoredLocalThread>();
   const records = new Map<string, Map<string, StoredLocalRecord>>();
+  const sortedCache = new Map<string, StoredLocalRecord[]>();
+  const hotRecordThreads = new Set<string>();
   const cursors = new Map<string, Map<number, StoredLocalCursor>>();
   const metaEnvelopes = new Map<string, Map<string, unknown>>();
+  // In-memory metadata sync cursors & outbox (`meta.resume.v0:<thread>`): stays strictly in sync
+  // with in-memory `cursors` and `metaEnvelopes` so restarts replay persisted `local_relay_meta`
+  // from cursor 0 cleanly while live `readUpTo` / `workStatus` / `archived` / `pinned` / `title`
+  // edits queue, flush to local-relay.db, and apply immediately.
+  const metaSyncStates = new Map<string, { revision: number; json: string }>();
   const searchArchives = new Map<string, boolean>();
   const admittedReads = new Map<string, Set<string>>();
   const deletionCursors = new Map<string, number>();
   const tombstones = new Map<string, Map<string, { thread: string; digest: string; marker: unknown }>>();
   const frameCounters = new Map<string, Map<string, { counter: number; signedAt: number }>>();
   let frameWall = 0;
+  let activeThreadId: string | null = null;
 
   const isDeletedThread = (threadId: string): boolean => {
     for (const set of tombstones.values()) {
@@ -109,16 +195,71 @@ export function createIsolatedLocalModeStore(
     return false;
   };
 
-  const sortedThreadRows = (threadId: string): StoredLocalRecord[] => {
+  const pruneSortedCache = (protectId?: string): void => {
+    if (sortedCache.size <= maxHotThreads) return;
+    for (const candidateId of [...sortedCache.keys()]) {
+      if (sortedCache.size <= maxHotThreads) break;
+      if (candidateId === protectId || candidateId === activeThreadId) continue;
+      sortedCache.delete(candidateId);
+    }
+  };
+
+  const evictColdRecords = (protectId?: string): void => {
+    pruneSortedCache(protectId);
+    if (!evictable || hotRecordThreads.size <= maxHotThreads) return;
+    for (const candidateId of [...hotRecordThreads]) {
+      if (hotRecordThreads.size <= maxHotThreads) break;
+      if (candidateId === protectId || candidateId === activeThreadId) continue;
+      hotRecordThreads.delete(candidateId);
+      records.delete(candidateId);
+      cursors.delete(candidateId);
+      sortedCache.delete(candidateId);
+      try { onEvictThread?.(candidateId); } catch { /* eviction observer is isolated */ }
+    }
+  };
+
+  const touchRecordThread = (threadId: string): void => {
+    if (!records.has(threadId)) return;
+    hotRecordThreads.delete(threadId);
+    hotRecordThreads.add(threadId);
+    evictColdRecords(threadId);
+  };
+
+  const sortedThreadRows = (threadId: string, cacheResult = true): StoredLocalRecord[] => {
+    const cached = sortedCache.get(threadId);
+    if (cached) {
+      sortedCache.delete(threadId);
+      sortedCache.set(threadId, cached);
+      return cached;
+    }
     const map = records.get(threadId);
-    if (!map) return [];
-    return [...map.values()].sort(comparePos);
+    if (!map || map.size === 0) return [];
+    const sorted = [...map.values()].sort(comparePos);
+    if (cacheResult) {
+      sortedCache.set(threadId, sorted);
+      pruneSortedCache(threadId);
+    }
+    return sorted;
   };
 
   return {
     threadIds: () => [...threads.keys()],
+    setActiveThread: (threadId: string | null) => {
+      activeThreadId = threadId;
+      if (threadId) touchRecordThread(threadId);
+      evictColdRecords(threadId ?? undefined);
+    },
+    hotRecordThreadCount: () => hotRecordThreads.size,
+    sortedCacheCount: () => sortedCache.size,
+    recordCount: (threadId: string) => records.get(threadId)?.size ?? 0,
 
-    getSetting: (_account, key) => baseSettings.getSetting(null, `${prefix}${key}`),
+    getSetting: (account, key) => {
+      if (key.startsWith("meta.resume.v0:")) {
+        const stored = metaSyncStates.get(`${account ?? ""}\0${key}`);
+        return Promise.resolve(stored ? JSON.parse(stored.json) : null);
+      }
+      return baseSettings.getSetting(null, `${prefix}${key}`);
+    },
     setSetting: (_account, key, value) => baseSettings.setSetting(null, `${prefix}${key}`, value),
 
     async acceptFrame(thread, author, boot, n, at, now) {
@@ -127,14 +268,20 @@ export function createIsolatedLocalModeStore(
       const earliest = frameWall - FRAME_MAX_AGE_MS;
       const scopeKey = `${thread}\0${author}`;
       let boots = frameCounters.get(scopeKey);
+      if (boots) {
+        for (const [b, entry] of [...boots.entries()]) {
+          if (entry.signedAt < earliest) boots.delete(b);
+        }
+        if (boots.size === 0) {
+          frameCounters.delete(scopeKey);
+          boots = undefined;
+        }
+      }
+      if (at < earliest || at - frameWall > FRAME_MAX_FUTURE_MS) return "stale_frame";
       if (!boots) {
         boots = new Map();
         frameCounters.set(scopeKey, boots);
       }
-      for (const [b, entry] of [...boots.entries()]) {
-        if (entry.signedAt < earliest) boots.delete(b);
-      }
-      if (at < earliest || at - frameWall > FRAME_MAX_FUTURE_MS) return "stale_frame";
       const prev = boots.get(boot);
       if (prev && (n <= prev.counter || at < prev.signedAt)) return "replay";
       if (!prev && boots.size >= FRAME_MAX_BOOTS) return "too_many_boots";
@@ -170,6 +317,25 @@ export function createIsolatedLocalModeStore(
     },
 
     async applyProjection(batch) {
+      if (batch.metaSync?.length) {
+        const stagedRevisions = new Map<string, number>();
+        for (const state of batch.metaSync) {
+          const nextRevision = (state.value as { revision?: unknown } | null)?.revision;
+          if (!state.account || !state.thread || isDeletedThread(state.thread)
+              || !Number.isSafeInteger(state.revision) || state.revision < 0
+              || nextRevision !== state.revision + 1) {
+            throw new Error("Invalid metadata sync batch");
+          }
+          const mapKey = `${state.account}\0meta.resume.v0:${state.thread}`;
+          const currentRevision = stagedRevisions.has(mapKey)
+            ? stagedRevisions.get(mapKey)!
+            : (metaSyncStates.get(mapKey)?.revision ?? 0);
+          if (currentRevision !== state.revision) {
+            throw new Error("Metadata sync revision conflict");
+          }
+          stagedRevisions.set(mapKey, state.revision + 1);
+        }
+      }
       if (batch.threads) {
         for (const t of batch.threads) {
           if (isDeletedThread(t.id)) continue;
@@ -186,6 +352,8 @@ export function createIsolatedLocalModeStore(
         }
       }
       if (batch.records) {
+        const touchedThreads = new Set<string>();
+        const bulk = batch.records.length > 16;
         for (const r of batch.records) {
           if (isDeletedThread(r.threadId)) continue;
           let map = records.get(r.threadId);
@@ -193,15 +361,28 @@ export function createIsolatedLocalModeStore(
             map = new Map();
             records.set(r.threadId, map);
           }
-          map.set(r.itemId, {
+          const prev = map.get(r.itemId);
+          const stored: StoredLocalRecord = {
             threadId: r.threadId,
             itemId: r.itemId,
             epoch: r.epoch,
             seq: r.seq,
+            ...(r.firstEpoch !== undefined && { firstEpoch: r.firstEpoch }),
+            ...(r.firstSeq !== undefined && { firstSeq: r.firstSeq }),
+            ...(r.seedOrder !== undefined && { seedOrder: r.seedOrder }),
             item: r.item,
-            searchable: r.searchable,
-          });
+            // Derive search text lazily for RecordBody items to avoid retaining a duplicate copy of every message string.
+            ...(!isRecordBodyLike(r.item) && typeof r.searchable === "string" && r.searchable.length > 0 && { searchable: r.searchable }),
+          };
+          map.set(r.itemId, stored);
+          touchedThreads.add(r.threadId);
+          const cached = sortedCache.get(r.threadId);
+          if (cached) {
+            if (bulk) sortedCache.delete(r.threadId);
+            else patchSortedLocalRows(cached, prev, stored);
+          }
         }
+        for (const tid of touchedThreads) touchRecordThread(tid);
       }
       if (batch.cursors) {
         for (const c of batch.cursors) {
@@ -219,6 +400,11 @@ export function createIsolatedLocalModeStore(
           });
         }
       }
+      if (batch.metaSync?.length) {
+        for (const state of batch.metaSync) {
+          if (state.replaceProofs) metaEnvelopes.delete(state.thread);
+        }
+      }
       if (batch.metaEnvelopes) {
         for (const env of batch.metaEnvelopes) {
           if (isDeletedThread(env.thread)) continue;
@@ -228,6 +414,15 @@ export function createIsolatedLocalModeStore(
             metaEnvelopes.set(env.thread, map);
           }
           map.set(env.sig, env);
+        }
+      }
+      if (batch.metaSync?.length) {
+        for (const state of batch.metaSync) {
+          const mapKey = `${state.account}\0meta.resume.v0:${state.thread}`;
+          metaSyncStates.set(mapKey, {
+            revision: state.revision + 1,
+            json: JSON.stringify(state.value),
+          });
         }
       }
       if (batch.metaReadAdmissions) {
@@ -250,6 +445,7 @@ export function createIsolatedLocalModeStore(
     },
 
     async timeline(id, before, limit) {
+      touchRecordThread(id);
       const rows = sortedThreadRows(id);
       const filtered = before
         ? rows.filter((r) => comparePos(r, { ...before, itemId: before.itemId ?? "" }) < 0)
@@ -259,12 +455,14 @@ export function createIsolatedLocalModeStore(
     },
 
     async timelineAfter(id, after, limit) {
+      touchRecordThread(id);
       const rows = sortedThreadRows(id);
       const filtered = rows.filter((r) => comparePos(r, { ...after, itemId: after.itemId ?? "" }) > 0);
       return filtered.slice(0, Math.max(0, limit));
     },
 
     async timelineAround(id, itemId, limit) {
+      touchRecordThread(id);
       const rows = sortedThreadRows(id);
       const idx = rows.findIndex((r) => r.itemId === itemId);
       if (idx === -1) return null;
@@ -282,8 +480,11 @@ export function createIsolatedLocalModeStore(
       const hits: StoredLocalRecord[] = [];
       for (const t of threads.values()) {
         if (!includeArchived && (t.archived || searchArchives.get(t.id) === true)) continue;
-        for (const row of sortedThreadRows(t.id).reverse()) {
-          if (row.searchable.toLowerCase().includes(needle)) {
+        // Pass cacheResult=false so cross-thread search never fills sortedCache with every cold thread.
+        const rows = sortedThreadRows(t.id, false);
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const row = rows[i]!;
+          if (rowSearchable(row).toLowerCase().includes(needle)) {
             hits.push(row);
             if (hits.length >= limit) return hits;
           }
@@ -296,8 +497,10 @@ export function createIsolatedLocalModeStore(
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
       const hits: StoredLocalRecord[] = [];
-      for (const row of sortedThreadRows(id).reverse()) {
-        if (row.searchable.toLowerCase().includes(needle)) {
+      const rows = sortedThreadRows(id);
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i]!;
+        if (rowSearchable(row).toLowerCase().includes(needle)) {
           hits.push(row);
           if (hits.length >= limit) return hits;
         }
@@ -324,9 +527,17 @@ export function createIsolatedLocalModeStore(
         set.set(thread, { thread, digest: entry.digest, marker: entry.marker });
         threads.delete(thread);
         records.delete(thread);
+        sortedCache.delete(thread);
+        hotRecordThreads.delete(thread);
+        if (activeThreadId === thread) activeThreadId = null;
         cursors.delete(thread);
         metaEnvelopes.delete(thread);
+        metaSyncStates.delete(`${account}\0meta.resume.v0:${thread}`);
+        admittedReads.delete(`${account}\0${thread}`);
         searchArchives.delete(thread);
+        for (const key of [...frameCounters.keys()]) {
+          if (key.startsWith(`${thread}\0`)) frameCounters.delete(key);
+        }
       }
       const cur = deletionCursors.get(account) ?? 0;
       if (commit.next > cur) deletionCursors.set(account, commit.next);
@@ -505,7 +716,7 @@ export async function openNativeLocalSession(
   let currentLive: LiveSession | null = null;
   let starting: Promise<LocalMachineState> | undefined;
   let reconciling: Promise<void> | undefined;
-  let attaching: { abort: AbortController; done: Promise<void> } | undefined;
+  let attaching: { target: AttachedAccount; abort: AbortController; done: Promise<void> } | undefined;
   let intendedAccount: LocalAccountAttachment | undefined;
   let disabling = false;
   let projectReg: ReturnType<typeof localProjectRegistration> | undefined;
@@ -820,7 +1031,7 @@ export async function openNativeLocalSession(
       }
     };
     const done = reconnect().finally(() => { attaching = undefined; });
-    attaching = { abort, done };
+    attaching = { target, abort, done };
     return done;
   }
 
@@ -923,6 +1134,25 @@ export async function openNativeLocalSession(
     source: live.source,
     localMachine,
     localThreadIds: () => isolatedStore.threadIds(),
+    async readWriterAttachment({ account, relay, writer, reference }, abort) {
+      if (activeSignal.aborted) return null;
+      const signal = AbortSignal.any([activeSignal, abort]);
+      if (starting) await waitForPair(starting, signal);
+      if (state.status !== "ready" || state.device !== writer) return null;
+      const ownsAttachment = async () => {
+        const attached = await readAttachment(signal);
+        return state.status === "ready" && state.device === writer &&
+          attached?.account === account && attached.relay === relay && !attached.detachPending;
+      };
+      if (!await ownsAttachment()) {
+        const pending = attaching;
+        if (!pending || pending.target.account !== account || pending.target.relay !== relay) return null;
+        await waitForPair(pending.done, signal);
+        if (!await ownsAttachment()) return null;
+      }
+      const bytes = await live.readLocalAttachmentBlob(reference, signal);
+      return await ownsAttachment() ? bytes : null;
+    },
     attachSignedInAccount,
     detachSignedInAccount,
     close() {
@@ -937,6 +1167,6 @@ export async function openNativeLocalSession(
   };
   if (deps.bundledService !== false) return session;
   // Without a helper there is no daemon to attach to the account.
-  const { attachSignedInAccount: _attach, detachSignedInAccount: _detach, ...unserved } = session;
+  const { attachSignedInAccount: _attach, detachSignedInAccount: _detach, readWriterAttachment: _read, ...unserved } = session;
   return { ...unserved, localMachine: absentLocalMachine() };
 }

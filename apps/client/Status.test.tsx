@@ -19,45 +19,49 @@ test("the runtime quota turns amber at 15% remaining and the most limited accoun
   expect(resetIn(61 * 60_000, 0)).toBe("1h1m");
 });
 
-test("quota summary and detail show resets, limits, scheduled continues and stale accounts", async () => {
+test("quota summary and detail show unified progress bars, resets, limits, scheduled continues and exclude hidden/offline runtimes", async () => {
   const app = await start(1600, "./probe/StatusProbe.tsx"); // the bar is full width from 1300pt: window minus the 280pt sidebar
   await app.waitFor("id:quota:Claude Code");
-  // A limit stays visible as an empty meter. Its reset, account and scheduled continues are available in the detail.
+  // A limit stays visible as an empty meter. Hidden V1 runtimes (DSH) are excluded from bar and popover.
   expect(app.shows("id:quota-meter:Claude Code")).toBe(true);
   expect(app.shows("id:quota:Claude Code >> text:Claude")).toBe(true);
   expect(app.shows("id:quota:Claude Code >> text:0%")).toBe(true);
   expect(app.shows("id:quota:Claude Code >> text:1h20m")).toBe(true);
   expect(app.shows("id:quota-meter:Codex")).toBe(true);
   expect(app.shows("id:quota:Codex >> text:64%")).toBe(true);
-  expect(app.shows("id:quota:DSH >> text:¥3.20")).toBe(true);
+  expect(app.shows("id:quota:DSH")).toBe(false);
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
-  for (const value of ["Mac mini · 账号 1", "dev-vm · 账号 3", "MacBook Pro · 上次登录", "周五 18:00 自动继续 · 重构 relay 分页"]) {
+  // Unified header, refresh control, footer, and online-machine accounts only (offline MacBook Pro accounts excluded).
+  expect(app.shows("id:quota-details >> text:运行时用量")).toBe(true);
+  expect(app.shows("id:quota-details >> text:剩余额度")).toBe(true);
+  expect(app.shows("id:quota-popover-refresh")).toBe(true);
+  expect(app.shows("id:quota-details >> text:仅显示主力运行时")).toBe(true);
+  for (const value of ["Mac mini · 账号 1", "dev-vm · 账号 3", "周五 18:00 自动继续 · 重构 relay 分页"]) {
     expect(app.shows(`id:quota-details >> text:${value}`)).toBe(true);
   }
-  expect(app.shows("id:quota-details >> text:暂未获取额度")).toBe(true);
+  expect(app.shows("id:quota-details >> text:MacBook Pro · 上次登录")).toBe(false);
+  expect(app.shows("id:quota-details >> text:MacBook Pro · 旧账号")).toBe(false);
   expect(app.shows("id:quota-details >> text:额度未知")).toBe(false);
-  // A reset that is not today carries its day (the clock is Wednesday 16:25): 18:00 tonight is bare, Friday's is not.
-  // A window row that already dates the same reset (cl-2's five-hour 今天 18:00, cl-3's weekly) leaves the limit line bare.
-  expect(app.shows("id:quota-reset-date:cl-2:five_hour >> text:今天 18:00")).toBe(true);
-  expect(app.shows("id:quota-reset-date:cl-3:weekly >> text:11月27日 周五 18:00")).toBe(true);
   expect(app.shows("id:quota-details >> text:已达上限")).toBe(true);
   expect(app.shows("id:quota-details >> text:已达上限 · 18:00 重置")).toBe(false);
   expect(app.shows("id:quota-details >> text:已达上限 · 周五 18:00 重置")).toBe(false);
-  // One block per runtime, titled by it, with one 更新于 for the block; the rows carry compact times. A reading older than
-  // 30 minutes (#553) is named on its own account even under a fresh block, and nothing says 更新时间未知.
-  for (const [runtime, title] of [["Claude Code", "Claude 额度"], ["Codex", "Codex 额度"], ["DSH", "DSH 用量"]]) {
+  // One unified block per visible runtime with clean product titles ("Claude", "Codex") and logos.
+  for (const [runtime, title] of [["Claude Code", "Claude"], ["Codex", "Codex"]]) {
     expect(app.shows(`id:quota-block:${runtime} >> text:${title}`)).toBe(true);
     expect(app.shows(`id:quota-heading-logo:${runtime}`)).toBe(true);
   }
-  expect(app.texts().filter((t) => t.startsWith("更新于")).length).toBe(4); // three block headers and the 3 h old Claude account
+  expect(app.shows("id:quota-block:DSH")).toBe(false);
+  expect(app.texts().filter((t) => t.startsWith("更新于")).length).toBe(2);
   expect(app.texts()).not.toContain("更新时间未知");
-  expect(app.shows("id:quota-stale:claude-old")).toBe(true);
-  expect(app.shows("id:quota-stale:claude-1")).toBe(false);
-  expect(app.shows("id:quota-account:claude-old >> text:MacBook Pro · 旧账号")).toBe(true);
-  const rows = app.texts().filter((t) => /^(?:5 小时|每周|主窗口|次窗口|用量) · /.test(t));
-  expect(rows.length).toBeGreaterThan(0);
-  for (const t of rows) expect(t).toMatch(/ · (?:\d+d(?:\d+h)?|\d+h(?:\d+m)?|\d+m|待更新|重置时间未知)$/);
+  // Unified 4-column window rows carry short window labels and compact countdowns.
+  expect(app.shows("id:quota-block:Claude Code >> text:5小时")).toBe(true);
+  expect(app.shows("id:quota-block:Claude Code >> text:每周")).toBe(true);
+  expect(app.shows("id:quota-block:Codex >> text:主窗口")).toBe(true);
+  expect(app.shows("id:quota-block:Codex >> text:副窗口")).toBe(true);
+  const resets = app.texts().filter((t) => / 重置$/.test(t));
+  expect(resets.length).toBeGreaterThan(0);
+  for (const t of resets) expect(t).toMatch(/^(?:\d+d(?:\d+h)?|\d+h(?:\d+m)?|\d+m) 重置$/);
   await app.press("text:周五 18:00 自动继续 · 重构 relay 分页");
   await app.waitFor("id:split-tab:t-lim-relay");
   await app.waitFor("id:split-composer >> id:limit-strip:postponed");
@@ -68,16 +72,15 @@ test("quota summary and detail show resets, limits, scheduled continues and stal
   expect(app.shows("id:timeline >> text:等本账号重置")).toBe(false);
 });
 
-test("the quota popover dates each window's reset, and nothing without one", async () => {
+test("the quota popover shows compact reset countdowns for timed windows and empty reset text when unknown", async () => {
   const app = await start(1440, "./probe/StatusProbe.tsx");
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
-  // The probe's accounts (limitFixtures), on the Wednesday 2026-11-25 16:25 clock: within 24 hours the day is said, further away the date.
-  expect(app.shows("id:quota-reset-date:cl-1:five_hour >> text:今天 19:10")).toBe(true);
-  expect(app.shows("id:quota-reset-date:cl-1:weekly >> text:11月30日 周一 09:00")).toBe(true);
-  expect(app.shows("id:quota-reset-date:cx-1:secondary >> text:明天 08:00")).toBe(true);
-  // cl-3's five-hour window reports no reset (resetAt: null): no date, and nothing stands in for one.
-  expect(app.shows("id:quota-reset-date:cl-3:five_hour")).toBe(false);
+  // Timed windows show compact countdowns; cl-3's five-hour window (resetAt: null) leaves countdown empty.
+  expect(app.shows("id:quota-window-row:Claude Code:account:cl-1:five_hour >> text:2h30m 重置")).toBe(true);
+  expect(app.shows("id:quota-window-row:Claude Code:account:cl-1:weekly >> text:4d16h 重置")).toBe(true);
+  expect(app.shows("id:quota-window-row:Codex:account:cx-1:secondary >> text:15h20m 重置")).toBe(true);
+  expect(app.shows("id:quota-window-row:Claude Code:account:cl-3:five_hour >> text:/重置/")).toBe(false);
 });
 
 test("the quota popover's 用量页 button opens the usage page", async () => {
@@ -91,24 +94,22 @@ test("the quota popover's 用量页 button opens the usage page", async () => {
 test("folded readings remain in the detail popover, and a limited account remains in the bar", async () => {
   const app = await start(1600, "./probe/StatusProbe.tsx");
   await app.waitFor("id:quota-reset:Codex");
-  expect(app.shows("id:quota:DSH")).toBe(true);
-  await app.setViewport(1100, 900);
+  expect(app.shows("id:quota:Codex")).toBe(true);
   expect(app.shows("id:quota:DSH")).toBe(false);
-  expect(app.shows("id:status-quota-more >> text:+1")).toBe(true);
-  for (const target of ["id:quota-logo:Codex", "id:quota:Codex >> text:Codex", "id:status-quota-more >> text:+1"]) {
-    await app.drag(target, { x: 0, y: 0 });
-    await app.waitFor("id:quota-block:DSH");
-    await app.keyboard.press("escape");
-    await app.waitFor("id:quota-details", { state: "gone" });
-  }
   await app.setViewport(960, 900);
   expect(app.shows("id:quota:Claude Code >> id:quota-meter:Claude Code")).toBe(true);
   expect(app.shows("id:quota:Claude Code >> text:0%")).toBe(true);
-  expect(app.shows("id:status-quota-more >> text:+2")).toBe(true);
+  expect(app.shows("id:status-quota-more >> text:+1")).toBe(true);
   expect(app.shows("id:status-waiting")).toBe(true);
+  for (const target of ["id:quota-logo:Claude Code", "id:status-quota-more >> text:+1"]) {
+    await app.drag(target, { x: 0, y: 0 });
+    await app.waitFor("id:quota-block:Codex");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:quota-details", { state: "gone" });
+  }
   await app.press("id:status-quota");
   await app.waitFor("id:quota-details");
-  expect(app.shows("id:quota-details >> text:已启用运行时用量")).toBe(true);
+  expect(app.shows("id:quota-details >> text:运行时用量")).toBe(true);
   expect(app.shows("id:quota-details >> text:dev-vm · 账号 1")).toBe(true);
 });
 

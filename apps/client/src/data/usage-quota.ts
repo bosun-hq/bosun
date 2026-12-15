@@ -1,8 +1,8 @@
-import { runtimeLimitIsCurrent, type RuntimeLimitSummary } from "@bosun/identity";
+import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, type RuntimeLimitSummary, type RuntimeQuotaGroup } from "@bosun/identity";
 import { runtimeNames } from "./runtime-labels";
 import type { ConnectionState, Machine, Runtime } from "./types";
 import type { UsageFilter } from "./usageModel";
-import { runtimeById } from "./runtime-registry";
+import { isVisibleRuntime, runtimeById } from "./runtime-registry";
 
 export type RuntimeQuota = {
   runtime: Runtime;
@@ -10,6 +10,9 @@ export type RuntimeQuota = {
   login: "logged_in" | "logged_out" | "unknown";
   windows: RuntimeLimitSummary[];
   accounts?: { id: string; windows: RuntimeLimitSummary[] }[];
+  quotaGroups?: RuntimeQuotaGroup[];
+  /** Optional account-key-scoped physical log source id (`logsrc_*`) for host-level reporter dedup. */
+  sourceId?: string;
 };
 
 export type MachineQuota = Pick<Machine, "id" | "name"> & (
@@ -28,41 +31,72 @@ export function usageQuota(
     if (!online) return { id, name, state: "offline" };
     if (runtimes == null) return { id, name, state: "inventory_unknown" };
     let hasNativeQuota = false;
-    const reported = runtimes.flatMap<RuntimeQuota>(({ id: runtimeId, accountCount, login, limits, nativeUsage }) => {
+    const reported = runtimes.flatMap<RuntimeQuota>(({ id: runtimeId, accountCount, login, limits, quotaGroups: rawQuotaGroups, nativeUsage }) => {
+      if (!isVisibleRuntime(runtimeId)) return [];
       const runtime = runtimeNames[runtimeId];
       if (machine.machineSettings?.runtimePreferences?.disabled.includes(runtimeId)) return [];
       if (filter.runtime && filter.runtime !== runtime) return [];
-      const accounts = (activeOnly ? [] : machine.usage?.accounts ?? []).filter(account => account.runtime === runtimeId &&
+      const accounts = (activeOnly || login !== "logged_in" ? [] : machine.usage?.accounts ?? []).filter(account => account.runtime === runtimeId &&
         (!filter.account || account.id === filter.account)).map(({ id, windows }) => ({
         id,
         windows: windows.filter(window => window.observedAt <= now && runtimeLimitIsCurrent(window, now)),
       }));
+      const currentQuotaGroups = login === "logged_in" && !filter.account
+        ? (rawQuotaGroups ?? []).flatMap<RuntimeQuotaGroup>(group => {
+            const valid = group.windows.filter(window =>
+              (window.observedAt === undefined || window.observedAt <= now + USAGE_CLOCK_SKEW_MS) &&
+              runtimeLimitIsCurrent(window, now));
+            return valid.length > 0 ? [{ ...group, windows: valid }] : [];
+          })
+        : [];
       const windows = login === "logged_in" && !filter.account && !accounts.some(account => account.windows.length)
         ? limits.filter(limit => (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now)) : [];
+      const hasCurrentNativePercent = login === "logged_in" && (nativeUsage ?? []).some(item =>
+        item.unit === "%" &&
+        Number.isFinite(item.value) && item.value >= 0 && item.value <= 100 &&
+        item.at <= now + USAGE_CLOCK_SKEW_MS &&
+        runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now));
       if (!activeOnly && !filter.account && !windows.length && !accounts.some(a => a.windows.length) &&
-          nativeUsage?.length) {
+          !currentQuotaGroups.length && hasCurrentNativePercent) {
         hasNativeQuota = true;
         return [];
       }
-      if (accounts.length) return [{ runtime, accountCount, login, windows, accounts }];
-      return filter.account ? [] : [{ runtime, accountCount, login, windows }];
+      const rawSource = (machine.usage?.sources as Partial<Record<string, string>> | undefined)?.[runtimeId];
+      const sourceId = typeof rawSource === "string" ? rawSource : undefined;
+      const extra = {
+        ...(currentQuotaGroups.length > 0 && { quotaGroups: currentQuotaGroups }),
+        ...(sourceId && { sourceId }),
+      };
+      if (accounts.length) return [{ runtime, accountCount, login, windows, accounts, ...extra }];
+      return filter.account ? [] : [{ runtime, accountCount, login, windows, ...extra }];
     });
     return reported.length || hasNativeQuota ? { id, name, state: "reported", runtimes: reported } : { id, name, state: "no_runtime" };
   });
 }
 
-/** True when at least one online machine has a logged-in quota-bearing runtime (Claude/Codex) without current quota windows. */
+/** True when at least one online machine has a logged-in visible quota-bearing runtime without current quota windows. */
 export function hasMissingLiveQuota(machines: readonly Machine[], now: number): boolean {
   for (const machine of machines) {
     if (!machine.online || machine.presenceUnknown || machine.runtimes == null) continue;
     for (const runtime of machine.runtimes) {
+      if (!isVisibleRuntime(runtime.id)) continue;
+      if (machine.machineSettings?.runtimePreferences?.disabled.includes(runtime.id)) continue;
       if (!runtimeById(runtime.id)?.usage.liveQuota || runtime.login !== "logged_in") continue;
       const hasRuntimeWindow = runtime.limits.some(limit =>
         (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now));
       const hasAccountWindow = (machine.usage?.accounts ?? []).some(account =>
         account.runtime === runtime.id &&
         account.windows.some(window => window.observedAt <= now && runtimeLimitIsCurrent(window, now)));
-      if (!hasRuntimeWindow && !hasAccountWindow) return true;
+      const hasGroupWindow = (runtime.quotaGroups ?? []).some(group =>
+        group.windows.some(window =>
+          (window.observedAt === undefined || window.observedAt <= now + USAGE_CLOCK_SKEW_MS) &&
+          runtimeLimitIsCurrent(window, now)));
+      const hasNativePercent = (runtime.nativeUsage ?? []).some(item =>
+        item.unit === "%" &&
+        Number.isFinite(item.value) && item.value >= 0 && item.value <= 100 &&
+        item.at <= now + USAGE_CLOCK_SKEW_MS &&
+        runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now));
+      if (!hasRuntimeWindow && !hasAccountWindow && !hasGroupWindow && !hasNativePercent) return true;
     }
   }
   return false;
@@ -78,13 +112,33 @@ export function quotaObservationDigest(machines: readonly Machine[], now: number
   for (const machine of machines) {
     if (!machine.online || machine.presenceUnknown) continue;
     for (const runtime of machine.runtimes ?? []) {
+      if (!isVisibleRuntime(runtime.id)) continue;
+      if (machine.machineSettings?.runtimePreferences?.disabled.includes(runtime.id)) continue;
       for (const limit of runtime.limits) {
         if ((limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now)) {
           note(`${machine.id}:${runtime.id}`, limit.observedAt ?? 0);
         }
       }
+      for (const group of runtime.quotaGroups ?? []) {
+        for (const window of group.windows) {
+          if ((window.observedAt === undefined || window.observedAt <= now + USAGE_CLOCK_SKEW_MS) &&
+              runtimeLimitIsCurrent(window, now)) {
+            note(`${machine.id}:${runtime.id}:group:${group.key}`, window.observedAt ?? 0);
+          }
+        }
+      }
+      for (const item of runtime.nativeUsage ?? []) {
+        if (item.unit === "%" &&
+            Number.isFinite(item.value) && item.value >= 0 && item.value <= 100 &&
+            item.at <= now + USAGE_CLOCK_SKEW_MS &&
+            runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now)) {
+          note(`${machine.id}:${runtime.id}:native:${item.label}`, item.at);
+        }
+      }
     }
     for (const account of machine.usage?.accounts ?? []) {
+      if (!isVisibleRuntime(account.runtime)) continue;
+      if (machine.machineSettings?.runtimePreferences?.disabled.includes(account.runtime)) continue;
       for (const window of account.windows) {
         if (window.observedAt <= now && runtimeLimitIsCurrent(window, now)) {
           note(`${machine.id}:${account.runtime}:${account.id}`, window.observedAt);

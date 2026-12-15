@@ -100,6 +100,7 @@ export function createComposerMenu(options: ComposerMenuOptions) {
   const prefix = options.testIDPrefix ?? "composer-menu";
   const mentions = signal<MentionToken[]>([]);
   const cursor = signal<number | null>(null);
+  const selStart = signal<number | null>(null);
   const rangeSelected = signal(false);
   const focused = signal(false);
   const composing = signal(false);
@@ -164,11 +165,13 @@ export function createComposerMenu(options: ComposerMenuOptions) {
       }
       if (current === "") {
         cursor.set(0);
+        selStart.set(0);
         rangeSelected.set(false);
         dismissed.set(null);
         activeFileStart.set(null);
       } else if (cursor() !== null && cursor()! > current.length) {
         cursor.set(current.length);
+        selStart.set(Math.min(selStart() ?? current.length, current.length));
       }
     });
   });
@@ -187,6 +190,7 @@ export function createComposerMenu(options: ComposerMenuOptions) {
         focused.set(false);
         composing.set(false);
         cursor.set(null);
+        selStart.set(null);
         rangeSelected.set(false);
         caretBounds.set(null);
         dismissed.set(null);
@@ -466,6 +470,7 @@ export function createComposerMenu(options: ComposerMenuOptions) {
     lastDraft = nextText;
     mentions.set(nextTokens);
     cursor.set(nextCursor);
+    selStart.set(nextCursor);
     rangeSelected.set(false);
     inputFocused = true;
     focused.set(true);
@@ -598,13 +603,36 @@ export function createComposerMenu(options: ComposerMenuOptions) {
     lastDraft = reconciled.text;
     mentions.set(reconciled.tokens);
     cursor.set(inferred);
+    selStart.set(inferred);
     rangeSelected.set(false);
     options.setDraft(reconciled.text);
   };
 
   const onSelectionChange = (e: { start: number; end: number }) => {
-    cursor.set(e.end);
-    rangeSelected.set(e.start !== e.end);
+    const lo = Math.min(e.start, e.end);
+    const hi = Math.max(e.start, e.end);
+    selStart.set(lo);
+    cursor.set(hi);
+    rangeSelected.set(lo !== hi);
+  };
+
+  /** Inserts plain pasted text at the tracked selection range (controlled fallback for platforms where
+   * native `InputRef.insertText` is unsupported, e.g. macOS AppKit), preserving mention offsets and caret. */
+  const insertText = (text: string) => {
+    if (!text) return;
+    const current = untracked(options.draft);
+    const rawEnd = untracked(cursor);
+    const rawStart = untracked(selStart);
+    const to = rawEnd === null ? current.length : Math.max(0, Math.min(rawEnd, current.length));
+    const from = rawStart === null ? to : Math.max(0, Math.min(rawStart, to));
+    const nextText = current.slice(0, from) + text + current.slice(to);
+    const nextCursor = from + text.length;
+    const delta = text.length - (to - from);
+    const nextTokens = untracked(mentions)
+      .filter((t) => t.end <= from || t.start >= to)
+      .map((t) => (t.start >= to ? { ...t, start: t.start + delta, end: t.end + delta } : t));
+    activeFileStart.set(null);
+    commitDraft(nextText, nextCursor, nextTokens);
   };
 
   const onCaretMove = (e: { pageBounds: Bounds }) => {
@@ -705,6 +733,7 @@ export function createComposerMenu(options: ComposerMenuOptions) {
     selectableCount,
     onChange,
     onSelectionChange,
+    insertText,
     onCaretMove,
     onFocus,
     onBlur,

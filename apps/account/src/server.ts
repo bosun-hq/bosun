@@ -124,6 +124,7 @@ interface Conn {
   nextPing: number;
   pongBy?: number;
   sendBuffer?: { bytes: number; deadline: number };
+  drainWaiters?: Array<() => void>;
 }
 type WS = ServerWebSocket<Conn>;
 
@@ -231,11 +232,13 @@ export function serveRelay(
     return diff === 0;
   };
   const devices = new Map<string, Set<WS>>(); // (account, device) -> sockets
+  const accountSockets = new Map<string, Set<WS>>(); // account (or "" for dev) -> authenticated sockets
   const subscribers = new Map<string, Map<WS, Sub>>(); // account/thread -> socket -> subscription
   const deviceListSubscribers = new Map<string, Set<WS>>();
   const discoverySubscribers = new Map<string, Set<WS>>();
   const settingsSubs = new Map<string, Set<WS>>(); // account -> signed devices that requested account settings
   const lists = new Map<string, DeviceList>(); // cache of recently used verified device lists
+  const threadWriterCache = new Map<string, string>(); // single-node SQLite cache: account/thread -> active writer
   const connections = new Set<WS>();
   const writes = new Set<Promise<unknown>>();
   let accepting = true;
@@ -245,6 +248,19 @@ export function serveRelay(
   let deviceOrdinal = 0;
   const deviceKey = (account: string | undefined, device: string) => `${account ?? ""}/${device}`;
   const socketsFor = (account: string | undefined, device: string) => devices.get(deviceKey(account, device)) ?? [];
+  const socketsForAccount = (account: string | undefined) => accountSockets.get(account ?? "") ?? [];
+  const cacheThreadWriter = (account: string, thread: string, writer: string) => {
+    const key = `${account}/${thread}`;
+    threadWriterCache.delete(key);
+    threadWriterCache.set(key, writer);
+    if (threadWriterCache.size > 4096) threadWriterCache.delete(threadWriterCache.keys().next().value!);
+  };
+  const flushDrainWaiters = (ws: WS) => {
+    const waiters = ws.data.drainWaiters;
+    if (!waiters?.length) return;
+    delete ws.data.drainWaiters;
+    for (const wake of waiters) wake();
+  };
   const socketMatches = (ws: WS, account: string) => ws.data.mode === "dev" || ws.data.account === account;
   const threadKey = (ws: WS, thread: string) => `thr:${ws.data.account ? ws.data.account + "/" : ""}${thread}`;
   const stats = {
@@ -338,6 +354,7 @@ export function serveRelay(
   function closeSocket(ws: WS, code: number, reason: string, finalText?: string) {
     if (!isOpen(ws)) return;
     ws.data.closing = true;
+    flushDrainWaiters(ws);
     try {
       if (finalText !== undefined) sendText(ws, finalText);
     } finally {
@@ -388,8 +405,8 @@ export function serveRelay(
     const at = now();
     if (account) void trackWrite(Promise.resolve(store.setLastSeen(account, device, at))).catch(() => { stats.handler_errors_total++; });
     const text = JSON.stringify({ v: 0, t: "presence", device, online, lastSeen: at });
-    for (const ws of connections) {
-      if (ws.data.account !== account || !isOpen(ws)) continue;
+    for (const ws of socketsForAccount(account)) {
+      if (!isOpen(ws)) continue;
       // Signed peers use presence changes to discard live direct capabilities.
       if (ws.data.mode === "device") must(ws, text);
       else if (ws.data.mode === "dev") sendText(ws, text);
@@ -410,9 +427,26 @@ export function serveRelay(
     if (status === 0) { overload(ws, "backpressure"); return "dropped"; }
     return status === -1 ? "pressure" : "ok";
   };
-  /** Poll only while sending is blocked. There are at most maxPendingMessages polls per socket. */
+  /** Event-driven backpressure wait woken immediately by Bun's WebSocket `drain` callback. */
   async function waitDrain(ws: WS) {
-    while (canRead(ws) && ws.getBufferedAmount() > 0) await Bun.sleep(25);
+    while (canRead(ws) && ws.getBufferedAmount() > 0) {
+      await new Promise<void>(resolve => {
+        const list = ws.data.drainWaiters ??= [];
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const i = list.indexOf(finish);
+          if (i >= 0) list.splice(i, 1);
+          finish();
+        }, 25);
+        list.push(finish);
+      });
+    }
   }
   /** Live fanout: only to subscribers that finished catch-up, so nobody sees a record before earlier ones. */
   const live = (thread: string, except: WS, text: string, rec?: { epoch: number; seq: number }) => {
@@ -591,9 +625,10 @@ export function serveRelay(
 
   function publishDeletion(ws: WS, account: string, row: DeletionRow, list: DeviceList) {
     const entry = readDeletionMarker(row.marker);
-    for (const peer of connections) {
+    threadWriterCache.delete(`${account}/${entry.thread}`);
+    for (const peer of socketsForAccount(account)) {
       const sub = peer.data.deletionReplay;
-      if (!sub?.live || peer.data.account !== account || !canRead(peer) ||
+      if (!sub?.live || !canRead(peer) ||
           !list.isActive(peer.data.device!)) continue;
       if (sub.next + 1 !== row.position) {
         closeSocket(peer, 1012, "deletion journal changed");
@@ -623,6 +658,8 @@ export function serveRelay(
           const install = () => store.deletions.install(account, device, msg, raw);
           const { row, inserted } = await (blobs ? blobs.serialize(account, install) : install());
           const marker = readDeletionMarker(row.marker);
+          // Evict cached writer immediately on deletion commit before any awaits or replay checks.
+          threadWriterCache.delete(`${account}/${marker.thread}`);
           // Stop old readers and publish the committed marker in the account actor, even if the writer disconnected.
           if (inserted) publishDeletion(ws, account, row, await listOf(account));
           must(ws, JSON.stringify(deletionReply(marker.thread, row)));
@@ -1013,14 +1050,19 @@ export function serveRelay(
       if (account) {
         const reject = (code: string) => send(ws, { v: 0, t: "error", code, thread: env.thread });
         if (!await canWrite(ws)) return;
-        if (await store.deletions.lookup(account, env.thread)) return reject("thread_deleted");
-        const head = await store.head(env.thread, account);
-        if (!head) return reject("wrong_account");
+        let writer = store instanceof Store ? threadWriterCache.get(`${account}/${env.thread}`) : undefined;
+        if (writer === undefined) {
+          if (await store.deletions.lookup(account, env.thread)) return reject("thread_deleted");
+          const head = await store.head(env.thread, account);
+          if (!head) return reject("wrong_account");
+          writer = head.writer;
+          if (store instanceof Store) cacheThreadWriter(account, env.thread, writer);
+        }
         const list = await listOf(account);
-        if (!list.isActive(head.writer)) return reject("revoked_device");
+        if (!list.isActive(writer)) return reject("revoked_device");
         const author = list.requireActive(env.author);
         // Only the writer can send machine frames. Readers still verify the encrypted frame kind.
-        if (author.role === "machine" && env.author !== head.writer) return reject("not_writer");
+        if (author.role === "machine" && env.author !== writer) return reject("not_writer");
       }
       live(env.thread, ws, text); // ephemeral: subscribers still catching up do not get frames
     });
@@ -1054,7 +1096,7 @@ export function serveRelay(
   function cacheList(account: string, list: DeviceList): DeviceList {
     lists.delete(account);
     lists.set(account, list);
-    if (lists.size > 32) lists.delete(lists.keys().next().value!);
+    if (lists.size > 4096) lists.delete(lists.keys().next().value!);
     return list;
   }
   // An admitted write may outlive its socket. Recheck authority at commit after any actor wait.
@@ -1161,8 +1203,7 @@ export function serveRelay(
       // Registration can claim a legacy account while an actor write is pending.
       if (ws.data.mode === "dev" && await relayAccount(store, env.account)) return reject("wrong_account");
       const previous = await listOf(env.account);
-      const list = new DeviceList(env.account);
-      for (const entry of previous.entries) list.append(entry);
+      const list = previous.clone();
       try {
         const recipients = env.op === "key_active" ? await store.accountGrantRecipients(env.account, env.key) : undefined;
         list.append(env, { checkKeyActivation() {
@@ -1500,8 +1541,7 @@ export function serveRelay(
           if (support.device !== devices[index]) return recoveryError("invalid_support", 400);
         }
       } catch { return recoveryError("invalid_support", 400); }
-      const updated = new DeviceList(account);
-      for (const existing of current.entries) updated.append(existing);
+      const updated = current.clone();
       try { updated.append(entry); } catch (error) { return recoveryError(errorCode(error), 400); }
       let outcome;
       try { outcome = await rotation.commit(entry, hash, envelope, at); }
@@ -1608,8 +1648,11 @@ export function serveRelay(
       for (const item of pendingAnnouncements.get(account) ?? []) pendingRvToAccount.delete(item.rv);
       pendingAnnouncements.delete(account);
       recoverySupport.clearAccount(account);
-      for (const ws of connections) {
-        if (ws.data.account === account) closeSocket(ws, 4403, "disabled");
+      for (const key of threadWriterCache.keys()) {
+        if (key.startsWith(`${account}/`)) threadWriterCache.delete(key);
+      }
+      for (const ws of [...socketsForAccount(account)]) {
+        closeSocket(ws, 4403, "disabled");
       }
     },
   }) : undefined;
@@ -1654,9 +1697,12 @@ export function serveRelay(
     const key = deviceKey(account, device);
     if (!devices.has(key)) devices.set(key, new Set());
     devices.get(key)!.add(ws);
+    const accKey = account ?? "";
+    if (!accountSockets.has(accKey)) accountSockets.set(accKey, new Set());
+    accountSockets.get(accKey)!.add(ws);
     const online = new Set<string>();
-    if (mode !== "recovery") for (const socket of connections) {
-      if (socket.data.mode === mode && socket.data.account === account && isOpen(socket)) online.add(socket.data.device!);
+    if (mode !== "recovery") for (const socket of socketsForAccount(account)) {
+      if (socket.data.mode === mode && isOpen(socket)) online.add(socket.data.device!);
     }
     const direct = opts.relayTransport;
     send(ws, { v: 0, t: "welcome", device, online: [...online], ...(mode === "device" && {
@@ -2093,7 +2139,10 @@ export function serveRelay(
       },
       ping(ws) { deferHeartbeat(ws); },
       pong(ws) { deferHeartbeat(ws); },
-      drain(ws) { observeSendBuffer(ws); },
+      drain(ws) {
+        observeSendBuffer(ws);
+        if (ws.getBufferedAmount() === 0) flushDrainWaiters(ws);
+      },
       async message(ws, raw) {
         if (!canRead(ws)) return;
         stats.messages_total++;
@@ -2125,6 +2174,7 @@ export function serveRelay(
       },
       close(ws) {
         connections.delete(ws);
+        flushDrainWaiters(ws);
         if (ws.data.mode === "pair") {
           pair.disconnect(ws);
           return;
@@ -2141,6 +2191,10 @@ export function serveRelay(
         if (!device) return;
         authenticated--;
         if (mode === "dev") devConnections--;
+        const accKey = account ?? "";
+        const accSet = accountSockets.get(accKey);
+        accSet?.delete(ws);
+        if (accSet?.size === 0) accountSockets.delete(accKey);
         const key = deviceKey(account, device);
         const set = devices.get(key);
         set?.delete(ws);

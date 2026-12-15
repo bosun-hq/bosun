@@ -67,10 +67,11 @@ class Source extends FakeDataSource {
         claude([{ window: "five_hour", remaining: 0.68, resetAt: now + 134 * minute, observedAt: now, limited: false }]),
         codex([{ window: "weekly", remaining: 0.15, resetAt: now + 8_000 * minute, observedAt: now, limited: false }]),
         { ...codex([]), id: "agy", profiles: ["agy_native_default"], nativeUsage: [
-          { label: "Gemini · weekly 剩余", unit: "%", value: 27, at: now, resetAt: now + 1_500 * minute }] },
-        { ...codex([]), id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+          { label: "Gemini · weekly 剩余", unit: "%", value: 27, at: now, resetAt: now + 1_500 * minute },
           { label: "今日输入", unit: "tokens", value: 72513, at: now },
           { label: "今日输出", unit: "tokens", value: 18401, at: now }] },
+        { ...codex([]), id: "opencode", profiles: ["opencode_native_default"], nativeUsage: [
+          { label: "隐藏运行时计数", unit: "tokens", value: 9876, at: now }] },
       ] }];
       case "none": return [];
       case "active": return online.slice(0, 2).map((m, i) => ({ ...m, runtimes: [

@@ -109,6 +109,19 @@ test("a call that still says running once its turn is over is unknown, never run
   expect(header).toMatchObject({ live: false, succeeded: false, failed: 0, interrupted: 0, latest: null });
 });
 
+test("a call paused on approval is not counted as running; completed calls and pending count are shown accurately", () => {
+  const list = calls(
+    shell("s1", "git status", { exitCode: 0 }),
+    shell("s2", "du -sh ~/.codex", { exitCode: 0 }),
+    shell("s3", "rm -rf /tmp/demo", {}, "running"),
+  );
+  const header = runHeader(list, { live: false, turn: false, waiting: true });
+  expect(header).toMatchObject({ sentence: "已运行 2 条命令", waiting: 1, live: false, succeeded: false, latest: null });
+  expect(runMarks(header)).toBe("1 条待审批");
+  const singlePending = runHeader(calls(shell("s3", "rm -rf /tmp/demo", {}, "running")), { live: false, turn: false, waiting: true });
+  expect(singlePending).toMatchObject({ sentence: "1 条命令待审批", waiting: 1, live: false, succeeded: false });
+});
+
 test("while live the header names the newest call", () => {
   const list = calls(builtin("r1", "Read", { file_path: "/w/src/sign.py" }), shell("s1", "pytest tests/test_sign.py -x", {}, "running"));
   expect(runHeader(list, { live: true }).latest).toBe("运行 pytest tests/test_sign.py -x");

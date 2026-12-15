@@ -206,6 +206,12 @@ if (argv.at(-1) === "graphql") {
 `);
     chmodSync(executable, 0o700);
     const daemon = await f.bosund({ now: () => now, github: { executable, env: { HOME: f.dir, GH_CONFIG_DIR: f.dir } } });
+    // The injected clock moves the next PR poll past due, but not the watcher's real
+    // 30 s git-scan timer. Wake the normal scan on each clock jump; it still enforces backoff.
+    const advancePoll = () => {
+      now += 60_000;
+      daemon.bosund["prs"].wake();
+    };
     const thread = await f.createThread();
     await f.client.waitFor(thread, ({ item }) => item === "itm_pr_snapshot", "initial PR snapshot");
     f.client.disconnect();
@@ -228,7 +234,7 @@ if (argv.at(-1) === "graphql") {
     expect(await Bun.file(mergeLog).exists()).toBeFalse();
     await until(() => snapshot()?.headSha === updated, 3000, "verified updated head");
     await Bun.write(discoveryFailure, "");
-    now += 60_000;
+    advancePoll();
     await until(() => snapshot()?.snapshot?.syncFailed === true, 6500, "discovery backoff");
     live.stop();
     live = undefined;
@@ -247,7 +253,7 @@ if (argv.at(-1) === "graphql") {
     expect(calls).toEqual([expect.arrayContaining(["PUT", "merge_method=squash", `sha=${updated}`, `repos/${repo}/pulls/${number}/merge`])]);
 
     await Bun.write(holdRead, "");
-    now += 60_000;
+    advancePoll();
     await until(() => existsSync(readEntered), 6500, "GitHub read in flight");
     const beforeStop = daemon.store.item(thread, "itm_pr_snapshot");
     let stopped = false;

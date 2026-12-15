@@ -96,6 +96,12 @@ const scenarios: Record<string, RecordBody[]> = {
     run("c1", "pytest -v", { exitCode: 1, output: longOutput, durationMs: 31_000 }),
     run("c2", "pytest -v --maxfail=1", { exitCode: 1, output: `${"x".repeat(4_500)}\nlast line`, outputTruncated: true }),
   ],
+  "output-reopen": [
+    ask("读取图片技能说明"),
+    run("skill", "cat imagegen/SKILL.md", { exitCode: 0, output: longOutput, durationMs: 110 }),
+    grep("next-tool", "notes"),
+    ...Array.from({ length: 22 }, (_, i) => say(`after-output-${i}`, `After output ${i + 1}`)),
+  ],
   // A run of 75 calls (the thread loads its latest 80 records).
   longrun: [ask("全部检查"), ...Array.from({ length: 75 }, (_, i) => run(`c${i}`, `echo ${i}`, { exitCode: 0, output: `${i}` }))],
   // A single file change, with its diff.
@@ -194,6 +200,7 @@ mount(() => {
   const store = createStore(source);
   const shown = signal(true);
   const rects = signal<string[]>([]);
+  const outputScroll = signal({ offset: 0, height: 0 });
   void store.load().then(() => {
     store.select("t-sync");
     if (scenario === "live" || scenario.startsWith("stepslive") || host.params.working === "1") source.notify({ type: "turn", threadId: "t-sync", run: "run_live", seq: 9_000 } as DataEvent);
@@ -210,7 +217,10 @@ mount(() => {
   );
   return (
     <View class="flex-1">
-      <Scroll testID="tool-cards" class="flex-1 bg-background">
+      <Scroll testID="tool-cards" class="flex-1 bg-background"
+        {...(scenario === "output-reopen" && { onScroll: e => outputScroll.set({
+          offset: Math.round(e.offset.y), height: Math.round(e.contentSize.height),
+        }) })}>
         <View class="gap-1 py-4">
           <If when={shown()}>
             <Each of={store.displayItems()} key={(item: TimelineItem) => item.id}>
@@ -219,6 +229,9 @@ mount(() => {
           </If>
         </View>
       </Scroll>
+      <If when={scenario === "output-reopen"}>
+        <Text>{`Output scroll: ${outputScroll().offset}/${outputScroll().height}`}</Text>
+      </If>
       <If when={host.params.probes === "1"}>
       <View class="absolute bottom-1 right-1 flex-row gap-2">
         {probe("probe-rects", async () => {

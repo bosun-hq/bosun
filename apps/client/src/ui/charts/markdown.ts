@@ -9,24 +9,30 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 type Fence = { char: string; len: number; lang: string; start: number };
 
-/** Walks lines, reporting each with the fence it is in (null outside code). */
-function scan(md: string, visit: (line: string, index: number, fence: Fence | null, opening: boolean) => void): Fence | null {
-  const lines = md.split("\n");
+/** Walks pre-split lines, reporting each with the fence it is in (null outside code). */
+function scanLines(lines: readonly string[], visit?: (line: string, index: number, fence: Fence | null, opening: boolean) => void): Fence | null {
   let fence: Fence | null = null;
-  lines.forEach((line, i) => {
-    const m = FENCE.exec(line);
-    if (!fence && m && !(m[1]![0] === "`" && m[2]!.includes("`"))) {
-      fence = { char: m[1]![0]!, len: m[1]!.length, lang: m[2]!.trim().split(/\s+/)[0] ?? "", start: i };
-      visit(line, i, fence, true);
-      return;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    // Fast skip: lines that don't start with optional 0-3 spaces + backtick/tilde cannot be a fence.
+    let p = 0;
+    while (p < 3 && p < line.length && line.charCodeAt(p) === 32) p++;
+    const ch = p < line.length ? line.charCodeAt(p) : 0;
+    if (ch === 96 || ch === 126) {
+      const m = FENCE.exec(line);
+      if (!fence && m && !(m[1]![0] === "`" && m[2]!.includes("`"))) {
+        fence = { char: m[1]![0]!, len: m[1]!.length, lang: m[2]!.trim().split(/\s+/)[0] ?? "", start: i };
+        visit?.(line, i, fence, true);
+        continue;
+      }
+      if (fence && m && m[1]![0] === fence.char && m[1]!.length >= fence.len && m[2]!.trim() === "") {
+        visit?.(line, i, fence, false);
+        fence = null;
+        continue;
+      }
     }
-    if (fence && m && m[1]![0] === fence.char && m[1]!.length >= fence.len && m[2]!.trim() === "") {
-      visit(line, i, fence, false);
-      fence = null;
-      return;
-    }
-    visit(line, i, fence, false);
-  });
+    visit?.(line, i, fence, false);
+  }
   return fence;
 }
 
@@ -46,6 +52,39 @@ function fenceFor(lines: string[]): string {
   return "`".repeat(Math.max(3, longest + 1));
 }
 
+const CACHE_MAX = 64;
+const CACHE_MAX_ENTRY_CHARS = 32_768;
+const fenceTablesCache = new Map<string, string>();
+const openFenceCache = new Map<string, { lang: string; body: string } | null>();
+
+export function clearMarkdownCaches(): void {
+  fenceTablesCache.clear();
+  openFenceCache.clear();
+}
+
+function lruGet<V>(map: Map<string, V>, k: string): V | undefined {
+  if (!map.has(k)) return undefined;
+  const v = map.get(k)!;
+  map.delete(k);
+  map.set(k, v);
+  return v;
+}
+
+function lruSet<V>(map: Map<string, V>, k: string, v: V): V {
+  if (k.length > CACHE_MAX_ENTRY_CHARS) return v;
+  map.delete(k);
+  if (map.size >= CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(k, v);
+  return v;
+}
+
+const TOP_LEVEL_START = /^ {0,3}\S/;
+const BLOCK_PREFIX = /^ {0,3}(?:>|[-*+]\s|\d+[.)]\s)/;
+const topLevel = (l: string) => TOP_LEVEL_START.test(l) && !BLOCK_PREFIX.test(l);
+
 /**
  * Markdown with each top-level pipe table fenced as ```bosun-table (the table's lines as its
  * code), so the text view hands it to the native table. Code blocks, quotes and lists are left as
@@ -55,15 +94,19 @@ function fenceFor(lines: string[]): string {
  */
 export function fenceTables(md: string): string {
   if (!md.includes("|")) return md;
-  // Line ends are read as `\n` (a Windows reply is not a different Markdown).
-  if (md.includes("\r")) md = md.replace(/\r\n?/g, "\n");
-  const lines = md.split("\n");
-  const inCode = new Array<boolean>(lines.length).fill(false);
-  scan(md, (_, i, fence) => (inCode[i] = fence !== null));
+  const cached = lruGet(fenceTablesCache, md);
+  if (cached !== undefined) return cached;
+  const normalized = md.includes("\r") ? md.replace(/\r\n?/g, "\n") : md;
+  const lines = normalized.split("\n");
+  const inCode = new Uint8Array(lines.length);
+  let hasTableFence = false;
+  scanLines(lines, (_, i, fence, opening) => {
+    if (fence !== null) inCode[i] = 1;
+    if (opening && fence?.lang === "bosun-table") hasTableFence = true;
+  });
   const out: string[] = [];
   let changed = false;
-  const topLevel = (l: string) => /^ {0,3}\S/.test(l) && !/^ {0,3}(>|[-*+]\s|\d+[.)]\s)/.test(l);
-  const row = (k: number) => k < lines.length && !inCode[k] && lines[k]!.length <= MAX_TABLE_LINE && lines[k]!.trim() !== "" && lines[k]!.includes("|");
+  const row = (k: number) => k < lines.length && inCode[k] === 0 && lines[k]!.length <= MAX_TABLE_LINE && lines[k]!.includes("|") && lines[k]!.trim() !== "";
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (row(i) && row(i + 1) && topLevel(line) && isDelimiterRow(lines[i + 1]!) && splitRow(lines[i + 1]!).length === splitRow(line).length) {
@@ -75,14 +118,15 @@ export function fenceTables(md: string): string {
       for (const l of body) out.push(l);
       out.push(fence);
       changed = true;
+      hasTableFence = true;
       i = end - 1;
       continue;
     }
     out.push(line);
   }
-  // The pass also pairs titled ```bosun-table fences the reply wrote itself, whether or not a pipe table was fenced above.
-  const paired = pairTables(out);
-  return changed || paired !== out ? paired.join("\n") : md;
+  const paired = hasTableFence ? pairTables(out) : out;
+  const result = changed || paired !== out ? paired.join("\n") : normalized;
+  return lruSet(fenceTablesCache, md, result);
 }
 
 /** A line that is only a bold title (`**涨幅前 5**`), the caption a reply gives a table. */
@@ -102,13 +146,13 @@ function titledTable(lines: string[], i: number): { end: number; title: string; 
  * side by side where the column is wide enough. Anything else between them (or a third table) leaves the tables as they are.
  */
 function pairTables(lines: string[]): string[] {
-  // Only fences outside any other code (a ```md block quoting two tables is text), found the way the text view finds them.
   const units: { from: number; end: number; title: string; table: string[] }[] = [];
-  scan(lines.join("\n"), (_, i, fence, opening) => {
+  scanLines(lines, (_, i, fence, opening) => {
     if (!opening || fence?.lang !== "bosun-table") return;
     const t = titledTable(lines, i - 2);
     if (t) units.push({ from: i - 2, ...t });
   });
+  if (units.length < 2) return lines;
   const out: string[] = [];
   let at = 0;
   for (let k = 0; k + 1 < units.length; k++) {
@@ -141,8 +185,11 @@ export function readTablePair(text: string): { title: string; table: string }[] 
 /** The block a streaming reply ends inside: its language and its text so far; null when every
  * fence is closed. */
 export function openFence(md: string): { lang: string; body: string } | null {
+  if (!md.includes("```") && !md.includes("~~~")) return null;
+  const cached = lruGet(openFenceCache, md);
+  if (cached !== undefined) return cached;
   const lines = md.split("\n");
-  const open = scan(md, () => {});
-  if (!open) return null;
-  return { lang: open.lang, body: lines.slice(open.start + 1).join("\n") };
+  const open = scanLines(lines);
+  const result = open ? { lang: open.lang, body: lines.slice(open.start + 1).join("\n") } : null;
+  return lruSet(openFenceCache, md, result);
 }

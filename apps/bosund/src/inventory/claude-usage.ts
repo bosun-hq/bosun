@@ -6,7 +6,15 @@ import type { RateLimitObservation } from "./ratelimits.ts";
 
 export type ClaudeUsageReader = (binary: string, env: Env, timeoutMs: number, email: string) => Promise<unknown>;
 
-const windows = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"] as const;
+const windows = [
+  "five_hour",
+  "seven_day",
+  "seven_day_opus",
+  "seven_day_sonnet",
+  "seven_day_fable",
+  "seven_day_mythos",
+  "seven_day_haiku",
+] as const;
 const object = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value)
   ? value as Record<string, unknown> : undefined;
 
@@ -44,10 +52,27 @@ export function claudeUsageObservations(account: string, raw: unknown, at: numbe
   if (response?.rate_limits_available !== true || !limits) return [];
   return windows.flatMap(native => {
     const data = object(limits[native]);
-    const used = data?.utilization;
-    if (typeof used !== "number" || !Number.isFinite(used) || used < 0) return [];
-    const parsed = typeof data?.resets_at === "string" ? Date.parse(data.resets_at) : NaN;
-    return [{ account, runtime: "claude", native, status: "allowed", utilization: Math.min(used / 100, 1),
-      resetAt: Number.isFinite(parsed) && parsed > 0 ? parsed : null, source: "probe", at }];
+    if (!data) return [];
+    const used = typeof data.utilization === "number" && Number.isFinite(data.utilization) && data.utilization >= 0
+      ? data.utilization
+      : null;
+    const rejected = data.status === "rejected" || data.blocked === true || (used !== null && used >= 100);
+    if (used === null && !rejected) return [];
+    const status: RateLimitObservation["status"] = rejected
+      ? "rejected"
+      : data.status === "allowed_warning" || (used !== null && used >= 85)
+        ? "allowed_warning"
+        : "allowed";
+    const parsed = typeof data.resets_at === "string" ? Date.parse(data.resets_at) : NaN;
+    return [{
+      account,
+      runtime: "claude",
+      native,
+      status,
+      utilization: used !== null ? Math.min(used / 100, 1) : null,
+      resetAt: Number.isFinite(parsed) && parsed > 0 ? parsed : null,
+      source: "probe",
+      at,
+    }];
   });
 }

@@ -31,6 +31,9 @@ function conflict(fn: () => unknown): AppendConflictError {
 
 test("uses WAL journal mode", () => {
   expect(log.journalMode()).toBe("wal");
+  expect(log.db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-8000);
+  expect(log.db.query<{ journal_size_limit: number }, []>("PRAGMA journal_size_limit").get()?.journal_size_limit).toBe(33554432);
+  expect(log.db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
 });
 
 test("appends consecutive seqs and reports the head", () => {

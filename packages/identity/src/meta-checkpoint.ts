@@ -2,7 +2,6 @@ import {
   b64u, equalMetaCursor, openMetaCheckpointPart, parseMetaCheckpoint, ProtocolError,
   verifyMetaCheckpointSignature, type MetaEnvelope, type MetaStreamCursor,
 } from "@bosun/protocol";
-import { DeviceList } from "./device-list.ts";
 import type { ThreadMetaContext } from "./meta.ts";
 
 /** Authenticate the signed base and its opaque parts before any original proofs enter a reader. */
@@ -24,8 +23,17 @@ export async function verifyMetadataCheckpoint(
   if (!known || b64u(known) !== checkpoint.ckpt.hash) {
     throw new ProtocolError("meta_recovery", "Metadata checkpoint does not bind to the verified device list");
   }
-  const historical = DeviceList.verify(list.entries.slice(0, checkpoint.ckpt.seq), { account: list.account });
-  historical.requireActive(checkpoint.author, "client");
+  // The verified DeviceList already carries each device's exact role, addedSeq, and revokedSeq;
+  // checking historical active client membership at ckpt.seq is O(1) without re-verifying from genesis.
+  if (signer.addedSeq > checkpoint.ckpt.seq) {
+    throw new ProtocolError("unknown_device", `unknown device ${checkpoint.author}`);
+  }
+  if (signer.role !== "client") {
+    throw new ProtocolError("not_client", `${checkpoint.author} is a ${signer.role}, not a client`);
+  }
+  if (signer.revokedSeq !== undefined && signer.revokedSeq <= checkpoint.ckpt.seq) {
+    throw new ProtocolError("revoked_device", `${checkpoint.author} was revoked at seq ${signer.revokedSeq}`);
+  }
   const key = keyring.get(checkpoint.key);
   if (!key || key.fromEpoch > headEpoch) {
     throw new ProtocolError("missing_key", "The verified record cursor does not cover the metadata checkpoint key");

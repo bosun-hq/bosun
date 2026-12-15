@@ -7,7 +7,7 @@
 // Record, frame and meta envelope schemas are shared with the endpoints.
 import { parseDeviceEntry, parseDiscovery, parseGrant, type DeviceEntry, type DiscoveryEnvelope, type GrantEnvelope } from "@bosun/identity";
 import {
-  fromB64u, MAX_DIRECT_BYTES, parseFrameEnvelope, parseMetaEnvelope, parseRecordEnvelope, ProtocolError, WIDTH,
+  canonicalBase64urlByteLength, MAX_DIRECT_BYTES, parseFrameEnvelope, parseMetaEnvelope, parseRecordEnvelope, ProtocolError, WIDTH,
   type CommandEnvelope, type FrameEnvelope, type MetaEnvelope, type RecordEnvelope,
 } from "@bosun/protocol";
 
@@ -25,8 +25,8 @@ function id(o: Record<string, unknown>, k: string): string {
 function bin(o: Record<string, unknown>, k: string, size: { exact?: number; min?: number }): string {
   const v = o[k];
   if (typeof v !== "string" || v.length === 0) return fail(`field ${k} must be base64url`);
-  let n = 0;
-  try { n = fromB64u(v).length; } catch { fail(`field ${k} must be canonical base64url`); }
+  const n = canonicalBase64urlByteLength(v);
+  if (n < 0) fail(`field ${k} must be canonical base64url`);
   if (size.exact !== undefined && n !== size.exact) fail(`field ${k} must be ${size.exact} bytes`);
   if (size.min !== undefined && (n < size.min || n > MAX_CT)) fail(`field ${k} must be ${size.min}..${MAX_CT} bytes`);
   return v;

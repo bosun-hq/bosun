@@ -20,6 +20,19 @@ const THUMB_MAX = 260;
 /** A generated image is shown large: it is the answer, not a thumbnail. */
 export const LARGE_IMAGE_MAX = 480;
 
+/**
+ * Render state stored in component signals: strips the raw `bytes` Uint8Array from `ready` states
+ * so mounted image tiles never retain a 3rd in-RAM copy alongside the encrypted preview cache and live ObjectURL.
+ */
+export type ReadyImageViewState = Omit<Extract<ResourceLoadState, { phase: "ready" }>, "bytes"> & { byteLength: number };
+export type ImageViewState = Exclude<ResourceLoadState, { phase: "ready" }> | ReadyImageViewState;
+
+export function toImageViewState(next: ResourceLoadState): ImageViewState {
+  if (next.phase !== "ready") return next;
+  const { bytes, ...rest } = next;
+  return { ...rest, byteLength: bytes.length };
+}
+
 export function isRasterAttachment(a: Attachment): boolean {
   if (a.unsupportedStorage) return true;
   if (!a.attachmentId) return false;
@@ -57,7 +70,7 @@ export function ProjectInlineImage(props: {
     return r.kind === "denied" ? r : null;
   };
 
-  const state = signal<ResourceLoadState>({ phase: "idle" });
+  const state = signal<ImageViewState>({ phase: "idle" });
   const deferred = signal(false);
   const saveStatus = signal("");
   let activeAbort: AbortController | undefined;
@@ -97,12 +110,12 @@ export function ProjectInlineImage(props: {
         signal: controller.signal,
         forceRefresh,
         onState: (next) => {
-          if (!controller.signal.aborted) state.set(next);
+          if (!controller.signal.aborted) state.set(toImageViewState(next));
         },
       },
     ).then((finalState) => {
       if (controller.signal.aborted) return;
-      state.set(finalState);
+      state.set(toImageViewState(finalState));
       if (finalState.phase === "ready") {
         autoRetried = false;
       } else if (finalState.phase === "error" && finalState.autoRetryOnOnline && !autoRetried) {
@@ -135,7 +148,10 @@ export function ProjectInlineImage(props: {
     });
   });
 
-  cleanup(stop);
+  cleanup(() => {
+    stop();
+    state.set({ phase: "idle" });
+  });
 
   const openLightbox = () => {
     const cur = state();
@@ -146,7 +162,7 @@ export function ProjectInlineImage(props: {
       name: cur.name,
       width: cur.width ?? 1,
       height: cur.height ?? 1,
-      bytes: cur.bytes.length,
+      bytes: cur.byteLength,
       local: cur.local,
       machine: cur.machine,
       badge: cur.badge,
@@ -210,7 +226,7 @@ export function ProjectInlineImage(props: {
           class="relative w-full max-w-[440px] items-center justify-center self-start overflow-hidden rounded-xl border border-hairline bg-fill-weak"
           style={{ height: INLINE_IMAGE_HEIGHT }}
         >
-          <If when={state().phase === "ready" ? (state() as Extract<ResourceLoadState, { phase: "ready" }>) : null}>
+          <If when={state().phase === "ready" ? (state() as ReadyImageViewState) : null}>
             {(ready) => (
               <View
                 role="button"
@@ -293,7 +309,7 @@ function AttachmentImageTile(props: {
   large?: boolean;
 }) {
   const s = props.store;
-  const state = signal<ResourceLoadState>({ phase: "idle" });
+  const state = signal<ImageViewState>({ phase: "idle" });
   const deferred = signal(false);
   let activeAbort: AbortController | undefined;
 
@@ -337,13 +353,14 @@ function AttachmentImageTile(props: {
       {
         signal: controller.signal,
         forceRefresh,
+        ...(props.large && { previewDeadlineMs: forceRefresh ? 30_000 : 12_000 }),
         onState: (next) => {
-          if (!controller.signal.aborted) state.set(next);
+          if (!controller.signal.aborted) state.set(toImageViewState(next));
         },
       },
     ).then((finalState) => {
       if (controller.signal.aborted) return;
-      state.set(finalState);
+      state.set(toImageViewState(finalState));
       if (finalState.phase === "ready" && finalState.local && a.attachmentId) {
         props.onReady(a.attachmentId, {
           id: a.attachmentId,
@@ -386,7 +403,10 @@ function AttachmentImageTile(props: {
     });
   });
 
-  cleanup(() => activeAbort?.abort());
+  cleanup(() => {
+    activeAbort?.abort();
+    state.set({ phase: "idle" });
+  });
 
   return (
     <If
@@ -411,13 +431,13 @@ function AttachmentImageTile(props: {
         classList={{ "rounded-xl": !props.large, "rounded-2xl": !!props.large }}
         style={{ width: box().width, height: box().height, maxWidth: "100%" }}
       >
-        <If when={state().phase === "ready" ? (state() as Extract<ResourceLoadState, { phase: "ready" }>) : null}>
+        <If when={state().phase === "ready" ? (state() as ReadyImageViewState) : null}>
           {(ready) => (
             <View
               role="button"
               accessible
               testID={`att-thumb-ready:${props.attachment().attachmentId ?? props.attachment().name}`}
-              accessibilityLabel={`${ready().name}，${formatBytes(ready().bytes.length)}`}
+              accessibilityLabel={`${ready().name}，${formatBytes(ready().byteLength)}`}
               onPress={() => props.attachment().attachmentId && props.onOpen(props.attachment().attachmentId!)}
               class="h-full w-full"
             >
@@ -464,6 +484,7 @@ export function TimelineAttachmentThumbnails(props: {
   large?: boolean;
 }) {
   const readyById = new Map<string, ImageRef>();
+  cleanup(() => readyById.clear());
   const raster = () => props.attachments().filter(isRasterAttachment);
   const open = (id: string) => {
     const gallery = raster()

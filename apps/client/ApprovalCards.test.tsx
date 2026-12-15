@@ -153,14 +153,18 @@ test("a remembered project or machine scope shows the exact bound action and wai
   expect(app.shows("id:approval:itm_ap4 >> text:（始终 · 这台机器）")).toBe(true);
 });
 
-test("a long command is cut to three lines, with 展开 only because it really has more", async () => {
+test("a long command is cut to six lines, with optional 展开 while 批准一次 stays clickable", async () => {
   const app = await start();
   await show(app, "itm_ap5");
-  // The preview is clamped by the layout (line-clamp-3); the text is all there, and the toggle says so.
+  await app.wait(2000);
+  // The preview is clamped at 6 lines with remaining-line cue and optional toggle; 批准一次 remains immediately clickable!
   expect(app.count("id:command-toggle:itm_ap5")).toBe(1);
   expect(app.shows("id:command-toggle:itm_ap5 >> text:展开")).toBe(true);
+  expect(app.shows("id:command-hidden:itm_ap5")).toBe(true);
+  expect(app.texts()).toContain("还有 1 行未显示");
+  expect(app.enabled("id:approve:itm_ap5")).toBe(true);
   await app.press("id:command-toggle:itm_ap5");
-  expect(app.texts().join("\n")).toContain("echo four-hidden-line");
+  expect(app.texts().join("\n")).toContain("echo seven-hidden-line");
   expect(app.shows("id:command-toggle:itm_ap5 >> text:收起")).toBe(true);
   await app.press("id:command-toggle:itm_ap5");
   expect(app.shows("id:command-toggle:itm_ap5 >> text:展开")).toBe(true);

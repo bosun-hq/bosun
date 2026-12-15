@@ -47,8 +47,8 @@ export const IMPLEMENTED_PROFILES: readonly ProfileId[] = [
   "fx_native_default",
 ];
 
-/** Profiles a subtask can run under (§§8.4, 8.6). Only DSH is admitted as a subtask in this version. */
-export const CHILD_PROFILES: readonly ProfileId[] = ["dsh_native_default"];
+/** Profiles a subtask can run under (§§8.4, 8.6). */
+export const CHILD_PROFILES: readonly ProfileId[] = ["dsh_native_default", "agy_native_default"];
 
 /** At most this many profile ids in a list: one per profile runtime, with room for later ones. */
 export const MAX_PROFILE_LIST = 16;

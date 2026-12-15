@@ -31,6 +31,7 @@ fn exports_only_async_store_operations() {
             "enqueue",
             "getArtifactStorage",
             "getSetting",
+            "getThread",
             "listThreads",
             "pendingCommands",
             "purgeAccount",

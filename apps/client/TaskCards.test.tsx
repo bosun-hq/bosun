@@ -158,7 +158,15 @@ test("every card state draws exactly the buttons that have a handler", async () 
   expect(app.shows("id:approve:pay-st1")).toBe(true);
   expect(app.shows("id:decline:pay-st1")).toBe(true);
   expect(app.shows("id:reply:s_waiting_input >> text:回复")).toBe(true);
-  expect(app.shows("id:reply:s_done >> text:回复这个子任务")).toBe(true);
+  const completedActions = "id:subtask-actions:s_done";
+  expect(app.shows(`${completedActions} >> id:reply:s_done >> text:回复这个子任务`)).toBe(true);
+  expect(app.shows(`${completedActions} >> id:task-context:s_done`)).toBe(true);
+  expect(app.shows("id:subtask:s_done >> text:/thr_completed_worktree/")).toBe(true);
+  expect(app.shows("id:open:s_done >> text:打开子会话")).toBe(true);
+  await app.press(`${completedActions} >> id:task-context:s_done`);
+  await app.waitFor("id:subtask:s_done >> text:Read the dedicated worktree");
+  await app.press(`${completedActions} >> id:task-context:s_done`);
+  await app.waitFor("id:subtask:s_done >> text:Read the dedicated worktree", { state: "gone" });
   expect(app.shows("id:subtask:s_waiting_input >> text:由你的设备签名发出，子任务能确认是你本人的回复")).toBe(true);
   // Footers: running states link to the child session; delivery and cancelled states have none.
   expect(app.shows("id:open:s_running >> text:打开子会话")).toBe(true);

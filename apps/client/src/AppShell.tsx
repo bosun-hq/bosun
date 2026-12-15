@@ -62,11 +62,13 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
   effect(() => { if (picker) store.registeredProjectsLoaded.set(picker.loaded()); });
   const newThread = createNewThreadState();
   const settings = signal<SettingsSection | null>(null);
+  const settingsMachine = signal<string | undefined>(undefined);
   // A dialog holding an unsaved recovery code (modalGuard) keeps Settings where it is: ⌘, and every other way here are ignored meanwhile.
-  const showSettings = (page: SettingsSection | null) => {
+  const showSettings = (page: SettingsSection | null, machineId?: string) => {
     if (modalHeld() && page !== settings()) return;
     batch(() => {
       store.chatSettingsOpen.set(page !== null);
+      settingsMachine.set(page === "machines" ? machineId : undefined);
       settings.set(page);
     });
   };
@@ -75,8 +77,10 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
     const target = store.requestedSettingsSection();
     if (!target) return;
     untracked(() => {
+      const machineId = store.requestedSettingsMachine();
       store.requestedSettingsSection.set(null);
-      showSettings(target as SettingsSection);
+      store.requestedSettingsMachine.set(null);
+      showSettings(target as SettingsSection, machineId ?? undefined);
     });
   });
   const addDevice = props.enrollment && (() => {
@@ -339,7 +343,7 @@ export function AppShell(props: { settingsAccount?: SettingsAccount; enrollment?
           </View>
         </View>
         <If when={settings()}>{page =>
-          <SettingsPage store={store} close={closeSettings} initialPage={page()}
+          <SettingsPage store={store} close={closeSettings} initialPage={page()} initialMachine={settingsMachine()}
             notifier={props.notifier} windowTitle={props.windowTitle} account={props.settingsAccount}
             addDevice={addDevice} addMachine={props.enrollment?.addMachine} localService={props.localService}
             onSignIn={props.onSignIn ? () => { closeSettings(); props.onSignIn?.(); } : undefined}

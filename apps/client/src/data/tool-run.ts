@@ -80,6 +80,8 @@ export type RunHeader = {
   count: number;
   failed: number;
   interrupted: number;
+  /** Calls paused waiting on user approval (not actively executing). */
+  waiting: number;
   live: boolean;
   /** Every call settled well: a quiet ✓ on the settled header, never while live or when anything failed or never settled. */
   succeeded: boolean;
@@ -90,20 +92,28 @@ export type RunHeader = {
 /**
  * `live`: this is the run the agent is working in now (the trailing run of a working turn): present tense, its newest call
  * named, no check. `turn`: the run belongs to the current turn, so a call that says "running" may really be running (a
- * background command outliving a prose block); default is `live`. `streaming` is asked only for thoughts.
+ * background command outliving a prose block); default is `live`. `waiting`: the thread is paused awaiting user approval,
+ * so unsettled commands in the run are waiting for approval rather than actively executing. `streaming` is asked only for thoughts.
  */
-export function runHeader(calls: readonly ToolCall[], context: { live: boolean; turn?: boolean; streaming?: (id: string) => boolean }): RunHeader {
+export function runHeader(calls: readonly ToolCall[], context: { live: boolean; turn?: boolean; waiting?: boolean; streaming?: (id: string) => boolean }): RunHeader {
   const turn = context.turn ?? context.live;
   const work = calls.filter(call => !call.thought);
-  const states = work.map(call => callState(call, turn));
-  const live = context.live || states.includes("running") || calls.some(call => call.thought && context.streaming?.(call.id));
+  const waitingApproval = Boolean(context.waiting) && work.some(call => call.status === "running");
+  const states = work.map(call => callState(call, waitingApproval ? false : turn));
+  const live = !waitingApproval && (context.live || states.includes("running") || calls.some(call => call.thought && context.streaming?.(call.id)));
   const failed = states.filter(state => state === "failed").length;
   const interrupted = states.filter(state => state === "interrupted").length;
-  const only = work.length === 1 ? work[0]! : undefined;
+  const waiting = waitingApproval ? work.filter(call => call.status === "running").length : 0;
+  const displayWork = waitingApproval ? work.filter(call => call.status !== "running") : work;
+  const only = displayWork.length === 1 ? displayWork[0]! : undefined;
   let sentence = "";
-  if (only?.kind === "shell" && only.code && !live) sentence = `运行 ${clip(only.code.replace(/\s+/g, " ").trim(), 80)}`;
-  else {
+  if (waitingApproval && displayWork.length === 0) {
     const kinds = runClauses(work);
+    const sole = kinds.length === 1 ? kinds[0]! : undefined;
+    sentence = sole?.kind === "shell" ? `${waiting} 条命令待审批` : `${waiting} 项操作待审批`;
+  } else if (only?.kind === "shell" && only.code && !live) sentence = `运行 ${clip(only.code.replace(/\s+/g, " ").trim(), 80)}`;
+  else {
+    const kinds = runClauses(displayWork);
     // A run of one kind reads as the thing itself (the screenshot's "已运行 7 条命令", "12 个步骤"); a mixed run counts by kind.
     const sole = kinds.length === 1 ? kinds[0]! : undefined;
     if (sole?.kind === "shell") sentence = `${live ? "正在运行" : "已运行"} ${sole.count} 条命令`;
@@ -115,15 +125,19 @@ export function runHeader(calls: readonly ToolCall[], context: { live: boolean; 
   }
   const last = work.at(-1);
   return {
-    sentence, count: work.length, failed, interrupted, live,
-    succeeded: !live && work.length > 0 && states.every(state => state === "ok"),
+    sentence, count: work.length, failed, interrupted, waiting, live,
+    succeeded: !live && !waitingApproval && work.length > 0 && states.every(state => state === "ok"),
     latest: live && last ? callLabel(last) : null,
   };
 }
 
 /** "1 个失败、2 个已中断", for the header's marks. */
-export function runMarks(header: Pick<RunHeader, "failed" | "interrupted">): string {
-  return [header.failed ? `${header.failed} 个失败` : "", header.interrupted ? `${header.interrupted} 个已中断` : ""].filter(Boolean).join("、");
+export function runMarks(header: Pick<RunHeader, "failed" | "interrupted"> & { waiting?: number }): string {
+  return [
+    header.failed ? `${header.failed} 个失败` : "",
+    header.interrupted ? `${header.interrupted} 个已中断` : "",
+    header.waiting ? `${header.waiting} 条待审批` : "",
+  ].filter(Boolean).join("、");
 }
 
 /** The runs of the current turn: the trailing one is what the agent is working in, any of them may hold a call that really runs. */

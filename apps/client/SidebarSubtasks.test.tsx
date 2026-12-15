@@ -90,16 +90,19 @@ test("iPhone: a child its parent cannot show is listed, with its project in the 
   await unlinked.waitFor("id:thread:pay-st1");
 });
 
-test("an ended subtask keeps its thread's unseen result: listed while unread, the parent's once read", async () => {
+test("an ended subtask stays under its parent instead of popping into the sidebar or mobile list", async () => {
   const unread = await desktop({ done: "1" });
-  await unread.waitFor("id:thread:pay-st1");
+  expect(unread.shows("id:thread:pay-st1")).toBe(false);
   expect(unread.shows("id:subtask-row:pay-st1")).toBe(false);
+  expect(unread.shows("id:thread:t-pay")).toBe(true);
   const read = await desktop({ done: "1", read: "1" });
   expect(read.shows("id:thread:pay-st1")).toBe(false);
   expect(read.shows("id:thread:t-pay")).toBe(true);
   const phoneUnread = await mobile({ done: "1" });
-  await phoneUnread.waitFor("id:thread:pay-st1");
+  await phoneUnread.waitFor("id:thread:t-pay");
+  expect(phoneUnread.shows("id:thread:pay-st1")).toBe(false);
   const phoneRead = await mobile({ done: "1", read: "1" });
+  await phoneRead.waitFor("id:thread:t-pay");
   expect(phoneRead.shows("id:thread:pay-st1")).toBe(false);
 });
 

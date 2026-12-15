@@ -10,9 +10,9 @@ export {
 } from "./validate.ts";
 export {
   buildFrame, FRAME_BOOT_LIMIT, FRAME_FIELDS, FRAME_FRESHNESS_MS, FRAME_FUTURE_MS, FrameSender, openFrame,
-  parseFrameEnvelope, type FrameBody, type FramePayload, type OpenedFrame,
+  openParsedFrame, parseFrameEnvelope, type FrameBody, type FramePayload, type OpenedFrame,
 } from "./frame.ts";
-export { buildRecord, genesisHash, headerOf, openRecord, type OpenContext, type OpenedRecord, type ThreadKey, type WriterKeys } from "./record.ts";
+export { buildRecord, genesisHash, headerOf, openParsedRecord, openRecord, type OpenContext, type OpenedRecord, type ThreadKey, type WriterKeys } from "./record.ts";
 export { checkAppend, ThreadCursor, type Classification } from "./cursor.ts";
 export {
   bootstrapSnapshotProjection, isSnapshotFallback, snapshotRunProgress, SnapshotProjection, stageSnapshot,
@@ -22,7 +22,7 @@ export { compareHlc, compareReadPosition, HlcClock, mergeMeta, type Hlc, type Me
 export { canTransition, isTerminal, transition } from "./task.ts";
 export type { TaskWriter, TransitionOpts } from "./task.ts";
 export { FakeAdapter, type FakeStep } from "./fake-adapter.ts";
-export { b64u, fromB64u } from "./b64.ts";
+export { b64u, canonicalBase64urlByteLength, fromB64u } from "./b64.ts";
 export {
   commandDigest, envelopeBytes, MAX_ENVELOPE_BYTES, parseCommandResult, RESULT_REASONS, resultCommandId, resultReason, userMessageItemId,
   type CommandRef, type CommandResultBody, type ResultDisposition, type ResultOutcome, type ResultReason,
@@ -123,7 +123,7 @@ export * from "./pr-checkout.ts";
 export {
   checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, MACHINE_SETTINGS_TTL_MS,
   parseMachineSettingsCommand, readMachineSettings,
-  type UsageSourceReport, type MachineSettings, type MachineSettingsCommand, type MachineSettingsReadOptions, type MachineTaskPolicy, type MachineTaskPolicyPatch,
+  type UsageConsentState, type UsageSourceReport, type MachineSettings, type MachineSettingsCommand, type MachineSettingsReadOptions, type MachineTaskPolicy, type MachineTaskPolicyPatch,
 } from "./machine-settings.ts";
 
 export { MAX_PROJECT_REMOVAL_TTL_MS, PROJECT_REMOVE, parseProjectRemove, parseProjectRemoveResult,

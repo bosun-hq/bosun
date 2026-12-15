@@ -6,6 +6,7 @@ import { type JSX, View } from "nsh";
 import type { TimelineItem } from "../../../data/types";
 import type { Store } from "../../../store";
 import { parentPausedCompletion } from "../../limits/ParentPausedCard";
+import { TaskResultRow } from "../../TaskResultRow";
 import { MobileApprovalCard } from "./ApprovalCard";
 import { MobileArtifactCard } from "./ArtifactCard";
 import { MobilePlanReviewCard } from "./PlanReviewCard";
@@ -27,6 +28,8 @@ const live = <K extends TimelineItem["kind"]>(store: Store, item: Extract<Timeli
  */
 export function mobileCard(store: Store, item: TimelineItem, options?: MobileCardOptions): JSX.Element | undefined {
   switch (item.kind) {
+    case "task_result":
+      return <TaskResultRow item={live(store, item)} store={store} phone openThread={options?.openThread} />;
     case "approval": return <MobileApprovalCard item={live(store, item)} store={store} />;
     case "artifact": return <MobileArtifactCard item={live(store, item)} store={store} />;
     case "question": return <MobileQuestionCard item={live(store, item)} store={store} />;

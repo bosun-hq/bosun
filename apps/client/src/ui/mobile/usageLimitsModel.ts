@@ -2,18 +2,18 @@
 // machines; one block per window (会话（5 小时）, 每周, 每周 · <model>) with the remaining share as a headline, a bar per
 // account when several accounts report that window, and a line saying when it resets. Nothing here invents a number:
 // a window nobody reported is not a block, and a machine that cannot report says so in its own words (the desktop's).
-import { LIMIT_WINDOWS, type RuntimeLimitSummary } from "@bosun/identity";
+import { LIMIT_WINDOWS, type RuntimeQuotaWindow } from "@bosun/identity";
 import { formatLimitReset } from "../../data/limitReset";
 import { pct, untilText, windowLabel } from "../../data/limits";
 import { quotaGapMessage, type QuotaRefreshState } from "../../data/loading-copy";
+import { LOW_REMAINING, isLowRemaining } from "../../data/quota-view-model";
 import type { MachineQuota } from "../../data/usage-quota";
 import type { ConnectionState, Runtime } from "../../data/types";
-import { RUNTIMES } from "../../data/runtime-registry";
-import { LOW_REMAINING } from "../../data/usage-quota-groups";
+import { VISIBLE_RUNTIMES } from "../../data/runtime-registry";
 import { notices, pace } from "../usage/quotaPace";
 
-/** A reported window; `model` is for the per-model weekly windows (the board's 每周 · Fable) once a machine reports them. */
-export type ReportedWindow = RuntimeLimitSummary & { model?: string };
+/** A reported window; `model` is for per-model weekly windows, `groupKey`/`groupLabel` for structured `quotaGroups`. */
+export type ReportedWindow = RuntimeQuotaWindow & { model?: string; groupKey?: string; groupLabel?: string };
 
 /** At or below this share left a bar is amber (the desktop's threshold). */
 export { LOW_REMAINING };
@@ -25,6 +25,7 @@ export type LimitRow = {
   remaining: number | null;
   limited: boolean;
   low: boolean;
+  notStarted?: boolean;
   /** What would be left if the window were used evenly, 0..1; null when the reset or the length is unknown. */
   pace: number | null;
   resetAt: number | null;
@@ -50,7 +51,15 @@ export type RuntimeSection = {
   title: string;
   blocks: LimitBlock[];
   /** Machines that have this runtime but no usable figures, with loading/error/unavailable reason (never 「未知」). */
-  silent: { machine: string; text: string; retryable?: boolean; loading?: boolean; error?: boolean }[];
+  silent: {
+    machine: string;
+    machineId?: string;
+    state?: "logged_out" | "login_unknown" | "no_figures";
+    text: string;
+    retryable?: boolean;
+    loading?: boolean;
+    error?: boolean;
+  }[];
 };
 
 export type LimitsView = {
@@ -65,14 +74,15 @@ export type LimitsView = {
 
 type Entry = { key: string; id: string | null; label: string; machines: Set<string>; windows: Map<string, ReportedWindow> };
 
-const windowKey = (w: ReportedWindow) => `${w.window}${w.model ? `:${w.model}` : ""}`;
+const windowKey = (w: ReportedWindow) => `${w.groupKey ? `${w.groupKey}:` : ""}${w.window}${w.model ? `:${w.model}` : ""}`;
 const windowRank = (w: ReportedWindow) => LIMIT_WINDOWS.indexOf(w.window);
 
 function row(entry: Entry, w: ReportedWindow, now: number): LimitRow {
-  const low = w.limited || (w.remaining !== null && w.remaining <= LOW_REMAINING);
+  const low = isLowRemaining(w.remaining, w.limited);
   return {
     entry: entry.key, label: entry.label, remaining: w.remaining, limited: w.limited, low,
-    pace: w.remaining === null ? null : pace(w, now), resetAt: w.resetAt,
+    ...(w.notStarted && { notStarted: true }),
+    pace: w.remaining === null || w.notStarted ? null : pace(w, now), resetAt: w.resetAt,
     value: w.remaining !== null ? pct(w.remaining) : w.limited ? "已达上限" : "未知",
   };
 }
@@ -90,27 +100,45 @@ function headlineOf(rows: LimitRow[]): Headline {
 }
 
 function resetLine(rows: LimitRow[], now: number): string {
-  const timed = rows.filter((r) => r.resetAt !== null);
+  if (rows.length > 0 && rows.every((r) => r.notStarted)) return "未开始";
+  const timed = rows.filter((r) => !r.notStarted && r.resetAt !== null);
   if (timed.length === 0) return "重置时间未知";
   const until = (r: LimitRow) => untilText(r.resetAt! - now);
   const date = (r: LimitRow) => formatLimitReset(r.resetAt, now).date;
   if (rows.length === 1) return [`${until(timed[0]!)}重置`, date(timed[0]!)].filter(Boolean).join(" · ");
-  return timed.map((r, i) => {
+  const parts: string[] = [];
+  let timedIndex = 0;
+  for (const r of rows) {
+    if (r.notStarted) {
+      parts.push(`${r.label} 未开始`);
+      continue;
+    }
+    if (r.resetAt === null) continue;
     const at = date(r);
-    return `${r.label} 在 ${until(r)}${i === 0 ? "重置" : ""}${at ? `（${at}）` : ""}`;
-  }).join("，");
+    parts.push(`${r.label} 在 ${until(r)}${timedIndex === 0 ? "重置" : ""}${at ? `（${at}）` : ""}`);
+    timedIndex++;
+  }
+  return parts.join("，");
 }
 
 const minutes = (t: number | null) => t === null ? "?" : String(Math.round(t / 60_000));
 // Minutes alone can hide a different calendar date (23:59:55 and 00:00:05 round to one minute), so the date text is part of it.
 const signature = (rows: LimitRow[], now: number) =>
-  rows.map((r) => `${r.entry}@${minutes(r.resetAt)}@${formatLimitReset(r.resetAt, now).date ?? ""}`).join("|");
+  rows.map((r) => `${r.entry}@${r.notStarted ? "ns" : minutes(r.resetAt)}@${r.notStarted ? "" : formatLimitReset(r.resetAt, now).date ?? ""}`).join("|");
 
 function blocksOf(entries: Entry[], now: number): LimitBlock[] {
   const all = new Map<string, ReportedWindow>();
-  for (const entry of entries) for (const [key, w] of entry.windows) if (!all.has(key)) all.set(key, w);
-  const keys = [...all.entries()].sort(([, a], [, b]) =>
-    windowRank(a) - windowRank(b) || (a.model ? 1 : 0) - (b.model ? 1 : 0) || (a.model ?? "").localeCompare(b.model ?? "")).map(([key]) => key);
+  const groupOrder = new Map<string, number>();
+  for (const entry of entries) for (const [key, w] of entry.windows) {
+    if (!all.has(key)) all.set(key, w);
+    if (w.groupKey && !groupOrder.has(w.groupKey)) groupOrder.set(w.groupKey, groupOrder.size);
+  }
+  const keys = [...all.entries()].sort(([, a], [, b]) => {
+    const ga = a.groupKey ? (groupOrder.get(a.groupKey) ?? 0) : -1;
+    const gb = b.groupKey ? (groupOrder.get(b.groupKey) ?? 0) : -1;
+    if (ga !== gb) return ga - gb;
+    return windowRank(a) - windowRank(b) || (a.model ? 1 : 0) - (b.model ? 1 : 0) || (a.model ?? "").localeCompare(b.model ?? "");
+  }).map(([key]) => key);
   let previous = "";
   return keys.map((key) => {
     const sample = all.get(key)!;
@@ -119,10 +147,12 @@ function blocksOf(entries: Entry[], now: number): LimitBlock[] {
       return w ? [row(entry, w, now)] : [];
     });
     const sig = signature(rows, now);
-    // A model's weekly window that resets exactly when the weekly window above it does says so once.
-    const reset = sig === previous ? null : resetLine(rows, now);
+    // A model's weekly window that resets exactly when the weekly window above it does says so once (never suppress 未开始).
+    const reset = !rows.some((r) => r.notStarted) && sig === previous ? null : resetLine(rows, now);
     previous = sig;
-    return { key, label: sample.model ? `${windowLabel(sample.window)} · ${sample.model}` : windowLabel(sample.window), headline: headlineOf(rows), rows, reset };
+    const base = sample.model ? `${windowLabel(sample.window)} · ${sample.model}` : windowLabel(sample.window);
+    const label = sample.groupLabel ? `${sample.groupLabel} · ${base}` : base;
+    return { key, label, headline: headlineOf(rows), rows, reset };
   });
 }
 
@@ -135,18 +165,21 @@ function titleOf(runtime: Runtime, entries: Entry[]): string {
 
 const silentEntry = (
   machine: string,
+  machineId: string,
   login: "logged_in" | "logged_out" | "unknown",
   refresh?: Partial<QuotaRefreshState>,
   now = Date.now(),
-) => {
+): RuntimeSection["silent"][number] => {
   const state = login === "logged_out" ? "logged_out" : login === "unknown" ? "login_unknown" : "no_figures";
-  const display = quotaGapMessage(state, refresh, now);
+  const display = quotaGapMessage(state, state === "login_unknown" ? undefined : refresh, now);
   return {
     machine,
+    machineId,
+    state,
     text: display.text,
     ...(display.retryable && { retryable: true }),
     ...(display.loading && { loading: true }),
-    ...(refresh?.error && display.retryable && { error: true }),
+    ...(state !== "login_unknown" && refresh?.error && display.retryable && { error: true }),
   };
 };
 
@@ -155,6 +188,7 @@ export function limitsView(
   connection: ConnectionState,
   now: number,
   refresh?: Partial<QuotaRefreshState>,
+  numbers?: ReadonlyMap<string, { n: number }>,
 ): LimitsView {
   const byRuntime = new Map<Runtime, { entries: Map<string, Entry>; silent: RuntimeSection["silent"] }>();
   const unreported: LimitsView["machines"] = [];
@@ -166,28 +200,56 @@ export function limitsView(
     for (const runtime of machine.runtimes) {
       const slot = byRuntime.get(runtime.runtime) ?? { entries: new Map<string, Entry>(), silent: [] };
       byRuntime.set(runtime.runtime, slot);
+      const groupWindows: ReportedWindow[] = (runtime.quotaGroups ?? []).flatMap((group) =>
+        group.windows.map((w) => ({
+          ...w,
+          ...(group.label ? { groupKey: group.key, groupLabel: group.label } : {}),
+        })),
+      );
       const sources = [
-        ...(runtime.accounts ?? []).map((a) => ({ key: `a:${a.id}`, id: a.id as string | null, label: machine.name, windows: a.windows })),
-        ...(runtime.windows.length > 0 ? [{ key: `m:${machine.id}`, id: null, label: machine.name, windows: runtime.windows }] : []),
+        ...(runtime.accounts ?? []).map((a) => ({ key: `a:${a.id}`, id: a.id as string | null, label: machine.name, windows: a.windows as ReportedWindow[] })),
+        ...(groupWindows.length > 0 ? [{ key: `m:${machine.id}`, id: null, label: machine.name, windows: groupWindows }] : []),
+        ...(groupWindows.length === 0 && runtime.windows.length > 0 ? [{ key: `m:${machine.id}`, id: null, label: machine.name, windows: runtime.windows as ReportedWindow[] }] : []),
       ].filter((source) => source.windows.length > 0);
-      if (sources.length === 0) slot.silent.push(silentEntry(machine.name, runtime.login, refresh, now));
+      if (sources.length === 0) slot.silent.push(silentEntry(machine.name, machine.id, runtime.login, refresh, now));
+      const reporterKey = runtime.sourceId ? `source:${runtime.sourceId}` : `machine:${machine.id}`;
       for (const source of sources) {
         const entry = slot.entries.get(source.key) ?? { key: source.key, id: source.id, label: source.label, machines: new Set<string>(), windows: new Map<string, ReportedWindow>() };
         slot.entries.set(source.key, entry);
-        entry.machines.add(machine.id);
-        // The same account reported by several machines: each window keeps the latest observation.
-        for (const w of source.windows as ReportedWindow[]) {
+        entry.machines.add(reporterKey);
+        // The same account reported by several machines: each window keeps the latest observation,
+        // breaking equal-timestamp ties deterministically (measured > null, limited > non-limited, known reset > null, lower remaining).
+        for (const w of source.windows) {
           const known = entry.windows.get(windowKey(w));
-          if (!known || (w.observedAt ?? 0) >= (known.observedAt ?? 0)) entry.windows.set(windowKey(w), w);
+          let prefer = false;
+          if (!known) {
+            prefer = true;
+          } else if ((w.observedAt ?? 0) !== (known.observedAt ?? 0)) {
+            prefer = (w.observedAt ?? 0) > (known.observedAt ?? 0);
+          } else if ((w.remaining !== null) !== (known.remaining !== null)) {
+            prefer = w.remaining !== null;
+          } else if (w.limited !== known.limited) {
+            prefer = w.limited;
+          } else if ((w.resetAt !== null) !== (known.resetAt !== null)) {
+            prefer = w.resetAt !== null;
+          } else if (w.remaining !== null && known.remaining !== null && w.remaining !== known.remaining) {
+            prefer = w.remaining < known.remaining;
+          }
+          if (prefer) entry.windows.set(windowKey(w), w);
         }
       }
     }
   }
-  const sections = RUNTIMES.flatMap(({ label: runtime }) => {
+  const sections = VISIBLE_RUNTIMES.flatMap(({ label: runtime }) => {
     const slot = byRuntime.get(runtime);
     if (!slot) return [];
-    const identified = [...slot.entries.values()].filter((e) => e.id !== null).sort((a, b) => a.id!.localeCompare(b.id!));
-    identified.forEach((entry, i) => { entry.label = `账号 ${i + 1}`; });
+    const identified = [...slot.entries.values()]
+      .filter((e) => e.id !== null)
+      .sort((a, b) =>
+        (numbers?.get(a.id!)?.n ?? Number.MAX_SAFE_INTEGER) - (numbers?.get(b.id!)?.n ?? Number.MAX_SAFE_INTEGER) ||
+        a.id!.localeCompare(b.id!),
+      );
+    identified.forEach((entry, i) => { entry.label = `账号 ${numbers?.get(entry.id!)?.n ?? i + 1}`; });
     const entries = [...identified, ...[...slot.entries.values()].filter((e) => e.id === null)];
     const blocks = blocksOf(entries, now);
     return [{ runtime, title: titleOf(runtime, entries), blocks, silent: slot.silent }];

@@ -163,6 +163,16 @@ function toHex(bytes: Uint8Array): string {
   return out;
 }
 
+function blobIdToHex(blobId: string): string {
+  const binary = atob(blobId.replaceAll("-", "+").replaceAll("_", "/") + "=");
+  let out = "";
+  for (let i = 0; i < binary.length; i++) {
+    const b = binary.charCodeAt(i);
+    out += (b < 16 ? "0" : "") + b.toString(16);
+  }
+  return out;
+}
+
 function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
@@ -237,10 +247,13 @@ export function signS3Request(params: {
   accessKeyId: string;
   secretAccessKey: string;
   payload?: Uint8Array | undefined;
+  /** Precomputed lowercase hex SHA-256 of `payload` (avoids re-hashing up to 64 MiB on upload/retry). */
+  payloadHashHex?: string | undefined;
   date?: Date | undefined;
 }): Record<string, string> {
   const { amzDate, dateStamp } = formatAmzDate(params.date ?? new Date());
-  const payloadHash = params.payload && params.payload.byteLength > 0 ? toHex(sha256(params.payload)) : EMPTY_PAYLOAD_HASH;
+  const payloadHash = params.payloadHashHex
+    ?? (params.payload && params.payload.byteLength > 0 ? toHex(sha256(params.payload)) : EMPTY_PAYLOAD_HASH);
   const host = params.url.host;
   const canonicalUri = encodeUriPathSegments(params.url.pathname || "/");
   const queryEntries = [...params.url.searchParams.entries()]
@@ -563,7 +576,8 @@ export class UserS3Client {
   async uploadBlob(plaintext: Uint8Array, opts: S3TransferOptions = {}): Promise<BlobReference> {
     const { ciphertext, reference } = sealBlob(plaintext);
     const key = this.objectKey(reference.fileKey, reference.blob);
-    await this.putCiphertext(key, ciphertext, opts);
+    const payloadHashHex = blobIdToHex(reference.blob);
+    await this.putCiphertext(key, ciphertext, opts, payloadHashHex);
     return { ...reference, storageId: this.config.storageId };
   }
 
@@ -571,7 +585,8 @@ export class UserS3Client {
   async uploadSealedBlob(reference: BlobReference, ciphertext: Uint8Array, opts: S3TransferOptions = {}): Promise<BlobReference> {
     openBlob(reference, ciphertext).fill(0);
     const key = this.objectKey(reference.fileKey, reference.blob);
-    await this.putCiphertext(key, ciphertext, opts);
+    const payloadHashHex = blobIdToHex(reference.blob);
+    await this.putCiphertext(key, ciphertext, opts, payloadHashHex);
     return { ...reference, storageId: this.config.storageId };
   }
 
@@ -591,8 +606,9 @@ export class UserS3Client {
   }
 
   /** Idempotent SigV4 PUT of ciphertext with concurrency cap (default 3) and transient retry. */
-  async putCiphertext(objectKey: string, ciphertext: Uint8Array, opts: S3TransferOptions = {}): Promise<void> {
+  async putCiphertext(objectKey: string, ciphertext: Uint8Array, opts: S3TransferOptions = {}, precomputedHashHex?: string): Promise<void> {
     const maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
+    const payloadHashHex = precomputedHashHex ?? (ciphertext.byteLength > 0 ? toHex(sha256(ciphertext)) : EMPTY_PAYLOAD_HASH);
     return this.limiter.run(opts.signal, async () => {
       const url = resolveS3ObjectUrl(this.config, objectKey);
       for (let attempt = 0; ; attempt++) {
@@ -607,6 +623,7 @@ export class UserS3Client {
             accessKeyId: this.config.accessKeyId,
             secretAccessKey: this.config.secretAccessKey,
             payload: ciphertext,
+            payloadHashHex,
             date: this.now(),
           });
           const response = await this.request(url, {

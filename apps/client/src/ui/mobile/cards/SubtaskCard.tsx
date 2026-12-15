@@ -11,6 +11,7 @@ import type { SubtaskItem, ThreadId } from "../../../data/types";
 import type { Store } from "../../../store";
 import { ApprovalCommand } from "../../cards/ApprovalCommand";
 import { commandTextClass } from "../../cards/MeasuredCommand";
+import { PREVIEW_LINES } from "../../cards/approvalView";
 import { createCommandLock } from "../../cards/commandLock";
 import { VerifiedPlanBody } from "../../cards/VerifiedPlanBody";
 import { DiffBlock, PlainCodeBlock } from "../../Code";
@@ -32,10 +33,13 @@ export interface MobileCardOptions {
 /** The child session of a subtask: the one the record names, else what the source resolves from the verified records. */
 export async function subtaskChild(store: Store, item: SubtaskItem): Promise<ThreadId | undefined> {
   const named = item.childThreadId ?? store.summary()?.subtasks.find((task) => task.id === item.id)?.childThreadId;
-  if (named) return named;
   const parent = store.loadedId();
-  if (!parent || !store.source.resolveSubtaskThread) return undefined;
-  try { return await store.source.resolveSubtaskThread(parent, item.id); } catch { return undefined; }
+  if (!parent || parent !== store.selectedId()) return;
+  if (!store.source.resolveSubtaskThread) return store.source.readOnlySubtasks ? undefined : named;
+  const child = await store.source.resolveSubtaskThread(parent, item.id, { hydrate: true }).catch(() => undefined);
+  if (parent !== store.loadedId() || parent !== store.selectedId()) return;
+  if (child && (!named || named === child)) return child;
+  store.heldNotice.set("子会话暂不可用，请在同步完成后重试。");
 }
 
 /** The plan a subtask asks to have approved: markdown, feedback, a button per offered mode, and a way back. */
@@ -116,7 +120,7 @@ function SubtaskCommandBox(props: {
     <>
       <View ref={(ref) => { boxRef = ref ?? undefined; }} testID={`command:${id}`} class="rounded-lg bg-fill-weak px-2.5 py-2">
         <If when={!showFoldedPreview()} else={
-          <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{previewText()}</Text>
+          <Text class="line-clamp-6 select-text font-mono text-[13px] leading-[18px] text-title">{previewText()}</Text>
         }>
           <Each of={[stateKey()]} key={(k) => k}>
             {(k) => {
@@ -126,7 +130,7 @@ function SubtaskCommandBox(props: {
                   textClass={commandTextClass}
                   text={text()}
                   testID={`full-command:${id}`}
-                  clampLines={unfolded() ? undefined : 3}
+                  clampLines={unfolded() ? undefined : PREVIEW_LINES}
                   onClamp={unfolded() ? undefined : setWrapped}
                   onRendered={onRendered}
                   viewportRef={viewportRef}
@@ -189,7 +193,9 @@ export function MobileSubtaskCard(props: { item: () => SubtaskItem; store: Store
   };
   const link = (url: string) => {
     const child = /^bosun:\/\/thread\/([\w-]+)\/ref\/[A-Za-z0-9_-]{1,96}$/.exec(url)?.[1];
-    if (child) openThread?.(child);
+    if (child) void subtaskChild(store, item()).then(verified => {
+      if (verified === child) openThread?.(child);
+    });
   };
   // 查看 diff opens the desktop's diff panel; on the phone the diff is already in the card.
   const acts = () => m.acts().filter((a) => a.id !== "review");

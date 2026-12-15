@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { ProtocolError } from "@bosun/protocol";
 import {
-  archivedHeading, archivedTarget, archiveWaiting, canRetryDelete, shouldSendArchive, threadActionFailure, threadDeleteLines, threadDeleteMessages,
+  archivedHeading, archivedTarget, archiveWaiting, canRetryDelete, formatThreadMarkdown, shouldSendArchive, threadActionFailure, threadDeleteLines, threadDeleteMessages,
   threadMenuEntries, threadMenuProgress,
 } from "../../apps/client/src/data/thread-actions";
 import {
@@ -44,6 +44,16 @@ describe("thread menu", () => {
     expect(archivedHeading(3)).toBe("已归档 · 3");
     expect(archivedTarget("archive")).toBe(true);
     expect(archivedTarget("unarchive")).toBe(false);
+  });
+
+  test("formatThreadMarkdown exports top-level user and assistant turns and ignores subagent/tool rows", () => {
+    const md = formatThreadMarkdown("清理测试", [
+      { kind: "user", md: "列出目录" },
+      { kind: "tool", md: "ls" },
+      { kind: "assistant", md: "已完成检查。" },
+      { kind: "assistant", md: "子代理输出", subagent: "sub-1" },
+    ]);
+    expect(md).toBe("# 清理测试\n\n## 用户\n\n列出目录\n\n## 助手\n\n已完成检查。");
   });
 });
 

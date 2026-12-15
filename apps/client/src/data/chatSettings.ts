@@ -4,6 +4,8 @@ import { isPermissionMode, type PermissionMode } from "./permissions";
 import { readRememberedWorkspaces, type RememberedWorkspaces } from "./new-thread-workspace";
 import { runtimeByLabel } from "./runtime-registry";
 import { readRememberedBases, type RememberedBases } from "./attach-workspace";
+import { readUsageConsent, type UsageConsentPreference } from "./usage-consent";
+import { readRetiredMachines } from "./machine-roster";
 
 /** Device presentation and input behavior can differ with the current hardware. */
 export type DeviceChatSettings = {
@@ -107,6 +109,8 @@ const modelChoicesKey = "chat.v1.models";
 const workspaceChoicesKey = "chat.v1.newThreadWorkspace";
 const baseChoicesKey = "chat.v1.newThreadBase";
 const continueUnavailableKey = "chat.v1.continueUnavailable";
+const usageConsentKey = "usage.consent.v1";
+const retiredMachinesKey = "chat.v1.retiredMachines";
 
 /** Source threads whose history could not be continued, with when and on which machine. */
 export type UnavailableContinuations = Record<string, { machine: string; at: number }>;
@@ -195,6 +199,19 @@ export function chatSettingsRepository(storage: ChatSettingsStorage, accountId: 
     },
     async writeContinueUnavailable(entries: UnavailableContinuations) {
       await storage.write(deviceScope, continueUnavailableKey, entries);
+    },
+    async readUsageConsent(): Promise<UsageConsentPreference | null> {
+      return readUsageConsent(await storage.read(deviceScope, usageConsentKey));
+    },
+    async writeUsageConsent(consent: UsageConsentPreference) {
+      await storage.write(deviceScope, usageConsentKey, consent);
+    },
+    /** Safe reversible retirement of offline duplicate/old machine enrollments, scoped to the active account when signed in. */
+    async readRetiredMachines(): Promise<string[]> {
+      return readRetiredMachines(await storage.read(accountScope ?? deviceScope, retiredMachinesKey));
+    },
+    async writeRetiredMachines(ids: readonly string[]) {
+      await storage.write(accountScope ?? deviceScope, retiredMachinesKey, readRetiredMachines(ids));
     },
     async writeDevice(device: DeviceChatSettings) {
       await storage.write(deviceScope, deviceKey, device);

@@ -32,12 +32,12 @@ const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
 export const clip = clipText;
 
 /** A command longer than this many lines or characters is cut to its first lines until pressed. */
-const COMMAND_LINES = 3;
-const COMMAND_CHARS = 240;
-export const needsFold = (command: string) => command.split("\n").length > COMMAND_LINES || command.length > COMMAND_CHARS;
-export const folded = (command: string) => clip(command.split("\n").slice(0, COMMAND_LINES).join("\n"), COMMAND_CHARS);
-/** A long exact action (the confirmation of a remembered scope, a command) shows this many characters until expanded. */
-export const PREVIEW_CHARS = COMMAND_CHARS;
+export const PREVIEW_LINES = 6;
+const COMMAND_CHARS = 480;
+export const needsFold = (command: string) => command.split("\n").length > PREVIEW_LINES || command.length > COMMAND_CHARS;
+export const folded = (command: string) => clip(command.split("\n").slice(0, PREVIEW_LINES).join("\n"), COMMAND_CHARS);
+/** A long exact action (the confirmation of a remembered scope) shows this many characters until expanded. */
+export const PREVIEW_CHARS = 240;
 
 /** How much of a cut text is not shown, in words ("还有 4 行未显示"), from the cut we make ourselves, never from the layout. */
 export function hiddenCue(text: string, shown: string): string {
@@ -80,7 +80,10 @@ export function summaryOf(item: ApprovalItem): string {
 }
 
 export const resultLabel = (item: ApprovalItem) => item.state === "approved" ? "已批准"
-  : item.state === "cancelled" ? "已取消" : item.feedback ? "已拒绝并回复" : "已拒绝";
+  : item.expired ? "已失效"
+  : item.state === "cancelled" ? "已取消" : item.feedback
+    ? item.declineFeedbackAsMessage ? "已拒绝并附说明" : "已拒绝并回复"
+    : "已拒绝";
 
 /** A live record does not name the machine (it is the thread's) or the runtime (the one in force where the request began: the thread's
  * current runtime may be another since a 换 agent). */
@@ -93,17 +96,23 @@ export function approvalWhere(store: Store, item: ApprovalItem) {
 }
 
 /** Where a command runs: the daemon sends the working directory relative to the project ("." for its root)
- * and keeps a directory outside the project absolute. The project is shown by name; an outside one as it is. */
+ * and keeps a directory outside the project absolute. The project is shown by name (and worktree branch when
+ * isolated in a worktree); an outside directory is shown as it is. */
 export function approvalProject(store: Store, item: ApprovalItem): string {
-  const location = store.summary()?.location;
+  const summary = store.summary();
+  const location = summary?.location;
   const name = location?.project || "";
+  const worktreeBranch = summary?.workspace?.branch
+    || summary?.attachment?.branch?.replace(/^refs\/heads\//, "")
+    || (summary?.attachment ? summary.attachment.workspace : "");
+  const targetName = worktreeBranch && name ? `${name} · ${worktreeBranch}` : worktreeBranch || name;
   let cwd = item.cwd;
   const root = location?.path ?? "";
   if (root && cwd === root) cwd = ".";
   else if (root && cwd.startsWith(`${root}/`)) cwd = cwd.slice(root.length + 1);
   if (cwd.startsWith("/") || cwd.startsWith("~")) return cwd;
-  if (!cwd || cwd === ".") return name;
-  return name ? `${name}/${cwd}` : cwd;
+  if (!cwd || cwd === ".") return targetName;
+  return targetName ? `${targetName}/${cwd}` : cwd;
 }
 
 /** A device this client can vouch for: its own id, or one its source names (the live source names this device only).
@@ -184,6 +193,9 @@ export function approvalReceipt(store: Store, item: ApprovalItem): Receipt {
   const at = item.decision?.at ? clockText(item.decision.at) : "";
   const chip = summaryOf(item);
   if (item.state === "cancelled") {
+    if (item.expired) {
+      return { tone: "withdrawn", lead: "已失效", chip, trail: "（运行时已重启）", at };
+    }
     return { tone: by ? "cancelled" : "withdrawn", lead: "", chip, trail: "的请求已取消", at };
   }
   if (item.state === "declined") return { tone: "denied", lead: policy ? "策略拒绝了" : you ? "你拒绝了" : "已拒绝", chip, trail: "", at };

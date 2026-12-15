@@ -1,7 +1,9 @@
 // Validation helpers for the identity wire objects (§11). Same rules as the v0 envelopes (§2): closed field sets,
 // canonical unpadded base64url with exact widths, safe non-negative integers. Every network entry point uses them.
 import { canonicalBytes, ed25519Sign, ed25519Verify, sha256 } from "@bosun/crypto";
-import { fromB64u, ProtocolError } from "@bosun/protocol";
+import { canonicalBase64urlByteLength, fromB64u, ProtocolError } from "@bosun/protocol";
+
+const utf8Decoder = new TextDecoder();
 
 export const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export const fail = (message: string, code = "invalid"): never => { throw new ProtocolError(code, message); };
@@ -35,8 +37,8 @@ export function int(o: Record<string, unknown>, k: string, min = 0): number {
 export function bin(o: Record<string, unknown>, k: string, size: { exact: number } | { min: number }): string {
   const v = o[k];
   if (typeof v !== "string" || v.length === 0) return fail(`field ${k} must be base64url`);
-  let n = 0;
-  try { n = fromB64u(v).length; } catch { fail(`field ${k} must be canonical base64url`); }
+  const n = canonicalBase64urlByteLength(v);
+  if (n < 0) fail(`field ${k} must be canonical base64url`);
   if ("exact" in size ? n !== size.exact : n < size.min || n > MAX_CT) fail(`field ${k} has the wrong length`);
   return v;
 }
@@ -58,7 +60,7 @@ export function without<T extends object, K extends keyof T & string>(o: T, ...k
 export const randomBytes = (n: number): Uint8Array => crypto.getRandomValues(new Uint8Array(n));
 
 export function parseJson(bytes: Uint8Array, what: string): unknown {
-  try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { return fail(`${what} is not JSON`); }
+  try { return JSON.parse(utf8Decoder.decode(bytes)); } catch { return fail(`${what} is not JSON`); }
 }
 
 /** Constant-time comparison of two byte strings. */

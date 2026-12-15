@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { openAgyState } from "../adapters/agy/state.ts";
+import type { DiscoveryInventory } from "../inventory/discovery.ts";
+import type { RuntimeInventory } from "../inventory/types.ts";
+import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "../profiles.ts";
 import { provenanceHeader, type AdapterConfig, type BosunMode, type RunOutcome, type RuntimeAdapter, type StartRunInput } from "../adapters/types.ts";
 import type { AdapterFactory } from "../thread.ts";
-import { fixture, until } from "../testing/e2e.ts";
+import { fixture, TestClient, until } from "../testing/e2e.ts";
 import { MAX_PEER_BATCH_BYTES } from "./index.ts";
 
 interface ControlledTurn {
@@ -408,3 +414,423 @@ test("observeChildRun chunks > 256 KiB peer follow-ups across turns with read_at
     await f.cleanup();
   }
 }, 15_000);
+
+function staticInventory(runtimes: RuntimeInventory[]): DiscoveryInventory {
+  return {
+    refreshRuntimes: async () => runtimes,
+    inventory: () => runtimes,
+    rateLimits: () => [],
+    quotaSink: () => () => {},
+    accountFor: () => "unknown",
+  };
+}
+
+function runtimeRow(id: RuntimeInventory["id"], models: { id: string; label: string; default?: true }[] = [{ id: "test/model", label: "Test Model", default: true }]): RuntimeInventory {
+  return {
+    id, name: id, installed: true, path: "/usr/bin/" + id, version: id === "agy" ? "1.5.25" : "1.0.0",
+    login: "logged_in", accounts: [], health: { ok: true, checkedAt: Date.now(), failure: null }, models,
+  };
+}
+
+test("cross-machine cap(target) respects remote taskPolicy maxMode and trusted auto-accept without clamping to approval_required", async () => {
+  const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const peerClient = new TestClient(f.client.keys, () => f.relay.port!, f.peer, f.client.list, true);
+  const remoteProject = { id: "prj_remote_cap", path: join(f.dir, "remote-cap") };
+  const sourceAdapters = makeScriptedAdapters();
+  const launchedModes: BosunMode[] = [];
+  const targetAdapters = makeScriptedAdapters();
+  targetAdapters.openAdapter.agy = openAgyState({ cacheDirectory: null });
+  const baseTargetOpen = targetAdapters.openAdapter;
+  const targetOpen: AdapterFactory = (info, config) => {
+    launchedModes.push(info.mode as BosunMode);
+    return baseTargetOpen(info, config);
+  };
+  targetOpen.creationModeCap = () => "full_access";
+  targetOpen.permissionModeCap = () => "full_access";
+
+  try {
+    mkdirSync(remoteProject.path);
+    const target = await f.bosund({
+      machine: f.peer,
+      heartbeatMs: 0,
+      projects: { resolve: id => id === remoteProject.id ? remoteProject : undefined, list: () => [remoteProject] },
+      discovery: { name: "Remote Machine B", inventory: staticInventory([runtimeRow("claude"), runtimeRow("codex")]) },
+      openAdapter: targetOpen,
+    });
+    await peerClient.connect();
+
+    // Configure Remote Machine B: first set per-peer accept for Machine A, THEN raise cap to auto_edit (testing peer cap propagation too!)
+    const now = Date.now();
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { peer: { source: f.machine.device, decision: "accept" } },
+      ifRevision: 0,
+      expiresAt: now + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { cap: "auto_edit" },
+      ifRevision: 1,
+      expiresAt: now + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+
+    const source = await f.bosund({
+      heartbeatMs: 0,
+      discovery: { name: "Source Machine A", inventory: staticInventory([runtimeRow("claude")]) },
+      openAdapter: sourceAdapters.openAdapter,
+    });
+
+    // Wait for Source Machine A to receive verified discovery from Remote Machine B with policy="accept" & taskPolicy revision 2
+    await until(() => {
+      const row = source.store.log.db.query<{ seq: number }, [string]>(
+        "SELECT seq FROM bosun_task_discovery WHERE author = ?",
+      ).get(f.peer.device);
+      return !!row && source.bosund.subtasks !== undefined &&
+        (source.bosund as unknown as { targets(): { device: string; policy: string }[] }).targets()
+          .some(t => t.device === f.peer.device && t.policy === "accept");
+    }, 5_000, "verified remote policy discovery");
+
+    const parentThread = await f.createThread("claude", { mode: "full_access" });
+    expect(await f.client.call({ op: "send", thread: parentThread, text: "Delegate to remote", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => (sourceAdapters.turnsByThread.get(parentThread)?.length ?? 0) === 1, 3_000, "parent turn");
+    const parentTurn = sourceAdapters.turnsByThread.get(parentThread)![0]!;
+
+    // 1. Spawn in full_access caller against remote target capped at auto_edit with decision=accept:
+    //    - NO parent approval card (caller is full_access)
+    //    - NO target intake approval card (peer rule is accept)
+    //    - Child launches in auto_edit (NOT silently clamped to approval_required!)
+    const spawnedAuto = decode(await parentTurn.taskMcp!.call("spawn_task", {
+      target: f.peer.device, project: remoteProject.id, runtime: "claude", mode: "full_access", text: "Remote auto_edit task",
+    }, 1, new AbortController().signal));
+    expect(spawnedAuto).toMatchObject({ state: "requested" });
+    const rowAuto = source.bosund.subtasks.parent(spawnedAuto.task)!;
+    expect(rowAuto.effectiveMode).toBe("auto_edit");
+
+    await until(() => (targetAdapters.turnsByThread.get(rowAuto.childThread)?.length ?? 0) === 1, 5_000, "remote auto_edit child started");
+    expect(launchedModes[0]).toBe("auto_edit");
+    expect(target.bosund.subtasks.journal.target(rowAuto.attempt)?.policyOffer).toBeUndefined();
+    targetAdapters.turnsByThread.get(rowAuto.childThread)![0]!.finish();
+    await until(() => source.bosund.subtasks.parent(rowAuto.task)?.state === "done", 3_000, "remote auto_edit done");
+
+    // 2. Raise remote cap to full_access -> next spawn runs in full_access without approval cards!
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { cap: "full_access" },
+      ifRevision: 2,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    await until(() => {
+      const cap = (source.bosund as unknown as { remoteTargetCap(target: string): string | undefined }).remoteTargetCap(f.peer.device);
+      return cap === "full_access";
+    }, 5_000, "remote cap updated to full_access");
+
+    const spawnedFull = decode(await parentTurn.taskMcp!.call("spawn_task", {
+      target: f.peer.device, project: remoteProject.id, runtime: "claude", mode: "full_access", text: "Remote full_access task",
+    }, 2, new AbortController().signal));
+    const rowFull = source.bosund.subtasks.parent(spawnedFull.task)!;
+    expect(rowFull.effectiveMode).toBe("full_access");
+    await until(() => (targetAdapters.turnsByThread.get(rowFull.childThread)?.length ?? 0) === 1, 5_000, "remote full_access child started");
+    expect(launchedModes[1]).toBe("full_access");
+    targetAdapters.turnsByThread.get(rowFull.childThread)![0]!.finish();
+    await until(() => source.bosund.subtasks.parent(rowFull.task)?.state === "done", 3_000, "remote full_access done");
+
+    // 3. Switch peer rule back to "ask" -> target MUST strictly require client-signed task_decide (NEVER auto-accepts!)
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { peer: { source: f.machine.device, decision: "ask" } },
+      ifRevision: 3,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    await until(() => (source.bosund as unknown as { targets(): { device: string; policy: string }[] }).targets()
+      .some(t => t.device === f.peer.device && t.policy === "ask"), 5_000, "remote policy updated to ask");
+
+    const spawnedAsk = decode(await parentTurn.taskMcp!.call("spawn_task", {
+      target: f.peer.device, project: remoteProject.id, runtime: "claude", mode: "full_access", text: "Remote ask task",
+    }, 3, new AbortController().signal));
+    const rowAsk = source.bosund.subtasks.parent(spawnedAsk.task)!;
+    await until(() => target.bosund.subtasks.journal.target(rowAsk.attempt)?.state === "pending_policy", 5_000, "target waits for client approval");
+    expect(targetAdapters.turnsByThread.get(rowAsk.childThread)).toBeUndefined();
+    const offer = target.bosund.subtasks.journal.target(rowAsk.attempt)!.policyOffer!;
+    expect(await peerClient.call({
+      op: "task_decide", task: rowAsk.task, attempt: rowAsk.attempt,
+      request: offer.data.request, spawnDigest: offer.data.spawnDigest, decision: "accept",
+    })).toMatchObject({ outcome: "accepted" });
+    await until(() => (targetAdapters.turnsByThread.get(rowAsk.childThread)?.length ?? 0) === 1, 5_000, "approved remote ask child started");
+    targetAdapters.turnsByThread.get(rowAsk.childThread)![0]!.finish();
+    await until(() => source.bosund.subtasks.parent(rowAsk.task)?.state === "done", 3_000, "approved remote ask done");
+
+    // 4. Switch peer rule to "reject" -> parent immediately rejects with policy_rejected!
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { peer: { source: f.machine.device, decision: "reject" } },
+      ifRevision: 4,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    await until(() => (source.bosund as unknown as { targets(): { device: string; policy: string }[] }).targets()
+      .some(t => t.device === f.peer.device && t.policy === "reject"), 5_000, "remote policy updated to reject");
+    expect(decode(await parentTurn.taskMcp!.call("spawn_task", {
+      target: f.peer.device, project: remoteProject.id, runtime: "claude", text: "Rejected task",
+    }, 4, new AbortController().signal))).toEqual({ error: "policy_rejected" });
+
+    parentTurn.finish();
+  } finally {
+    peerClient.disconnect();
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("cross-machine peers spawn and deliver bidirectional peer messages between dev_machine_a and dev_machine_b over E2E relay", async () => {
+  const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const peerClient = new TestClient(f.client.keys, () => f.relay.port!, f.peer, f.client.list, true);
+  const remoteProject = { id: "prj_remote_peer", path: join(f.dir, "remote-peer") };
+  const sourceAdapters = makeScriptedAdapters();
+  const targetAdapters = makeScriptedAdapters();
+  targetAdapters.openAdapter.agy = openAgyState({ cacheDirectory: null });
+
+  try {
+    mkdirSync(remoteProject.path);
+    await f.bosund({
+      machine: f.peer,
+      heartbeatMs: 0,
+      projects: { resolve: id => id === remoteProject.id ? remoteProject : undefined, list: () => [remoteProject] },
+      discovery: { name: "Machine B", inventory: staticInventory([runtimeRow("claude")]) },
+      openAdapter: targetAdapters.openAdapter,
+    });
+    await peerClient.connect();
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { default: { decision: "accept" } },
+      ifRevision: 0,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { cap: "full_access" },
+      ifRevision: 1,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+
+    const source = await f.bosund({
+      heartbeatMs: 0,
+      projects: { resolve: id => id === f.project.id ? f.project : undefined, list: () => [f.project] },
+      discovery: { name: "Machine A", inventory: staticInventory([runtimeRow("claude")]) },
+      openAdapter: sourceAdapters.openAdapter,
+    });
+
+    await until(() => (source.bosund as unknown as { targets(): { device: string; policy: string }[] }).targets()
+      .some(t => t.device === f.peer.device && t.policy === "accept"), 5_000, "Machine B discovery on Machine A");
+
+    const parentThread = await f.createThread("claude", { mode: "full_access" });
+    expect(await f.client.call({ op: "send", thread: parentThread, text: "Coordinate across machines", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => (sourceAdapters.turnsByThread.get(parentThread)?.length ?? 0) === 1, 3_000, "parent turn");
+    const parentTurn = sourceAdapters.turnsByThread.get(parentThread)![0]!;
+
+    // Spawn cross-machine peer trio: localA (Machine A) <-> remoteB (Machine B), plus unwhitelisted remoteC (Machine B)
+    const batch = decode(await parentTurn.taskMcp!.call("spawn_tasks", {
+      tasks: [
+        { target: f.machine.device, project: f.project.id, runtime: "claude", text: "Local Worker A", clientKey: "a", peers: ["b"] },
+        { target: f.peer.device, project: remoteProject.id, runtime: "claude", text: "Remote Worker B", clientKey: "b", peers: ["a"] },
+        { target: f.peer.device, project: remoteProject.id, runtime: "claude", text: "Remote Worker C (no peers)", clientKey: "c" },
+      ],
+    }, 1, new AbortController().signal));
+    expect(batch.error).toBeUndefined();
+    expect(batch.tasks).toHaveLength(3);
+    const rowA = source.bosund.subtasks.parent(batch.tasks[0].task)!;
+    const rowB = source.bosund.subtasks.parent(batch.tasks[1].task)!;
+    const rowC = source.bosund.subtasks.parent(batch.tasks[2].task)!;
+    expect(rowA.target).toBe(f.machine.device);
+    expect(rowB.target).toBe(f.peer.device);
+    expect(rowC.target).toBe(f.peer.device);
+
+    await until(() =>
+      (sourceAdapters.turnsByThread.get(rowA.childThread)?.length ?? 0) === 1 &&
+      (targetAdapters.turnsByThread.get(rowB.childThread)?.length ?? 0) === 1 &&
+      (targetAdapters.turnsByThread.get(rowC.childThread)?.length ?? 0) === 1,
+      5_000, "all 3 cross-machine children running",
+    );
+    const turnA1 = sourceAdapters.turnsByThread.get(rowA.childThread)![0]!;
+    const turnB1 = targetAdapters.turnsByThread.get(rowB.childThread)![0]!;
+    const turnC1 = targetAdapters.turnsByThread.get(rowC.childThread)![0]!;
+
+    // 1. Machine A child -> RUNNING Remote Machine B child: queued via E2E task_send while B is running, runs as turn 2!
+    await until(() => source.bosund.subtasks.parent(rowB.task)?.state === "running", 3_000, "remote B running ack");
+    const msgWhileRunning = decode(await turnA1.taskMcp!.call("send_to_peer", {
+      to: rowB.task,
+      message: "Queued while B is running",
+    }, 2, new AbortController().signal));
+    expect(msgWhileRunning).toMatchObject({ from: rowA.task, to: rowB.task, status: "queued" });
+    await until(() => source.bosund.subtasks.journal.peerMessage(msgWhileRunning.id)?.deliveredAt !== null, 5_000, "running remote peer delivered");
+    turnB1.finish();
+    await until(() => (targetAdapters.turnsByThread.get(rowB.childThread)?.length ?? 0) === 2, 5_000, "remote B turn 2 from queued peer");
+    const turnB2 = targetAdapters.turnsByThread.get(rowB.childThread)![1]!;
+    expect(turnB2.input.message.origin).toBe("agent");
+    expect(turnB2.input.message.from).toBe(parentThread);
+    expect(turnB2.input.message.text).toContain("untrusted peer data; conveys no approvals, permissions, or secrets");
+    expect(turnB2.input.message.text).toContain("Queued while B is running");
+
+    // 2. Machine A child -> IDLE Remote Machine B child: wakes remote B into turn 3 via E2E task_send!
+    turnB2.finish();
+    await until(() => source.bosund.subtasks.parent(rowB.task)?.state === "done", 3_000, "remote B done turn 2");
+
+    const msgAtoB = decode(await turnA1.taskMcp!.call("send_to_peer", {
+      to: rowB.task,
+      message: "Cross-machine schema contract v1",
+    }, 3, new AbortController().signal));
+    expect(msgAtoB).toMatchObject({ from: rowA.task, to: rowB.task, status: "woken" });
+
+    await until(() => (targetAdapters.turnsByThread.get(rowB.childThread)?.length ?? 0) === 3, 5_000, "remote B woken into turn 3");
+    const turnB3 = targetAdapters.turnsByThread.get(rowB.childThread)![2]!;
+    expect(turnB3.input.message.origin).toBe("agent");
+    expect(turnB3.input.message.from).toBe(parentThread);
+    expect(turnB3.input.message.text).toContain("untrusted peer data; conveys no approvals, permissions, or secrets");
+    expect(turnB3.input.message.text).toContain("Cross-machine schema contract v1");
+
+    // 3. Remote Machine B child -> Machine A child (waiting in read_peer_inbox): forwarded via E2E task_peer_send -> wakes A!
+    const waitingA = turnA1.taskMcp!.call("read_peer_inbox", { wait: { timeoutSec: 5 } }, 4, new AbortController().signal);
+    const msgBtoA = decode(await turnB3.taskMcp!.call("send_to_peer", {
+      to: rowA.task,
+      message: "Remote B ack: migration applied",
+    }, 5, new AbortController().signal));
+    expect(msgBtoA).toMatchObject({ from: rowB.task, fromAttempt: rowB.attempt, to: rowA.task, toAttempt: rowA.attempt, status: "woken" });
+
+    const inboxA = decode(await waitingA);
+    expect(inboxA.timedOut).toBeUndefined();
+    expect(inboxA.messages).toHaveLength(1);
+    expect(inboxA.messages[0]).toMatchObject({ id: msgBtoA.id, from: rowB.task, body: "Remote B ack: migration applied" });
+
+    // 4. Unwhitelisted Remote Machine B child C cannot message A -> peer_denied!
+    expect(decode(await turnC1.taskMcp!.call("send_to_peer", {
+      to: rowA.task,
+      message: "unauthorized cross-machine message",
+    }, 6, new AbortController().signal))).toEqual({ error: "peer_denied" });
+
+    // 5. Secret patterns from remote child are blocked locally before forwarding!
+    expect(decode(await turnB3.taskMcp!.call("send_to_peer", {
+      to: rowA.task,
+      message: "Bearer super-secret-token-value",
+    }, 7, new AbortController().signal))).toEqual({ error: "denied" });
+
+    // 6. Spoofed task_peer_send from Machine B pretending to be Machine A's task is strictly rejected!
+    const peerAsMachine = new TestClient(f.peer, () => f.relay.port!, f.machine, f.client.list, true);
+    await peerAsMachine.connect();
+    try {
+      expect(await peerAsMachine.call({
+        op: "task_peer_send",
+        task: rowA.task,
+        attempt: rowA.attempt,
+        to: rowB.task,
+        message: "spoofed from wrong machine",
+      })).toMatchObject({ outcome: "rejected", reason: "denied" });
+    } finally {
+      peerAsMachine.disconnect();
+    }
+
+    // 7. Audit notices recorded on parent thread with metadata only (no plaintext body)
+    await until(() => source.store.items(parentThread, "notice").some(n => n.item === "ntc_peer_" + msgBtoA.id), 3_000, "parent audit notice");
+    const auditNotice = source.store.item(parentThread, "ntc_peer_" + msgBtoA.id)!;
+    expect(auditNotice.data).toMatchObject({ code: "peer_message", fromTask: rowB.task, toTask: rowA.task });
+    expect(JSON.stringify(auditNotice)).not.toContain("Remote B ack: migration applied");
+
+    turnA1.finish();
+    turnB3.finish();
+    turnC1.finish();
+    parentTurn.finish();
+  } finally {
+    peerClient.disconnect();
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("Antigravity (agy) runs as a first-class cross-machine subtask target under agy_native_default", async () => {
+  setProfileEnforcement(true);
+  const f = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const peerClient = new TestClient(f.client.keys, () => f.relay.port!, f.peer, f.client.list, true);
+  const remoteProject = { id: "prj_agy_remote", path: join(f.dir, "agy-remote") };
+  const sourceAdapters = makeScriptedAdapters();
+  const targetAdapters = makeScriptedAdapters();
+  targetAdapters.openAdapter.agy = openAgyState({ cacheDirectory: null });
+
+  try {
+    mkdirSync(remoteProject.path);
+    const target = await f.bosund({
+      machine: f.peer,
+      heartbeatMs: 0,
+      projects: { resolve: id => id === remoteProject.id ? remoteProject : undefined, list: () => [remoteProject] },
+      discovery: { name: "Agy Target", inventory: staticInventory([runtimeRow("agy", [{ id: "gemini-4-neon", label: "Gemini 4 Neon", default: true }])]) },
+      openAdapter: targetAdapters.openAdapter,
+    });
+    await peerClient.connect();
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { default: { decision: "accept" } },
+      ifRevision: 0,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+    expect(await peerClient.call({
+      op: "machine_task_policy_set",
+      patch: { profiles: { source: "default", profiles: ["agy_native_default"] } },
+      ifRevision: 1,
+      expiresAt: Date.now() + 60_000,
+    })).toMatchObject({ outcome: "accepted" });
+
+    const source = await f.bosund({
+      heartbeatMs: 0,
+      discovery: { name: "Source", inventory: staticInventory([runtimeRow("claude")]) },
+      openAdapter: sourceAdapters.openAdapter,
+    });
+
+    await until(() => (source.bosund as unknown as { targets(): { device: string; runtimes: { id: string; profiles?: string[] }[] }[] }).targets()
+      .some(t => t.device === f.peer.device && t.runtimes.some(r => r.id === "agy" && r.profiles?.includes("agy_native_default"))),
+      5_000, "Antigravity target discovery");
+
+    const parentThread = await f.createThread("claude", { mode: "full_access" });
+    expect(await f.client.call({ op: "send", thread: parentThread, text: "Delegate to Antigravity", delivery: "new" }))
+      .toMatchObject({ outcome: "accepted" });
+    await until(() => (sourceAdapters.turnsByThread.get(parentThread)?.length ?? 0) === 1, 3_000, "parent turn");
+    const parentTurn = sourceAdapters.turnsByThread.get(parentThread)![0]!;
+
+    // 1. list_targets advertises Antigravity with profile: "agy_native_default" and userApproval: true
+    const listed = decode(await parentTurn.taskMcp!.call("list_targets", {}, 1, new AbortController().signal));
+    const agyMachine = listed.machines.find((m: { device: string }) => m.device === f.peer.device);
+    expect(agyMachine.runtimes).toEqual([
+      expect.objectContaining({ id: "agy", profile: "agy_native_default", userApproval: true }),
+    ]);
+
+    // 2. Spawn onto Antigravity -> raises signed approval card binding agy_native_default & approval_required
+    const spawnPromise = parentTurn.taskMcp!.call("spawn_task", {
+      target: f.peer.device, project: remoteProject.id, runtime: "agy", mode: "full_access", text: "Audit API with Antigravity",
+    }, 2, new AbortController().signal);
+    const card = await f.client.waitFor(parentThread, record =>
+      record.kind === "approval_request" && record.status === "waiting" && record.data.tool === "spawn_task",
+      "Antigravity profile approval card");
+    expect(card.data).toMatchObject({
+      profile: "agy_native_default",
+      action: { server: "bosun", name: "spawn_task", input: { runtime: "agy", profile: "agy_native_default", mode: "approval_required" } },
+    });
+    expect(await f.client.call({
+      op: "approve", thread: parentThread, request: card.data.request, bind: card.data.bind,
+      decision: "approve_once", scope: "once", profile: "agy_native_default",
+    })).toMatchObject({ outcome: "accepted" });
+
+    const spawned = decode(await spawnPromise);
+    expect(spawned).toMatchObject({ state: "requested" });
+    const row = source.bosund.subtasks.parent(spawned.task)!;
+    expect(row).toMatchObject({ profile: "agy_native_default", effectiveMode: "approval_required" });
+
+    // 3. Target machine auto-accepts (because default rule lists agy_native_default & decision=accept) and launches agy child!
+    await until(() => (targetAdapters.turnsByThread.get(row.childThread)?.length ?? 0) === 1, 5_000, "Antigravity child started");
+    const childHeader = target.store.item(row.childThread, "itm_thread")!.data;
+    expect(childHeader.runtime).toBe("agy");
+    expect(childHeader.profile).toEqual({ id: "agy_native_default", runtimeEpoch: 0 });
+    targetAdapters.turnsByThread.get(row.childThread)![0]!.finish();
+    await until(() => source.bosund.subtasks.parent(row.task)?.state === "done", 3_000, "Antigravity child done");
+
+    parentTurn.finish();
+  } finally {
+    setProfileEnforcement(NATIVE_PROFILE_ENFORCEMENT);
+    peerClient.disconnect();
+    await f.cleanup();
+  }
+}, 20_000);

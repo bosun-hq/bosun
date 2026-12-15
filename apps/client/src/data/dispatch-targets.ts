@@ -9,8 +9,9 @@
 // listed and is not guessed: a machine without a runtime report offers no runtime, an unpublished policy is not called
 // "accepted" or "rejected".
 import type { RuntimeSummary } from "@bosun/identity";
+import type { ProfileId } from "@bosun/protocol";
 import { peerDecision } from "./machine-settings";
-import { dispatchProfileBlock, dispatchProfileNotes, targetProfileExpectation } from "./native-profiles";
+import { dispatchProfileNotes, runtimeRowBlock, targetProfileExpectation } from "./native-profiles";
 import { runtimeById, SUBTASK_RUNTIMES } from "./runtime-registry";
 import type { Project } from "./projects";
 import { runtimeNames } from "./runtime-labels";
@@ -111,16 +112,31 @@ function targetRule(machine: Machine, source: MachineId) {
 
 const allows = (list: "all" | readonly string[] | undefined, id: string) => list === undefined || list === "all" || list.includes(id);
 
+function dispatchProfileBlockFor(
+  source: Pick<Machine, "taskProfileChildren"> | null | undefined,
+  target: Pick<Machine, "taskProfileChildren">,
+  runtimeRow: NonNullable<Machine["runtimes"]>[number],
+  label: Runtime,
+  executionProfile: { id: ProfileId; name: string },
+): string | undefined {
+  if (source?.taskProfileChildren !== true) return `当前机器的 Bosun 版本不支持派发 ${label} 子任务`;
+  if (target.taskProfileChildren !== true) return `目标机器的 Bosun 版本不支持 ${label} 子任务`;
+  if (!runtimeRow.profiles?.includes(executionProfile.id)) return `目标机器已关闭 ${executionProfile.name}`;
+  return undefined;
+}
+
 function runtimesOf(machine: Machine, allowed: "all" | readonly string[] | undefined, input: DispatchTargetsInput): DispatchRuntime[] {
   const reported = machine.runtimes ?? [];
   // In list order, so two clients list them the same way.
   return SUBTASK_RUNTIMES.flatMap(({ id, label, profile: executionProfile }) => {
     const runtime = reported.find((entry) => entry.id === id);
     if (!runtime) return [];
-    // A profiled runtime (DSH) runs a subtask only under its execution profile: both writers must advertise profile subtasks and
+    // A profiled runtime runs a subtask only under its execution profile: both writers must advertise profile subtasks and
     // the target's row must list the profile (§8.4). Without a profile entry in its rule the target asks its own user for each
     // attempt.
-    const profile = executionProfile ? dispatchProfileBlock(input.writer, machine) : undefined;
+    const profile = executionProfile
+      ? (runtimeRowBlock(id, runtime, machine.name) ?? dispatchProfileBlockFor(input.writer, machine, runtime, label, executionProfile))
+      : undefined;
     const reason = runtime.login === "logged_out" ? dispatchReasons.loggedOut
       : runtime.login === "unknown" ? dispatchReasons.loginUnknown
       : runtime.healthy === false ? dispatchReasons.unhealthy
@@ -128,7 +144,7 @@ function runtimesOf(machine: Machine, allowed: "all" | readonly string[] | undef
       : profile;
     const asks = executionProfile && !reason && targetProfileExpectation(machine, input.source, executionProfile.id) === "ask";
     const note = executionProfile && !reason
-      ? [dispatchProfileNotes.eachTime, ...(asks ? [dispatchProfileNotes.targetAsks] : [])].join("；") : undefined;
+      ? [`派给 ${label} 的任务每次都需要你在本线程批准执行配置`, ...(asks ? [dispatchProfileNotes.targetAsks] : [])].join("；") : undefined;
     return [{ id, name: label, ...(reason && { disabledReason: reason }), ...(note && { note }) }];
   });
 }

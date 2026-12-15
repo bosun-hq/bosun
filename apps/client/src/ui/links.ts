@@ -21,6 +21,17 @@ export function pathInProject(path: string, root: string): string | undefined {
   return relative;
 }
 
+/** Whether `openMessageLink` will open `url` for `store` (used to decide if a link context menu offers 打开链接). */
+export function canOpenMessageLink(store: Store | undefined, url: string): boolean {
+  if (externalLinkUrl(url)) return true;
+  if (!store) return false;
+  if (url.startsWith("bosun://")) return true;
+  const file = markdownFileReference(url);
+  const thread = store.summary();
+  if (!file || !thread || store.loadedId() !== thread.id) return false;
+  return pathInProject(file.path, thread.location.path) !== undefined;
+}
+
 /** What a press on a link of a message does, on every surface. */
 export function openMessageLink(store: Store | undefined, url: string) {
   if (openExternalLinkInApp(store, url)) return;

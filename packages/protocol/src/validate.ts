@@ -14,7 +14,7 @@ import {
 
 export { ProtocolError };
 
-import { fromB64u } from "./b64.ts";
+import { canonicalBase64urlByteLength } from "./b64.ts";
 
 /** Fixed binary widths (§3.1): sha256 prev, XChaCha20 nonce, Ed25519 signature, Poly1305 tag. */
 export const WIDTH = { prev: 32, nonce: 24, sig: 64, tag: 16 } as const;
@@ -36,8 +36,8 @@ const id = (o: Record<string, unknown>, k: string) => {
 /** Strict base64url with an exact byte width, or a minimum width when `min` is set. */
 const bin = (o: Record<string, unknown>, k: string, width: number, opts: { min?: boolean; max?: number } = {}) => {
   const v = str(o, k);
-  let n: number;
-  try { n = fromB64u(v).length; } catch { throw new ProtocolError("invalid", `field ${k} must be canonical base64url`); }
+  const n = canonicalBase64urlByteLength(v);
+  if (n < 0) throw new ProtocolError("invalid", `field ${k} must be canonical base64url`);
   if (opts.min ? n < width : n !== width) throw new ProtocolError("invalid", `field ${k} must be ${opts.min ? "at least " : ""}${width} bytes`);
   if (opts.max !== undefined && n > opts.max) throw new ProtocolError("invalid", `field ${k} exceeds ${opts.max} bytes`);
   return v;

@@ -7,9 +7,9 @@
 //   - the parent's task does not point at it (the verified link of `linkedChild`, so a header that merely names a parent is never
 //     trusted to hide a thread);
 //   - the parent is itself nested under a grandparent (only one level is drawn under a row);
-//   - the headers form a cycle (every thread of the cycle is listed, whatever the order of the input);
-//   - the subtask has ended and its thread holds a result nobody has looked at (badge `new_result`): the nested row is gone, and
-//     the thread's own dot must not be lost with it. Once it is read it leaves the list and is reached through the parent's card.
+//   - the headers form a cycle (every thread of the cycle is listed, whatever the order of the input).
+// Finished subtasks also stay under their parent (reached through the parent's subtask card, receipt, or Task Board)
+// rather than popping out as standalone top-level rows in the left sidebar.
 // A verified child nests under its parent wherever it lives: a child on another machine or in another project (Main.png's
 // dev-vm 子任务 under pay-gateway) is the parent's row, not a row of its own project.
 // Pure, no UI imports: the root `bun test` covers it (tests/client-subagents/thread-tree.test.ts).
@@ -43,8 +43,7 @@ export function nestedChildIds(shown: readonly ThreadSummary[]): Set<ThreadId> {
     if (isImported(parent)) continue;
     for (const task of parent.subtasks) {
       const child = linkedChild(byId, parent, task);
-      // An ended subtask has no nested row: its thread keeps its own row while it holds an unseen result.
-      if (!child || (!LIVE_SUBTASK.has(task.state) && child.badge === "new_result")) continue;
+      if (!child) continue;
       claimedBy.set(child.id, [...(claimedBy.get(child.id) ?? []), parent.id]);
     }
   }

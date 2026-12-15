@@ -2,6 +2,7 @@
 import type { AccountDetails, AccountProfile, SignOutOptions } from "../../enrollment/account";
 import { removalOutcome } from "../../enrollment/removal-outcome";
 import { hasOwnName } from "../../data/machine-name";
+import { normalizeMachineName } from "../../data/machine-settings";
 import type { ConnectionState, Machine } from "../../data/types";
 import type { DeviceRosterEntry } from "../../identity";
 import { shortDate } from "./short-date";
@@ -71,20 +72,44 @@ export function settingsAccount(input: {
   };
 }
 
-/** Presence the client really has: this device from the relay connection, machines from the verified directory. */
+/** Presence the client really has: this device from the relay connection, machines from the verified directory.
+ * When `renameMachine` is supplied, renaming an online machine from 账号与设备 signs `machine_rename` so the custom
+ * device name propagates across both machines (tasks, quota, sidebar, settings) as the single display name. */
 export function withLiveState(
-  account: SettingsAccount, machines: readonly Machine[], connection: ConnectionState,
+  account: SettingsAccount,
+  machines: readonly Machine[],
+  connection: ConnectionState,
+  renameMachine?: (machineId: string, name: string, ifRevision: number) => Promise<void>,
 ): SettingsAccount {
+  const baseRename = account.rename;
+  const syncedRename = baseRename && renameMachine
+    ? async (deviceId: string, nextName: string) => {
+        const machine = machines.find(item => item.id === deviceId);
+        const revision = machine?.machineSettings?.labelRevision;
+        const normalized = normalizeMachineName(nextName);
+        if (connection === "connected" && machine?.online && !machine.presenceUnknown && revision !== undefined && normalized) {
+          await renameMachine(deviceId, normalized, revision);
+          // Clear any stale client-local alias so the authoritative signed machine name stays canonical.
+          await baseRename(deviceId, "").catch(() => {});
+          return;
+        }
+        await baseRename(deviceId, nextName);
+      }
+    : baseRename;
   return {
     ...account,
+    ...(syncedRename && { rename: syncedRename }),
     connection,
     ...(account.devices && { devices: account.devices.map(device => {
       if (device.current) return { ...device, online: connection === "connected" };
       const machine = device.kind === "machine" ? machines.find(item => item.id === device.id) : undefined;
       if (!machine) return device;
       const named = hasOwnName(machine);
+      const authoritativeMachine = machine.machineSettings?.labelRevision !== undefined;
+      const signedRename = (machine.machineSettings?.labelRevision ?? 0) > 0;
+      const useAuthoritativeName = named && (!device.renamed || signedRename || (authoritativeMachine && !!renameMachine && machine.online && !machine.presenceUnknown));
       return {
-        ...device, ...(named && !device.renamed && { name: machine.name }),
+        ...device, ...(useAuthoritativeName && { name: machine.name, ...(machine.rawName && { rawName: machine.rawName }) }),
         ...(machine.os && { platform: machine.os }),
         ...(!machine.presenceUnknown && { online: machine.online }),
         ...(machine.lastSeen && !machine.online && { lastSeen: machine.lastSeen }),

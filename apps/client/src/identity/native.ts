@@ -1,6 +1,11 @@
+import { registerNativeCrypto } from "@bosun/crypto";
 import { localStore } from "bosun/local-store";
-import { secureStore } from "bosun/native";
+import { nativeCrypto, secureStore } from "bosun/native";
 import { ClientIdentity } from "./index";
+
+if (typeof nativeCrypto?.ed25519Verify === "function") {
+  registerNativeCrypto(nativeCrypto);
+}
 
 /** Open the single native identity for a previously joined client. */
 export function loadNativeIdentity(): Promise<ClientIdentity> {

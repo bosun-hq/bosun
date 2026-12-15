@@ -66,7 +66,7 @@ test("after Send, before any token: the echo, the working line and stop; after t
   await app.waitFor("text:你的模型 ID 是");
   await app.waitFor("id:working");
   const texts = app.texts().join("\n");
-  expect(texts).toContain("正在发送…");
+  expect(texts).not.toContain("正在发送…");
   expect(texts).toContain("思考中");
   expect(texts).not.toContain("生成中 · ↵ 插话 · ⌘↵ 排队"); // the keys are stated in Settings now
   expect(app.shows("id:interrupt")).toBe(true);

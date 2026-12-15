@@ -1,4 +1,26 @@
 export const WATCHDOG_CHECK_ARG = "__check-event-loop-watchdog";
+export const DEFAULT_RSS_WARN_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_RSS_SAMPLE_INTERVAL_MS = 30_000;
+export const DEFAULT_RSS_WARN_COOLDOWN_MS = 60_000;
+
+export interface EventLoopWatchdogOptions {
+  /** Interval between RSS checks in ms. Defaults to 30_000 (30 s). Set 0 to disable. */
+  rssSampleIntervalMs?: number;
+  /** RSS warning threshold in bytes. Defaults to 512 MiB. Set 0 to disable. */
+  rssWarnBytes?: number;
+  /** Minimum ms between consecutive high-memory warnings and GC hints. Defaults to 60_000 (60 s). */
+  rssWarnCooldownMs?: number;
+  /** Optional callback triggered when RSS meets or exceeds `rssWarnBytes`. */
+  onHighMemory?: (sample: { rssBytes: number; thresholdBytes: number }) => void;
+  /** Optional log function (defaults to console.log). */
+  log?: (line: string) => void;
+  /** Test seam for reading RSS bytes (defaults to `() => process.memoryUsage().rss`). */
+  readRssBytes?: () => number;
+  /** Test seam for non-blocking GC (defaults to `() => Bun.gc(false)` when available). */
+  triggerGc?: () => void;
+  /** Test seam for clock (defaults to `Date.now`). */
+  now?: () => number;
+}
 
 const phases = ["unobserved", "child_spawn", "directory_stat", "usage_parse", "usage_commit"] as const;
 let activeWatchdog: { heartbeat: Int32Array; thresholdMs: number } | undefined;
@@ -19,6 +41,51 @@ export function watchSynchronousPhase<T>(phase: Exclude<(typeof phases)[number],
   }
 }
 
+function defaultTriggerGc(): void {
+  if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
+    Bun.gc(false);
+  }
+}
+
+function startRssMonitor(options: EventLoopWatchdogOptions): () => void {
+  const intervalMs = options.rssSampleIntervalMs ?? DEFAULT_RSS_SAMPLE_INTERVAL_MS;
+  const thresholdBytes = options.rssWarnBytes ?? DEFAULT_RSS_WARN_BYTES;
+  if (intervalMs <= 0 || thresholdBytes <= 0) return () => {};
+  const cooldownMs = Math.max(0, options.rssWarnCooldownMs ?? DEFAULT_RSS_WARN_COOLDOWN_MS);
+  const log = options.log ?? (line => console.log(line));
+  const readRssBytes = options.readRssBytes ?? (() => process.memoryUsage().rss);
+  const triggerGc = options.triggerGc ?? defaultTriggerGc;
+  const now = options.now ?? Date.now;
+  let lastWarnAt = -Infinity;
+  let stopped = false;
+
+  const sample = () => {
+    if (stopped) return;
+    let rssBytes: number;
+    try { rssBytes = readRssBytes(); }
+    catch { return; }
+    if (!Number.isFinite(rssBytes) || rssBytes < thresholdBytes) return;
+    const at = now();
+    if (at - lastWarnAt < cooldownMs) return;
+    lastWarnAt = at;
+    const rssMb = Math.round(rssBytes / (1024 * 1024));
+    const thresholdMb = Math.round(thresholdBytes / (1024 * 1024));
+    try { log(`${new Date(at).toISOString()} high memory usage rss_mb=${rssMb} threshold_mb=${thresholdMb}`); }
+    catch { /* ignore log errors */ }
+    try { triggerGc(); }
+    catch { /* never disrupt active turns */ }
+    try { options.onHighMemory?.({ rssBytes, thresholdBytes }); }
+    catch { /* never disrupt active turns */ }
+  };
+
+  const timer = setInterval(sample, intervalMs);
+  timer.unref?.();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 function launchWatchdog(thresholdMs: number) {
   const heartbeat = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
   const entry = import.meta.dir.startsWith("/$bunfs/") ? "./event-loop-watchdog-worker.js" : "./event-loop-watchdog-worker.ts";
@@ -31,21 +98,25 @@ function launchWatchdog(thresholdMs: number) {
   return { worker, heartbeat, stop: () => { clearInterval(timer); worker.terminate(); } };
 }
 
-/** Sample the daemon heartbeat on a separate thread. */
-export function startEventLoopWatchdog(thresholdMs = 4_000): () => void {
+/** Sample the daemon heartbeat on a separate thread and periodically sample RSS on the main thread. */
+export function startEventLoopWatchdog(thresholdMs = 4_000, options: EventLoopWatchdogOptions = {}): () => void {
   const unavailable = () => console.log(`${new Date().toISOString()} event loop watchdog unavailable`);
+  const stopRss = startRssMonitor(options);
   try {
     const { worker, heartbeat, stop } = launchWatchdog(thresholdMs);
     activeWatchdog = { heartbeat, thresholdMs };
-    const finish = () => {
+    const stopWorker = () => {
       if (activeWatchdog?.heartbeat === heartbeat) activeWatchdog = undefined;
       stop();
     };
-    worker.addEventListener("error", () => { finish(); unavailable(); }, { once: true });
-    return finish;
+    worker.addEventListener("error", () => { stopWorker(); unavailable(); }, { once: true });
+    return () => {
+      stopRss();
+      stopWorker();
+    };
   } catch {
     unavailable();
-    return () => {};
+    return stopRss;
   }
 }
 

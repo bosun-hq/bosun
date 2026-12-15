@@ -1,7 +1,7 @@
 // New thread composition from Desktop-Model-Picker.png.
 import { cleanup, computed, effect, Image, type InputRef, Picker as FilePicker, platform, Scroll, signal, Text, token, untracked, View, type ViewRef, windowSize } from "nsh";
 import paperclip from "../../assets/icons/paperclip.svg";
-import { Dialog, Input, Sheet } from "nsh/base";
+import { Dialog, Input, Menu, MenuItem, Sheet } from "nsh/base";
 import type { NewThread } from "../commands/types";
 import { createComposerPaste } from "../data/composer-paste";
 import { pendingFromPickedFiles } from "../data/attachment-storage";
@@ -23,16 +23,16 @@ import { threadTarget, type Picker } from "../projects/picker";
 import { advertisesScratch, SCRATCH_LABEL, scratchUnsupportedText } from "../projects/scratch";
 import type { Store } from "../store";
 import { ComposerMenuPopup, createComposerMenu } from "./ComposerMenu";
-import { Button, Icon } from "./kit";
+import { Button, Icon, ink } from "./kit";
 import { segmentGlide, segmentLabel } from "./segments";
 import { measured } from "./measure";
 import { modalHeld } from "./modalGuard";
 import { AttachmentListTray, StorageUnavailableBanner } from "./media/Attachments";
 import { sendBlockedHint } from "./media/model";
 import { ModelPicker } from "./ModelPicker";
-import { MODE_ICON } from "./ModePicker";
-import { newThreadMode } from "../data/modePicker";
-import { MODE_LABEL } from "../data/permissions";
+import { MODE_ICON, modeTint } from "./ModePicker";
+import { modeConfirmation, modeMenuDescription, newThreadMode } from "../data/modePicker";
+import { MODE_LABEL, offers, PERMISSION_MODES, type PermissionMode } from "../data/permissions";
 import { extractTaskFromPrompt } from "../data/sidebar-tasks";
 import { TITLE_MAX } from "../data/thread-actions";
 import { createFirstMessageQueue, type LocalService } from "./local-service/service";
@@ -171,14 +171,43 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     return validChoice(catalogs(), saved);
   };
   const pickerValue = (): ModelChoice | null => selection() ?? (codexProbeFailed(machine()) ? { runtime: LOGIN_PROBE_RUNTIME.label } : null);
-  // What new threads start in (the contract's default, 需审批, never above the runtime's cap); without caps, 需审批.
-  const startMode = () => selection() ? newThreadMode(s.permissionCaps(machine()?.id ?? "", selection()!.runtime)) : null;
+  const requestedMode = signal<PermissionMode | null>(null);
+  const modeMenuOpen = signal(false);
+  const askingFullAccess = signal(false);
+  const currentCaps = () => selection() ? s.permissionCaps(machine()?.id ?? "", selection()!.runtime) : null;
+  const modeOptions = () => {
+    const caps = currentCaps();
+    return caps ? PERMISSION_MODES.filter((m) => offers.mode(caps, m)) : [];
+  };
+  // What new threads start in: the person's explicit selection when offered, else the contract default (never above cap).
+  const activeMode = () => {
+    const req = requestedMode();
+    const opts = modeOptions();
+    if (req && opts.includes(req)) return req;
+    return newThreadMode(currentCaps());
+  };
+  const chooseMode = (mode: PermissionMode) => {
+    modeMenuOpen.set(false);
+    if (mode === "full_access" && activeMode() !== "full_access") {
+      askingFullAccess.set(true);
+    } else {
+      requestedMode.set(mode);
+    }
+  };
+  effect(() => {
+    if (askingFullAccess() && !modeOptions().includes("full_access")) untracked(() => askingFullAccess.set(false));
+    if (modeMenuOpen() && modeOptions().length <= 1) untracked(() => modeMenuOpen.set(false));
+  });
   const destination = () => newThreadDestination(ws.pickerChoice(), ws);
+  const composition = compositionTracker();
   const { paste, pending: readingPaste } = createComposerPaste(s, {
-    draft: state.draft, machine: () => machine()?.id, identity: destination,
+    draft: state.draft,
+    machine: () => machine()?.id,
+    identity: destination,
+    insertText: (text) => { menu.setComposing(false); composition(false); menu.insertText(text); },
   });
   const uploadKey = () => newThreadUploadKey({
-    machine: machine(), destination: destination(), selected: selection(), mode: startMode(),
+    machine: machine(), destination: destination(), selected: selection(), mode: activeMode(),
     attachments: s.newThreadAttachments(),
   });
   const queuedSend = createFirstMessageQueue();
@@ -186,7 +215,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     machine: machine()?.id ?? p.machineFilter() ?? localDevice(),
     filter: p.machineFilter(),
     destination: ws.pickerChoice() ? destination() : null,
-    options: selection() ? newThreadUploadKey({ machine: machine(), destination: "", selected: selection(), mode: startMode(), attachments: [] }) : null,
+    options: selection() ? newThreadUploadKey({ machine: machine(), destination: "", selected: selection(), mode: activeMode(), attachments: [] }) : null,
   });
   let queuedTarget: ReturnType<typeof startupTarget> | undefined;
   const waitingUploadSend = signal<{ text: string; key: string } | null>(null);
@@ -237,8 +266,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     }
     const projectPart = scratchNow ? { projectId: null } : ws.projectFields();
     if (!projectPart) return;
+    const mode = activeMode();
     const input: NewThread = {
       machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
+      ...(mode && { mode }),
       ...(selected.model && { model: selected.model }),
       ...(selected.effort !== undefined && { effort: selected.effort }),
       ...(selected.fast !== undefined && { fast: selected.fast }) };
@@ -288,8 +319,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const titleValue = [...(title || ticketValue || "")].slice(0, TITLE_MAX).join("");
     const projectPart = scratchNow ? { projectId: null } : ws.projectFields();
     if (!projectPart) return;
+    const mode = activeMode();
     const input: NewThread = {
       machineId: target.machine, runtime: runtimeId, ...projectPart, ...(profile !== undefined && { profile }),
+      ...(mode && { mode }),
       ...(selected.model && { model: selected.model }),
       ...(selected.effort !== undefined && { effort: selected.effort }),
       ...(selected.fast !== undefined && { fast: selected.fast }) };
@@ -370,6 +403,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     const attached = s.newThreadAttachments();
     if ((!text && attached.length === 0) || uploadsBlocked()) return;
     menu.setComposing(false);
+    composition(false);
     if (!canSubmitOrQueue()) return;
     queuedSend.clear();
     if (attached.length && (s.newThreadUploadsOpen() || !ready())) {
@@ -381,7 +415,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
       queuedSend.enqueue(text);
     }
   };
-  const modeLabel = () => startMode() ? MODE_LABEL[startMode()!] : "需审批";
+  const modeLabel = () => activeMode() ? MODE_LABEL[activeMode()!] : "需审批";
   const locationLabel = () => {
     const c = ws.pickerChoice();
     if (!c) return machineName() ? `${machineName()}，选择项目` : "选择项目";
@@ -394,7 +428,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   const modelOpenRequest = signal(0);
   const localCommands = () => buildLocalCommands({
     canModel: !!pickerValue(),
-    canMode: false,
+    canMode: modeOptions().length > 1,
     canNew: false,
     stopState: "omit",
     canTerminal: false,
@@ -407,8 +441,11 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
     setDraft: (value) => state.draft.set(value),
     getInput: () => input,
     commands: localCommands,
-    onCommand: (id) => { if (id === "model") modelOpenRequest.update((n) => n + 1); },
-    covered: () => Boolean(props.covered?.()) || s.chatSettingsOpen() || p.open() || modalHeld(),
+    onCommand: (id) => {
+      if (id === "model") modelOpenRequest.update((n) => n + 1);
+      else if (id === "mode" && modeOptions().length > 1) modeMenuOpen.set(true);
+    },
+    covered: () => Boolean(props.covered?.()) || s.chatSettingsOpen() || p.open() || modeMenuOpen() || askingFullAccess() || modalHeld(),
     enterInsertsNewline: () => !enterSends(),
     testIDPrefix: "new-thread-menu",
   });
@@ -420,7 +457,6 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
   bindShortcut("project-picker", p.toggle);
   // ⌘↵ sends from this page with either preference: it is the send key with ⌘↵ chosen, and this page has no other way of sending.
   bindShortcut("send", () => { if (menu.composing() || menu.handleSubmitKey()) return; void submit(); }, { prefs: { commandEnter: true } });
-  const composition = compositionTracker();
   return (
     <View testID="new-thread-view" class="relative min-h-0 flex-1">
       {/* Leave room below the card for the model popover. Its open state never participates in layout. */}
@@ -443,7 +479,7 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
               />
             </If>
             <View ref={measured("desk:newthread-input")} class="px-4 pb-1.5 pt-3.5">
-              <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus
+              <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoFocus autoCorrect={false}
                 placeholder={placeholder()} value={state.draft()}
                 pasteBehavior="report" onPaste={event => void paste(event, input)}
                 submitBehavior={enterSends() ? "submit" : "newline"}
@@ -453,7 +489,10 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
                 onFocus={menu.onFocus}
                 onBlur={() => { menu.onBlur(); composition(false); }}
-                onSubmit={() => { if (!menu.handleSubmitKey()) void submit(); }}
+                onSubmit={() => {
+                  if (platform.desktop) { menu.setComposing(false); composition(false); }
+                  if (!menu.handleSubmitKey()) void submit();
+                }}
                 class="h-16 text-sm leading-[22px] text-body placeholder:text-helper" />
             </View>
             <ComposerMenuPopup controller={menu} anchorRef={() => cardRef} width={cardWidth} />
@@ -556,9 +595,55 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
                 <Text class="min-w-0 shrink truncate text-xs text-description">{placedProject() ? p.displayName(placedProject()!) : ws.scratch() ? SCRATCH_LABEL : "选择项目"}</Text>
               </View>
             </View>
-            <View ref={measured("desk:newthread-mode")} accessible testID="new-thread-mode" accessibilityLabel={`运行模式：${modeLabel()}`} class="h-8 shrink-0 flex-row items-center gap-1 px-2">
-              <View class="shrink-0"><Icon name={startMode() ? MODE_ICON[startMode()!] : "shield"} size={13} color={token("description")} /></View><Text class="text-xs text-description">{modeLabel()}</Text>
-            </View>
+            <If
+              when={modeOptions().length > 1}
+              else={
+                <View ref={measured("desk:newthread-mode")} accessible testID="new-thread-mode" accessibilityLabel={`运行模式：${modeLabel()}`} class="h-8 shrink-0 flex-row items-center gap-1 px-2">
+                  <View class="shrink-0">
+                    <Icon name={activeMode() ? MODE_ICON[activeMode()!] : "shield"} size={13} color={activeMode() ? (modeTint(activeMode()!) ?? token("description")) : token("description")} />
+                  </View>
+                  <Text class="text-xs" classList={{ "text-description": activeMode() !== "full_access", "text-danger": activeMode() === "full_access" }}>{modeLabel()}</Text>
+                </View>
+              }
+            >
+              <Menu placement="bottom" align="end" offset={6} open={modeMenuOpen()} onOpenChange={({ open }) => modeMenuOpen.set(open)}
+                popupClass="min-w-[280px] max-w-[360px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md"
+                trigger={
+                  <View ref={measured("desk:newthread-mode")} role="button" testID="new-thread-mode"
+                    accessibilityLabel={`运行模式：${modeLabel()}`} accessibilityState={{ expanded: modeMenuOpen() }}
+                    focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
+                    class="h-8 shrink-0 flex-row items-center gap-1 rounded-full px-2 hover:bg-fill-weak active:bg-fill">
+                    <View class="shrink-0">
+                      <Icon name={activeMode() ? MODE_ICON[activeMode()!] : "shield"} size={13} color={activeMode() ? (modeTint(activeMode()!) ?? token("description")) : token("description")} />
+                    </View>
+                    <Text class="shrink-0 text-xs" classList={{ "text-description": activeMode() !== "full_access", "text-danger": activeMode() === "full_access" }}>{modeLabel()}</Text>
+                    <View class="shrink-0"><Icon name="chevronDown" size={12} color={token("description")} /></View>
+                  </View>
+                }>
+                <Each of={modeOptions()} key={(mode) => mode}>
+                  {(mode) => (
+                    <MenuItem testID={`new-thread-mode-option:${mode()}`} role="menuitemradio" checked={activeMode() === mode()}
+                      accessibilityLabel={`${MODE_LABEL[mode()]}，${modeMenuDescription(mode(), true, selection()?.runtime)}`}
+                      onSelect={() => chooseMode(mode())}
+                      class="min-h-11 flex-row items-start gap-2 rounded-lg px-2 py-1.5 active:bg-fill-weak"
+                      classList={{ "bg-fill-weak": activeMode() === mode() }}>
+                      <View class="mt-0.5 w-5 shrink-0 items-center">
+                        <Icon name={MODE_ICON[mode()]} size={16} color={mode() === "full_access" ? ink.danger : ink.subtitle} />
+                      </View>
+                      <View class="min-w-0 flex-1 gap-0.5">
+                        <Text class="text-sm font-medium text-title">{MODE_LABEL[mode()]}</Text>
+                        <Text testID={`new-thread-mode-desc:${mode()}`} class="text-xs leading-4 text-description">
+                          {modeMenuDescription(mode(), true, selection()?.runtime)}
+                        </Text>
+                      </View>
+                      <View class="mt-0.5 w-5 shrink-0 items-center">
+                        <If when={activeMode() === mode()}><Icon name="check" size={16} color={ink.title} /></If>
+                      </View>
+                    </MenuItem>
+                  )}
+                </Each>
+              </Menu>
+            </If>
           </View>
           <If when={ws.shown()}>
             <WorkspaceSegments ws={ws} />
@@ -599,6 +684,22 @@ export function NewThreadView(props: { store: Store; picker: Picker; state: Retu
           </Modal>
         )}
       </If>
+      <Dialog open={askingFullAccess()} onOpenChange={({ open }) => { if (!open) askingFullAccess.set(false); }}
+        accessibilityLabel="切换到完全放行" backdropClass="bg-overlay"
+        style={{ width: Math.min(440, windowSize().width - 32), marginLeft: Math.max(16, (windowSize().width - 440) / 2), marginTop: Math.max(24, (windowSize().height - 220) / 2 + 16) }}
+        class="max-w-full gap-4 rounded-2xl bg-surface p-6 shadow-lg">
+        <Text class="text-base font-medium text-title">切换到完全放行</Text>
+        <Text class="text-sm leading-6 text-body">{modeConfirmation("full_access", selection()?.runtime) ?? "智能体会直接运行命令、修改文件，不再逐条询问。"}</Text>
+        <View class="flex-row justify-end gap-2">
+          <Button testID="new-thread-mode-full-cancel" label="取消" variant="tertiary" onPress={() => askingFullAccess.set(false)} />
+          <Button testID="new-thread-mode-full-confirm" label="完全放行" variant="danger"
+            onPress={() => {
+              if (imeComposing() || !modeOptions().includes("full_access")) return;
+              requestedMode.set("full_access");
+              askingFullAccess.set(false);
+            }} />
+        </View>
+      </Dialog>
       <If when={!mobile() && p.open() && !s.chatSettingsOpen()}>
         <Dialog open accessibilityLabel="选择项目" onOpenChange={({ open }) => { if (!open) p.hide(); }}
           backdropClass="bg-overlay"

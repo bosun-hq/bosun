@@ -1,7 +1,6 @@
 // 审阅全部（N）(P1 #1): unified review drawer/modal when a thread (including its subagents and open split subtask)
-// has 2+ eligible pending approvals. Preserves 100% of P0's fail-closed full-command rendering verification:
-// folded or unverified long commands cannot be checked or approved until unfolded and verified.
-// Every decision signs its own pinned (request, bind) with `approve_once` (never remembers) or `decline`.
+// has 2+ eligible pending approvals. Every decision signs its own pinned (request, bind) with `approve_once`
+// (never remembers) or `decline`, and newly arrived approvals never enter the active snapshot.
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Dialog, Sheet } from "nsh/base";
 import { failureReason, foldCommand, shortId } from "../../data/approval-batch";
@@ -187,7 +186,7 @@ function ReviewRow(props: {
           <Text testID={`approval-review-unverified:${id}`} class="text-xs text-warning-fg">
             {props.folded()
               ? "长命令已折叠，请先展开并确认完整内容后再勾选批准"
-              : !props.seen() ? "请滚动到完整看到这条命令后再勾选批准" : "正在确认完整命令显示…"}
+              : "正在确认完整命令显示…"}
           </Text>
         </If>
         <If when={longCommand}>
@@ -318,8 +317,14 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
   const dwelling = signal(false);
   let listViewportRef: ViewRef | undefined;
   let dwellTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoCloseTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlight = false;
-  cleanup(() => clearTimeout(dwellTimer));
+  let runGen = 0;
+  cleanup(() => {
+    runGen++;
+    clearTimeout(dwellTimer);
+    clearTimeout(autoCloseTimer);
+  });
 
   const openReview = () => {
     if (inFlight || running()) return;
@@ -328,6 +333,8 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
       main.approvalReviewOpen.set(false);
       return;
     }
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = undefined;
     snapshot.set(snap);
     openedCommands.set(new Set());
     openedDiffs.set(new Set());
@@ -344,7 +351,11 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
   };
 
   const closeReview = () => {
-    if (inFlight || running()) return;
+    runGen++;
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = undefined;
+    inFlight = false;
+    running.set(false);
     open.set(false);
     main.approvalReviewOpen.set(false);
   };
@@ -354,17 +365,16 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
     const requested = main.approvalReviewOpen();
     untracked(() => {
       if (requested && !open()) openReview();
-      else if (!requested && open() && !inFlight && !running()) open.set(false);
+      else if (!requested && open()) closeReview();
     });
   });
 
-  // Close when switching threads (unless actively executing a snapshot).
+  // Close when switching threads.
   effect(() => {
     main.loadedId();
     untracked(() => {
-      if (inFlight || running()) return;
-      open.set(false);
-      main.approvalReviewOpen.set(false);
+      if (open()) closeReview();
+      else main.approvalReviewOpen.set(false);
     });
   });
 
@@ -407,17 +417,15 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
 
   const isVerified = (entry: ReviewEntry<ReviewOwner>) => {
     if (reviewNeedsCommandVerify(entry.item)) {
-      if (isFolded(entry)) return false;
-      if (!seen().has(entryKey(entry))) return false;
-      return renderedCommands().get(entryKey(entry)) === entry.item.command;
+      const command = entry.item.command;
+      if (!command.trim()) return false;
+      if (!foldCommand(command).folded) return true;
+      return !isFolded(entry) && renderedCommands().get(entryKey(entry)) === command;
     }
     if (reviewNeedsDiffVerify(entry.item)) {
-      if (reviewHasMissingFileDiffs(entry.item)) return false;
-      if (!openedDiffs().has(entryKey(entry))) return false;
-      if (!seen().has(entryKey(entry))) return false;
-      return verifiedDiffs().has(entryKey(entry));
+      return !reviewHasMissingFileDiffs(entry.item);
     }
-    // A file change with no renderable diff has nothing to verify and nothing shown: never approvable from here.
+    // A file change with no renderable diff has nothing shown: handle on its own card.
     if ((entry.item.recordType ?? entry.item.type) === "file_change") return false;
     return true;
   };
@@ -515,14 +523,20 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
     if (inFlight || running() || dwelling()) return;
     const targets = decision === "approve_once" ? selectedEntries() : pendingSnapshot();
     if (!targets.length) return;
+    const gen = ++runGen;
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = undefined;
     inFlight = true;
     running.set(true);
+    let completedCount = 0;
+    let failedCount = 0;
     try {
       for (const entry of targets) {
+        if (gen !== runGen) return;
         const key = entryKey(entry);
-        // Double-check fail-closed P0 verification right before signing approve_once.
         if (decision === "approve_once" && !isVerified(entry)) {
-          setOutcome(key, { status: "failed", reason: reviewNeedsDiffVerify(entry.item) ? "文件改动尚未完整确认显示" : "完整命令尚未确认显示" });
+          setOutcome(key, { status: "failed", reason: reviewNeedsDiffVerify(entry.item) ? "文件改动信息不完整" : "命令内容不可用" });
+          failedCount++;
           continue;
         }
         const liveMatch = entry.owner.store.loadedId() === entry.threadId
@@ -534,19 +548,31 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
           : undefined;
         if (!liveMatch) {
           setOutcome(key, { status: "failed", reason: "请求已变化或已失效" });
+          failedCount++;
           continue;
         }
         setOutcome(key, { status: "running" });
         try {
           await entry.owner.store.decideReviewEntry(entry.threadId, entry.item, decision);
+          if (gen !== runGen) return;
           setOutcome(key, { status: decision === "approve_once" ? "approved" : "declined" });
+          completedCount++;
         } catch (error) {
+          if (gen !== runGen) return;
           setOutcome(key, { status: "failed", reason: failureReason(error) || "发送失败" });
+          failedCount++;
         }
       }
+      if (gen === runGen && failedCount === 0 && completedCount === targets.length && targets.length > 0) {
+        autoCloseTimer = setTimeout(() => {
+          if (gen === runGen && open()) closeReview();
+        }, 250);
+      }
     } finally {
-      running.set(false);
-      inFlight = false;
+      if (gen === runGen) {
+        running.set(false);
+        inFlight = false;
+      }
     }
   };
 
@@ -557,7 +583,7 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
           <Text class="text-base font-semibold text-title">{`审阅待审批请求（${snapshot().length}）`}</Text>
           <Text class="text-xs text-description">每条将按快照单独签名「批准一次」，不会记住规则。</Text>
         </View>
-        <Button testID="approval-review-close" label="关闭" variant="tertiary" compact disabled={running()} onPress={closeReview} />
+        <Button testID="approval-review-close" label="关闭" variant="tertiary" compact onPress={closeReview} />
       </View>
 
       <If when={newArrivals() > 0}>
@@ -573,10 +599,10 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
         <View class="flex-row items-center justify-between gap-2 rounded-xl bg-fill-weak px-3 py-2">
           <Text class="flex-1 text-xs text-subtitle">
             {foldedDiffCount() === 0
-              ? `有 ${foldedCommandCount()} 条长命令已折叠，需展开确认完整内容后才能勾选批准`
+              ? `有 ${foldedCommandCount()} 条长命令已折叠，可展开查看完整内容`
               : foldedCommandCount() === 0
-                ? `有 ${foldedDiffCount()} 条文件改动已折叠，需展开查看全部改动后才能勾选批准`
-                : `有 ${foldedCount()} 条长命令或文件改动已折叠，需展开确认完整内容后才能勾选批准`}
+                ? `有 ${foldedDiffCount()} 条文件改动已折叠，可展开查看全部改动`
+                : `有 ${foldedCount()} 条长命令或文件改动已折叠，可展开查看完整内容`}
           </Text>
           <Button
             testID="approval-review-expand-all"
@@ -696,7 +722,7 @@ export function ApprovalReviewBar(props: { store: Store; right?: Store; compact?
         <Sheet
           open={open()}
           side="bottom"
-          closeOnSwipe={!running()}
+          closeOnSwipe
           accessibilityLabel="审阅待审批请求"
           popupClass="rounded-t-2xl bg-surface"
           backdropClass="bg-overlay"

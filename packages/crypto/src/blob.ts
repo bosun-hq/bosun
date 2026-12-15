@@ -121,15 +121,10 @@ export function isBlobId(value: unknown): value is string {
 
 function decode32(value: string): Uint8Array {
   if (!isBlobId(value)) throw new TypeError("invalid blob reference");
-  return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/") + "="), (char) => char.charCodeAt(0));
-}
-
-function chunkNonce(prefix: Uint8Array, index: number, last: boolean): Uint8Array {
-  const nonce = new Uint8Array(24);
-  nonce.set(prefix);
-  new DataView(nonce.buffer).setUint32(16, index);
-  nonce[23] = last ? 1 : 0;
-  return nonce;
+  const binary = atob(value.replaceAll("-", "+").replaceAll("_", "/") + "=");
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = binary.charCodeAt(i);
+  return out;
 }
 
 /** Encrypts a complete BSB0 object with a fresh key and nonce prefix. */
@@ -141,34 +136,42 @@ export function sealBlob(plaintext: Uint8Array, deriveKey?: (prefix: Uint8Array)
   ciphertext.set(MAGIC);
   ciphertext.set(prefix, MAGIC.length);
   const chunks = chunkCount(size);
+  const nonce = new Uint8Array(24);
+  nonce.set(prefix);
+  const nonceView = new DataView(nonce.buffer);
   for (let index = 0; index < chunks; index++) {
     const start = index * BLOB_CHUNK_BYTES;
     const chunk = plaintext.subarray(start, start + BLOB_CHUNK_BYTES);
-    const sealed = xchacha20poly1305Seal(key, chunkNonce(prefix, index, index === chunks - 1), chunk, AAD);
+    nonceView.setUint32(16, index);
+    nonce[23] = index === chunks - 1 ? 1 : 0;
+    const sealed = xchacha20poly1305Seal(key, nonce, chunk, AAD);
     ciphertext.set(sealed, HEADER_BYTES + index * (BLOB_CHUNK_BYTES + TAG_BYTES));
   }
   return { ciphertext, reference: { blob: encode(sha256(ciphertext)), fileKey: encode(key), size } };
 }
 
 /** Releases plaintext only after the full object and all chunks have verified. */
-export function openBlob(reference: BlobReference, ciphertext: Uint8Array): Uint8Array {
+export function openBlob(reference: BlobReference, ciphertext: Uint8Array, opts?: { digestVerified?: boolean }): Uint8Array {
   const { blob, fileKey, size } = reference;
   const key = decode32(fileKey);
   decode32(blob);
   if (ciphertext.byteLength !== blobCiphertextBytes(size)) throw new Error("invalid blob length");
   if (!MAGIC.every((byte, index) => ciphertext[index] === byte)) throw new Error("invalid blob header");
-  if (encode(sha256(ciphertext)) !== blob) throw new Error("invalid blob digest");
+  if (!opts?.digestVerified && encode(sha256(ciphertext)) !== blob) throw new Error("invalid blob digest");
 
   const prefix = ciphertext.subarray(MAGIC.length, HEADER_BYTES);
   const plaintext = new Uint8Array(size);
   const chunks = chunkCount(size);
+  const nonce = new Uint8Array(24);
+  nonce.set(prefix);
+  const nonceView = new DataView(nonce.buffer);
   for (let index = 0; index < chunks; index++) {
     const start = index * BLOB_CHUNK_BYTES;
     const offset = HEADER_BYTES + index * (BLOB_CHUNK_BYTES + TAG_BYTES);
     const length = Math.min(BLOB_CHUNK_BYTES, size - start) + TAG_BYTES;
-    const chunk = xchacha20poly1305Open(
-      key, chunkNonce(prefix, index, index === chunks - 1), ciphertext.subarray(offset, offset + length), AAD,
-    );
+    nonceView.setUint32(16, index);
+    nonce[23] = index === chunks - 1 ? 1 : 0;
+    const chunk = xchacha20poly1305Open(key, nonce, ciphertext.subarray(offset, offset + length), AAD);
     plaintext.set(chunk, start);
   }
   return plaintext;

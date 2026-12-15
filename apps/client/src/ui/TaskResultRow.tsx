@@ -26,7 +26,7 @@ function subtaskOf(store: Store, task?: string, child?: ThreadId): SubtaskSummar
 
 const folds = (md: string) => md.split("\n").length > TASK_RESULT_FOLD_LINES || md.length > FOLD_CHARS;
 
-export function TaskResultRow(props: { item: () => TaskResultItem; store: Store; phone?: boolean }) {
+export function TaskResultRow(props: { item: () => TaskResultItem; store: Store; phone?: boolean; openThread?: (id: ThreadId) => void }) {
   const s = props.store;
   const open = signal(false);
   const copied = signal<"copied" | "failed" | null>(null);
@@ -63,7 +63,10 @@ export function TaskResultRow(props: { item: () => TaskResultItem; store: Store;
       </View>
       <View testID={`task-result-body:${props.item().id}`} class="overflow-hidden" style={folded() ? { maxHeight: FOLD_HEIGHT } : undefined}>
         <SafeMarkdown pullRequests={s} scope={props.item().id} markdown={props.item().md || "（没有返回内容）"} selectable classes={cardMarkdown}
-          renderCodeBlock={PlainCodeBlock} onLinkPress={({ url }) => openMessageLink(s, url)} />
+          renderCodeBlock={PlainCodeBlock} onLinkPress={({ url }) => {
+            if (props.openThread && url.startsWith("bosun://")) void s.openSubtaskLink(url, props.openThread);
+            else openMessageLink(s, url);
+          }} />
       </View>
       <View class="h-6 flex-row items-center gap-1">
         <If when={folds(props.item().md)}>

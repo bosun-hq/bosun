@@ -46,7 +46,11 @@ export interface ManagedAcpAdapterConfig extends AdapterConfig {
   onProcessExit?(info: { exitCode: number | null; signalCode: string | null }): void;
   /** Shorter waits for tests. */
   timing?: Partial<ManagedAcpTiming>;
+  /** Override idle process release duration (ms). Defaults to min(dialect.idleReleaseMs, 5 min). */
+  idleReleaseMs?: number;
 }
+
+export const MANAGED_ACP_IDLE_RELEASE_MS = 5 * 60_000;
 
 export interface ManagedAcpTiming {
   /** The whole open: process start, initialize, session, mode, model. */
@@ -216,7 +220,7 @@ class ManagedAcpAdapter<GrantedEdit = unknown> implements RuntimeAdapter {
 
   constructor(private readonly dialect: ManagedAcpDialect<GrantedEdit>, private readonly config: ManagedAcpAdapterConfig) {
     this.runtime = dialect.runtime;
-    this.idleReleaseMs = dialect.idleReleaseMs;
+    this.idleReleaseMs = config.idleReleaseMs ?? Math.min(dialect.idleReleaseMs, MANAGED_ACP_IDLE_RELEASE_MS);
     this.name = dialect.displayName;
     this.text = texts(dialect.displayName);
     this.timing = { ...MANAGED_ACP_TIMING, ...dialect.launch.close, ...config.timing };

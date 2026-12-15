@@ -25,6 +25,9 @@ export function reportNotes(report: LiveUsageHistory): string[] {
   return [
     ...(report.stale || report.partial ? ["部分机器的统计缺失或尚未更新。"] : []),
     ...(report.foldedAccounts ? ["部分账号的记录仅计入所有账号的合计。"] : []),
+    ...(report.unresolvedLegacyMachines?.length
+      ? [`已从多机合计中排除缺少来源校验的旧版记录：${report.unresolvedLegacyMachines.map(m => m.name).join("、")}（可在机器筛选中单独查看）。`]
+      : []),
   ];
 }
 

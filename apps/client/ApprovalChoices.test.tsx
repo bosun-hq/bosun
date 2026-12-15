@@ -8,8 +8,8 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { show } from "./testing/approvalQueue";
 
-const start = async (): Promise<App> => {
-  const app = await open("./testing/ApprovalChoicesApp.tsx", { platform: "macos", width: 1440, height: 2400, clock: {} });
+const start = async (params: Record<string, string> = {}): Promise<App> => {
+  const app = await open("./testing/ApprovalChoicesApp.tsx", { platform: "macos", width: 1440, height: 2400, clock: {}, host: { params } });
   await app.waitFor("id:timeline");
   await app.press("id:thread:t-pay");
   await app.waitFor("id:approval:itm_c1");
@@ -44,6 +44,40 @@ const focus = async (app: App, id: string) => {
   for (let tabs = 0; tabs < 3 && app.count(`id:approve:${id}:hint`) === 0; tabs++) await app.keyboard.press("tab");
   await app.waitFor(`id:approve:${id}:hint`);
 };
+
+test("native browser consent shows decline without an unsupported feedback field", async () => {
+  const app = await start({ nativeBrowser: "1" });
+  const id = "itm_native_browser";
+  await show(app, id);
+  expect(app.shows(`id:deny-feedback:${id}`)).toBe(false);
+  await app.waitUntil(() => app.enabled(`id:decline:${id}`));
+  await app.press(`id:decline:${id}`);
+  expect(calls(app)).toEqual([`${id}:decline:once:bind_browser`]);
+});
+
+for (const withFeedback of [false, true]) {
+  test(`native Codex command ${withFeedback ? "explicitly sends next-turn feedback" : "can decline normally even with an unsent draft"}`, async () => {
+    const app = await start({ nextTurnFeedback: "1" });
+    const id = "itm_native_feedback";
+    const input = `id:deny-feedback:${id}`;
+    const send = `id:deny-feedback-send:${id}`;
+    await show(app, id);
+    await app.waitFor(send);
+    expect(app.shows(`${send} >> text:拒绝并发起下一轮`)).toBe(true);
+    expect(app.enabled(send)).toBe(false);
+    await app.type(input, "先检查测试结果");
+    await app.wait(600);
+    if (withFeedback) {
+      await app.press(send);
+      await app.waitFor("text:/拒绝说明：先检查测试结果/");
+    } else {
+      await app.press(`id:decline:${id}`);
+      await app.waitFor(`id:receipt-toggle:${id}`);
+      expect(app.shows("text:/拒绝说明：先检查测试结果/")).toBe(false);
+    }
+    expect(calls(app)).toEqual([`${id}:decline:once:bind_native_feedback`]);
+  });
+}
 
 test("a choice is shown only when the signed request offers its scope", async () => {
   const app = await start();
@@ -542,12 +576,16 @@ test("a long exact action cannot be confirmed as a durable grant before it is ex
   expect(calls(app)).toHaveLength(1);
 });
 
-test("a cut command says how many lines are hidden", async () => {
+test("a cut command describes what is hidden and requires full text before approval", async () => {
   const app = await start();
   await show(app, "itm_c11");
+  await app.wait(2000);
   expect(app.texts()).toContain("还有 2 行未显示");
+  await expect(app.press("id:approve:itm_c11")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  expect(calls(app)).toEqual([]);
   await app.press("id:command-toggle:itm_c11");
   expect(app.count("id:command-hidden:itm_c11")).toBe(0);
+  await app.waitUntil(() => app.enabled("id:approve:itm_c11"));
   await show(app, "itm_c10");
   expect(app.texts().some((t) => /^还有 \d+ 个字符未显示$/.test(t))).toBe(true);
 });

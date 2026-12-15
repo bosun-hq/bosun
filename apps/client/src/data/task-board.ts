@@ -9,17 +9,19 @@
 // recorded (a retry, or a reassign once the recorded attempt has ended) is shown on the parent's card, as that attempt, until
 // the parent catches up; a request for an earlier attempt is history. A request whose parent thread this client does not
 // have is a card of its own, and becomes the parent's card when the parent arrives: one task is one card in every order.
-// A card's state is otherwise the record's own: the group only decides where it sits, and the words are the ones the subtask
+// A lagging parent cannot roll a verified terminal child back into the queue. Otherwise the card has the parent's own state.
+// The group only decides where it sits, and the words are the ones the subtask
 // card uses (data/subtask-copy). A state this build does not know is never drawn as running.
 //
 // The result does not depend on the order of the inputs, so two clients with the same records draw the same cards.
 // Pure, no UI imports: the root `bun test` covers it (tests/client-task-board).
-import { incomingAttemptKey, type IncomingTask, type IncomingTaskEntry } from "./incoming-tasks";
+import { incomingAttemptKey, taskAttempt, type IncomingTask, type IncomingTaskEntry } from "./incoming-tasks";
 import { linkedChild } from "./pending-approvals";
-import { subtaskStateText } from "./subtask-copy";
+import { SUBTASK_STATE_LABEL, subtaskStateText } from "./subtask-copy";
+import { targetParts } from "./subtask-target";
 import { isImported } from "./t3";
 import type { TaskResultDelivery } from "./task-result-delivery";
-import type { Machine, MachineId, SubtaskState, SubtaskSummary, ThreadId, ThreadSummary } from "./types";
+import type { Machine, MachineId, SubtaskItem, SubtaskState, SubtaskSummary, ThreadId, ThreadSummary } from "./types";
 import { runtimeNames } from "./runtime-registry";
 
 export type TaskGroup = "pending" | "active" | "ended";
@@ -69,8 +71,7 @@ export type TaskCard = {
    * `["", source, task]` for an inbox request without its parent thread here. */
   key: string;
   group: TaskGroup;
-  /** The record's state; null for a card that is only an inbox request (its words are in `label`), including a parent's card
-   * whose inbox request is for a later attempt than the parent has recorded (`parent.subtask` is then the earlier attempt). */
+  /** An execution state from the parent task or verified target child. Null for an intake receipt alone. */
   state: SubtaskState | null;
   /** The state of the inbox request shown on this card, when there is one. */
   offer?: OfferState;
@@ -138,7 +139,7 @@ function offerOf(entry: IncomingTaskEntry, now: number): OfferState {
   return entry.state === "pending" && entry.request.expiresAt > now ? "waiting" : "expired";
 }
 
-const OFFER_GROUP: Readonly<Record<OfferState, TaskGroup>> = { waiting: "pending", accepted: "pending", declined: "ended", expired: "ended" };
+const OFFER_GROUP: Readonly<Record<OfferState, TaskGroup>> = { waiting: "pending", accepted: "ended", declined: "ended", expired: "ended" };
 const OFFER_DOT: Readonly<Record<OfferState, TaskDot>> = { waiting: "attention", accepted: "idle", declined: "ended", expired: "ended" };
 
 /** Of two inbox entries for one attempt key, the one to show: a waiting one first, then the newest decision, then a stable order. */
@@ -150,17 +151,38 @@ function preferEntry(a: IncomingTaskEntry, b: IncomingTaskEntry, now: number): b
   return compareText(a.request.request, b.request.request) > 0;
 }
 
-/** The task board for these verified records at `now`. */
-export function taskBoard(input: {
+type TaskInput = {
   threads: readonly ThreadSummary[];
   incoming?: readonly IncomingTaskEntry[];
-  machines?: readonly Machine[];
   now: number;
-}): TaskBoard {
+};
+
+const canSettle = (state: SubtaskState) => ADMISSION.has(state) || state === "accepted" || state === "queued" ||
+  state === "running" || state === "stalled";
+
+/** One join for the task board and the open timeline. Never write child evidence back into the signed parent. */
+function matchTasks(input: TaskInput) {
   const { now } = input;
-  const machines = new Map((input.machines ?? []).map((m) => [m.id, m]));
   const threads = input.threads.filter((thread) => !isImported(thread));
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  const children = new Map<string, ThreadSummary | null>();
+  for (const child of threads) {
+    const parent = child.relationshipHeader?.parent;
+    const target = child.location.machineId;
+    if (!target || !parent?.task || !taskAttempt(parent.task, parent.attempt) || child.id === parent.thread ||
+        child.writerRevoked || child.historyUnavailable) continue;
+    const key = incomingAttemptKey({ target, task: parent.task, attempt: parent.attempt });
+    children.set(key, children.has(key) ? null : child);
+  }
+  const childFor = (entry: IncomingTaskEntry) => {
+    if (entry.state !== "resolved" || entry.decision !== "accept") return;
+    const child = children.get(incomingAttemptKey(entry.request));
+    const parent = child?.relationshipHeader?.parent;
+    if (!child || !parent) return;
+    const indexedParent = byId.get(parent.thread);
+    if (indexedParent && indexedParent.location.machineId !== entry.request.source) return;
+    return child;
+  };
 
   // One record per (parent, task): the current attempt.
   const current = new Map<string, { parent: ThreadSummary; subtask: SubtaskSummary }>();
@@ -203,7 +225,6 @@ export function taskBoard(input: {
     if (!seen || a > b || (a === b && preferEntry(entry, seen, now))) map.set(key, entry);
   };
 
-  const cards: TaskCard[] = [];
   const joined = new Map<string, IncomingTaskEntry>();
   const ahead = new Map<string, IncomingTaskEntry>();
   const standalone = new Map<string, IncomingTaskEntry>();
@@ -230,11 +251,62 @@ export function taskBoard(input: {
     pick(standalone, JSON.stringify(["", source, task]), entry);
   }
 
+  const settled = new Map<ThreadId, Map<string, SubtaskSummary>>();
+  for (const [key, value] of current) {
+    if (ahead.has(key)) continue;
+    const { parent, subtask } = value;
+    const entry = joined.get(key);
+    const offer = entry && offerOf(entry, now);
+    // The parent can sync after the target. A terminal run on the unique matching child
+    // settles an admitted attempt, but never overrides a decision, an approval or a retry.
+    if (subtask.task && subtask.attempt && !parent.writerRevoked && !parent.historyUnavailable &&
+        (offer === "accepted" || !entry && subtask.childThreadId && !ADMISSION.has(subtask.state)) &&
+        !subtask.awaitingApproval && canSettle(subtask.state)) {
+      const target = children.get(incomingAttemptKey({ target: subtask.machine, task: subtask.task, attempt: subtask.attempt }));
+      const state = target && childExecution(target);
+      if (target && state && taskGroup(state) === "ended" && !target.waiting.length &&
+          target.relationshipHeader?.parent?.thread === parent.id &&
+          (!subtask.childThreadId || subtask.childThreadId === target.id) &&
+          target.location.runtime === subtask.runtime && (!entry || runtimeNames[entry.request.runtime] === subtask.runtime)) {
+        // A progress preview (e.g. "Waiting for target machine") is stale too. Do not claim
+        // that the result has reached the dispatching agent until the parent confirms it.
+        const latest = state === "done" ? "目标机器已完成任务" : state === "failed" ? "目标机器报告任务失败" : "目标机器已取消任务";
+        value.subtask = { ...subtask, state, latest, childThreadId: target.id, updatedAt: target.delegatedRun!.at };
+        const updates = settled.get(parent.id) ?? new Map<string, SubtaskSummary>();
+        updates.set(subtask.id, value.subtask);
+        settled.set(parent.id, updates);
+      }
+    }
+  }
+  return { current, joined, ahead, standalone, childFor, byId, settled };
+}
+
+/** The only projected rows are exact, verified terminal matches. This index is independent of timeline streaming. */
+export function terminalTaskUpdates(input: TaskInput) {
+  return matchTasks(input).settled;
+}
+
+/** An open page can still have another attempt, a pending decision or a different child. Keep those rows untouched. */
+export function settleTaskItem(item: SubtaskItem, update: SubtaskSummary | undefined): SubtaskItem {
+  if (!update?.childThreadId || !item.task || !item.attempt || item.awaitingApproval || !canSettle(item.state) ||
+      item.id !== update.id || item.task !== update.task || item.attempt !== update.attempt ||
+      item.machineId !== update.machine || targetParts(item.target).runtime !== update.runtime ||
+      (item.childThreadId && item.childThreadId !== update.childThreadId)) return item;
+  const { queue: _queue, ...rest } = item;
+  return { ...rest, state: update.state, body: update.latest ?? "", childThreadId: update.childThreadId };
+}
+
+/** The task board for these verified records at `now`. */
+export function taskBoard(input: TaskInput & { machines?: readonly Machine[] }): TaskBoard {
+  const { now } = input;
+  const machines = new Map((input.machines ?? []).map((m) => [m.id, m]));
+  const { current, joined, ahead, standalone, childFor, byId } = matchTasks(input);
+  const cards: TaskCard[] = [];
   for (const [key, { parent, subtask }] of current) {
     const parentRef = { threadId: parent.id, title: parent.title, itemId: subtask.id, machineId: parent.location.machineId, subtask };
     const later = ahead.get(key);
     if (later) {
-      cards.push({ ...offerCard(key, later, now, machines), title: subtask.title, parent: parentRef });
+      cards.push({ ...offerCard(key, later, now, machines, childFor(later)), title: subtask.title, parent: parentRef });
       continue;
     }
     const entry = joined.get(key);
@@ -265,7 +337,7 @@ export function taskBoard(input: {
     });
   }
 
-  for (const [key, entry] of standalone) cards.push(offerCard(key, entry, now, machines));
+  for (const [key, entry] of standalone) cards.push(offerCard(key, entry, now, machines, childFor(entry)));
 
   const board: TaskBoard = { pending: [], active: [], ended: [] };
   for (const card of cards) board[card.group].push(card);
@@ -279,18 +351,36 @@ export function taskBoard(input: {
 const offerLabel = (entry: IncomingTaskEntry, offer: OfferState): string =>
   offer === "expired" && entry.state === "expired" && entry.withdrawn ? "已撤回" : OFFER_LABEL[offer];
 
-/** A card that is the inbox request's own words: one without its parent here, or one ahead of the parent's record. */
-function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines: ReadonlyMap<MachineId, Machine>): TaskCard {
+function childExecution(child?: ThreadSummary): SubtaskState | null {
+  if (child?.usagePause) return "paused";
+  switch (child?.delegatedRun?.status) {
+    case "running":
+    case "waiting":
+      return child.waiting.includes("question") ? "waiting_input" :
+        child.waiting.length > 0 ? "waiting_approval" : "running";
+    case "completed": return "done";
+    case "failed": return "failed";
+    case "cancelled": return "cancelled";
+    // A native interruption alone does not settle an attempt that may resume.
+    default: return null;
+  }
+}
+
+/** A target's receipt when its parent execution record has not arrived. */
+function offerCard(key: string, entry: IncomingTaskEntry, now: number, machines: ReadonlyMap<MachineId, Machine>, child?: ThreadSummary): TaskCard {
   const offer = offerOf(entry, now);
   const request = entry.request;
+  const state = childExecution(child);
   return {
-    key, group: OFFER_GROUP[offer], state: null, offer, label: offerLabel(entry, offer), dot: OFFER_DOT[offer],
-    needsYou: offer === "waiting",
+    key, group: state ? taskGroup(state) : OFFER_GROUP[offer], state, offer,
+    label: state ? SUBTASK_STATE_LABEL[state] : offerLabel(entry, offer), dot: state ? DOT[state] : OFFER_DOT[offer],
+    needsYou: offer === "waiting" || (state !== null && NEEDS_YOU.has(state)),
     title: request.textPreview, task: request.task, attempt: request.attempt,
     machineId: request.target, runtime: runtimeNames[request.runtime],
     targetOffline: presenceOffline(machines, request.target),
     incoming: request,
-    ...(entry.state === "resolved" && { updatedAt: entry.at }),
+    ...(child && { childThreadId: child.id }),
+    ...(entry.state === "resolved" && { updatedAt: child?.delegatedRun?.at ?? entry.at }),
     ...(offer === "waiting" && { expiresAt: request.expiresAt }),
   };
 }

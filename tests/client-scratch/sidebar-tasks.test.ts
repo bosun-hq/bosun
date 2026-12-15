@@ -260,6 +260,22 @@ describe("grouping, multi-machine project merging, summaries, and folding", () =
     expect(expanded[0]!.hiddenCount).toBe(0);
   });
 
+  test("keeps a recent failed thread visible in All threads after switching away even when priority items fill DEFAULT_GROUP_LIMIT", () => {
+    const threads: ThreadSummary[] = [
+      makeThread({ id: "failed-claude", title: "Build36 Claude", updatedAt: NOW, lastRunFailed: true }),
+      ...Array.from({ length: DEFAULT_GROUP_LIMIT }, (_, i) =>
+        makeThread({ id: `review-${i}`, title: `待验收 ${i}`, workStatus: "review", updatedAt: NOW - (i + 1) * 1000 }),
+      ),
+      makeThread({ id: "old-idle", title: "旧已完成", updatedAt: NOW - 100_000 }),
+    ];
+    const groups = buildSidebarGroups({
+      threads, machines, machineLabel, statusOf: (t) => threadTaskStatus(t),
+      filter: DEFAULT_SIDEBAR_FILTER, selectedId: "review-0",
+    });
+    expect(groups[0]!.visibleThreads.map(t => t.id)).toContain("failed-claude");
+    expect(groups[0]!.visibleThreads.map(t => t.id)).not.toContain("old-idle");
+  });
+
   test("groupSummaryBadges & machineFilterChoices compute accurate counts", () => {
     expect(groupSummaryBadges({ waiting: 2, running: 1, review: 3, todo: 4, total: 12 }).map(b => b.text)).toEqual([
       "2等", "1跑", "3验", "4待",

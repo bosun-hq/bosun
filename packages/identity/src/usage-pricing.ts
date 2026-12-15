@@ -22,12 +22,22 @@ export interface PriceTier {
 export interface ModelPrice extends PriceTier {
   /** Prompts with more input tokens than this use `long`. */
   longContext?: { thresholdTokens: number } & PriceTier;
+  /** Short cache-write multiplier relative to `input` (defaults to 1.25; Gemini charges 1.0). */
+  cacheWriteMultiplier?: number;
 }
 
 const claude = (input: number, output: number, cacheRead: number, extra: Partial<ModelPrice> = {}): ModelPrice => ({
   input,
   output,
   cacheRead,
+  ...extra,
+});
+
+const gemini = (input: number, output: number, cacheRead: number, extra: Partial<ModelPrice> = {}): ModelPrice => ({
+  input,
+  output,
+  cacheRead,
+  cacheWriteMultiplier: 1,
   ...extra,
 });
 
@@ -45,9 +55,11 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
   "claude-opus-4-8": claude(5, 25, 0.5, { fastMultiplier: 2 }),
   "claude-opus-4-7": claude(5, 25, 0.5),
   "claude-opus-4-6": claude(5, 25, 0.5),
+  "claude-opus-4-5": claude(5, 25, 0.5),
   "claude-sonnet-5-5": claude(2, 10, 0.1),
   "claude-sonnet-5": claude(2, 10, 0.2),
   "claude-sonnet-4-6": claude(3, 15, 0.3),
+  "claude-sonnet-4-5": claude(3, 15, 0.3),
   "claude-haiku-5-5": claude(0.1, 0.5, 0.01, {
     longContext: { thresholdTokens: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05 },
   }),
@@ -106,10 +118,60 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
     output: 0.5,
     longContext: { thresholdTokens: 272_000, input: 0.2, cacheRead: 0.02, output: 0.75 },
   },
+  // Google Gemini (AI Studio Standard tier / Antigravity)
+  "gemini-2.5-pro": gemini(1.25, 10, 0.125, {
+    longContext: { thresholdTokens: 200_000, input: 2.5, output: 15, cacheRead: 0.25 },
+  }),
+  "gemini-2.5-flash": gemini(0.3, 2.5, 0.03),
+  "gemini-2.5-flash-lite": gemini(0.1, 0.4, 0.01),
+  "gemini-3-pro": gemini(2, 12, 0.2, {
+    longContext: { thresholdTokens: 200_000, input: 4, output: 18, cacheRead: 0.4 },
+  }),
+  "gemini-3.1-pro": gemini(2, 12, 0.2, {
+    longContext: { thresholdTokens: 200_000, input: 4, output: 18, cacheRead: 0.4 },
+  }),
+  "gemini-3-flash": gemini(0.5, 3, 0.05),
+  "gemini-3.6-flash": gemini(0.75, 3.75, 0.075),
+  "gemini-3.8-flash": gemini(0.75, 3.75, 0.075),
+  "gemini-4-neon": gemini(3, 15, 0.15),
+  "gemini-4-carbon": gemini(4, 20, 0.2),
+  "gemini-4-argon": gemini(4, 20, 0.2),
+  "gemini-4-hydrogen": gemini(1.5, 7.5, 0.075),
 };
 
+const GEMINI_PRICE_PREFIXES = Object.keys(PRICES)
+  .filter(key => key.startsWith("gemini-"))
+  .sort((a, b) => b.length - a.length);
+
 export function priceFor(model: string): ModelPrice | undefined {
-  return Object.hasOwn(PRICES, model) ? PRICES[model] : undefined;
+  if (typeof model !== "string" || !model) return undefined;
+  if (Object.hasOwn(PRICES, model)) return PRICES[model];
+  const lower = model.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (Object.hasOwn(PRICES, lower)) return PRICES[lower];
+  const stripped = lower
+    .replace(/^(?:antigravity|google|anthropic|openai)\//, "")
+    .replace(/\[[^\]]*\]$/, "")
+    .replace(/-v\d+(?::\d+)?$/, "")
+    .replace(/-\d{8}$/, "");
+  if (Object.hasOwn(PRICES, stripped)) return PRICES[stripped];
+  // Antigravity Claude variants: e.g. `claude-opus-5-5-thinking`, `claude-opus-5-5-high`, `claude-sonnet-4.6`.
+  if (stripped.startsWith("claude-")) {
+    const claudeKey = stripped
+      .replace(/(?:-(?:thinking|low|medium|high|xhigh|max))+$/, "")
+      .replace(/(\d+)\.(\d+)/g, "$1-$2");
+    if (Object.hasOwn(PRICES, claudeKey)) return PRICES[claudeKey];
+  }
+  // Gemini family prefixes (longest match first, delimited by `-`): e.g. `gemini-2.5-pro-preview`,
+  // `gemini-3.1-pro-preview`, `gemini-4-hydrogen-tiered-high`.
+  if (stripped.startsWith("gemini-")) {
+    for (const prefix of GEMINI_PRICE_PREFIXES) {
+      if (stripped === prefix || stripped.startsWith(`${prefix}-`)) {
+        return PRICES[prefix];
+      }
+    }
+  }
+  return undefined;
 }
 
 /** One model request's token counts, as the cost function sees them. */
@@ -141,10 +203,11 @@ export function tierCost(model: string, long: boolean, tokens: RequestTokens): n
   const price = priceFor(model);
   if (!price) return null;
   const tier: PriceTier = long && price.longContext ? price.longContext : price;
+  const writeMultiplier = price.cacheWriteMultiplier ?? SHORT_CACHE_WRITE_MULTIPLIER;
   const perToken =
     tokens.input * tier.input +
     tokens.cacheRead * tier.cacheRead +
-    tokens.cacheWrite5m * tier.input * SHORT_CACHE_WRITE_MULTIPLIER +
+    tokens.cacheWrite5m * tier.input * writeMultiplier +
     tokens.cacheWrite1h * tier.input * 2 +
     tokens.output * tier.output;
   const multiplier = tokens.fast ? (tier.fastMultiplier ?? 1) : 1;
@@ -159,16 +222,25 @@ export function requestCost(model: string, tokens: RequestTokens): number | null
 /**
  * API-equivalent USD at standard short-context rates. Verified model buckets retain inclusive
  * input and the cache counts, but omit per-request prompt size, speed and cache TTL.
- * Use the published short cache-write rate (Claude 5m, OpenAI 30m) for this estimate.
+ * Use the published short cache-write rate (Claude 5m, OpenAI 30m; 1x for Gemini) for this estimate.
  */
 export function estimateUsageBucketUsd(
   model: string, bucket: { input: number; output: number; cacheRead: number; cacheWrite: number },
 ): number | null {
+  const input = Math.max(0, Number.isFinite(bucket.input) ? bucket.input : 0);
+  const output = Math.max(0, Number.isFinite(bucket.output) ? bucket.output : 0);
+  const cacheRead = Math.max(0, Number.isFinite(bucket.cacheRead) ? bucket.cacheRead : 0);
+  const cacheWrite = Math.max(0, Number.isFinite(bucket.cacheWrite) ? bucket.cacheWrite : 0);
+  const cachedTotal = cacheRead + cacheWrite;
+  // Verified UsageModelBucket rows store inclusive input (`input >= cacheRead + cacheWrite`).
+  // If a caller passes disjoint uncached input (`input < cacheRead + cacheWrite`), preserve
+  // `input` directly rather than clamping `input - cacheRead - cacheWrite` to zero.
+  const uncachedInput = input >= cachedTotal ? input - cachedTotal : input;
   return tierCost(model, false, {
-    input: Math.max(0, bucket.input - bucket.cacheRead - bucket.cacheWrite),
-    output: bucket.output,
-    cacheRead: bucket.cacheRead,
-    cacheWrite5m: bucket.cacheWrite,
+    input: uncachedInput,
+    output,
+    cacheRead,
+    cacheWrite5m: cacheWrite,
     cacheWrite1h: 0,
   });
 }
@@ -181,6 +253,9 @@ export function estimateCacheSavingsUsd(
 ): number | null {
   const price = priceFor(model);
   if (!price) return null;
-  return (cacheRead * (price.input - price.cacheRead)
-    - cacheWrite * price.input * (SHORT_CACHE_WRITE_MULTIPLIER - 1)) / 1_000_000;
+  const read = Math.max(0, Number.isFinite(cacheRead) ? cacheRead : 0);
+  const write = Math.max(0, Number.isFinite(cacheWrite) ? cacheWrite : 0);
+  const writeMultiplier = price.cacheWriteMultiplier ?? SHORT_CACHE_WRITE_MULTIPLIER;
+  return (read * (price.input - price.cacheRead)
+    - write * price.input * (writeMultiplier - 1)) / 1_000_000;
 }

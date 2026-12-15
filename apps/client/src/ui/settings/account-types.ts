@@ -7,7 +7,7 @@ import type { RemovalTracker } from "./removal-model";
 
 /** Verified account and device facts. A field that is absent is not shown; nothing is made up. */
 export type SettingsDevice = {
-  id: string; name: string; kind: "client" | "machine"; platform?: string;
+  id: string; name: string; rawName?: string; kind: "client" | "machine"; platform?: string;
   machine?: boolean; current?: boolean; online?: boolean; lastSeen?: string;
   added?: string; removed?: string; writtenThreads?: number;
   /** The name was typed on this client; a directory name must not replace it. */

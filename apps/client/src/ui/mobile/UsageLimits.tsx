@@ -1,6 +1,7 @@
 // Quotas are live observations. Keep missing readings distinct from zero, and show
 // depleted or low windows before healthy ones across all machines and providers.
-import { computed, effect, Text, token, View } from "nsh";
+import { computed, effect, signal, Text, token, View } from "nsh";
+import { canonicalAccountNumbers } from "../../data/usage-history";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
 import { runtimeColor } from "../charts/fish/color";
 import { RuntimeLogo } from "../RuntimeLogo";
@@ -10,7 +11,8 @@ import type { MobileEnv } from "./env";
 import { PillButton } from "./kit";
 import { quotaPriority } from "../../data/usage-quota-groups";
 import { lowLine, lowReading, readingPriority, runtimeReadingSections } from "../usage/RuntimeUsageReadings";
-import { visibleRuntimes } from "../../models";
+import { usageQuotaRuntimes } from "../../models";
+import { recheckRuntimes } from "../RuntimeRetry";
 import { type Headline, type LimitBlock, type LimitRow, limitsView } from "./usageLimitsModel";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
@@ -85,7 +87,7 @@ function BlockView(props: { runtime: string; title: string; block: LimitBlock })
 }
 
 /** A machine that cannot say (offline, not logged in, loading/error): full machine name stacked above its reason so neither crushes the other. */
-function SilentRow(props: { name: string; text: string; testID: string; error?: boolean; onRetry?: () => void }) {
+function SilentRow(props: { name: string; text: string; testID: string; error?: boolean; retryLabel?: string; onRetry?: () => void }) {
   return (
     <View ref={measured(`row:silent:${props.testID}`)} testID={props.testID} class="min-h-11 flex-row items-center gap-2 border-b border-hairline py-2.5">
       <View class="min-w-0 flex-1 justify-center gap-0.5">
@@ -94,7 +96,7 @@ function SilentRow(props: { name: string; text: string; testID: string; error?: 
       </View>
       <If when={props.onRetry}>
         <View class="shrink-0">
-          <PillButton testID={`${props.testID}:retry`} label="重试" onPress={props.onRetry!} />
+          <PillButton testID={`${props.testID}:retry`} label={props.retryLabel ?? "重试"} onPress={props.onRetry!} />
         </View>
       </If>
     </View>
@@ -136,7 +138,7 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
       <Each of={b().lines}>{line =>
         <View class="gap-1.5">
           <View class="flex-row items-center justify-between gap-2">
-            <If when={!line().remaining}><Text class="min-w-0 flex-1 text-xs text-subtitle">{line().label}</Text></If>
+            <If when={!line().remaining || balance()}><Text class="min-w-0 flex-1 text-xs text-subtitle">{line().label}</Text></If>
             <Text class={`min-w-0 shrink text-xs ${lowLine(line()) ? "font-semibold text-warning-fg" : "text-description"}`} style={num}>{line().value}</Text>
           </View>
           <If when={!line().remaining && line().percent !== undefined}>
@@ -156,10 +158,26 @@ function ReportedLimit(props: { runtime: string; block: Reading; id: string }) {
 export function UsageLimits(props: { env: MobileEnv }) {
   const { store } = props.env;
   const limits = store.limits;
-  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
+  const active = computed(() => store.usageConsent.machinesForUsage().map(m =>
+    m.runtimes ? { ...m, runtimes: usageQuotaRuntimes(m, store.verifiedLogins()) } : m));
+  const rechecking = signal<ReadonlySet<string>>(new Set());
+  const recheckFailed = signal<ReadonlySet<string>>(new Set());
+  const recheckMachine = async (machineId: string) => {
+    if (!store.usageConsent.canReadUsage() || !machineId || store.connection() !== "connected" || rechecking().has(machineId) ||
+      !active().some(machine => machine.id === machineId && machine.runtimes?.length)) return;
+    recheckFailed.update(prev => { const next = new Set(prev); next.delete(machineId); return next; });
+    rechecking.update(prev => new Set([...prev, machineId]));
+    try {
+      await recheckRuntimes(store, machineId);
+    } catch {
+      recheckFailed.update(prev => new Set([...prev, machineId]));
+    } finally {
+      rechecking.update(prev => { const next = new Set(prev); next.delete(machineId); return next; });
+    }
+  };
   let autoTriggered = false;
   effect(() => {
-    if (store.connection() !== "connected") {
+    if (store.connection() !== "connected" || !store.usageConsent.canReadUsage()) {
       autoTriggered = false;
       return;
     }
@@ -174,9 +192,15 @@ export function UsageLimits(props: { env: MobileEnv }) {
     return limits.source.now();
   };
   const refresh = () => store.quotaRefresh();
+  const numbers = computed(() => canonicalAccountNumbers(store.usageConsent.machinesForUsage(), {
+    now: now(),
+    range: limits.usageRange(),
+    machineId: limits.usageMachine(),
+    tab: "limits",
+  }));
   const view = computed(() => limitsView(
     usageQuota(active(), store.connection(), { machineId: limits.usageMachine(), runtime: limits.usageRuntime(), account: limits.usageAccount() }, now()),
-    store.connection(), now(), refresh(),
+    store.connection(), now(), refresh(), numbers(),
   ));
   const readings = runtimeReadingSections(store);
   const rows = computed(() => [
@@ -191,7 +215,7 @@ export function UsageLimits(props: { env: MobileEnv }) {
   ].sort((a, b) => a.priority - b.priority));
   const paced = () => view().paced || readings().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null)));
   const retry = () => {
-    if (store.connection() !== "connected" || refresh().loading) return;
+    if (!store.usageConsent.canReadUsage() || store.connection() !== "connected" || refresh().loading) return;
     limits.refreshUsage();
     void store.refreshQuota({ manual: true });
   };
@@ -222,10 +246,23 @@ export function UsageLimits(props: { env: MobileEnv }) {
         <If when={r().reading}>{reading => <ReportedLimit runtime={r().runtime} block={reading()} id={r().key} />}</If>
       </>}</Each>
       <Each of={view().sections} key={s => s.runtime}>{s =>
-        <Each of={s().silent} key={row => row.machine}>{row =>
-          <SilentRow testID={`limit-silent:${s().runtime}:${row().machine}`} name={`${s().runtime} · ${row().machine}`}
-            text={row().text} error={row().error} onRetry={row().retryable && store.connection() === "connected" && !refresh().loading ? retry : undefined} />
-        }</Each>
+        <Each of={s().silent} key={row => row.machineId ?? row.machine}>{row => {
+          const loginUnknown = () => row().state === "login_unknown" && !!row().machineId;
+          const busy = () => loginUnknown() && rechecking().has(row().machineId!);
+          const failed = () => loginUnknown() && recheckFailed().has(row().machineId!);
+          return (
+            <SilentRow
+              testID={`limit-silent:${s().runtime}:${row().machine}`}
+              name={`${s().runtime} · ${row().machine}`}
+              text={busy() ? "正在检测登录状态…" : failed() ? "检测失败，请重试" : row().text}
+              error={failed() || row().error}
+              retryLabel={loginUnknown() ? (busy() ? "检测中…" : "重新检测") : "重试"}
+              onRetry={loginUnknown()
+                ? (store.connection() === "connected" && !busy() ? () => void recheckMachine(row().machineId!) : undefined)
+                : (row().retryable && store.connection() === "connected" && !refresh().loading ? retry : undefined)}
+            />
+          );
+        }}</Each>
       }</Each>
       <If when={view().machines.length > 0}>
         <View testID="usage-limits-machines">

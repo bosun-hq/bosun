@@ -433,21 +433,344 @@ const TIMELINE_ROWS: &str = "record_timeline_order o CROSS JOIN records r
 const TIMELINE_POSITION: &str = "o.first_epoch, o.first_seq";
 const TIMELINE_KEY: &str = "o.first_epoch, o.first_seq, o.seed_order, o.item_id";
 
-// Legacy rows are view models. Current rows keep the signed record body so
-// commands can still bind to its fields.
-// Exclude old receiverless Codex wait cards before paging, matching projectedItem.
-const VISIBLE_RECORDS: &str =
-    "AND COALESCE(json_extract(r.item, '$.kind'), '') NOT IN ('thread','run','snapshot','run_progress')
-    AND (r.item_id <> 'itm_pr_snapshot' OR COALESCE(json_extract(r.item, '$.kind'), '') <> 'notice')
-    AND (COALESCE(json_extract(r.item, '$.kind'), '') <> 'user_message'
-         OR COALESCE(json_extract(r.item, '$.status'), 'completed') = 'completed')
-    AND NOT (json_extract(r.item, '$.kind') IS 'subagent'
-         AND json_extract(r.item, '$.native.provider') IS 'codex'
-         AND json_extract(r.item, '$.data.origin') IS 'native'
-         AND json_extract(r.item, '$.data.tool') IS 'wait'
-         AND json_type(r.item, '$.data.nativeChild') IS 'null'
-         AND json_type(r.item, '$.data.nativeChildren') IS 'array'
-         AND json_array_length(r.item, '$.data.nativeChildren') IS 0)";
+const VISIBLE_RECORDS: &str = "AND bosun_record_visible(r.item_id, r.item) = 1";
+
+enum LenientString {
+    Missing,
+    Null,
+    Str(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientString::Str(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientString::Str(v))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString::Null)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientString::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientString::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsJsonNull(bool);
+
+impl<'de> serde::Deserialize<'de> for IsJsonNull {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsJsonNull;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(true))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsJsonNull(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsJsonNull(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsJsonNull(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsEmptyJsonArray(bool);
+
+impl<'de> serde::Deserialize<'de> for IsEmptyJsonArray {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsEmptyJsonArray;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut empty = true;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    empty = false;
+                }
+                Ok(IsEmptyJsonArray(empty))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsEmptyJsonArray(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsEmptyJsonArray(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct LenientNative {
+    provider_is_codex: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientNative {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientNative;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = LenientNative::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "provider" {
+                        if let LenientString::Str(s) = map.next_value::<LenientString>()? {
+                            out.provider_is_codex = s == "codex";
+                        } else {
+                            out.provider_is_codex = false;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientNative::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientNative::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct LenientData {
+    origin_is_native: bool,
+    tool_is_wait: bool,
+    native_child_is_null: bool,
+    native_children_is_empty_array: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientData;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = LenientData::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "origin" => {
+                            out.origin_is_native = matches!(map.next_value::<LenientString>()?, LenientString::Str(s) if s == "native");
+                        }
+                        "tool" => {
+                            out.tool_is_wait = matches!(map.next_value::<LenientString>()?, LenientString::Str(s) if s == "wait");
+                        }
+                        "nativeChild" => {
+                            out.native_child_is_null = map.next_value::<IsJsonNull>()?.0;
+                        }
+                        "nativeChildren" => {
+                            out.native_children_is_empty_array = map.next_value::<IsEmptyJsonArray>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientData::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientData::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct VisibleProbe {
+    kind: LenientString,
+    status: LenientString,
+    native: LenientNative,
+    data: LenientData,
+}
+
+impl Default for VisibleProbe {
+    fn default() -> Self {
+        Self {
+            kind: LenientString::Missing,
+            status: LenientString::Missing,
+            native: LenientNative::default(),
+            data: LenientData::default(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for VisibleProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = VisibleProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = VisibleProbe::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "kind" => out.kind = map.next_value::<LenientString>()?,
+                        "status" => out.status = map.next_value::<LenientString>()?,
+                        "native" => out.native = map.next_value::<LenientNative>()?,
+                        "data" => out.data = map.next_value::<LenientData>()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(VisibleProbe::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VisibleProbe::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Fast single-pass zero-DOM Rust visibility filter matching SQLite `json_extract` semantics
+/// exactly (handles escaped JSON strings, non-object sibling types, and non-string status values).
+pub(crate) fn is_visible_record(item_id: &str, item_json: &str) -> bool {
+    let Ok(probe) = serde_json::from_str::<VisibleProbe>(item_json) else {
+        return true;
+    };
+    let kind = match &probe.kind {
+        LenientString::Str(s) => s.as_str(),
+        _ => "",
+    };
+    if matches!(kind, "thread" | "run" | "snapshot" | "run_progress") {
+        return false;
+    }
+    if item_id == "itm_pr_snapshot" && kind == "notice" {
+        return false;
+    }
+    if kind == "user_message" {
+        let completed = match &probe.status {
+            LenientString::Missing | LenientString::Null => true,
+            LenientString::Str(s) => s == "completed",
+            LenientString::Other => false,
+        };
+        if !completed {
+            return false;
+        }
+    }
+    if kind == "subagent"
+        && probe.native.provider_is_codex
+        && probe.data.origin_is_native
+        && probe.data.tool_is_wait
+        && probe.data.native_child_is_null
+        && probe.data.native_children_is_empty_array
+    {
+        return false;
+    }
+    true
+}
 
 pub(crate) fn timeline(
     db: &Connection,
@@ -556,15 +879,37 @@ pub(crate) fn timeline_around(
     }))
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_hex6(out: &mut String, cp: u32) {
+    let bytes = [
+        HEX_LOWER[((cp >> 20) & 0xf) as usize],
+        HEX_LOWER[((cp >> 16) & 0xf) as usize],
+        HEX_LOWER[((cp >> 12) & 0xf) as usize],
+        HEX_LOWER[((cp >> 8) & 0xf) as usize],
+        HEX_LOWER[((cp >> 4) & 0xf) as usize],
+        HEX_LOWER[(cp & 0xf) as usize],
+    ];
+    // SAFETY: `HEX_LOWER` contains only ASCII bytes.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
+}
+
 // Fixed-width code points make each unigram or bigram a single ASCII FTS term.
 fn gram(first: char, second: Option<char>) -> String {
-    match second {
-        Some(second) => format!("g{:06x}{:06x}", first as u32, second as u32),
-        None => format!("g{:06x}", first as u32),
+    let mut out = String::with_capacity(if second.is_some() { 13 } else { 7 });
+    out.push('g');
+    push_hex6(&mut out, first as u32);
+    if let Some(second) = second {
+        push_hex6(&mut out, second as u32);
     }
+    out
 }
 
 fn fold(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_lowercase();
+    }
     let mut lower = ch.to_lowercase();
     let first = lower.next().expect("lowercase code point");
     if lower.next().is_some() { ch } else { first }
@@ -572,19 +917,26 @@ fn fold(ch: char) -> char {
 
 pub(crate) fn short_grams(text: &str) -> String {
     use std::collections::HashSet;
-    use std::fmt::Write;
 
-    let mut seen = HashSet::new();
-    let mut terms = String::new();
+    let mut seen: HashSet<u64> = HashSet::with_capacity(text.len().min(2048));
+    let mut terms = String::with_capacity((text.len().min(4096)) * 12);
     let mut chars = text.chars().map(fold).peekable();
     while let Some(first) = chars.next() {
-        let next = chars.peek().copied();
-        for second in [None, next]
-            .into_iter()
-            .take(if next.is_some() { 2 } else { 1 })
-        {
-            if seen.insert((first, second)) {
-                let _ = write!(terms, "{} ", gram(first, second));
+        let a = first as u32;
+        let uni_key = (u64::from(a) << 32) | u64::from(u32::MAX);
+        if seen.insert(uni_key) {
+            terms.push('g');
+            push_hex6(&mut terms, a);
+            terms.push(' ');
+        }
+        if let Some(&second) = chars.peek() {
+            let b = second as u32;
+            let bi_key = (u64::from(a) << 32) | u64::from(b);
+            if seen.insert(bi_key) {
+                terms.push('g');
+                push_hex6(&mut terms, a);
+                push_hex6(&mut terms, b);
+                terms.push(' ');
             }
         }
     }
@@ -689,5 +1041,5 @@ pub(crate) fn rows(
     params: impl rusqlite::Params,
     map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
 ) -> rusqlite::Result<Vec<Value>> {
-    db.prepare(sql)?.query_map(params, map)?.collect()
+    db.prepare_cached(sql)?.query_map(params, map)?.collect()
 }

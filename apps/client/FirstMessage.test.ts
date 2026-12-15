@@ -86,7 +86,10 @@ test("first send synchronously opens a pending conversation, with no transport q
     expect(store.view()).toBe("thread");
     expect(store.loadedId()).toBe(localId);
     expect(store.summary()?.location).toEqual(location);
-    expect(store.items()).toMatchObject([{ kind: "user", md: "First task", meta: "正在发送…" }]);
+    expect(store.items()).toMatchObject([{ kind: "user", md: "First task", deliveryStatus: "sending" }]);
+    const pending = store.items()[0]!;
+    expect(pending.kind === "user" ? pending.meta : undefined).toBeUndefined();
+    expect(store.displayItems().at(-1)).toEqual({ kind: "working", id: "working" });
     expect(store.settled()).toBe(false);
     expect(store.generating()).toBe(false);
     expect(store.queued()).toEqual([]);
@@ -183,7 +186,10 @@ test("Send on a failed first message starts it again as a new thread, never into
     expect(store.draft()).toBe("");
     expect(store.selectedId()).not.toBe(failedId);
     expect(store.firstMessage()).toMatchObject({ status: "creating", text: "Retry this task, edited" });
-    expect(store.items()).toMatchObject([{ kind: "user", md: "Retry this task, edited", meta: "正在发送…" }]);
+    expect(store.items()).toMatchObject([{ kind: "user", md: "Retry this task, edited", deliveryStatus: "sending" }]);
+    const pending = store.items()[0]!;
+    expect(pending.kind === "user" ? pending.meta : undefined).toBeUndefined();
+    expect(store.displayItems().at(-1)).toEqual({ kind: "working", id: "working" });
     expect(store.threads().filter(thread => thread.id === failedId)).toEqual([]);
     source.submissions[1]!.reject(new Error("creation timeout"));
     await retry.catch(() => null);

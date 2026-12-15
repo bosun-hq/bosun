@@ -261,7 +261,7 @@ export function NewThreadScreen(props: { env: MobileEnv }) {
                       <Icon name="plus" size={22} color={token("title")} />
                     </View>
                   </If>
-                  <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline placeholder="描述任务" value={session.state.draft()}
+                  <Input ref={(ref) => { input = ref; }} testID="new-thread-input" accessibilityLabel="任务" multiline autoCorrect={false} placeholder="描述任务" value={session.state.draft()}
                     pasteBehavior="report" onPaste={event => void session.paste?.(event, input)}
                     onChange={({ value }) => menu.onChange(value)}
                     onSelectionChange={menu.onSelectionChange}

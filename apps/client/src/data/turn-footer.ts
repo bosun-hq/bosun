@@ -15,6 +15,8 @@ export type TurnFooters = {
   owners: ReadonlySet<string>;
   /** The owner of the turn at the end of the thread, if that turn has an assistant message: the one still open while it works. */
   tail: string | undefined;
+  /** True when `tail` is also the last visible timeline item (not commentary already followed by tools or thinking). */
+  tailIsLast: boolean;
 };
 
 export function turnFooters(items: readonly TimelineItem[]): TurnFooters {
@@ -33,6 +35,7 @@ export function turnFooters(items: readonly TimelineItem[]): TurnFooters {
     }
   }
   const tail = last?.id;
+  const tailIsLast = tail !== undefined && items[items.length - 1]?.id === tail;
   close();
-  return { owners, tail };
+  return { owners, tail, tailIsLast };
 }

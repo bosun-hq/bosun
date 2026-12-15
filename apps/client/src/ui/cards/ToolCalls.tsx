@@ -2,8 +2,8 @@
 // summarized as readable text, never shown as raw JSON. A line is the verb and its target (the file's base name, the
 // full path in the accessibility label and tooltip), the command's exit code when it is not zero, the duration the record
 // carries and a chevron; its result is paired into the same row. The runtime's reasoning in a run is a row of the same
-// kind (思考过程), its text read from the live frames while they arrive. A row opens to a mono output box (at most 16rem,
-// scrolling, the head of long output until the rest is asked for) and, for a command, to 查看终端输出. A command and a browser
+// kind (思考过程), its text read from the live frames while they arrive. A row opens to a monospaced output preview.
+// Long output expands into the enclosing timeline. A command also offers 查看终端输出. A command and a browser
 // or computer-use step have a neutral glyph tile (a terminal, a globe, a monitor: no app's own art) before the line; a step's
 // line is its one-line title (data/tool-steps.ts) and its detail starts with its arguments as readable rows. A list of more
 // than eight rows sits in a scroll area of its own with faded edges where there is more, and follows its end while the run
@@ -28,15 +28,16 @@ import { disclosure, DisclosureArrow, foldLayout, stepArrivals } from "./CardMot
 import { CopyToolText, readGroups, ToolCallGroup } from "./ToolCallGroup";
 import { runLife } from "./runLive";
 
-/** Output longer than this shows its head until 显示全部输出 is pressed. */
-export const OUTPUT_HEAD = 4_000;
-const OUTPUT_BOX_HEIGHT = 256;
+const OUTPUT_HEAD = 1_200;
+const OUTPUT_HEAD_LINES = 10;
 
-/** The head of long output, never cut inside a surrogate pair. */
-export function outputHead(text: string): string {
-  if (text.length <= OUTPUT_HEAD) return text;
-  const end = /[\uD800-\uDBFF]/.test(text[OUTPUT_HEAD - 1]!) ? OUTPUT_HEAD - 1 : OUTPUT_HEAD;
-  return `${text.slice(0, end)}\n…`;
+/** Bound the preview by both characters and lines, keeping surrogate pairs together. */
+function outputHead(text: string): string {
+  const lines = text.slice(0, OUTPUT_HEAD).split("\n", OUTPUT_HEAD_LINES + 1);
+  if (text.length <= OUTPUT_HEAD && lines.length <= OUTPUT_HEAD_LINES) return text;
+  const head = lines.slice(0, OUTPUT_HEAD_LINES).join("\n");
+  const end = /[\uD800-\uDBFF]$/.test(head) ? head.length - 1 : head.length;
+  return `${head.slice(0, end)}\n…`;
 }
 
 const stateWords: Record<CallState, string> = { running: "进行中", ok: "已完成", failed: "失败", interrupted: "已中断", unknown: "未完成" };
@@ -66,27 +67,31 @@ export function StateMark(props: { id: string; state: () => CallState }) {
   );
 }
 
-/** The output of a call: mono, in a box of at most 16rem that scrolls and takes the keyboard's focus. Long output shows its
- * head; 显示全部输出 is offered only when the whole text is really here. */
+/** Keep output in the run's scroll surface. A nested native scroll view can mount a blank preview when a call reopens. */
 function Output(props: { store: Store; item: string; call: ToolCall; text: string; failed: boolean }) {
   const s = props.store;
   const key = `${props.call.id}:full`;
   const all = () => s.card<boolean>(props.item, key, false);
-  const clipped = () => props.text.length > OUTPUT_HEAD;
+  const head = computed(() => outputHead(props.text));
+  const clipped = () => head() !== props.text;
   return (
     <>
       <View class="flex-row items-center justify-between">
         <Text class="text-xs text-description">输出</Text>
-        <CopyToolText id={`copy-output:${props.item}:${props.call.id}`} label="复制输出" text={props.text} />
-      </View>
-      <Scroll {...asGroup} testID={`call-output-box:${props.item}:${props.call.id}`} focusable accessibilityLabel={`${props.call.code ?? props.call.summary} 的输出`}
-        class="rounded-lg bg-fill-weak" style={{ maxHeight: OUTPUT_BOX_HEIGHT }}>
-        <View selectable class="px-2.5 py-2">
-          <Text class="font-mono text-xs leading-[18px]" classList={{ "text-danger": props.failed, "text-subtitle": !props.failed }}>
-            {all() ? props.text : outputHead(props.text)}
-          </Text>
+        <View class="flex-row items-center gap-1">
+          <If when={clipped() && all()}>
+            <Button compact testID={`output-less:${props.item}:${props.call.id}`} label="收起输出"
+              onPress={() => s.setCard(props.item, { [key]: false })} />
+          </If>
+          <CopyToolText id={`copy-output:${props.item}:${props.call.id}`} label="复制输出" text={props.text} />
         </View>
-      </Scroll>
+      </View>
+      <View {...asGroup} testID={`call-output-box:${props.item}:${props.call.id}`} accessibilityLabel={`${props.call.code ?? props.call.summary} 的输出`}
+        class="min-w-0 rounded-lg bg-fill-weak px-2.5 py-2" selectable={all() || !clipped()}>
+        <Text class="font-mono text-xs leading-[18px]" classList={{ "text-danger": props.failed, "text-subtitle": !props.failed }}>
+          {all() ? props.text : head()}
+        </Text>
+      </View>
       <If when={clipped() && !all()}>
         <View class="self-start">
           <Button compact testID={`output-all:${props.item}:${props.call.id}`} label="显示全部输出"
@@ -149,7 +154,7 @@ export function ToolCalls(props: { item: () => ToolCallsItem; store: Store; auto
   const frame = (c: ToolCall) => c.thought ? s.reasoning().get(lastThoughtId(c)) : undefined;
   const parts = (c: ToolCall): ThoughtPart[] =>
     c.thoughtParts ?? [{ id: c.id, ...(c.output !== undefined && { text: c.output }), ...(c.thoughtMs !== undefined && { ms: c.thoughtMs }) }];
-  const live = () => runLife(s, props.item().id, props.item().calls.some(c => c.status === "running")).turn;
+  const live = () => !s.summary()?.waiting.length && runLife(s, props.item().id, props.item().calls.some(c => c.status === "running")).turn;
   const state = (c: ToolCall): CallState => callState(c, live(), !!frame(c)?.streaming);
   // A thought is `思考了 12 秒` (`思考中` while it streams); one with no text has nothing to open (plain text), and one with
   // neither text nor a duration is no row (data/thought-row.ts).

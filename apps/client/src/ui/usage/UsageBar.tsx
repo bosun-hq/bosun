@@ -3,11 +3,10 @@
 // the view switch, refresh and close. When the bar's width (the window less the open sidebar) cannot
 // hold both, the range and the view switch move to a row of their own under the bar, in the page.
 import { segmentGlide, segmentLabel, segmentRail, segmentShadow, segmentThumb } from "../segments";
-import { context, effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
+import { computed, context, effect, platform, type JSX, Scroll, Text, View, windowSize } from "nsh";
 import { asGroup } from "../a11y";
 import { Menu, MenuItem } from "nsh/base";
-import { usageAccounts, usageBarRuntimes } from "../../data/usage-history";
-import { accountLabels } from "../../data/usage-quota-groups";
+import { canonicalAccountLabels, usageAccounts, usageBarRuntimes } from "../../data/usage-history";
 import { USAGE_RANGES } from "../../data/usageModel";
 import type { Store } from "../../store";
 import { ChromeBar } from "../WindowChrome";
@@ -65,7 +64,11 @@ function FilterMenu(props: {
   options: () => { id: string; label: string }[];
   onChange: (id: string | null) => void;
 }) {
-  const label = () => props.options().find((o) => o.id === props.value())?.label ?? props.all;
+  // A collapsed "All" filter needs no account ranking or history traversal.
+  const label = computed(() => {
+    const selected = props.value();
+    return selected === null ? props.all : props.options().find(o => o.id === selected)?.label ?? props.all;
+  });
   const item = "min-h-8 flex-row items-center gap-2 rounded-lg px-2.5 py-1 active:bg-fill-weak";
   return (
     <Menu
@@ -123,8 +126,40 @@ export function UsageBar(props: { store: Store }) {
   const s = props.store;
   const l = s.limits;
   const scope = () => ({ machineId: l.usageMachine(), runtime: l.usageRuntime() });
-  const accounts = () => usageAccounts(s.machines(), scope(), l.usageTab() === "limits");
-  const runtimes = () => usageBarRuntimes(s.machines(), l.usageMachine(), l.usageTab());
+  const now = () => {
+    l.usageStamp();
+    l.now();
+    return l.source.now();
+  };
+  const scopedMachines = () => l.usageTab() === "limits"
+    ? s.usageConsent.machinesForUsage() : s.usageConsent.allMachinesForUsage();
+  const machineOptions = () => {
+    if (l.usageTab() === "limits") return s.machines().map((m) => ({ id: m.id, label: m.name }));
+    return [
+      ...s.machines().map((m) => ({ id: m.id, label: m.name })),
+      ...s.inactiveMachines().map((entry) => ({
+        id: entry.machine.id,
+        label: `${entry.machine.name}（${entry.reason === "superseded" ? "已合并" : "已停用"}）`,
+      })),
+    ];
+  };
+  const accounts = computed(() => !s.usageConsent.canReadUsage() ? [] : usageAccounts(scopedMachines(), scope(), {
+    liveOnly: l.usageTab() === "limits",
+    now: now(),
+    range: l.usageRange(),
+  }));
+  const accountOptions = computed(() => {
+    const ids = accounts();
+    const label = canonicalAccountLabels(scopedMachines(), {
+      now: now(),
+      range: l.usageRange(),
+      ...scope(),
+      tab: l.usageTab(),
+    }, ids);
+    return ids.map(id => ({ id, label: label(id) }));
+  });
+  const runtimes = computed(() => !s.usageConsent.canReadUsage() ? [] :
+    usageBarRuntimes(scopedMachines(), l.usageMachine(), l.usageTab(), s.verifiedLogins()));
   effect(() => {
     const selected = l.usageRuntime();
     if (l.usageTab() === "limits" && selected && !runtimes().some(row => row.id === selected)) l.usageRuntime.set(null);
@@ -135,7 +170,12 @@ export function UsageBar(props: { store: Store }) {
       actions={
         <>
           <If when={!usageStacked(s)}><View ref={measured("usage-switches")} class="shrink-0 flex-row items-center gap-2"><UsageSwitches store={s} /></View></If>
-          <View class="shrink-0"><IconButton testID="usage-refresh" icon="refresh" label="刷新" toggle onPress={() => { l.refreshUsage(); void s.reloadMachines(); void s.refreshQuota({ manual: true }); }} /></View>
+          <View class="shrink-0"><IconButton testID="usage-refresh" icon="refresh" label="刷新" toggle onPress={() => {
+            if (!s.usageConsent.canReadUsage()) return;
+            l.refreshUsage();
+            void s.reloadMachines();
+            void s.refreshQuota({ manual: true });
+          }} /></View>
           <View class="shrink-0"><IconButton testID="usage-close" icon="x" label="关闭" toggle onPress={() => s.view.set("thread")} /></View>
         </>
       }
@@ -149,7 +189,7 @@ export function UsageBar(props: { store: Store }) {
           testID="usage-machine"
           all="所有机器"
           value={l.usageMachine}
-          options={() => s.machines().map((m) => ({ id: m.id, label: m.name }))}
+          options={machineOptions}
           onChange={(id) => l.usageMachine.set(id)}
         />
         <Text class="shrink-0 text-sm text-helper">/</Text>
@@ -164,7 +204,7 @@ export function UsageBar(props: { store: Store }) {
         <If when={accounts().length > 0}>
           <Text class="shrink-0 text-sm text-helper">/</Text>
           <FilterMenu testID="usage-account" all="所有账号" value={l.usageAccount}
-            options={() => { const label = accountLabels(s.machines()); return accounts().map((id) => ({ id, label: label(id) })); }}
+            options={accountOptions}
             onChange={(id) => l.usageAccount.set(id)} />
         </If>
       </View>

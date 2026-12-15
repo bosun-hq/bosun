@@ -212,8 +212,10 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "libc",
  "nsh-core",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -299,6 +301,7 @@ dependencies = [
 name = "bosun-preview"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nsh-core",
  "serde_json",
  "tokio",

@@ -120,6 +120,21 @@ impl LocalStore {
         }).await
     }
 
+    pub async fn get_thread(thread_id: String) -> Result<JsonValue, String> {
+        run(move |db| {
+            let mut stmt = db.prepare_cached(
+                "SELECT id, machine_id, project_id, header, unread, pinned, archived FROM threads WHERE id=?1",
+            ).map_err(|_| "Could not read thread")?;
+            stmt.query_row([&thread_id], |row| Ok(json!({
+                "id": row.get::<_, String>(0)?, "machineId": row.get::<_, String>(1)?,
+                "projectId": row.get::<_, Option<String>>(2)?, "header": projection::value(row, 3)?,
+                "unread": row.get::<_, i64>(4)?, "pinned": row.get::<_, bool>(5)?,
+                "archived": row.get::<_, bool>(6)?,
+            }))).optional().map(|v| v.unwrap_or(JsonValue::Null))
+            .map_err(|_| "Could not read thread".into())
+        }).await
+    }
+
     pub async fn thread_state(
         thread_id: String,
         include_meta_proofs: Option<bool>,
@@ -401,6 +416,12 @@ fn bind_account(db: &mut Connection, account: &str, legacy: Option<&JsonValue>) 
     legacy_projection::adopt(&tx, account, legacy)?;
     assign_projection(&tx, account)?;
     tx.commit()?;
+    // Restore WAL mode if an earlier `purge_account` switched this live handle to DELETE.
+    let _ = db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA journal_size_limit = 33554432;",
+    );
     Ok(true)
 }
 
@@ -467,6 +488,8 @@ fn purge_account(db: &mut Connection, account: &str, discard_drafts: bool, repla
     if mode != "delete" {
         return Err(rusqlite::Error::ExecuteReturnedResults);
     }
+    // In rollback DELETE mode, restore `synchronous = FULL` for crash safety.
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
     Ok(())
 }
 
@@ -487,46 +510,39 @@ fn accept_frame(
     if thread_deletion::is_deleted(&tx, thread)? {
         return Ok("stale_frame");
     }
-    let effective_now: i64 = tx.query_row(
+    let effective_now: i64 = tx.prepare_cached(
         "INSERT INTO frame_clock (id, wall) VALUES (1, ?1)
          ON CONFLICT (id) DO UPDATE SET wall=max(frame_clock.wall, excluded.wall)
          RETURNING wall",
-        [now],
-        |row| row.get(0),
-    )?;
+    )?.query_row([now], |row| row.get(0))?;
     let earliest = effective_now - MAX_AGE_MS;
     // Keep a boot at the exact expiry boundary. Persist the floor even when the
     // frame is rejected, so a later clock correction cannot undo the eviction.
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM frame_counters WHERE thread=?1 AND author=?2 AND signed_at < ?3",
-        params![thread, author, earliest],
-    )?;
+    )?.execute(params![thread, author, earliest])?;
     let result = if at < earliest || at - effective_now > MAX_FUTURE_MS {
         "stale_frame"
     } else {
         let previous: Option<(i64, i64)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT counter, signed_at FROM frame_counters WHERE thread=?1 AND author=?2 AND boot=?3",
-                params![thread, author, boot],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            )?
+            .query_row(params![thread, author, boot], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         if previous.is_some_and(|(high_n, high_at)| n <= high_n || at < high_at) {
             "replay"
         } else if previous.is_none()
-            && tx.query_row(
+            && tx.prepare_cached(
                 "SELECT count(*) FROM frame_counters WHERE thread=?1 AND author=?2",
-                params![thread, author],
-                |row| row.get::<_, i64>(0),
-            )? >= MAX_BOOTS
+            )?.query_row(params![thread, author], |row| row.get::<_, i64>(0))? >= MAX_BOOTS
         {
             "too_many_boots"
         } else {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO frame_counters (thread, author, boot, counter, signed_at) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (thread, author, boot) DO UPDATE SET counter=excluded.counter, signed_at=excluded.signed_at",
-                params![thread, author, boot, n, at],
-            )?;
+            )?.execute(params![thread, author, boot, n, at])?;
             "accepted"
         }
     };

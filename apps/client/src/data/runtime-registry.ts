@@ -113,6 +113,8 @@ type RuntimeSpec = {
   label: string;
   /** The product's own name, where the boards use it ("Claude"). */
   shortLabel: string;
+  /** Hidden in V1 UI/discovery (locked to Claude Code, Codex, and Antigravity). */
+  hidden?: true;
   /** Offered as experimental: marked wherever the runtime is named for a choice. */
   experimental?: true;
   /** Signed API-key authentication can enable dispatch without a subscription account. */
@@ -204,7 +206,7 @@ const ENTRIES = {
     series: { match: "Claude", precedence: 1, dot: "bg-series-claude", tile: "bg-series-claude/15", ink: "series-claude", chart: "fish-6",
       tileGlyph: "asterisk" },
     settings: { rank: 0 },
-    usage: { title: "Claude 额度", series: true, liveQuota: true },
+    usage: { title: "Claude", series: true, liveQuota: true },
     subtaskTarget: true,
     midTurnModeSwitch: true,
     secretLogin: true,
@@ -235,9 +237,10 @@ const ENTRIES = {
     mark: { icon: "hexagonDot", color: "series-codex", tile: "bg-series-codex/15" },
     series: { match: "Codex", precedence: 0, dot: "bg-series-codex", tile: "bg-series-codex/15", ink: "series-codex", chart: "fish-1",
       tileGlyph: "hexagonDot" },
-    settings: { rank: 2 },
-    usage: { title: "Codex 额度", series: true, liveQuota: true },
+    settings: { rank: 1 },
+    usage: { title: "Codex", series: true, liveQuota: true },
     subtaskTarget: true,
+    midTurnModeSwitch: true,
     secretLogin: true,
     signIn: [
       // `codex login --help`: "Manage login" (codex-cli 0.174.0).
@@ -269,6 +272,7 @@ const ENTRIES = {
     label: "DSH",
     statusLogo: "deepSeekLogo",
     shortLabel: "DSH",
+    hidden: true,
     mark: { icon: "diff", color: "series-dsh", tile: "bg-series-dsh/15" },
     series: { match: "DSH", precedence: 2, dot: "bg-series-dsh", tile: "bg-series-dsh/15", ink: "series-dsh", chart: "fish-3" },
     settings: { rank: 1, dot: "bg-helper", privacy: true },
@@ -295,13 +299,11 @@ const ENTRIES = {
     label: "Antigravity",
     statusLogo: "antigravityLogo",
     shortLabel: "Antigravity",
-    experimental: true,
     mark: { icon: "arrowUp", color: "fish-1", tile: "bg-fish-1/15" },
-    // An experimental runtime is not shown as missing everywhere.
-    settings: { rank: 3, onlyWhenReported: true },
-    usage: { title: "Antigravity 用量", series: true },
+    settings: { rank: 2 },
+    usage: { title: "Antigravity", series: true, liveQuota: true },
     series: { match: "Antigravity", precedence: 3, dot: "bg-fish-2", tile: "bg-fish-2/15", ink: "fish-2", chart: "fish-2", tileGlyph: "arrowUp" },
-    subtaskTarget: false,
+    subtaskTarget: true,
     // Gated and unpinnable: no command is ever shown for it.
     updates: { docs: "https://antigravity.google/docs/cli/install" },
     approvals: {
@@ -341,6 +343,7 @@ const ENTRIES = {
     profile: {
       id: "agy_native_default",
       name: "Antigravity 执行配置",
+      subtasks: true,
       statement: (machine, relaysQuestions) => [
         "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
         "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
@@ -356,6 +359,7 @@ const ENTRIES = {
     label: "Cursor",
     statusLogo: "cursorLogo",
     shortLabel: "Cursor",
+    hidden: true,
     experimental: true,
     mark: { icon: "play", color: "fish-2", tile: "bg-fish-2/15" },
     settings: { rank: 4, onlyWhenReported: true },
@@ -375,6 +379,7 @@ const ENTRIES = {
     label: "OpenCode",
     statusLogo: "openCodeLogo",
     shortLabel: "OpenCode",
+    hidden: true,
     experimental: true,
     mark: { icon: "terminal", color: "fish-3", tile: "bg-fish-3/15" },
     settings: { rank: 5, onlyWhenReported: true },
@@ -403,6 +408,7 @@ const ENTRIES = {
     label: "Grok",
     statusLogo: "grokLogo",
     shortLabel: "Grok",
+    hidden: true,
     experimental: true,
     mark: { icon: "x", color: "fish-4", tile: "bg-fish-4/15" },
     settings: { rank: 6, onlyWhenReported: true },
@@ -430,6 +436,7 @@ const ENTRIES = {
     label: "Kiro",
     statusLogo: "kiroLogo",
     shortLabel: "Kiro",
+    hidden: true,
     experimental: true,
     mark: { icon: "branch", color: "fish-5", tile: "bg-fish-5/15" },
     settings: { rank: 7, onlyWhenReported: true },
@@ -453,6 +460,7 @@ const ENTRIES = {
     label: "Pi",
     statusLogo: "piLogo",
     shortLabel: "Pi",
+    hidden: true,
     experimental: true,
     mark: { icon: "cpu", color: "fish-6", tile: "bg-fish-6/15" },
     settings: { rank: 8, onlyWhenReported: true },
@@ -487,6 +495,7 @@ const ENTRIES = {
     label: "Muse Code",
     statusLogo: "museLogo",
     shortLabel: "Muse",
+    hidden: true,
     experimental: true,
     mark: { icon: "bulb", color: "fish-7", tile: "bg-fish-7/15" },
     settings: { rank: 9, onlyWhenReported: true },
@@ -505,6 +514,7 @@ const ENTRIES = {
   fx: {
     label: "fx",
     shortLabel: "fx",
+    hidden: true,
     experimental: true,
     mark: { icon: "sliders", color: "fish-8", tile: "bg-fish-8/15" },
     settings: { rank: 10, onlyWhenReported: true },
@@ -536,6 +546,8 @@ export type ClientRuntime = Readonly<RuntimeSpec> & { readonly id: RuntimeId; re
 
 /** Every runtime, in the order lists name them where no other order is said. */
 export const RUNTIMES: readonly ClientRuntime[] = (Object.keys(ENTRIES) as RuntimeId[]).map(id => ({ id, ...ENTRIES[id] }));
+/** V1 active runtimes exposed in UI (Claude Code, Codex, Antigravity). Other runtimes remain decoded for legacy threads only. */
+export const VISIBLE_RUNTIMES: readonly ClientRuntime[] = RUNTIMES.filter(runtime => !runtime.hidden);
 
 const byId: ReadonlyMap<unknown, ClientRuntime> = new Map(RUNTIMES.map(runtime => [runtime.id, runtime]));
 const byLabel: ReadonlyMap<unknown, ClientRuntime> = new Map(RUNTIMES.map(runtime => [runtime.label, runtime]));
@@ -544,6 +556,16 @@ const byLabel: ReadonlyMap<unknown, ClientRuntime> = new Map(RUNTIMES.map(runtim
 export const runtimeById = (id: unknown): ClientRuntime | undefined => byId.get(id);
 /** The runtime of a label; undefined for anything else. */
 export const runtimeByLabel = (label: unknown): ClientRuntime | undefined => byLabel.get(label);
+/** Whether a wire runtime id is active in V1 UI. */
+export const isVisibleRuntime = (id: unknown): boolean => {
+  const runtime = byId.get(id);
+  return !!runtime && !runtime.hidden;
+};
+/** Whether a display runtime label is active in V1 UI. */
+export const isVisibleRuntimeLabel = (label: unknown): boolean => {
+  const runtime = byLabel.get(label);
+  return !!runtime && !runtime.hidden;
+};
 
 export const runtimeNames = Object.fromEntries(RUNTIMES.map(runtime => [runtime.id, runtime.label])) as Record<RuntimeId, Runtime>;
 
@@ -599,7 +621,7 @@ export const colouredMark = (label: string): ClientRuntime["mark"] => plainMark(
 
 // ---- lists -----------------------------------------------------------------------------------------------------------
 
-const settingsOrder = [...RUNTIMES].sort((a, b) => a.settings.rank - b.settings.rank);
+const settingsOrder = [...VISIBLE_RUNTIMES].sort((a, b) => a.settings.rank - b.settings.rank);
 
 /** The runtimes of a settings list for a machine that reports `reported`: every one, except those only listed where reported. */
 export const settingsRuntimes = (reported: readonly { id: string }[]): ClientRuntime[] =>
@@ -608,10 +630,10 @@ export const settingsRuntimes = (reported: readonly { id: string }[]): ClientRun
 export const reportedRuntimes = (reported: readonly { id: string }[]): ClientRuntime[] =>
   settingsOrder.filter(runtime => reported.some(row => row.id === runtime.id));
 
-export const PRIVACY_RUNTIMES: readonly ClientRuntime[] = RUNTIMES.filter(runtime => runtime.settings.privacy);
+export const PRIVACY_RUNTIMES: readonly ClientRuntime[] = VISIBLE_RUNTIMES.filter(runtime => runtime.settings.privacy);
 /** The labels with a place in the usage charts, in stack order. */
-export const USAGE_RUNTIMES: readonly Runtime[] = RUNTIMES.filter(runtime => runtime.usage.series).map(runtime => runtime.label);
-export const SUBTASK_RUNTIMES: readonly ClientRuntime[] = RUNTIMES.filter(runtime => runtime.subtaskTarget);
+export const USAGE_RUNTIMES: readonly Runtime[] = VISIBLE_RUNTIMES.filter(runtime => runtime.usage.series).map(runtime => runtime.label);
+export const SUBTASK_RUNTIMES: readonly ClientRuntime[] = VISIBLE_RUNTIMES.filter(runtime => runtime.subtaskTarget);
 export const isSubtaskRuntime = (id: unknown): id is SubtaskRuntimeId => runtimeById(id)?.subtaskTarget === true;
 
 // ---- records ---------------------------------------------------------------------------------------------------------
@@ -636,9 +658,8 @@ export const profiledLabel = (wire: string): string => profiledLabels.get(wire) 
 export const runtimeOfProfile = (profile: ProfileId): ProfileRuntime | undefined => profiled.find(runtime => runtime.profile.id === profile);
 
 /**
- * The runtime whose profile also covers subtasks. The sentences about profile subtasks (the spawn and incoming cards, the
- * policy switch, the retry confirmation) are about it, and it is what a profile line falls back to when nothing names one.
- * A second runtime with `subtasks` would need those sentences to take the profile's own runtime.
+ * The default runtime whose profile covers subtasks, kept as the fallback for legacy profile-subtask copy in
+ * `native-profiles.ts` when nothing names a specific runtime.
  */
 export const SUBTASK_PROFILE_RUNTIME: ProfileRuntime = profiled.find(runtime => runtime.profile.subtasks)!;
 

@@ -77,20 +77,23 @@ test("the sent message shows at once as pending with the working row and stop; i
     const { store, source, emit } = f;
     expect(store.working()).toBe(false);
     void store.submit("你好，介绍一下仓库").catch(() => {});
-    // The same instant: the echo, the working row after it, the stop button's state.
+    // The same instant: quiet optimistic echo (no nag text), the working row after it, the stop button's state.
     const [echo] = f.mentions("你好，介绍一下仓库");
-    expect(echo).toMatchObject({ kind: "user", meta: "正在发送…" });
+    expect(echo).toMatchObject({ kind: "user", deliveryStatus: "sending" });
+    expect(echo!.kind === "user" ? echo!.meta : undefined).toBeUndefined();
     expect(f.rows().at(-1)).toEqual({ kind: "working", id: "working" });
     expect(f.rows().at(-2)).toBe(f.rows().find((item) => item.id === echo!.id));
     expect(store.working()).toBe(true);
     expect(store.generating()).toBe(false);
     // The source names the record's id before sending: the echo carries it.
     expect(echo!.id).toBe("msg_1");
-    // The machine accepts: the row says it was sent, still no second row.
+    // The machine accepts: the echo stays quiet (no sync nag text), still no second row, working row stays steady.
     source.sends[0]!.resolve();
     await tick();
     expect(f.mentions("你好，介绍一下仓库")).toHaveLength(1);
-    expect(f.mentions("你好，介绍一下仓库")[0]).toMatchObject({ meta: "已发送 · 正在同步…" });
+    const [acceptedEcho] = f.mentions("你好，介绍一下仓库");
+    expect(acceptedEcho).toMatchObject({ deliveryStatus: "accepted" });
+    expect(acceptedEcho!.kind === "user" ? acceptedEcho!.meta : undefined).toBeUndefined();
     expect(f.rows().at(-1)?.kind).toBe("working");
     // The signed record arrives: the row is replaced in place, never shown twice.
     emit.item({ kind: "user", id: "msg_1", md: "你好，介绍一下仓库", meta: "来自这台 Mac · 10:02" });
@@ -184,10 +187,12 @@ test("a failed send keeps the row, marks it failed, ends the indicator and gives
     expect(store.draft()).toBe("这条会失败");
     expect(store.working()).toBe(false);
     expect(f.rows().some((item) => item.kind === "working")).toBe(false);
-    // Sending the restored text again replaces the failed row instead of stacking another.
+    // Sending the restored text again replaces the failed row cleanly with a quiet optimistic echo.
     void store.submit(store.draft()).catch(() => {});
     expect(f.mentions("这条会失败")).toHaveLength(1);
-    expect(f.mentions("这条会失败")[0]).toMatchObject({ meta: "正在发送…" });
+    const [retried] = f.mentions("这条会失败");
+    expect(retried).toMatchObject({ deliveryStatus: "sending" });
+    expect(retried!.kind === "user" ? retried!.meta : undefined).toBeUndefined();
     expect(store.working()).toBe(true);
   } finally { f.restore(); }
 });
@@ -201,7 +206,9 @@ test("a steer shows at once as an 插话 row and its record replaces it by id", 
     expect(store.generating()).toBe(true);
     void store.submit("顺便看下签名").catch(() => {});
     expect(source.steers).toHaveLength(1);
-    expect(f.mentions("顺便看下签名")[0]).toMatchObject({ id: "msg_steer_1", steer: true, meta: "正在发送…" });
+    const [steerEcho] = f.mentions("顺便看下签名");
+    expect(steerEcho).toMatchObject({ id: "msg_steer_1", steer: true, deliveryStatus: "sending" });
+    expect(steerEcho!.kind === "user" ? steerEcho!.meta : undefined).toBeUndefined();
     emit.item({ kind: "user", id: "msg_steer_1", md: "顺便看下签名", steer: true, meta: "插话 · 已送达当前回合 · 10:05" });
     expect(f.mentions("顺便看下签名")).toHaveLength(1);
     expect(f.mentions("顺便看下签名")[0]).toMatchObject({ meta: "插话 · 已送达当前回合 · 10:05" });
@@ -241,7 +248,7 @@ test("stop pressed before the run is known goes out when the run starts", async 
   } finally { f.restore(); }
 });
 
-test("the working row also shows between tool calls, and not while the run waits on the person", async () => {
+test("the working row stays quiet while a tool runs, returns once settled, and hides while waiting on the person", async () => {
   const f = await fixture();
   try {
     const { store, emit } = f;
@@ -251,10 +258,10 @@ test("the working row also shows between tool calls, and not while the run waits
     emit.turn("run_2");
     // A run, the last row is complete and nothing new has arrived.
     expect(f.rows().at(-1)?.kind).toBe("working");
-    // A call that is still running shows its own progress.
+    // A running tool call renders its own live indicator; never stack a duplicate bottom "• 思考中".
     emit.item({ kind: "tools", id: "tools-1", calls: [{ id: "c1", status: "running", summary: "运行 pytest", duration: "" }] });
     expect(f.rows().some((item) => item.kind === "working")).toBe(false);
-    // The call finished: the agent is thinking again, below the last row.
+    // The call finished: now the working indicator appears cleanly below the settled row while the agent thinks next.
     emit.item({ kind: "tools", id: "tools-1", calls: [{ id: "c1", status: "ok", summary: "运行 pytest", duration: "12s" }] });
     expect(f.rows().at(-1)).toEqual({ kind: "working", id: "working" });
     // An approval waiting on the person is not working.
@@ -312,5 +319,33 @@ test("text and reasoning frames render as they arrive, merged once per frame", a
     emit.delta("live", "四");
     f.frame();
     expect(store.liveFor("live")?.md).toBe("一二三四");
+  } finally { f.restore(); }
+});
+
+test("5 consecutive Enter sends during cold-start clear the draft immediately and enqueue messages 2-5 with zero wait", async () => {
+  const f = await fixture();
+  try {
+    const { store, source } = f;
+    expect(store.working()).toBe(false);
+    expect(store.generating()).toBe(false);
+
+    // Fire 5 messages back-to-back via submit() while Message 1's cold-start send is still awaiting daemon ACK.
+    for (let i = 1; i <= 5; i++) {
+      const text = `连续消息 ${i}`;
+      store.draft.set(text);
+      void store.submit(text).catch(() => {});
+      // Draft clears synchronously on every single press.
+      expect(store.draft()).toBe("");
+      expect(store.heldNotice()).toBeNull();
+    }
+
+    // Message 1 went via sendMessage; Messages 2..5 went immediately via queue (no StaleRunError, no wait).
+    expect(source.sends.map((s) => s.text)).toEqual(["连续消息 1"]);
+    expect(source.steers).toEqual([]);
+    expect(source.queues.map((q) => q.text)).toEqual(["连续消息 2", "连续消息 3", "连续消息 4", "连续消息 5"]);
+    expect(store.working()).toBe(true);
+    expect(store.generating()).toBe(false);
+    expect(f.mentions("连续消息 1")).toHaveLength(1);
+    expect(store.queuedEchoes().map((q) => q.md)).toEqual(["连续消息 2", "连续消息 3", "连续消息 4", "连续消息 5"]);
   } finally { f.restore(); }
 });

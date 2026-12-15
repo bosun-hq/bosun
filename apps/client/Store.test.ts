@@ -4,7 +4,8 @@ import { expect, test } from "nsh/test";
 import { resultCommandId, userMessageItemId, type CommandEnvelope, type MetaDraft, type PortBody } from "@bosun/protocol";
 import { buildCommand, DeviceList, deviceSigner, openCommand, revokeEntry } from "@bosun/identity";
 import { account, ACTIVE, fixtureEntries, mini, phone } from "../../packages/identity/src/fixture";
-import { CommandClient, CommandNotSubmittedError } from "./src/commands/client";
+import { CommandClient, CommandNotSubmittedError, CommandOutcomeError } from "./src/commands/client";
+import { StaleRunError } from "./src/data/source";
 import { SignedCommandDataSource } from "./src/commands/data-source";
 import { FakeDataSource } from "./testing/fixtures/fake";
 import { memoryChatSettings } from "./src/data/chatSettings";
@@ -18,6 +19,7 @@ import { defaultDelivery, offeredDeliveries } from "./src/data/secrets";
 import { Ledger } from "./src/data/ledger";
 import { childrenOf } from "./src/data/children";
 import { createStore, projectGroups, regresses, UnconfirmedComposerSend, withRegisteredProjects, type Store } from "./src/store";
+import { createIsolatedLocalModeStore } from "./src/enrollment/local-session";
 import { summarize } from "./src/data/record-view";
 
 const until = async (cond: () => boolean, ms = 5_000) => {
@@ -1955,7 +1957,7 @@ test("C4: retryFailedMessage succeeds via detached recovery staging after user r
     const firstCmd = f.submitted[0]!;
     const failedItemId = userMessageItemId(firstCmd);
     // Server definitively rejects the first attempt -> failed echo row appears in timeline.
-    expect(await f.reject(firstCmd, thread, "busy")).toBe("handled");
+    expect(await f.reject(firstCmd, thread, "unavailable")).toBe("handled");
     expect((await firstSend) instanceof Error).toBe(true);
     await until(() => store.canRetryMessage(failedItemId));
     expect(store.draft()).toBe(original);
@@ -2000,7 +2002,7 @@ test("C4: detached retry keeps recovery copy on unconfirmed timeout without muta
     await until(() => f.submitted.length === 1);
     const firstCmd = f.submitted[0]!;
     const failedItemId = userMessageItemId(firstCmd);
-    expect(await f.reject(firstCmd, thread, "busy")).toBe("handled");
+    expect(await f.reject(firstCmd, thread, "unavailable")).toBe("handled");
     await firstSend;
     await until(() => store.canRetryMessage(failedItemId));
 
@@ -2038,4 +2040,122 @@ test("pull and image-quote controls follow what the source can do", async () => 
   expect(live.canCreateImageReference).toBe(false);
   await live.select("t-media");
   await live.fetchFile("media-a1", "f-bin");
+});
+
+test("busy refusal on sendMessage automatically retries once via queue without bouncing the draft", async () => {
+  const calls: string[] = [];
+  const source = new FakeDataSource({ connectDelayMs: 0, tokensPerSecond: 400 });
+  Object.assign(source, {
+    sendMessage: async (_threadId: string, text: string) => {
+      calls.push(`send:${text}`);
+      throw new CommandOutcomeError({ replyTo: "cmd_busy", at: 1, outcome: "rejected", reason: "busy" });
+    },
+    queue: async (_threadId: string, text: string) => {
+      calls.push(`queue:${text}`);
+    },
+  });
+  const s = createStore(source);
+  try {
+    await s.load();
+    await s.select("t-sync");
+    s.draft.set("并发发送");
+    await s.submit("并发发送");
+    expect(calls).toEqual(["send:并发发送", "queue:并发发送"]);
+    expect(s.draft()).toBe("");
+    expect(s.heldNotice()).toBeNull();
+    expect(s.queuedEchoes().map((q) => q.md)).toEqual(["并发发送"]);
+  } finally {
+    s.dispose();
+  }
+});
+
+test("steer auto-recovers smoothly when the target run ends or is unmapped instead of bouncing the draft", async () => {
+  // Case 1: target run ends milliseconds before steer reaches the source -> falls back to sendMessage.
+  {
+    const calls: string[] = [];
+    const source = new FakeDataSource({ connectDelayMs: 0, tokensPerSecond: 400 });
+    const realSend = source.sendMessage.bind(source);
+    Object.assign(source, {
+      steer: async (threadId: string, text: string) => {
+        calls.push(`steer:${text}`);
+        await source.interrupt(threadId);
+        throw new StaleRunError();
+      },
+      sendMessage: async (threadId: string, text: string) => {
+        calls.push(`send:${text}`);
+        return realSend(threadId, text);
+      },
+    });
+    const s = createStore(source);
+    try {
+      await s.load();
+      await s.select("t-sync");
+      await s.submit("第一轮");
+      await until(() => s.generating());
+      calls.length = 0;
+
+      s.draft.set("紧接着发");
+      await s.submit("紧接着发");
+      expect(calls).toEqual(["steer:紧接着发", "send:紧接着发"]);
+      expect(s.draft()).toBe("");
+      expect(s.heldNotice()).toBeNull();
+    } finally {
+      s.dispose();
+    }
+  }
+
+  // Case 2: active run is still present but unmapped (throws StaleRunError while generating) -> falls back to queue.
+  {
+    const calls: string[] = [];
+    const source = new FakeDataSource({ connectDelayMs: 0, tokensPerSecond: 400 });
+    Object.assign(source, {
+      steer: async (_threadId: string, text: string) => {
+        calls.push(`steer:${text}`);
+        throw new StaleRunError();
+      },
+      queue: async (_threadId: string, text: string) => {
+        calls.push(`queue:${text}`);
+      },
+    });
+    const s = createStore(source);
+    try {
+      await s.load();
+      await s.select("t-sync");
+      await s.submit("仍在运行");
+      await until(() => s.generating());
+      calls.length = 0;
+
+      s.draft.set("未拿到runId时插话");
+      await s.submit("未拿到runId时插话");
+      expect(calls).toEqual(["steer:未拿到runId时插话", "queue:未拿到runId时插话"]);
+      expect(s.draft()).toBe("");
+      expect(s.heldNotice()).toBeNull();
+      expect(s.queuedEchoes().map((q) => q.md)).toEqual(["未拿到runId时插话"]);
+    } finally {
+      s.dispose();
+    }
+  }
+});
+
+test("createIsolatedLocalModeStore metaSync works in QuickJS without structuredClone", async () => {
+  const settings = new Map<string, unknown>();
+  const base = {
+    getSetting: async (_acc: string | null, key: string) => settings.get(key) ?? null,
+    setSetting: async (_acc: string | null, key: string, value: unknown) => {
+      if (value === null) settings.delete(key);
+      else settings.set(key, value);
+    },
+  };
+  const store = createIsolatedLocalModeStore(base, "qjs-meta:");
+  const acc = "acc_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const tid = "thr_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const key = `meta.resume.v0:${tid}`;
+  expect(await store.getSetting(acc, key)).toBeNull();
+  const s1 = { revision: 1, cursor: { seq: 0, hash: "" }, pending: [{ digest: "d1", text: "{}" }], receipts: [] };
+  await store.applyProjection({ metaSync: [{ account: acc, thread: tid, revision: 0, value: s1 as never }] });
+  const got = await store.getSetting(acc, key) as typeof s1;
+  expect(got).toEqual(s1);
+  // Returned copy is isolated from stored state
+  got.pending.push({ digest: "d2", text: "{}" });
+  expect((await store.getSetting(acc, key) as typeof s1).pending).toHaveLength(1);
 });

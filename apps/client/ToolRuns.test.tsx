@@ -191,7 +191,7 @@ test("one call is its own row, with the full path for assistive technology, not 
 test("long output shows its head, 显示全部输出 is offered because the whole text is here, and a cut record says so", async () => {
   const app = await start("output", "id:worklog:c1");
   await app.waitFor("id:call-output:c1:c1");
-  // Failed output opens by itself in a box that scrolls and takes the keyboard's focus.
+  // Failed output opens by itself with a bounded preview in the timeline.
   expect(app.shows("id:call-output-box:c1:c1")).toBe(true);
   expect(text(app)).toContain("line 001");
   expect(text(app)).not.toContain("line 400");
@@ -205,6 +205,60 @@ test("long output shows its head, 显示全部输出 is offered because the whol
   expect(app.shows("id:output-cut:c1:c2")).toBe(false);
   await app.press("id:output-all:c1:c2");
   expect(app.shows("id:output-cut:c1:c2")).toBe(true);
+});
+
+test("completed tool output remains available through repeated call and run disclosure", async () => {
+  const app = await start("failed", "id:call-output:c1:c2");
+  const row = "id:call:c1:c2";
+  const output = "id:call-output:c1:c2";
+  const result = `${output} >> text:/curl: \\(7\\)/`;
+  for (let reopen = 0; reopen < 2; reopen++) {
+    await app.press(row);
+    await app.waitFor(output, { state: "gone" });
+    await app.press(row);
+    await app.waitFor(result, { timeout: 1500 });
+    await app.press("id:worklog:c1");
+    await app.waitFor(output, { state: "gone" });
+    await app.press("id:worklog:c1");
+    await app.waitFor(result, { timeout: 1500 });
+  }
+});
+
+test("a successful long command paints a bounded preview on reopen and scrolls in the conversation", async () => {
+  const app = await start("output-reopen", "id:worklog:skill");
+  const run = "id:worklog:skill";
+  const row = "id:call:skill:skill";
+  const preview = "id:call-output-box:skill:skill";
+  const showAll = "id:output-all:skill:skill";
+  const scrollState = () => (app.texts().find(value => value.startsWith("Output scroll: ")) ?? "")
+    .slice("Output scroll: ".length).split("/").map(Number);
+  await app.press(run);
+  await app.press(row);
+  for (let reopen = 0; reopen < 2; reopen++) {
+    await app.waitFor(`${preview} >> text:/line 001/`);
+    expect(text(app)).not.toContain("line 011");
+    await app.press(run);
+    await app.waitFor(preview, { state: "gone" });
+    await app.press(run);
+  }
+  await app.waitFor(`${preview} >> text:/line 001/`);
+  await app.press("id:copy-output:skill:skill");
+  expect(app.clipboard()).toContain("line 400");
+
+  // Scrolling from the output moves the conversation, so rows after the preview remain reachable.
+  const before = scrollState()[0] ?? 0;
+  await app.scroll(preview, 240);
+  await app.waitUntil(() => (scrollState()[0] ?? 0) > before);
+  const previewHeight = scrollState()[1] ?? 0;
+  await app.scroll("id:tool-cards", -800);
+  await app.press(showAll);
+  await app.waitFor(`${preview} >> text:/line 400/`);
+  await app.scroll("id:tool-cards", 1_000);
+  await app.waitUntil(() => (scrollState()[1] ?? 0) > previewHeight + 4_000);
+  await app.scroll("id:tool-cards", -10_000);
+  await app.press("id:output-less:skill:skill");
+  expect(text(app)).not.toContain("line 400");
+  await app.waitFor(showAll);
 });
 
 test("a rename, a deletion and a cut-off diff are named; the turn's rollup totals them", async () => {

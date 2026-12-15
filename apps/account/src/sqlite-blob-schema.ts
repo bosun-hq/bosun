@@ -43,4 +43,7 @@ export function migrateBlobStorage(db: Database) {
   db.run("CREATE INDEX IF NOT EXISTS relay_blobs_expires ON relay_blobs (expires)");
   db.run("CREATE INDEX IF NOT EXISTS relay_blobs_thread ON relay_blobs (account, thread) WHERE thread IS NOT NULL");
   db.run("CREATE INDEX IF NOT EXISTS relay_blobs_purge ON relay_blobs (account, purge_thread) WHERE purge_thread IS NOT NULL");
+  db.run("CREATE INDEX IF NOT EXISTS thread_purge_objects_blob ON thread_purge_objects (account, blob)");
+  db.run("CREATE INDEX IF NOT EXISTS thread_purge_objects_retry ON thread_purge_objects (retry_at)");
+  db.run("CREATE INDEX IF NOT EXISTS meta_checkpoint_pins_thread ON meta_checkpoint_pins (account, thread)");
 }

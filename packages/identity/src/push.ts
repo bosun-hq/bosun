@@ -56,17 +56,43 @@ export function signActivityKey(account: string, device: DeviceIdentity, key: st
   return { ...proof, sig: b64u(ed25519Sign(device.sign.seed, keyContext(account, device.device, proof))) };
 }
 
+const ACTIVITY_KEY_CACHE_MAX = 512;
+const verifiedActivityKeys = new Map<string, Uint8Array>();
+
+export function clearActivityKeyCache(): void {
+  verifiedActivityKeys.clear();
+}
+
 export function verifyActivityKey(list: DeviceList, device: string, proof: ActivityKey, now: number): boolean {
-  const key = pushBytes(proof.key, 32);
-  const sig = pushBytes(proof.sig, 64);
-  if (!key || !sig || !isPushTime(proof.issued) || !isPushTime(proof.expires) ||
+  if (!isPushTime(proof.issued) || !isPushTime(proof.expires) ||
       proof.issued > now + PUSH_CLOCK_SKEW_MS || proof.expires <= now ||
       proof.expires <= proof.issued || proof.expires - proof.issued > PUSH_KEY_LEASE_MS || list.frozen) return false;
+  if (typeof proof.key !== "string" || typeof proof.sig !== "string") return false;
   try {
     const member = list.requireActive(device, "client");
+    const cacheKey = `${list.account}\0${device}\0${proof.key}\0${proof.issued}\0${proof.expires}\0${proof.sig}`;
+    const cachedSign = verifiedActivityKeys.get(cacheKey);
+    if (cachedSign && cachedSign.length === member.sign.length) {
+      let match = true;
+      for (let i = 0; i < cachedSign.length; i++) {
+        if (cachedSign[i] !== member.sign[i]) { match = false; break; }
+      }
+      if (match) return true;
+    }
+    const key = pushBytes(proof.key, 32);
+    const sig = pushBytes(proof.sig, 64);
+    if (!key || !sig) return false;
     // Reject low-order public keys, including all zero, before treating this as a delivery target.
     x25519SharedSecret(new Uint8Array(32), key).fill(0);
-    return ed25519Verify(member.sign, keyContext(list.account, device, proof), sig);
+    const ok = ed25519Verify(member.sign, keyContext(list.account, device, proof), sig);
+    if (ok) {
+      if (verifiedActivityKeys.size >= ACTIVITY_KEY_CACHE_MAX) {
+        const oldest = verifiedActivityKeys.keys().next().value;
+        if (oldest !== undefined) verifiedActivityKeys.delete(oldest);
+      }
+      verifiedActivityKeys.set(cacheKey, member.sign);
+    }
+    return ok;
   } catch { return false; }
 }
 

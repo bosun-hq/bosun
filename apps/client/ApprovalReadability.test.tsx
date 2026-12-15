@@ -334,3 +334,41 @@ test("fallback lines mode stays fail-closed when chunk measurement collapses aft
   await app.waitFor("id:receipt-toggle:itm_long");
   expect(approveLog(app)).toBe("itm_long:decline");
 });
+
+test("fully visible wrapped child approval unlocks only after its complete command is revealed", async () => {
+  const docked = JSON.parse(dockedChildLayout);
+  docked["t-pay"].width = 400;
+  const app = await open("./testing/ApprovalReadabilityApp.tsx", {
+    platform: "macos", width: 1440, height: 900, clock: {},
+    host: { params: { right: "child", wrappedChild: "1" } },
+    storage: { "bosun.split.layouts": JSON.stringify(docked) },
+  });
+  const card = "id:split-pane";
+  const approve = `${card} >> id:approve:itm_right_child`;
+  const command = `${card} >> id:full-command:itm_right_child`;
+  const toggle = `${card} >> id:command-toggle:itm_right_child`;
+  await app.waitFor(approve);
+  await app.wait(1400);
+  await expect(app.press(approve)).rejects.toMatchObject(locked);
+  expect(approveLog(app)).toBe("");
+  expect(app.shows(`${card} >> id:command-hidden:itm_right_child`)).toBe(true);
+
+  await app.press(toggle);
+  await app.waitFor(`${toggle} >> text:收起`);
+  await app.waitFor(`${command} >> label:/marker[.]txt'/`);
+  await app.waitFor(`${command} >> label:/fixture-tail/`);
+  await app.wait(2000);
+  expect(app.shows(`${command}:unverified`)).toBe(false);
+  expect(app.enabled(approve)).toBe(true);
+  await app.press(toggle);
+  await app.wait(1000);
+  await expect(app.press(approve)).rejects.toMatchObject(locked);
+  expect(approveLog(app)).toBe("");
+
+  await app.press(toggle);
+  await app.waitFor(command);
+  await app.wait(1000);
+  await app.press(approve);
+  await app.waitFor(`${card} >> id:approval:itm_right_child >> text:你批准了`);
+  expect(approveLog(app)).toBe("itm_right_child:approve_once");
+});

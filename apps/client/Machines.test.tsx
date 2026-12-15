@@ -129,11 +129,11 @@ test("runtimes page has a selector for reporting machines, and owns runtime deta
   expect(texts).toContain("2.1.323");
   expect(texts.join(" ")).toContain("剩余 96%");
   expect(app.shows("id:settings-runtime:mac-mini:codex")).toBe(false);
-  await app.press("id:settings-runtime:mac-mini:dsh");
-  await app.waitFor("id:runtime-detail:dsh");
-  expect(app.texts()).toContain("会话日志上传已关闭，遥测已关闭");
-  await app.press("id:settings-runtime:mac-mini:dsh");
-  expect(app.shows("id:runtime-detail:dsh")).toBe(false);
+  expect(app.shows("id:settings-runtime:mac-mini:dsh")).toBe(false);
+  await app.press("id:settings-runtime:mac-mini:claude");
+  await app.waitFor("id:runtime-detail:claude");
+  await app.press("id:settings-runtime:mac-mini:claude");
+  expect(app.shows("id:runtime-detail:claude")).toBe(false);
   await app.press("id:runtime-machine:macbook");
   await app.press("id:settings-runtime:macbook:codex");
   await app.waitFor("id:runtime-detail:codex");

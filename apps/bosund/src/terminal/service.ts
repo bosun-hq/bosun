@@ -17,6 +17,7 @@ const LIFETIME_MS = 8 * 60 * 60_000;
 const RETAIN_MS = 60_000;
 const CLOSE_RETAIN_MS = 2_000;
 const CLOSE_REOPEN_WAIT_MS = 1_500;
+export const TERMINAL_SUPERVISOR_IDLE_MS = 5 * 60_000;
 const MAX_ENTRIES = 8;
 const MAX_CLIENT_ENTRIES = 2;
 const MAX_RECENT_OPENS = 8192;
@@ -94,6 +95,14 @@ export class ThreadTerminals {
   private readonly slotWaiters = new Set<() => void>();
   private supervisor: TerminalSupervisor | undefined;
   private supervisorReady = false;
+  private supervisorStarting: Promise<boolean> | undefined;
+  private supervisorStopping: Promise<void> | undefined;
+  private supervisorDrainingCrash = false;
+  private idleStopping = false;
+  private pendingSupervisorOpens = 0;
+  private supervisorIdleSince: number | undefined;
+  private idleShutdownTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly idleShutdownMs: number;
   private stopping = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private policyTimer?: ReturnType<typeof setInterval>;
@@ -116,9 +125,14 @@ export class ThreadTerminals {
     inventoryChanged: () => void;
     audit: (at: number, device: string, project: string | undefined, outcome: TerminalError | "created" | "attached",
       open?: { kind: "create" | "attach"; request: string }) => void;
-  }) {}
+    /** Shut down the lazily-started supervisor subprocess after this long with zero active terminals. Default 5 min. */
+    idleShutdownMs?: number;
+  }) {
+    this.idleShutdownMs = opts.idleShutdownMs ?? TERMINAL_SUPERVISOR_IDLE_MS;
+  }
 
   get terminalInstance(): string | undefined { return this.advertised; }
+  get supervisorRunning(): boolean { return this.supervisor !== undefined; }
 
   hasThread(thread: string): boolean {
     return [...this.entries.values(), ...this.reaping.values()].some(session => session.binding.thread === thread);
@@ -134,6 +148,7 @@ export class ThreadTerminals {
     this.stopping = true;
     clearInterval(this.policyTimer);
     clearInterval(this.timer);
+    this.clearIdleShutdown();
     this.advertised = undefined;
     this.recheckSessions(undefined);
     this.reaping.clear();
@@ -142,6 +157,7 @@ export class ThreadTerminals {
     this.ingress.clear();
     this.notifySlotChange();
     await this.supervisor?.stop();
+    await this.supervisorStopping;
   }
 
   private notifySlotChange(): void {
@@ -277,12 +293,93 @@ export class ThreadTerminals {
     const { list } = this.opts.identity;
     const enabled = policy?.effective === "account" && this.opts.hasRegisteredProjects() &&
       list.active("client").some(client => this.activeClient(client.device));
-    if (enabled && !this.supervisor) {
+    // Supervisor starts lazily on first authorized terminal open/attach and shuts down when idle.
+    this.maybeShutdownIdleSupervisor(!enabled);
+    this.advertise(enabled && !this.supervisorDrainingCrash, policy?.localOverride);
+  }
+
+  private isSupervisorIdle(): boolean {
+    return !!this.supervisor && !this.supervisorStarting && !this.supervisorStopping && !this.stopping &&
+      this.entries.size === 0 && this.reaping.size === 0 && this.pendingSupervisorOpens === 0;
+  }
+
+  private clearIdleShutdown(): void {
+    clearTimeout(this.idleShutdownTimer);
+    this.idleShutdownTimer = undefined;
+    this.supervisorIdleSince = undefined;
+  }
+
+  private scheduleIdleShutdown(): void {
+    if (!this.isSupervisorIdle()) {
+      this.clearIdleShutdown();
+      return;
+    }
+    const now = this.opts.now();
+    if (this.supervisorIdleSince === undefined) this.supervisorIdleSince = now;
+    const remaining = Math.max(0, this.idleShutdownMs - (now - this.supervisorIdleSince));
+    if (remaining === 0) {
+      void this.shutdownIdleSupervisor();
+      return;
+    }
+    if (!this.idleShutdownTimer) {
+      this.idleShutdownTimer = setTimeout(() => {
+        this.idleShutdownTimer = undefined;
+        void this.shutdownIdleSupervisor();
+      }, remaining);
+      this.idleShutdownTimer.unref?.();
+    }
+  }
+
+  private maybeShutdownIdleSupervisor(immediate: boolean): void {
+    if (!this.isSupervisorIdle()) {
+      this.clearIdleShutdown();
+      return;
+    }
+    if (immediate) {
+      void this.shutdownIdleSupervisor();
+      return;
+    }
+    if (this.supervisorIdleSince !== undefined && this.opts.now() - this.supervisorIdleSince >= this.idleShutdownMs) {
+      void this.shutdownIdleSupervisor();
+      return;
+    }
+    this.scheduleIdleShutdown();
+  }
+
+  private async shutdownIdleSupervisor(): Promise<void> {
+    if (!this.isSupervisorIdle()) return;
+    const supervisor = this.supervisor;
+    if (!supervisor) return;
+    this.clearIdleShutdown();
+    this.idleStopping = true;
+    this.supervisorReady = false;
+    const stopping = supervisor.stop().catch(() => {}).finally(() => {
+      if (this.supervisor === supervisor) this.supervisor = undefined;
+      if (this.supervisorStopping === stopping) this.supervisorStopping = undefined;
+      this.idleStopping = false;
+    });
+    this.supervisorStopping = stopping;
+    await stopping;
+  }
+
+  private ensureSupervisor(): Promise<boolean> {
+    if (this.stopping) return Promise.resolve(false);
+    if (this.supervisorReady && this.supervisor) return Promise.resolve(true);
+    if (this.supervisorStarting) return this.supervisorStarting;
+    const starting = (async () => {
+      if (this.supervisorStopping) await this.supervisorStopping.catch(() => {});
+      if (this.stopping) return false;
+      if (this.supervisorReady && this.supervisor) return true;
+      if (this.supervisor) {
+        await this.supervisor.exited.catch(() => {});
+        if (this.stopping) return false;
+      }
       try {
         const supervisor = new TerminalSupervisor(this.opts.home, event => {
           if (event.kind === "discarded") {
             this.reaping.delete(event.terminal);
             this.notifySlotChange();
+            this.scheduleIdleShutdown();
             return;
           }
           const session = this.entries.get(event.terminal);
@@ -298,6 +395,7 @@ export class ThreadTerminals {
           if (session.attachment) session.attachment.dirty = true;
         }, () => {
           this.supervisorReady = false;
+          const planned = this.idleStopping || this.stopping;
           // The disconnected supervisor owns teardown. Fence all queued sends
           // before its replacement can advertise readiness.
           const cancelled = new Map<string, Set<string>>();
@@ -307,27 +405,35 @@ export class ThreadTerminals {
           }
           this.entries.clear();
           for (const [device, ids] of cancelled) this.opts.cancel(ids, device);
-          this.advertise(false, this.policy()?.localOverride);
+          if (!planned) {
+            this.supervisorDrainingCrash = true;
+            this.advertise(false, this.policy()?.localOverride);
+          }
           this.notifySlotChange();
           void supervisor.exited.then(() => {
             if (this.supervisor === supervisor) {
               this.supervisor = undefined;
+              this.supervisorDrainingCrash = false;
               this.reaping.clear();
               this.notifySlotChange();
+              if (!this.stopping) this.refreshPolicy();
             }
           });
         });
         this.supervisor = supervisor;
-        void supervisor.ready().then(ready => {
-          if (this.stopping || this.supervisor !== supervisor) return;
-          this.supervisorReady = ready;
-          this.refreshPolicy();
-        });
+        const ready = await supervisor.ready();
+        if (this.stopping || this.supervisor !== supervisor) return false;
+        this.supervisorReady = ready;
+        return ready;
       } catch {
         // Spawn errors may include local paths. The feature remains unavailable.
+        return false;
       }
-    }
-    this.advertise(enabled && this.supervisorReady, policy?.localOverride);
+    })().finally(() => {
+      if (this.supervisorStarting === starting) this.supervisorStarting = undefined;
+    });
+    this.supervisorStarting = starting;
+    return starting;
   }
 
   private advertise(enabled: boolean, localOverride: TerminalPolicySnapshot["localOverride"] | undefined): void {
@@ -414,8 +520,6 @@ export class ThreadTerminals {
       return;
     }
     authorized = true;
-    if (!this.supervisorReady || !this.supervisor) { reject("unavailable"); return; }
-    route?.select(client);
     const binding: TerminalBinding = {
       thread: body.thread, machine: body.machine, project: body.project, epoch: body.epoch,
       terminal: body.terminal, instance: body.instance,
@@ -424,96 +528,123 @@ export class ThreadTerminals {
     let session = this.entries.get(terminal);
     if (create) {
       if (session || this.reaping.has(terminal) || this.reservations.has(terminal)) { reject("stale"); return; }
-      const freed = await this.ensureCreateCapacity(client, body, policy);
-      if (freed !== "ok") {
-        if (freed !== "drop") reject(freed);
-        return;
-      }
-      if (this.entries.has(terminal) || this.reaping.has(terminal) || this.reservations.has(terminal)) {
-        reject("stale");
-        return;
-      }
-      this.reservations.set(terminal, body.expiresAt);
-      session = { owner: client, binding, directory, created: now, lastInput: now,
-        machineFence: policy.machineFence, vetoFence: policy.vetoFences.get(body.project)?.get(client) ?? 0,
-        opening: true, closing: false, routeGeneration: 0 };
-      this.entries.set(terminal, session);
-      this.startTimer();
-      const result = await this.supervisor.request({
-        kind: "open", terminal, directory, cols: body.cols, rows: body.rows,
-        ...(this.opts.fixtureAccount && { fixtureAccount: this.opts.fixtureAccount }),
-      });
-      session.opening = false;
-      if (!this.current(session)) return;
-      if (session.routeGeneration !== 0) {
-        this.drop(session);
-        return;
-      }
-      if (!this.stillAuthorized(session)) return;
-      if (result.kind !== "ok") {
-        this.drop(session);
-        reject("unavailable");
-        return;
-      }
     } else if (!session || session.owner !== client || !sameBinding(session.binding, binding)) {
       reject("stale");
       return;
     }
-    if (!this.current(session)) return;
-    if (!create && !this.stillAuthorized(session)) { reject("stale"); return; }
-    const at = this.opts.now();
-    this.expire(session, at);
-    if (!this.current(session) || at >= body.expiresAt) {
-      if (create) this.drop(session);
-      reject("stale");
-      return;
+    this.pendingSupervisorOpens++;
+    this.clearIdleShutdown();
+    try {
+      if (!this.supervisorReady || !this.supervisor) {
+        const ready = await this.ensureSupervisor();
+        const afterStart = this.policy();
+        if (this.stopping || !this.activeClient(client) || this.opts.now() >= body.expiresAt ||
+            !afterStart || afterStart.effective === "disabled" || afterStart.vetoes.get(body.project)?.has(client) ||
+            afterStart.machineFence !== policy.machineFence ||
+            (afterStart.vetoFences.get(body.project)?.get(client) ?? 0) !== (policy.vetoFences.get(body.project)?.get(client) ?? 0)) {
+          reject("denied");
+          return;
+        }
+        if (!ready || !this.supervisorReady || !this.supervisor) { reject("unavailable"); return; }
+      }
+      route?.select(client);
+      session = this.entries.get(terminal);
+      if (create) {
+        if (session || this.reaping.has(terminal) || this.reservations.has(terminal)) { reject("stale"); return; }
+        const freed = await this.ensureCreateCapacity(client, body, policy);
+        if (freed !== "ok") {
+          if (freed !== "drop") reject(freed);
+          return;
+        }
+        if (this.entries.has(terminal) || this.reaping.has(terminal) || this.reservations.has(terminal)) {
+          reject("stale");
+          return;
+        }
+        this.reservations.set(terminal, body.expiresAt);
+        session = { owner: client, binding, directory, created: now, lastInput: now,
+          machineFence: policy.machineFence, vetoFence: policy.vetoFences.get(body.project)?.get(client) ?? 0,
+          opening: true, closing: false, routeGeneration: 0 };
+        this.entries.set(terminal, session);
+        this.startTimer();
+        const result = await this.supervisor.request({
+          kind: "open", terminal, directory, cols: body.cols, rows: body.rows,
+          ...(this.opts.fixtureAccount && { fixtureAccount: this.opts.fixtureAccount }),
+        });
+        session.opening = false;
+        if (!this.current(session)) return;
+        if (session.routeGeneration !== 0) {
+          this.drop(session);
+          return;
+        }
+        if (!this.stillAuthorized(session)) return;
+        if (result.kind !== "ok") {
+          this.drop(session);
+          reject("unavailable");
+          return;
+        }
+      } else if (!session || session.owner !== client || !sameBinding(session.binding, binding)) {
+        reject("stale");
+        return;
+      }
+      if (!this.current(session)) return;
+      if (!create && !this.stillAuthorized(session)) { reject("stale"); return; }
+      const at = this.opts.now();
+      this.expire(session, at);
+      if (!this.current(session) || at >= body.expiresAt) {
+        if (create) this.drop(session);
+        reject("stale");
+        return;
+      }
+      if (session.opening || session.attaching) { reject("busy"); return; }
+      const routeGeneration = session.routeGeneration;
+      const attachment = session.attaching = terminalHandle();
+      const after = create ? 0 : body.after;
+      const result = await this.supervisor.request({ kind: "attach", terminal, attachment, after });
+      delete session.attaching;
+      if (!this.current(session)) return;
+      if (session.routeGeneration !== routeGeneration || (route && !route.isSelected(client))) {
+        this.supervisor.send({ kind: "detach", terminal, attachment });
+        if (create) this.drop(session);
+        return;
+      }
+      if (!this.stillAuthorized(session)) return;
+      if (result.kind !== "range") {
+        if (create) this.drop(session);
+        else if (session.attachment) session.attachment.dirty = true;
+        reject(result.kind === "invalid_cursor" || result.kind === "unavailable" ? result.kind : "stale");
+        return;
+      }
+      const attachedAt = this.opts.now();
+      const next: Attachment = {
+        id: attachment, seq: 0, cursor: after, sent: new Map(),
+        frames: new Rate(64, attachedAt), bytes: new Rate(256 * 1024, attachedAt), ready: false, dirty: true, reading: false, exitSent: false,
+      };
+      this.cancelFrames(session);
+      session.attachment = next;
+      delete session.detachedAt;
+      if (attachedAt >= body.expiresAt) {
+        this.detach(session);
+        if (create) this.drop(session);
+        reject("stale");
+        return;
+      }
+      const sent = this.send(client, {
+        ...binding, op: "terminal_output", replyTo, attachment, start: result.start, end: result.end,
+        expiresAt: attachedAt + TERMINAL_FRAME_MS,
+      }, route);
+      if (!sent) {
+        this.detach(session);
+        audit("unavailable");
+        return;
+      }
+      next.sent.set(sent, attachedAt + TERMINAL_FRAME_MS);
+      next.frames.take(1, attachedAt);
+      next.ready = true;
+      audit(create ? "created" : "attached");
+    } finally {
+      this.pendingSupervisorOpens--;
+      this.scheduleIdleShutdown();
     }
-    if (session.opening || session.attaching) { reject("busy"); return; }
-    const routeGeneration = session.routeGeneration;
-    const attachment = session.attaching = terminalHandle();
-    const after = create ? 0 : body.after;
-    const result = await this.supervisor.request({ kind: "attach", terminal, attachment, after });
-    delete session.attaching;
-    if (!this.current(session)) return;
-    if (session.routeGeneration !== routeGeneration || (route && !route.isSelected(client))) {
-      this.supervisor.send({ kind: "detach", terminal, attachment });
-      if (create) this.drop(session);
-      return;
-    }
-    if (!this.stillAuthorized(session)) return;
-    if (result.kind !== "range") {
-      if (create) this.drop(session);
-      else if (session.attachment) session.attachment.dirty = true;
-      reject(result.kind === "invalid_cursor" || result.kind === "unavailable" ? result.kind : "stale");
-      return;
-    }
-    const attachedAt = this.opts.now();
-    const next: Attachment = {
-      id: attachment, seq: 0, cursor: after, sent: new Map(),
-      frames: new Rate(64, attachedAt), bytes: new Rate(256 * 1024, attachedAt), ready: false, dirty: true, reading: false, exitSent: false,
-    };
-    this.cancelFrames(session);
-    session.attachment = next;
-    delete session.detachedAt;
-    if (attachedAt >= body.expiresAt) {
-      this.detach(session);
-      if (create) this.drop(session);
-      reject("stale");
-      return;
-    }
-    const sent = this.send(client, {
-      ...binding, op: "terminal_output", replyTo, attachment, start: result.start, end: result.end,
-      expiresAt: attachedAt + TERMINAL_FRAME_MS,
-    }, route);
-    if (!sent) {
-      this.detach(session);
-      audit("unavailable");
-      return;
-    }
-    next.sent.set(sent, attachedAt + TERMINAL_FRAME_MS);
-    next.frames.take(1, attachedAt);
-    next.ready = true;
-    audit(create ? "created" : "attached");
   }
 
   private action(session: Session, body: Exclude<TerminalRequest, TerminalOpen>, data?: Uint8Array): void {
@@ -654,6 +785,7 @@ export class ThreadTerminals {
     const supervisor = this.supervisor;
     if (!supervisor) {
       this.notifySlotChange();
+      this.scheduleIdleShutdown();
       return;
     }
     this.reaping.set(terminal, session);
@@ -661,6 +793,7 @@ export class ThreadTerminals {
       if (result.kind === "stale" && this.reaping.get(terminal) === session) {
         this.reaping.delete(terminal);
         this.notifySlotChange();
+        this.scheduleIdleShutdown();
       }
     });
   }
@@ -696,6 +829,7 @@ export class ThreadTerminals {
     if (!this.entries.size) {
       clearInterval(this.timer);
       this.timer = undefined;
+      this.scheduleIdleShutdown();
       return;
     }
     const now = this.opts.now();

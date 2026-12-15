@@ -26,7 +26,7 @@ export type MobileRoute =
   | { kind: "incoming" };
 
 /** The settings pages the settings list pushes (Mobile-Settings rows). */
-export type MobileSettingsPage = "account" | "login-methods" | "alerts" | "chat" | "privacy" | "storage" | "import";
+export type MobileSettingsPage = "account" | "login-methods" | "alerts" | "chat" | "usage-consent" | "privacy" | "storage" | "import";
 
 /** A sheet over the current page. */
 export type MobileSheet =

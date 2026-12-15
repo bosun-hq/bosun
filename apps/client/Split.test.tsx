@@ -283,6 +283,12 @@ test("links route known subtask IDs only", async () => {
   await store.openSubtaskLink("bosun://thread/berth-st1/ref/ref-token_123");
   expect(store.split.activeThread()).toBe("berth-st1");
   expect(store.selectedId()).toBe("t-pay");
+  store.split.hide();
+  const opened: string[] = [];
+  await store.openSubtaskLink("bosun://thread/berth-st1/ref/ref-token_123", (child) => opened.push(child));
+  await store.openSubtaskLink("bosun://thread/not-a-thread/ref/1", (child) => opened.push(child));
+  expect(opened).toEqual(["berth-st1"]);
+  expect(store.split.layout().open).toBe(false);
 });
 
 test("a task card item resolves to its own child thread and a link uses the thread ID", async () => {

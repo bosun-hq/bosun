@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { canonicalBytes } from "@bosun/crypto";
+import { canonicalBytes, openBlob, sealBlob } from "@bosun/crypto";
 import { BlobTransfer } from "@bosun/crypto/blob-transfer";
 import { accountKey, addEntry, buildDiscovery, buildGrant, buildThreadMeta, commitThreadKey, committedAccountKey, createDevice, cutoffFor, deviceSigner, DirectQueueBudget, joinRequest, keyActiveEntry, Keyring, newKey, newThread as newThreadDescriptor, openCommand, openDiscovery, openGrant, revokeEntry, threadIdOf, type DiscoveryEnvelope, type GrantEnvelope, type Inventory } from "@bosun/identity";
 import { b64u, fromB64u, buildMeta, buildRecord, EMPTY_META_CURSOR, extendMetaCursor, META_FUTURE_MS, META_PAGE_ROWS, metaEnvelopeDigest, openMetaCheckpointPart, resultCommandId, sealMetaCheckpointPart, signMetaCheckpoint, type MetaCheckpoint, type MetaStreamCursor, type MetaUpdate } from "@bosun/protocol";
@@ -3419,8 +3419,20 @@ test("live client scopes attachments, record snapshots and pruned metadata and s
       localStore: store,
     });
     f.client.disconnect();
+    const imageBytes = fromB64u("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII");
+    const sealedImage = sealBlob(imageBytes);
+    let sameHost = true;
+    let localReads = 0;
     live = new LiveSession({
       identity, store, url: relayUrl(f.relay.port!), allowInsecureLoopback: true, blobFetch,
+      async writerLocalAttachment({ account, relay, writer, reference }) {
+        expect(account).toBe(f.account);
+        expect(relay).toBe(relayUrl(f.relay.port!));
+        expect(writer).toBe(f.machine.device);
+        expect(reference).toEqual(sealedImage.reference);
+        localReads++;
+        return sameHost ? openBlob(reference, sealedImage.ciphertext) : null;
+      },
       openSocket(url) {
         const socket = new WebSocket(url);
         const send = socket.send.bind(socket);
@@ -3480,6 +3492,25 @@ test("live client scopes attachments, record snapshots and pruned metadata and s
     expect(scopeFor("blob_get", managed.committed!.blob)).toEqual([thread, thread]);
 
     const writer = daemon.bosund["writer"](thread);
+    const imageItem = "itm_fixture_writer_local";
+    const imageAttachment = "att_fixture_writer_local";
+    writer.write({
+      item: imageItem, ts: Date.now(), kind: "tool_call", status: "completed",
+      data: { server: "codex", name: "imageGeneration", attachments: [{
+        id: imageAttachment, name: "portrait.png", mime: "image/png",
+        ...sealedImage.reference, width: 1, height: 1, writerLocal: true,
+      }] },
+    });
+    await waitFor(async () => (await source.timeline(thread, 30)).find(row => row.item.id === imageItem),
+      "signed writer-local image record");
+    expect((await source.readAttachment(thread, imageItem, imageAttachment)).bytes).toEqual(imageBytes);
+    sameHost = false;
+    await expect(source.readAttachment(thread, imageItem, imageAttachment)).rejects.toMatchObject({
+      code: "attachment_writer_local", message: "仅保存在生成它的设备上",
+    });
+    expect(localReads).toBe(2);
+    expect(scopeFor("blob_get", sealedImage.reference.blob)).toEqual([]);
+
     const snapshotTime = Date.now();
     const body = { item: "itm_snapshot_fixture", kind: "assistant_message", status: "completed", ts: snapshotTime,
       data: { text: "Scoped snapshot fixture" } };

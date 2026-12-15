@@ -49,6 +49,14 @@ export interface CodexQuotaBinding {
   key: string;
   generation: number;
 }
+export type NativeUsageResult = Map<string, NonNullable<RuntimeSummary["nativeUsage"]>> & {
+  quotaGroups?: Map<string, NonNullable<RuntimeSummary["quotaGroups"]>>;
+  refreshed?: boolean;
+  attempted?: boolean;
+  cooldown?: boolean;
+  nextRetryAt?: number | null;
+};
+
 export type DiscoveryOptions = {
   name: string;
   inventory: DiscoveryInventory;
@@ -59,7 +67,7 @@ export type DiscoveryOptions = {
   homeDirectory?: string;
   developmentPortPreviews?: true;
   permissionModeCap?(runtime: string): PermissionMode | undefined;
-  nativeUsage?(rows: RuntimeInventory[]): Promise<Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>>;
+  nativeUsage?(rows: RuntimeInventory[], options?: { manual?: boolean }): Promise<NativeUsageResult>;
   contextUsage?(): (NonNullable<RuntimeSummary["contextUsages"]>[number] & {runtime: string})[];
   turnUsage?(): (NonNullable<RuntimeSummary["turnUsage"]>[number] & { runtime: string })[];
   machineSettings?(): MachineSettings & { name?: string };
@@ -142,7 +150,7 @@ export class InventoryPublisher {
   private lastSent: { seq: number; summary: string; retired: readonly string[]; at: number } | undefined;
   private readonly pendingRetirements = new Map<number, { key: string; projects: readonly string[] }>();
   private refreshTask: Promise<void> | undefined;
-  private nativeUsageTask: Promise<void> | undefined;
+  private nativeUsageTask: Promise<NativeUsageResult | undefined> | undefined;
   private usageTask: Promise<void> | undefined;
   private history: LocalUsageHistory | undefined;
   private usageImport: "idle" | "running" | "complete" | "failed" = "idle";
@@ -198,17 +206,19 @@ export class InventoryPublisher {
     if (!this.ready && options?.manual && this.refreshTask) {
       await this.refreshTask.catch(() => {});
     }
-    if (!this.ready || !connected() || !inventory.canProbeRuntimeQuota || (!inventory.refreshRuntimeQuota && !inventory.refreshRuntimeQuotaDetailed)) {
-      return empty;
-    }
-    const cadence = this.ensureQuotaCadence(this.now());
-    if (!cadence) return empty;
+    if (!this.ready || !connected()) return empty;
+    const canProbeStructured = !!inventory.canProbeRuntimeQuota && !!(inventory.refreshRuntimeQuota || inventory.refreshRuntimeQuotaDetailed);
+    const canRefreshNative = options?.manual === true && typeof this.options.nativeUsage === "function";
+    if (!canProbeStructured && !canRefreshNative) return empty;
+    const cadence = canProbeStructured ? this.ensureQuotaCadence(this.now()) : undefined;
+    if (!cadence && !canRefreshNative) return empty;
     let refreshed = false;
     let attempted = false;
     let rateLimited = false;
     let cooldown = false;
     let inFlight: boolean = false;
-    await Promise.all(QUOTA_RUNTIMES.map(async runtime => {
+    let nativeNextRetryAt: number | null = null;
+    const structuredTask = cadence ? Promise.all(QUOTA_RUNTIMES.map(async runtime => {
       if (!inventory.canProbeRuntimeQuota?.(runtime)) return;
       const existing = this.quotaProbes.get(runtime);
       if (existing) {
@@ -253,8 +263,21 @@ export class InventoryPublisher {
       const outcome = await run;
       if (outcome.ok) refreshed = true;
       if (outcome.rateLimited) rateLimited = true;
-    }));
-    const nextRetryAt = cadence.nextDueAt(this.now());
+    })) : Promise.resolve();
+    const nativeTask = canRefreshNative ? this.refreshNativeUsage({ manual: true }).then(nativeResult => {
+      if (!nativeResult) return;
+      if (nativeResult.refreshed) refreshed = true;
+      if (nativeResult.attempted) attempted = true;
+      if (nativeResult.cooldown) cooldown = true;
+      if (nativeResult.nextRetryAt != null) nativeNextRetryAt = nativeResult.nextRetryAt;
+    }, () => {
+      attempted = true;
+    }) : Promise.resolve();
+    await Promise.all([structuredTask, nativeTask]);
+    const cadenceNext = cadence?.nextDueAt(this.now()) ?? null;
+    const nextRetryAt = cadenceNext !== null && nativeNextRetryAt !== null
+      ? Math.min(cadenceNext, nativeNextRetryAt)
+      : cadenceNext ?? nativeNextRetryAt;
     const summary: QuotaRefreshSummary = { refreshed, attempted, rateLimited, cooldown, nextRetryAt };
     if (inFlight) summary.inFlight = true;
     return summary;
@@ -345,6 +368,7 @@ export class InventoryPublisher {
     this.confirmedSettings = undefined;
     this.acknowledgedCandidates = undefined;
     this.lastSent = undefined;
+    this.lastPublishedQuotaGroups = "[]";
     for (const [device, previous] of this.presence) this.presence.set(device, { ...previous, online: false });
   }
 
@@ -357,6 +381,7 @@ export class InventoryPublisher {
       if (envelope.author !== this.identity.machine.device || envelope.seq <= sent.seq) return false;
     } catch { return false; }
     this.lastSent = undefined;
+    this.lastPublishedQuotaGroups = "[]";
     return true;
   }
 
@@ -371,7 +396,10 @@ export class InventoryPublisher {
       this.pendingSettings.delete(seq);
       this.pendingRetirements.delete(seq);
     }
-    if (this.lastSent?.seq === seq) this.lastSent = undefined;
+    if (this.lastSent?.seq === seq) {
+      this.lastSent = undefined;
+      this.lastPublishedQuotaGroups = "[]";
+    }
   }
 
   stored(seq: unknown): void {
@@ -441,14 +469,25 @@ export class InventoryPublisher {
   }
 
   private nativeUsage = new Map<string, NonNullable<RuntimeSummary["nativeUsage"]>>();
+  private quotaGroups = new Map<string, NonNullable<RuntimeSummary["quotaGroups"]>>();
+  private lastPublishedQuotaGroups = "[]";
 
   /** CLI usage commands can take seconds. They never decide whether setup has the full runtime list. */
-  refreshNativeUsage(): Promise<void> {
+  refreshNativeUsage(options?: { manual?: boolean }): Promise<NativeUsageResult | undefined> {
     const { inventory, nativeUsage } = this.options;
-    if (!this.ready || !nativeUsage) return Promise.resolve();
-    return this.nativeUsageTask ??= (async () => {
-      this.nativeUsage = await nativeUsage(inventory.inventory());
-    })().finally(() => { this.nativeUsageTask = undefined; });
+    if (!this.ready || !nativeUsage) return Promise.resolve(undefined);
+    if (this.nativeUsageTask) return this.nativeUsageTask;
+    let task!: Promise<NativeUsageResult | undefined>;
+    task = (async () => {
+      const result = await nativeUsage(inventory.inventory(), options);
+      this.nativeUsage = result;
+      if (result.quotaGroups) this.quotaGroups = result.quotaGroups;
+      return result;
+    })().finally(() => {
+      if (this.nativeUsageTask === task) this.nativeUsageTask = undefined;
+    });
+    this.nativeUsageTask = task;
+    return task;
   }
 
   private contexts: ReturnType<NonNullable<DiscoveryOptions["contextUsage"]>> = [];
@@ -638,6 +677,8 @@ export class InventoryPublisher {
       const rows = this.turnUsage.filter(row => row.runtime === rt.id).map(({runtime, ...row}) => row);
       const nativeUsage = this.nativeUsage.get(rt.id);
       if (nativeUsage?.length && rt.login === "logged_in" && rt.healthy) rt.nativeUsage = nativeUsage;
+      const quotaGroups = this.quotaGroups.get(rt.id);
+      if (quotaGroups?.length && rt.login === "logged_in" && rt.healthy) rt.quotaGroups = quotaGroups;
       const contexts = this.contexts.filter(c => c.runtime === rt.id).map(({runtime, ...context}) => context);
       if (contexts[0]) {
         rt.contextUsage = contexts[0];
@@ -838,6 +879,13 @@ export class InventoryPublisher {
     const alreadySent = (summary: string) => !force && last?.summary === summary &&
       (retired.length === 0 || (at - last.at < RETIREMENT_RETRY_MS && retired.every(id => last.retired.includes(id))));
     let summary = summarize();
+    const currentQuotaGroups = JSON.stringify(
+      (body.runtimes ?? [])
+        .filter(r => (Array.isArray(r.quotaGroups) && r.quotaGroups.length > 0) ||
+          (Array.isArray(r.nativeUsage) && r.nativeUsage.length > 0))
+        .map(r => [r.id, r.quotaGroups ?? null, r.nativeUsage ?? null]),
+    );
+    const quotaGroupsChanged = currentQuotaGroups !== this.lastPublishedQuotaGroups;
     const normal = !quotaOnly && !alreadySent(summary);
     const manualQuota = force && quotaOnly;
     const cadence = this.ready && inventory.runtimeQuota ? this.ensureQuotaCadence(at) : undefined;
@@ -858,7 +906,7 @@ export class InventoryPublisher {
       return next && (!previous || next.observedAt > previous.observedAt &&
         (normal || manualQuota || previous.observedAt + RUNTIME_QUOTA_FRESHNESS_MS <= at + QUOTA_INTERVAL_MS));
     });
-    if (!normal && !quota) return;
+    if (!normal && !quota && !(quotaOnly && quotaGroupsChanged)) return;
     seq ??= nextDiscoverySeq(this.db);
     const seal = (inventory = body) => buildDiscovery({ account, author: machine, seq, accountKey: key, inventory });
     // Quota is fitted as if there were no update hints, so that they never take its room.
@@ -883,7 +931,7 @@ export class InventoryPublisher {
       return next && (!previous || next.observedAt > previous.observedAt);
     }) : [];
     const refreshed = refreshedRuntimes.length > 0;
-    if (!normal && !refreshed) return;
+    if (!normal && !refreshed && !(quotaOnly && quotaGroupsChanged)) return;
     let envelope = fitting || hinted ? seal() : base;
     for (const drop of [dropRuntimeUpdates, dropRuntimeUpdateChecks]) {
       if (envelopeBytes(envelope) <= MAX_ENVELOPE_BYTES || !drop(body)) continue;
@@ -933,6 +981,7 @@ export class InventoryPublisher {
       this.pendingRetirements.set(seq, { key: key.key, projects: retired });
     }
     this.lastSent = { seq, summary, retired, at };
+    this.lastPublishedQuotaGroups = currentQuotaGroups;
     return { seq, directLan: body.directLan };
   }
 }

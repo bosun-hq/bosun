@@ -67,8 +67,16 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
   const calls = () => props.item().calls ?? [];
   // Only a thought's frame is read from the live reasoning stream, so a run of plain calls is not woken by every chunk.
   const header = computed(() => {
-    const life = runLife(s, props.item().id, calls().some(call => call.status === "running"));
-    return runHeader(calls(), { live: life.trailing, turn: life.turn, streaming: id => { const call = calls().find(c => c.id === id); return !!s.reasoning().get(call ? lastThoughtId(call) : id)?.streaming; } });
+    const list = calls();
+    const hasRunning = list.some(call => call.status === "running");
+    const waiting = Boolean(s.summary()?.waiting.length);
+    const life = runLife(s, props.item().id, hasRunning);
+    return runHeader(list, {
+      live: !waiting && life.trailing,
+      turn: !waiting && life.turn,
+      waiting: waiting && life.turn,
+      streaming: id => { const call = list.find(c => c.id === id); return !!s.reasoning().get(call ? lastThoughtId(call) : id)?.streaming; },
+    });
   });
   // Open, opening by itself on a failure, and the held opening and shutting of the run (cards/runOpen.ts).
   const { open, byItself, toggle, close } = runOpening(s, () => props.item().id, calls);
@@ -87,19 +95,21 @@ export function ToolRun(props: { item: () => WorkLogItem; store: Store }) {
         onPress={() => void toggle()}
         class="min-h-6 max-w-full flex-row items-center gap-1.5 self-start"
       >
-        <DisclosureArrow open={open()} size={12} />
-        <If when={header().live} else={<Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm text-description">{header().sentence}</Text>}>
-          {/* A background state: the pulse is opacity only and stands still for reduced motion. */}
-          <View class="min-w-0 shrink flex-row items-center gap-1.5">
+        <If when={header().succeeded} else={
+          <If when={header().live} else={<DisclosureArrow open={open()} size={12} />}>
             <ThinkingDot />
-            <Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm tabular-nums text-body">{header().sentence}</Text>
-          </View>
+          </If>
+        }>
+          <Icon name="check" size={13} color={ink.successFg} />
+        </If>
+        <If when={header().live} else={<Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm text-description">{header().sentence}</Text>}>
+          <Text testID={`run-sentence:${props.item().id}`} class="min-w-0 shrink text-sm tabular-nums text-body">{header().sentence}</Text>
         </If>
         <If when={header().failed > 0}><Text testID={`run-marks:${props.item().id}`} class="shrink-0 text-xs tabular-nums text-danger">{`· ${marks()}`}</Text></If>
-        <If when={header().failed === 0 && header().interrupted > 0}>
+        <If when={header().failed === 0 && (header().interrupted > 0 || (header().waiting > 0 && header().count > header().waiting))}>
           <Text testID={`run-marks:${props.item().id}`} class="shrink-0 text-xs tabular-nums text-description">{`· ${marks()}`}</Text>
         </If>
-        <If when={header().succeeded}><Icon name="check" size={12} color={ink.description} /></If>
+        <If when={header().succeeded || header().live}><DisclosureArrow open={open()} size={12} /></If>
         <If when={header().live && !open()}><Ticker id={props.item().id} calls={calls} latest={latest} /></If>
       </View>
       <If when={open() ? calls() : undefined}>

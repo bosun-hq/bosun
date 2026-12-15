@@ -1,7 +1,50 @@
 import { expect, open, test, type App } from "nsh/test";
+import { columnGroups } from "./src/ui/columnGroups";
 
 const stripColors = (app: App, prefix = "") =>
   ["output", "input", "cacheRead", "cacheWrite"].map(key => app.viewStyle(`id:strip:${prefix}${key}`)?.backgroundColor);
+
+// The NSH test driver disables lazy rows, even with --target macos. Assert
+// the eager rendering constraint separately from the rendered geometry.
+test("chart columns keep their order without crossing the native lazy row threshold", () => {
+  for (const length of [0, 7, 24, 30, 32, 33, 53, 90]) {
+    const columns = Array.from({ length }, (_, i) => i);
+    const groups = columnGroups(columns);
+    expect(groups.every(group => group.length > 0 && group.length <= 32)).toBe(true);
+    expect(groups.flat()).toEqual(columns);
+  }
+});
+
+test("daily columns span each lane after switching to 90 days and reopening Usage", async () => {
+  const app = await open("./testing/UsageBoardApp.tsx", {
+    platform: "macos", width: 1440, height: 980, host: { params: { geometry: "1" } },
+  });
+  await app.waitFor("id:usage-col:29");
+  await app.press("id:usage-detail:day");
+  let measurement = 0;
+  for (const [range, count] of [["24h", 24], ["90d", 90], ["7d", 7], ["90d", 90], ["reopen", 90]] as const) {
+    if (range === "reopen") {
+      await app.press("id:usage-close");
+      await app.waitFor("id:usage-view", { state: "gone" });
+      await app.press("id:nav-usage");
+    } else await app.press(`id:usage-range:${range}`);
+    await app.waitFor(`id:usage-col:${count - 1}`);
+    measurement++;
+    await app.keyboard.press("alt+m");
+    await app.waitUntil(() => JSON.parse(app.storage()["usage-geometry"] ?? "{}").measurement === measurement);
+    const frames = JSON.parse(app.storage()["usage-geometry"]!);
+    for (const runtime of ["Claude Code", "Codex", "Antigravity"]) {
+      const lane = frames[runtime], first = frames[runtime + ":first"];
+      expect(Math.abs(first.x - lane.x)).toBeLessThan(1);
+      expect(Math.abs(first.width - lane.width / count)).toBeLessThan(1);
+      expect(first.width).toBeGreaterThan(0);
+      expect(app.viewStyle(`id:usage-bar:${count - 1}:${runtime}`)?.opacity).toBe(1);
+      await app.hover(`id:usage-col:${runtime === "Claude Code" ? "" : runtime + ":"}${count - 1}`);
+      await app.waitFor(`id:usage-tooltip >> text:${runtime}`);
+    }
+  }
+  app.dispose();
+});
 
 for (const reducedMotion of [false, true]) {
   test(`ratio strips retain each type's color across metrics, ranges and devices, reduced motion = ${reducedMotion}`, async () => {

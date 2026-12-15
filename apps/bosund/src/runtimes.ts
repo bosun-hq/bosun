@@ -3,7 +3,7 @@ import { delimiter, join } from "node:path";
 import type { ClaudeLaunchPolicy } from "./adapters/claude/launch.ts";
 import { type Env, userHome } from "./config.ts";
 import { type Runner, runArgv } from "./exec.ts";
-import { descriptors, type LoginContext, type LoginInfo, type RuntimeDescriptor, type RuntimeId } from "./runtimes/registry.ts";
+import { activeDescriptors, descriptor, descriptors, type LoginContext, type LoginInfo, type RuntimeDescriptor, type RuntimeId } from "./runtimes/registry.ts";
 import type { DSH_PRIVACY } from "./runtimes/dsh.ts";
 
 export type { LoginInfo, LoginState, RuntimeId } from "./runtimes/registry.ts";
@@ -193,7 +193,9 @@ export async function discoverRuntimes(options: DiscoveryOptions = {}): Promise<
     extraCandidates: options.extraCandidates ?? defaultExtraCandidates(env),
     timeoutMs: options.timeoutMs ?? 10_000,
   };
-  const selected = descriptors().filter(spec => options.only === undefined || spec.id === options.only);
+  const selected = options.only !== undefined
+    ? [descriptor(options.only)].filter((spec): spec is RuntimeDescriptor => spec !== undefined)
+    : activeDescriptors();
   return Promise.all(selected.map(spec => discoverOne(spec, spec.loginShellEnv && options.nativeEnv
     ? { ...resolved, env: options.nativeEnv } : resolved)));
 }

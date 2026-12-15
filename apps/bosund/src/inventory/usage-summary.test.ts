@@ -215,3 +215,40 @@ test("quota windows prefer account-wide balances over model-specific limits", ()
   expect(summarizeWindows([model])).toEqual([]);
   expect(summarizeWindows([{ ...model, limited: true }])[0]).toMatchObject({ remaining: null, limited: true });
 });
+
+test("summarizeWindows deduplicates codex:primary with primary and codex:secondary with secondary", () => {
+  const probePrimary: RateLimitState = {
+    runtime: "codex", account, native: "codex:primary", window: "five_hour", status: "allowed",
+    utilization: 0.30, limited: false, source: "probe", resetAt: at + 3_600_000, windowMinutes: 300, at,
+  };
+  const logPrimary: RateLimitState = {
+    runtime: "codex", account, native: "primary", window: "five_hour", status: "allowed",
+    utilization: 0.50, limited: false, source: "session_log", resetAt: at + 3_600_000, windowMinutes: 300, at: at - 1_000,
+  };
+  // Fresher probe wins over older log.
+  expect(summarizeWindows([probePrimary, logPrimary])).toEqual([
+    { window: "five_hour", remaining: 0.70, resetAt: probePrimary.resetAt, limited: false, observedAt: at },
+  ]);
+  // On timestamp tie, live probe wins over session_log.
+  expect(summarizeWindows([{ ...logPrimary, at }, probePrimary])).toEqual([
+    { window: "five_hour", remaining: 0.70, resetAt: probePrimary.resetAt, limited: false, observedAt: at },
+  ]);
+  // Fresher session_log wins over older probe.
+  const newerLog = { ...logPrimary, at: at + 5_000, utilization: 0.60 };
+  expect(summarizeWindows([probePrimary, newerLog])).toEqual([
+    { window: "five_hour", remaining: 0.40, resetAt: newerLog.resetAt, limited: false, observedAt: at + 5_000 },
+  ]);
+  // Secondary also deduplicates cleanly alongside primary.
+  const probeSecondary: RateLimitState = {
+    runtime: "codex", account, native: "codex:secondary", window: "weekly", status: "allowed",
+    utilization: 0.20, limited: false, source: "probe", resetAt: at + 86_400_000, windowMinutes: 10_080, at,
+  };
+  const logSecondary: RateLimitState = {
+    runtime: "codex", account, native: "secondary", window: "weekly", status: "allowed",
+    utilization: 0.40, limited: false, source: "session_log", resetAt: at + 86_400_000, windowMinutes: 10_080, at,
+  };
+  expect(summarizeWindows([probePrimary, logPrimary, logSecondary, probeSecondary])).toEqual([
+    { window: "five_hour", remaining: 0.70, resetAt: probePrimary.resetAt, limited: false, observedAt: at },
+    { window: "weekly", remaining: 0.80, resetAt: probeSecondary.resetAt, limited: false, observedAt: at },
+  ]);
+});

@@ -1,7 +1,7 @@
 // The one-second clock of a running thing (a subagent card, a group row, the run-progress pill). The tick
 // lives in this leaf: only its digits redraw, never the card or the row around it, and it stops (and the
 // number freezes) when `running()` turns false. One interval serves every clock that is counting.
-import { effect, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 
 const tabular = { fontVariant: "tabular-nums" };
 const now = signal(Date.now());
@@ -27,8 +27,10 @@ export function Clock(props: {
   testID?: string;
   class?: string;
 }) {
-  effect(() => (props.running() ? watch() : undefined));
-  const text = () => props.read(props.running() ? now() : 0);
+  // Memoize the boolean so upstream timestamp updates don't re-run `watch()` and broadcast global `now`.
+  const active = computed(() => props.running());
+  effect(() => (active() ? watch() : undefined));
+  const text = () => props.read(active() ? now() : 0);
   // The id sits on a view around the text, so a test can ask for the text inside it.
   return (
     <If when={text()}>

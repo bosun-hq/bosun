@@ -23,6 +23,7 @@ const LINE_BYTES: usize = 4352;
 const BODY_BYTES: usize = 4 * 1024 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
 const POLL: Duration = Duration::from_millis(20);
 const CLOSED: &str = "Preview connection closed";
 
@@ -124,9 +125,113 @@ fn lookup(id: u32) -> Option<Arc<Session>> {
     sessions().lock().ok()?.get(&id).cloned()
 }
 
+#[cfg(unix)]
+struct WakeRead(std::os::fd::RawFd);
+#[cfg(unix)]
+struct WakeWrite(std::os::fd::RawFd);
+
+#[cfg(unix)]
+impl WakeRead {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0
+    }
+    fn drain(&self) {
+        let mut buf = [0u8; 32];
+        loop {
+            let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WakeWrite {
+    fn wake(&self) {
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.0, b.as_ptr().cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeRead {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeWrite {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> io::Result<(WakeRead, WakeWrite)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for &fd in &fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok((WakeRead(fds[0]), WakeWrite(fds[1])))
+}
+
+#[cfg(unix)]
+fn poll_two(primary_fd: std::os::fd::RawFd, wake: &WakeRead, timeout_ms: i32) -> (bool, bool) {
+    let mut fds = [
+        libc::pollfd {
+            fd: primary_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc <= 0 {
+        return (false, false);
+    }
+    let wake_ready = (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+    if wake_ready {
+        wake.drain();
+    }
+    let primary_ready = (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+    (primary_ready, wake_ready)
+}
+
+#[cfg(not(unix))]
+struct WakeRead;
+#[cfg(not(unix))]
+struct WakeWrite;
+#[cfg(not(unix))]
+impl WakeWrite {
+    fn wake(&self) {}
+}
+#[cfg(not(unix))]
+fn create_wake_pipe() -> io::Result<(WakeRead, WakeWrite)> {
+    Ok((WakeRead, WakeWrite))
+}
+
 struct Active {
     socket: TcpStream,
     reply: Option<SyncSender<Response>>,
+    wake: WakeWrite,
     done: watch::Sender<bool>,
 }
 
@@ -135,6 +240,7 @@ struct Session {
     incoming: AsyncMutex<mpsc::Receiver<JsonValue>>,
     stopped: watch::Sender<bool>,
     active: Mutex<HashMap<u32, Active>>,
+    wake_write: WakeWrite,
     listener_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -142,6 +248,7 @@ impl Session {
     fn start() -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
+        let (wake_read, wake_write) = create_wake_pipe()?;
         let (events, incoming) = mpsc::channel(MAX_CONNECTIONS);
         let (stopped, _) = watch::channel(false);
         let session = Arc::new(Self {
@@ -149,38 +256,62 @@ impl Session {
             incoming: AsyncMutex::new(incoming),
             stopped,
             active: Mutex::new(HashMap::new()),
+            wake_write,
             listener_thread: Mutex::new(None),
         });
         let listening = session.clone();
         let task = thread::Builder::new()
             .name("bosun-preview-listen".into())
-            .spawn(move || listening.accept(listener, events))?;
+            .spawn(move || listening.accept(listener, events, wake_read))?;
         *session.listener_thread.lock().unwrap() = Some(task);
         Ok(session)
     }
 
     fn stop(&self) {
         self.stopped.send_replace(true);
-        if let Ok(mut active) = self.active.lock() {
-            for (_, entry) in active.drain() {
-                entry.done.send_replace(true);
-                let _ = entry.socket.shutdown(Shutdown::Both);
-            }
-        }
+        // Signal the listener wake pipe immediately (never allocates FDs or dials loopback).
+        self.wake_write.wake();
+        // Join the accept loop before draining `active` so no new connection can race insertion.
         if let Some(listener) = self.listener_thread.lock().unwrap().take() {
             let _ = listener.join();
         }
+        if let Ok(mut active) = self.active.lock() {
+            for (_, entry) in active.drain() {
+                entry.done.send_replace(true);
+                entry.wake.wake();
+                let _ = entry.socket.shutdown(Shutdown::Both);
+            }
+        }
     }
 
-    fn accept(self: Arc<Self>, listener: TcpListener, events: mpsc::Sender<JsonValue>) {
+    fn accept(
+        self: Arc<Self>,
+        listener: TcpListener,
+        events: mpsc::Sender<JsonValue>,
+        wake_read: WakeRead,
+    ) {
         let mut next = 0_u32;
         while !*self.stopped.borrow() {
             match listener.accept() {
                 Ok((socket, _)) => {
+                    if *self.stopped.borrow() {
+                        break;
+                    }
                     next = next.wrapping_add(1);
                     self.connection(socket, next, events.clone());
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        poll_two(listener.as_raw_fd(), &wake_read, -1);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = &wake_read;
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -201,6 +332,9 @@ impl Session {
         let Ok(owned) = socket.try_clone() else {
             return;
         };
+        let Ok((req_wake_read, req_wake_write)) = create_wake_pipe() else {
+            return;
+        };
         let (answer, response) = sync_channel(1);
         let (done, _) = watch::channel(false);
         active.insert(
@@ -208,6 +342,7 @@ impl Session {
             Active {
                 socket: owned,
                 reply: Some(answer),
+                wake: req_wake_write,
                 done,
             },
         );
@@ -216,7 +351,7 @@ impl Session {
         let worker = thread::Builder::new()
             .name("bosun-preview-request".into())
             .spawn(move || {
-                session.serve(socket, req, events, response);
+                session.serve(socket, req, events, response, req_wake_read);
                 session.forget(req);
             });
         if worker.is_err() {
@@ -228,6 +363,7 @@ impl Session {
         if let Ok(mut active) = self.active.lock() {
             if let Some(entry) = active.remove(&req) {
                 entry.done.send_replace(true);
+                entry.wake.wake();
             }
         }
     }
@@ -238,11 +374,12 @@ impl Session {
 
     fn respond(&self, req: u32, response: Response) -> Result<(), String> {
         let mut active = self.active.lock().map_err(|_| CLOSED)?;
-        let answer = active
-            .get_mut(&req)
-            .and_then(|entry| entry.reply.take())
-            .ok_or(CLOSED)?;
-        answer.try_send(response).map_err(|_| CLOSED.into())
+        let entry = active.get_mut(&req).ok_or(CLOSED)?;
+        let answer = entry.reply.take().ok_or(CLOSED)?;
+        answer.try_send(response).map_err(|_| CLOSED.to_owned())?;
+        // Wake `serve()` immediately via its wake pipe without shutting down TCP read half.
+        entry.wake.wake();
+        Ok(())
     }
 
     fn serve(
@@ -251,6 +388,7 @@ impl Session {
         req: u32,
         events: mpsc::Sender<JsonValue>,
         response: std::sync::mpsc::Receiver<Response>,
+        wake_read: WakeRead,
     ) {
         if socket.set_nonblocking(false).is_err() {
             return;
@@ -267,10 +405,9 @@ impl Session {
             return send_error(socket, 503);
         }
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
-        if socket.set_read_timeout(Some(POLL)).is_err()
-            || socket
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .is_err()
+        if socket
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .is_err()
         {
             return;
         }
@@ -287,13 +424,44 @@ impl Session {
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {}
             }
-            match socket.peek(&mut byte) {
-                Ok(_) => return, // Disconnect or an unexpected body/pipelined request.
-                Err(error) if retryable(&error) => {}
-                Err(_) => return,
-            }
-            if Instant::now() >= deadline {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return send_error(socket, 504);
+            };
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let (sock_ready, wake_ready) = poll_two(socket.as_raw_fd(), &wake_read, timeout_ms);
+                if wake_ready {
+                    continue;
+                }
+                if sock_ready {
+                    let _ = socket.set_nonblocking(true);
+                    match socket.peek(&mut byte) {
+                        // Peer disconnected (EOF) or sent unexpected trailing/pipelined bytes -> abort.
+                        Ok(0) | Ok(_) => return,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let _ = socket.set_nonblocking(false);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            let _ = socket.set_nonblocking(false);
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = &wake_read;
+                let step = remaining.min(Duration::from_millis(10));
+                if socket.set_read_timeout(Some(step)).is_err() {
+                    return;
+                }
+                match socket.peek(&mut byte) {
+                    Ok(_) => return,
+                    Err(error) if retryable(&error) => {}
+                    Err(_) => return,
+                }
             }
         }
     }

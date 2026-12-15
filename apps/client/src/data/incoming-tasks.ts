@@ -99,7 +99,7 @@ export function incomingTaskRecord(
   }
 }
 
-export function incomingAttemptKey(request: IncomingTask): string {
+export function incomingAttemptKey(request: Pick<IncomingTask, "target" | "task" | "attempt">): string {
   return JSON.stringify([request.target, request.task, request.attempt]);
 }
 

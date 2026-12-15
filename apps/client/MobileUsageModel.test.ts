@@ -5,7 +5,7 @@ import type { RuntimeLimitSummary } from "@bosun/identity";
 import type { MachineQuota, RuntimeQuota } from "./src/data/usage-quota";
 import type { UsageDay } from "./src/data/limits";
 import type { LiveUsageHistory } from "./src/data/usage-history";
-import { RUNTIMES } from "./src/data/runtime-registry";
+import { VISIBLE_RUNTIMES } from "./src/data/runtime-registry";
 import { limitsView } from "./src/ui/mobile/usageLimitsModel";
 import { chartOf, detailLines, labelledColumns, reportNotes, runtimeRows, summaryOf } from "./src/ui/mobile/usageCostModel";
 
@@ -17,13 +17,13 @@ const reported = (id: string, name: string, runtimes: RuntimeQuota[]): MachineQu
 const claude = (accounts: { id: string; windows: RuntimeLimitSummary[] }[]): RuntimeQuota =>
   ({ runtime: "Claude Code", accountCount: accounts.length, login: "logged_in", windows: [], accounts });
 
-test("each registered provider with a quota appears in registry order, including providers without usage history", () => {
-  const entries = [...RUNTIMES].reverse().map(({ label }): RuntimeQuota => ({
+test("each visible V1 provider with a quota appears in registry order, including providers without usage history", () => {
+  const entries = [...VISIBLE_RUNTIMES].reverse().map(({ label }): RuntimeQuota => ({
     runtime: label, login: "logged_in", accountCount: 1, windows: [win("five_hour", 0.5, 60)],
   }));
   const view = limitsView([reported("mini", "Mac mini", entries)], "connected", NOW);
   expect(view.sections.map(section => [section.runtime, section.blocks[0]!.headline.text])).toEqual(
-    RUNTIMES.map(({ label }) => [label, "50%"]));
+    VISIBLE_RUNTIMES.map(({ label }) => [label, "50%"]));
   expect(view.sections.some(section => section.runtime === "Antigravity")).toBe(true);
 });
 
@@ -121,14 +121,14 @@ test("machines that cannot report, and runtimes without figures, say why instead
     reported("a", "Mac mini", [
       { runtime: "Claude Code", accountCount: 0, login: "logged_out", windows: [] },
       { runtime: "Codex", accountCount: 1, login: "logged_in", windows: [] },
-      { runtime: "DSH", accountCount: null, login: "unknown", windows: [] },
+      { runtime: "Antigravity", accountCount: null, login: "unknown", windows: [] },
     ]),
     { id: "b", name: "dev-vm", state: "offline" },
     { id: "c", name: "MacBook Pro", state: "inventory_unknown" },
     { id: "d", name: "Gone", state: "presence_unknown" },
   ], "connected", NOW);
   expect(view.sections.map((s) => [s.runtime, s.blocks.length, s.silent.map((x) => x.text)])).toEqual([
-    ["Claude Code", 0, ["未登录"]], ["Codex", 0, ["暂未获取到额度数据"]], ["DSH", 0, ["未能确认登录状态"]],
+    ["Claude Code", 0, ["未登录"]], ["Codex", 0, ["暂未获取到额度数据"]], ["Antigravity", 0, ["未能确认登录状态"]],
   ]);
   expect(view.machines.map((m) => [m.name, m.text])).toEqual([
     ["dev-vm", "机器离线，当前额度不可用"], ["MacBook Pro", "尚未收到运行时清单"], ["Gone", "在线状态未知，当前额度不可用"],

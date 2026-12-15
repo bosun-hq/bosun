@@ -723,24 +723,29 @@ export function filterLocalCommands(commands: readonly LocalCommand[], query: st
   if (!q) {
     return commands.map((command, index) => ({ command, score: 100 - index, ranges: [] }));
   }
-  const results: FilteredCommand[] = [];
-  for (const command of commands) {
+  const results: (FilteredCommand & { order: number })[] = [];
+  for (let index = 0; index < commands.length; index++) {
+    const command = commands[index]!;
     const nameMatch = fuzzyMatch(q, command.name);
     if (nameMatch) {
+      // Preserve canonical command order (e.g. `/model` before `/mode` for `/mod`) on equal match quality
+      // by cancelling `fuzzyMatch`'s target-length tie-breaker (`targetUnits.length * 0.5`).
+      const lengthCompensation = toCodePointUnits(command.name).length * 0.5;
       // Shift ranges by +1 to account for the leading `/` in `command.command`.
       results.push({
         command,
-        score: nameMatch.score + (command.disabled ? -200 : 100),
+        score: nameMatch.score + lengthCompensation + (command.disabled ? -200 : 100),
         ranges: nameMatch.ranges.map((r) => ({ start: r.start + 1, end: r.end + 1 })),
+        order: index,
       });
       continue;
     }
     if (command.description.toLowerCase().includes(q)) {
-      results.push({ command, score: (command.disabled ? -200 : 10), ranges: [] });
+      results.push({ command, score: (command.disabled ? -200 : 10), ranges: [], order: index });
     }
   }
-  results.sort((a, b) => b.score - a.score);
-  return results;
+  results.sort((a, b) => b.score - a.score || a.order - b.order);
+  return results.map(({ order: _order, ...entry }) => entry);
 }
 
 // ---- Atomic `@rel/path` token management ----

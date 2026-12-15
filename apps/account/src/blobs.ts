@@ -247,17 +247,21 @@ export class BlobService {
         if (op === "blob_touch") {
           if (!Array.isArray(msg.blobs) || msg.blobs.length > 256 || !msg.blobs.every(isBlobId)) return reject("invalid");
           await this.expireReservation(db, account, at);
+          const uniqueBlobs = [...new Set(msg.blobs as string[])];
+          if (!uniqueBlobs.length) return reply("blob_touched", { blobs: [] });
           const expiresAt = at + this.retention;
-          const blobs = [];
           const scope = thread === null ? "thread IS NULL" : "thread = ?";
-          for (const blob of new Set(msg.blobs as string[])) {
-            const [touched] = await this.query<{ expires: number }>(db, `UPDATE relay_blobs
-              SET expires = ${db instanceof Database ? "MAX" : "GREATEST"}(expires, ?), checkpoint_only = 0
-              WHERE account = ? AND blob = ? AND state = 'committed' AND checkpoint_stage IS NULL
-              AND purge_thread IS NULL AND (expires > ? OR ${pinnedBlob}) AND NOT ${creditedBlob}
-              AND ${scope} RETURNING expires`, expiresAt, account, blob, at, ...(typeof thread === "string" ? [thread] : []));
-            if (touched) blobs.push({ blob, expiresAt: Number(touched.expires) });
-          }
+          const placeholders = uniqueBlobs.map(() => "?").join(", ");
+          const touched = await this.query<{ blob: string; expires: number }>(db, `UPDATE relay_blobs
+            SET expires = ${db instanceof Database ? "MAX" : "GREATEST"}(expires, ?), checkpoint_only = 0
+            WHERE account = ? AND blob IN (${placeholders}) AND state = 'committed' AND checkpoint_stage IS NULL
+            AND purge_thread IS NULL AND (expires > ? OR ${pinnedBlob}) AND NOT ${creditedBlob}
+            AND ${scope} RETURNING blob, expires`,
+            expiresAt, account, ...uniqueBlobs, at, ...(typeof thread === "string" ? [thread] : []));
+          const touchedByBlob = new Map(touched.map(r => [r.blob, Number(r.expires)]));
+          const blobs = uniqueBlobs
+            .filter(blob => touchedByBlob.has(blob))
+            .map(blob => ({ blob, expiresAt: touchedByBlob.get(blob)! }));
           return reply("blob_touched", { blobs });
         }
 
@@ -754,36 +758,47 @@ export class BlobService {
         (state = 'committed' AND published_key IS NOT NULL AND object_key <> '')
       ) ORDER BY expires LIMIT 128
     `, now, now);
-    for (const stored of rows) {
-      const candidate = this.normalize(stored);
-      if (this.stopping.signal.aborted) break;
-      const { account, blob } = candidate;
-      const lease = reservationKey(candidate);
-      if (this.leases.has(lease)) continue;
-      const job = await this.actors.run(account, async () => {
-        // Re-check under the same account queue that installs pins and issues tickets.
-        const row = await this.find(account, blob);
-        if (!row || row.purge_thread !== null || this.leases.has(lease) || row.cleanup_after > this.now()) return;
-        const expired = (row.expires <= this.now() && !row.pinned) || row.state === "deleting";
-        if (!expired && row.state !== "uploading" && !(row.state === "committed" && row.published_key && row.object_key)) return;
-        this.leases.add(lease);
-        try {
-          if (expired && !await this.update(row, "state = 'deleting', ticket = NULL")) {
+    const DELETE_CONCURRENCY = 8;
+    let cursor = 0;
+    const worker = async () => {
+      while (!this.stopping.signal.aborted) {
+        const idx = cursor++;
+        if (idx >= rows.length) break;
+        const candidate = this.normalize(rows[idx]!);
+        const { account, blob } = candidate;
+        const lease = reservationKey(candidate);
+        if (this.leases.has(lease)) continue;
+        const job = await this.actors.run(account, async () => {
+          // Re-check under the same account queue that installs pins and issues tickets.
+          const row = await this.find(account, blob);
+          if (!row || row.purge_thread !== null || this.leases.has(lease) || row.cleanup_after > this.now()) return;
+          const expired = (row.expires <= this.now() && !row.pinned) || row.state === "deleting";
+          if (!expired && row.state !== "uploading" && !(row.state === "committed" && row.published_key && row.object_key)) return;
+          this.leases.add(lease);
+          try {
+            if (expired && !await this.update(row, "state = 'deleting', ticket = NULL")) {
+              this.leases.delete(lease);
+              return;
+            }
+            return { row, action: expired ? "delete" : row.state === "uploading" ? "reset" : "dropStage" } as const;
+          } catch (error) {
             this.leases.delete(lease);
-            return;
+            throw error;
           }
-          return { row, action: expired ? "delete" : row.state === "uploading" ? "reset" : "dropStage" } as const;
-        } catch (error) {
+        });
+        if (!job) continue;
+        try {
+          await this.remove(job.row, job.action);
+        } finally {
           this.leases.delete(lease);
-          throw error;
         }
-      });
-      if (!job) continue;
-      try {
-        await this.remove(job.row, job.action);
-      } finally {
-        this.leases.delete(lease);
       }
+    };
+    const workers = Math.min(DELETE_CONCURRENCY, rows.length);
+    if (workers > 0) {
+      const results = await Promise.allSettled(Array.from({ length: workers }, worker));
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failed) throw failed.reason;
     }
   }
 

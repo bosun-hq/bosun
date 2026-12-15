@@ -1,4 +1,5 @@
 import { checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, parseMachineSettingsCommand, readMachineSettings, type PermissionMode } from "@bosun/protocol";
+import { CommandLanes, commandLaneKey } from "./command-lanes.ts";
 import { RUNTIME_IDS } from "@bosun/identity";
 import { ReportedUsage } from "./inventory/reported-usage.ts";
 import { HttpUsage } from "./inventory/http-usage.ts";
@@ -63,12 +64,13 @@ import { DaemonUserS3Storage } from "./s3-storage.ts";
 import { defaultNewId, type AdapterSink, type BosunMode, type Failure, type NativeChildBinding, type NativeChildSink, type RunOutcome } from "./adapters/types.ts";
 import { restrictiveRules } from "./adapters/managed-acp/adapter.ts";
 import { effectiveMode, modeRank } from "./adapters/mode.ts";
-import { withinContextBudget } from "./session-context.ts";
+import { redactHistoryText, withinContextBudget } from "./session-context.ts";
 import { workspaceGit, workspaceStatus } from "./projects/workspace-git.ts";
 import { endedUnsent, offeredText, type CarryFetch, formatPeerMessageForDelivery, isTerminal, MAX_PEER_BATCH_BYTES, MAX_PEER_MESSAGE_BYTES, MAX_TASK_RESULT_BYTES, selectPeerDeliveryBatch, SubtaskJournal, Subtasks, RetryInvariantError, type Admit, type AttemptId, type StartChild, type ChildRun, type ParentAttempt, type PeerMessage, type ResultClaim, type SealedSpawn, type Spawn, type TaskAck } from "./subtasks/index.ts";
+import type { TargetAttempt } from "./subtasks/journal.ts";
 import { TaskToolError, TaskTools, type TaskCaller, type TaskTarget, type TaskToolsHost } from "./subtasks/tools.ts";
 import { checkResultSchema } from "./subtasks/result-schema.ts";
-import { DirectQueueBudget, newThread, isDeviceId, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
+import { DirectQueueBudget, newThread, isDeviceId, openDiscovery, parseCommandEnvelope, parseMachineDirectSet, projectThreadMeta, readProjectSummaries } from "@bosun/identity";
 import {
   b64u, CAPTURE_REF, commandDigest, envelopeBytes, type FramePayload, FrameSender, fromB64u, headerOf, isDirectId, isRelayLoopback, isTerminalEnvelopeId, isTerminalOp, LIMIT_ITEM, MAX_ENVELOPE_BYTES, openFrame,
   genesisHash, openRecord, parseCommandResult, parseFailure, parseLimitRecord, parseRecordEnvelope, parseTimelineCapture, ProtocolError, resultCommandId, resultReason,
@@ -296,7 +298,7 @@ export class Bosund {
   private readonly selfGrants = new Map<string, { response: Promise<SelfGrantOutcome>; settle: (outcome: SelfGrantOutcome) => void }>();
   private prepareRetry: ReturnType<typeof setTimeout> | undefined;
   private prepareRetryDelay = PREPARE_RETRY_MS;
-  private chain: Promise<void> = Promise.resolve();
+  private readonly lanes = new CommandLanes((e) => this.log(`command loop error=${errorName(e)}`));
   /** Collects one `devs` page (§11.5) while a fetch is in flight. */
   private devPage: { after: number; entries: unknown[]; resolve: (end: RelayMessage | null) => void } | null = null;
   private stopping = false;
@@ -347,9 +349,10 @@ export class Bosund {
   private readonly childInterrupts = new Set<number>();
   private readonly peerWakes = new Set<string>();
   private readonly peerWakeRetry = new Map<number, { attempts: number; nextAt: number }>();
+  private readonly remotePolicyCaps = new Map<string, { key: string; seq: number; cap: PermissionMode | undefined }>();
   private readonly taskSendReceipts = new Map<string, {
     target: string;
-    settle: (outcome: { outcome: string; run?: string }) => void;
+    settle: (outcome: { outcome: string; run?: string; item?: string }) => void;
   }>();
   private readonly taskTools?: TaskTools;
   private readonly workspaces: Workspaces;
@@ -687,7 +690,7 @@ export class Bosund {
         projectRemoval: () => this.projectRetirementReady,
         contextUsage: () => reportedUsage.contexts(),
         turnUsage: () => reportedUsage.turns(),
-        nativeUsage: rows => reportedUsage.refresh(rows, this.runtimePrefs.snapshot().disabled, opts.runtimeUpdates?.env ?? process.env, this.now()),
+        nativeUsage: (rows, options) => reportedUsage.refresh(rows, this.runtimePrefs.snapshot().disabled, opts.runtimeUpdates?.env ?? process.env, this.now(), undefined, options),
         machineSettings: () => {
           const label = this.machineLabel.read();
           const row = {
@@ -777,8 +780,10 @@ export class Bosund {
       return bound ? this.workspaces.verifiedRoot(thread, "read")?.path : checkout;
     });
     const directory = opts.taskMcp ?? (this.inventory && opts.relay?.token === undefined ? {
-      targets: () => this.inventory!.taskTargets(), cap: (target: string) => target === this.deviceId
-        ? this.subtasks.taskPolicy(target).rule.maxMode : undefined,
+      targets: () => this.inventory!.taskTargets(),
+      cap: (target: string) => target === this.deviceId
+        ? this.subtasks.taskPolicy(target).rule.maxMode
+        : this.remoteTargetCap(target),
     } : undefined);
     const targets = this.targets = () => !directory || this.opts.identity.list.frozen ? [] : directory.targets().filter(target => {
         try { this.opts.identity.list.requireActive(target.device, "machine"); return true; } catch { return false; }
@@ -897,6 +902,7 @@ export class Bosund {
           { task: message.toTask, attempt: message.toAttempt },
           message.bodyBytes, status,
         ),
+        sendRemotePeer: (caller, target, input) => this.sendRemotePeerMessage(caller, target, input),
         wake: () => this.wakeTasks(),
       });
     }
@@ -974,6 +980,39 @@ export class Bosund {
         auditPreview: (at, device, thread, outcome) =>
           this.log(`development preview at=${at} device=${device} thread=${thread} outcome=${outcome}`),
       });
+    }
+  }
+
+  private remoteTargetCap(target: string): BosunMode | undefined {
+    if (!this.inventory || this.opts.identity.list.frozen) return undefined;
+    const advertised = this.inventory.taskTargets().find(entry => entry.device === target);
+    if (!advertised) return undefined;
+    if (advertised.maxMode !== undefined) return advertised.maxMode;
+    const key = this.inventory.nativeImportKey();
+    if (!key || key.commit !== this.opts.identity.list.accountKeyCommit(key.key)) return undefined;
+    const row = this.opts.store.log.db.query<{ seq: number; envelope: string }, [string]>(
+      "SELECT seq, envelope FROM bosun_task_discovery WHERE author = ?",
+    ).get(target);
+    if (!row) return undefined;
+    const cached = this.remotePolicyCaps.get(target);
+    if (cached && cached.key === key.key && cached.seq === row.seq) return cached.cap;
+    try {
+      const keys = new Keyring(this.opts.identity.account);
+      keys.add(key);
+      const { envelope, inventory } = openDiscovery(JSON.parse(row.envelope), {
+        list: this.opts.identity.list,
+        accountKeys: keys,
+      });
+      if (envelope.author !== target || envelope.key !== key.key) return undefined;
+      this.opts.identity.list.requireActive(target, "machine");
+      const policy = readMachineSettings(inventory.machineSettings)?.taskPolicy;
+      let cap: PermissionMode | undefined = policy?.default.maxMode;
+      if (cap && policy?.cap) cap = effectiveMode(cap, policy.cap) as PermissionMode;
+      if (cap && policy?.localCap) cap = effectiveMode(cap, policy.localCap) as PermissionMode;
+      this.remotePolicyCaps.set(target, { key: key.key, seq: row.seq, cap });
+      return cap;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1208,7 +1247,7 @@ export class Bosund {
     clearInterval(this.taskTimer);
     clearInterval(this.workspaceTimer);
     this.clearPrivateSend();
-    await this.chain.catch(() => {});
+    await this.lanes.idle();
     await Promise.all(this.carryCommands);
     await Promise.all(this.deletionWork.values());
     await this.t3Publication;
@@ -1221,6 +1260,7 @@ export class Bosund {
     this.relay?.stop();
     this.push?.disconnect();
     this.inventory?.disconnect();
+    this.remotePolicyCaps.clear();
     if (retired?.some(result => result.status === "rejected")) throw new Error("runtime shutdown incomplete");
   }
 
@@ -1638,6 +1678,7 @@ export class Bosund {
     this.prepareRetryDelay = PREPARE_RETRY_MS;
     this.sentTaskAcks.clear();
     this.taskHeartbeatSubscriptions.clear();
+    this.remotePolicyCaps.clear();
     this.clearPrivateSend();
     this.inventory?.disconnect();
     this.rotationHeadProbes.clear();
@@ -1757,9 +1798,12 @@ export class Bosund {
       case "cmd": {
         const session = this.session;
         const receivedAt = this.now();
+        const lane = this.identityReady ? (() => {
+          try { return commandLaneKey(this.opts.identity.authenticateCommand(msg).body); } catch { return null; }
+        })() : null;
         this.enqueue(async () => {
           if (session === this.session && this.identityReady) await this.handleCommand(msg, session, receivedAt, true);
-        });
+        }, lane);
         return;
       }
       case "mailbox_end": {
@@ -1899,7 +1943,10 @@ export class Bosund {
         if (this.identityReady && this.inventory) {
           if (msg.author === this.deviceId && this.inventory.superseded(msg)) this.publishInventory();
           else {
-            try { this.inventory.acceptDiscovery(msg); } catch { /* inventory with no verified current key is unavailable */ }
+            try {
+              this.inventory.acceptDiscovery(msg);
+              if (typeof msg.author === "string") this.remotePolicyCaps.delete(msg.author);
+            } catch { /* inventory with no verified current key is unavailable */ }
             this.refreshRetryCards();
           }
         }
@@ -2553,8 +2600,8 @@ export class Bosund {
     return true;
   }
 
-  private enqueue(work: () => Promise<void>): void {
-    this.chain = this.chain.then(work).catch((e: unknown) => this.log(`command loop error=${errorName(e)}`));
+  private enqueue(work: () => Promise<void>, lane?: string | null): void {
+    void this.lanes.enqueue(lane, work);
   }
 
   sweepWorkspaces(): Promise<void> | undefined {
@@ -2662,7 +2709,7 @@ export class Bosund {
               const outcome = receipt.outcome === "accepted"
                 ? receipt.disposition === "queued" ? "queued" : "dispatched"
                 : receipt.reason!;
-              waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }) });
+              waiting.settle({ outcome, ...(receipt.run && { run: receipt.run }), ...(receipt.item && { item: receipt.item }) });
             }
           } catch { /* unauthenticated and malformed results cannot resolve a handoff */ }
         }
@@ -3126,7 +3173,13 @@ export class Bosund {
             else if (command.op === "machine_runtime_set") {
               if (!RUNTIME_IDS.some(id => id === command.runtime)) throw new CommandError("invalid");
               this.runtimePrefs.set(command.runtime, command.enabled, command.ifRevision);
-            } else this.subtasks.patchMachineTaskPolicy(command.patch, command.ifRevision);
+            } else if (command.op === "machine_task_policy_set") {
+              this.subtasks.patchMachineTaskPolicy(command.patch, command.ifRevision);
+            } else {
+              // The legacy daemon cannot persist native usage consent. Never
+              // acknowledge access it didn't grant or mutate the task policy.
+              throw new CommandError("unsupported_setting");
+            }
             persist({ kind: "final", result: applied });
             return applied;
           });
@@ -3446,6 +3499,46 @@ export class Bosund {
             persist({ kind: "final", result });
           });
           this.wakeTasks();
+        } else if (op === "task_peer_send") {
+          if (sender.role !== "machine") throw new CommandError("denied");
+          const { task, attempt, to, message } = operation;
+          if (Object.keys(operation).some(key => !["op", "task", "attempt", "to", "message"].includes(key)) ||
+              typeof task !== "string" || typeof attempt !== "string" || typeof to !== "string" || typeof message !== "string") {
+            throw new CommandError("invalid");
+          }
+          if (redactHistoryText(message) !== message) throw new CommandError("denied");
+          const fromRow = this.subtasks.journal.parent(attempt);
+          if (!fromRow || fromRow.task !== task || fromRow.target !== sender.device) {
+            throw new CommandError("denied");
+          }
+          result = store.atomic(() => {
+            try {
+              const toRow = this.subtasks.parent(to);
+              const hasWaiter = toRow ? (this.taskTools?.hasPeerWaiter(toRow.attempt) ?? false) : false;
+              const sent = this.subtasks.sendPeerMessage(
+                { task: fromRow.task, attempt: fromRow.attempt },
+                to,
+                message,
+                { hasWaiter },
+              );
+              const applied: CommandDisposition = {
+                outcome: "accepted",
+                disposition: sent.status === "woken" ? "dispatched" : "queued",
+                item: sent.message.id,
+                run: sent.target.attempt,
+              };
+              persist({ kind: "final", result: applied });
+              return applied;
+            } catch (error) {
+              if (error instanceof ProtocolError && error.code === "peer_denied") {
+                const denied: CommandDisposition = { outcome: "rejected", reason: "denied", item: "peer_denied" };
+                persist({ kind: "final", result: denied });
+                return denied;
+              }
+              throw error;
+            }
+          });
+          this.wakeTasks();
         } else {
           if (sender.role !== "client") throw new CommandError("not_client");
           if (op === "project_folders" || op === "project_folder_add") {
@@ -3650,10 +3743,10 @@ export class Bosund {
     }
     const pr = isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op);
     if ((isFileOperation(op) || pr) && opened.sender.role !== "client") throw new CommandError("not_client");
-    const machineTask = op === "task_ack" || op === "task_spawn" || op === "task_cancel" && !isClientTaskCancellation(opened.body);
+    const machineTask = op === "task_ack" || op === "task_spawn" || op === "task_peer_send" || op === "task_cancel" && !isClientTaskCancellation(opened.body);
     if (machineTask && opened.sender.role !== "machine") throw new CommandError("invalid");
     if (op === RECALL_GRANT) this.opts.identity.list.approver(opened.sender.device);
-    if (op === RECALL_GRANT || op === "read_ref" || isFileOperation(op) || pr || op === "task_ack" || op === "command_result" || op === "task_cancel") {
+    if (op === RECALL_GRANT || op === "read_ref" || isFileOperation(op) || pr || op === "task_ack" || op === "task_peer_send" || op === "command_result" || op === "task_cancel") {
       try {
         this.opts.identity.list.acceptCheckpoint(ckpt);
       } finally {
@@ -4085,6 +4178,66 @@ export class Bosund {
         throw new RetryInvariantError();
       }
     };
+  }
+
+  private async sendRemotePeerMessage(
+    caller: TaskCaller,
+    target: TargetAttempt,
+    input: { to: string; message: string },
+  ): Promise<{ id: string; from: string; fromAttempt: string; to: string; toAttempt: string; status: "queued" | "woken" }> {
+    if (this.stopping || !this.identityReady || (this.relay && !this.relay.connected)) {
+      throw new TaskToolError("unavailable");
+    }
+    this.opts.identity.list.requireOpen();
+    try {
+      this.opts.identity.list.requireActive(target.parent, "machine");
+    } catch {
+      throw new TaskToolError("closed");
+    }
+    const id = "cmd_peer_fwd_" + crypto.randomUUID();
+    const { text } = this.taskEnvelope(target.parent, id, {
+      op: "task_peer_send",
+      task: target.task,
+      attempt: target.attempt,
+      to: input.to,
+      message: input.message,
+    });
+    const receipt = await new Promise<{ outcome: string; run?: string; item?: string }>(resolve => {
+      const unknown = () => settle({ outcome: "delivery_unknown" });
+      const settle = (outcome: { outcome: string; run?: string; item?: string }) => {
+        clearTimeout(timer);
+        caller.signal.removeEventListener("abort", unknown);
+        this.taskSendReceipts.delete(id);
+        resolve(outcome);
+      };
+      const timer = setTimeout(unknown, 15_000);
+      this.taskSendReceipts.set(id, { target: target.parent, settle });
+      if (caller.signal.aborted) {
+        unknown();
+        return;
+      }
+      caller.signal.addEventListener("abort", unknown, { once: true });
+      if (!this.sendMailbox(text)) settle({ outcome: "unavailable" });
+    });
+    if ((receipt.outcome === "queued" || receipt.outcome === "dispatched") && receipt.item && receipt.run) {
+      return {
+        id: receipt.item,
+        from: target.task,
+        fromAttempt: target.attempt,
+        to: input.to,
+        toAttempt: receipt.run,
+        status: receipt.outcome === "dispatched" ? "woken" : "queued",
+      };
+    }
+    if (receipt.outcome === "denied" && receipt.item === "peer_denied") {
+      throw new TaskToolError("peer_denied");
+    }
+    const code = receipt.outcome;
+    throw new TaskToolError(
+      code === "closed" || code === "stale_attempt" || code === "queue_full" || code === "too_large" ||
+      code === "busy" || code === "denied" || code === "invalid"
+        ? code : "unavailable",
+    );
   }
 
   private sendTaskFollowUp(
@@ -4654,7 +4807,7 @@ export class Bosund {
               this.peerWakeRetry.delete(id);
               break;
             }
-            if (row.state !== "done") continue;
+            if (!tasks.canDeliverPeer(row)) continue;
             if (this.peerWakes.has(row.attempt) || blockedPeerAttempts.has(row.attempt)) continue;
             const retry = this.peerWakeRetry.get(id);
             if (retry && retry.nextAt > this.now()) {
@@ -4784,7 +4937,7 @@ export class Bosund {
   }
 
   private async deliverPeerMessage(row: ParentAttempt, message: PeerMessage): Promise<"delivered" | "permanent" | "retry"> {
-    if (!row.current || !this.subtasks.peerFollowupsOpen(row) ||
+    if (!row.current || !this.subtasks.canDeliverPeer(row) ||
         this.opts.store.deletionFenced(row.parentThread) || this.opts.store.deletionFenced(row.childThread) ||
         this.taskDependencyFenced(row) || this.opts.identity.list.get(row.target)?.revokedSeq !== undefined) {
       return "permanent";
@@ -5194,7 +5347,7 @@ export class Bosund {
       op === "task_handoff_preview";
     if (durable) this.opts.store.durable(record);
     else record();
-    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" || op === "usage_history_import" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
+    this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === "task_peer_send" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" || op === "usage_history_import" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
     else this.sendMailbox(sealed);
     return true;

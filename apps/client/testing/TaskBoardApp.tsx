@@ -9,6 +9,8 @@
 //   expire=MS  the inbox request's deadline, from now (default 2 h)
 //   kind=plan  the child's approval of tsk_approval is a plan review (default: a tool approval)
 //   approval=0 the source has no signed subtask approval port
+//   receipt=1  accepted target has completed before the parent receives its ack
+//   ahead=1    the target's new attempt is waiting while the parent still shows its earlier approval
 // Every port call is printed in `fixture-calls`; `go-offline` drops the connection. The inbox decision resolves its request.
 import { host, mount, signal, Text, View } from "nsh";
 import type { RecordBody } from "@bosun/protocol";
@@ -35,6 +37,10 @@ const CARDS: { id: string; state: string; machine?: string; extra?: Record<strin
   { id: "done", state: "done", extra: { result: { summary: "Synthetic result: 12 checks passed" } } },
   { id: "failed", state: "failed", extra: { reason: "runtime_logged_out" } },
 ];
+if (params.receipt) CARDS.push({ id: "remote", state: "requested", extra: {
+  summary: "Waiting for target machine", childThread: "thr_remote",
+  ...(params.receipt === "retry" && { attempt: "tsk_remote.a2" }),
+} });
 const ENDED = Number(params.ended ?? 0);
 const WAITING = new Set(["approval", "question"]);
 
@@ -62,6 +68,16 @@ mount(() => {
   const inbox = (changed: () => void): IncomingTaskSource => {
     let entries: IncomingTaskEntry[] = params.empty ? [] : [incoming({ target: "dev-vm", source: "mbp", task: "tsk_far", attempt: "tsk_far.a1",
       request: "req_far", textPreview: "Synthetic request from another machine", expiresAt: Date.now() + Number(params.expire ?? 2 * 3_600_000) })];
+    if (params.receipt) {
+      const { request } = incoming({ task: "tsk_remote", attempt: "tsk_remote.a1" });
+      entries = [{ request, state: "resolved", decision: "accept", decidedBy: "this-device", at: Date.now(),
+        availability: "ready", canRemember: false }];
+    }
+    if (params.ahead) {
+      const { request } = incoming({ task: "tsk_approval", attempt: "tsk_approval.a2", request: "req_ahead" });
+      entries = [{ request, state: "resolved", decision: "accept", decidedBy: "this-device", at: Date.now(),
+        availability: "ready", canRemember: false }];
+    }
     return {
       snapshot: () => entries,
       async decide({ request, decision, remember }) {
@@ -77,12 +93,34 @@ mount(() => {
   };
   class Source extends FakeDataSource {
     override async threads() {
-      return (await super.threads()).map(thread => {
+      const threads = (await super.threads()).map(thread => {
         if (thread.id !== "t-pay") return thread;
         const projected = summarize(thread.id, thread.location.machineId, [...records(), ...receipts]).subtasks;
         const byId = new Map(projected.map(task => [task.id, task]));
         return { ...thread, subtasks: thread.subtasks.map(task => byId.get(task.id) ?? task) };
       });
+      if (params.receipt) {
+        const { summary, seq } = await super.thread("pay-st1");
+        return [...threads, {
+          ...summary, seq, id: "thr_remote", badge: null, waiting: [],
+          location: { ...summary.location, machineId: "dev-vm", runtime: "Codex" as const },
+          delegatedRun: { status: "completed" as const, at: Date.now() },
+          relationshipHeader: {
+            parent: { thread: "t-pay", task: "tsk_remote", attempt: "tsk_remote.a1" },
+            imported: false, previous: [],
+          },
+        }];
+      }
+      if (!params.ahead) return threads;
+      const { summary, seq } = await super.thread("pay-st1");
+      return [...threads, {
+        ...summary, seq, badge: "waiting_approval" as const, waiting: ["approval" as const],
+        delegatedRun: { status: "waiting" as const, at: Date.now() },
+        relationshipHeader: {
+          parent: { thread: "t-pay", task: "tsk_approval", attempt: "tsk_approval.a2" },
+          imported: false, previous: [],
+        },
+      }];
     }
 
     override async machines() {

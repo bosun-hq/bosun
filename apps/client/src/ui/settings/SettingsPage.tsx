@@ -6,7 +6,7 @@ import { titleBar } from "nsh/desktop";
 import { ChromeBar } from "../WindowChrome";
 import { closeGuard } from "../closeGuard";
 import { Choice, MachineTabs, Segments, Unavailable } from "./parts";
-import { RUNTIMES } from "../../data/runtime-registry";
+import { VISIBLE_RUNTIMES } from "../../data/runtime-registry";
 import { UsageSourcesPage } from "./UsageSources";
 import { McpSections } from "./McpSection";
 import { ScratchSection } from "./ScratchSection";
@@ -48,13 +48,13 @@ const groups = ["账号", "Agent 与环境", "应用", "数据与工具"];
 type NavItem = { id: Page; label: string; icon: SettingsIconName; group: number; keywords: string };
 const navigation: NavItem[] = [
   { id: "account", label: "账号与设备", icon: "user", group: 0, keywords: "登录方式 同步 中继 恢复码 密钥 退出" },
-  { id: "runtimes", label: "运行时", icon: "runtimes", group: 1, keywords: "智能体 agent 登录命令 版本更新 执行配置 " + RUNTIMES.map(rt => rt.label).join(" ") },
+  { id: "runtimes", label: "运行时", icon: "runtimes", group: 1, keywords: "智能体 agent 登录命令 版本更新 执行配置 " + VISIBLE_RUNTIMES.map(rt => rt.label).join(" ") },
   { id: "machines", label: "机器与服务", icon: "monitor", group: 1, keywords: "本机 bosund 重命名 自动清理 防休眠 局域网 私网直连 接收策略" },
   { id: "projects", label: "项目与工作区", icon: "folder", group: 1, keywords: "仓库 工作树 临时目录 scratch" },
   { id: "permissions", label: "权限与 MCP", icon: "shield", group: 1, keywords: "审批规则 服务器 允许 询问 禁止" },
   { id: "general", label: "通用与外观", icon: "contrast", group: 2, keywords: "主题 配色 深色 浅色 跟随系统 发送快捷键 窗口标题" },
   { id: "chat", label: "对话与通知", icon: "chat", group: 2, keywords: "聊天 草稿 排队 插话 子任务 工具调用 执行位置 锁屏 屏幕阅读器 播报 用量上限" },
-  { id: "usage-sources", label: "用量与来源", icon: "usage", group: 3, keywords: "图表样式 泳道 堆叠 累计 矩阵 中转站 HTTP JSON API Key 余额" },
+  { id: "usage-sources", label: "用量与来源", icon: "usage", group: 3, keywords: "用量权限 隐私 授权 Agent 图表样式 泳道 堆叠 累计 矩阵 中转站 HTTP JSON API Key 余额 " + VISIBLE_RUNTIMES.map(rt => rt.label).join(" ") },
   { id: "privacy", label: "隐私、存储与导入", icon: "privacy", group: 3, keywords: "隐私与加密 本地缓存 发布网站 从 T3 Code 导入 关于 版本" },
 ];
 const parent: Partial<Record<SettingsSection, Page>> = {
@@ -102,7 +102,7 @@ export function SettingsPage(props: SettingsPageProps) {
   // The moment the Mac becomes a machine of the account (the install just succeeded), 这台 Mac stays selected as that machine: the person
   // stays on the page where they pressed 安装本机服务 instead of landing on another machine.
   const selectedId = () => selectedMachine() === THIS_MAC && thisMacListed() ? props.localService!.device()! : selectedMachine();
-  const machine = () => thisMacSelected() ? undefined : props.store.machines().find(machine => machine.id === selectedId()) ?? props.store.machines()[0];
+  const machine = () => thisMacSelected() ? undefined : props.store.allMachines().find(machine => machine.id === selectedId()) ?? props.store.machines()[0] ?? props.store.allMachines()[0];
   const servicePage = () => page() === "machines" && !!props.localService
     && (thisMacSelected() || (thisMacListed() && machine()?.id === props.localService.device()));
   const serviceClose = closeGuard({ active: servicePage, close: props.close });
@@ -112,7 +112,7 @@ export function SettingsPage(props: SettingsPageProps) {
   const visibleTabs = () => (tabs[currentPage()] ?? []).filter(tab => tab.value !== "publish" || !!props.store.source.artifactPublisher || !!props.pages?.publish);
   const matches = (label: string) => label.toLowerCase().includes(search().trim().toLowerCase());
   const listed = (item: NavItem) => matches(item.label) || matches(item.keywords)
-    || (item.id === "machines" && (props.store.machines().some(machine => matches(machine.name)) || (thisMacEntry() && matches("这台 Mac"))));
+    || (item.id === "machines" && (props.store.allMachines().some(machine => matches(machine.name)) || (thisMacEntry() && matches("这台 Mac"))));
   const nothingListed = () => !!search().trim() && !navigation.some(listed);
   const compact = () => !platform.desktop || windowSize().width < 768;
   const select = (id: SettingsSection) => {
@@ -128,6 +128,9 @@ export function SettingsPage(props: SettingsPageProps) {
   const target = (section: "mcp" | "projects") => machinesFor(section).find(m => m.id === selectedId()) ?? machinesFor(section)[0];
   let scroll: ScrollRef | undefined;
   effect(() => select(props.initialPage ?? "chat"));
+  effect(() => {
+    if (props.initialMachine) selectedMachine.set(props.initialMachine);
+  });
   effect(() => { page(); selectedMachine(); loginMethods(); scroll?.scrollTo({y: 0, animated: false}); });
   effect(() => { if (page() === "import") void props.store.refreshT3Reports(); });
   const reset = async () => {
@@ -203,6 +206,22 @@ export function SettingsPage(props: SettingsPageProps) {
                     <Text ref={measured(`desk:settings-machine-label:${entry().id}`)} class="min-w-0 flex-1 truncate text-[13px] font-medium text-subtitle" classList={{ "text-description": !entry().online, "text-title": page() === "machines" && machine()?.id === entry().id }}>{entry().name}</Text>
                   </View>
                 }</Each>
+                <If when={props.store.inactiveMachines().some(entry => !search().trim() || matches(entry.machine.name) || matches("机器") || matches("已停用") || matches("已合并"))}>
+                  <View testID="settings-inactive-machines" class="mt-1.5 gap-0.5 border-t border-hairline pt-1.5">
+                    <Text class="px-2 pb-0.5 text-[11px] font-medium text-description">已停用 / 已合并</Text>
+                    <Each of={props.store.inactiveMachines().filter(entry => !search().trim() || matches(entry.machine.name) || matches("机器") || matches("已停用") || matches("已合并"))}>{entry =>
+                      <View testID={`settings-machine:${entry().machine.id}`} role="button" accessibilityLabel={`${entry().machine.name}，${entry().reason === "superseded" ? "已合并" : entry().machine.presenceUnknown ? "在线状态未知，已停用" : "已停用"}`}
+                        accessibilityState={{ selected: page() === "machines" && machine()?.id === entry().machine.id }}
+                        onPress={() => { selectedMachine.set(entry().machine.id); select("machines"); }}
+                        class="h-7 min-w-0 flex-row items-center gap-1.5 rounded-[7px] px-2 hover:bg-fill-weak active:bg-fill focus-visible:ring-2 focus-visible:ring-ring"
+                        classList={{ "bg-fill": page() === "machines" && machine()?.id === entry().machine.id }}>
+                        <Dot color="bg-fill-strong" />
+                        <Text class="min-w-0 flex-1 truncate text-[12.5px] text-description" classList={{ "font-medium text-title": page() === "machines" && machine()?.id === entry().machine.id }}>{entry().machine.name}</Text>
+                        <Text class="shrink-0 text-[10.5px] text-helper">{entry().reason === "superseded" ? "已合并" : entry().machine.presenceUnknown ? "状态未知 · 已停用" : "已停用"}</Text>
+                      </View>
+                    }</Each>
+                  </View>
+                </If>
                 <If when={thisMacEntry() && (!search().trim() || matches("这台 Mac") || matches("机器"))}>
                   <View testID="settings-machine:this-mac" role="button" accessibilityLabel="这台 Mac"
                     accessibilityState={{ selected: page() === "machines" && thisMacSelected() }}
@@ -256,9 +275,16 @@ export function SettingsPage(props: SettingsPageProps) {
       </ChromeBar>
       <If when={compact()}><View class="gap-2 px-3 pb-3">
         <Choice id="settings-section" label="设置页面" value={currentPage()} options={navigation.map(item => ({ value: item.id, label: item.label }))} onChange={select} />
-        <If when={page() === "machines" && (props.store.machines().length > 0 || thisMacEntry())}>
+        <If when={page() === "machines" && (props.store.allMachines().length > 0 || thisMacEntry())}>
           <Choice id="settings-machine-select" label="机器" value={thisMacSelected() ? THIS_MAC : machine()?.id ?? ""}
-            options={[...props.store.machines().map(item => ({ value: item.id, label: item.name })), ...(thisMacEntry() ? [{ value: THIS_MAC, label: "这台 Mac" }] : [])]}
+            options={[
+              ...props.store.machines().map(item => ({ value: item.id, label: item.name })),
+              ...props.store.inactiveMachines().map(entry => ({
+                value: entry.machine.id,
+                label: `${entry.machine.name}（${entry.reason === "superseded" ? "已合并" : "已停用"}）`,
+              })),
+              ...(thisMacEntry() ? [{ value: THIS_MAC, label: "这台 Mac" }] : []),
+            ]}
             onChange={selectedMachine.set} />
         </If>
       </View></If>
@@ -281,12 +307,12 @@ export function SettingsPage(props: SettingsPageProps) {
           <If when={page() === "chat"}><ChatPage store={props.store} /></If>
           <If when={page() === "machines" && machine()}>{() => <MachinePage machine={machine()!} store={props.store}
             localService={thisMacListed() && machine()!.id === props.localService?.device() ? props.localService : undefined}
-            onRemove={target => removal.set({ target, last: props.store.machines().length === 1 })} />}</If>
+            onRemove={target => removal.set({ target, last: props.store.allMachines().length === 1 })} />}</If>
           <If when={page() === "machines" && thisMacSelected()}>{() => <ThisMacPage service={props.localService!} />}</If>
           <If when={page() === "machines" && !machine() && !thisMacSelected()}><Text class="text-sm text-description">还没有连接机器</Text></If>
           <If when={page() === "account" && !loginMethods()}>
             <If when={!props.account && props.onSignIn} else={
-              <AccountPage account={props.account && withLiveState(props.account, props.store.machines(), props.store.connection())} addDevice={props.addDevice}
+              <AccountPage account={props.account && withLiveState(props.account, props.store.allMachines(), props.store.connection(), props.store.source.commandActions?.renameMachine)} addDevice={props.addDevice}
                 removalNote={(id) => props.store.paused.removalNote(id)}
                 openLoginMethods={props.account?.loginMethodsPort ? () => loginMethods.set(true) : undefined} />
             }>

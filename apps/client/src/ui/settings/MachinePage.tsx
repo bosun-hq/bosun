@@ -1,8 +1,11 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, untracked, View } from "nsh";
 import type { WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { IncomingTaskEntry } from "../../data/incoming-tasks";
 import type { Machine } from "../../data/types";
 import type { Store } from "../../store";
-import { Button, Dot } from "../kit";
+import { IncomingTasks, useIncomingClock } from "../IncomingTasks";
+import { isPendingOffer, pendingIncomingCount } from "../incomingTasksModel";
+import { Badge, Button, Dot } from "../kit";
 import { Glyph } from "./AccountPage";
 import { machineEditor } from "./machine-editor";
 import { cleanupOptions, machineStatus } from "./machine-model";
@@ -95,12 +98,73 @@ function PrivateNetworkRow(props: { machine: Machine; store: Store }) {
   </If>;
 }
 
+function MachineIncomingSection(props: { machine: Machine; store: Store; inbox: NonNullable<Store["incomingTasks"]> }) {
+  const now = useIncomingClock(props.inbox);
+  const showAll = signal(false);
+  let lastMachine = props.machine.id;
+  effect(() => {
+    const id = props.machine.id;
+    if (id !== lastMachine) {
+      lastMachine = id;
+      showAll.set(false);
+    }
+  });
+  // Enable signed desktop approvals while the Settings incoming inbox is on screen without clobbering sibling surfaces.
+  effect(() => props.store.enterIncomingSurface());
+  const allEntries = () => props.inbox.entries();
+  const machineEntries = computed(() => allEntries().filter(entry => entry.request.target === props.machine.id));
+  const otherEntries = computed(() => allEntries().filter(entry => entry.request.target !== props.machine.id));
+  const showingAll = () => showAll() || !!props.store.incomingFocus() || (machineEntries().length === 0 && allEntries().length > 0);
+  const visibleEntries = computed(() => showingAll() ? allEntries() : machineEntries());
+  const visible = signal<readonly IncomingTaskEntry[]>(untracked(visibleEntries));
+  effect(() => { visible.set(visibleEntries()); });
+  const scopedInbox: NonNullable<Store["incomingTasks"]> = {
+    ...props.inbox,
+    entries: visible,
+  };
+  const pendingCount = computed(() => pendingIncomingCount(visibleEntries(), now()));
+  const otherPendingCount = computed(() => otherEntries().filter(entry => isPendingOffer(entry, now())).length);
+  return (
+    <View testID="settings-machine-incoming">
+      <Section
+        title="收到的跨机任务"
+        action={
+          <View class="flex-row items-center gap-2">
+            <If when={pendingCount() > 0}>
+              <Badge testID="settings-machine-incoming-badge" text={`待处理 ${pendingCount()}`} tone="warning" />
+            </If>
+            <If when={machineEntries().length > 0 && otherEntries().length > 0 && !props.store.incomingFocus()}>
+              <Button
+                testID="settings-machine-incoming-scope"
+                label={showAll() ? "只看当前机器" : (otherPendingCount() > 0 ? `查看全部（另 ${otherPendingCount()} 条待处理）` : "查看全部机器")}
+                variant="tertiary"
+                compact
+                onPress={() => showAll.update(value => !value)}
+              />
+            </If>
+          </View>
+        }
+      >
+        <View class="gap-2">
+          <If when={!showAll() && !props.store.incomingFocus() && machineEntries().length === 0 && allEntries().length > 0}>
+            <Text testID="settings-machine-incoming-other-hint" class="text-xs leading-4 text-description">
+              当前机器暂无请求，以下显示账号下发往其他机器的接单请求。
+            </Text>
+          </If>
+          <IncomingTasks store={props.store} inbox={scopedInbox} />
+        </View>
+      </Section>
+    </View>
+  );
+}
+
 /** Machine status, local service, intake and removal sections, and workspace cleanup. */
 export function MachinePage(props: { machine: Machine; store?: Store; onRemove?: (target: RemovalTarget) => void;
   /** Given only to the page of this Mac, and only where the host supplies the local-service port. */ localService?: LocalService }) {
   const status = () => machineStatus(props.machine);
   const editor = props.store ? machineEditor(() => props.machine, props.store) : undefined;
   const renaming = signal<RenameTarget | null>(null);
+  const inactive = () => props.store?.inactiveMachines().find(entry => entry.machine.id === props.machine.id);
   return <View testID="settings-machine-page" class="gap-8">
     <View class="flex-row items-center gap-4">
       <View class="h-14 w-14 shrink-0 items-center justify-center"><Glyph name={props.machine.os === "Linux" ? "server" : /mini/i.test(props.machine.name) ? "mini" : "notebook"} size={24} /></View>
@@ -116,13 +180,40 @@ export function MachinePage(props: { machine: Machine; store?: Store; onRemove?:
       </View>
       <View class="shrink-0">
         <Button testID="settings-machine-rename" label="重命名" variant="tertiary" compact
-          disabled={!editor || !editor.controls().rename.enabled || editor.busy()} onPress={() => renaming.set({ id: props.machine.id, name: props.machine.unnamed ? "" : props.machine.name })} />
+          disabled={!editor || !editor.controls().rename.enabled || editor.busy()} onPress={() => renaming.set({ id: props.machine.id, name: props.machine.unnamed ? "" : (props.machine.rawName ?? props.machine.name) })} />
       </View>
     </View>
+    <If when={inactive()}>{entry => (
+      <View testID={entry().reason === "superseded" ? "settings-machine-superseded-banner" : "settings-machine-retired-banner"}
+        class="flex-row flex-wrap items-center justify-between gap-3 rounded-xl border border-hairline bg-fill-weak px-4 py-3">
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text class="text-sm font-medium text-title">
+            {entry().reason === "superseded"
+              ? `已自动归并至在线机器 ${(entry() as { reason: "superseded"; by: Machine }).by.name}`
+              : props.machine.presenceUnknown
+                ? "已停用并隐藏（在线状态未知）"
+                : "此离线设备已停用并隐藏"}
+          </Text>
+          <Text class="text-xs leading-4 text-description">
+            {entry().reason === "superseded"
+              ? `该离线记录与 ${(entry() as { reason: "superseded"; by: Machine }).by.name} 共享已校验的物理日志来源，已从在线数量与实时额度中归并；历史对话与用量已保留。`
+              : props.machine.presenceUnknown
+                ? "当前无法确认该设备是否在线；它已从在线数量与实时额度中隐藏，历史对话与用量仍完整保留。"
+                : "该设备不再计入在线数量或实时额度离线提示，历史对话与用量仍完整保留。"}
+          </Text>
+        </View>
+        <If when={entry().reason === "retired" && props.store}>
+          <Button testID="settings-machine-restore" label="恢复显示" variant="secondary" compact
+            onPress={() => props.store!.restoreMachine(props.machine.id)} />
+        </If>
+      </View>
+    )}</If>
     <If when={props.localService}>{service => <LocalServiceSection service={service()} />}</If>
     <If when={props.store}>{store => <>
       <PrivateNetworkRow machine={props.machine} store={store()} />
       <WorkspaceCleanupRow machine={props.machine} store={store()} />
+      <If when={store().incomingTasks}>{inbox =>
+        <MachineIncomingSection machine={props.machine} store={store()} inbox={inbox()} />}</If>
       <IntakeSections machine={props.machine} store={store()} editor={editor!}
         onRemove={props.onRemove} />
     </>}</If>

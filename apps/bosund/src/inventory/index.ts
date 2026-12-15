@@ -27,7 +27,6 @@ import {
 } from "./types.ts";
 import { CLAUDE } from "../runtimes/claude.ts";
 import { CODEX } from "../runtimes/codex.ts";
-import { OPENCODE } from "../runtimes/opencode.ts";
 import type { QuotaRuntime } from "./runtime-quota-cadence.ts";
 
 export * from "./types.ts";
@@ -65,9 +64,6 @@ export function defaultUsageSources(env: Env = process.env): UsageSources {
   return {
     claudeProjects: [...claudeDirs].map(dir => join(dir, "projects")),
     codexSessions: [join(codexHome, "sessions"), join(codexHome, "archived_sessions")],
-    agyConversations: ["antigravity", "antigravity-cli", "antigravity-ide"].map(name => join(home, ".gemini", name, "conversations")),
-    opencodeDb: join(env.XDG_DATA_HOME || join(home, ".local", "share"), OPENCODE.id, "opencode.db"),
-    grokSessions: join(env.GROK_HOME || join(home, ".grok"), "sessions"),
   };
 }
 

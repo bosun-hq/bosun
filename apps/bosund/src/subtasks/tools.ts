@@ -12,7 +12,7 @@ import { MAX_PEER_MESSAGE_BYTES, MAX_SPAWN_TEXT_BYTES, Subtasks, isTerminal, pro
   type ProfileConsent, type Spawn } from "./index.ts";
 import { profileChildTarget } from "./user-retry.ts";
 import { waitForAttempts } from "./wait.ts";
-import type { DeliveryState, SubmissionReply, TaskDeliverySession } from "./journal.ts";
+import type { DeliveryState, SubmissionReply, TargetAttempt, TaskDeliverySession } from "./journal.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
 const ids = z.array(id).min(1).max(32);
@@ -191,6 +191,8 @@ export interface TaskTarget {
   runtimes: { id: string; models: string[]; loggedIn: boolean; limited: boolean; profiles?: ProfileId[] }[];
   projects: { id: string; name: string; remote?: string }[];
   policy: "accept" | "ask" | "reject" | "unknown";
+  /** Verified effective permission ceiling advertised by the target machine's task policy. */
+  maxMode?: BosunMode;
   taskRefCopies?: true;
   worktreeWorkspace?: true;
   /** The target accepts spawn version 3, an exact start (§§8.4.1, 11.5). */
@@ -223,6 +225,11 @@ export interface TaskToolsHost {
   submitResult?(caller: TaskCaller, result: unknown, requestId: string | number): TaskResultSubmission | Promise<TaskResultSubmission>;
   hasSecretAccess?(thread: string): boolean;
   auditPeerMessage?(row: ParentAttempt, message: PeerMessage, status: "queued" | "woken" | "delivered"): void;
+  sendRemotePeer?(
+    caller: TaskCaller,
+    target: TargetAttempt,
+    input: { to: string; message: string },
+  ): Promise<{ id: string; from: string; fromAttempt: string; to: string; toAttempt: string; status: "queued" | "woken" }>;
   wake(): void;
 }
 
@@ -449,6 +456,7 @@ export class TaskTools {
   }
 
   waitingFor(row: ParentAttempt): boolean { return this.waiters.has(row.task) || this.waiters.has(row.attempt); }
+  hasPeerWaiter(attempt: string): boolean { return (this.peerWaiters.get(attempt)?.size ?? 0) > 0; }
 
   private statusReply(caller: TaskCaller, rows: readonly ParentAttempt[], timedOut = false): ToolReply {
     live(caller);
@@ -496,7 +504,7 @@ export class TaskTools {
    */
   private listedTarget(target: TaskTarget) {
     const { taskRefCopies: _internal, taskOrchestrationV1: _version, defaultModels: _defaults, taskProfileChildren: _children,
-      worktreeBaseExact: _exact, pauseActions: _pause, ...listed } = target;
+      worktreeBaseExact: _exact, pauseActions: _pause, maxMode: _maxMode, ...listed } = target;
     const runtimes = target.runtimes.flatMap(({ profiles: _profiles, ...runtime }) => {
       if (!this.tasks.journal.profiles) return [runtime];
       const profile = runtimeProfile(runtime.id);
@@ -655,12 +663,13 @@ export class TaskTools {
     if (include && !dependencies.length) throw new TaskToolError("dependency_invalid");
     const peerList = peers ?? [];
     if (peerList.length) {
-      if (!this.tasks.isLocalTarget(target)) throw new TaskToolError("unsupported_target");
+      const activeTargets = new Set(this.host.targets().map(candidate => candidate.device));
+      if (!activeTargets.has(target)) throw new TaskToolError("unknown_target");
       if (new Set(peerList).size !== peerList.length) throw new TaskToolError("invalid");
       for (const peer of peerList) {
         const existing = this.tasks.parent(peer);
         if (!existing || existing.parentThread !== caller.thread) throw new TaskToolError("unknown_task");
-        if (!this.tasks.isLocalTarget(existing.target)) throw new TaskToolError("unsupported_target");
+        if (!activeTargets.has(existing.target)) throw new TaskToolError("unsupported_target");
       }
     }
     const profile = this.profileFor(runtime);
@@ -711,6 +720,7 @@ export class TaskTools {
     }
 
     // 2. Resolve dependsOn and peers against intra-batch clientKeys and existing parentThread tasks.
+    const activeTargets = new Set(this.host.targets().map(candidate => candidate.device));
     const resolvedDeps: string[][] = [];
     const resolvedPeers: string[][] = [];
     const intraEdges: number[][] = Array.from({ length: specs.length }, () => []);
@@ -744,7 +754,7 @@ export class TaskTools {
       resolvedDeps.push(depIds);
 
       const rawPeers = item.peers ?? [];
-      if (rawPeers.length && !this.tasks.isLocalTarget(item.target)) throw new TaskToolError("unsupported_target");
+      if (rawPeers.length && !activeTargets.has(item.target)) throw new TaskToolError("unknown_target");
       if (new Set(rawPeers).size !== rawPeers.length) throw new TaskToolError("invalid");
       const peerIds: string[] = [];
       const seenPeers = new Set<string>();
@@ -752,7 +762,7 @@ export class TaskTools {
         const sibling = keyToIndex.get(ref);
         if (sibling !== undefined) {
           if (sibling === i) throw new TaskToolError("invalid");
-          if (!this.tasks.isLocalTarget(specs[sibling]!.target)) throw new TaskToolError("unsupported_target");
+          if (!activeTargets.has(specs[sibling]!.target)) throw new TaskToolError("unknown_target");
           const peerTask = taskIds[sibling]!;
           if (seenPeers.has(peerTask)) throw new TaskToolError("invalid");
           seenPeers.add(peerTask);
@@ -760,7 +770,7 @@ export class TaskTools {
         } else {
           const existing = this.tasks.parent(ref);
           if (!existing || existing.parentThread !== caller.thread) throw new TaskToolError("unknown_task");
-          if (!this.tasks.isLocalTarget(existing.target)) throw new TaskToolError("unsupported_target");
+          if (!activeTargets.has(existing.target)) throw new TaskToolError("unsupported_target");
           if (seenPeers.has(existing.task)) throw new TaskToolError("invalid");
           seenPeers.add(existing.task);
           peerIds.push(existing.task);
@@ -936,10 +946,35 @@ export class TaskTools {
     return row;
   }
 
+  private resolveRemotePeerCaller(caller: TaskCaller): TargetAttempt | null {
+    if (!caller.child) return null;
+    const target = caller.attempt
+      ? this.tasks.journal.target(caller.attempt)
+      : this.tasks.journal.targets().find(row => row.childThread === caller.thread) ?? null;
+    if (!target || target.childThread !== caller.thread || (caller.task && target.task !== caller.task)) {
+      return null;
+    }
+    if (target.parent === this.tasks.localMachine) return null;
+    const targetState = this.tasks.targetPeerCallerState(target.attempt, caller.run, caller.runtimeGen);
+    if (targetState === "closed") throw new TaskToolError("closed");
+    if (targetState === "stale_attempt") throw new TaskToolError("stale_attempt");
+    return target;
+  }
+
   private async sendToPeer(caller: TaskCaller, input: Input<"send_to_peer">) {
-    const fromRow = this.resolvePeerCaller(caller);
+    if (!caller.child) throw new TaskToolError("denied");
     if (this.host.hasSecretAccess?.(caller.thread)) throw new TaskToolError("denied");
     if (redactHistoryText(input.message) !== input.message) throw new TaskToolError("denied");
+    const localParent = caller.attempt
+      ? this.tasks.journal.parent(caller.attempt)
+      : this.tasks.journal.parentByChildThread(caller.thread);
+    if (!localParent) {
+      const remote = this.resolveRemotePeerCaller(caller);
+      if (!remote) throw new TaskToolError("denied");
+      if (!this.host.sendRemotePeer) throw new TaskToolError("unavailable");
+      return await this.host.sendRemotePeer(caller, remote, input);
+    }
+    const fromRow = this.resolvePeerCaller(caller);
     if (!fromRow.peers?.includes(input.to)) throw new TaskToolError("peer_denied");
     const targetRow = this.tasks.parent(input.to);
     if (!targetRow || targetRow.parentThread !== fromRow.parentThread) throw new TaskToolError("peer_denied");
@@ -963,6 +998,20 @@ export class TaskTools {
   }
 
   private async readPeerInbox(caller: TaskCaller, input: Input<"read_peer_inbox">) {
+    if (!caller.child) throw new TaskToolError("denied");
+    const localParent = caller.attempt
+      ? this.tasks.journal.parent(caller.attempt)
+      : this.tasks.journal.parentByChildThread(caller.thread);
+    if (!localParent) {
+      const remote = this.resolveRemotePeerCaller(caller);
+      if (!remote) throw new TaskToolError("denied");
+      return {
+        task: remote.task,
+        attempt: remote.attempt,
+        messages: [],
+        ...(input.wait && { timedOut: true }),
+      };
+    }
     const row = this.resolvePeerCaller(caller);
     const markRead = input.markRead !== false;
     const includeRead = input.includeRead === true;
@@ -1060,7 +1109,13 @@ export class TaskTools {
     const machine = this.target(target, project, runtime, model);
     if ((original.returns !== undefined || (original.orchestrationVersion === 1 && original.workspace === "worktree")) &&
         !machine.taskOrchestrationV1) throw new TaskToolError("unsupported_target");
-    if (delegate.peers?.length && !this.tasks.isLocalTarget(target)) throw new TaskToolError("unsupported_target");
+    if (delegate.peers?.length) {
+      const activeTargets = new Set(this.host.targets().map(candidate => candidate.device));
+      for (const peer of delegate.peers) {
+        const existing = this.tasks.parent(peer);
+        if (existing && !activeTargets.has(existing.target)) throw new TaskToolError("unsupported_target");
+      }
+    }
     // The inherited profile is dropped and resolved again from the runtime the new attempt runs on.
     const profile = this.profileFor(runtime);
     const mode = profile ? this.profileMode(caller, target, original.mode)

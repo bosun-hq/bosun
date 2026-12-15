@@ -69,24 +69,25 @@ for (const failure of ["account", "version"] as const) test(`failed Codex ${fail
 test("local discovery completes before CLI usage, but only after all runtime checks", async () => {
   const f = await fixture({ signedRelay: true, activatedAccountKey: true });
   const finishScan = Promise.withResolvers<void>();
-  const cli = join(f.dir, "opencode");
+  const cli = join(f.dir, "agy");
   const release = join(f.dir, "release");
   const started = join(f.dir, "started");
   try {
     writeFileSync(cli, `#!/bin/sh
 set -eu
 dir=$(dirname "$0")
-[ "$*" = "stats --days 0 --json" ]
+[ "$*" = "usage --json" ]
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]
 touch "$dir/started"
 while [ -d "$dir" ] && [ ! -e "$dir/release" ]; do sleep 0.05; done
-echo '{"tokens":{"input":321}}'
+echo '{"status":"SUCCESS","num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.82,"reset_time":"2026-12-20T17:00:00Z"}]}]}}}'
 `);
     chmodSync(cli, 0o700);
     const rows: RuntimeInventory[] = [];
     const inventory: DiscoveryInventory = {
       async refreshRuntimes(_skipQuota, onAvailable) {
         if (!rows.length) {
-          rows.push({ id: "opencode", name: "OpenCode", installed: true, path: cli, version: "2.0.20",
+          rows.push({ id: "agy", name: "Antigravity", installed: true, path: cli, version: "1.5.25",
             login: "logged_in", accounts: [], health: { ok: true, checkedAt: Date.now(), failure: null } });
           onAvailable?.();
           await finishScan.promise;
@@ -103,29 +104,40 @@ echo '{"tokens":{"input":321}}'
       const row = f.client.inbox.findLast(msg => msg.t === "disc" && msg.author === f.machine.device);
       return row && openDiscovery(row, { list: f.client.list, accountKeys: keys }).inventory;
     };
-    const opencode = () => readRuntimeSummaries(latest()?.runtimes)?.find(row => row.id === "opencode");
+    const agy = () => readRuntimeSummaries(latest()?.runtimes)?.find(row => row.id === "agy");
     await f.bosund({ discovery: { name: "First scan", inventory, publishInitialRuntimes: true } });
     f.client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: f.account }));
     await until(() => latest()?.runtimeScanPending === true, 3_000, "partial CLI inventory");
-    expect(latest()?.runtimes?.map(row => row.id)).toEqual(["opencode"]);
+    expect(latest()?.runtimes?.map(row => row.id)).toEqual(["agy"]);
     expect(existsSync(started)).toBe(false);
     finishScan.resolve();
     await until(() => existsSync(started), 3_000, "native usage started");
     await until(() => latest()?.runtimes?.length === 2 && !latest()?.runtimeScanPending, 3_000, "complete CLI inventory before usage");
     expect(latest()?.runtimes?.find(row => row.id === "codex")?.login).toBe("logged_out");
-    expect(opencode()?.nativeUsage).toBeUndefined();
+    expect(agy()?.nativeUsage).toBeUndefined();
+    expect(agy()?.quotaGroups).toBeUndefined();
     expect(await f.client.call({ op: "runtime_refresh" })).toMatchObject({ outcome: "accepted" });
     writeFileSync(release, "");
-    await until(() => opencode()?.nativeUsage?.[0]?.value === 321, 3_000, "usage published separately");
+    await until(() => agy()?.nativeUsage?.[0]?.value === 82, 3_000, "usage published separately");
+    expect(agy()?.quotaGroups).toEqual([
+      {
+        key: "gemini",
+        label: "Gemini 模型",
+        windows: [expect.objectContaining({ window: "five_hour", remaining: 0.82, limited: false })],
+      },
+    ]);
     expect(latest()?.runtimeScanPending).toBeUndefined();
-    // A new login result must not pick up readings from the previous signed-in row.
+    // A new login result must not pick up readings or quotaGroups from the previous signed-in row.
     rows[0] = { ...rows[0]!, login: "logged_out" };
     expect(await f.client.call({ op: "runtime_refresh" })).toMatchObject({ outcome: "accepted" });
-    await until(() => opencode()?.login === "logged_out", 3_000, "sign-out published");
+    await until(() => agy()?.login === "logged_out", 3_000, "sign-out published");
     for (const msg of f.client.inbox) {
       if (msg.t !== "disc" || msg.author !== f.machine.device) continue;
-      const row = openDiscovery(msg, { list: f.client.list, accountKeys: keys }).inventory.runtimes?.find(rt => rt.id === "opencode");
-      if (row?.login === "logged_out") expect(row.nativeUsage).toBeUndefined();
+      const row = openDiscovery(msg, { list: f.client.list, accountKeys: keys }).inventory.runtimes?.find(rt => rt.id === "agy");
+      if (row?.login === "logged_out") {
+        expect(row.nativeUsage).toBeUndefined();
+        expect(row.quotaGroups).toBeUndefined();
+      }
     }
   } finally {
     finishScan.resolve();

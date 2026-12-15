@@ -4,7 +4,10 @@
 // verification (or inherited dev socketpair), Ed25519 challenge-response against the signed
 // DeviceList, and daemonInstanceId fencing.
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync,
+  rmSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { blobCiphertextBytes, canonicalize, ed25519Verify, isBlobId, recordHash } from "@bosun/crypto";
@@ -38,6 +41,11 @@ const MAX_LOCAL_BLOB_CHUNK_BYTES = 768 * 1024;
 const PAGE_SIZE = 200;
 const ACCTS_PAGE_SIZE = 64;
 const TEAM_ID_RE = /^[A-Z0-9]{10}$/;
+export const PEER_CODESIGN_CACHE_TTL_MS = 60_000;
+export const PEER_CODESIGN_CACHE_MAX = 128;
+export const BLOB_TICKET_TTL_MS = 5 * 60_000;
+const BLOB_TICKET_SWEEP_MS = 60_000;
+const SQLITE_WAL_CHECKPOINT_MS = 5 * 60_000;
 
 function encodeAcctCursor(cursor: number): string {
   const data = new Uint8Array(8);
@@ -71,24 +79,33 @@ export interface LocalPeerVerifierOptions {
   allowUnsignedDev?: boolean;
   platform?: NodeJS.Platform;
   run?: Runner;
+  /** macOS codesign cache TTL in ms. Defaults to 60_000 (60 s). */
+  cacheTtlMs?: number;
+  /** Max entries kept in the macOS codesign cache. Defaults to 128. */
+  cacheMaxEntries?: number;
+  now?: () => number;
 }
 
 async function readCodesignInfo(
   exe: string,
   run: Runner,
-): Promise<{ identifier: string | null; teamId: string | null } | null> {
+): Promise<{ info: { identifier: string | null; teamId: string | null } | null; cacheable: boolean }> {
   const display = await run(["/usr/bin/codesign", "--display", "--verbose=4", "--", exe], {
     env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
     timeoutMs: 3_000,
   });
-  if (display.exitCode !== 0) return null;
+  if (display.timedOut || display.exitCode === null) return { info: null, cacheable: false };
+  if (display.exitCode !== 0) return { info: null, cacheable: true };
   const out = `${display.stdout}\n${display.stderr}`;
   const idMatch = /^Identifier=(.+)$/m.exec(out);
   const teamMatch = /^TeamIdentifier=(.+)$/m.exec(out);
   const team = teamMatch?.[1]?.trim() ?? null;
   return {
-    identifier: idMatch?.[1]?.trim() ?? null,
-    teamId: team && TEAM_ID_RE.test(team) ? team : null,
+    info: {
+      identifier: idMatch?.[1]?.trim() ?? null,
+      teamId: team && TEAM_ID_RE.test(team) ? team : null,
+    },
+    cacheable: true,
   };
 }
 
@@ -101,10 +118,29 @@ export function createLocalPeerVerifier(opts: LocalPeerVerifierOptions): (peer: 
   const ownUid = opts.ownUid ?? process.getuid?.();
   const run = opts.run ?? runArgv;
   const ownExe = opts.ownExe ?? process.execPath;
+  const cacheTtlMs = opts.cacheTtlMs ?? PEER_CODESIGN_CACHE_TTL_MS;
+  const cacheMaxEntries = opts.cacheMaxEntries ?? PEER_CODESIGN_CACHE_MAX;
+  const now = opts.now ?? Date.now;
   const allowedIds = opts.channel === "staging"
     ? new Set(["dev.bosun.client.staging", "dev.bosun.bosund.staging"])
     : new Set(["dev.bosun.client", "dev.bosun.bosund"]);
   let cachedTeamId: string | null | undefined = opts.expectedTeamId;
+  // Keyed strictly by (pid, startedAt, canonicalExe) — never by bare PID alone — to prevent PID reuse spoofing.
+  const verifiedCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+
+  const putCache = (key: string, allowed: boolean, at: number) => {
+    if (cacheTtlMs <= 0 || cacheMaxEntries <= 0) return;
+    verifiedCache.delete(key);
+    for (const [existingKey, entry] of verifiedCache) {
+      if (entry.expiresAt <= at) verifiedCache.delete(existingKey);
+    }
+    while (verifiedCache.size >= cacheMaxEntries) {
+      const oldest = verifiedCache.keys().next().value;
+      if (oldest === undefined) break;
+      verifiedCache.delete(oldest);
+    }
+    verifiedCache.set(key, { allowed, expiresAt: at + cacheTtlMs });
+  };
 
   return async (peer: LocalPeerInfo): Promise<boolean> => {
     if (ownUid === undefined || peer.uid !== ownUid || !Number.isSafeInteger(peer.pid) || peer.pid <= 0) {
@@ -115,8 +151,8 @@ export function createLocalPeerVerifier(opts: LocalPeerVerifierOptions): (peer: 
 
     if (platform === "darwin") {
       if (cachedTeamId === undefined) {
-        const selfInfo = ownExe && existsSync(ownExe) ? await readCodesignInfo(ownExe, run).catch(() => null) : null;
-        cachedTeamId = selfInfo?.teamId ?? null;
+        const selfRes = ownExe && existsSync(ownExe) ? await readCodesignInfo(ownExe, run).catch(() => null) : null;
+        cachedTeamId = selfRes?.info?.teamId ?? null;
       }
       if (!cachedTeamId) {
         if (!opts.allowUnsignedDev) return false;
@@ -124,14 +160,38 @@ export function createLocalPeerVerifier(opts: LocalPeerVerifierOptions): (peer: 
         return !!st && st.isFile() && (st.uid === ownUid || st.uid === 0) && (st.mode & 0o022) === 0;
       }
       const canonical = resolve(exe);
+      const startedAt = peer.identity?.startedAt;
+      const cacheKey = cacheTtlMs > 0 && cacheMaxEntries > 0 && typeof startedAt === "string" && startedAt.length > 0
+        ? JSON.stringify([peer.pid, startedAt, canonical])
+        : undefined;
+      if (cacheKey !== undefined) {
+        const hit = verifiedCache.get(cacheKey);
+        if (hit) {
+          if (hit.expiresAt > now()) {
+            // Refresh LRU order.
+            verifiedCache.delete(cacheKey);
+            verifiedCache.set(cacheKey, hit);
+            return hit.allowed;
+          }
+          verifiedCache.delete(cacheKey);
+        }
+      }
       const verifyRes = await run(["/usr/bin/codesign", "--verify", "--strict", "--", canonical], {
         env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
         timeoutMs: 3_000,
       }).catch(() => null);
-      if (!verifyRes || verifyRes.exitCode !== 0) return false;
-      const peerInfo = await readCodesignInfo(canonical, run).catch(() => null);
-      if (!peerInfo || !peerInfo.teamId || peerInfo.teamId !== cachedTeamId) return false;
-      return !!peerInfo.identifier && allowedIds.has(peerInfo.identifier);
+      if (!verifyRes || verifyRes.timedOut || verifyRes.exitCode === null) return false;
+      if (verifyRes.exitCode !== 0) {
+        if (cacheKey !== undefined) putCache(cacheKey, false, now());
+        return false;
+      }
+      const displayRes = await readCodesignInfo(canonical, run).catch(() => null);
+      if (!displayRes || !displayRes.cacheable) return false;
+      const peerInfo = displayRes.info;
+      const allowed = !!peerInfo && !!peerInfo.teamId && peerInfo.teamId === cachedTeamId &&
+        !!peerInfo.identifier && allowedIds.has(peerInfo.identifier);
+      if (cacheKey !== undefined) putCache(cacheKey, allowed, now());
+      return allowed;
     }
 
     if (platform === "linux") {
@@ -419,11 +479,53 @@ export class LocalEncryptedBlobStore {
   readonly dir: string;
   private readonly tickets = new Map<string, { blob: string; bytes: number; expiresAt: number; received: number; chunks: Uint8Array[] }>();
   private readonly readTickets = new Map<string, { blob: string; expiresAt: number }>();
+  private readonly ticketTtlMs: number;
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
 
-  constructor(home: string, private readonly now: () => number = Date.now) {
+  constructor(
+    home: string,
+    private readonly now: () => number = Date.now,
+    options: { ticketTtlMs?: number; sweepIntervalMs?: number } = {},
+  ) {
     this.dir = join(home, "blobs");
+    this.ticketTtlMs = options.ticketTtlMs ?? BLOB_TICKET_TTL_MS;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     try { chmodSync(this.dir, 0o700); } catch { /* ignore on tmpfs */ }
+    const sweepMs = options.sweepIntervalMs ?? BLOB_TICKET_SWEEP_MS;
+    if (sweepMs > 0) {
+      this.sweepTimer = setInterval(() => this.sweepExpired(), sweepMs);
+      this.sweepTimer.unref?.();
+    }
+  }
+
+  get pendingUploadTickets(): number { return this.tickets.size; }
+  get pendingReadTickets(): number { return this.readTickets.size; }
+
+  /** Evict expired upload (potentially multi-MiB partial buffers) and read tickets. */
+  sweepExpired(at = this.now()): number {
+    let swept = 0;
+    for (const [ticket, entry] of this.tickets) {
+      if (entry.expiresAt < at) {
+        entry.chunks.length = 0;
+        this.tickets.delete(ticket);
+        swept++;
+      }
+    }
+    for (const [ticket, entry] of this.readTickets) {
+      if (entry.expiresAt < at) {
+        this.readTickets.delete(ticket);
+        swept++;
+      }
+    }
+    return swept;
+  }
+
+  close(): void {
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
+    for (const entry of this.tickets.values()) entry.chunks.length = 0;
+    this.tickets.clear();
+    this.readTickets.clear();
   }
 
   private pathFor(blob: string): string {
@@ -437,28 +539,36 @@ export class LocalEncryptedBlobStore {
   }
 
   reserve(blob: string, bytes: number): { exists: true } | { exists: false; ticket: string; expiresAt: number } {
+    this.sweepExpired();
     if (!isBlobId(blob) || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 64 * 1024 * 1024) {
       throw new ProtocolError("invalid", "invalid blob reservation");
     }
     if (this.has(blob)) return { exists: true };
     // 32 random bytes -> 43-char base64url ticket matching BlobTransfer's isBlobId(ticket) check.
     const ticket = b64u(crypto.getRandomValues(new Uint8Array(32)));
-    const expiresAt = this.now() + 300_000;
+    const expiresAt = this.now() + this.ticketTtlMs;
     this.tickets.set(ticket, { blob, bytes, expiresAt, received: 0, chunks: [] });
     return { exists: false, ticket, expiresAt };
   }
 
   issueReadTicket(blob: string): { ticket: string; expiresAt: number } | null {
+    this.sweepExpired();
     if (!this.has(blob)) return null;
     const ticket = b64u(crypto.getRandomValues(new Uint8Array(32)));
-    const expiresAt = this.now() + 300_000;
+    const expiresAt = this.now() + this.ticketTtlMs;
     this.readTickets.set(ticket, { blob, expiresAt });
     return { ticket, expiresAt };
   }
 
   putCiphertext(blob: string, ticket: string, bytes: Uint8Array): void {
+    const now = this.now();
+    this.sweepExpired(now);
     const entry = this.tickets.get(ticket);
-    if (!entry || entry.blob !== blob || entry.expiresAt < this.now() || bytes.byteLength !== entry.bytes) {
+    if (!entry || entry.blob !== blob || entry.expiresAt < now || bytes.byteLength !== entry.bytes) {
+      if (entry && entry.expiresAt < now) {
+        entry.chunks.length = 0;
+        this.tickets.delete(ticket);
+      }
       throw new ProtocolError("invalid", "invalid blob upload ticket");
     }
     this.tickets.delete(ticket);
@@ -466,11 +576,18 @@ export class LocalEncryptedBlobStore {
   }
 
   putChunk(blob: string, ticket: string, offset: number, chunk: Uint8Array, final: boolean): void {
+    const now = this.now();
+    this.sweepExpired(now);
     const entry = this.tickets.get(ticket);
-    if (!entry || entry.blob !== blob || entry.expiresAt < this.now()) {
+    if (!entry || entry.blob !== blob || entry.expiresAt < now) {
+      if (entry && entry.expiresAt < now) {
+        entry.chunks.length = 0;
+        this.tickets.delete(ticket);
+      }
       throw new ProtocolError("unauthorized", "invalid blob upload ticket");
     }
     if (!Number.isSafeInteger(offset) || offset !== entry.received || offset + chunk.byteLength > entry.bytes) {
+      entry.chunks.length = 0;
       this.tickets.delete(ticket);
       throw new ProtocolError("invalid", "invalid blob chunk offset or length");
     }
@@ -481,6 +598,7 @@ export class LocalEncryptedBlobStore {
     if (!final) return;
     this.tickets.delete(ticket);
     if (entry.received !== entry.bytes) {
+      entry.chunks.length = 0;
       throw new ProtocolError("invalid", "incomplete blob ciphertext upload");
     }
     const assembled = new Uint8Array(entry.bytes);
@@ -489,29 +607,50 @@ export class LocalEncryptedBlobStore {
       assembled.set(part, pos);
       pos += part.byteLength;
     }
+    entry.chunks.length = 0;
     this.writeAtomic(blob, assembled);
   }
 
   getChunk(blob: string, ticket: string, offset: number, limit: number): { totalBytes: number; chunk: Uint8Array; done: boolean } {
+    const now = this.now();
+    this.sweepExpired(now);
     const entry = this.readTickets.get(ticket);
-    if (!entry || entry.blob !== blob || entry.expiresAt < this.now()) {
+    if (!entry || entry.blob !== blob || entry.expiresAt < now) {
       this.readTickets.delete(ticket);
       throw new ProtocolError("unauthorized", "invalid blob read ticket");
     }
-    const data = this.getCiphertext(blob);
-    if (!data) {
-      this.readTickets.delete(ticket);
-      throw new ProtocolError("not_found", "blob not found");
+    const path = this.pathFor(blob);
+    let fd: number;
+    try {
+      fd = openSync(path, "r");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.readTickets.delete(ticket);
+        throw new ProtocolError("not_found", "blob not found");
+      }
+      throw error;
     }
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset > data.byteLength ||
-        !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LOCAL_BLOB_CHUNK_BYTES) {
-      throw new ProtocolError("invalid", "invalid blob chunk range");
+    try {
+      const totalBytes = fstatSync(fd).size;
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset > totalBytes ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LOCAL_BLOB_CHUNK_BYTES) {
+        throw new ProtocolError("invalid", "invalid blob chunk range");
+      }
+      const toRead = Math.min(totalBytes - offset, limit);
+      const buf = new Uint8Array(toRead);
+      let pos = 0;
+      while (pos < toRead) {
+        const count = readSync(fd, buf, pos, toRead - pos, offset + pos);
+        if (count === 0) break;
+        pos += count;
+      }
+      const chunk = pos === toRead ? buf : buf.subarray(0, pos);
+      const done = offset + chunk.byteLength >= totalBytes;
+      if (done) this.readTickets.delete(ticket);
+      return { totalBytes, chunk, done };
+    } finally {
+      closeSync(fd);
     }
-    const end = Math.min(data.byteLength, offset + limit);
-    const chunk = data.subarray(offset, end);
-    const done = end >= data.byteLength;
-    if (done) this.readTickets.delete(ticket);
-    return { totalBytes: data.byteLength, chunk, done };
   }
 
   private writeAtomic(blob: string, bytes: Uint8Array): void {
@@ -591,6 +730,7 @@ export class LocalRelayBroker {
   private readonly lists = new Map<string, DeviceList>();
   private readonly unixServers: Server[] = [];
   private readonly activeUnixSockets = new Set<Socket>();
+  private checkpointTimer: ReturnType<typeof setInterval> | undefined;
   private nextConnId = 1;
   private closed = false;
 
@@ -604,8 +744,16 @@ export class LocalRelayBroker {
     this.db = new Database(dbPath);
     try { chmodSync(dbPath, 0o600); } catch { /* ignore */ }
     this.db.run("PRAGMA journal_mode = WAL");
+    this.db.run("PRAGMA cache_size = -8000");
+    this.db.run("PRAGMA journal_size_limit = 33554432");
+    this.db.run("PRAGMA temp_store = MEMORY");
     this.db.run(SCHEMA);
     this.migrateSchema();
+    this.checkpointTimer = setInterval(() => {
+      if (this.closed) return;
+      try { this.db.run("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* busy or closing */ }
+    }, SQLITE_WAL_CHECKPOINT_MS);
+    this.checkpointTimer.unref?.();
   }
 
   private migrateSchema(): void {
@@ -1800,9 +1948,16 @@ export class LocalRelayBroker {
   async stop(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    clearInterval(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    this.blobs.close();
     for (const c of [...this.conns]) c.close(1000, "shutdown");
     for (const s of [...this.activeUnixSockets]) s.destroy();
     await Promise.all(this.unixServers.map(srv => new Promise<void>(resolve => srv.close(() => resolve()))));
+    try {
+      this.db.run("PRAGMA busy_timeout = 0");
+      this.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch { /* ignore on shutdown */ }
     this.db.close();
   }
 }

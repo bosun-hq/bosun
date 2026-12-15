@@ -35,6 +35,7 @@ type Deps = {
   threads: () => ThreadSummary[];
   items: () => TimelineItem[];
   machines: () => Machine[];
+  usageMachines?: () => Machine[];
   connection: () => ConnectionState;
   accountSettings?: UsageLimitSettingsSource | undefined;
 };
@@ -115,7 +116,7 @@ export function createLimitStore(src: LimitSource, deps: Deps) {
     if (!id) return null;
     const limit = threadLimit(id);
     const thread = deps.threads().find(row => row.id === id);
-    const advisory = !limit && thread ? projectQuotaStatus(usageQuota(deps.machines(), deps.connection(), {
+    const advisory = !limit && thread ? projectQuotaStatus(usageQuota((deps.usageMachines ?? deps.machines)(), deps.connection(), {
       machineId: thread.location.machineId, runtime: thread.location.runtime,
     }, now(), true))[0] : undefined;
     const blocked = advisory?.limited;

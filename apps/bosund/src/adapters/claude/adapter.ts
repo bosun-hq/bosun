@@ -205,8 +205,12 @@ export interface ClaudeAdapterConfig extends AdapterConfig {
   forceStopMs?: number;
   /** Checkpoint long streaming messages at most this often. Default 2 s (protocol §3.3). */
   checkpointMs?: number;
+  /** Release an idle Claude adapter/session after this long without turns. Defaults to 5 min. */
+  idleReleaseMs?: number;
   query?: QueryFn;
 }
+
+export const CLAUDE_IDLE_RELEASE_MS = 5 * 60_000;
 
 const PROVIDER = "claude";
 const CHOICES: readonly ApprovalChoice[] = ["approve_once", "decline"];
@@ -366,6 +370,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
   readonly steerSemantics = "truncate_reply" as const;
   readonly batchInput = true;
   readonly runtimeGen: string;
+  readonly idleReleaseMs: number;
 
   private readonly sink: AdapterSink;
   private readonly cwd: string;
@@ -396,6 +401,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
     this.sink = config.sink;
     this.cwd = config.cwd;
     this.runtimeGen = config.runtimeGen;
+    this.idleReleaseMs = config.idleReleaseMs ?? CLAUDE_IDLE_RELEASE_MS;
     if (!config.query && (!config.executable || !config.executable.startsWith("/") || !Bun.which(config.executable))) {
       throw new RangeError("The installed Claude Code executable is required");
     }
@@ -1013,7 +1019,10 @@ export class ClaudeAdapter implements RuntimeAdapter {
     if (r && !r.finished) {
       this.forceStop(r, "cancelled");
       await r.done;
+    } else if (r?.query) {
+      try { r.query.close(); } catch { /* Already closed. */ }
     }
+    this.current = null;
   }
 
   // ── run plumbing ────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ import type { RecordBody } from "@bosun/protocol";
 import { attention, pendingApprovalsInTree, waitingThreadIds } from "../../apps/client/src/data/pending-approvals";
 import { summarize } from "../../apps/client/src/data/record-view";
 import { threadActivity } from "../../apps/client/src/data/sidebar-rows";
+import { buildSidebarGroups, threadTaskStatus } from "../../apps/client/src/data/sidebar-tasks";
 import { nestedChildIds, topLevelThreads } from "../../apps/client/src/data/thread-tree";
 import type { ThreadSummary } from "../../apps/client/src/data/types";
 
@@ -105,17 +106,30 @@ describe("a subtask's thread on its own, when its parent cannot show it", () => 
   });
 });
 
-describe("a subtask that ended keeps the signal of a result nobody has seen", () => {
-  test("an ended subtask whose thread holds a new result is listed until it is read; a read one is the parent's", () => {
+describe("an ended subtask stays under its parent instead of popping into the sidebar", () => {
+  test("a verified ended subtask never becomes a standalone row even if its own thread carries new_result", () => {
     for (const state of ["done", "failed", "declined", "cancelled", "paused", "unknown"]) {
       const unread = { ...child(true, state), badge: "new_result" as const };
-      expect(ids(topLevelThreads([parent(state), unread]))).toEqual([PARENT, CHILD]);
+      expect(ids(topLevelThreads([parent(state), unread]))).toEqual([PARENT]);
       expect(ids(topLevelThreads([parent(state), child(true, state)]))).toEqual([PARENT]);
     }
     // A blocked task has no thread yet (its record names none), so there is nothing to nest.
     expect(ids(topLevelThreads([parent("blocked_failed"), child(true, "blocked_failed")]))).toEqual([PARENT, CHILD]);
     // A subtask still in flight is nested whatever its thread's badge says.
     expect(ids(topLevelThreads([parent("running"), { ...child(true, "running"), badge: "new_result" as const }]))).toEqual([PARENT]);
+  });
+
+  test("sidebar status filters never leak a verified child thread when parent and child statuses differ", () => {
+    const doneParent: ThreadSummary = { ...parent("done"), workStatus: "done" };
+    const reviewChild: ThreadSummary = { ...child(true, "done"), badge: "new_result" };
+    const groups = buildSidebarGroups({
+      threads: [doneParent, reviewChild],
+      machineLabel: (id) => id,
+      statusOf: (t) => threadTaskStatus(t),
+      filter: { query: "", machineId: null, status: "pending", groupBy: "project" },
+    });
+    const shownIds = groups.flatMap((g) => g.threads.map((t) => t.id));
+    expect(shownIds).toEqual([]);
   });
 });
 

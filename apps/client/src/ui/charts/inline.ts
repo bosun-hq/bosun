@@ -3,15 +3,16 @@
 // this reads the few inline forms a cell uses the way GitHub does: a code span is taken first and
 // its content is verbatim (underscores, asterisks, backticks inside longer fences, pipes), `_`
 // inside a word is not emphasis (`snake_case`), a marker with no closer stays as written, and a
-// backslash before punctuation is dropped. Links show their label (a cell does not open anything),
-// images their alt text.
+// backslash before punctuation is dropped. Links keep their href so cells can open and copy them,
+// images show their alt text.
 
-export type Span = { text: string; code?: boolean; strong?: boolean; em?: boolean; del?: boolean };
+export type Span = { text: string; code?: boolean; strong?: boolean; em?: boolean; del?: boolean; link?: string };
 type Style = Omit<Span, "text">;
 
 const PUNCT = /[!-/:-@[-`{-~]/;
 const WORD = /[\p{L}\p{N}]/u;
-const same = (a: Style, b: Style) => !!a.code === !!b.code && !!a.strong === !!b.strong && !!a.em === !!b.em && !!a.del === !!b.del;
+const same = (a: Style, b: Style) =>
+  !!a.code === !!b.code && !!a.strong === !!b.strong && !!a.em === !!b.em && !!a.del === !!b.del && a.link === b.link;
 
 function emit(out: Span[], text: string, style: Style) {
   if (!text) return;
@@ -84,6 +85,33 @@ function closeLabel(src: string, from: number): number {
   return -1;
 }
 
+/** The index of the `)` closing a link destination starting at `from` (respecting balanced parens and escapes), or -1. */
+function closeParen(src: string, from: number): number {
+  let depth = 0;
+  for (let j = from; j < src.length; j++) {
+    const ch = src[j];
+    if (ch === "\\") j++;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      if (depth === 0) return j;
+      depth--;
+    }
+  }
+  return -1;
+}
+
+function linkHref(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("<")) {
+    const end = trimmed.indexOf(">");
+    const dest = end > 1 ? trimmed.slice(1, end).trim() : "";
+    return dest || undefined;
+  }
+  const dest = trimmed.split(/\s+/)[0] ?? "";
+  return dest || undefined;
+}
+
 function walk(src: string, style: Style, out: Span[]) {
   let lit = "";
   const flush = () => {
@@ -114,16 +142,19 @@ function walk(src: string, style: Style, out: Span[]) {
       lit += " ";
       i += /^<br\s*\/?>/i.exec(src.slice(i, i + 8))![0].length;
     } else if (ch === "[" || (ch === "!" && src[i + 1] === "[")) {
-      const open = ch === "[" ? i : i + 1;
+      const isImg = ch === "!";
+      const open = isImg ? i + 1 : i;
       const close = closeLabel(src, open + 1);
-      const paren = close >= 0 && src[close + 1] === "(" ? src.indexOf(")", close + 2) : -1;
+      const paren = close >= 0 && src[close + 1] === "(" ? closeParen(src, close + 2) : -1;
       if (paren < 0) {
         lit += ch;
         i++;
         continue;
       }
       flush();
-      walk(src.slice(open + 1, close), style, out);
+      const href = isImg ? undefined : linkHref(src.slice(close + 2, paren));
+      const nextStyle: Style = href ? { ...style, link: href } : style;
+      walk(src.slice(open + 1, close), nextStyle, out);
       i = paren + 1;
     } else if (ch === "*" || ch === "_" || ch === "~") {
       let run = 0;

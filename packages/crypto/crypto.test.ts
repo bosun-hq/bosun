@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
-  canonicalBytes, canonicalize, ed25519PublicKey, ed25519Sign, ed25519Verify, genesisHash,
+  canonicalBytes, canonicalize, clearCryptoCaches, ed25519PublicKey, ed25519Sign, ed25519Verify, genesisHash,
   hkdfSha256, matchesPreviousHash, openSealedBox, recordHash, recordSigningHash, sealBox, sha256,
   x25519PublicKey, x25519SharedSecret, xchacha20poly1305Open, xchacha20poly1305Seal,
 } from "@bosun/crypto";
@@ -56,6 +56,24 @@ test("Ed25519 matches RFC 8032 and rejects changed signatures and messages", () 
   expect(ed25519Verify(publicKey, message, changed(signature))).toBe(false);
   expect(ed25519Verify(publicKey, new Uint8Array([1]), signature)).toBe(false);
   expect(ed25519Verify(publicKey, message, signature.subarray(1))).toBe(false);
+
+  // Reject non-canonical y = p + 1 (0xee, 0xff..0xff, 0x7f) and small-order R / A (strict RFC 8032).
+  const nonCanonicalY = new Uint8Array(32).fill(0xff);
+  nonCanonicalY[0] = 0xee;
+  nonCanonicalY[31] = 0x7f;
+  const nonCanonicalSig = new Uint8Array(64);
+  nonCanonicalSig.set(nonCanonicalY, 0);
+  expect(ed25519Verify(nonCanonicalY, new Uint8Array(0), nonCanonicalSig)).toBe(false);
+  const badRSig = signature.slice();
+  badRSig.set(nonCanonicalY, 0);
+  expect(ed25519Verify(publicKey, message, badRSig)).toBe(false);
+  const smallOrderR = signature.slice();
+  smallOrderR.fill(0, 0, 32);
+  smallOrderR[0] = 1;
+  expect(ed25519Verify(publicKey, message, smallOrderR)).toBe(false);
+
+  clearCryptoCaches();
+  expect(ed25519Verify(publicKey, message, signature)).toBe(true);
 });
 
 test("XChaCha20-Poly1305 matches libsodium and authenticates the AAD and ciphertext", () => {

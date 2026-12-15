@@ -6,7 +6,7 @@
 // Probes: `probe-calls` lists every signed approval the card sent (item, decision, scope, the bind it was reviewed
 // against), and the rewrite buttons re-write a pending request the way the writer does (new bind, other scopes).
 // The thread is the demo's t-pay on ~/work/pay-gateway, so in-project paths are relative to it.
-import { mount, signal, Text, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { AppShell } from "../src/AppShell";
 import { FakeDataSource } from "./fixtures/fake";
 import { timelineItem } from "../src/data/record-view";
@@ -14,8 +14,8 @@ import type { ApprovalItem, TimelineItem } from "../src/data/types";
 import { createStore } from "../src/store";
 import { approvalAlerts } from "../src/ui/cards/approvalQueue";
 
-const record = (item: string, kind: string, status: string, data: Record<string, unknown>) =>
-  timelineItem({ item, kind, status, ts: 1, data } as never)!;
+const record = (item: string, kind: string, status: string, data: Record<string, unknown>, native?: Record<string, unknown>) =>
+  timelineItem({ item, kind, status, ts: 1, data, native } as never)!;
 const FULL = { choices: ["approve_once", "approve_session", "decline"], scope: ["once", "session", "project", "machine"] };
 const ONCE = { choices: ["approve_once", "decline"], scope: ["once"] };
 const DEVICE = "dev_hnyccfuco4y7l3maun36zswrpd";
@@ -43,9 +43,17 @@ const rows = [
     choices: ["approve_once", "approve_session", "decline"], scope: ["once", "session", "machine", "server_readonly"] }),
   // A long exact action: its start is shown with how much is hidden, and a remembered scope needs it expanded first.
   record("itm_c10", "approval_request", "waiting", { request: "apr_c10", bind: "bind_c10", type: "command", tool: "Bash", reason: null, cwd: ".",
-    command: ["bun", "test", "--filter", "x".repeat(300)], action: { command: ["bun", "test", "--filter", "x".repeat(300)], cwd: ROOT }, ...FULL }),
+    command: ["bun", "test", "--filter", "x".repeat(520)], action: { command: ["bun", "test", "--filter", "x".repeat(520)], cwd: ROOT }, ...FULL }),
   record("itm_c11", "approval_request", "waiting", { request: "apr_c11", bind: "bind_c11", type: "command", tool: "Bash", reason: null, cwd: ".",
-    command: { shell: ["cd services/callback", "rm -rf build dist", "bun install --frozen-lockfile", "bun run build", "bun test"].join("\n") }, action: {}, ...ONCE }),
+    command: { shell: ["cd services/callback", "rm -rf build dist", "bun install --frozen-lockfile", "bun run typecheck", "bun run lint", "bun run build", "bun test --coverage", "echo done"].join("\n") }, action: {}, ...ONCE }),
+  ...(host.params.nativeBrowser ? [record("itm_native_browser", "approval_request", "waiting", {
+    request: "apr_browser", bind: "bind_browser", type: "tool", actionKind: "mcp", tool: "mcp:chrome-devtools.new_page",
+    action: { server: "chrome-devtools", name: "new_page", input: { url: "https://example.test/" }, inputDigest: "A".repeat(43) }, ...ONCE,
+  })] : []),
+  ...(host.params.nextTurnFeedback ? [record("itm_native_feedback", "approval_request", "waiting", {
+    request: "apr_native_feedback", bind: "bind_native_feedback", type: "command", tool: "Bash",
+    command: { shell: "echo fixture" }, action: { declineFeedback: "next_turn" }, ...ONCE,
+  }, { provider: "codex", thread: "native_thread", item: "native_command" })] : []),
   // Decided on another device, which remembered it: the resolution carries the opaque rule id.
   record("itm_c6", "approval_request", "completed", { request: "apr_c6", bind: "bind_c6", type: "command", tool: "Bash", reason: null, cwd: ".",
     command: ["bun", "run", "typecheck"], action: {}, ...FULL, resolution: { decision: "approve_once", by: DEVICE, at: 1700000000000, rule: "rul_native1" } }),

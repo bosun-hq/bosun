@@ -1,13 +1,13 @@
 // In-memory encrypted session preview cache (P2.6-C):
 // - Keyed by (threadId, contentDigest), encrypted in memory with a per-process random
 //   XChaCha20-Poly1305 key (never persisted to disk; cleared when the process exits).
-// - Default cap 500 MiB with LRU eviction.
+// - Default cap 64 MiB with LRU eviction.
 // - Tracks per-(threadId, projectPath) first-seen digest (for "当前文件" vs "文件已更改")
 //   and latest digest (for offline "缓存，机器离线" fallback).
 // - Clears automatically on exit, sign-out, device removal, or explicit user "清空缓存".
 import { xchacha20poly1305Open, xchacha20poly1305Seal } from "@bosun/crypto";
 
-export const DEFAULT_PREVIEW_CACHE_MAX_BYTES = 500 * 1024 * 1024; // 500 MiB
+export const DEFAULT_PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
 
 const encoder = new TextEncoder();
 
@@ -305,6 +305,22 @@ export class EncryptedPreviewCache {
     if (this.entries.size === 0) this.projectPaths.clear();
     else this.pruneOrphanedProjectPaths();
     if (removed || this.entries.size === 0) this.emit();
+  }
+
+  /** Evicts least-recently-used entries until `bytesUsed() <= maxBytes`. Returns count evicted. */
+  trimTo(maxBytes: number): number {
+    const budget = Math.max(0, maxBytes);
+    let evicted = 0;
+    for (const [id] of [...this.entries]) {
+      if (this.usedBytes <= budget) break;
+      this.deleteEntry(id);
+      evicted++;
+    }
+    if (evicted > 0) {
+      this.pruneOrphanedProjectPaths();
+      this.emit();
+    }
+    return evicted;
   }
 
   /** Zeroizes all ciphertexts and rotates the cache encryption key. */

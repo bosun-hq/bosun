@@ -399,3 +399,182 @@ test("a decline reaches the adapter only for a card that offers it, and a refuse
     t.store.close();
   }
 });
+
+function makeSlowColdStartRuntime(options: { failOpen?: boolean } = {}) {
+  const store = new DaemonStore(new SqliteEventLog(":memory:"));
+  const machine = createDevice("machine");
+  const threadKey = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
+  const identity = { machine, threadKey: () => threadKey } as unknown as IdentityProvider;
+  const thread = "thr_cold_queue";
+  let nowValue = 10_000;
+  const now = () => ++nowValue;
+  store.createThread({
+    thread, runtime: "claude", project: "prj_test", cwd: "/tmp/fixture", model: "claude-test", mode: "full_access",
+  }, now());
+  const writer = new ThreadWriter(thread, store, identity, () => {});
+  writer.write({
+    kind: "thread", item: "itm_thread", ts: now(), status: "completed",
+    data: { runtime: "claude", model: "claude-test", mode: "full_access", runtimeEpoch: 0 },
+  });
+
+  let releaseOpen!: () => void;
+  const openGate = new Promise<void>(resolve => { releaseOpen = resolve; });
+  let openCalls = 0;
+  const delivered: string[] = [];
+
+  const openAdapter: AdapterFactory = async (info, config: AdapterConfig) => {
+    openCalls++;
+    await openGate;
+    if (options.failOpen) throw new Error("cold start failed");
+    const native = `claude-cold-${openCalls}`;
+    config.sink.nativeThread?.(native);
+    let active: string | null = null;
+    return {
+      runtime: "claude",
+      runtimeGen: config.runtimeGen,
+      nativeThreadId: native,
+      steerSemantics: "same_turn",
+      route: { provider: info.runtime, model: config.model ?? info.model, mode: "full_access" },
+      get activeRunId() { return active; },
+      activeAccount: async () => "acct_local",
+      nativeStateKey: "state_local",
+      estimateInputTokens: text => Math.ceil(text.length / 4),
+      startRun: async input => {
+        delivered.push(input.message.text);
+        const ts = config.now!();
+        active = input.run;
+        config.sink.record({
+          kind: "user_message", item: input.message.item, run: input.run, ts, status: "completed",
+          data: { text: input.message.text, from: input.message.from, origin: input.message.origin, delivery: input.delivery },
+        });
+        config.sink.nativeMessageAccepted?.(input.run, input.message.item);
+        config.sink.record({ kind: "run", item: input.run, run: input.run, ts, status: "running", data: { trigger: input.trigger } });
+        config.sink.record({ kind: "assistant_message", item: `${input.run}_reply`, run: input.run, ts, status: "completed", data: { text: "ok" } });
+        config.sink.record({ kind: "run", item: input.run, run: input.run, ts, status: "completed", data: { trigger: input.trigger } });
+        active = null;
+        return { ok: true, done: Promise.resolve({ run: input.run, status: "completed" }) };
+      },
+      async close() { active = null; },
+      async steer() { return { ok: false, code: "stale_run" }; },
+      async interrupt() { return { ok: false, code: "stale_run" }; },
+      async resolveApproval() { return { ok: false, code: "unknown_request" }; },
+      async answer() { return { ok: false, code: "stale_question" }; },
+    };
+  };
+
+  const runtime = new ThreadRuntime(store.thread(thread)!, writer, {
+    store,
+    secrets: () => null,
+    openAdapter,
+    frame: () => {},
+    log: () => {},
+    now,
+    canDispatch: () => true,
+    heartbeatMs: 0,
+  });
+
+  const ctx = (id: string): CommandContext => ({
+    id, from: "dev_client", to: machine.device, persist: () => {},
+  });
+
+  return { store, runtime, thread, ctx, releaseOpen, delivered, openCalls: () => openCalls };
+}
+
+test("rapid delivery:queue sends persist immediately during cold-start open and dispatch in FIFO order", async () => {
+  const t = makeSlowColdStartRuntime();
+  try {
+    const start = performance.now();
+    const results = [];
+    for (let i = 1; i <= 5; i++) {
+      results.push(await t.runtime.apply(
+        { op: "send", thread: t.thread, text: `queued-${i}`, delivery: "queue" },
+        t.ctx(`cmd_q_${i}`),
+      ));
+    }
+    const elapsed = performance.now() - start;
+
+    // Every queued send must persist immediately without waiting for cold-start ensureAdapter().
+    expect(elapsed).toBeLessThan(100);
+    for (const res of results) {
+      expect(res).toMatchObject({ outcome: "accepted", disposition: "queued" });
+    }
+    // Re-entrancy guard in dispatchNext() ensures only a single cold-start open is triggered.
+    await Bun.sleep(10);
+    expect(t.openCalls()).toBe(1);
+
+    // Releasing the cold-start adapter dispatches all 5 messages strictly FIFO.
+    t.releaseOpen();
+    for (let i = 0; i < 200 && t.delivered.length < 5; i++) await Bun.sleep(5);
+    expect(t.delivered).toEqual(["queued-1", "queued-2", "queued-3", "queued-4", "queued-5"]);
+  } finally {
+    t.releaseOpen();
+    await t.runtime.close();
+    t.store.close();
+  }
+});
+
+test("queue_edit (cancel, text, promote) works smoothly during cold-start and advances to item 2 when item 1 is cancelled", async () => {
+  const t = makeSlowColdStartRuntime();
+  try {
+    const q1 = await t.runtime.apply({ op: "send", thread: t.thread, text: "first", delivery: "queue" }, t.ctx("cmd_1"));
+    const q2 = await t.runtime.apply({ op: "send", thread: t.thread, text: "second", delivery: "queue" }, t.ctx("cmd_2"));
+    await Bun.sleep(10);
+    expect(t.openCalls()).toBe(1);
+
+    // Edit q2, cancel q1, and verify promote fails fast with stale_run — all while cold-start is still blocked!
+    const editStart = performance.now();
+    expect(await t.runtime.apply(
+      { op: "queue_edit", thread: t.thread, queuedItem: q2.item!, action: "text", text: "second-edited" },
+      t.ctx("cmd_edit"),
+    )).toMatchObject({ outcome: "accepted", disposition: "applied" });
+    expect(await t.runtime.apply(
+      { op: "queue_edit", thread: t.thread, queuedItem: q1.item!, action: "cancel" },
+      t.ctx("cmd_cancel"),
+    )).toMatchObject({ outcome: "accepted", disposition: "applied" });
+    await expect(t.runtime.apply(
+      { op: "queue_edit", thread: t.thread, queuedItem: q2.item!, action: "promote", expectedRun: "run_none" },
+      t.ctx("cmd_promote"),
+    )).rejects.toMatchObject({ code: "stale_run" });
+    expect(performance.now() - editStart).toBeLessThan(100);
+
+    // Once cold-start finishes, q1 stays cancelled and q2 (edited) dispatches automatically without getting stranded!
+    t.releaseOpen();
+    for (let i = 0; i < 200 && t.delivered.length < 1; i++) await Bun.sleep(5);
+    expect(t.delivered).toEqual(["second-edited"]);
+    expect(t.store.item(t.thread, q1.item!)?.status).toBe("cancelled");
+  } finally {
+    t.releaseOpen();
+    await t.runtime.close();
+    t.store.close();
+  }
+});
+
+test("cold-start open failure refuses the head queued item only once even when multiple items were queued", async () => {
+  const t = makeSlowColdStartRuntime({ failOpen: true });
+  try {
+    const q1 = await t.runtime.apply({ op: "send", thread: t.thread, text: "first", delivery: "queue" }, t.ctx("cmd_f1"));
+    await t.runtime.apply({ op: "send", thread: t.thread, text: "second", delivery: "queue" }, t.ctx("cmd_f2"));
+    await t.runtime.apply({ op: "send", thread: t.thread, text: "third", delivery: "queue" }, t.ctx("cmd_f3"));
+    await Bun.sleep(10);
+    expect(t.openCalls()).toBe(1);
+
+    t.releaseOpen();
+    for (let i = 0; i < 200; i++) {
+      const head = t.store.item(t.thread, q1.item!);
+      if ((head?.data.dispatch as { state?: string } | undefined)?.state === "refused") break;
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(20);
+    expect(t.openCalls()).toBe(1);
+    expect(t.store.item(t.thread, q1.item!)).toMatchObject({
+      status: "pending",
+      data: { dispatch: { state: "refused", reason: "runtime_unavailable" } },
+    });
+    // Only 1 header + 3 queued pending writes + 1 refusal write = 5 records total (no duplicate refusals).
+    expect(t.store.log.head(t.thread)?.seq).toBe(5);
+  } finally {
+    t.releaseOpen();
+    await t.runtime.close();
+    t.store.close();
+  }
+});

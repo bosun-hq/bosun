@@ -1,11 +1,13 @@
 // Building and opening persisted records (§3.1): AEAD body, Ed25519 signature, hash chain.
 import {
-  canonicalBytes, ed25519Sign, ed25519Verify, genesisHash, recordHash, recordSigningHash,
+  canonicalBytes, ed25519Sign, ed25519Verify, genesisHash, sha256,
   xchacha20poly1305Open, xchacha20poly1305Seal,
 } from "@bosun/crypto";
 import { b64u, fromB64u } from "./b64.ts";
 import { PROTOCOL_VERSION, type RecordBody, type RecordEnvelope, type RecordHeader } from "./types.ts";
 import { parseRecordBody, parseRecordEnvelope, ProtocolError } from "./validate.ts";
+
+const utf8Decoder = new TextDecoder();
 
 import { validateWorkspaceRecordOwner } from "./workspace.ts";
 import { parseArtifactRecord } from "./artifact.ts";
@@ -33,13 +35,14 @@ export function buildRecord(input: {
     v: PROTOCOL_VERSION, t: "rec", thread: input.thread, epoch: input.epoch, seq: input.seq,
     key: input.threadKey.id, prev: b64u(input.prev), author: input.writer.deviceId, nonce: b64u(nonce),
   };
-  const ct = xchacha20poly1305Seal(input.threadKey.key, nonce, canonicalBytes(body), canonicalBytes(header));
-  const sig = ed25519Sign(input.writer.signingSeed, recordSigningHash(header, ct));
+  const headerBytes = canonicalBytes(header);
+  const ct = xchacha20poly1305Seal(input.threadKey.key, nonce, canonicalBytes(body), headerBytes);
+  const sig = ed25519Sign(input.writer.signingSeed, sha256(headerBytes, ct));
   const envelope = { ...header, ct: b64u(ct), sig: b64u(sig) };
   if (input.body.kind === "task_output" && envelopeBytes(envelope) > TASK_OUTPUT_ENVELOPE_BYTES) {
     throw new ProtocolError("too_large", "task output exceeds envelope limit");
   }
-  return { envelope, hash: recordHash(header, ct, sig) };
+  return { envelope, hash: sha256(headerBytes, ct, sig) };
 }
 
 /** A verified record. Unknown kinds/statuses (§2) still verify and advance the cursor, rendered as "unsupported item". */
@@ -60,24 +63,29 @@ export interface OpenContext {
 
 /** Verifies thread, writer and signature, decrypts and validates the body. Throws ProtocolError on any failure. */
 export function openRecord(raw: unknown, ctx: OpenContext): OpenedRecord {
-  const envelope = parseRecordEnvelope(raw);
+  return openParsedRecord(parseRecordEnvelope(raw), ctx);
+}
+
+/** Opens an already-validated RecordEnvelope without re-running parseRecordEnvelope. */
+export function openParsedRecord(envelope: RecordEnvelope, ctx: OpenContext): OpenedRecord {
   if (envelope.thread !== ctx.thread) throw new ProtocolError("wrong_thread", `record belongs to ${envelope.thread}, not ${ctx.thread}`);
   if (envelope.author !== ctx.writer.deviceId) throw new ProtocolError("wrong_writer", `${envelope.author} is not the writer of ${ctx.thread}`);
   const header = headerOf(envelope);
+  const headerBytes = canonicalBytes(header);
   const ct = fromB64u(envelope.ct);
   const sig = fromB64u(envelope.sig);
-  if (!ed25519Verify(ctx.writer.publicKey, recordSigningHash(header, ct), sig)) throw new ProtocolError("bad_signature", "record signature does not verify");
+  if (!ed25519Verify(ctx.writer.publicKey, sha256(headerBytes, ct), sig)) throw new ProtocolError("bad_signature", "record signature does not verify");
   const key = ctx.threadKeys(envelope.key, envelope.epoch);
   if (!key) throw new ProtocolError("missing_key", `no thread key ${envelope.key} for epoch ${envelope.epoch}`);
   let plaintext: Uint8Array;
   try {
-    plaintext = xchacha20poly1305Open(key, fromB64u(envelope.nonce), ct, canonicalBytes(header));
+    plaintext = xchacha20poly1305Open(key, fromB64u(envelope.nonce), ct, headerBytes);
   } catch {
     throw new ProtocolError("decrypt_failed", "record does not decrypt");
   }
-  const hash = recordHash(header, ct, sig);
+  const hash = sha256(headerBytes, ct, sig);
   let value: unknown;
-  try { value = JSON.parse(new TextDecoder().decode(plaintext)); } catch { throw new ProtocolError("invalid", "body is not JSON"); }
+  try { value = JSON.parse(utf8Decoder.decode(plaintext)); } catch { throw new ProtocolError("invalid", "body is not JSON"); }
   const rawBody = value as Record<string, unknown> | null;
   if (rawBody?.kind === "run_progress") {
     const body = envelopeBytes(envelope) <= RUN_PROGRESS_MAX_BYTES ? verifiedRunProgress(rawBody) : undefined;

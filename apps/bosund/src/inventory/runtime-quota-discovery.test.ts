@@ -12,6 +12,8 @@ import { installedRuntimes, runtimeCatalogs } from "../../../client/src/models.t
 import { MachineIdentity } from "../identity.ts";
 import { InventoryPublisher, type DiscoveryInventory } from "./discovery.ts";
 import { InventoryService } from "./index.ts";
+import { REPORTED_USAGE_MANUAL_COOLDOWN_MS, ReportedUsage } from "./reported-usage.ts";
+import { ITEMS_SCHEMA } from "../submissions.ts";
 import type { NativeClaudeQuota, NativeClaudeQuotaWindow, NativeCodexQuota } from "./runtime-quota-native.ts";
 import { currentClaudeQuota, sealableRuntimeQuota } from "./runtime-quota-state.ts";
 
@@ -476,5 +478,113 @@ test.each([
     fixture.db.close();
     service.close();
     rmSync(home, { force: true, recursive: true });
+  }
+});
+
+test("manual refreshQuota refreshes Antigravity quotaGroups via ReportedUsage, enforces 180s cooldown, and publishes on quotaOnly", async () => {
+  let at = now;
+  let fraction = 0.85;
+  let calls = 0;
+  const reset = new Date(at + 3_600_000).toISOString();
+  const agyRow = {
+    id: "agy" as const,
+    name: "Antigravity",
+    installed: true,
+    path: "/bin/agy",
+    version: "1.5.25",
+    login: "logged_in" as const,
+    accounts: [],
+    health: { ok: true, checkedAt: at, failure: null },
+  };
+  const { keys } = createAccount();
+  const machine = createDevice("machine");
+  const client = createDevice("client");
+  const db = new Database(":memory:");
+  db.run(ITEMS_SCHEMA);
+  const reportedUsage = new ReportedUsage(db, "machine", 600_000);
+  const run = async () => {
+    calls++;
+    return {
+      stdout: JSON.stringify({
+        status: "SUCCESS",
+        num_turns: 0,
+        usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              { name: "Gemini Models", buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: fraction, reset_time: reset }] },
+            ],
+          },
+        },
+      }),
+      stderr: "",
+      timedOut: false,
+      exitCode: 0,
+    };
+  };
+  const identity = new MachineIdentity(machine, keys.account, db);
+  identity.list.append(genesisEntry(keys, joinRequest(client, keys.account), now - 100));
+  identity.list.append(addEntry(identity.list, deviceSigner(client), joinRequest(machine, keys.account), now - 50));
+  const key = accountKey({ list: identity.list, author: client, at: now });
+  identity.list.append(key.entry);
+  const material = committedAccountKey(keys.account, key.material);
+  const keyring = new Keyring(keys.account);
+  keyring.add(material);
+  const grant = buildGrant(material, { id: machine.device, box: machine.box.publicKey }, client, identity.list);
+  const envelopes: DiscoveryEnvelope[] = [];
+  const publisher = new InventoryPublisher({
+    name: "agy quota fixture",
+    allowLegacyAccountKey: true,
+    inventory: {
+      refreshRuntimes: async () => [agyRow],
+      inventory: () => [agyRow],
+      rateLimits: () => [],
+      quotaSink: () => () => {},
+      accountFor: () => "unknown",
+    },
+    nativeUsage: (rows, options) => reportedUsage.refresh(rows, [], {}, at, run, options),
+  }, identity, db, envelope => { envelopes.push(envelope); return true; }, () => at);
+  publisher.acceptGrant(grant);
+  try {
+    await publisher.refresh();
+    await publisher.refreshNativeUsage();
+    expect(publisher.publish()).toBeDefined();
+    expect(calls).toBe(1);
+    const first = openDiscovery(envelopes.at(-1), { list: identity.list, accountKeys: keyring }).inventory;
+    expect(readRuntimeSummaries(first.runtimes)?.[0]?.quotaGroups?.[0]?.windows[0]?.remaining).toBe(0.85);
+
+    // Manual quota refresh bypasses background interval and publishes via quotaOnly=true.
+    at += 5_000;
+    fraction = 0.62;
+    const m1 = await publisher.refreshQuota(() => true, { manual: true });
+    expect(m1.refreshed).toBe(true);
+    expect(m1.attempted).toBe(true);
+    expect(m1.cooldown).toBe(false);
+    expect(publisher.publish(true, true)).toBeDefined();
+    const updated = openDiscovery(envelopes.at(-1), { list: identity.list, accountKeys: keyring }).inventory;
+    expect(readRuntimeSummaries(updated.runtimes)?.[0]?.quotaGroups?.[0]?.windows[0]?.remaining).toBe(0.62);
+    expect(calls).toBe(2);
+
+    // Second manual refresh within 180s hits cooldown and does not spawn CLI.
+    at += 10_000;
+    const m2 = await publisher.refreshQuota(() => true, { manual: true });
+    expect(m2.refreshed).toBe(false);
+    expect(m2.cooldown).toBe(true);
+    expect(m2.nextRetryAt).toBe(now + 5_000 + REPORTED_USAGE_MANUAL_COOLDOWN_MS);
+    expect(calls).toBe(2);
+
+    // After 180s cooldown, manual refresh succeeds again.
+    at = now + 5_000 + REPORTED_USAGE_MANUAL_COOLDOWN_MS;
+    fraction = 0.41;
+    const m3 = await publisher.refreshQuota(() => true, { manual: true });
+    expect(m3.refreshed).toBe(true);
+    expect(m3.cooldown).toBe(false);
+    expect(publisher.publish(true, true)).toBeDefined();
+    const afterCooldown = openDiscovery(envelopes.at(-1), { list: identity.list, accountKeys: keyring }).inventory;
+    expect(readRuntimeSummaries(afterCooldown.runtimes)?.[0]?.quotaGroups?.[0]?.windows[0]?.remaining).toBe(0.41);
+    expect(calls).toBe(3);
+  } finally {
+    db.close();
   }
 });

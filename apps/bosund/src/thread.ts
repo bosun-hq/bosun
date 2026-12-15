@@ -237,6 +237,10 @@ export class ThreadRuntime {
   /** Item in its durable `running` transition / handoff: immutable (`already_dispatched`). */
   private locked: string | null = null;
   private fetchingQueued = false;
+  /** True while `dispatchNext` is preparing/opening/dispatching the head queued item. */
+  private dispatchingQueue = false;
+  /** Coalesced follow-up `dispatchNext(reopen)` requested while `dispatchingQueue` was active. */
+  private redispatchNext: boolean | null = null;
   /** `run item` pairs whose automatic result steer the runtime definitely refused; they wait for the turn to end. */
   private readonly resultSteerRefused = new Set<string>();
   /** Results queued behind a reply, by run: the run's end settles any claim their answer did not. */
@@ -2479,7 +2483,8 @@ export class ThreadRuntime {
     }
 
     const delivery =
-      this.activeRun !== null || this.locked !== null || this.pendingQueue().length > 0 || this.limit.waiting
+      this.activeRun !== null || this.locked !== null || this.opening !== null || this.starting !== undefined ||
+      this.pendingQueue().length > 0 || this.limit.waiting
         ? "queue"
         : "new";
     const res = await this.send(
@@ -2554,7 +2559,15 @@ export class ThreadRuntime {
     if (cmd.delivery === "steer") {
       return this.steer(pending, cmd.expectedRun!, ctx, false);
     }
-    if (delivery === "new" && (this.activeRun !== null || this.locked !== null)) throw new CommandError("busy");
+    if (delivery === "new" && (this.activeRun !== null || this.locked !== null || this.starting !== undefined)) {
+      throw new CommandError("busy");
+    }
+    // Non-blocking fast path: text-only queued messages persist immediately without ever
+    // awaiting adapter open, startRun, or an in-flight background dispatchNext().
+    if (delivery === "queue" && !message.attachments?.length) {
+      if (isSendNotAfterExpired(cmd.notAfter, this.deps.now())) throw new CommandError("expired");
+      return this.enqueueImmediate(message, delivery, binding, ctx);
+    }
     const prepared = message.attachments?.length ? await this.prepare(message) : undefined;
     try {
       this.requireAttachmentAuthority(prepared, ctx.from);
@@ -2564,16 +2577,26 @@ export class ThreadRuntime {
         if (res) return res;
       }
       if (isSendNotAfterExpired(cmd.notAfter, this.deps.now())) throw new CommandError("expired");
-      const result = { outcome: "accepted", disposition: "queued", item } as const;
       this.requireAttachmentAuthority(prepared, ctx.from);
-      const queuedBody = this.pendingBody(message, held() && delivery !== "steer" ? "queue" : delivery, this.nextPosition());
-      this.writer.write({ ...queuedBody, data: { ...queuedBody.data, ...binding } },
-        () => ctx.persist({ kind: "final", result }));
-      void this.dispatchNext();
-      return result;
+      return this.enqueueImmediate(message, held() || delivery !== "new" ? "queue" : "new", binding, ctx);
     } finally {
       if (prepared && !prepared.retained) await prepared.release();
     }
+  }
+
+  /** Synchronously persist a pending queued message and trigger detached background dispatch. */
+  private enqueueImmediate(
+    message: UserInput,
+    delivery: "new" | "queue",
+    binding: Record<string, unknown>,
+    ctx: CommandContext,
+  ): ApplyResult {
+    const result = { outcome: "accepted", disposition: "queued", item: message.item } as const;
+    const queuedBody = this.pendingBody(message, delivery, this.nextPosition());
+    this.writer.write({ ...queuedBody, data: { ...queuedBody.data, ...binding } },
+      () => ctx.persist({ kind: "final", result }));
+    void this.dispatchNext();
+    return result;
   }
 
   private prepare(message: UserInput) {
@@ -2867,49 +2890,79 @@ export class ThreadRuntime {
 
   /** Dispatch boundary: when no run is active, the first pending item starts a run (unless the queue is paused). */
   async dispatchNext(reopen = true): Promise<void> {
-    if (!this.closed && !this.locked && this.activeRun === null && this.adapter?.releaseIdleWriter) {
-      await this.adapter.releaseIdleWriter().catch(() => {
-        this.deps.log(`idle native writer release failed thread=${this.thread}`);
-      });
-    }
-    if (this.activeRun !== null) this.steerTaskResult();
-    if (this.closed || this.limit.held || this.forkSeed.unsettled || this.locked || this.fetchingQueued || this.folderRetry ||
-        this.activeRun !== null || !this.deps.canDispatch()) return;
-    this.resultSteerRefused.clear();
-    let head = this.pendingQueue()[0];
-    while (head && head.data.taskFollowUp !== true && dispatchState(head) !== "refused") {
-      if (isSendNotAfterExpired(readSendNotAfter(head.data), this.deps.now())) {
-        this.expireQueued(head);
-        head = this.pendingQueue()[0];
-        continue;
-      }
-      break;
-    }
-    if (!head || head.data.taskFollowUp === true || dispatchState(head) === "refused") return; // paused until an explicit retry
-    const resultGen = head.data.taskResultRuntimeGen;
-    if (typeof resultGen === "string" && this.adapter?.runtimeGen !== resultGen) {
-      this.writer.write({ ...head, status: "cancelled", ts: this.deps.now() },
-        () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, head.item, "refused"));
-      void this.dispatchNext(reopen);
+    if (this.closed) return;
+    if (this.activeRun !== null) {
+      this.steerTaskResult();
       return;
     }
-    const message = toInput(head);
-    let prepared: PreparedAttachments | undefined;
+    if (this.dispatchingQueue) {
+      this.redispatchNext = this.redispatchNext === false ? false : reopen;
+      return;
+    }
+    this.dispatchingQueue = true;
+    let head: RecordBody | undefined;
     try {
-      if (message.attachments?.length) {
-        this.fetchingQueued = true;
-        try { prepared = await this.prepare(message); } finally { this.fetchingQueued = false; }
+      if (!this.locked && this.activeRun === null && this.adapter?.releaseIdleWriter) {
+        await this.adapter.releaseIdleWriter().catch(() => {
+          this.deps.log(`idle native writer release failed thread=${this.thread}`);
+        });
       }
-      await this.dispatch(message, head.data.delivery === "new" ? "new" : "queue", undefined, reopen, prepared);
-    } catch (error) {
-      if (error instanceof CommandError && (error.code === "attachment_unavailable" || error.code === "unauthorized") && !this.locked) {
-        this.refuse(head.item, error.code);
-      } else {
-        this.deps.log(`dispatch error thread=${this.thread} error=${error instanceof Error ? error.name : "error"}`);
+      if (this.activeRun !== null) {
+        this.steerTaskResult();
+        return;
+      }
+      if (this.closed || this.limit.held || this.forkSeed.unsettled || this.locked || this.fetchingQueued ||
+          this.starting !== undefined || this.folderRetry || this.activeRun !== null || !this.deps.canDispatch()) return;
+      this.resultSteerRefused.clear();
+      head = this.pendingQueue()[0];
+      while (head && head.data.taskFollowUp !== true && dispatchState(head) !== "refused") {
+        if (isSendNotAfterExpired(readSendNotAfter(head.data), this.deps.now())) {
+          this.expireQueued(head);
+          head = this.pendingQueue()[0];
+          continue;
+        }
+        break;
+      }
+      if (!head || head.data.taskFollowUp === true || dispatchState(head) === "refused") return; // paused until an explicit retry
+      const resultGen = head.data.taskResultRuntimeGen;
+      if (typeof resultGen === "string" && this.adapter?.runtimeGen !== resultGen) {
+        const refusedItem = head.item;
+        this.writer.write({ ...head, status: "cancelled", ts: this.deps.now() },
+          () => this.deps.taskTools?.nativeReceipt(this.thread, resultGen, refusedItem, "refused"));
+        this.redispatchNext = this.redispatchNext === false ? false : reopen;
+        return;
+      }
+      const message = toInput(head);
+      let prepared: PreparedAttachments | undefined;
+      try {
+        if (message.attachments?.length) {
+          this.fetchingQueued = true;
+          try { prepared = await this.prepare(message); } finally { this.fetchingQueued = false; }
+        }
+        await this.dispatch(message, head.data.delivery === "new" ? "new" : "queue", undefined, reopen, prepared);
+      } catch (error) {
+        if (error instanceof CommandError && (error.code === "attachment_unavailable" || error.code === "unauthorized") && !this.locked) {
+          this.refuse(head.item, error.code);
+        } else {
+          this.deps.log(`dispatch error thread=${this.thread} error=${error instanceof Error ? error.name : "error"}`);
+        }
+      } finally {
+        if (prepared && !prepared.retained) await prepared.release();
       }
     } finally {
-      if (prepared && !prepared.retained) await prepared.release();
-      if (message.attachments?.length && !this.closed && this.pendingQueue()[0]?.item !== head.item) void this.dispatchNext();
+      this.dispatchingQueue = false;
+      const nextReopen = this.redispatchNext;
+      this.redispatchNext = null;
+      if (!this.closed) {
+        if (nextReopen !== null) {
+          void this.dispatchNext(nextReopen);
+        } else if (head && this.activeRun === null && this.locked === null && this.deps.canDispatch()) {
+          const next = this.pendingQueue()[0];
+          if (next && next.item !== head.item && next.data.taskFollowUp !== true && dispatchState(next) !== "refused") {
+            void this.dispatchNext(reopen);
+          }
+        }
+      }
     }
   }
 

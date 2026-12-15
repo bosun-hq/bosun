@@ -21,6 +21,7 @@ import { hasSubtaskFilePatch, type SubtaskApproval, type SubtaskApprovalOptions,
 import type { PlanApprovalMode } from "../commands/types";
 import { dwell } from "./cards/approvalChoices";
 import { ApprovalCommand } from "./cards/ApprovalCommand";
+import { PREVIEW_LINES } from "./cards/approvalView";
 import { createCommandLock } from "./cards/commandLock";
 import { ShieldGlyph } from "./cards/parts";
 import { VerifiedPlanBody } from "./cards/VerifiedPlanBody";
@@ -428,7 +429,7 @@ export function SubtaskApprovalToolView(props: {
         <>
           <View ref={(ref) => { detailBoxRef = ref ?? undefined; }} testID={`command:${props.id()}`} class="rounded-lg bg-fill-weak px-2.5 py-2">
             <If when={!props.detailCmd.showFoldedPreview()} else={
-              <Text class="line-clamp-3 select-text font-mono text-xs leading-[18px] text-body">{props.detailCmd.previewText()}</Text>
+              <Text class="line-clamp-6 select-text font-mono text-xs leading-[18px] text-body">{props.detailCmd.previewText()}</Text>
             }>
               <Each of={[props.detailCmd.stateKey()]} key={(k) => k}>
                 {(k) => (
@@ -436,7 +437,7 @@ export function SubtaskApprovalToolView(props: {
                     text={props.value().detail}
                     testID={`full-command:${props.id()}`}
                     textClass="select-text font-mono text-xs leading-[18px] text-body"
-                    clampLines={props.detailUnfolded() ? undefined : 3}
+                    clampLines={props.detailUnfolded() ? undefined : PREVIEW_LINES}
                     onClamp={props.detailUnfolded() ? undefined : props.detailCmd.setWrapped}
                     onRendered={props.detailCmd.onRenderedFor(k())}
                     viewportRef={() => detailBoxRef}
@@ -479,14 +480,14 @@ function SubtaskApprovalFallbackView(props: {
       <Text class="text-[13px] text-description">想执行命令</Text>
       <View ref={(ref) => { fallbackBoxRef = ref ?? undefined; }} testID={`command:${props.id()}`} class="rounded-lg bg-fill-weak px-2.5 py-2">
         <If when={!props.fallbackCmd.showFoldedPreview()} else={
-          <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{props.fallbackCmd.previewText()}</Text>
+          <Text class="line-clamp-6 select-text font-mono text-[13px] leading-[18px] text-title">{props.fallbackCmd.previewText()}</Text>
         }>
           <Each of={[props.fallbackCmd.stateKey()]} key={(k) => k}>
             {(k) => (
               <ApprovalCommand
                 text={props.item().command ?? ""}
                 testID={`full-command:${props.id()}`}
-                clampLines={props.detailUnfolded() ? undefined : 3}
+                clampLines={props.detailUnfolded() ? undefined : PREVIEW_LINES}
                 onClamp={props.detailUnfolded() ? undefined : props.fallbackCmd.setWrapped}
                 onRendered={props.fallbackCmd.onRenderedFor(k())}
                 viewportRef={() => fallbackBoxRef}
@@ -569,7 +570,29 @@ function SubtaskWaitingApprovalSection(props: {
 function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () => boolean }) {
   const { decide, store, child, question, approval, approvalError, approving, submittedApproval, currentApproval, sending, context, contextOpen, contextLoading, activity, canInspectContext, questionView, approvalDisabled, sendApproval, sendAnswer, look, id, target, machine, projectPath, targetPlace, linked, rightHandlesApproval, pendingApprovalCount, open, acts, draft, waitsForPolicy, dependencies, blockers, dependency, reply, replyError, badgeText, parentMachine, policyText, bodyText, controls, press, pressControl, resultNote, controlParent } = createSubtaskModel(props);
   const covered = () => Boolean(props.covered?.());
-  // The row of the actions a source that decides from the card shows is a row of its own: it is measured too.
+  const completed = () => props.item().state === "done";
+  const hasContext = () => canInspectContext() && !!store.source.subtaskContext;
+  const contextButton = () => (
+    <Button testID={`task-context:${id()}`} label={contextOpen() ? "收起带去的上下文" : "带去的上下文"}
+      variant="tertiary" compact onPress={() => contextOpen.update(open => !open)} />
+  );
+  const contextDetails = () => (
+    <If when={contextOpen()}>
+      <If when={context()} else={<Text class="text-xs text-description">
+        {contextLoading() ? "正在读取子会话…" : "还没有可验证的上下文记录。"}
+      </Text>}>
+        {(sent) => <View class="min-w-0 gap-1 rounded-md bg-fill-weak p-2">
+          <View selectable><Text class="text-[13px] text-body">{sent().text}</Text></View>
+          <Each of={sent().attachments} key="index">{(name) => <Text class="text-xs text-body">{`附件 · ${name()}`}</Text>}</Each>
+          <Each of={sent().refs} key="index">
+            {(ref) => <Text class="text-xs text-body">{`引用 · ${ref()}`}</Text>}
+          </Each>
+          <Text class="text-xs text-description">未携带父对话历史</Text>
+        </View>}
+      </If>
+    </If>
+  );
+  // Keep the measured approval row stable. Completed cards can wrap their ordinary actions.
   const actsRow = decide.row();
   const detailUnfolded = () => store.card<boolean>(id(), "subtaskApprovalUnfolded", false);
   const currentToolApproval = () => {
@@ -633,6 +656,7 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
           <SafeMarkdown
             onLinkPress={({ url }) => openMessageLink(props.store, url)}
             markdown={bodyText()}
+            class="min-w-0"
             selectable
             classes={cardMarkdown}
             renderCodeBlock={PlainCodeBlock}
@@ -690,24 +714,10 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
         </View>
       </If>
 
-      <If when={canInspectContext() && store.source.subtaskContext}>
+      <If when={hasContext() && !completed()}>
         <View class="items-start gap-1.5">
-          <Button testID={`task-context:${id()}`} label={contextOpen() ? "收起带去的上下文" : "带去的上下文"}
-            variant="tertiary" compact onPress={() => contextOpen.update(open => !open)} />
-          <If when={contextOpen()}>
-            <If when={context()} else={<Text class="text-xs text-description">
-              {contextLoading() ? "正在读取子会话…" : "还没有可验证的上下文记录。"}
-            </Text>}>
-              {(sent) => <View class="gap-1 rounded-md bg-fill-weak p-2">
-                <View selectable><Text class="text-[13px] text-body">{sent().text}</Text></View>
-                <Each of={sent().attachments} key="index">{(name) => <Text class="text-xs text-body">{`附件 · ${name()}`}</Text>}</Each>
-                <Each of={sent().refs} key="index">
-                  {(ref) => <Text class="text-xs text-body">{`引用 · ${ref()}`}</Text>}
-                </Each>
-                <Text class="text-xs text-description">未携带父对话历史</Text>
-              </View>}
-            </If>
-          </If>
+          {contextButton()}
+          {contextDetails()}
         </View>
       </If>
 
@@ -808,22 +818,26 @@ function StateCard(props: { item: () => SubtaskItem; store: Store; covered?: () 
       <SubtaskApprovalLink store={store} parent={controlParent} subtask={props.item} />
       <PausedSubtaskControls store={store} parent={controlParent} item={() => props.item().id} state={() => props.item().state} />
 
-      <If when={acts().length > 0 || props.item().tests}>
-        <View ref={actsRow.ref} onLayout={actsRow.onLayout} class="flex-row items-center gap-2">
+      <If when={acts().length > 0 || props.item().tests || (completed() && hasContext())}>
+        <View ref={actsRow.ref} onLayout={actsRow.onLayout} testID={completed() ? `subtask-actions:${id()}` : undefined}
+          class="flex-row items-center gap-2" classList={{ "flex-wrap": completed() }}>
           <Each of={acts()} key={(a) => a.id}>
             {(a) => a().id === "approve" || a().id === "decline"
               // A source that decides from the card (no signed approval to review): the same protection.
               ? <Button testID={`${a().id}:${id()}`} label={a().label} variant={a().variant}
                   disabled={props.store.source.readOnly || covered() || decide.locked() || (a().id === "approve" && fallbackCmd.locked())}
                   press={decide.press(a().id, () => { if (!covered() && !decide.locked() && (a().id !== "approve" || !fallbackCmd.locked())) a().run(); }, { row: actsRow, narrow: a().id === "decline" })} />
-              : <Button testID={`${a().id}:${id()}`} label={a().label} variant={a().variant} disabled={props.store.source.readOnly} onPress={() => a().run()} />}
+              : <Button testID={`${a().id}:${id()}`} label={a().label} variant={a().variant} compact={completed()}
+                  disabled={props.store.source.readOnly} onPress={() => a().run()} />}
           </Each>
-          <View class="flex-1" />
+          <If when={completed() && hasContext()}>{contextButton()}</If>
+          <If when={props.item().tests}><View class="flex-1" /></If>
           <If when={props.item().state === "done" ? props.item().tests : undefined}>
             {(t) => <Text class="text-[13px] text-success-fg">{t()}</Text>}
           </If>
         </View>
       </If>
+      <If when={completed() && hasContext()}>{contextDetails()}</If>
     </TaskCard>
   );
 }

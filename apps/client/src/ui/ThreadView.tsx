@@ -31,6 +31,7 @@ import { Badge, Button, Dot, Icon, ink, seriesColor } from "./kit";
 import { createLoadPhase, SkeletonRows } from "./loadState";
 import { measured } from "./measure";
 import { ThreadFind } from "./Search";
+import { hasThreadMenuActions, ThreadMenu } from "./ThreadMenu";
 import { PreviewSources, ReferencePreview } from "./References";
 import { TimelineRow } from "./Timeline";
 import { bindShortcut } from "./shortcuts";
@@ -109,15 +110,36 @@ export function TopBar(props: { store: Store; project?: () => string | null }) {
   const s = props.store;
   const crumb = () => s.screen() === "thread" ? threadCrumb(s).project : s.screen() === "new" ? props.project?.() ?? "无项目" : null;
   const title = () => s.screen() === "thread" ? threadCrumb(s).title : pageTitle[s.screen()];
+  const titleMenuSummary = () => {
+    if (s.screen() !== "thread" || s.firstMessage()) return null;
+    const summary = s.summary();
+    return summary && hasThreadMenuActions(s, summary.id, !!summary.archived) ? summary : null;
+  };
   return <If when={s.screen() === "usage"} else={<ChromeBar store={s}>
     <If when={crumb()}>{(name) => <>
       <Icon name="folder" size={14} />
       <Text testID="breadcrumb-project" class="shrink truncate text-sm text-description">{name()}</Text>
       <Text class="text-sm text-helper">/</Text>
     </>}</If>
-    <Text testID={s.screen() === "thread" ? "thread-title" : "page-title"} class="shrink truncate text-sm font-semibold text-title">
-      {title()}
-    </Text>
+    <If
+      when={titleMenuSummary()}
+      else={
+        <Text testID={s.screen() === "thread" ? "thread-title" : "page-title"} class="shrink truncate text-sm font-semibold text-title">
+          {title()}
+        </Text>
+      }
+    >
+      {(summary) => (
+        <ThreadMenu
+          store={s}
+          id={summary().id}
+          archived={!!summary().archived}
+          name={title() || "线程"}
+          variant="title"
+          idPrefix="thread-title-menu"
+        />
+      )}
+    </If>
   </ChromeBar>}><UsageBar store={s} /></If>;
 }
 

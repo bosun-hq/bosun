@@ -116,7 +116,7 @@ test("composing in the real composer protects the picker from arrows and Escape"
 test("status tips share hover warmth across the whole strip and yield to the task popup", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 960, height: 600,
     clock: {}, host: { params: { scene: "status", mode: "bar", conn: "connected" } } });
-  await app.waitFor("id:status-quota-more");
+  await app.waitFor("id:quota:Antigravity");
   await app.hover("id:quota:Antigravity");
   await app.wait(320);
   expect(app.shows("id:status-tip:Antigravity")).toBe(false);
@@ -124,6 +124,7 @@ test("status tips share hover warmth across the whole strip and yield to the tas
   expect(app.shows("id:status-tip:Antigravity")).toBe(true);
   await app.setViewport(719, 600);
   expect(app.shows("id:status-tip:Antigravity")).toBe(false);
+  await app.waitFor("id:status-quota-more");
   await app.hover("id:status-quota-more");
   expect(app.shows("id:status-tip:more")).toBe(true);
   await app.hover("id:status-running");
@@ -140,18 +141,18 @@ test("pointer hits inside the status strip open the parent popup, even over a wa
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 1100, height: 680,
     colorScheme: "dark", clock: {}, host: { params: { scene: "status", mode: "bar", conn: "connected" } } });
   try {
-    await app.waitFor("id:status-quota-more");
+    await app.waitFor("id:quota:Antigravity");
     await app.hover("id:quota:Antigravity");
     await app.waitFor("id:status-tip:Antigravity");
     // A stationary pointer gesture exercises native hit testing. press() can skip an
     // inner node that consumes press-down without handling the completed click.
-    for (const target of ["quota:Antigravity", "quota-logo:Antigravity", "quota-meter:Antigravity", "quota:OpenCode", "status-quota-more",
+    for (const target of ["quota:Antigravity", "quota-logo:Antigravity", "quota-meter:Antigravity", "quota:Codex",
       "status-machines", "status-relay"]) {
       const panel = target === "status-machines" || target === "status-relay" ? "connection-details" : "quota-details";
       await app.drag("id:" + target, { x: 0, y: 0 });
       await app.waitFor("id:" + panel);
       expect(app.shows("id:status-tip:Antigravity")).toBe(false);
-      if (panel === "quota-details") expect(app.shows("id:quota-block:OpenCode")).toBe(true);
+      if (panel === "quota-details") expect(app.shows("id:quota-block:Antigravity")).toBe(true);
       await app.keyboard.press("escape");
       await app.waitFor("id:" + panel, { state: "gone" });
     }

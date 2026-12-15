@@ -91,6 +91,7 @@ export function verifyMetaCheckpointSignature(frame: MetaCheckpoint, publicKey: 
 }
 
 const partInfo = new TextEncoder().encode("bosun/meta-checkpoint-part/v0");
+const checkpointDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function partKey(threadKey: Uint8Array, prefix: Uint8Array): Uint8Array {
   if (threadKey.length !== 32) invalid();
@@ -112,8 +113,8 @@ export function openMetaCheckpointPart(part: MetaCheckpointPart, ciphertext: Uin
   const size = bytes - 20 - chunks * 16;
   if (size < 2 || size > META_CHECKPOINT_PART_PLAINTEXT_BYTES) invalid();
   const fileKey = b64u(partKey(threadKey, ciphertext.subarray(4, 20)));
-  const plaintext = openBlob({ blob, size, fileKey }, ciphertext);
-  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(plaintext);
+  const plaintext = openBlob({ blob, size, fileKey }, ciphertext, { digestVerified: true });
+  const text = checkpointDecoder.decode(plaintext);
   const proofs: unknown = JSON.parse(text);
   if (!Array.isArray(proofs) || canonicalize(proofs) !== text) invalid();
   return proofs.map(parseMetaEnvelope);

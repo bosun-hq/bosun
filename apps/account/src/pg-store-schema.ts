@@ -53,7 +53,10 @@ export const metaCheckpoints = pgTable("meta_checkpoints", {
 
 export const metaCheckpointPins = pgTable("meta_checkpoint_pins", {
   account: text("account").notNull(), thread: text("thread").notNull(), blob: text("blob").notNull(),
-}, t => [primaryKey({ columns: [t.account, t.blob, t.thread] })]);
+}, t => [
+  primaryKey({ columns: [t.account, t.blob, t.thread] }),
+  index("meta_checkpoint_pins_thread").on(t.account, t.thread),
+]);
 
 export const metaUsage = pgTable("meta_usage", {
   account: text("account").notNull(), thread: text("thread").notNull(),

@@ -19,14 +19,14 @@ const params = host.params as Record<string, string | undefined>;
 forgetGuards();
 
 const CMD_335 =
-  "cd /Users/tester/workspace/berth && git diff --stat origin/main..HEAD -- apps/api/src/routes/deploy.ts apps/api/src/services/release.ts apps/web/src/components/DeployPanel.tsx && git log -n 5 --oneline -- apps/api/src/routes/deploy.ts apps/api/src/services/release.ts && echo review-target-end-marker-0123456789abcdefghijklmnopqrstuvwxyz-ok";
+  "cd /Users/tester/workspace/berth && git diff --stat origin/main..HEAD -- apps/api/src/routes/deploy.ts apps/api/src/services/release.ts apps/web/src/components/DeployPanel.tsx && git log -n 5 --oneline -- apps/api/src/routes/deploy.ts apps/api/src/services/release.ts && git show --stat HEAD -- packages/protocol/src/approval.ts packages/protocol/src/command.ts apps/bosund/src/adapters/codex/index.ts apps/bosund/src/adapters/claude/index.ts && echo review-target-end-marker-0123456789abcdefghijklmnopqrstuvwxyz-ok";
 
 const CMD_40_LINES = Array.from({ length: 40 }, (_, i) =>
   `echo "step-${String(i + 1).padStart(2, "0")}: checking berth release manifest and verifying rollout signature"`,
 ).join("\n");
 
 const RAW_MULTILINE =
-  "cd /Users/tester/workspace/berth\ngit status --short\ngit diff --stat origin/main..HEAD\nprintf '%s\\n' '\\u{a}'\necho 'multiline-tail-marker'";
+  "cd /Users/tester/workspace/berth\ngit status --short\ngit diff --stat origin/main..HEAD\ngit log -n 3 --oneline\nbun run typecheck\nbun test tests/client-approval/\nprintf '%s\\n' '\\u{a}'\necho 'multiline-tail-marker'";
 
 const buildLegacyMultilineApproval = (id: string): ApprovalItem => {
   const record: RecordBody = {

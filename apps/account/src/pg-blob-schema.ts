@@ -28,7 +28,11 @@ export const relayBlobs = pgTable("relay_blobs", {
 export const threadPurgeObjects = pgTable("thread_purge_objects", {
   account: text("account").notNull(), thread: text("thread").notNull(), blob: text("blob").notNull(),
   objectKey: text("object_key").notNull(), retryAt: bigint("retry_at", { mode: "number" }).notNull(),
-}, t => [primaryKey({ columns: [t.account, t.thread, t.objectKey] })]);
+}, t => [
+  primaryKey({ columns: [t.account, t.thread, t.objectKey] }),
+  index("thread_purge_objects_blob").on(t.account, t.blob),
+  index("thread_purge_objects_retry").on(t.retryAt),
+]);
 
 export const threadPurgeCharges = pgTable("thread_purge_charges", {
   account: text("account").notNull(), thread: text("thread").notNull(), reservation: text("reservation").notNull(),

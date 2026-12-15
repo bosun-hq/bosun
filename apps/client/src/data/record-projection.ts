@@ -1,5 +1,5 @@
 import { permissionEvent, threadEvents } from "./thread-events";
-import { CachedHistory, summarizeCachedThread, type CachedStoreBridge } from "./cached";
+import { CachedHistory, DELEGATION_APPROVAL_VIEW, isInboxHeader, summarizeCachedThread, type CachedStoreBridge } from "./cached";
 
 import { canonicalBytes, isBlobId, isUserS3StorageId, sha256 } from "@bosun/crypto";
 import { cutoffFor, isProjectId, openRevokedRecordForStaging, openThreadHistory, openThreadRecord, projectThreadMeta, stageThreadMetaProofs, type CutoffItem, type ThreadDeleted, type ThreadMetaView } from "@bosun/identity";
@@ -10,7 +10,7 @@ import {
 } from "@bosun/protocol";
 import { incomingTaskRecord } from "./incoming-tasks";
 import { clockText, projectLimits, threadPause } from "./limits";
-import { active, isSubagentRecord, workLogActivity, object, parentThreadId, pendingQueue, searchable, summarize, timelineItem, needsRecordWriter } from "./record-view";
+import { active, isSubagentRecord, legacyDelegationRun, workLogActivity, object, parentThreadId, pendingQueue, searchable, summarize, timelineItem, needsRecordWriter, withdrawnDelegation } from "./record-view";
 import { projectStatus } from "./status";
 import type { RunProgress } from "./progress";
 import { foldProgress, invalidProgress, projectRunProgress } from "./run-progress-records";
@@ -98,13 +98,48 @@ export interface ProjectionStore extends CachedStoreBridge, Partial<ThreadDeleti
 
 type WriterRevocation = (thread: string, writer?: string) => { cutoff: CutoffItem | undefined } | undefined;
 
+export const DEFAULT_MAX_HOT_THREADS = 5;
+
+export interface RecordProjectionOptions {
+  /** Maximum number of threads kept fully hydrated (`rows` in RAM) simultaneously. Default: 5. */
+  maxHotThreads?: number;
+}
+
 type Stream = { part: "text" | "reasoning"; visible: boolean; position: Position & { itemId: string }; id: string; next: number; text: string; blocked: boolean; key: string };
+type RunLabelsCacheEntry = { events: unknown; settingsStart: unknown; threadRow: Row | undefined; labels: RunLabels };
 /** `rev` is the in-process thread revision; `revs` holds the revision each row last changed at. */
-type State = { header: Header; rows: Map<string, Row>; cursor: ThreadCursor; frameKey: string | null; rev: number;
-  revs: Map<string, number>; brief: BriefItem | undefined; streams?: Map<string, Stream> };
+type State = {
+  header: Header;
+  rows: Map<string, Row>;
+  recordRows: Row[];
+  recordBodies: RecordBody[];
+  recordOrderDirty: boolean;
+  posRows: Row[];
+  posBodies: RecordBody[];
+  posOrderDirty: boolean;
+  runLabelsCache?: RunLabelsCacheEntry | undefined;
+  latestResult?: Row | undefined;
+  latestResultDirty: boolean;
+  cursor: ThreadCursor;
+  frameKey: string | null;
+  rev: number;
+  revs: Map<string, number>;
+  brief: BriefItem | undefined;
+  streams?: Map<string, Stream>;
+};
+type EvictedMeta = {
+  rev: number;
+  writer: string;
+  terminal: { machine: string; project: string; epoch: number } | undefined;
+  imported: { header: RecordBody; machine: string; project: string | null; epoch: number } | undefined;
+  threadRecord: RecordBody | undefined;
+  summary: ThreadSummary;
+  activityLastRun: ThreadIndexEntry["activityLastRun"];
+};
 const streamKey = (item: string, part: Stream["part"]) => `${part}:${item}`;
 const PAGE_SIZE = 200;
 const MAX_STREAM_CHARS = 256 * 1024;
+const BULK_REBUILD_THRESHOLD = 16;
 const noop = () => {};
 
 function streamEntry(state: State, stream: Stream, md: string, streaming: boolean): TimelineRecord {
@@ -143,11 +178,84 @@ function recordOrder(a: Position, b: Position): number {
   return a.epoch - b.epoch || a.seq - b.seq || comparePosition(a, b);
 }
 
+function isCompletedResultRow(row: Row): boolean {
+  return row.item.kind === "assistant_message" && row.item.status === "completed" && !isSubagentRecord(row.item);
+}
+
+function isRunLabelTrigger(item: RecordBody | undefined): boolean {
+  if (!item) return false;
+  return item.kind === "run" || item.kind === "thread" || (item.kind === "notice" && item.data.code === "settings_changed");
+}
+
+function findSortedRowIndex(rows: readonly Row[], target: Row, cmp: (a: Position, b: Position) => number): number {
+  const len = rows.length;
+  if (len === 0) return -1;
+  // Fast path: live updates almost always touch the tail row.
+  if (rows[len - 1]!.itemId === target.itemId) return len - 1;
+  let lo = 0;
+  let hi = len - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const diff = cmp(rows[mid]!, target);
+    if (diff === 0) return mid;
+    if (diff < 0) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
+}
+
+function sortedInsertionIndex(rows: readonly Row[], target: Row, cmp: (a: Position, b: Position) => number): number {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cmp(rows[mid]!, target) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Incrementally applies a single row insert/update to a strictly-sorted parallel `(rows, bodies)` pair. Returns false if cache needs full rebuild. */
+function patchSortedRows(
+  rowsArr: Row[],
+  bodiesArr: RecordBody[],
+  prevRow: Row | undefined,
+  nextRow: Row,
+  cmp: (a: Position, b: Position) => number,
+): boolean {
+  if (prevRow) {
+    const oldIdx = findSortedRowIndex(rowsArr, prevRow, cmp);
+    if (oldIdx < 0) return false;
+    if (cmp(prevRow, nextRow) === 0) {
+      rowsArr[oldIdx] = nextRow;
+      bodiesArr[oldIdx] = nextRow.item;
+      return true;
+    }
+    if (oldIdx === rowsArr.length - 1 && (rowsArr.length <= 1 || cmp(rowsArr[rowsArr.length - 2]!, nextRow) < 0)) {
+      rowsArr[oldIdx] = nextRow;
+      bodiesArr[oldIdx] = nextRow.item;
+      return true;
+    }
+    rowsArr.splice(oldIdx, 1);
+    bodiesArr.splice(oldIdx, 1);
+  }
+  // Append fast path: new live records almost always have strictly greater order than the last row.
+  if (rowsArr.length === 0 || cmp(rowsArr[rowsArr.length - 1]!, nextRow) < 0) {
+    rowsArr.push(nextRow);
+    bodiesArr.push(nextRow.item);
+    return true;
+  }
+  const at = sortedInsertionIndex(rowsArr, nextRow, cmp);
+  rowsArr.splice(at, 0, nextRow);
+  bodiesArr.splice(at, 0, nextRow.item);
+  return true;
+}
+
 /** The log position of the thread's latest completed assistant message (not a subagent's), for the unread dot. */
 function resultAt(rows: ReadonlyMap<string, Row>): { resultAt?: { epoch: number; seq: number } } {
   let latest: Row | undefined;
   for (const row of rows.values()) {
-    if (row.item.kind !== "assistant_message" || row.item.status !== "completed" || isSubagentRecord(row.item)) continue;
+    if (!isCompletedResultRow(row)) continue;
     if (!latest || row.epoch > latest.epoch || (row.epoch === latest.epoch && row.seq > latest.seq)) latest = row;
   }
   return latest ? { resultAt: { epoch: latest.epoch, seq: latest.seq } } : {};
@@ -219,18 +327,50 @@ function legacyMetaProofs(data: RecordBody["data"]): unknown[] {
 export class RecordProjection extends CachedHistory implements Pick<DataSource, "threads" | "thread" | "subscribe" | "timeline" | "around" | "searchMessages"> {
   private readonly statusThreads = new Map<string, ThreadSummary>();
   private readonly states = new Map<string, State>();
+  private readonly evictedMeta = new Map<string, EvictedMeta>();
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private tail: Promise<unknown> = Promise.resolve();
   private readonly reportedRevocations = new Set<string>();
   private readonly skippedSnapshots = new Set<string>();
   private readonly tombstones = new Map<string, string>();
   private readonly labelCache = new WeakMap<ReadonlyMap<string, Row>, { events: unknown; labels: RunLabels }>();
+  private readonly maxHotThreads: number;
+  private activeThreadId: string | null = null;
 
   constructor(
     private readonly store: ProjectionStore,
     private readonly snapshots?: (thread: string) => Pick<SnapshotBlobs, "download">,
     private readonly writerRevocation?: WriterRevocation,
-  ) { super(store); }
+    options?: RecordProjectionOptions,
+  ) {
+    super(store);
+    this.maxHotThreads = Math.max(1, options?.maxHotThreads ?? DEFAULT_MAX_HOT_THREADS);
+  }
+
+  /** Marks the currently selected thread so it stays pinned in the hot LRU cache and promptly evicts excess cold threads. */
+  setActiveThread(threadId: string | null): void {
+    this.activeThreadId = threadId;
+    if (threadId) this.touchThread(threadId);
+    this.evictColdStates(threadId ?? undefined);
+  }
+
+  /** Refreshes LRU recency for `threadId` if currently hydrated. */
+  touchThread(threadId: string): void {
+    const state = this.states.get(threadId);
+    if (!state) return;
+    this.states.delete(threadId);
+    this.states.set(threadId, state);
+  }
+
+  /** Number of threads currently keeping full row maps hydrated in RAM. */
+  hotThreadCount(): number {
+    return this.states.size;
+  }
+
+  /** Whether `threadId`'s full row map is currently resident in RAM. */
+  isThreadHot(threadId: string): boolean {
+    return this.states.has(threadId);
+  }
 
   isDeleted(thread: string): boolean { return this.tombstones.has(thread); }
 
@@ -312,9 +452,12 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       if (this.tombstones.has(thread)) continue;
       this.tombstones.set(thread, digest);
       this.states.delete(thread);
+      this.evictedMeta.delete(thread);
       this.statusThreads.delete(thread);
+      this.inboxIds.delete(thread);
       this.reportedRevocations.delete(thread);
       this.skippedSnapshots.delete(thread);
+      if (this.activeThreadId === thread) this.activeThreadId = null;
       retired.push(thread);
     }
     if (!retired.length) return;
@@ -328,14 +471,18 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     return this.serial(async () => {
       for (const header of await this.store.listThreads() as Header[]) {
         if (!this.writerRevocation?.(header.id, header.machineId) || this.reportedRevocations.has(header.id)) continue;
+        if (isInboxHeader(header)) continue;
         const state = this.states.get(header.id);
+        const evicted = !state ? this.evictedMeta.get(header.id) : undefined;
         if (state) {
           delete state.streams;
           state.rev++;
+        } else if (evicted) {
+          evicted.rev++;
         }
         const { seq: indexedRev, ...summary } = await this.indexSummary(header);
         this.reportedRevocations.add(header.id);
-        const seq = state ? indexedRev : 1;
+        const seq = state || evicted ? indexedRev : 1;
         this.emit({ type: "thread", summary, seq });
         if (summary.historyUnavailable) this.emit({ type: "pull-requests", threadId: header.id, pullRequests: [] });
         this.emit({ type: "turn", threadId: header.id, run: null, seq });
@@ -360,8 +507,22 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     return this.serial(async () => {
       if (this.isDeleted(threadId)) return [];
       const state = await this.state(threadId);
-      return this.revocation(state)?.historyUnavailable ? [] : ordered(state.rows);
+      return this.revocation(state)?.historyUnavailable ? [] : [...this.orderedBodies(state)];
     });
+  }
+
+  /** A mounted preview can already have its signed, immutable reference.
+   * Avoid queuing it behind startup catch-up of unrelated threads. Uncommitted,
+   * evicted or incomplete records still go through the normal serialized read. */
+  attachmentRecord(thread: string, item: string, attachmentId: string): Promise<RecordBody | undefined> {
+    if (this.isDeleted(thread)) return Promise.resolve(undefined);
+    const current = this.committedRecord(thread, item);
+    if (current?.kind === "tool_call" && current.status === "completed" &&
+        Array.isArray(current.data.attachments) &&
+        current.data.attachments.some(attachment => object(attachment).id === attachmentId)) {
+      return Promise.resolve(current);
+    }
+    return this.record(thread, item);
   }
 
   /** Signed-command builders use the verified latest body for request binds. */
@@ -390,42 +551,75 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   /** For the final synchronous check immediately before a signed submission. */
   committedRecord(thread: string, item: string): RecordBody | undefined {
     const state = this.states.get(thread);
-    return state && !this.revocation(state)?.historyUnavailable ? state.rows.get(item)?.item : undefined;
+    if (state) return !this.revocation(state)?.historyUnavailable ? state.rows.get(item)?.item : undefined;
+    if (item !== "itm_thread") return undefined;
+    const evicted = this.evictedMeta.get(thread);
+    if (!evicted || this.writerRevocation?.(thread, evicted.writer)) return undefined;
+    return evicted.threadRecord;
   }
 
-  /** The project and epoch from the same committed thread projection. */
-  committedTerminalThread(thread: string): { machine: string; project: string; epoch: number } | undefined {
-    const state = this.states.get(thread);
-    if (!state?.cursor.lastAppliedSeq || !state.header.projectId || this.revocation(state)) return;
+  private computeTerminalThread(state: State): { machine: string; project: string; epoch: number } | undefined {
+    if (!state.cursor.lastAppliedSeq || !state.header.projectId || this.revocation(state)) return;
     const item = state.rows.get("itm_thread")?.item;
     if (item?.kind !== "thread" || item.status !== "completed" || item.data.purpose === "incoming_tasks") return;
     return { machine: state.header.machineId, project: state.header.projectId, epoch: state.cursor.epoch };
   }
 
-  /** Verify native import provenance and the latest project assignment together. */
-  committedImportThread(thread: string): { header: RecordBody; machine: string; project: string | null; epoch: number } | undefined {
+  /** The project and epoch from the same committed thread projection. */
+  committedTerminalThread(thread: string): { machine: string; project: string; epoch: number } | undefined {
     const state = this.states.get(thread);
-    if (!state?.cursor.lastAppliedSeq || this.revocation(state)) return;
+    if (state) return this.computeTerminalThread(state);
+    const evicted = this.evictedMeta.get(thread);
+    if (!evicted || this.writerRevocation?.(thread, evicted.writer)) return undefined;
+    return evicted.terminal;
+  }
+
+  private computeImportThread(state: State, bodies?: readonly RecordBody[]): { header: RecordBody; machine: string; project: string | null; epoch: number } | undefined {
+    if (!state.cursor.lastAppliedSeq || this.revocation(state)) return;
     const machine = state.header.machineId;
     const header = state.rows.get("itm_thread")?.item;
     if (!machine || !header) return;
     const { imported } = projectedImport(header, false, machine);
     const group = nativeImportGroup(imported);
     if (!group) return;
-    const latest = ordered(state.rows).findLast(importProjectChange);
+    const latest = (bodies ?? ordered(state.rows)).findLast(importProjectChange);
     const historical = group.kind === "project" && imported?.data.project?.id === group.id && isProjectId(group.id)
       ? group.id : null;
     const project = (latest && importProjectChange(latest)) ?? historical;
     return { header, machine, project, epoch: state.cursor.epoch };
   }
 
+  /** Verify native import provenance and the latest project assignment together. */
+  committedImportThread(thread: string): { header: RecordBody; machine: string; project: string | null; epoch: number } | undefined {
+    const state = this.states.get(thread);
+    if (state) return this.computeImportThread(state);
+    const evicted = this.evictedMeta.get(thread);
+    if (!evicted || this.writerRevocation?.(thread, evicted.writer)) return undefined;
+    return evicted.imported;
+  }
+
   committedWriter(thread: string): string | undefined {
-    return this.states.get(thread)?.header.machineId || undefined;
+    return this.states.get(thread)?.header.machineId || this.evictedMeta.get(thread)?.writer || undefined;
   }
 
   incomingTasks(thread: string) {
     return this.serial(async () => {
-      const state = await this.state(thread);
+      if (this.isDeleted(thread)) return [];
+      let state = this.states.get(thread);
+      if (!state) {
+        const evicted = this.evictedMeta.get(thread);
+        if (evicted) {
+          const header = evicted.threadRecord;
+          if (header?.kind !== "thread" || header.status !== "completed" || header.data.purpose !== "incoming_tasks") return [];
+        } else {
+          // Avoid hydrating non-inbox threads from SQLite just to discover they are not incoming_tasks inboxes.
+          const actual = await this.getThreadHeader(thread);
+          const h = object(actual?.header);
+          const data = object(h.data);
+          if (h.kind !== "thread" || h.status !== "completed" || data.purpose !== "incoming_tasks") return [];
+        }
+        state = await this.state(thread);
+      }
       if (this.revocation(state)) return [];
       const header = state.rows.get("itm_thread")?.item;
       if (header?.kind !== "thread" || header.status !== "completed" || header.data.purpose !== "incoming_tasks") return [];
@@ -459,11 +653,19 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
 
   /** A signed capture result can arrive before the corresponding record is projected. */
   waitForReference(thread: string, ref: string): Promise<RecordBody> {
+    return this.waitForRecord(thread, ref, "ref");
+  }
+
+  waitForThreadHeader(thread: string): Promise<RecordBody> {
+    return this.waitForRecord(thread, "itm_thread", "thread");
+  }
+
+  private waitForRecord(thread: string, item: string, kind: string): Promise<RecordBody> {
     return new Promise((resolve, reject) => {
       const clear = () => { stop(); clearTimeout(timer); };
       const check = () => {
-        void this.record(thread, ref).then(record => {
-          if (record?.kind !== "ref") return;
+        void this.record(thread, item).then(record => {
+          if (record?.kind !== kind) return;
           clear();
           resolve(record);
         }, error => { clear(); reject(error); });
@@ -472,16 +674,16 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         if (event.type === "thread" && event.summary.id === thread) check();
         if (event.type === "thread-deleted" && event.threadId === thread) {
           clear();
-          reject(new ProtocolError("unavailable", "The reference thread was deleted"));
+          reject(new ProtocolError("unavailable", "The requested thread was deleted"));
         }
       });
       const timer = setTimeout(() => {
         clear();
-        reject(new ProtocolError("unavailable", "The sealed reference has not synced yet"));
+        reject(new ProtocolError("unavailable", "The sealed record has not synced yet"));
       }, 3_000);
       if (this.isDeleted(thread)) {
         clear();
-        reject(new ProtocolError("unavailable", "The reference thread was deleted"));
+        reject(new ProtocolError("unavailable", "The requested thread was deleted"));
       } else check();
     });
   }
@@ -537,7 +739,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
       const state = this.states.get(threadId);
       const cursor = cursorValue(state?.cursor ?? (await this.readCursor(threadId)).cursor);
       if (!cursor.seq) return cursor;
-      const header = state?.header ?? (await this.store.listThreads() as Header[]).find(row => row.id === threadId);
+      const header = state?.header ?? await this.getThreadHeader(threadId);
       const record = object(header?.header);
       if (record.kind !== "thread" || record.item !== "itm_thread" ||
           !record.data || typeof record.data !== "object" || Array.isArray(record.data)) return cursor;
@@ -561,6 +763,15 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     return this.serial(() => this.commit(openThreadHistory(raws, context), context));
   }
 
+  /** Batch-commit a contiguous catch-up slice in one SQLite transaction + one summary pass, returning each record's cursor. */
+  applyRecordBatch(raws: readonly unknown[], context: ProjectionContext): Promise<ProjectionCursor[]> {
+    return this.serial(async () => {
+      const opened = openThreadHistory(raws, context);
+      await this.commit(opened, context);
+      return opened.map(rec => ({ epoch: rec.envelope.epoch, seq: rec.envelope.seq, headHash: b64u(rec.hash) }));
+    });
+  }
+
   /** Write verified pages to isolated encrypted staging. Only the final cutoff can install them. */
   async beginRevokedHistory(context: ProjectionContext): Promise<RevokedHistoryStage> {
     const { keyring, list } = context;
@@ -568,7 +779,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const writer = keyring.writer;
     const cutoff = writer && list.cutoff(writer, thread);
     if (!cutoff) throw new ProtocolError("unanchored", "Missing signed cutoff");
-    const oldHeader = (await this.store.listThreads() as Header[]).find(row => row.id === thread);
+    const oldHeader = await this.getThreadHeader(thread);
     const stage: Fold = {
       cursor: new ThreadCursor(0),
       header: { id: thread, machineId: writer, unread: 0, pinned: false, archived: false, ...oldHeader, header: {}, projectId: null },
@@ -602,8 +813,9 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
           historyStage: { id, thread, operation: { kind: "install", epoch: cutoff.epoch, seq: cutoff.seq, hash: cutoff.hash } },
           threads: [{ ...stage.header, preserveLocalFlags: true }],
         });
-        const revision = this.states.get(thread)?.rev ?? 0;
+        const revision = this.states.get(thread)?.rev ?? this.evictedMeta.get(thread)?.rev ?? 0;
         this.states.delete(thread);
+        this.evictedMeta.delete(thread);
         const applied = await this.state(thread);
         applied.rev = revision + 1;
         const pr = pullRequestFromRecord(applied.rows.get(PR_SNAPSHOT_ITEM)?.item);
@@ -742,14 +954,22 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     return projectStatus(this.statusThreads);
   }
 
+  recoveryThreadIds(): Promise<string[]> {
+    return this.serial(async () => (await this.store.listThreads() as Header[]).map(row => row.id));
+  }
+
   threads(): Promise<ThreadIndexEntry[]> {
     return this.serial(async () => {
-      const headers = await this.store.listThreads() as Header[];
+      const rows = await this.store.listThreads() as Header[];
+      this.indexInboxes(rows);
+      const headers = rows.filter(row => !this.inboxIds.has(row.id));
       const summaries = await Promise.all(headers.map(header => this.indexSummary(header)));
       for (const [index, summary] of summaries.entries()) {
+        const previous = this.statusThreads.get(summary.id);
         if (summary.writerRevoked || summary.historyUnavailable || this.states.has(summary.id)) {
           this.statusThreads.set(summary.id, summary);
-        } else if (!this.statusThreads.has(summary.id) || this.statusThreads.get(summary.id)?.writerRevoked) {
+        } else if (!previous || previous.writerRevoked ||
+          (previous.waiting?.includes("approval") && !summary.waiting?.includes("approval"))) {
           const header = headers[index]!;
           this.statusThreads.set(summary.id, await this.cachedStatus(header, summary));
         }
@@ -768,25 +988,29 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         (index.subtaskView !== 2 && status.subtasks.length > 0)) {
       return this.summarize(header, await this.readRows(summary.id));
     }
-    if (index.usageLimits === 1) return { ...summary, ...status };
+    const { subtasks, usagePause: cachedPause } = status;
+    if (index.usageLimits === 1) return { ...summary, subtasks, ...(cachedPause && { usagePause: cachedPause }) };
     // Older indexes omitted pauses. Recover the singleton without reading the whole timeline.
     const row = object(object(await this.store.timelineAround(summary.id, LIMIT_ITEM, 0)).item);
     const usagePause = row.threadId === summary.id && row.itemId === LIMIT_ITEM
       ? threadPause(object(row.item) as unknown as RecordBody) : undefined;
-    return { ...summary, ...status, ...(usagePause && { usagePause }) };
+    return { ...summary, subtasks, ...(usagePause && { usagePause }) };
   }
 
   thread(id: string): Promise<ThreadSnapshot> {
     return this.serial(async () => {
       const state = await this.state(id);
+      if (this.inboxIds.has(id)) throw new ProtocolError("unknown_thread", "Task inbox is not a chat");
       const revoked = this.revocation(state);
+      const bodies = this.orderedBodies(state);
+      const labels = this.stateRunLabels(state, state.header);
       const pr = revoked?.historyUnavailable ? undefined : pullRequestFromRecord(state.rows.get(PR_SNAPSHOT_ITEM)?.item);
-      const summary = this.summary(state);
+      const summary = this.summary(state, revoked?.historyUnavailable ? undefined : this.summarizeWithLabels(state.header, state.rows, bodies, labels, this.resultAtState(state)));
       this.statusThreads.set(id, summary);
-      const run = this.run(state);
-      const lastRun = !run && !revoked ? this.terminalRun(state.header, state.rows, ordered(state.rows)) : null;
-      return { summary, run, progress: this.progress(state), ...(lastRun && { lastRun }),
-        queued: revoked ? [] : pendingQueue(ordered(state.rows)),
+      const run = this.run(state, bodies);
+      const lastRun = !run && !revoked ? this.terminalRunWithLabels(state.header, state.rows, bodies, labels) : null;
+      return { summary, run, progress: this.progress(state, bodies), ...(lastRun && { lastRun }),
+        queued: revoked ? [] : pendingQueue(bodies),
         details: withPullRequests(null, pr ? [pr] : []), seq: state.rev };
     });
   }
@@ -826,7 +1050,7 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const state = this.states.get(id);
     if (state || !page.some(({ item }) => item.kind === "user")) return state;
     // Cold reads only need the full projection for a child. Other histories stay paged.
-    const header = (await this.store.listThreads() as Header[]).find(row => row.id === id);
+    const header = await this.getThreadHeader(id);
     if (relationshipHeader(header?.header)?.parent?.task) return this.state(id);
   }
 
@@ -844,25 +1068,54 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   private async indexSummary(header: Header): Promise<ThreadIndexEntry> {
     const state = this.states.get(header.id);
     if (state) {
-      const summary = this.summary(state);
+      const bodies = this.orderedBodies(state);
+      const labels = this.stateRunLabels(state, state.header);
+      const revoked = this.revocation(state);
+      const summary = this.summary(state, revoked?.historyUnavailable ? undefined : this.summarizeWithLabels(state.header, state.rows, bodies, labels, this.resultAtState(state)));
       const activityLastRun = summary.writerRevoked || summary.historyUnavailable || summary.badge === "running"
-        ? null : this.terminalRun(state.header, state.rows, ordered(state.rows));
+        ? null : this.terminalRunWithLabels(state.header, state.rows, bodies, labels);
       return { ...summary, seq: state.rev, activityLastRun };
     }
     const revoked = await this.cachedRevocation(header.id, header.machineId);
+    const evicted = this.evictedMeta.get(header.id);
+    if (!revoked && evicted) {
+      return {
+        ...evicted.summary,
+        seq: evicted.rev,
+        ...(evicted.activityLastRun !== undefined && { activityLastRun: evicted.activityLastRun }),
+      };
+    }
     const summary = revoked?.historyUnavailable
       ? this.summarize({ ...header, header: {}, projectId: null })
       : await this.cachedSummary(header);
-    const activityLastRun = object(object(header.header).cachedIndex).activityLastRun as ThreadIndexEntry["activityLastRun"];
-    return { ...summary, ...revoked, ...(revoked && { badge: null, waiting: [] }), seq: this.reportedRevocations.has(header.id) ? 1 : 0,
+    const index = object(object(header.header).cachedIndex);
+    const verifiedSubtasks = object(index.status).subtasks;
+    const subtasks = !revoked && index.subtaskView === 2 && Array.isArray(verifiedSubtasks)
+      ? verifiedSubtasks as ThreadSummary["subtasks"] : summary.subtasks;
+    const activityLastRun = index.activityLastRun as ThreadIndexEntry["activityLastRun"];
+    const delegatedRun = summary.delegatedRun ?? (!revoked && summary.relationshipHeader?.parent?.attempt &&
+        summary.relationshipHeader.parent.task && summary.messageCount > 0
+      ? await this.recentDelegatedRun(header.id) : undefined);
+    const seq = Math.max(evicted?.rev ?? 0, this.reportedRevocations.has(header.id) ? 1 : 0);
+    return { ...summary, subtasks, ...revoked, ...(revoked && { badge: null, waiting: [] }), seq,
+      ...(delegatedRun && { delegatedRun }),
       ...(activityLastRun !== undefined && { activityLastRun: revoked ? null : activityLastRun }) };
+  }
+
+  /** Old native run records can lack the timing fields required by activityLastRun. Read one bounded local page. */
+  private async recentDelegatedRun(thread: string): Promise<ThreadSummary["delegatedRun"]> {
+    const page = await this.store.timeline(thread, null, 32).catch(() => []) as Row[];
+    const run = page.find(row => row.item.kind === "run")?.item;
+    if (run && (run.status === "running" || run.status === "waiting" || progressTerminal(run.status))) {
+      return { status: run.status, at: run.ts };
+    }
   }
 
   private async cachedRevocation(id: string, writer?: string) {
     if (!this.writerRevocation) return;
     const state = this.states.get(id);
     if (state) return this.revocation(state);
-    writer ??= (await this.store.listThreads() as Header[]).find(header => header.id === id)?.machineId;
+    writer ??= (await this.getThreadHeader(id))?.machineId;
     const revoked = this.writerRevocation(id, writer);
     if (revoked) return this.cutoffStatus(revoked.cutoff, (await this.readCursor(id)).cursor);
   }
@@ -881,17 +1134,152 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   private async state(id: string): Promise<State> {
     if (this.isDeleted(id)) throw new ProtocolError("thread_deleted", "Thread has been permanently deleted");
     const cached = this.states.get(id);
-    if (cached) return cached;
-    const actual = (await this.store.listThreads() as Header[]).find(row => row.id === id);
+    if (cached) {
+      this.touchThread(id);
+      return cached;
+    }
+    const evicted = this.evictedMeta.get(id);
+    const actual = await this.getThreadHeader(id);
+    if (isInboxHeader(actual)) this.inboxIds.add(id);
     const rows = actual ? await this.readRows(id) : new Map<string, Row>();
-    const state = {
+    const baseRev = actual ? (this.reportedRevocations.has(id) ? 2 : 1) : 0;
+    const state: State = {
       header: actual ?? { id, machineId: "", projectId: null, header: {}, unread: 0, pinned: false, archived: false },
       // A hydrated summary (including tasks) supersedes the cached header-only index entry.
-      rows, ...await this.readCursor(id), rev: actual ? (this.reportedRevocations.has(id) ? 2 : 1) : 0, revs: new Map<string, number>(),
+      rows,
+      recordRows: [],
+      recordBodies: [],
+      recordOrderDirty: true,
+      posRows: [],
+      posBodies: [],
+      posOrderDirty: true,
+      latestResultDirty: true,
+      ...await this.readCursor(id),
+      rev: Math.max(evicted?.rev ?? 0, baseRev),
+      revs: new Map<string, number>(),
       brief: childBrief(rows.get("itm_thread")?.item, rows),
     };
+    this.evictedMeta.delete(id);
     this.states.set(id, state);
+    this.evictColdStates(id);
     return state;
+  }
+
+  private evictColdStates(protectId?: string): void {
+    if (this.states.size <= this.maxHotThreads) return;
+    // Pass 1: evict least-recently-used idle background threads (no active run, no active streams).
+    for (const [candidateId, candidate] of [...this.states]) {
+      if (this.states.size <= this.maxHotThreads) return;
+      if (candidateId === protectId || candidateId === this.activeThreadId) continue;
+      if (candidate.streams && candidate.streams.size > 0) continue;
+      if (this.run(candidate, this.orderedBodies(candidate)) !== null) continue;
+      this.evictState(candidateId, candidate);
+    }
+    // Pass 2: if still over cap (e.g. many concurrent background runs), evict oldest non-streaming threads.
+    for (const [candidateId, candidate] of [...this.states]) {
+      if (this.states.size <= this.maxHotThreads) return;
+      if (candidateId === protectId || candidateId === this.activeThreadId) continue;
+      if (candidate.streams && candidate.streams.size > 0) continue;
+      this.evictState(candidateId, candidate);
+    }
+  }
+
+  private evictState(id: string, state: State): void {
+    const bodies = this.orderedBodies(state);
+    const labels = this.stateRunLabels(state, state.header);
+    const revoked = this.revocation(state);
+    const summary = this.summary(
+      state,
+      revoked?.historyUnavailable ? undefined : this.summarizeWithLabels(state.header, state.rows, bodies, labels, this.resultAtState(state)),
+    );
+    const activityLastRun = summary.writerRevoked || summary.historyUnavailable || summary.badge === "running"
+      ? null : this.terminalRunWithLabels(state.header, state.rows, bodies, labels);
+    if (!this.inboxIds.has(id)) this.statusThreads.set(id, summary);
+    this.evictedMeta.set(id, {
+      rev: state.rev,
+      writer: state.header.machineId,
+      terminal: this.computeTerminalThread(state),
+      imported: this.computeImportThread(state, bodies),
+      threadRecord: state.rows.get("itm_thread")?.item,
+      summary,
+      activityLastRun,
+    });
+    this.states.delete(id);
+  }
+
+  private orderedBodies(state: State): RecordBody[] {
+    if (state.recordOrderDirty) {
+      state.recordRows = [...state.rows.values()].sort(recordOrder);
+      state.recordBodies = state.recordRows.map(row => row.item);
+      state.recordOrderDirty = false;
+    }
+    return state.recordBodies;
+  }
+
+  private posBodies(state: State): RecordBody[] {
+    if (state.posOrderDirty) {
+      state.posRows = [...state.rows.values()].sort(comparePosition);
+      state.posBodies = state.posRows.map(row => row.item);
+      state.posOrderDirty = false;
+    }
+    return state.posBodies;
+  }
+
+  private resultAtState(state: State): { resultAt?: { epoch: number; seq: number } } {
+    if (state.latestResultDirty) {
+      let latest: Row | undefined;
+      for (const row of state.rows.values()) {
+        if (!isCompletedResultRow(row)) continue;
+        if (!latest || row.epoch > latest.epoch || (row.epoch === latest.epoch && row.seq > latest.seq)) latest = row;
+      }
+      state.latestResult = latest;
+      state.latestResultDirty = false;
+    }
+    return state.latestResult ? { resultAt: { epoch: state.latestResult.epoch, seq: state.latestResult.seq } } : {};
+  }
+
+  private applyRowsToCaches(
+    state: State,
+    records: ReadonlyMap<string, Row>,
+    previousRows: ReadonlyMap<string, Row | undefined>,
+  ): void {
+    if (records.size > BULK_REBUILD_THRESHOLD) {
+      state.recordOrderDirty = true;
+      state.posOrderDirty = true;
+      state.latestResultDirty = true;
+      state.runLabelsCache = undefined;
+      return;
+    }
+    for (const [itemId, nextRow] of records) {
+      const prevRow = previousRows.get(itemId);
+      if (!state.recordOrderDirty && !patchSortedRows(state.recordRows, state.recordBodies, prevRow, nextRow, recordOrder)) {
+        state.recordOrderDirty = true;
+      }
+      if (!state.posOrderDirty && !patchSortedRows(state.posRows, state.posBodies, prevRow, nextRow, comparePosition)) {
+        state.posOrderDirty = true;
+      }
+      if (!state.latestResultDirty) {
+        if (isCompletedResultRow(nextRow)) {
+          if (!state.latestResult || nextRow.epoch > state.latestResult.epoch ||
+              (nextRow.epoch === state.latestResult.epoch && nextRow.seq > state.latestResult.seq)) {
+            state.latestResult = nextRow;
+          }
+        } else if (prevRow && state.latestResult?.itemId === prevRow.itemId) {
+          state.latestResultDirty = true;
+        }
+      }
+      if (state.runLabelsCache && (isRunLabelTrigger(nextRow.item) || isRunLabelTrigger(prevRow?.item))) {
+        state.runLabelsCache = undefined;
+      }
+    }
+  }
+
+  private async getThreadHeader(id: string): Promise<Header | undefined> {
+    if (this.store.getThread) {
+      const row = await this.store.getThread(id) as Header | null;
+      return row ?? undefined;
+    }
+    return (await this.store.listThreads() as Header[]).find(row => row.id === id);
   }
 
   private async readRows(id: string): Promise<Map<string, Row>> {
@@ -921,54 +1309,123 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   private async commit(opened: OpenedRecord[], context: ProjectionContext): Promise<ProjectionCursor> {
     const id = context.keyring.scope;
     const state = await this.state(id);
-    const baseRows = state.rows;
     const stage: Fold = {
       cursor: new ThreadCursor(state.cursor.epoch, state.cursor.lastAppliedSeq, state.cursor.headHash),
       header: state.header,
       frameKey: state.frameKey, records: new Map(), cursors: new Map(), metaEnvelopes: [],
     };
-    for (const record of opened) await this.foldRecord(record, context, stage, baseRows);
+    for (const record of opened) await this.foldRecord(record, context, stage, state.rows);
     const { cursor, frameKey, records, cursors, metaEnvelopes } = stage;
     let { header } = stage;
     if (!cursors.size) return cursorValue(state.cursor);
 
-    const rows = records.size ? new Map(baseRows) : baseRows;
-    for (const row of records.values()) rows.set(row.itemId, row);
-    const bodies = ordered(rows);
-    const summary = this.summarize(header, rows, bodies);
-    if (records.size) {
-      const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, attachment, usagePause, writerSettings, resultAt } = summary;
-      // The full offline list can be read from encrypted headers without loading timelines.
-      header = { ...header, header: { ...object(header.header), cachedIndex: {
-        title, location, updatedAt, messageCount, badge, ...(summary.reportedModels && { reportedModels: summary.reportedModels }), ...(workspace && { workspace }), ...(attachment && { attachment }),
-        ...(resultAt && { resultAt }),
-        ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2,
-        activityLastRun: this.terminalRun(header, rows, bodies),
-        status: { badge, waiting, subtasks, ...(usagePause && { usagePause }) },
-      } } };
+    const previousRows = new Map<string, Row | undefined>();
+    const rollbackStateRows = () => {
+      for (const [itemId, prev] of previousRows) {
+        if (prev === undefined) state.rows.delete(itemId);
+        else state.rows.set(itemId, prev);
+      }
+    };
+    const invalidateCaches = () => {
+      state.recordOrderDirty = true;
+      state.posOrderDirty = true;
+      state.latestResultDirty = true;
+      state.runLabelsCache = undefined;
+    };
+
+    let bodies: RecordBody[];
+    let labels: RunLabels;
+    let summary: ThreadSummary;
+    try {
+      if (records.size) {
+        for (const [itemId, row] of records) {
+          previousRows.set(itemId, state.rows.get(itemId));
+          state.rows.set(itemId, row);
+        }
+        this.applyRowsToCaches(state, records, previousRows);
+      }
+      bodies = this.orderedBodies(state);
+      labels = this.stateRunLabels(state, header);
+      summary = this.summarizeWithLabels(header, state.rows, bodies, labels, this.resultAtState(state));
+      if (records.size) {
+        const { title, location, updatedAt, messageCount, badge, waiting, subtasks, workspace, attachment, usagePause, writerSettings, resultAt } = summary;
+        // The full offline list can be read from encrypted headers without loading timelines.
+        header = { ...header, header: { ...object(header.header), cachedIndex: {
+          title, location, updatedAt, messageCount, badge, ...(summary.lastRunFailed && { lastRunFailed: true as const }), ...(summary.reportedModels && { reportedModels: summary.reportedModels }), ...(workspace && { workspace }), ...(attachment && { attachment }),
+          ...(resultAt && { resultAt }), ...(summary.delegatedRun && { delegatedRun: summary.delegatedRun }),
+          ...(writerSettings && { writerSettings }), usageLimits: 1, subtaskView: 2, delegationApprovalView: DELEGATION_APPROVAL_VIEW,
+          activityLastRun: this.terminalRunWithLabels(header, state.rows, bodies, labels),
+          status: { badge, waiting, subtasks, ...(usagePause && { usagePause }) },
+        } } };
+      }
+    } catch (error) {
+      if (records.size) {
+        rollbackStateRows();
+        invalidateCaches();
+      }
+      throw error;
     }
-    await this.store.applyProjection({
-      ...(header !== state.header ? { threads: [{ ...header, preserveLocalFlags: true }] } : {}),
-      records: [...records.values()], cursors: [...cursors.values()],
-      ...(metaEnvelopes.length ? { metaEnvelopes } : {}),
-    });
+
+    // Revert state.rows during async persistence so synchronous readers never observe uncommitted rows
+    // and any persistence error leaves the projection state intact without cloning the whole row map.
+    if (records.size) rollbackStateRows();
+    try {
+      await this.store.applyProjection({
+        ...(header !== state.header ? { threads: [{ ...header, preserveLocalFlags: true }] } : {}),
+        records: [...records.values()], cursors: [...cursors.values()],
+        ...(metaEnvelopes.length ? { metaEnvelopes } : {}),
+      });
+    } catch (error) {
+      if (records.size) invalidateCaches();
+      throw error;
+    }
+
+    if (records.size) {
+      for (const [itemId, row] of records) state.rows.set(itemId, row);
+    }
     if (cursor.epoch !== state.cursor.epoch) this.endStream(state);
     state.header = header;
+    if (isInboxHeader(header)) {
+      this.inboxIds.add(id);
+      this.statusThreads.delete(id);
+    }
     state.cursor = cursor;
     state.frameKey = frameKey;
-    state.rows = rows;
-    if (records.size) state.brief = childBrief(rows.get("itm_thread")?.item, rows);
+    if (records.size) {
+      let touchBrief = false;
+      for (const row of records.values()) {
+        if (row.itemId === "itm_thread" || row.item.kind === "user_message") { touchBrief = true; break; }
+      }
+      if (touchBrief) state.brief = childBrief(state.rows.get("itm_thread")?.item, state.rows);
+    }
     state.rev++;
+    const completedRuns = new Set<string>();
     for (const row of records.values()) {
       state.revs.set(row.itemId, state.rev);
+      if (row.item.kind === "run" && progressTerminal(row.item.status)) completedRuns.add(row.itemId);
     }
-    for (const row of records.values()) {
+    const withdrawnRows: (Row & { seed?: boolean })[] = [];
+    if (completedRuns.size) {
+      for (const row of state.rows.values()) {
+        if (records.has(row.itemId)) continue;
+        const parent = legacyDelegationRun(row.item);
+        if (!parent || !completedRuns.has(parent)) continue;
+        const withdrawn = withdrawnDelegation(row, state.rows.get(parent));
+        if (!withdrawn) continue;
+        withdrawnRows.push({ ...row, item: withdrawn });
+        state.revs.set(row.itemId, state.rev);
+      }
+    }
+    const presentedRows = withdrawnRows.length ? [...records.values(), ...withdrawnRows] : records.values();
+    for (const row of presentedRows) {
       if (row.itemId === PR_SNAPSHOT_ITEM) {
         const pr = pullRequestFromRecord(row.item);
         this.emit({ type: "pull-requests", threadId: id, pullRequests: pr ? [pr] : [] });
       }
-      const item = state.brief?.id === row.itemId ? state.brief : timelineItem(row.item, needsRecordWriter(row.item.kind) ? {
-        writer: header.machineId, runtime: labelAt(this.runLabels(header, rows), firstPoint(row)).runtime ?? summary.location.runtime,
+      const parent = legacyDelegationRun(row.item);
+      const presented = (parent && withdrawnDelegation(row, state.rows.get(parent))) || row.item;
+      const item = state.brief?.id === row.itemId ? state.brief : timelineItem(presented, needsRecordWriter(row.item.kind) ? {
+        writer: header.machineId, runtime: labelAt(labels, firstPoint(row)).runtime ?? summary.location.runtime,
         delegated: !!summary.relationshipHeader?.parent?.task,
       } : undefined);
       const activity = row.item.kind === "reasoning" ? workLogActivity(row.item) : undefined;
@@ -998,12 +1455,13 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         seq: state.rev, ...(replyCompleted && { replyCompleted: true }),
         ...(typeof ts === "number" && Number.isFinite(ts) && ts > 0 && { ts }) });
     }
-    const run = this.run(state);
+    const run = this.run(state, bodies);
     if (!run) this.endStream(state);
-    this.emit({ type: "thread", summary: this.summary(state), seq: state.rev });
+    this.emit({ type: "thread", summary: this.summary(state, summary), seq: state.rev });
     this.emit({ type: "queue", threadId: id, queued: this.revocation(state) ? [] : pendingQueue(bodies), seq: state.rev });
     this.emit({ type: "turn", threadId: id, run, seq: state.rev });
-    this.emit({ type: "progress", threadId: id, progress: this.progress(state), seq: state.rev });
+    this.emit({ type: "progress", threadId: id, progress: this.progress(state, bodies), seq: state.rev });
+    this.evictColdStates(id);
     return cursorValue(cursor);
   }
 
@@ -1137,42 +1595,66 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   }
 
   /** The item id of the running turn, or null when idle. */
-  private run(state: State): string | null {
-    return this.revocation(state) ? null : ordered(state.rows).findLast(body => body.kind === "run" && active(body))?.item ?? null;
+  private run(state: State, bodies?: readonly RecordBody[]): string | null {
+    return this.revocation(state) ? null : (bodies ?? this.orderedBodies(state)).findLast(body => body.kind === "run" && active(body))?.item ?? null;
   }
 
-  private terminalRun(header: Header, rows: ReadonlyMap<string, Row>, bodies: readonly RecordBody[]): RunProgress | null {
+  private terminalRunWithLabels(header: Header, rows: ReadonlyMap<string, Row>, bodies: readonly RecordBody[], labels: RunLabels): RunProgress | null {
     const latest = bodies.findLast(body => body.kind === "run");
     const progress = latest && progressTerminal(latest.status) ? projectRunProgress(latest, [], () => false) : null;
-    return progress && this.withRuntime(progress, header, rows, latest);
-  }
-
-  private withRuntime(progress: RunProgress, header: Header, rows: ReadonlyMap<string, Row>, run: RecordBody | undefined): RunProgress {
-    const runtime = this.runtimeOfRun(header, rows, run);
+    if (!progress) return null;
+    const row = latest && rows.get(latest.item);
+    const runtime = row ? labelAt(labels, firstPoint(row)).runtime : undefined;
     return runtime ? { ...progress, runtime } : progress;
   }
 
   /** The running turn's start from its `run` record (`data.startedAt`); null when idle or unstated. */
-  private progress(state: State): RunProgress | null {
+  private progress(state: State, bodies?: readonly RecordBody[]): RunProgress | null {
     if (this.revocation(state)) return null;
-    const run = ordered(state.rows).findLast(body => body.kind === "run" && active(body));
+    const run = (bodies ?? this.orderedBodies(state)).findLast(body => body.kind === "run" && active(body));
     if (!run || (run.status !== "running" && run.status !== "waiting")) return null;
-    const rows = [...state.rows.values()].sort(comparePosition).map(row => row.item);
+    const rows = this.posBodies(state);
     const progress = projectRunProgress(run, rows, id => {
       const row = state.rows.get(id);
       return row?.threadId === state.header.id && row.item.kind === "subagent";
     });
-    return progress?.status && progressTerminal(progress.status) ? null : progress && this.withRuntime(progress, state.header, state.rows, run);
+    if (!progress || (progress.status && progressTerminal(progress.status))) return null;
+    const row = state.rows.get(run.item);
+    const runtime = row ? labelAt(this.stateRunLabels(state, state.header), firstPoint(row)).runtime : undefined;
+    return runtime ? { ...progress, runtime } : progress;
   }
 
-  private summary(state: State): ThreadSummary {
+  private summary(state: State, precomputed?: ThreadSummary): ThreadSummary {
     const revoked = this.revocation(state);
     const summary = revoked?.historyUnavailable
       ? this.summarize({ ...state.header, header: {}, projectId: null })
-      : this.summarize(state.header, state.rows);
+      : precomputed ?? this.summarizeWithLabels(
+        state.header,
+        state.rows,
+        this.orderedBodies(state),
+        this.stateRunLabels(state, state.header),
+        this.resultAtState(state),
+      );
     return revoked
       ? { ...summary, ...revoked, badge: null, waiting: [], location: { ...summary.location, mode: "只读", permissionMode: "read_only" } }
       : summary;
+  }
+
+  /** State-scoped RunLabels cache: stays valid across commits that do not change runtime events, runs, or settings notices. */
+  private stateRunLabels(state: State, header: Header): RunLabels {
+    const rawHeader = object(header.header);
+    const events = rawHeader.runtimeEvents;
+    const settingsStart = rawHeader.settingsStart;
+    const threadRow = state.rows.get("itm_thread");
+    const cached = state.runLabelsCache;
+    if (cached && cached.events === events && cached.settingsStart === settingsStart && cached.threadRow === threadRow) {
+      return cached.labels;
+    }
+    const labels = runLabelsOf(header.header, (function* () {
+      for (const row of state.rows.values()) yield { item: row.item, position: row };
+    })());
+    state.runLabelsCache = { events, settingsStart, threadRow, labels };
+    return labels;
   }
 
   /** The runtime, model and effort along this thread's records: from the header versions the fold kept and the rows in order. */
@@ -1181,18 +1663,24 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     const events = object(header.header).runtimeEvents;
     const known = this.labelCache.get(rows);
     if (known && known.events === events) return known.labels;
-    const labels = runLabelsOf(header.header, [...rows.values()].map(row => ({ item: row.item, position: row })));
+    const labels = runLabelsOf(header.header, (function* () {
+      for (const row of rows.values()) yield { item: row.item, position: row };
+    })());
     this.labelCache.set(rows, { events, labels });
     return labels;
   }
 
-  /** The runtime a run record ran on: where the run first appeared, against the thread's labels. */
-  private runtimeOfRun(header: Header, rows: ReadonlyMap<string, Row>, run: RecordBody | undefined): Runtime | undefined {
-    const row = run && rows.get(run.item);
-    return row ? labelAt(this.runLabels(header, rows), firstPoint(row)).runtime : undefined;
+  private summarize(header: Header, rows: ReadonlyMap<string, Row> = new Map(), bodies = ordered(rows)): ThreadSummary {
+    return this.summarizeWithLabels(header, rows, bodies, this.runLabels(header, rows), resultAt(rows));
   }
 
-  private summarize(header: Header, rows: ReadonlyMap<string, Row> = new Map(), bodies = ordered(rows)): ThreadSummary {
+  private summarizeWithLabels(
+    header: Header,
+    rows: ReadonlyMap<string, Row>,
+    bodies: readonly RecordBody[],
+    labels: RunLabels,
+    latestResult: { resultAt?: { epoch: number; seq: number } },
+  ): ThreadSummary {
     const { id, machineId, archived, unread } = header;
     const canonical = rows.get("itm_thread");
     const runtimeEpoch = Number(canonical?.item.data.runtimeEpoch);
@@ -1202,11 +1690,17 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
     // A handoff signed for this epoch can establish a later boundary inside the snapshot.
     // Earlier observations without a boundary cannot be attributed to the current runtime.
     const seeded = start?.seq === 1 && start.seedOrder !== undefined;
-    const handoff = start && (seeded || !savedStart) ? [...rows.values()].find(row =>
-      row.item.kind === "notice" && row.item.status === "completed" &&
-      row.item.data.code === "runtime_handoff" && row.item.data.runtimeEpoch === runtimeEpoch &&
-      (!seeded || (row.epoch === start.epoch && row.seq === start.seq))) : undefined;
-    const labels = this.runLabels(header, rows);
+    let handoff: Row | undefined;
+    if (start && (seeded || !savedStart)) {
+      for (const row of rows.values()) {
+        if (row.item.kind === "notice" && row.item.status === "completed" &&
+            row.item.data.code === "runtime_handoff" && row.item.data.runtimeEpoch === runtimeEpoch &&
+            (!seeded || (row.epoch === start.epoch && row.seq === start.seq))) {
+          handoff = row;
+          break;
+        }
+      }
+    }
     const events = threadEvents(storedEvents(header.header), rows.values(), object(header.header).permissionEvents);
     const summary = { ...(events.length && { threadEvents: events }), ...summarize(id, machineId, bodies, start
       ? body => {
@@ -1216,8 +1710,12 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         }
         return recordOrder(row, handoff && !savedStart && !seeded ? handoff : start) > 0;
       }
-      : undefined, body => labelAt(labels, rows.has(body.item) ? firstPoint(rows.get(body.item)!) : undefined)),
-      ...(labels.length && { runLabels: labels }), archived, unread, ...resultAt(rows) };
+      : undefined, body => labelAt(labels, rows.has(body.item) ? firstPoint(rows.get(body.item)!) : undefined), body => {
+        const parent = legacyDelegationRun(body);
+        const row = rows.get(body.item);
+        return !!(parent && row && withdrawnDelegation(row, rows.get(parent)));
+      }),
+      ...(labels.length && { runLabels: labels }), archived, unread, ...latestResult };
     if (bodies.some(body => body.kind === "thread")) return summary;
     const cached = summarizeCachedThread(header);
     if (cached.imported === undefined) {
@@ -1251,6 +1749,10 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
   }
 
   private emit(event: DataEvent): void {
+    // LiveIncomingTasks reads committed records directly. Chat listeners must never
+    // reinsert these internal streams into a cold-filtered sidebar or status list.
+    const id = event.type === "thread" ? event.summary.id : "threadId" in event ? event.threadId : undefined;
+    if (id && this.inboxIds.has(id) && event.type !== "thread-deleted") return;
     if (event.type === "thread") this.statusThreads.set(event.summary.id, event.summary);
     for (const listener of this.listeners) {
       // A UI subscriber cannot turn a successful SQLite commit into a relay retry.

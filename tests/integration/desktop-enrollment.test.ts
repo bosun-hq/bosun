@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { sealBlob } from "@bosun/crypto";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +29,7 @@ import { ComposerDraftJournal } from "../../apps/client/src/data/composer-draft-
 import type { ProjectionStore } from "../../apps/client/src/data/record-projection";
 import type { DataEvent } from "../../apps/client/src/data/types";
 import { EnrollmentFailure, enrollmentError, type JoinNotice, type VerifiedEnrollment } from "../../apps/client/src/enrollment/adapter";
-import { openNativeLocalSession } from "../../apps/client/src/enrollment/local-session";
+import { createIsolatedLocalModeStore, openNativeLocalSession } from "../../apps/client/src/enrollment/local-session";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop";
 import { verifiedList } from "../../apps/client/src/enrollment/joined-device";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
@@ -67,7 +68,7 @@ async function signedResult<T>(operation: Promise<T>, name: string, deadline: nu
  * `untouched`: the client's own headers reach the service as they are (no Origin is set or replaced by the harness); this needs `realOrigin`,
  * so the service's configured origin is the one the client sends. `recovery`: the service can rotate recovery codes.
  */
-function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, options: { untouched?: boolean; recovery?: boolean; push?: boolean; localUpgrade?: boolean } = {}) {
+function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, options: { untouched?: boolean; recovery?: boolean; push?: boolean; localUpgrade?: boolean; replayProjection?: boolean } = {}) {
   const auth = testAccountAuth("open");
   let port: number | undefined;
   if (realOrigin) {
@@ -79,10 +80,12 @@ function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, optio
   let clockOffset = 0;
   const recoveryDir = options.recovery ? mkdtempSync(join(tmpdir(), "bosun-desktop-recovery-")) : undefined;
   if (recoveryDir) initializeRecoveryCheckpointLedger(join(recoveryDir, "independent-checkpoint"));
-  const relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options,
+  // Bind the exact address used by the client. On macOS an independent IPv4 loopback
+  // listener can own the same numeric port as Bun's default bind and receive the OTP POST.
+  const relay = startRelay({ hostname: "127.0.0.1", dbPath: ":memory:", accountAuth: auth.options,
     pageSize: 1, now: () => Date.now() + clockOffset, ...(port !== undefined && { port }),
     ...(options.push && { pushGateway: async () => "accepted" as const, pushFcm: true }),
-    ...(recoveryDir && { hostname: "127.0.0.1", recoveryCheckpointPath: join(recoveryDir, "independent-checkpoint") }) });
+    ...(recoveryDir && { recoveryCheckpointPath: join(recoveryDir, "independent-checkpoint") }) });
   const endpoint = `ws://127.0.0.1:${relay.port}/ws`;
   const cleanup = new Set<() => void>();
   const request = (url: string, init?: RequestInit) => {
@@ -100,6 +103,13 @@ function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, optio
     const purge = { fail: false, count: 0 };
     const cachedThreads: unknown[] = [];
     const acceptFrame = testFrameReplayStore();
+    // Exercise actual record replay when isolation checks need non-empty histories.
+    // Keep using one projection across mounts until the client purges its account.
+    const makeProjection = () => options.replayProjection ? createIsolatedLocalModeStore({
+      async getSetting(_account, key) { return settings.get(key) ?? null; },
+      async setSetting(_account, key, value) { settings.set(key, value); },
+    }, "fixture:") : undefined;
+    let projection = makeProjection();
     const stores: Parameters<typeof desktopEnrollment>[0]["stores"] = {
       secureStore: {
         async get(key: string) { return credentials.get(key) ?? null; },
@@ -117,6 +127,7 @@ function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, optio
           purge.count++;
           if (purge.fail) throw new Error("fixture purge failure");
           cachedThreads.length = 0;
+          projection = makeProjection();
           settings.delete("projection-account-v0");
           if (replacement) {
             settings.delete("device-identity-v0");
@@ -145,7 +156,7 @@ function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, optio
       ...(cache && { cache: { ...store, ...cache } }),
       ...(resetLocalDevice && { resetLocalDevice }),
       async mount(identity, onJoinAnnouncement, _signal, guard) {
-        const live = new LiveSession({ identity, store: guard(store), url: endpoint, allowInsecureLoopback: true, onJoinAnnouncement });
+        const live = new LiveSession({ identity, store: guard(projection ?? store), url: endpoint, allowInsecureLoopback: true, onJoinAnnouncement });
         mounted.push(identity);
         live.start();
         const close = () => { live.stop(); cleanup.delete(close); };
@@ -993,7 +1004,33 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
       unpaired.db.run("DROP TRIGGER fail_seed");
     } finally { unpaired.close(); }
 
-    await firstLocal.attachSignedInAccount!(target, signal());
+    // A resumed timeline can request the writer image before account binding completes.
+    const receipt = "local-mode:staging:attached-account-v1";
+    device.settings.delete(receipt);
+    const imageBytes = Uint8Array.of(1, 2, 3, 4);
+    const { reference, ciphertext } = sealBlob(imageBytes);
+    const reserved = broker.blobs.reserve(reference.blob, ciphertext.length);
+    if (!reserved.exists) broker.blobs.putCiphertext(reference.blob, reserved.ticket, ciphertext);
+    const startedBinding = Promise.withResolvers<void>();
+    const finishBinding = Promise.withResolvers<void>();
+    const binding = firstLocal.attachSignedInAccount!({
+      ...target,
+      async enrollMachine(...args) {
+        startedBinding.resolve();
+        await finishBinding.promise;
+        return target.enrollMachine(...args);
+      },
+    }, signal());
+    await startedBinding.promise;
+    const image = { account: target.account, relay: target.relay, writer: machine.device, reference };
+    const pendingImage = firstLocal.readWriterAttachment!(image, signal());
+    try {
+      expect(await firstLocal.readWriterAttachment!({ ...image, account: localAccount }, signal())).toBeNull();
+    } finally {
+      finishBinding.resolve();
+    }
+    await binding;
+    expect(await pendingImage).toEqual(imageBytes);
     expect(startupCalls).toBe(startsBeforeAttach);
     const online = () => verified.source.machines();
     await until(async () => (await online()).some(row => row.online && row.machineSettings?.runtimePreferences));
@@ -1065,7 +1102,6 @@ test("local enrollment keeps its threads usable and private while a signed-in ma
     await firstLocal.detachSignedInAccount!(nextAccount.localAttachment!, signal());
     await nextAccount.details!.signOut();
     expect(await device.adapter().resume(signal())).toBeNull();
-    const receipt = "local-mode:staging:attached-account-v1";
     expect(JSON.parse(String(device.settings.get(receipt)))).toMatchObject({ account: nextAccount.accountLabel, detachPending: true });
     firstLocal.close();
 
@@ -1312,6 +1348,7 @@ test("announcement quota counts only accepted rooms and fanout stays within the 
   const f = fixture();
   const links: { close(): void }[] = [];
   try {
+    expect(f.relay.server.hostname).toBe(new URL(f.endpoint).hostname);
     const owner = await f.first();
     const otherEmail = "other-enrollment@example.test";
     const other = await f.first(undefined, otherEmail);
@@ -2003,3 +2040,193 @@ for (const os of ["macos", "ios"] as const) {
     } finally { await f.close(); }
   }, 20_000);
 }
+
+// Exercise the real local socket, signed relay, clients and SQLite daemon slots.
+// Email, key storage, peer attestation and the agent are fixtures. Client projections run in memory.
+async function isolatedDesktop() {
+  const f = fixture(false, undefined, { localUpgrade: true, replayProjection: true });
+  const device = f.desktop();
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "bosun-qa-")));
+  chmodSync(home, 0o700);
+  const paths = bosunPaths(home);
+  const project = { id: "prj_qa", name: "QA fixture", path: home };
+  const projects = new StaticProjectRegistry([project]);
+  const runtimes: RuntimeInventory[] = [{
+    id: "codex", name: "codex", installed: true, path: null, version: null, login: "logged_in", accounts: [],
+    health: { ok: true, checkedAt: Date.now(), failure: null },
+  }];
+  const makeCore = (home: string, store: DaemonStore, identity: MachineIdentity,
+    relay: NonNullable<ConstructorParameters<typeof Bosund>[0]["relay"]>) => new Bosund({
+      home, store, identity, relay, projects, openAdapter: (_thread, config) => FakeRuntimeAdapter.open(config), log() {},
+      discovery: { name: "QA fixture", inventory: {
+        refreshRuntimes: async () => runtimes, inventory: () => runtimes, rateLimits: () => [],
+        quotaSink: () => () => {}, accountFor: () => "unknown",
+      } },
+    });
+  let stop: (() => Promise<void>) | undefined;
+  async function boot() {
+    await stop?.();
+    expect(await device.adapter().resume(signal())).toBeNull();
+    const machine = await loadMachineKey(paths);
+    const store = new DaemonStore(new SqliteEventLog(paths.stateDb));
+    const attachment = new LocalAccountAttachment({
+      home, db: store.log.db, settings: url => ({ url }),
+      async start({ paths, store, identity, relay }) {
+        const core = makeCore(paths.home, store, identity, relay);
+        await core.start();
+        return core;
+      },
+    });
+    const broker = new LocalRelayBroker({
+      home, daemon: machine, verifyPeer: () => true,
+      onUpgradeAccount: (request, signal) => attachment.upgrade(request, signal),
+    });
+    const listener = await broker.listenUnixSocket(join(home, "run"));
+    const bridge = { ...unixBridgeFor(listener.path), async start() {} };
+    let core: Bosund | undefined;
+    let session: Awaited<ReturnType<typeof openNativeLocalSession>> | undefined;
+    stop = async () => {
+      stop = undefined;
+      session?.close();
+      bridge.closeAll();
+      await attachment.close();
+      await core?.stop();
+      await listener.stop();
+      await broker.stop();
+      store.close();
+    };
+    session = await openNativeLocalSession({
+      bridge, channel: "staging", socketPath: listener.path, secureStore: device.stores.secureStore,
+      localStore: {
+        async getSetting(_account, key) { return device.settings.get(key) ?? null; },
+        async setSetting(_account, key, value) { device.settings.set(key, value); },
+      },
+    }, signal());
+    expect((await session.localMachine.ensureReady()).status).toBe("ready");
+    const account = broker.activeAccount()!;
+    pinAccount(store.log.db, account);
+    core = makeCore(home, store, new MachineIdentity(machine, account, store.log.db), {
+      url: LOCAL_RELAY_URL, openSocket: () => broker.openInProcessWebSocket(LOCAL_RELAY_URL),
+    });
+    await core.start();
+    const source = session.source;
+    await until(async () => (await source.machines()).some(row => row.id === machine.device && row.online));
+    return { session, source, store, account, machine: machine.device, instance: broker.daemonInstanceId };
+  }
+  return { boot, home, device, projectId: project.id, relay: f.relay, async close() {
+    await stop?.();
+    await f.close();
+    rmSync(home, { recursive: true, force: true });
+  } };
+}
+
+async function requestFixtureApproval(source: DataSource, machineId: string, projectId: string, marker: string) {
+  const events: DataEvent[] = [];
+  const unsubscribe = source.subscribe(event => events.push(event));
+  try {
+    const thread = await source.commandActions!.createThread({ machineId, projectId, runtime: "codex" });
+    await until(() => events.some(event => event.type === "thread" && event.summary.id === thread));
+    await source.sendMessage(thread, `approve echo ${marker}`);
+    await until(() => events.some(event => event.type === "item" && event.threadId === thread &&
+      event.item.kind === "approval" && event.item.state === "pending"));
+    const pending = events.find(event => event.type === "item" && event.threadId === thread && event.item.kind === "approval");
+    if (pending?.type !== "item") throw new Error("missing approval");
+    expect(JSON.stringify(events)).toContain(marker);
+    return { thread, card: pending.item.id, marker };
+  } finally { unsubscribe(); }
+}
+
+test("B03 signed-out desktop replays local tool history after a full daemon and client restart", async () => {
+  const qa = await isolatedDesktop();
+  try {
+    const first = await qa.boot();
+    const { thread, card, marker } = await requestFixtureApproval(first.source, first.machine, qa.projectId, "B03-local");
+    expect(first.store.items(thread, "command")).toHaveLength(0);
+    await first.source.approve(thread, card, "approve_once");
+    await until(async () => (await first.source.timeline(thread, 30)).some(row =>
+      row.item.kind === "assistant" && row.item.md === "done" && !row.item.streaming));
+    const before = await first.source.timeline(thread, 30);
+    expect(JSON.stringify(before)).toContain(marker);
+    expect(first.store.items(thread, "command")).toMatchObject([{ data: { output: "ok", exitCode: 0 } }]);
+    const second = await qa.boot();
+    expect(second.instance).not.toBe(first.instance);
+    expect(second.machine).toBe(first.machine);
+    expect(second.account).toBe(first.account);
+    await until(() => second.session.localThreadIds?.().includes(thread) === true);
+    await until(async () => (await second.source.timeline(thread, 30)).length >= before.length);
+    const replay = await second.source.timeline(thread, 30);
+    expect(replay.map(row => row.item.id)).toEqual(before.map(row => row.item.id));
+    expect(JSON.stringify(replay)).toContain(marker);
+    expect(second.store.item(thread, card)?.data.resolution).toMatchObject({ decision: "approve_once" });
+    expect(second.store.items(thread, "command")).toMatchObject([{ data: { output: "ok", exitCode: 0 } }]);
+    await second.source.sendMessage(thread, "B03-resumed");
+    await until(async () => (await second.source.timeline(thread, 30)).some(row =>
+      row.item.kind === "assistant" && row.item.md === "echo: B03-resumed" && !row.item.streaming));
+    expect(second.store.items(thread, "command")).toHaveLength(1);
+    expect(qa.relay.store.hasThreadGrant(second.account, thread)).toBe(false);
+    console.info(`B03 signed out, two broker instances, ${replay.length} replayed items, one approved simulated command, resumed turn OK`);
+  } finally { await qa.close(); }
+}, 30_000);
+
+test("Q01 three synthetic identities on one desktop cannot see or approve each other's pending turns", async () => {
+  const qa = await isolatedDesktop();
+  let current: VerifiedEnrollment | undefined;
+  const prior: Array<{ account: string; machine: string; thread: string; card: string; marker: string; source: DataSource }> = [];
+  try {
+    const local = await qa.boot();
+    for (const n of [1, 2, 3]) {
+      const signIn = await qa.device.signIn(`qa-q01-${n}@example.test`);
+      if (signIn.kind !== "first") throw new Error("expected a new synthetic identity");
+      const setup = await signIn.prepare(signal());
+      current = await setup.confirm(setup.revealRecoveryCode()[setup.challengeGroup - 1]!, signal());
+      signIn.close();
+      await local.session.attachSignedInAccount!(current.localAttachment!, signal());
+      const { source, accountLabel } = current;
+      await until(async () => (await source.machines()).some(row => row.online));
+      const machines = await source.machines();
+      const machine = machines.find(row => row.online)!.id;
+      const own = await requestFixtureApproval(source, machine, qa.projectId, `Q01-private-${n}`);
+      expect(qa.relay.store.hasThreadGrant(accountLabel, own.thread)).toBe(true);
+      const threads = await source.threads();
+      expect(threads.map(row => row.id)).toContain(own.thread);
+      const history = await source.timeline(own.thread, 30);
+      expect(JSON.stringify(history)).toContain(own.marker);
+      expect(history.some(row => row.item.id === own.card && row.item.kind === "approval" && row.item.state === "pending")).toBe(true);
+      for (const old of prior) {
+        expect(old.account).not.toBe(accountLabel);
+        expect(machines.map(row => row.id)).not.toContain(old.machine);
+        expect(threads.map(row => row.id)).not.toContain(old.thread);
+        expect(qa.relay.store.hasThreadGrant(accountLabel, old.thread)).toBe(false);
+        const timeline = await source.timeline(old.thread, 30);
+        expect(JSON.stringify(timeline)).not.toContain(old.marker);
+        expect(timeline.map(row => row.item.id)).not.toContain(old.card);
+        await expect(source.approve(old.thread, old.card, "approve_once")).rejects.toThrow();
+        await expect(source.approve(own.thread, old.card, "approve_once")).rejects.toThrow();
+        await expect(old.source.approve(old.thread, old.card, "approve_once")).rejects.toThrow();
+        const previous = new DaemonStore(new SqliteEventLog(bosunPaths(join(qa.home, "signed-in", old.account)).stateDb));
+        try {
+          expect(previous.item(old.thread, old.card)).toBeDefined();
+          expect(previous.items(old.thread, "command")).toHaveLength(0);
+        } finally { previous.close(); }
+      }
+      console.info(`Q01 identity ${n} own pending card, ${prior.length} previous identities isolated`);
+      if (n === 3) {
+        const events: DataEvent[] = [];
+        const unsubscribe = source.subscribe(event => events.push(event));
+        try {
+          await source.approve(own.thread, own.card, "approve_once");
+          await until(() => events.some(event => event.type === "item" && event.threadId === own.thread &&
+            event.item.kind === "assistant" && event.item.md === "done" && !event.item.streaming));
+        } finally { unsubscribe(); }
+      } else {
+        prior.push({ account: accountLabel, machine, ...own, source });
+        await current.details!.signOut();
+        expect(await qa.device.adapter().resume(signal())).toBeNull();
+        expect(qa.device.purge.count).toBe(n);
+      }
+    }
+  } finally {
+    current?.close();
+    await qa.close();
+  }
+}, 45_000);

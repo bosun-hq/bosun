@@ -175,9 +175,10 @@ export function UsageCost(props: { env: MobileEnv; metric: () => Metric }) {
   const l = store.limits;
   const readings = runtimeReadingSections(store);
   const history = computed(() => {
+    if (!store.usageConsent.canReadUsage()) return null;
     l.usageStamp();
     l.now();
-    return usageHistory(store.machines(), { machineId: l.usageMachine(), runtime: l.usageRuntime(), account: l.usageAccount() }, l.source.now(), l.usageRange());
+    return usageHistory(store.usageConsent.allMachinesForUsage(), { machineId: l.usageMachine(), runtime: l.usageRuntime(), account: l.usageAccount() }, l.source.now(), l.usageRange());
   });
   return (
     <View testID={`usage-${props.metric()}`} class="gap-3.5">

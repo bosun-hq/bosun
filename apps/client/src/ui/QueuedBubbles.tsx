@@ -253,7 +253,7 @@ export function QueuedBubbles(props: { store: Store }) {
                 <View class="w-full items-end py-2.5">
                   <View class="w-[80%] gap-1.5">
                     <View class="rounded-2xl border border-dashed border-hairline px-3.5 py-2.5">
-                      <Input testID={`queued-input:${i()}`} accessibilityLabel="编辑排队消息" multiline autoFocus
+                      <Input testID={`queued-input:${i()}`} accessibilityLabel="编辑排队消息" multiline autoFocus autoCorrect={false}
                         disabled={isPending(q().id)}
                         value={editing()?.text ?? ""} onChange={({ value }) => { setItemError(q().id, null); editing.set({ id: q().id, text: value }); }}
                         class="min-h-[44px] text-sm leading-[22px] text-body" />

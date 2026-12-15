@@ -37,6 +37,7 @@ jobs:
           bash .github/scripts/install-apt-packages.sh clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev desktop-file-utils dpkg-dev
           rustup toolchain install 1.97.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
           nsh_install="$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")"
           curl -fsSLo "$nsh_install/nsh.tar.gz" \
             https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-linux-x86_64.tar.gz
@@ -56,8 +57,12 @@ jobs:
           trap 'rm -rf -- "$CARGO_TARGET_DIR"; df -k "$RUNNER_TEMP"' EXIT
           mkdir -p dist/release/daemons
           bun scripts/package-linux.ts dist/release/linux
-          bun scripts/build-bosund.ts linux-x64 dist/release/daemons/bosun-linux-x64
+          RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/bosund" RUSTFLAGS="-D warnings" \
+            cargo test --locked --manifest-path crates/bosund/Cargo.toml
+          RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/bosund" \
+            bun scripts/build-bosund.ts linux-x64 dist/release/daemons/bosun-linux-x64
           dist/release/daemons/bosun-linux-x64 version
+          dist/release/daemons/bosun-linux-x64 __check-event-loop-watchdog
           dpkg-deb --info dist/release/linux/*.deb
           dpkg-deb --extract dist/release/linux/*.deb "$CARGO_TARGET_DIR/deb"
           tar -xzf dist/release/linux/*.tar.gz -C "$CARGO_TARGET_DIR"

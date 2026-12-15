@@ -15,7 +15,7 @@ import { RuntimeUpdateSuggestion, updateChecksControl } from "../RuntimeUpdate";
 import { Dot, Icon, RuntimeTile } from "../kit";
 import type { MobileEnv } from "./env";
 import { machineIcon } from "./format";
-import { NavHeader } from "./kit";
+import { NavHeader, PillButton } from "./kit";
 import { Block, PickerRow, SwitchRow } from "./settings/parts";
 import { machineIsOnline, machinePresenceText, presenceKnown } from "./settings/settingsModel";
 import type { Machine } from "../../data/types";
@@ -134,6 +134,33 @@ export function MachineScreen(props: { env: MobileEnv; id: string }) {
             <UpdateChecksGroup machine={current} store={store} />
             <CleanupGroup machine={current} store={store} />
             <PrivateNetworkGroup machine={current} store={store} />
+            <If when={store.inactiveMachines().find(entry => entry.machine.id === current().id)} else={
+              <If when={!current().online && !current().presenceUnknown}>
+                <Block label="旧设备管理" testID="mobile-machine-retire-block" footnote="隐藏后不计入在线统计与实时额度离线提示，历史对话与用量已保留，随时可恢复。">
+                  <View class="flex-row items-center justify-between gap-3 px-3.5 py-3">
+                    <Text class="min-w-0 flex-1 text-[15px] text-title">停用此离线设备</Text>
+                    <PillButton testID="mobile-machine-retire" label="停用并隐藏" onPress={() => store.retireMachine(current().id)} />
+                  </View>
+                </Block>
+              </If>
+            }>{entry => (
+              <Block label="旧设备状态" testID="mobile-machine-inactive-block">
+                <View class="gap-2.5 px-3.5 py-3">
+                  <Text class="text-[14px] leading-5 text-subtitle">
+                    {entry().reason === "superseded"
+                      ? `已与在线机器 ${(entry() as { reason: "superseded"; by: Machine }).by.name} 自动归并（共享已校验物理日志来源），历史对话与用量已保留。`
+                      : current().presenceUnknown
+                        ? "在线状态未知：当前无法确认该设备是否在线；它已停用并隐藏，历史对话与用量已保留。"
+                        : "此离线设备已停用并隐藏，不计入在线统计或实时额度离线提示；历史对话与用量已保留。"}
+                  </Text>
+                  <If when={entry().reason === "retired"}>
+                    <View class="flex-row">
+                      <PillButton testID="mobile-machine-restore" label="恢复显示" onPress={() => store.restoreMachine(current().id)} />
+                    </View>
+                  </If>
+                </View>
+              </Block>
+            )}</If>
           </>}
         </If>
       </Scroll>

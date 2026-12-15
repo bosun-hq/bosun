@@ -16,6 +16,7 @@ import {
   timeline,
 } from "../../src/data/fixtures";
 import { memoryChatSettings } from "../../src/data/chatSettings";
+import { allVisibleRuntimeIds, type UsageConsentPreference } from "../../src/data/usage-consent";
 import { FakeLimits, type FakeLimitOptions } from "./fakeLimits";
 import { FakePreviews } from "./prPanelPreviews";
 import type { GitHubPreviewSource } from "../../src/data/github-previews";
@@ -101,6 +102,9 @@ export type FakeOptions = {
   githubPreviews?: GitHubPreviewSource;
   /** The signed PR checkout of the PR panel (#688), scripted per test. Without it the source cannot check a PR out. */
   checkoutPullRequest?: DataSource["checkoutPullRequest"];
+  /** Usage consent mode for fixture apps: defaults to pre-approved so existing chart/board tests
+   * stay focused on visuals; pass `"ask"` to exercise first-visit consent flows. */
+  usageConsent?: "ask" | UsageConsentPreference;
 };
 
 type Turn = { itemId: string; tokens: string[]; next: number; timer: number | undefined; mirrored?: boolean;
@@ -159,6 +163,7 @@ function waitingKind(i: TimelineItem): WaitingKind | undefined {
 
 export class FakeDataSource implements DataSource {
   readonly chatSettings = memoryChatSettings();
+  readonly initialUsageConsent: UsageConsentPreference | undefined;
   readonly terminalTransport = createFakeTerminalTransport();
   private listeners = new Set<(event: DataEvent) => void>();
   private state: ConnectionState = "connecting";
@@ -192,6 +197,9 @@ export class FakeDataSource implements DataSource {
     this.permissions = options.permissions;
     this.githubPreviews = options.githubPreviews;
     this.checkoutPullRequest = options.checkoutPullRequest;
+    this.initialUsageConsent = options.usageConsent === "ask"
+      ? undefined
+      : options.usageConsent ?? { decided: true, allowedRuntimes: allVisibleRuntimeIds() };
     // A merge by the signed command shows in the next read of the PR.
     if (this.githubPreviews instanceof FakePreviews) {
       this.githubPreviews.options.merged ??= (target) => this.mergedPrs.some((merged) => merged.repo === target.repo && merged.number === target.number);

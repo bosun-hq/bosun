@@ -11,7 +11,7 @@ import { asGroup } from "../a11y";
 import { RuntimeLogo } from "../RuntimeLogo";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { resetText } from "../settings/machine-model";
-import { LOW_REMAINING } from "../../data/usage-quota-groups";
+import { hasCurrentQuotaGroups, isLowRemaining, isWindowCurrent, parseNativeUsageQuotaGroups } from "../../data/quota-view-model";
 import { QuotaTrack } from "./QuotaTrack";
 import { pace } from "./quotaPace";
 
@@ -22,42 +22,45 @@ type Block = { title: string; lines: Line[]; error?: string; headline?: string; 
 const remaining = (line: Line) => line.percent === undefined ? Infinity :
   Math.max(0, line.remaining ? line.percent : 100 - line.percent) / 100;
 export const readingPriority = (block: Block) => Math.min(...block.lines.map(remaining));
-export const lowReading = (block: Block) => readingPriority(block) <= LOW_REMAINING;
-export const lowLine = (line: Line) => remaining(line) <= LOW_REMAINING;
+export const lowReading = (block: Block) => {
+  const share = readingPriority(block);
+  return share !== Infinity && isLowRemaining(share);
+};
+export const lowLine = (line: Line) => {
+  const share = remaining(line);
+  return share !== Infinity && isLowRemaining(share);
+};
 const tokenLine = (label: string, value: number): Line => ({
   label, value: `${compact(value)} token`, exact: `${number.format(value)} token`,
 });
 
-function quotaBlocks(runtime: RuntimeSummary, now: number): Block[] {
+export function quotaBlocks(runtime: RuntimeSummary, now: number): Block[] {
   const blocks: Block[] = [];
-  const counts: Line[] = [];
-  let firstCount: Pick<Block, "caption" | "headline" | "unit" | "updated" | "exact"> | undefined;
-  for (const item of runtime.nativeUsage ?? []) {
-    if (item.unit !== "%") {
-      if (!firstCount) {
-        firstCount = {
-          caption: item.label, headline: compact(item.value), unit: item.unit === "tokens" ? "token" : "次",
-          exact: number.format(item.value), updated: quotaUpdatedText(item.at, now),
-        };
-      } else {
-        counts.push(item.unit === "tokens" ? tokenLine(item.label, item.value) :
-          { label: item.label, value: `${compact(item.value)} 次`, exact: `${number.format(item.value)} 次` });
-      }
-      continue;
+  const groups = hasCurrentQuotaGroups(runtime, now)
+    ? (runtime.quotaGroups ?? []).map(group => ({
+        ...group,
+        windows: group.windows.filter(w => isWindowCurrent(w, now)),
+      })).filter(group => group.windows.length > 0)
+    : parseNativeUsageQuotaGroups(runtime.nativeUsage, now);
+
+  for (const group of groups) {
+    for (const w of group.windows) {
+      const share = w.remaining !== null ? Math.max(0, Math.min(1, w.remaining)) : null;
+      const pctNum = share !== null ? Math.round(share * 100) : undefined;
+      const label = windowLabel(w.window);
+      const marker = w.notStarted ? null : pace(w, now);
+      const resetPart = w.notStarted ? "未开始" : w.resetAt !== null ? resetText(w.resetAt, now) : "";
+      const balancePart = pctNum !== undefined ? `剩余 ${pctNum}%` : w.limited ? "已达上限" : "剩余未知";
+      const value = [balancePart, resetPart].filter(Boolean).join(" · ");
+      blocks.push({
+        ...(w.observedAt !== undefined && { updated: quotaUpdatedText(w.observedAt, now) }),
+        title: group.label ?? "额度",
+        caption: label,
+        ...(pctNum !== undefined ? { headline: `${pctNum}%`, unit: "剩余" } : w.limited ? { headline: "已达上限" } : {}),
+        lines: [{ label, value, ...(pctNum !== undefined && { percent: pctNum }), marker, remaining: true }],
+      });
     }
-    const match = /^(.*) · (.+) 剩余$/.exec(item.label);
-    const period = match?.[2] ?? item.label;
-    const window = /^(5h|five_hour)$/i.test(period) ? "five_hour" : /^weekly$/i.test(period) ? "weekly" : undefined;
-    const label = window ? windowLabel(window) : period;
-    const marker = window ? pace({ window, remaining: item.value / 100, resetAt: item.resetAt ?? null, limited: false }, now) : null;
-    const value = [`剩余 ${item.value}%`, item.resetAt && resetText(item.resetAt, now)].filter(Boolean).join(" · ");
-    blocks.push({
-      updated: quotaUpdatedText(item.at, now),
-      title: match?.[1] ?? "额度", caption: label, headline: `${item.value}%`, unit: "剩余",
-      lines: [{ label, value, percent: item.value, marker, remaining: true }],
-    });
   }
-  if (firstCount) blocks.push({ title: "", ...firstCount, lines: counts });
   return blocks;
 }
 
@@ -79,17 +82,27 @@ function tokenBlocks(runtime: RuntimeSummary, firstDay: string): Block[] {
   return lines.length ? [{ title: "", lines }] : [];
 }
 
-function sourceBlock(report: UsageSourceReport, quota: boolean, now: number): Block | null {
+export function sourceBlock(report: UsageSourceReport, quota: boolean, now: number): Block | null {
   const { used, limit, reset, tokens: count, balance } = report.values;
+  const resetAt = reset !== undefined ? (reset < 1e12 ? reset * 1000 : reset) : undefined;
+  const expired = resetAt !== undefined && resetAt <= now;
   const lines: Line[] = [];
   if (quota) {
-    if (used !== undefined || limit !== undefined) lines.push({
-      label: used === undefined ? "上限" : "已用",
-      value: [used, limit].filter((v): v is number => v !== undefined)
-        .map(v => balance !== undefined ? sourceBalance(v) : number.format(v)).join(" / "),
-      percent: used !== undefined && limit && limit > 0 ? used / limit * 100 : undefined,
-    });
-    if (reset !== undefined) lines.push({ label: "重置", value: resetText(reset < 1e12 ? reset * 1000 : reset, now) });
+    if (!expired) {
+      if (used !== undefined || limit !== undefined) {
+        const remainingPct = used !== undefined && limit !== undefined && limit > 0
+          ? Math.max(0, Math.min(1, 1 - used / limit)) * 100
+          : undefined;
+        lines.push({
+          label: used === undefined ? "上限" : "已用",
+          value: [used, limit].filter((v): v is number => v !== undefined)
+            .map(v => balance !== undefined ? sourceBalance(v) : number.format(v)).join(" / "),
+          percent: remainingPct,
+          ...(remainingPct !== undefined && { remaining: true }),
+        });
+      }
+      if (resetAt !== undefined) lines.push({ label: "重置", value: resetText(resetAt, now) });
+    }
   } else if (count !== undefined) lines.push(tokenLine("token", count));
   const error = quota ? report.error : undefined;
   const headline = quota && balance !== undefined ? sourceBalance(balance) : undefined;
@@ -106,7 +119,9 @@ export function runtimeReadingSections(store: Store) {
     limits.now();
     const now = limits.source.now();
     const firstDay = shiftUsageDay(localDay(now), 1 - rangeLength(limits.usageRange()));
-    const machines = store.machines().filter(m => !limits.usageMachine() || limits.usageMachine() === m.id);
+    const machines = store.usageConsent.machinesForUsage().filter(m =>
+      (!limits.usageMachine() || limits.usageMachine() === m.id) &&
+      (tab !== "limits" || (m.online && !m.presenceUnknown)));
     const result = new Map<string, Block[]>();
     for (const m of machines) {
       const enabled = visibleRuntimes(m).filter(rt => !limits.usageRuntime() || limits.usageRuntime() === runtimeNames[rt.id]);
@@ -116,7 +131,11 @@ export function runtimeReadingSections(store: Store) {
         for (const block of blocks) group.push({ ...block, title: [machines.length > 1 && m.name, block.title].filter(Boolean).join(" · ") });
         result.set(runtime, group);
       };
-      for (const rt of enabled) add(runtimeNames[rt.id], tab === "limits" ? quotaBlocks(rt, now) : tokenBlocks(rt, firstDay));
+      for (const rt of enabled) {
+        // Structured quotaGroups flow through usageQuota -> LiveQuotaTab / UsageLimits natively; avoid duplicating them here.
+        if (tab === "limits" && hasCurrentQuotaGroups(rt, now)) continue;
+        add(runtimeNames[rt.id], tab === "limits" ? quotaBlocks(rt, now) : tokenBlocks(rt, firstDay));
+      }
       for (const source of m.machineSettings?.usageSources ?? []) {
         const rt = enabled.find(r => r.id === source.runtime);
         if (!rt && !(source.runtime === "all" && enabled.length)) continue;
@@ -157,7 +176,7 @@ export function RuntimeUsageReadings(props: { sections: () => ReturnType<ReturnT
             <Each of={block().lines}>{line =>
               <View class="gap-2" tooltip={line().exact}>
                 <View class="flex-row flex-wrap items-baseline justify-between gap-2">
-                  <Text class="text-[13px] text-subtitle" style={num}>{line().remaining && block().title ? block().title : line().label}</Text>
+                  <Text class="text-[13px] text-subtitle" style={num}>{line().remaining && block().caption && block().title ? block().title : line().label}</Text>
                   <Text class={`text-[13px] ${lowLine(line()) ? "font-semibold text-warning-fg" : "text-description"}`}
                     style={num}>{line().value}</Text>
                 </View>

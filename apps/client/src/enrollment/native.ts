@@ -3,7 +3,13 @@ import { nativePreviewHost } from "../net/native-preview-host";
 import { liveActivity } from "bosun/live-activity";
 import { localStore } from "bosun/local-store";
 import { nativePublishPlatform } from "./native-publish";
-import { accountHttp, localPair, secureStore } from "bosun/native";
+import { clearCryptoCaches, registerNativeCrypto } from "@bosun/crypto";
+import { clearActivityKeyCache, clearVerifiedMetaCache } from "@bosun/identity";
+import { accountHttp, localPair, nativeCrypto, secureStore } from "bosun/native";
+
+if (typeof nativeCrypto?.ed25519Verify === "function") {
+  registerNativeCrypto(nativeCrypto);
+}
 import { host, Notifications, platform, UrlScheme } from "nsh";
 import { openOAuthSignIn } from "../oauth-browser";
 import { Application, currentWindow } from "nsh/desktop";
@@ -22,9 +28,11 @@ import { localProjectRegistration } from "./local-project-registration";
 import { nativeAccountFetch } from "./native-account-transport";
 import { provisioningRelay } from "./provisioning-relay";
 import { nativePrivatePermissionAvailable, openNativePrivateSocket } from "../net/native-private-socket";
+import { createWriterLocalSessionGate } from "./local-mode";
 import { hasStoredLocalSession, openNativeLocalSession } from "./local-session";
 import { stagingLocalService } from "./staging-local-service";
 import { recentFilesStore } from "../ui/recentFiles";
+import { clearMarkdownCaches } from "../ui/charts/markdown";
 
 const recoverySetting = "relay-chain-recovery-required";
 const iosPushRegistration = "ios-push-registration-may-exist";
@@ -52,6 +60,7 @@ export function nativeEnrollment(
   const android = platform.os === "android";
   if (android && !relay.socketUrl.startsWith("wss:")) return unavailableEnrollment;
   const desktop = platform.os === "macos" || platform.os === "linux" || platform.os === "windows";
+  const writerLocalSession = createWriterLocalSessionGate();
   const localUpgrade = (platform.os === "macos" || platform.os === "linux") && bundledService;
   const appleSync = platform.os === "macos" || platform.os === "ios"
     ? {
@@ -141,10 +150,18 @@ export function nativeEnrollment(
       }
       if (android && identity) await host.call(ANDROID_FCM_CHANNEL, { command: "clear", account, device: identity.deviceId });
       await activity?.reset();
+      clearCryptoCaches();
+      clearVerifiedMetaCache();
+      clearActivityKeyCache();
+      clearMarkdownCaches();
       await recentFilesStore.clear().catch(() => {});
       if (desktop || android) await clearDesktopNotifications();
     },
     ...(platform.os === "macos" && { async resetLocalDevice() {
+      clearCryptoCaches();
+      clearVerifiedMetaCache();
+      clearActivityKeyCache();
+      clearMarkdownCaches();
       try { nativeArtifactHost.clearCache(null); } catch { /* Best-effort local cache cleanup. */ }
       await localStore.backupAndReset();
       // The native shell caches its local preference values until the app restarts.
@@ -198,6 +215,7 @@ export function nativeEnrollment(
         removeMachine,
         ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform(accountHttp, guard(secureStore), identity.account, identity.deviceId) }),
         identity, store, rasterizePdf, url: relay.socketUrl, allowInsecureLoopback: !android, onJoinAnnouncement,
+        ...(desktop && { writerLocalAttachment: writerLocalSession.read }),
         previewPlatform: { host: nativePreviewHost },
         artifactPlatform: { host: artifactHostSession, storage: artifactStorage },
         openPrivateSocket: openNativePrivateSocket,
@@ -263,21 +281,24 @@ export function nativeEnrollment(
     ...adapter,
     ...(!bundledService && { withoutLocalService: true }),
     ...(desktop && {
-      async openLocalSession(signal: AbortSignal, options?: { existingOnly?: boolean }) {
-        const channel = stagingApp ? "staging" : "production";
-        if (options?.existingOnly && !await hasStoredLocalSession(localStore, channel)) return null;
-        signal.throwIfAborted();
-        return openNativeLocalSession({
-          bridge: localPair,
-          secureStore,
-          localStore,
-          channel,
-          ...(!bundledService && { bundledService }),
-          ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform.bind(null, accountHttp) }),
-          rasterizePdf,
-          previewPlatform: { host: nativePreviewHost },
-          artifactPlatform: { host: createFencedArtifactHost(), storage: createNativeArtifactStorage(localStore) },
-        }, signal);
+      openLocalSession(signal: AbortSignal, options?: { existingOnly?: boolean }) {
+        const attempt = async () => {
+          const channel = stagingApp ? "staging" : "production";
+          if (options?.existingOnly && !await hasStoredLocalSession(localStore, channel)) return null;
+          signal.throwIfAborted();
+          return openNativeLocalSession({
+            bridge: localPair,
+            secureStore,
+            localStore,
+            channel,
+            ...(!bundledService && { bundledService }),
+            ...(platform.os === "macos" && { publishPlatform: nativePublishPlatform.bind(null, accountHttp) }),
+            rasterizePdf,
+            previewPlatform: { host: nativePreviewHost },
+            artifactPlatform: { host: createFencedArtifactHost(), storage: createNativeArtifactStorage(localStore) },
+          }, signal);
+        };
+        return writerLocalSession.track(attempt());
       },
     }),
   };

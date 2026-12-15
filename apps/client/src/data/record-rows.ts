@@ -163,14 +163,17 @@ export function toolCallRow(body: RecordBody): WorkLogItem {
   const title = app ? stepTitle(text(data.server), text(data.name), data.input) : undefined;
   const stepArgRows = app ? stepArgs(data.input) : [];
   const attachments = recordAttachments(data);
-  // An image generation with an image (or still generating) is an image block; without one it stays a plain row, titled 生成图片.
-  const generated = isImageGeneration(text(data.server), text(data.name)) && (status === "running" || attachments.length > 0);
+  // Keep the same image block from generation through completion, including old records without an attachment.
+  const generated = isImageGeneration(text(data.server), text(data.name));
   const prompt = generated ? clip(plainValue(text(input.prompt)), 2_000) : "";
+  const progress = status === "running" ? clip(plainValue(text(data.progress)), DESCRIPTION_LINE) : "";
+  const afterParts = [...args, ...(progress ? [progress] : [])];
   return {
     kind: "worklog", id, toolCall: true, summary: title ?? name, steps: [],
     call: {
       id, status, kind: toolKind(text(data.server), text(data.name)), summary: title ?? name,
-      ...(args.length && !app && { after: ` · ${args.join("，")}` }), duration: durationText(data),
+      ...(afterParts.length && !app && { after: ` · ${afterParts.join("，")}` }), duration: durationText(data),
+      ...(progress && app && { description: progress }),
       ...(app && { app: stepAppOf(data.output) ?? app, ...(title && { title }), ...(stepArgRows.length && { args: stepArgRows }) }),
       ...(built?.target && { verb: built.verb, target: built.target }),
       ...(path && { path }),
@@ -200,7 +203,7 @@ export function noticeRow(body: RecordBody): NoticeItem | undefined {
     if (shown.form === "hidden") return;
     const quiet = shown.form === "line";
     const fork = forkNoticeOf(data);
-    return { kind: "notice", id, tone: shown.tone, icon: shown.icon, ...(fork && { fork }), title: quiet ? noticeLineText(shown) : shown.title,
+    return { kind: "notice", id, ...(body.run && { run: body.run }), tone: shown.tone, icon: shown.icon, ...(fork && { fork }), title: quiet ? noticeLineText(shown) : shown.title,
       body: quiet ? "" : shown.body, ...(quiet && { quiet: true as const }), ...(shown.tone === "warning" && code && { code }) };
   } catch {
     // One bad record must not break the thread's rows: it is the unknown-code card, its text as plain text.

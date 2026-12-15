@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
 import {
   DOCUMENTED_ONLY_CODES, RAW_TEXT_CODES, RAW_TEXT_PREFIXES, isKnownNoticeCode, isRawTextNoticeCode, knownNoticeCodes,
-  noticeLineText, plainNoticeText, presentNotice,
+  noticeLineText, plainNoticeText, presentNotice, settledNoticeCopy,
 } from "../../apps/client/src/data/notice-codes";
 import { timelineItem } from "../../apps/client/src/data/record-view";
 import { DYNAMIC, emittedNoticeCodes, staleDynamicSites } from "./emitted-codes";
@@ -195,4 +195,30 @@ test("what echoes a notice (search text) is the same Chinese line, title then bo
   expect(noticeLineText(presentNotice({ code: "interrupt_requested", text: "Interrupt requested" }))).toBe("已请求停止");
   expect(noticeLineText(presentNotice({ code: "server_restarted", text: "bosund restarted; the run was cancelled." }))).toBe("守护进程已重启 · 进行中的运行已停止。");
   expect(noticeLineText(presentNotice({ code: "settings_changed" }))).toBe("");
+});
+
+test("runtime_auth_retry keeps live retrying copy while its run is active and settles to past tense once the run ends", () => {
+  const row = timelineItem({
+    item: "ntc_auth_1",
+    kind: "notice",
+    run: "run_auth_1",
+    status: "completed",
+    ts: 1,
+    data: { level: "warning", code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." },
+  } as unknown as RecordBody);
+  expect(row?.kind).toBe("notice");
+  if (row?.kind !== "notice") throw new Error("expected notice");
+  expect(row.run).toBe("run_auth_1");
+  expect(settledNoticeCopy(row, { activeRun: "run_auth_1", working: true })).toEqual({
+    title: "运行时认证失败，正在重试",
+    body: "请检查这台机器上的登录状态或代理凭据。可停止当前任务，重新登录后再发送。",
+  });
+  expect(settledNoticeCopy(row, { activeRun: null, working: false })).toEqual({
+    title: "运行时认证失败（重试已结束）",
+    body: "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。",
+  });
+  expect(settledNoticeCopy(row, { activeRun: "run_other_2", working: true })).toEqual({
+    title: "运行时认证失败（重试已结束）",
+    body: "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。",
+  });
 });

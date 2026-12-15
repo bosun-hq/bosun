@@ -59,11 +59,11 @@ test("a machine with no current window for a runtime is a gap, and is not counte
   const [group] = quotaGroups([shared("Mac mini"), shared("dev-vm"), reported("old", "Old Mac", [loggedOut("Codex")])], ["Codex"]);
   expect(group!.machines).toEqual(["Mac mini", "dev-vm"]);
   expect(group!.shared).toBe(true);
-  expect(group!.gaps).toEqual([{ machine: "Old Mac", state: "logged_out" }]);
+  expect(group!.gaps).toEqual([{ machine: "Old Mac", machineId: "old", state: "logged_out" }]);
   const [only] = quotaGroups([reported("mini", "Mac mini", [loggedOut("Claude Code")])], ["Claude Code"]);
   expect(only!.windows).toEqual([]);
   expect(only!.accounts).toBe(0);
-  expect(only!.gaps).toEqual([{ machine: "Mac mini", state: "logged_out" }]);
+  expect(only!.gaps).toEqual([{ machine: "Mac mini", machineId: "mini", state: "logged_out" }]);
 });
 
 test("accountCount from the machines sets the headline, never fewer than the accounts with figures", () => {
@@ -133,4 +133,39 @@ test("the filter and the bars number accounts the same way", () => {
   const numbers = accountNumbers(machines);
   const [group] = quotaGroups([reported("m1", "Mac mini", [listing("Claude Code", 1, [{ id: "use_b", windows: [limit("weekly", 0.5, 1)] }])])], ["Claude Code"], numbers);
   expect(group!.windows[0]!.bars.map(bar => bar.label)).toEqual(["账号 2"]);
+});
+
+test("two writers scanning the same physical sourceId deduplicate reporter count and break equal-observedAt ties deterministically", () => {
+  const srcMini = "logsrc_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const srcMbp = "logsrc_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const w1: RuntimeQuota = { ...listing("Codex", 1, [{ id: "use_a", windows: [limit("weekly", 0.60, 500)] }]), sourceId: srcMini };
+  const w2: RuntimeQuota = { ...listing("Codex", 1, [{ id: "use_a", windows: [limit("weekly", 0.58, 500)] }]), sourceId: srcMini };
+  // Same physical sourceId on two daemon entries -> NOT announced as shared across 2 machines!
+  const [sameHost] = quotaGroups([
+    reported("mini-a", "Mac mini", [w1]),
+    reported("mini-b", "Mac mini (legacy)", [w2]),
+  ], ["Codex"]);
+  expect(sameHost!.accounts).toBe(1);
+  expect(sameHost!.shared).toBe(false);
+  expect(sameHost!.windows[0]!.bars).toHaveLength(1);
+  expect(sameHost!.windows[0]!.bars[0]!.limit.remaining).toBe(0.58);
+
+  // Reverse input order produces the exact same deterministic winner (0.58).
+  const [sameHostRev] = quotaGroups([
+    reported("mini-b", "Mac mini (legacy)", [w2]),
+    reported("mini-a", "Mac mini", [w1]),
+  ], ["Codex"]);
+  expect(sameHostRev!.windows[0]!.bars[0]!.limit.remaining).toBe(0.58);
+
+  // Two distinct physical sourceIds sharing the same canonical account -> shared === true, 1 bar!
+  const mbp: RuntimeQuota = { ...listing("Codex", 1, [{ id: "use_a", windows: [limit("weekly", 0.58, 600)] }]), sourceId: srcMbp };
+  const [twoHosts] = quotaGroups([
+    reported("mbp", "MacBook Pro", [mbp]),
+    reported("mini-a", "Mac mini", [w1]),
+    reported("mini-b", "Mac mini (legacy)", [w2]),
+  ], ["Codex"]);
+  expect(twoHosts!.accounts).toBe(1);
+  expect(twoHosts!.shared).toBe(true);
+  expect(twoHosts!.machines).toEqual(["MacBook Pro", "Mac mini"]);
+  expect(twoHosts!.windows[0]!.bars).toHaveLength(1);
 });

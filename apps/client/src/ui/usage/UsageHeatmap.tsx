@@ -3,6 +3,7 @@ import { computed, effect, Scroll, type ScrollRef, signal, Text, token, View } f
 import { usageHistory } from "../../data/usage-history";
 import { heatMetrics, usageHeatmap, type HeatMetric } from "../../data/usage-heatmap";
 import type { Store } from "../../store";
+import { columnGroups } from "../columnGroups";
 import { HitSegmented } from "../mobile/UsageCost";
 import { Seg, SegGroup } from "./UsageBar";
 
@@ -23,10 +24,13 @@ export function UsageHeatmap(props: { store: Store; mobile?: boolean }) {
   const width = signal(props.mobile ? 300 : 880);
   const step = () => Math.max(props.mobile ? 26 : 13, width() / USAGE_CALENDAR_WEEKS);
   const gap = () => step() >= 16 ? 3 : 2;
+  const square = () => Math.max(4, Math.floor(step() - gap()));
+  const weekdaySlots = [0, 1, 2, 3, 4, 5, 6] as const;
   const history = computed(() => {
+    if (!props.store.usageConsent.canReadUsage()) return null;
     limits.usageStamp();
     limits.now();
-    return usageHistory(props.store.machines(), {
+    return usageHistory(props.store.usageConsent.allMachinesForUsage(), {
       machineId: limits.usageMachine(), runtime: limits.usageRuntime(), account: limits.usageAccount(),
     }, limits.source.now(), "calendar");
   });
@@ -34,6 +38,7 @@ export function UsageHeatmap(props: { store: Store; mobile?: boolean }) {
     const report = history();
     return report ? usageHeatmap(report, metric()) : [];
   });
+  const weekSlots = computed(() => weeks().map((week, slot) => ({ week, slot })));
   const selection = computed(() => {
     const day = active();
     return day && weeks().flatMap(week => week.days).find(cell => cell?.day === day)?.label;
@@ -80,24 +85,43 @@ export function UsageHeatmap(props: { store: Store; mobile?: boolean }) {
             <Scroll horizontal scrollbar={false} testID="heat-weeks" ref={node => { area = node; }}>
               <View class="flex-row" style={{ width: step() * USAGE_CALENDAR_WEEKS }}
                 onMouseLeave={() => { if (!props.mobile) active.set(null); }}>
-                <Each of={weeks()} key={w => w.start}>{week =>
-                  <View style={{ width: step() }}>
-                    <View class="h-5">
-                      <If when={week().month}>
-                        <Text class={`absolute left-0 top-0 w-9 ${tick}`}>{week().month}</Text>
-                      </If>
-                    </View>
-                    <Each of={week().days}>{cell =>
-                      <View style={{ width: step(), height: step(), padding: gap() / 2 }}
-                        testID={cell() ? `heat-day:${cell()!.day}` : undefined}
-                        accessibilityLabel={cell()?.label}
-                        onMouseEnter={() => { if (!props.mobile) active.set(cell()?.day ?? null); }}
-                        onPress={cell() ? () => active.set(cell()!.day) : undefined}>
-                        <View class="flex-1 rounded-[3px]" style={{ ...shade(cell()?.level ?? 0),
-                          ...(cell() && active() === cell()!.day && { borderWidth: 1, borderColor: token("title") }) }} />
+                <Each of={columnGroups(weekSlots())} key="index">{group =>
+                  <Each of={group()} key={entry => entry.slot}>{entry => {
+                    const week = () => entry().week;
+                    return (
+                      <View style={{ width: step() }}>
+                        <View class="h-5">
+                          <If when={week().month}>
+                            <Text class={`absolute left-0 top-0 w-9 ${tick}`}>{week().month}</Text>
+                          </If>
+                        </View>
+                        <Each of={weekdaySlots} key={dayIndex => dayIndex}>{dayIndex => {
+                          const cell = () => week().days[dayIndex()] ?? null;
+                          const level = () => cell()?.level ?? 0;
+                          const selected = () => {
+                            const c = cell();
+                            return c !== null && active() === c.day;
+                          };
+                          return (
+                            <View class="items-center justify-center" style={{ width: step(), height: step() }}
+                              testID={cell() ? `heat-day:${cell()!.day}` : undefined}
+                              accessibilityLabel={cell()?.label}
+                              onMouseEnter={() => { if (!props.mobile) active.set(cell()?.day ?? null); }}
+                              onPress={() => { const c = cell(); if (c) active.set(c.day); }}>
+                              <View class="rounded-[3px]" style={{
+                                width: square(),
+                                height: square(),
+                                backgroundColor: token(level() ? "fish-3" : "fill-weak"),
+                                opacity: shades[level()] ?? 1,
+                                borderWidth: selected() ? 1 : 0,
+                                borderColor: token("title"),
+                              }} />
+                            </View>
+                          );
+                        }}</Each>
                       </View>
-                    }</Each>
-                  </View>
+                    );
+                  }}</Each>
                 }</Each>
               </View>
             </Scroll>

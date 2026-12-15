@@ -14,10 +14,11 @@ import play from "../../assets/icons/play.svg";
 import quote from "../../assets/icons/quote.svg";
 import refresh from "../../assets/icons/refresh.svg";
 import table from "../../assets/icons/table.svg";
+import trash from "../../assets/icons/trash.svg";
 import wifiOff from "../../assets/icons/wifi-off.svg";
 import { ink } from "./kit";
 
-const glyphs = { circleX, clock, copy, eye, filter, image, imageOff, infoCircle, maximize, play, quote, refresh, table, wifiOff };
+const glyphs = { circleX, clock, copy, eye, filter, image, imageOff, infoCircle, maximize, play, quote, refresh, table, trash, wifiOff };
 export type GlyphName = keyof typeof glyphs;
 
 export function Glyph(props: { name: GlyphName; size?: number; color?: string }) {

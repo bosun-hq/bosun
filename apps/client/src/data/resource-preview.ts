@@ -4,6 +4,7 @@
 //   (2) Live-read project files on the thread's machine via §5.6 `fs.readFile` / `fs.readBlob`
 // UI NEVER reads local filesystem paths directly — even when the file lives on this Mac.
 import { ProtocolError } from "@bosun/protocol";
+import { waitForPair } from "@bosun/identity";
 import { AttachmentReadFailure, classifyReadAttachmentError } from "./attachment-storage";
 import { localUrl, sha256Hex, verifyAttachment, type LocalImage } from "./attachments";
 import { releasePreview, type FilePreview } from "./files";
@@ -23,6 +24,8 @@ import type { DataSource } from "./source";
 import type { ThreadId } from "./types";
 
 export const MAX_CONCURRENT_READS_PER_MACHINE = 2;
+export const DEFAULT_LIVE_HANDLE_MAX_BYTES = DEFAULT_PREVIEW_CACHE_MAX_BYTES; // 64 MiB
+const MAX_ATTACHMENT_DIGEST_ENTRIES = 2_000;
 
 export type ResourceSource =
   | {
@@ -186,6 +189,7 @@ export function classifyResourceError(
     switch (info.code) {
       case "attachment_expired": return { code: "expired", message: "已过期", retryable: false };
       case "attachment_corrupted": return { code: "integrity", message: "校验不一致", retryable: true };
+      case "attachment_writer_local": return { code: "not_synced", message: info.message, retryable: false };
       case "unsupported_storage": return { code: "unsupported_storage", message: "需要更新 Bosun", retryable: false };
       case "storage_unavailable": return { code: "not_synced", message: "未配置附件存储", retryable: false };
       case "attachment_not_synced":
@@ -311,6 +315,7 @@ export interface ResourcePreviewOptions {
   isMachineOnline: (machineId: string) => boolean;
   accountId?: () => string | undefined;
   cacheMaxBytes?: number;
+  liveHandleMaxBytes?: number;
   maxConcurrentPerMachine?: number;
 }
 
@@ -336,6 +341,7 @@ export class ResourcePreviewManager {
   /** Active verified object URLs keyed by `(threadId, digest)` so repeated views reuse handles and eviction/wipe revokes them. */
   private readonly liveHandles = new Map<string, LocalImage>();
   private liveHandleBytes = 0;
+  readonly maxLiveHandleBytes: number;
   private readonly source: DataSource;
   private readonly isMachineOnline: (machineId: string) => boolean;
   private readonly accountId?: () => string | undefined;
@@ -348,6 +354,10 @@ export class ResourcePreviewManager {
       maxBytes: options.cacheMaxBytes ?? DEFAULT_PREVIEW_CACHE_MAX_BYTES,
       onEvict: (threadId, digest) => this.revokeHandle(threadId, digest),
     });
+    this.maxLiveHandleBytes = Math.max(
+      1024,
+      options.liveHandleMaxBytes ?? Math.min(DEFAULT_LIVE_HANDLE_MAX_BYTES, this.cache.maxBytes),
+    );
     this.scheduler = new MachineReadScheduler(options.maxConcurrentPerMachine ?? MAX_CONCURRENT_READS_PER_MACHINE);
     this.unregisterCache = registerPreviewWipeHandler((accountId) => this.wipeForAccount(accountId));
   }
@@ -358,6 +368,43 @@ export class ResourcePreviewManager {
 
   liveHandleTotalBytes(): number {
     return this.liveHandleBytes;
+  }
+
+  /** Evicts least-recently-used live object URL handles until total live bytes <= maxBytes. Returns count evicted. */
+  trimTo(maxBytes: number): number {
+    const budget = Math.max(0, maxBytes);
+    let evicted = 0;
+    for (const [oldKey, oldHandle] of [...this.liveHandles]) {
+      if (this.liveHandleBytes <= budget) break;
+      this.liveHandles.delete(oldKey);
+      this.liveHandleBytes = Math.max(0, this.liveHandleBytes - oldHandle.bytes);
+      const oldUrl = localUrl(oldHandle);
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      evicted++;
+    }
+    return evicted;
+  }
+
+  /**
+   * Revokes and removes live object URL handles that are not in `keepKeys`.
+   * Each entry in `keepKeys` may be either a `threadId` (retaining all handles for that thread)
+   * or a full handle key (`${threadId}\n${digest}`). Encrypted cache entries remain intact for fast re-open.
+   */
+  evictInactive(keepKeys?: ReadonlySet<string>): number {
+    let evicted = 0;
+    for (const [key, handle] of [...this.liveHandles]) {
+      if (keepKeys && keepKeys.size > 0) {
+        const sep = key.indexOf("\n");
+        const threadId = sep >= 0 ? key.slice(0, sep) : key;
+        if (keepKeys.has(key) || keepKeys.has(threadId)) continue;
+      }
+      this.liveHandles.delete(key);
+      this.liveHandleBytes = Math.max(0, this.liveHandleBytes - handle.bytes);
+      const url = localUrl(handle);
+      if (url) URL.revokeObjectURL(url);
+      evicted++;
+    }
+    return evicted;
   }
 
   getCachedBytes(threadId: string, digest: string): { bytes: Uint8Array; name: string; mime: string } | null {
@@ -436,17 +483,20 @@ export class ResourcePreviewManager {
       signal.throwIfAborted();
     }
     if (!verified) throw new ProtocolError("invalid", "File digest mismatch");
-    // Enforce the same 500 MiB (or configured maxBytes) cap on liveHandles so plaintext blob URLs never grow unbounded.
-    for (const [oldKey, oldHandle] of this.liveHandles) {
-      if (this.liveHandleBytes + verified.bytes <= this.cache.maxBytes) break;
-      this.liveHandles.delete(oldKey);
-      this.liveHandleBytes = Math.max(0, this.liveHandleBytes - oldHandle.bytes);
-      const oldUrl = localUrl(oldHandle);
-      if (oldUrl) URL.revokeObjectURL(oldUrl);
-    }
+    // Enforce the live-handle budget (default 64 MiB or configured maxBytes) so plaintext blob URLs never grow unbounded.
+    this.trimTo(Math.max(0, this.maxLiveHandleBytes - verified.bytes));
     this.liveHandles.set(key, verified);
     this.liveHandleBytes += verified.bytes;
     return verified;
+  }
+
+  private rememberAttachmentDigest(key: string, digest: string): void {
+    this.attachmentDigests.delete(key);
+    this.attachmentDigests.set(key, digest);
+    if (this.attachmentDigests.size > MAX_ATTACHMENT_DIGEST_ENTRIES) {
+      const oldest = this.attachmentDigests.keys().next().value;
+      if (oldest !== undefined) this.attachmentDigests.delete(oldest);
+    }
   }
 
   private attachmentCacheKey(threadId: string, itemId: string, attachmentId: string): string {
@@ -477,11 +527,17 @@ export class ResourcePreviewManager {
   /**
    * Unified raster image loader for BOTH fixed-version attachments AND live-read project images.
    * Enforces: digest verification, magic-byte & pixel/GIF cap before decode, max-2 per-machine concurrency,
-   * 500MB encrypted cache, offline fallback, and fixed vs live ("当前文件" / "文件已更改") badges.
+   * 64 MiB encrypted cache, offline fallback, and fixed vs live ("当前文件" / "文件已更改") badges.
    */
   async loadRasterImage(
     resource: ResourceSource,
-    options?: { signal?: AbortSignal; forceRefresh?: boolean; onState?: (state: ResourceLoadState) => void },
+    options?: {
+      signal?: AbortSignal;
+      forceRefresh?: boolean;
+      onState?: (state: ResourceLoadState) => void;
+      /** Interactive generated previews can retry a stalled cold read once. */
+      previewDeadlineMs?: number;
+    },
   ): Promise<ResourceLoadState> {
     const emit = (state: ResourceLoadState): ResourceLoadState => {
       options?.onState?.(state);
@@ -500,6 +556,25 @@ export class ResourcePreviewManager {
       const key = this.attachmentCacheKey(resource.threadId, resource.itemId, resource.attachmentId);
       const signal = options?.signal ? AbortSignal.any([options.signal, this.attachmentReads.signal]) : this.attachmentReads.signal;
       const cancelled = () => emit({ phase: "error", code: "cancelled", message: "已取消读取", retryable: true });
+      const stalled = new Error("preview deadline");
+      const fetchBytes = async () => {
+        const read = (scope: AbortSignal) => this.source.readAttachment!(
+          resource.threadId, resource.itemId, resource.attachmentId, scope);
+        if (!options?.previewDeadlineMs) return read(signal);
+        // A storage transfer may take minutes to expire. Bound the automatic
+        // preview even if the native request never responds to cancellation.
+        const timer = new AbortController();
+        const deadline = setTimeout(() => timer.abort(stalled), options.previewDeadlineMs);
+        const scope = AbortSignal.any([signal, timer.signal]);
+        try {
+          return await waitForPair(read(scope), scope);
+        } catch (err) {
+          if (timer.signal.aborted) throw stalled;
+          throw err;
+        } finally {
+          clearTimeout(deadline);
+        }
+      };
       const read = async (allowCache: boolean) => {
         const cachedDigest = allowCache ? this.attachmentDigests.get(key) : undefined;
         const hit = cachedDigest ? this.cache.get(resource.threadId, cachedDigest) : null;
@@ -528,7 +603,7 @@ export class ResourcePreviewManager {
           return emit({ phase: "error", code: "not_synced", message: "还没同步到这台设备", retryable: true });
         }
         emit({ phase: "loading", progress: 0, loadedBytes: 0, ...(resource.bytes !== undefined && { totalBytes: resource.bytes }), text: "读取中…" });
-        const fetched = await this.source.readAttachment(resource.threadId, resource.itemId, resource.attachmentId, signal);
+        const fetched = await fetchBytes();
         if (signal.aborted) return cancelled();
         const bytes = new Uint8Array(fetched.bytes);
         const digest = await sha256Hex(bytes);
@@ -553,7 +628,7 @@ export class ResourcePreviewManager {
         }
         const local = await this.handleFor(resource.threadId, digest, bytes, validated.mime, signal);
         if (signal.aborted) return cancelled();
-        this.attachmentDigests.set(key, digest);
+        this.rememberAttachmentDigest(key, digest);
         this.cache.put(
           resource.threadId,
           digest,
@@ -589,6 +664,10 @@ export class ResourcePreviewManager {
           return await read(attempt === 0 && !options?.forceRefresh);
         } catch (error) {
           if (signal.aborted) return cancelled();
+          if (error === stalled) {
+            if (attempt === 0 && !options?.forceRefresh && this.source.connection() === "connected") continue;
+            return emit({ phase: "error", code: "not_synced", message: "图片读取超时，请重试", retryable: true });
+          }
           const failure = error instanceof AttachmentReadFailure ? error : undefined;
           const info = classifyReadAttachmentError(error);
           if (attempt === 0) console.warn("attachment_read_failed", { stage: failure?.stage ?? "read", code: info.code });
@@ -1128,7 +1207,7 @@ export class ResourcePreviewManager {
       const fetched = await this.source.readAttachment(resource.threadId, resource.itemId, resource.attachmentId);
       const bytes = new Uint8Array(fetched.bytes);
       const digest = await sha256Hex(bytes);
-      this.attachmentDigests.set(key, digest);
+      this.rememberAttachmentDigest(key, digest);
       this.cache.put(
         resource.threadId,
         digest,

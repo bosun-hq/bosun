@@ -175,7 +175,12 @@ export function Composer(props: {
   const s = props.store;
   // The draft lives in the store, per thread: switching threads saves and restores it.
   const draft = s.draft;
-  const { paste, pending: readingPaste } = createComposerPaste(s, { draft, identity: s.selectedId });
+  const composition = compositionTracker();
+  const { paste, pending: readingPaste } = createComposerPaste(s, {
+    draft,
+    identity: s.selectedId,
+    insertText: (text) => { menu.setComposing(false); composition(false); menu.insertText(text); },
+  });
   const settings = () => s.preferences.state().value;
   const commandEnter = () => platform.desktop && settings().device.sendShortcut === "command_enter";
   const queuesByDefault = () => settings().account.duringRun === "queue";
@@ -236,6 +241,7 @@ export function Composer(props: {
     const text = take(alternate ? !queuesByDefault() : queuesByDefault());
     if (text === null) return;
     menu.setComposing(false);
+    composition(false);
     send(text, alternate ? s.submitAlternate : s.submit);
     props.onSent?.();
   };
@@ -343,9 +349,10 @@ export function Composer(props: {
     composing: () => menu.composing(),
     covered,
   });
-  // The thread changed or stopped allowing it: the menu goes with it.
+  // The thread changed or stopped allowing it: the menu and any lingering IME state go with it.
   effect(() => {
     void s.selectedId();
+    composition(false);
     if (!canDispatch()) dispatch.close();
   });
   const modEnter = () => {
@@ -362,7 +369,6 @@ export function Composer(props: {
     limit: limitPlaceholder(s),
   });
   const shortcuts = { modEnter, modShiftEnter };
-  const composition = compositionTracker();
   if (!props.secondary) s.composerShortcut.main = shortcuts;
   const focusQueue = () => { s.composerShortcut.right = props.secondary ? shortcuts : undefined };
   const blurQueue = () => { if (s.composerShortcut.right === shortcuts) s.composerShortcut.right = undefined };
@@ -461,6 +467,7 @@ export function Composer(props: {
             testID="composer"
             accessibilityLabel="消息"
             multiline
+            autoCorrect={false}
             submitBehavior={commandEnter() ? "newline" : "submit"}
             returnKeyType={commandEnter() ? "default" : "send"}
             placeholder={placeholder()}
@@ -470,7 +477,10 @@ export function Composer(props: {
             onCaretMove={menu.onCaretMove}
             onCompositionChange={({ composing }) => { menu.setComposing(composing); composition(composing); }}
             pasteBehavior="report" onPaste={event => void paste(event, input)}
-            onSubmit={() => { if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary(); }}
+            onSubmit={() => {
+              if (platform.desktop) { menu.setComposing(false); composition(false); }
+              if (!dispatch.handleSubmitKey() && !menu.handleSubmitKey()) primary();
+            }}
             onFocus={() => { focusQueue(); menu.onFocus(); }}
             onBlur={() => { blurQueue(); menu.onBlur(); composition(false); }}
             onContentSizeChange={({ size }) => height.set(Math.min(176, Math.max(44, size.height)))}
@@ -521,7 +531,7 @@ export function Composer(props: {
           </If>
           <ActionSlot
             mode={() => s.working() && !hasContent() ? "stop" : s.limits.gated() ? "queue"
-              : !s.working() ? "send" : queuesByDefault() ? "queue" : "steer"}
+              : !s.working() ? "send" : (queuesByDefault() || !s.generating()) ? "queue" : "steer"}
             ready={() => hasContent() && !readingPaste() && s.canSend()}
             gated={() => s.limits.gated()}
             onSend={primary}

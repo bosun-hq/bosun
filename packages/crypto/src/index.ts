@@ -1,8 +1,10 @@
 export { canonicalBytes, canonicalize } from "./canonical.ts";
 export {
-  argon2idKey, chacha20poly1305Seal, ed25519PublicKey, ed25519Sign, ed25519Verify, hkdfSha256, hmacSha256, sha256,
-  x25519PublicKey, x25519SharedSecret, xchacha20poly1305Open, xchacha20poly1305Seal,
+  argon2idKey, chacha20poly1305Seal, clearCryptoCaches, ed25519PublicKey, ed25519Sign, ed25519Verify, getNativeCrypto,
+  hkdfSha256, hmacSha256, registerNativeCrypto, sha256, x25519PublicKey, x25519SharedSecret, xchacha20poly1305Open,
+  xchacha20poly1305Seal,
 } from "./primitives.ts";
+export type { NativeCryptoBackend } from "./primitives.ts";
 export { genesisHash, matchesPreviousHash, recordHash, recordSigningHash } from "./record-hash.ts";
 export { openSealedBox, sealBox } from "./sealed-box.ts";
 export { pairingSessionId, startCPace } from "./cpace.ts";

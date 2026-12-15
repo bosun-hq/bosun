@@ -2,7 +2,8 @@
 // Kept 100% pure TypeScript (no NSH imports) so both apps/client and root bun tests can import it directly.
 
 import type { DataSource } from "../data/source";
-import type { Checkpoint, JoinRequest } from "@bosun/identity";
+import type { WriterLocalAttachmentReader } from "../data/attachment-storage";
+import { waitForPair, type Checkpoint, type JoinRequest } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
 
 export type LocalChannel = "production" | "staging";
@@ -140,11 +141,27 @@ export interface LocalOnlySession {
   localMachine: LocalMachinePort;
   /** Pre-login thread IDs retained as "本机线程" (P3.C.4). */
   localThreadIds?(): readonly string[];
+  readWriterAttachment?: WriterLocalAttachmentReader;
   /** Called after cloud sign-in succeeds so this Mac's bosund joins the account automatically over local socket (0 extra approvals). */
   attachSignedInAccount?(target: LocalAccountAttachment, signal: AbortSignal): Promise<void>;
   /** Stop the account-scoped machine before retiring the desktop's account credentials. */
   detachSignedInAccount?(target: LocalAccountAttachment, signal: AbortSignal): Promise<void>;
   close(): void;
+}
+
+/** A signed-in thread can request a writer image while its same-host session is still opening. */
+export function createWriterLocalSessionGate() {
+  let opening: Promise<LocalOnlySession | null> | undefined;
+  return {
+    track(next: Promise<LocalOnlySession | null>) {
+      opening = next;
+      return next;
+    },
+    async read(input: Parameters<WriterLocalAttachmentReader>[0], signal: AbortSignal) {
+      const session = opening && await waitForPair(opening, signal);
+      return session?.readWriterAttachment?.(input, signal) ?? null;
+    },
+  };
 }
 
 /**

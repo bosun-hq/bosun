@@ -1,16 +1,53 @@
 import { canonicalize } from "@bosun/crypto";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, realpath, stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import type { ThreadWriter } from "../writer.ts";
 import { CommandError } from "../commands.ts";
 import { BackgroundExecDeferred, type Runner, runArgv } from "../exec.ts";
 import type { IdentityProvider } from "../identity.ts";
-import type { DaemonStore } from "../store.ts";
+import type { DaemonStore, ThreadInfo } from "../store.ts";
 import { githubRepo } from "./github.ts";
 import { type GitHubOptions, PrSync } from "./index.ts";
 import { fitsPrMetadata } from "./reads.ts";
 import { projectGit } from "../projects/git.ts";
 
 export const PR_ITEM = "itm_pr_snapshot";
-const GIT_SCAN_MS = 5_000;
+export const DEFAULT_GIT_SCAN_MS = 30_000;
+export const DEFAULT_STALE_THREAD_MS = 7 * 24 * 60 * 60_000;
+
+export interface PrWatchersOptions {
+  /** Background git scan interval in ms. Defaults to 30_000 (30 s). */
+  scanIntervalMs?: number;
+  /** Skip background scanning of threads without recent activity (unless tracking an open PR). Defaults to 7 days. */
+  staleThreadMs?: number;
+  /** Lightweight non-Worker folder check for background scans (injectable for tests). */
+  verifyBackgroundRoot?: (root: string) => Promise<boolean>;
+}
+
+/**
+ * Lightweight direct async folder check for background PR scans.
+ * Avoids spawning a JSC Worker thread per folder while preserving symlink/boundary safety:
+ * rejects relative paths, NUL bytes, symlinked roots, non-macOS-system symlinked parents,
+ * inode mismatches, and unreadable directories.
+ */
+export async function verifyPrBackgroundRoot(root: string): Promise<boolean> {
+  if (!root || !isAbsolute(root) || root.includes("\0")) return false;
+  try {
+    const normalized = resolve(root);
+    const lst = await lstat(normalized);
+    if (!lst.isDirectory() || lst.isSymbolicLink()) return false;
+    const real = await realpath(normalized);
+    const samePath = real === normalized || (process.platform === "darwin" && real === `/private${normalized}`);
+    if (!samePath) return false;
+    const st = await stat(real);
+    if (!st.isDirectory() || st.dev !== lst.dev || st.ino !== lst.ino) return false;
+    await access(real, fsConstants.R_OK | fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 type Checkout = { branch: string; repo: string; pushedHead: string };
 type Watcher = { root: string; checkout: Checkout; sync: PrSync };
@@ -42,8 +79,11 @@ async function gitCheckout(runArgv: Runner, cwd: string, background?: { root: st
 /** Watches only the locally registered checkout selected by the signed thread genesis. */
 export class PrWatchers {
   private readonly watchers = new Map<string, Watcher>();
-  private readonly refreshing = new Map<string, Promise<WatchResult>>();
+  private readonly refreshing = new Map<string, { foreground: boolean; promise: Promise<WatchResult> }>();
   private readonly checkouts = new Map<string, Promise<CheckoutResult>>();
+  private readonly scanIntervalMs: number;
+  private readonly staleThreadMs: number;
+  private readonly verifyBackgroundRoot: (root: string) => Promise<boolean>;
   private tick: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
@@ -58,7 +98,12 @@ export class PrWatchers {
     private readonly now: () => number,
     private readonly log: (line: string) => void,
     private readonly run: Runner = runArgv,
-  ) {}
+    options: PrWatchersOptions = {},
+  ) {
+    this.scanIntervalMs = options.scanIntervalMs ?? DEFAULT_GIT_SCAN_MS;
+    this.staleThreadMs = options.staleThreadMs ?? DEFAULT_STALE_THREAD_MS;
+    this.verifyBackgroundRoot = options.verifyBackgroundRoot ?? verifyPrBackgroundRoot;
+  }
 
   start(): void {
     this.wake();
@@ -77,34 +122,113 @@ export class PrWatchers {
       this.tick = undefined;
       if (this.stopped) return;
       const due = Math.min(...Array.from(this.watchers.values(), ({ sync }) => sync.nextPollAt() ?? Infinity));
-      this.timer = setTimeout(() => this.wake(), Math.min(GIT_SCAN_MS, Math.max(0, due - this.now())));
+      this.timer = setTimeout(() => this.wake(), Math.min(this.scanIntervalMs, Math.max(0, due - this.now())));
       this.timer.unref();
     });
+  }
+
+  private skipBackgroundThread(info: Pick<ThreadInfo, "thread"> & { createdAt?: number }): boolean {
+    const { thread } = info;
+    if (this.store.item(thread, "itm_thread")?.data.archived === true) return true;
+    if (this.store.deletionFenced?.(thread) === true) return true;
+    if (this.store.isImportedThread?.(thread) === true) return true;
+    if (this.store.isNativeChildThread?.(thread) === true) return true;
+    if (this.staleThreadMs <= 0) return false;
+    // Never skip a thread that currently tracks an open PR.
+    if (this.watchers.get(thread)?.sync.snapshot()?.state === "OPEN") return false;
+    const cached = this.store.item(thread, PR_ITEM)?.data.snapshot;
+    if (cached && typeof cached === "object" && "state" in cached && cached.state === "OPEN") return false;
+    const latestRun = this.store.latestRun?.(thread);
+    const runTs = latestRun ? this.store.item(thread, latestRun)?.ts : undefined;
+    const prTs = this.store.item(thread, PR_ITEM)?.ts;
+    const activity = Math.max(
+      typeof info.createdAt === "number" ? info.createdAt : 0,
+      typeof runTs === "number" ? runTs : 0,
+      typeof prTs === "number" ? prTs : 0,
+    );
+    return activity > 0 && this.now() - activity > this.staleThreadMs;
   }
 
   private async scan(): Promise<void> {
     const threads = this.store.threads();
     const active = new Set(threads.map(({ thread }) => thread));
     for (const thread of this.watchers.keys()) if (!active.has(thread)) this.watchers.delete(thread);
-    await Promise.all(threads.map(async ({ thread }) => {
-      // Git and GitHub I/O for one checkout must never block command receipt or another thread's poll.
-      try {
-        const watcher = await this.refresh(thread);
-        if (!watcher || watcher === deferred) return;
-        await watcher.sync.poll();
-        if (this.watchers.get(thread) === watcher && !this.stopped) this.publish(thread, watcher.sync);
-      } catch {
-        this.log(`pr sync failed thread=${thread}`);
+
+    // Deduplicate background folder verification and git inspection by unique repo/worktree path.
+    const byRoot = new Map<string, string[]>();
+    for (const info of threads) {
+      const { thread } = info;
+      if (this.skipBackgroundThread(info)) {
+        this.watchers.delete(thread);
+        continue;
       }
+      const root = this.root(thread);
+      if (!root) {
+        this.clearWatcher(thread);
+        continue;
+      }
+      let group = byRoot.get(root);
+      if (!group) {
+        group = [];
+        byRoot.set(root, group);
+      }
+      group.push(thread);
+    }
+
+    await Promise.all([...byRoot.entries()].map(async ([root, group]) => {
+      // Git and GitHub I/O for one checkout must never block command receipt or another repo's poll.
+      // Share one lightweight folder verification + git checkout read across all threads in this repo.
+      const checkoutPromise = (async (): Promise<CheckoutResult> => {
+        if (!await this.verifyBackgroundRoot(root) || this.stopped) return undefined;
+        return this.readCheckout(root, false);
+      })();
+      const scheduled = group.map(thread => {
+        const pending = this.refreshing.get(thread);
+        if (pending) return { thread, promise: pending.promise };
+        const promise = checkoutPromise.then((checkout): WatchResult => {
+          if (this.stopped || this.root(thread) !== root) return undefined;
+          if (checkout === deferred) return deferred;
+          return this.applyCheckout(thread, root, checkout);
+        }).finally(() => {
+          if (this.refreshing.get(thread)?.promise === promise) this.refreshing.delete(thread);
+        });
+        this.refreshing.set(thread, { foreground: false, promise });
+        return { thread, promise };
+      });
+      await Promise.all(scheduled.map(async ({ thread, promise }) => {
+        try {
+          const watcher = await promise;
+          if (!watcher || watcher === deferred) return;
+          await watcher.sync.poll();
+          if (this.watchers.get(thread) === watcher && !this.stopped) this.publish(thread, watcher.sync);
+        } catch {
+          this.log(`pr sync failed thread=${thread}`);
+        }
+      }));
     }));
+  }
+
+  private clearWatcher(thread: string): void {
+    const previous = this.watchers.get(thread);
+    this.watchers.delete(thread);
+    if (previous || this.store.item(thread, PR_ITEM)) this.publish(thread);
   }
 
   private refresh(thread: string, foreground = false): Promise<WatchResult> {
     const pending = this.refreshing.get(thread);
-    if (pending) return foreground ? pending.then(result => result === deferred ? this.refresh(thread, true) : result) : pending;
-    const refresh = this.load(thread, foreground).finally(() => this.refreshing.delete(thread));
-    this.refreshing.set(thread, refresh);
-    return refresh;
+    if (pending) {
+      if (!foreground) return pending.promise;
+      return pending.promise.then(async result => {
+        if (result === deferred) return this.refresh(thread, true);
+        if (!pending.foreground && result && !await this.folderReady(thread)) return undefined;
+        return result;
+      });
+    }
+    const promise = this.load(thread, foreground).finally(() => {
+      if (this.refreshing.get(thread)?.promise === promise) this.refreshing.delete(thread);
+    });
+    this.refreshing.set(thread, { foreground, promise });
+    return promise;
   }
 
   private readCheckout(root: string, foreground: boolean): Promise<CheckoutResult> {
@@ -120,14 +244,20 @@ export class PrWatchers {
 
   private async load(thread: string, foreground: boolean): Promise<WatchResult> {
     const root = this.root(thread);
-    if (root && (!await this.folderReady(thread) || this.root(thread) !== root || this.stopped)) return undefined;
+    if (root) {
+      const ready = foreground ? await this.folderReady(thread) : await this.verifyBackgroundRoot(root);
+      if (!ready || this.root(thread) !== root || this.stopped) return undefined;
+    }
     const checkout = root ? await this.readCheckout(root, foreground) : undefined;
     if (this.stopped || this.root(thread) !== root) return undefined;
     if (checkout === deferred) return deferred;
+    return this.applyCheckout(thread, root, checkout);
+  }
+
+  private applyCheckout(thread: string, root: string | undefined, checkout: Checkout | undefined): Watcher | undefined {
     const previous = this.watchers.get(thread);
     if (!root || !checkout) {
-      this.watchers.delete(thread);
-      if (previous || this.store.item(thread, PR_ITEM)) this.publish(thread);
+      this.clearWatcher(thread);
       return undefined;
     }
     if (previous?.root === root && previous.checkout.repo === checkout.repo && previous.checkout.branch === checkout.branch) {

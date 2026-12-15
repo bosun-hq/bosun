@@ -15,7 +15,7 @@ import type { AllowScope, ApprovalItem } from "../../../data/types";
 import type { Store } from "../../../store";
 import {
   allowMenu, allowScope, approvalChoices, approveOnce, chooseScope, closeConfirm, confirmation, confirmGrant,
-  dropStalePin, dwell, rejectApproval, rejectDecision, rejectWithFeedback, stopApprovalTurn, sending,
+  dropStalePin, dwell, canDeclineWithFeedback, rejectApproval, rejectDecision, rejectWithFeedback, stopApprovalTurn, sending,
 } from "../../cards/approvalChoices";
 import {
   allowItemText, approvalDecidedLine, approvalProject, approvalResult, approvalSubject, approvalWhere, askedSummary, canRevokeApproval,
@@ -79,7 +79,7 @@ function MobileApprovalCmdBox(props: {
     <>
       <View ref={(ref) => { boxRef = ref ?? undefined; }} testID={`command:${id()}`} class={boxClass}>
         <If when={!showFoldedPreview()} else={
-          <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{previewText()}</Text>
+          <Text class="line-clamp-6 select-text font-mono text-[13px] leading-[18px] text-title">{previewText()}</Text>
         }>
           <MeasuredCommand id={id} command={command} unfolded={unfolded} cmd={cmd} viewportRef={viewportRef} />
         </If>
@@ -131,7 +131,7 @@ function MobileDecidedApproval(props: {
       </View>
       <If when={revoked()}><Caption testID={`revoked:${id()}`}>已撤销</Caption></If>
       <If when={revokeFailed()}><Caption tone="danger">没能撤销</Caption></If>
-      <If when={item().feedback}>{(f) => <Text class="text-[13px] leading-[18px] text-subtitle">{`你的回复：${f()}`}</Text>}</If>
+      <If when={item().feedback}>{(f) => <Text class="text-[13px] leading-[18px] text-subtitle">{`${item().declineFeedbackAsMessage ? "拒绝说明" : "你的回复"}：${f()}`}</Text>}</If>
       <If when={open()}>
         <View testID={`receipt-details:${id()}`} class="gap-1.5 pl-[22px]" style={{ opacity: details.opacity }}>
           <Text class="text-[13px] leading-[18px] text-description">{approvalResult(store, item())}</Text>
@@ -499,9 +499,15 @@ export function MobileApprovalCard(props: { item: () => ApprovalItem; store: Sto
           <If when={remember.asking()}>
             <MobileApprovalRememberBox id={id} item={item} store={s} choices={choices} remember={remember} locked={locked} />
           </If>
-          <If when={type() === "tool" && reject() === "decline"}>
-            <CardField testID={`deny-feedback:${id()}`} label="拒绝并说明" placeholder="拒绝，并告诉它怎么做" value={feedback()}
+          <If when={canDeclineWithFeedback(item())}>
+            <CardField testID={`deny-feedback:${id()}`}
+              label={item().declineFeedbackAsMessage ? "拒绝说明（提交后发起下一轮）" : "拒绝并说明"}
+              placeholder={item().declineFeedbackAsMessage ? "填写拒绝说明" : "拒绝，并告诉它怎么做"} value={feedback()}
               onChange={(value) => s.setCard(id(), { feedback: value })} onSubmit={declineWithFeedback} />
+            <If when={item().declineFeedbackAsMessage}>
+              <CardButton testID={`deny-feedback-send:${id()}`} label="拒绝并发起下一轮"
+                variant="plain" disabled={locked() || !feedback().trim()} onPress={declineWithFeedback} />
+            </If>
           </If>
         </If>
       </PhoneCard>

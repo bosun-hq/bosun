@@ -1,0 +1,1259 @@
+//! Official non-turn model catalog & Codex quota probes for V1's 3 active runtimes:
+//! - Codex (`codex app-server`): `initialize` -> `account/read` + `model/list` + `account/rateLimits/read`
+//! - Claude Code (`claude --print --bare --input-format stream-json --output-format stream-json`):
+//!   SDK `initialize` + `get_settings` control requests
+//! - Antigravity (`agy acp` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`):
+//!   `initialize` -> `session/new` (empty temp dir, zero turns) -> `session/delete|close`
+//!
+//! Never executes a user prompt or spends a model turn. Never scrapes private DBs or OAuth files.
+
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tracing::debug;
+
+use crate::config::user_home;
+use crate::protocol::{
+    LimitWindowKind, LoginState, ModelEffort, RuntimeId, RuntimeLimitSummary, RuntimeModel,
+};
+use crate::runtimes::agy::{agy_launch_env, agy_version_is_supported};
+use crate::runtimes::codex::{codex_launch_env, CODEX_NO_TELEMETRY_ARGS};
+use crate::service::uuid_v4;
+
+pub const CODEX_PROBE_TIMEOUT_SECS: u64 = 15;
+pub const CLAUDE_PROBE_TIMEOUT_SECS: u64 = 15;
+pub const AGY_CATALOG_PROBE_TIMEOUT_SECS: u64 = 25;
+
+const MAX_MODELS: usize = 32;
+const MAX_LABEL_CHARS: usize = 40;
+const MAX_DESC_CHARS: usize = 80;
+
+const CANONICAL_EFFORTS: [ModelEffort; 5] = [
+    ModelEffort::Low,
+    ModelEffort::Medium,
+    ModelEffort::High,
+    ModelEffort::Xhigh,
+    ModelEffort::Max,
+];
+
+fn parse_effort(s: &str) -> Option<ModelEffort> {
+    match s {
+        "low" => Some(ModelEffort::Low),
+        "medium" => Some(ModelEffort::Medium),
+        "high" => Some(ModelEffort::High),
+        "xhigh" => Some(ModelEffort::Xhigh),
+        "max" => Some(ModelEffort::Max),
+        _ => None,
+    }
+}
+
+fn clean_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let s = raw?;
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(max_chars).collect();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn is_valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn ordered_efforts(raw: &[&str]) -> Vec<ModelEffort> {
+    let set: HashSet<ModelEffort> = raw.iter().filter_map(|s| parse_effort(s)).collect();
+    CANONICAL_EFFORTS
+        .into_iter()
+        .filter(|e| set.contains(e))
+        .collect()
+}
+
+/// Ensures wire-protocol invariants enforced by `@bosun/identity` `readRuntimeModels`:
+/// 1..=32 unique models, valid labels/descriptions, ordered efforts, and EXACTLY ONE `default: true`.
+fn finalize_catalog(mut models: Vec<RuntimeModel>, require_native_default: bool) -> Option<Vec<RuntimeModel>> {
+    if models.is_empty() {
+        return None;
+    }
+    let default_idx = models.iter().position(|m| m.default == Some(true));
+    if require_native_default && default_idx.is_none() {
+        return None;
+    }
+    let chosen_id = models[default_idx.unwrap_or(0)].id.clone();
+
+    if models.len() > MAX_MODELS {
+        let mut visible = models.drain(..MAX_MODELS).collect::<Vec<_>>();
+        if !visible.iter().any(|m| m.id == chosen_id) {
+            if let Some(chosen) = models.into_iter().find(|m| m.id == chosen_id) {
+                visible[MAX_MODELS - 1] = chosen;
+            }
+        }
+        models = visible;
+    }
+
+    for m in &mut models {
+        m.default = if m.id == chosen_id { Some(true) } else { None };
+        // Ensure default_effort is always present in efforts.
+        if let Some(def) = m.default_effort {
+            if !m.efforts.as_ref().is_some_and(|e| e.contains(&def)) {
+                m.default_effort = None;
+            }
+        }
+        if m.efforts.as_ref().is_some_and(Vec::is_empty) {
+            m.efforts = None;
+        }
+    }
+    Some(models)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Codex (`codex app-server`) Model Catalog + Rate-Limit Normalization & Probe
+// ---------------------------------------------------------------------------
+
+/// Normalizes Codex `model/list` rows into `@bosun/identity`-compatible `RuntimeModel`s.
+pub fn normalize_codex_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for row in rows {
+        let obj = row.as_object()?;
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = obj
+            .get("model")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)?;
+        if !is_valid_model_id(id) || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let label = clean_text(
+            obj.get("displayName")
+                .and_then(Value::as_str)
+                .or(Some(id)),
+            MAX_LABEL_CHARS,
+        )?;
+        let description = clean_text(
+            obj.get("description").and_then(Value::as_str),
+            MAX_DESC_CHARS,
+        );
+        let raw_efforts: Vec<&str> = obj
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("reasoningEffort").and_then(Value::as_str))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let efforts = ordered_efforts(&raw_efforts);
+        let default_effort = obj
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .and_then(parse_effort)
+            .filter(|e| efforts.contains(e));
+
+        let fast = obj
+            .get("serviceTiers")
+            .and_then(Value::as_array)
+            .map(|tiers| {
+                tiers.iter().any(|t| {
+                    matches!(
+                        t.get("id").and_then(Value::as_str),
+                        Some("fast") | Some("priority")
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                obj.get("additionalSpeedTiers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("fast")))
+            });
+
+        let is_default = obj.get("isDefault").and_then(Value::as_bool) == Some(true);
+
+        out.push(RuntimeModel {
+            id: id.to_owned(),
+            label,
+            description,
+            default: if is_default { Some(true) } else { None },
+            efforts: if efforts.is_empty() {
+                None
+            } else {
+                Some(efforts)
+            },
+            default_effort,
+            fast: if fast { Some(true) } else { None },
+        });
+    }
+
+    finalize_catalog(out, false)
+}
+
+fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
+    let n = val?.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
+    // Codex reports `resetsAt` in Unix seconds; guard if already ms.
+    let ms = if n < 1_000_000_000_000.0 {
+        (n * 1000.0).round() as i64
+    } else {
+        n.round() as i64
+    };
+    if ms > 0 { Some(ms) } else { None }
+}
+
+fn map_codex_window_kind(slot: &str, minutes: Option<i64>) -> LimitWindowKind {
+    if let Some(m) = minutes {
+        if m == 300 {
+            return LimitWindowKind::FiveHour;
+        }
+        if m == 10_080 {
+            return LimitWindowKind::Weekly;
+        }
+    }
+    match slot {
+        "primary" => LimitWindowKind::Primary,
+        "secondary" => LimitWindowKind::Secondary,
+        _ => LimitWindowKind::Unknown,
+    }
+}
+
+/// Parses Codex `account/rateLimits/read` result ONLY when its claimed `accountId` (if present)
+/// matches the verified `expected_workspace` (`workspaceRouting.chatgptAccountId`) from the same
+/// `account/read` session, preventing cross-account quota misattribution across account switches.
+pub fn parse_bound_codex_rate_limits(
+    raw: &Value,
+    expected_workspace: Option<&str>,
+    observed_at_ms: i64,
+) -> Vec<RuntimeLimitSummary> {
+    let Some(expected) = expected_workspace.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let claimed = raw
+        .get("accountId")
+        .or_else(|| raw.pointer("/rateLimits/accountId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(claimed_ws) = claimed {
+        if claimed_ws != expected {
+            return Vec::new();
+        }
+    }
+    parse_codex_rate_limits(raw, observed_at_ms)
+}
+
+/// Parses Codex `account/rateLimits/read` result into `RuntimeLimitSummary` windows.
+pub fn parse_codex_rate_limits(raw: &Value, observed_at_ms: i64) -> Vec<RuntimeLimitSummary> {
+    let Some(root) = raw.as_object() else {
+        return Vec::new();
+    };
+
+    // Prefer account-wide `"codex"` bucket in `rateLimitsByLimitId`, then `rateLimits`, then first bucket.
+    let bucket: Option<&serde_json::Map<String, Value>> =
+        if let Some(by_id) = root.get("rateLimitsByLimitId").and_then(Value::as_object) {
+            by_id
+                .get("codex")
+                .and_then(Value::as_object)
+                .or_else(|| root.get("rateLimits").and_then(Value::as_object))
+                .or_else(|| by_id.values().find_map(Value::as_object))
+        } else if let Some(legacy) = root.get("rateLimits").and_then(Value::as_object) {
+            Some(legacy)
+        } else {
+            Some(root)
+        };
+
+    let Some(bucket) = bucket else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen_kinds = HashSet::new();
+    for slot in ["primary", "secondary"] {
+        let Some(w) = bucket.get(slot).and_then(Value::as_object) else {
+            continue;
+        };
+        let used_percent = w
+            .get("usedPercent")
+            .or_else(|| w.get("used_percent"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let Some(used_pct) = used_percent else {
+            continue;
+        };
+        let minutes = w
+            .get("windowDurationMins")
+            .or_else(|| w.get("window_minutes"))
+            .and_then(Value::as_i64)
+            .filter(|&m| m > 0);
+        let kind = map_codex_window_kind(slot, minutes);
+        if !seen_kinds.insert(kind) {
+            continue;
+        }
+        let remaining = (1.0 - used_pct / 100.0).clamp(0.0, 1.0);
+        let reset_at = parse_codex_reset_ms(w.get("resetsAt").or_else(|| w.get("resets_at")));
+        out.push(RuntimeLimitSummary {
+            window: kind,
+            remaining: Some(remaining),
+            reset_at,
+            observed_at: Some(observed_at_ms),
+            limited: used_pct >= 100.0,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CodexLiveProbe {
+    pub login: Option<LoginState>,
+    pub api_key_auth: bool,
+    pub account_id: Option<String>,
+    pub models: Option<Vec<RuntimeModel>>,
+    pub limits: Vec<RuntimeLimitSummary>,
+}
+
+async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())
+}
+
+async fn read_rpc_response(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            if let Some(err) = msg.get("error") {
+                return Err(format!("rpc error: {err}"));
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+    Err("eof waiting for rpc response".to_owned())
+}
+
+/// Spawns a short-lived `codex app-server` over stdio to read account login, model catalog, and rate limits.
+pub async fn probe_codex_live(binary: &Path, timeout_secs: u64) -> CodexLiveProbe {
+    probe_codex_live_with_usage(binary, timeout_secs, true).await
+}
+
+pub async fn probe_codex_live_with_usage(
+    binary: &Path,
+    timeout_secs: u64,
+    read_usage: bool,
+) -> CodexLiveProbe {
+    let fut = probe_codex_live_inner(binary, read_usage);
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            debug!("codex app-server live catalog probe timed out");
+            CodexLiveProbe::default()
+        }
+    }
+}
+
+async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLiveProbe {
+    let mut args = vec![
+        "app-server".to_owned(),
+        "--listen".to_owned(),
+        "stdio://".to_owned(),
+    ];
+    args.extend(CODEX_NO_TELEMETRY_ARGS.iter().map(|s| (*s).to_owned()));
+
+    let mut cmd = Command::new(binary);
+    cmd.args(&args)
+        .current_dir(user_home())
+        .env_clear()
+        .envs(codex_launch_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return CodexLiveProbe::default();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        return CodexLiveProbe::default();
+    };
+    let mut lines = BufReader::new(stdout).lines();
+
+    let result = (async {
+        let mut probe = CodexLiveProbe::default();
+
+        // 1. initialize + initialized
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": { "name": "Bosun", "title": "Bosun", "version": crate::VERSION },
+                    "capabilities": {
+                        "experimentalApi": true,
+                        "requestAttestation": false,
+                        "explicitGatewayOauth": true
+                    }
+                }
+            }),
+        )
+        .await?;
+        let _ = read_rpc_response(&mut lines, 1).await?;
+        write_json_line(&mut stdin, &json!({ "method": "initialized" })).await?;
+
+        // 2. account/read
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "id": 2,
+                "method": "account/read",
+                "params": { "refreshToken": false }
+            }),
+        )
+        .await?;
+        let acc_res = read_rpc_response(&mut lines, 2).await?;
+        let account_obj = acc_res.get("account").and_then(Value::as_object);
+        let Some(account) = account_obj else {
+            probe.login = Some(LoginState::LoggedOut);
+            return Ok::<_, String>(probe);
+        };
+        let acc_type = account.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut verified_workspace: Option<String> = None;
+        if acc_type == "apiKey" {
+            probe.login = Some(LoginState::Unknown);
+            probe.api_key_auth = true;
+        } else {
+            probe.login = Some(LoginState::LoggedIn);
+            if read_usage && acc_type == "chatgpt" {
+                let user_id = acc_res
+                    .get("userId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let workspace = acc_res
+                    .pointer("/workspaceRouting/chatgptAccountId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let (Some(u), Some(w)) = (user_id, workspace) {
+                    verified_workspace = Some(w.to_owned());
+                    probe.account_id = Some(crate::usage_history::account_id(
+                        RuntimeId::Codex,
+                        &crate::usage_history::codex_account_key(u, w),
+                    ));
+                }
+            }
+        }
+
+        // 3. model/list (paginated up to 8 pages)
+        let mut raw_models: Vec<Value> = Vec::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut next_id: u64 = 3;
+        for _ in 0..8 {
+            let req_id = next_id;
+            next_id += 1;
+            let mut params = json!({ "limit": 32, "includeHidden": false });
+            if let Some(ref c) = cursor {
+                params["cursor"] = json!(c);
+            }
+            if write_json_line(
+                &mut stdin,
+                &json!({ "id": req_id, "method": "model/list", "params": params }),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            let Ok(page) = read_rpc_response(&mut lines, req_id).await else {
+                break;
+            };
+            let Some(data) = page.get("data").and_then(Value::as_array) else {
+                break;
+            };
+            if data.len() > 32 {
+                break;
+            }
+            raw_models.extend(data.iter().cloned());
+            match page.get("nextCursor") {
+                Some(Value::String(c)) if !c.is_empty() && seen_cursors.insert(c.clone()) => {
+                    cursor = Some(c.clone());
+                }
+                _ => break,
+            }
+        }
+        if !raw_models.is_empty() {
+            probe.models = normalize_codex_models(&raw_models);
+        }
+
+        // 4. account/rateLimits/read (subscription accounts with verified identity only)
+        if read_usage && !probe.api_key_auth && probe.account_id.is_some() {
+            let rl_id = next_id;
+            if write_json_line(
+                &mut stdin,
+                &json!({
+                    "id": rl_id,
+                    "method": "account/rateLimits/read",
+                    "params": { "excludeResetCreditDetails": true, "supportsLunaReserve": false }
+                }),
+            )
+            .await
+            .is_ok()
+            {
+                if let Ok(rl) = read_rpc_response(&mut lines, rl_id).await {
+                    let now_ms = Utc::now().timestamp_millis();
+                    probe.limits = parse_bound_codex_rate_limits(
+                        &rl,
+                        verified_workspace.as_deref(),
+                        now_ms,
+                    );
+                }
+            }
+        }
+
+        Ok(probe)
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result.unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Claude Code SDK Initialization Model Catalog Probe
+// ---------------------------------------------------------------------------
+
+/// Normalizes Claude SDK `initialize` `response.models` into `RuntimeModel`s.
+pub fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_valid_model_id(id) || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let Some(label) = clean_text(
+            obj.get("displayName")
+                .and_then(Value::as_str)
+                .or(Some(id)),
+            MAX_LABEL_CHARS,
+        ) else {
+            continue;
+        };
+        let description = clean_text(
+            obj.get("description").and_then(Value::as_str),
+            MAX_DESC_CHARS,
+        );
+        let raw_efforts: Vec<&str> = obj
+            .get("supportedEffortLevels")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let efforts = ordered_efforts(&raw_efforts);
+        let default_effort = obj
+            .get("defaultEffort")
+            .and_then(Value::as_str)
+            .and_then(parse_effort)
+            .filter(|e| efforts.contains(e));
+        let fast = obj.get("supportsFastMode").and_then(Value::as_bool) == Some(true);
+        let is_default = id == "default";
+
+        out.push(RuntimeModel {
+            id: id.to_owned(),
+            label,
+            description,
+            default: if is_default { Some(true) } else { None },
+            efforts: if efforts.is_empty() {
+                None
+            } else {
+                Some(efforts)
+            },
+            default_effort,
+            fast: if fast { Some(true) } else { None },
+        });
+    }
+
+    finalize_catalog(out, false)
+}
+
+/// Runs Claude Code in non-turn `stream-json` mode (without `--bare` so OAuth / Keychain
+/// subscription catalogs are readable while hooks, tools, MCP, and persistence stay disabled).
+pub async fn probe_claude_models(binary: &Path, timeout_secs: u64) -> Option<Vec<RuntimeModel>> {
+    match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        probe_claude_models_inner(binary),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            debug!("claude model catalog probe timed out");
+            None
+        }
+    }
+}
+
+async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
+    let mut env_map = crate::runtimes::claude::claude_launch_env();
+    env_map.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), "false".to_owned());
+    env_map.insert("CLAUDE_CODE_AUTO_CONNECT_IDE".to_owned(), "0".to_owned());
+    env_map.insert(
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".to_owned(),
+        "1".to_owned(),
+    );
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "--print",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--tools=",
+        "--setting-sources=",
+        "--settings",
+        "{\"disableAllHooks\":true}",
+    ])
+    .current_dir(user_home())
+    .env_clear()
+    .envs(&env_map)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let mut child: Child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let init_req = json!({
+        "type": "control_request",
+        "request_id": "bosun_model_catalog",
+        "request": { "subtype": "initialize", "hooks": {}, "sdkMcpServers": [] }
+    });
+    let settings_req = json!({
+        "type": "control_request",
+        "request_id": "bosun_effort_settings",
+        "request": { "subtype": "get_settings" }
+    });
+    let _ = write_json_line(&mut stdin, &init_req).await;
+    let _ = write_json_line(&mut stdin, &settings_req).await;
+    // Close stdin after writing requests so CLI exits promptly if it doesn't stream further.
+    drop(stdin);
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut total_bytes = 0usize;
+    let mut raw_models: Option<Vec<Value>> = None;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        total_bytes += line.len() + 1;
+        if total_bytes > 512 * 1024 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if msg.get("type").and_then(Value::as_str) != Some("control_response") {
+            continue;
+        }
+        let Some(reply) = msg.get("response").and_then(Value::as_object) else {
+            continue;
+        };
+        if reply.get("request_id").and_then(Value::as_str) == Some("bosun_model_catalog") {
+            if reply.get("subtype").and_then(Value::as_str) == Some("success") {
+                if let Some(arr) = reply
+                    .get("response")
+                    .and_then(|r| r.get("models"))
+                    .and_then(Value::as_array)
+                {
+                    raw_models = Some(arr.clone());
+                }
+            }
+            break;
+        }
+    }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    raw_models.as_deref().and_then(normalize_claude_models)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Antigravity (`agy acp`) Official ACP `session/new` Model Catalog Probe
+// ---------------------------------------------------------------------------
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn flatten_select_options(option: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let Some(arr) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut flat = Vec::new();
+    for entry in arr {
+        if let Some(group_opts) = entry.get("options").and_then(Value::as_array) {
+            for sub in group_opts {
+                if let Some(v) = sub.get("value").and_then(Value::as_str) {
+                    let name = sub
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(v);
+                    flat.push((v.to_owned(), name.to_owned()));
+                }
+            }
+        } else if let Some(v) = entry.get("value").and_then(Value::as_str) {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(v);
+            flat.push((v.to_owned(), name.to_owned()));
+        }
+    }
+    flat
+}
+
+/// Normalizes an ACP `session/new` response (`configOptions` or legacy `models.availableModels`)
+/// into `@bosun/identity`-compatible `RuntimeModel`s.
+pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<RuntimeModel>> {
+    let obj = session_new_result.as_object()?;
+    let config_options = obj.get("configOptions").and_then(Value::as_array);
+
+    // 1. Find model select option (either in `configOptions` or fallback `models.availableModels`).
+    let mut raw_entries: Vec<(String, String)> = Vec::new();
+    let mut current_model: Option<String> = None;
+
+    if let Some(opts) = config_options {
+        let model_opt = opts.iter().filter_map(Value::as_object).find(|o| {
+            (o.get("id").and_then(Value::as_str) == Some("model")
+                || o.get("category").and_then(Value::as_str) == Some("model"))
+                && o.get("options").is_some_and(Value::is_array)
+        });
+        if let Some(mo) = model_opt {
+            raw_entries = flatten_select_options(mo);
+            current_model = mo
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+
+    if raw_entries.is_empty() {
+        if let Some(models_state) = obj.get("models").and_then(Value::as_object) {
+            current_model = models_state
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(avail) = models_state.get("availableModels").and_then(Value::as_array) {
+                for entry in avail {
+                    if let Some(id) = entry.get("modelId").and_then(Value::as_str) {
+                        let name = entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id);
+                        raw_entries.push((id.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_entries.is_empty() {
+        return None;
+    }
+
+    // 2. Check optional effort config option for the current model.
+    let mut current_efforts: Vec<ModelEffort> = Vec::new();
+    let mut current_default_effort: Option<ModelEffort> = None;
+    if let Some(opts) = config_options {
+        let effort_opt = opts.iter().filter_map(Value::as_object).find(|o| {
+            matches!(
+                o.get("id").and_then(Value::as_str),
+                Some("thought_level") | Some("effort") | Some("reasoning_effort")
+            ) || o.get("category").and_then(Value::as_str) == Some("thought_level")
+        });
+        if let Some(eo) = effort_opt {
+            let flat = flatten_select_options(eo);
+            let strs: Vec<&str> = flat.iter().map(|(v, _)| v.as_str()).collect();
+            current_efforts = ordered_efforts(&strs);
+            current_default_effort = eo
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .and_then(parse_effort)
+                .filter(|e| current_efforts.contains(e));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (id, raw_name) in raw_entries {
+        if !is_valid_model_id(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let label = clean_text(Some(&raw_name), MAX_LABEL_CHARS)
+            .or_else(|| clean_text(Some(&id), MAX_LABEL_CHARS))?;
+        let is_current = current_model.as_deref() == Some(id.as_str());
+        let (efforts, default_effort) = if is_current && !current_efforts.is_empty() {
+            (Some(current_efforts.clone()), current_default_effort)
+        } else {
+            (None, None)
+        };
+        out.push(RuntimeModel {
+            id,
+            label,
+            description: None,
+            default: if is_current { Some(true) } else { None },
+            efforts,
+            default_effort,
+            fast: None,
+        });
+    }
+
+    finalize_catalog(out, false)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AgyCatalogProbe {
+    pub version: Option<String>,
+    pub logged_in: bool,
+    pub models: Option<Vec<RuntimeModel>>,
+}
+
+/// Spawns a short-lived `agy acp` process with `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
+/// runs `initialize` + `session/new` in an empty temp dir (zero turns), reads models,
+/// closes/deletes the temp session, and exits.
+pub async fn probe_agy_catalog(binary: &Path, timeout_secs: u64) -> AgyCatalogProbe {
+    match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        probe_agy_catalog_inner(binary),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            debug!("agy acp catalog probe timed out");
+            AgyCatalogProbe::default()
+        }
+    }
+}
+
+async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
+    let temp_dir = std::env::temp_dir().join(format!("bosun-agy-cat-{}", &uuid_v4()[..8]));
+    if fs::create_dir_all(&temp_dir).is_err() {
+        return AgyCatalogProbe::default();
+    }
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let mut cmd = Command::new(binary);
+    cmd.arg("acp")
+        .current_dir(&temp_dir)
+        .env_clear()
+        .envs(agy_launch_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return AgyCatalogProbe::default();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        return AgyCatalogProbe::default();
+    };
+    let mut lines = BufReader::new(stdout).lines();
+
+    let result = (async {
+        let mut probe = AgyCatalogProbe::default();
+
+        // 1. initialize
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": { "name": "bosun", "version": crate::VERSION }
+                }
+            }),
+        )
+        .await?;
+        let init_res = read_rpc_response(&mut lines, 1).await?;
+        if init_res.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
+            return Ok::<_, String>(probe);
+        }
+        let reported_ver = init_res
+            .get("agentInfo")
+            .and_then(|a| a.get("version"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(ref v) = reported_ver {
+            if !agy_version_is_supported(v) {
+                return Ok(probe);
+            }
+        }
+        probe.version = reported_ver;
+
+        // 2. session/new (zero prompt, zero turn)
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": temp_dir.to_string_lossy(),
+                    "mcpServers": []
+                }
+            }),
+        )
+        .await?;
+        let new_res = read_rpc_response(&mut lines, 2).await?;
+        let session_id = new_res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        if let Some(models) = normalize_agy_acp_models(&new_res) {
+            probe.models = Some(models);
+            probe.logged_in = true;
+        } else if session_id.is_some() {
+            probe.logged_in = true;
+        }
+
+        // 3. Cleanly delete or close temporary discovery session if supported.
+        if let Some(sid) = session_id {
+            let caps = init_res
+                .get("agentCapabilities")
+                .and_then(|c| c.get("sessionCapabilities"));
+            let close_method = if caps.and_then(|c| c.get("delete")).is_some_and(|v| !v.is_null() && *v != Value::Bool(false)) {
+                Some("session/delete")
+            } else if caps.and_then(|c| c.get("close")).is_some_and(|v| !v.is_null() && *v != Value::Bool(false)) {
+                Some("session/close")
+            } else {
+                None
+            };
+            if let Some(method) = close_method {
+                let _ = write_json_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": method,
+                        "params": { "sessionId": sid }
+                    }),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    read_rpc_response(&mut lines, 3),
+                )
+                .await;
+            }
+        }
+
+        Ok(probe)
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result.unwrap_or_default()
+}
+
+/// Utility used by tests and `bosun probe`: map runtime -> normalized models from raw JSON.
+#[allow(dead_code)]
+pub fn models_by_id(models: &[RuntimeModel]) -> HashMap<&str, &RuntimeModel> {
+    models.iter().map(|m| (m.id.as_str(), m)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_codex_model_list_with_single_default_efforts_and_fast() {
+        let raw = vec![
+            json!({
+                "model": "gpt-5.4",
+                "displayName": "GPT-5.4",
+                "description": "Latest frontier coding model",
+                "isDefault": true,
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "high" },
+                    { "reasoningEffort": "low" },
+                    { "reasoningEffort": "xhigh" },
+                    { "reasoningEffort": "medium" }
+                ],
+                "defaultReasoningEffort": "medium",
+                "serviceTiers": [{ "id": "priority" }]
+            }),
+            json!({
+                "model": "hidden-model",
+                "displayName": "Hidden",
+                "hidden": true
+            }),
+            json!({
+                "model": "gpt-5.3-codex",
+                "displayName": "GPT-5.3 Codex",
+                "isDefault": true,
+                "additionalSpeedTiers": ["fast"]
+            }),
+        ];
+        let models = normalize_codex_models(&raw).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-5.4");
+        assert_eq!(models[0].default, Some(true));
+        assert_eq!(models[0].fast, Some(true));
+        assert_eq!(
+            models[0].efforts,
+            Some(vec![
+                ModelEffort::Low,
+                ModelEffort::Medium,
+                ModelEffort::High,
+                ModelEffort::Xhigh
+            ])
+        );
+        assert_eq!(models[0].default_effort, Some(ModelEffort::Medium));
+        // Exactly one default guaranteed!
+        assert_eq!(models[1].id, "gpt-5.3-codex");
+        assert_eq!(models[1].default, None);
+        assert_eq!(models[1].fast, Some(true));
+    }
+
+    #[test]
+    fn normalizes_claude_sdk_models() {
+        let raw = vec![
+            json!({
+                "value": "default",
+                "displayName": "Claude Sonnet 4.6",
+                "description": "Balanced default model",
+                "supportedEffortLevels": ["medium", "high", "max"],
+                "defaultEffort": "high",
+                "supportsFastMode": true
+            }),
+            json!({
+                "value": "claude-opus-4-6",
+                "displayName": "Claude Opus 4.6",
+                "supportedEffortLevels": ["low", "medium", "high", "max"],
+                "defaultEffort": "max"
+            }),
+        ];
+        let models = normalize_claude_models(&raw).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "default");
+        assert_eq!(models[0].default, Some(true));
+        assert_eq!(models[0].fast, Some(true));
+        assert_eq!(models[1].default, None);
+    }
+
+    #[test]
+    fn normalizes_agy_acp_config_options_and_legacy_models() {
+        let res = json!({
+            "sessionId": "ses_123",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-3.1-pro",
+                    "options": [
+                        { "value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro" },
+                        { "value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "high", "name": "High" },
+                        { "value": "low", "name": "Low" }
+                    ]
+                }
+            ]
+        });
+        let models = normalize_agy_acp_models(&res).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-3.1-pro");
+        assert_eq!(models[0].default, Some(true));
+        assert_eq!(models[0].efforts, Some(vec![ModelEffort::Low, ModelEffort::High]));
+        assert_eq!(models[0].default_effort, Some(ModelEffort::High));
+        assert_eq!(models[1].id, "claude-sonnet-4-6");
+        assert_eq!(models[1].default, None);
+        assert_eq!(models[1].efforts, None);
+    }
+
+    #[test]
+    fn parses_codex_rate_limits_into_five_hour_and_weekly_windows() {
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "primary": {
+                        "usedPercent": 12,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1_800_000_000
+                    },
+                    "secondary": {
+                        "usedPercent": 32,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1_800_500_000
+                    }
+                }
+            }
+        });
+        let limits = parse_codex_rate_limits(&raw, 1_799_000_000_000);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].window, LimitWindowKind::FiveHour);
+        assert!((limits[0].remaining.unwrap() - 0.88).abs() < 1e-6);
+        assert_eq!(limits[0].reset_at, Some(1_800_000_000_000));
+        assert_eq!(limits[1].window, LimitWindowKind::Weekly);
+        assert!((limits[1].remaining.unwrap() - 0.68).abs() < 1e-6);
+        assert!(!limits[1].limited);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_claude_models_omits_bare_so_oauth_catalogs_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_claude = dir.path().join("mock-claude-models");
+        let argv_file = dir.path().join("argv.txt");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+read line1
+echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog","subtype":"success","response":{{"models":[{{"value":"default","displayName":"Claude Opus 4.6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","max"],"supportsFastMode":true}}]}}}}}}'
+"#,
+            argv_file.display()
+        );
+        fs::write(&mock_claude, script).unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let models = probe_claude_models(&mock_claude, 5).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "default");
+        let recorded_args: Vec<String> = fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            !recorded_args.iter().any(|a| a == "--bare"),
+            "probe_claude_models must never pass --bare: {recorded_args:?}"
+        );
+        assert!(recorded_args.iter().any(|a| a == "--tools="));
+        assert!(recorded_args.iter().any(|a| a == "--setting-sources="));
+        assert!(recorded_args.iter().any(|a| a == "{\"disableAllHooks\":true}"));
+    }
+
+    #[test]
+    fn parse_bound_codex_rate_limits_enforces_matching_workspace_account_id() {
+        let now_ms = 1_799_000_000_000;
+        let sample = |extra: Value| {
+            let mut root = json!({
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "limitId": "codex",
+                        "primary": { "usedPercent": 15, "windowDurationMins": 300, "resetsAt": 1_800_000_000 },
+                        "secondary": { "usedPercent": 42, "windowDurationMins": 10080, "resetsAt": 1_800_500_000 }
+                    }
+                }
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    root[k] = v.clone();
+                }
+            }
+            root
+        };
+
+        // 1. Missing expected workspace MUST reject (never emit unattributed live limits).
+        assert!(parse_bound_codex_rate_limits(&sample(json!({})), None, now_ms).is_empty());
+        assert!(parse_bound_codex_rate_limits(&sample(json!({})), Some(""), now_ms).is_empty());
+
+        // 2. Matching top-level accountId succeeds.
+        let ok_top = parse_bound_codex_rate_limits(
+            &sample(json!({ "accountId": "ws_alpha" })),
+            Some("ws_alpha"),
+            now_ms,
+        );
+        assert_eq!(ok_top.len(), 2);
+        assert!((ok_top[1].remaining.unwrap() - 0.58).abs() < 1e-6);
+
+        // 3. Matching nested rateLimits.accountId succeeds.
+        let ok_nested = parse_bound_codex_rate_limits(
+            &sample(json!({ "rateLimits": { "accountId": "ws_alpha" } })),
+            Some("ws_alpha"),
+            now_ms,
+        );
+        assert_eq!(ok_nested.len(), 2);
+
+        // 4. Mismatched top-level or nested accountId MUST reject.
+        assert!(
+            parse_bound_codex_rate_limits(
+                &sample(json!({ "accountId": "ws_beta" })),
+                Some("ws_alpha"),
+                now_ms,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_bound_codex_rate_limits(
+                &sample(json!({ "rateLimits": { "accountId": "ws_beta" } })),
+                Some("ws_alpha"),
+                now_ms,
+            )
+            .is_empty()
+        );
+    }
+}

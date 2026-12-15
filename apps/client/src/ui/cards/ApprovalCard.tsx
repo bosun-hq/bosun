@@ -14,7 +14,7 @@
 // after a click or a Tab, or when the person pressed "下一个等你处理的事项", which focuses the card body and arms nothing.
 // A text that is cut says how much is not shown, and a remembered scope cannot be confirmed before its whole action is
 // expanded. Several waiting requests are one open card and one row each (approvalQueue.ts).
-// An MCP tool can be declined with feedback, which the agent gets as the user's reply.
+// A tool may offer feedback as part of a decline.
 // A card that has just appeared (opened by 显示, the next after a decision) and a request that was just re-written hold their
 // decision controls for 500 ms (reviewedFrame.ts) and again whenever the card moves under the pointer (../decisionGuard.ts); a decline, with words or not, signs the same reviewed request
 // and bind as an approval. Dwells run on a monotonic clock (clock.ts), not the wall clock.
@@ -34,7 +34,7 @@ import { DiffBlock } from "../Code";
 import { Badge, Button, CodeLine, Icon, TaskCard } from "../kit";
 import {
   allowMenu, allowScope, type ApprovalKey, approvalChoices, approvalKey, approveOnce, chooseScope, closeConfirm,
-  confirmation, confirmGrant, dropStalePin, offeredScopes, pressed, rejectApproval, rejectDecision, rejectWithFeedback, stopApprovalTurn,
+  confirmation, confirmGrant, dropStalePin, offeredScopes, pressed, canDeclineWithFeedback, rejectApproval, rejectDecision, rejectWithFeedback, stopApprovalTurn,
   sending, dwell,
 } from "./approvalChoices";
 import {
@@ -234,7 +234,7 @@ export function CompactApproval(props: {
           <If when={command()}>
             <View ref={(ref) => { compactCmdBoxRef = ref ?? undefined; }} testID={`command:${id()}`} class="min-w-0">
               <If when={!cmd.showFoldedPreview()} else={
-                <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{cmd.previewText()}</Text>
+                <Text class="line-clamp-6 select-text font-mono text-[13px] leading-[18px] text-title">{cmd.previewText()}</Text>
               }>
                 <MeasuredCommand id={id} command={command} unfolded={unfolded} cmd={cmd} viewportRef={() => compactCmdBoxRef} />
               </If>
@@ -371,7 +371,7 @@ function ApprovalCommandBody(props: {
       <If when={props.command()}>
         <View ref={(ref) => { boxRef = ref ?? undefined; }} testID={`command:${props.id()}`} class="rounded-lg bg-fill-weak px-2.5 py-2">
           <If when={!props.cmd.showFoldedPreview()} else={
-            <Text class="line-clamp-3 select-text font-mono text-[13px] leading-[18px] text-title">{props.cmd.previewText()}</Text>
+            <Text class="line-clamp-6 select-text font-mono text-[13px] leading-[18px] text-title">{props.cmd.previewText()}</Text>
           }>
             <MeasuredCommand id={props.id} command={props.command} unfolded={props.unfolded} cmd={props.cmd} viewportRef={() => boxRef} />
           </If>
@@ -810,20 +810,26 @@ function OpenApproval(props: { item: () => ApprovalItem; store: Store; others: n
               onTogglePreview={togglePreview}
             />
           </If>
-          <If when={type() === "tool" && reject() === "decline"}>
-            <View class="h-9 flex-row items-center gap-2 rounded-[10px] border border-border pl-3 pr-2">
-              <Input
-                testID={`deny-feedback:${id()}`}
-                accessibilityLabel="拒绝并说明"
-                placeholder="拒绝，并告诉它怎么做（例如：先部署到 staging）"
-                value={feedback()}
-                onChange={({ value }) => s.setCard(id(), { feedback: value })}
-                onSubmit={declineWithFeedback}
-                disabled={locked()}
-                class="flex-1 text-[13px] text-body placeholder:text-helper"
-              />
-              <If when={choice() === "feedback"} else={<Kbd>⏎</Kbd>}>
-                <BusyRing testID={`deny-feedback:${id()}:busy`} />
+          <If when={canDeclineWithFeedback(props.item())}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <View class="h-9 min-w-40 flex-1 flex-row items-center gap-2 rounded-[10px] border border-border pl-3 pr-2">
+                <Input
+                  testID={`deny-feedback:${id()}`}
+                  accessibilityLabel={props.item().declineFeedbackAsMessage ? "拒绝说明（提交后发起下一轮）" : "拒绝并说明"}
+                  placeholder={props.item().declineFeedbackAsMessage ? "填写拒绝说明" : "拒绝，并告诉它怎么做（例如：先部署到 staging）"}
+                  value={feedback()}
+                  onChange={({ value }) => s.setCard(id(), { feedback: value })}
+                  onSubmit={declineWithFeedback}
+                  disabled={locked()}
+                  class="flex-1 text-[13px] text-body placeholder:text-helper"
+                />
+                <If when={choice() === "feedback"} else={<If when={!props.item().declineFeedbackAsMessage}><Kbd>⏎</Kbd></If>}>
+                  <BusyRing testID={`deny-feedback:${id()}:busy`} />
+                </If>
+              </View>
+              <If when={props.item().declineFeedbackAsMessage}>
+                <ChoiceButton testID={`deny-feedback-send:${id()}`} label="拒绝并发起下一轮"
+                  variant="tertiary" locked={locked() || !feedback().trim()} press={press("feedback", declineWithFeedback)} />
               </If>
             </View>
           </If>

@@ -96,8 +96,8 @@ function publicModelId(runtime: UsageRuntime, raw: string | null | undefined): s
     if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(iso + "T")) return null;
     model = unwrapped.slice(0, suffix.index);
   }
-  // The wire pattern checks shape only. A numeric release segment can still be a private alias.
-  return isUsageModelId(runtime, model) && priceFor(model) ? model : null;
+  // Accept any recognized public model ID shape so unpriced models still appear in modelBreakdown.
+  return isUsageModelId(runtime, model) ? model : null;
 }
 
 // ---------------------------------------------------------------- Claude

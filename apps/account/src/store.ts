@@ -86,6 +86,16 @@ export class Store {
       })();
       this.db.run(`CREATE INDEX IF NOT EXISTS mailbox_live_quota ON mailbox (account, recipient, expires_at)
         WHERE acked_at IS NULL AND revoked_at IS NULL`);
+      this.db.run("CREATE INDEX IF NOT EXISTS mailbox_expiry ON mailbox (expires_at)");
+      this.db.run("CREATE INDEX IF NOT EXISTS mailbox_sender_id ON mailbox (account, sender, id)");
+      this.db.run("CREATE INDEX IF NOT EXISTS grants_account_scope ON grants (account, scope, recipient)");
+      if (this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_purge_objects'").get()) {
+        this.db.run("CREATE INDEX IF NOT EXISTS thread_purge_objects_blob ON thread_purge_objects (account, blob)");
+        this.db.run("CREATE INDEX IF NOT EXISTS thread_purge_objects_retry ON thread_purge_objects (retry_at)");
+      }
+      if (this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta_checkpoint_pins'").get()) {
+        this.db.run("CREATE INDEX IF NOT EXISTS meta_checkpoint_pins_thread ON meta_checkpoint_pins (account, thread)");
+      }
       this.db.run(THREAD_PURGE_CHARGES_SQL);
       this.db.run(RECOVERY_ROTATION_ABORTS_SQL);
     } catch (e) {

@@ -82,16 +82,17 @@ const account = (runtime: StatusAccount["runtime"], id: string, over: Partial<St
 });
 
 describe("quotaBlocks", () => {
-  test("one block per runtime in the bar's order, with the newest update among its accounts", () => {
+  test("one block per visible runtime in the bar's order, with the newest update among its accounts", () => {
     const blocks = quotaBlocks([
       account("DSH", "d", { updatedAt: 5 }),
+      account("Antigravity", "a1", { updatedAt: 5 }),
       account("Codex", "x1", { updatedAt: 10 }),
       account("Claude Code", "c1", { updatedAt: 3 }),
       account("Codex", "x2", { updatedAt: 20 }),
       account("Claude Code", "c2", { updatedAt: null }),
     ]);
-    expect(blocks.map((block) => block.runtime)).toEqual(["Claude Code", "Codex", "DSH"]);
-    expect(blocks.map((block) => block.accounts.map((a) => a.account))).toEqual([["c1", "c2"], ["x1", "x2"], ["d"]]);
+    expect(blocks.map((block) => block.runtime)).toEqual(["Claude Code", "Codex", "Antigravity"]);
+    expect(blocks.map((block) => block.accounts.map((a) => a.account))).toEqual([["c1", "c2"], ["x1", "x2"], ["a1"]]);
     expect(blocks.map((block) => block.updatedAt)).toEqual([3, 20, 5]);
   });
 
@@ -222,13 +223,13 @@ test("turn counters use only the latest explicit UTC daily total, never a capped
   ];
   const read = (turnUsage: typeof turns) => statusReadings([{
     id: "mac", online: true, name: "Mac", lastSeen: "", runtimes: [
-      { id: "dsh", profiles: ["dsh_native_default"], login: "logged_in", version: null, accountCount: 1, limits: [], turnUsage },
+      { id: "agy", profiles: ["agy_native_default"], login: "logged_in", version: null, accountCount: 1, limits: [], turnUsage },
     ],
   }], [], now).rows[0]!;
   for (const order of [turns, [...turns].reverse()]) {
-    expect(read(order)).toMatchObject({ runtime: "DSH", at: now, value: "225", period: "12-10", description: "输入与输出" });
+    expect(read(order)).toMatchObject({ runtime: "Antigravity", at: now, value: "225", period: "12-10", description: "输入与输出" });
   }
-  expect(read(turns.filter(row => row.thread))).toBeUndefined();
+  expect(read(turns.filter(row => row.thread))).toMatchObject({ runtime: "Antigravity", value: "—" });
 });
 
 describe("status bar HTTP readings", () => {
@@ -329,7 +330,7 @@ test("native usage is not duplicated by empty quota accounts or unrelated retry 
     [empty("Antigravity"), empty("OpenCode"), empty("DSH"), empty("Codex")], now);
   expect(accounts.map(account => account.runtime)).toEqual(["Codex"]);
   expect(rows.map(row => [row.runtime, row.value])).toEqual([
-    ["Antigravity", "24%"], ["OpenCode", "30.2k"], ["Codex", "—"],
+    ["Antigravity", "24%"], ["Codex", "—"],
   ]);
 });
 
@@ -379,8 +380,11 @@ test("only verified logins on the reporting machine contribute account, native a
   const { rows, accounts } = statusReadings([machine], [account, { ...account, runtime: "Claude Code" }, { ...account, machines: ["hidden"] }], now);
   expect(accounts.map(a => a.machines)).toEqual([["ok"]]);
   expect(rows.map(({ runtime, value, period }) => [runtime, value, period])).toEqual([
-    ["Codex", "10%", "1h"], ["Antigravity", "27%", "周"], ["OpenCode", "72.5k", "今日"],
+    ["Codex", "10%", "1h"], ["Antigravity", "27%", "周"],
   ]);
+  // Offline and presenceUnknown machines must never leak live quota readings.
+  expect(statusReadings([{ ...machine, online: false }], [account], now).rows).toEqual([]);
+  expect(statusReadings([{ ...machine, presenceUnknown: true }], [account], now).rows).toEqual([]);
   expect(runtimeRemaining(machine, "Codex", now)).toBe(0.1);
   expect(runtimeRemaining(machine, "Codex", now + HOUR)).toBeNull();
   expect(runtimeRemaining({ ...machine, online: false }, "Codex", now)).toBeNull();

@@ -1,8 +1,9 @@
 import { batch, computed, effect, signal, Text, View, type JSX } from "nsh";
-import { runtimeLimitIsCurrent, runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
+import { runtimeUpdateView, type RuntimeSummary } from "@bosun/identity";
 import { runnableRuntimes, runtimeAuthenticated, visibleRuntimes } from "../../models";
+import { extractRuntimeQuotaGroups } from "../../data/quota-view-model";
 import { usageHistory } from "../../data/usage-history";
-import { RUNTIMES, runtimeById, type RuntimeId } from "../../data/runtime-registry";
+import { isVisibleRuntime, runtimeById, seriesOf, VISIBLE_RUNTIMES, type RuntimeId } from "../../data/runtime-registry";
 import { runtimeLoginLabel, runtimeNames, windowLabels } from "../../data/runtime-labels";
 import { runtimeRowBlock } from "../../data/native-profiles";
 import { signInCommands } from "../../data/sign-in-commands";
@@ -17,7 +18,7 @@ import { resetText } from "./machine-model";
 import { Section, Toggle } from "./parts";
 
 type Context = { machine: Machine; store?: Store | undefined; leave?: (() => void) | undefined };
-export const installed = (machine: Machine) => machine.installedRuntimes ?? machine.runtimes ?? [];
+export const installed = (machine: Machine) => (machine.installedRuntimes ?? machine.runtimes ?? []).filter(row => isVisibleRuntime(row.id));
 const disabled = (m: Machine, id: RuntimeId) => !!m.machineSettings?.runtimePreferences?.disabled.includes(id);
 const login = (rt: RuntimeSummary) => runtimeLoginLabel(rt) ?? "登录状态未知";
 const accounts = (props: Context, rt: RuntimeSummary) => props.store?.limits?.accounts().filter(account =>
@@ -46,8 +47,12 @@ export function RuntimeRow(props: Context & { runtime: RuntimeSummary; selected:
     if (off()) return "已停用";
     const known = accounts(props, rt());
     const plan = rt().login === "logged_in" && known.length === 1 ? known[0]?.plan : undefined;
-    const limit = rt().limits.find(item => item.remaining !== null && runtimeLimitIsCurrent(item, props.now));
-    const quota = limit ? `${windowLabels[limit.window]} 剩余 ${Math.round(limit.remaining! * 100)}%` : undefined;
+    const windows = extractRuntimeQuotaGroups(props.machine, rt(), props.now)
+      .flatMap(group => group.windows)
+      .filter(w => w.remaining !== null);
+    const tightest = windows.reduce<(typeof windows)[number] | undefined>((best, w) =>
+      !best || (w.remaining ?? 1) < (best.remaining ?? 1) ? w : best, undefined);
+    const quota = tightest ? `${windowLabels[tightest.window]} 剩余 ${tightest.percentText}` : undefined;
     return [login(rt()), plan, quota].filter(Boolean).join(" · ");
   };
   const busy = signal(false);
@@ -116,12 +121,13 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
   // A key-only or signed-out runtime is absent from the live quota filter.
   // Opening that tab would silently widen the selection to every provider.
   // Re-evaluate on press, even if an hourly bucket expired while details stayed open.
+  const usageAllowed = () => !props.store || props.store.usageConsent.isRuntimeAllowed(rt().id);
   const destination = () => {
     const { store, machine } = props;
     if (!store) return null;
     const id = rt().id;
     if (visibleRuntimes(machine).some(row => row.id === id)) return { tab: "limits" } as const;
-    if (!machine.usage?.history) return null;
+    if (!usageAllowed() || !machine.usage?.history) return null;
     const filter = { machineId: machine.id, runtime: runtimeNames[id] };
     const now = store.limits.source.now();
     const ranges = [store.limits.usageRange(), "90d", "24h"] as const;
@@ -154,17 +160,30 @@ export function RuntimeDetail(props: Context & { runtime: RuntimeSummary; usage?
     <Section title="状态">
       <Text class="text-sm text-body">{[disabled(props.machine, rt().id) && "已停用", login(rt()), rt().accountCount !== null && `${rt().accountCount} 个账号`].filter(Boolean).join(" · ")}</Text>
       <If when={billing()}><Text class="text-xs text-description">{billing()?.mode === "api_key" ? "凭据设置 · API 密钥" : "凭据设置 · 订阅"}</Text></If>
-      <Each of={accounts(props, rt())}>{account => <Text class="text-xs text-description">{[account().label, account().plan].filter(Boolean).join(" · ")}</Text>}</Each>
+      <Each of={usageAllowed() ? accounts(props, rt()) : []}>{account => <Text class="text-xs text-description">{[account().label, account().plan].filter(Boolean).join(" · ")}</Text>}</Each>
       <If when={rt().healthy !== undefined}><Text class="text-xs text-description">{rt().healthy ? "可用" : "不可用"}</Text></If>
       <If when={runtimeRowBlock(rt().id, rt(), props.machine.name)}>{reason => <Text class="text-xs text-warning-fg">{reason()}</Text>}</If>
-      <Each of={rt().limits.filter(item => item.remaining !== null && runtimeLimitIsCurrent(item, now()))}>{item =>
-        <View class="gap-1.5 pt-2">
-          <Text class="text-xs text-description">{`${windowLabels[item().window]} · 剩余 ${Math.round(item().remaining! * 100)}%${item().resetAt ? "，" + resetText(item().resetAt!, now()) : ""}`}</Text>
-          <View ref={measured(`desk:settings-rt-track:${rt().id}:${item().window}`)} class="h-1 overflow-hidden rounded-full bg-fill">
-            <View ref={measured(`desk:settings-rt-fill:${rt().id}:${item().window}`)} class="h-1 rounded-full bg-primary"
-              style={{width: `${Math.round(Math.max(0, Math.min(1, item().remaining!)) * 100)}%`}} />
-          </View>
-        </View>}</Each>
+      <Each of={usageAllowed() ? extractRuntimeQuotaGroups(props.machine, rt(), now()) : []} key={group => group.key}>{group =>
+        <View class="gap-2 pt-2">
+          <If when={group().label}><Text class="text-xs font-medium text-subtitle">{group().label}</Text></If>
+          <Each of={group().windows.filter(w => w.remaining !== null || w.limited)} key={w => w.window}>{w =>
+            <View class="gap-1.5">
+              <Text class="text-xs tabular-nums text-description">
+                {`${windowLabels[w().window]} · ${w().limited && w().remaining === null ? "已达上限" : `剩余 ${w().percentText}`}${w().notStarted ? " · 未开始" : w().resetAt ? "，" + resetText(w().resetAt!, now()) : ""}`}
+              </Text>
+              <If when={w().remaining !== null}>
+                <View ref={measured(`desk:settings-rt-track:${rt().id}:${w().window}`)} class="h-1 overflow-hidden rounded-full bg-fill">
+                  <View
+                    ref={measured(`desk:settings-rt-fill:${rt().id}:${w().window}`)}
+                    class={`h-1 rounded-full ${w().limited ? "bg-danger" : w().low ? "bg-warning" : seriesOf(runtimeNames[rt().id])?.dot ?? "bg-primary"}`}
+                    style={{ width: `${Math.round(Math.max(0, Math.min(1, w().remaining!)) * 100)}%` }}
+                  />
+                </View>
+              </If>
+            </View>
+          }</Each>
+        </View>
+      }</Each>
     </Section>
     <If when={signInCommands(rt().id).length}><Section title="登录"><SignInSteps machineName={props.machine.name} runtime={rt().id} touch={!!props.usage} />
       <If when={props.leave && props.store}><SignInTerminal machine={props.machine} store={props.store!} leave={props.leave!} /></If>
@@ -184,7 +203,7 @@ export function RuntimeRows(props: Context & { header?: JSX.Element; push?: (id:
   const rows = computed(() => [...installed(props.machine)].sort((a, b) => rank(props.machine, a) - rank(props.machine, b) ||
     (runtimeById(a.id)?.settings.rank ?? 99) - (runtimeById(b.id)?.settings.rank ?? 99)));
   const showMissing = signal(false);
-  const missing = () => props.machine.installedRuntimes ? RUNTIMES.filter(rt => !rows().some(row => row.id === rt.id)) : [];
+  const missing = () => props.machine.installedRuntimes ? VISIBLE_RUNTIMES.filter(rt => !rows().some(row => row.id === rt.id)) : [];
   const updates = () => rows().filter(row => newer(row, now()));
   const lastCheck = signal<{machine: string; at: number} | undefined>(undefined);
   const checked = () => Math.max(lastCheck()?.machine === props.machine.id ? lastCheck()!.at : 0, ...rows().map(rt => rt.update?.checkedAt ?? 0));

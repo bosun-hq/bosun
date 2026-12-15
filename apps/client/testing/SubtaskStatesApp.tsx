@@ -8,12 +8,23 @@ import { TimelineRow } from "../src/ui/Timeline";
 import { subtaskBoardStates, taskRecord } from "./task-card-fixtures";
 
 const cards = subtaskBoardStates.map(({ id, wire }) => timelineItem({
-  ...taskRecord(wire, { task: `tsk_${id}`, attempt: `tsk_${id}.a1`, title: `Card ${id}` }), item: `s_${id}`,
+  ...taskRecord(wire, {
+    task: `tsk_${id}`, attempt: `tsk_${id}.a1`, title: `Card ${id}`,
+    ...(id === "done" && {
+      childThread: "pay-st1",
+      summary: "Worktree: `/private/tmp/bosun-staging-acceptance/isolated/worktrees/thr_completed_worktree`",
+    }),
+  }),
+  item: `s_${id}`,
 })!);
 const shown = new Set(["pay-st1", ...cards.map(card => card.id)]);
-const source = new FakeDataSource({
+const source = Object.assign(new FakeDataSource({
   connectDelayMs: 0,
   timelineFixture: (thread, items) => thread === "t-pay" ? [...items, ...cards] : items,
+}), {
+  async subtaskContext(parent: string, item: string) {
+    if (parent === "t-pay" && item === "s_done") return { text: "Read the dedicated worktree", attachments: [], refs: [] };
+  },
 });
 
 mount(() => {

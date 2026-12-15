@@ -40,6 +40,10 @@ test("a message with no run (a live frame) joins the turn it sits in", () => {
 
 test("the tail is the last turn's owner, and a thread ending in a user message has none", () => {
   expect(turnFooters([user("u1"), reply("a1", "r1"), tool("t"), reply("a2", "r1")]).tail).toBe("a2");
+  expect(turnFooters([user("u1"), reply("a1", "r1"), tool("t"), reply("a2", "r1")]).tailIsLast).toBe(true);
+  expect(turnFooters([user("u1"), reply("a1", "r1"), tool("t")]).tail).toBe("a1");
+  expect(turnFooters([user("u1"), reply("a1", "r1"), tool("t")]).tailIsLast).toBe(false);
+  expect(turnFooters([user("u1"), reply("a1", "r1"), { kind: "working", id: "working" }]).tailIsLast).toBe(false);
   expect(turnFooters([user("u1"), reply("a1", "r1"), user("u2")]).tail).toBeUndefined();
 });
 

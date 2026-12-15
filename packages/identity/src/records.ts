@@ -1,9 +1,8 @@
 // Opening thread records and frames against the device list (§3.1, §4, §11.2). The writer is the authority pinned by
 // the thread's keyring. A revoked writer's records are accepted only as a hash chain that ends exactly at the cutoff its
 // revocation recorded; a record that cannot be linked to that anchor is an error, never a silent accept.
-import { recordHash } from "@bosun/crypto";
 import {
-  fromB64u, headerOf, openFrame, openRecord, parseFrameEnvelope, parseRecordEnvelope, ProtocolError,
+  fromB64u, openParsedFrame, openParsedRecord, parseFrameEnvelope, parseRecordEnvelope, ProtocolError,
   type FrameBody, type FrameEnvelope, type OpenContext, type OpenedFrame, type OpenedRecord, type RecordEnvelope,
 } from "@bosun/protocol";
 import type { DeviceList } from "./device-list.ts";
@@ -24,8 +23,8 @@ function writerOf(env: RecordEnvelope, ctx: { list: DeviceList; keyring: Keyring
   return ctx.list.requireKnown(writer, "machine");
 }
 
-const open = (raw: unknown, ctx: { keyring: Keyring }, writer: { device: string; sign: Uint8Array }) =>
-  openRecord(raw, { thread: ctx.keyring.scope, writer: { deviceId: writer.device, publicKey: writer.sign }, threadKeys: ctx.keyring.threadKeys });
+const open = (env: RecordEnvelope, ctx: { keyring: Keyring }, writer: { device: string; sign: Uint8Array }) =>
+  openParsedRecord(env, { thread: ctx.keyring.scope, writer: { deviceId: writer.device, publicKey: writer.sign }, threadKeys: ctx.keyring.threadKeys });
 
 /**
  * Opens one record of the keyring's thread written by its (active) writer. A record of a revoked writer cannot be
@@ -36,7 +35,7 @@ export function openThreadRecord(raw: unknown, ctx: { list: DeviceList; keyring:
   const env = parseRecordEnvelope(raw);
   const writer = writerOf(env, ctx);
   if (writer.revokedSeq !== undefined) throw new ProtocolError("unanchored", `${writer.device} was revoked; its records are accepted only as a chain ending at the cutoff`);
-  return open(raw, ctx, writer);
+  return open(env, ctx, writer);
 }
 
 /** Verify one record for isolated staging. Publish staged history only at the exact signed cutoff. */
@@ -49,7 +48,7 @@ export function openRevokedRecordForStaging(raw: unknown, ctx: { list: DeviceLis
       (env.epoch === cutoff.epoch && env.seq > cutoff.seq)) {
     throw new ProtocolError("unanchored", "Record is outside the signed writer cutoff");
   }
-  return open(raw, ctx, writer);
+  return open(env, ctx, writer);
 }
 
 /**
@@ -68,7 +67,7 @@ export function openThreadHistory(raws: readonly unknown[], ctx: { list: DeviceL
     const next = (b.epoch === a.epoch && b.seq === a.seq + 1) || (b.epoch === a.epoch + 1 && b.seq === 1);
     if (!next) throw new ProtocolError("chain_break", `record ${b.epoch}/${b.seq} does not follow ${a.epoch}/${a.seq}`);
   }
-  const opened = raws.map((raw) => open(raw, ctx, writer));
+  const opened = envs.map((env) => open(env, ctx, writer));
   for (let i = 1; i < opened.length; i++) {
     if (!equalBytes(fromB64u(envs[i]!.prev), opened[i - 1]!.hash)) throw new ProtocolError("chain_break", `record ${envs[i]!.epoch}/${envs[i]!.seq} does not chain to the one before it`);
   }
@@ -77,7 +76,7 @@ export function openThreadHistory(raws: readonly unknown[], ctx: { list: DeviceL
     if (!cutoff) throw new ProtocolError("revoked_device", `${writer.device} was revoked without keeping ${ctx.keyring.scope}`);
     const last = envs.at(-1)!;
     if (last.epoch !== cutoff.epoch || last.seq !== cutoff.seq) throw new ProtocolError("unanchored", `a revoked writer's range must end at the cutoff ${cutoff.epoch}/${cutoff.seq}`);
-    const hash = recordHash(headerOf(last), fromB64u(last.ct), fromB64u(last.sig));
+    const hash = opened.at(-1)!.hash;
     if (!equalBytes(hash, fromB64u(cutoff.hash))) throw new ProtocolError("fork", "the record at the revocation cutoff differs from the one the revoking client saw");
   }
   return opened;
@@ -99,7 +98,7 @@ export async function openThreadFrame(raw: unknown, ctx: {
   if (ctx.keyring.writer) ctx.list.requireActive(ctx.keyring.writer, "machine");
   const author = ctx.list.requireActive(env.author);
   const key = ctx.keyring.frameKey(ctx.appliedEpoch);
-  const opened = openFrame(raw, {
+  const opened = openParsedFrame(env, {
     thread: env.thread, author: { deviceId: author.device, publicKey: author.sign },
     frameKeys: (id) => key?.key === id && id === ctx.appliedKey ? key.secret : undefined,
   });

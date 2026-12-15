@@ -178,10 +178,16 @@ function checkHeadShape(h: Head): void {
   if (!Number.isSafeInteger(h.seq) || h.seq < 1) throw new TypeError("seq must be an integer >= 1");
 }
 
+const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000;
+
 export class SqliteEventLog implements EventLog {
   readonly db: Database;
+  private readonly persistent: boolean;
+  private checkpointTimer: ReturnType<typeof setInterval> | undefined;
+  private closed = false;
 
   constructor(path: string) {
+    this.persistent = path !== ":memory:";
     // An existing store is checked without changing any file first, and a store that cannot be checked that way is
     // refused. Nothing persistent happens before admission: the WAL conversion waits until migration has admitted the
     // store under the write lock.
@@ -191,13 +197,25 @@ export class SqliteEventLog implements EventLog {
       this.db.run("PRAGMA synchronous = NORMAL");
       this.db.run("PRAGMA foreign_keys = ON");
       this.db.run("PRAGMA busy_timeout = 5000");
+      this.db.run("PRAGMA cache_size = -8000");
+      this.db.run("PRAGMA temp_store = MEMORY");
       this.migrate();
-      if (path !== ":memory:" && this.journalMode() !== "wal") {
+      if (this.persistent && this.journalMode() !== "wal") {
         this.db.run("PRAGMA journal_mode = WAL");
         this.db.run("PRAGMA wal_checkpoint(PASSIVE)");
       }
+      if (this.persistent) {
+        this.db.run("PRAGMA journal_size_limit = 33554432");
+      }
       // Every registered table exists now (migration ran each fence's schema), so each is guarded before any write.
       installFenceGuards(this.db);
+      if (this.persistent) {
+        this.checkpointTimer = setInterval(() => {
+          if (this.closed) return;
+          try { this.db.run("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* busy or closing */ }
+        }, WAL_CHECKPOINT_INTERVAL_MS);
+        this.checkpointTimer.unref?.();
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -324,6 +342,16 @@ export class SqliteEventLog implements EventLog {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    if (this.persistent) {
+      try {
+        this.db.run("PRAGMA busy_timeout = 0");
+        this.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      } catch { /* another connection may hold a write lock */ }
+    }
     this.db.close();
   }
 }

@@ -3,6 +3,7 @@ use nsh_core::prelude::*;
 
 mod account_http;
 mod local_pair;
+mod native_crypto;
 #[cfg(target_os = "macos")]
 mod staging_service;
 
@@ -11,6 +12,7 @@ fn native(registry: &mut Registry) {
     registry.module::<SecureStore>();
     registry.module::<account_http::AccountHttp>();
     registry.module::<local_pair::LocalPair>();
+    registry.module::<native_crypto::NativeCrypto>();
 }
 
 #[module]

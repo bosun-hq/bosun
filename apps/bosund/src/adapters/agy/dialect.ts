@@ -14,7 +14,7 @@ import { AGY_MEDIATION_REVISION, AGY_MINIMUM_VERSION, AGY_QUARANTINE_CLEARS } fr
 export const AGY_CLOSE = { termAfterMs: 2_000, killAfterMs: 2_000 } as const;
 
 /** An idle `agy acp` process holds about 160 MiB; the writer releases it after this long without work. */
-export const AGY_IDLE_RELEASE_MS = 10 * 60_000;
+export const AGY_IDLE_RELEASE_MS = 5 * 60_000;
 
 /** How long a sign-in check is reused. Each check starts an `agy acp` process of about 160 MiB for a few seconds. */
 export const AGY_LOGIN_TTL_MS = 10 * 60_000;

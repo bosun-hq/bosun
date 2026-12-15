@@ -5,7 +5,7 @@ import {
 } from "../data/subtask-records";
 import { forkPreview } from "../data/thread-fork";
 import type { ThreadForkPort } from "../data/source";
-import { taskItem, timelineItem } from "../data/record-view";
+import { legacyDelegationRun, nativeDeclineFeedbackOffered, taskItem, timelineItem, withdrawnDelegation } from "../data/record-view";
 import { sameSecretBinding, waitingSecretBinding } from "../data/secrets";
 import { EMPTY_STATUS } from "../data/status";
 import { taskAttempt, wireTaskId } from "../data/incoming-tasks";
@@ -75,6 +75,7 @@ function attachmentInput(attachments: readonly PendingAttachment[]): Pick<Messag
 export interface CommandRecords {
   canDeleteThread?(thread: string, writer: string): boolean;
   record(threadId: string, itemId: string): Promise<RecordBody | undefined>;
+  waitForChildHeader?(threadId: string, expectedWriter: string): Promise<RecordBody | undefined>;
   threadRecords?(threadId: string): Promise<RecordBody[]>;
   committedRecord?(threadId: string, itemId: string): RecordBody | undefined;
   threadLive?(threadId: string): boolean;
@@ -94,6 +95,10 @@ const TEXT_REFS = new Set(["file_range", "terminal", "message_text"]);
 
 function refInput(refs: readonly ReferenceLink[] | undefined): { refs?: { ref: string }[] } {
   return refs?.length ? { refs: refs.map(({ ref }) => ({ ref })) } : {};
+}
+
+function openableTaskState(state: unknown): boolean {
+  return state !== "blocked" && state !== "blocked_failed" && state !== "pending_policy";
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -676,6 +681,9 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
   readonly setRuntimeEnabled: CommandClient["setRuntimeEnabled"] = (target, runtime, enabled, revision) =>
     this.client.setRuntimeEnabled(target, runtime, enabled, revision);
 
+  readonly setUsageConsent: CommandClient["setUsageConsent"] = (target, allowedRuntimes, revision) =>
+    this.client.setUsageConsent(target, allowedRuntimes, revision);
+
   readonly renameMachine: CommandClient["renameMachine"] = async (machineId, name, ifRevision) => {
     if ((await this.machineSettings(machineId)).labelRevision !== ifRevision) {
       throw new ProtocolError("stale_revision", "Machine label has changed");
@@ -1126,6 +1134,19 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       throw new ProtocolError("unknown_request", "Approval is no longer waiting");
     }
 
+    const run = legacyDelegationRun(item);
+    if (run && this.records.timelineVersion) {
+      const [approval, parent] = await Promise.all([
+        this.records.timelineVersion(threadId, itemId), this.records.timelineVersion(threadId, run),
+      ]);
+      if (approval && parent && approval.machine === parent.machine && withdrawnDelegation(
+        { threadId, item: approval.record, epoch: approval.sourceEpoch, seq: approval.sourceSeq },
+        { threadId, item: parent.record, epoch: parent.sourceEpoch, seq: parent.sourceSeq },
+      )) {
+        throw new ProtocolError("expired", "发起审批的运行已结束，请求已撤回");
+      }
+    }
+
     const bound = binding(item);
     if (options.expectedBinding && (bound.request !== options.expectedBinding.request || bound.bind !== options.expectedBinding.bind)) {
       throw new ProtocolError("bind_mismatch", "Approval no longer matches the reviewed request");
@@ -1151,6 +1172,21 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
       return;
     }
 
+    const action = item.data.action as Record<string, unknown> | undefined;
+    const mcp = item.data.type === "tool" && isMcpId(action?.registration) && isMcpRisk(action?.risk);
+    const nativeMcpConsent = typeof item.data.tool === "string" && item.data.tool.startsWith("mcp:");
+    const { feedback } = options;
+    if (feedback !== undefined) {
+      const nextTurn = nativeDeclineFeedbackOffered(item);
+      if (decision !== "decline" || (!nextTurn && (!mcp || nativeMcpConsent))) {
+        throw new ProtocolError("feedback_unsupported", "这个审批无法发送拒绝说明。可以先拒绝，再在会话中发送说明。");
+      }
+      if (nextTurn && ((options.scope ?? "once") !== "once" || !feedback.trim()
+        || new TextEncoder().encode(feedback).byteLength > 4096)) {
+        throw new ProtocolError("invalid", "拒绝说明不能为空或超过 4096 字节，且仅可用于这一次拒绝。");
+      }
+    }
+
     // A card that names an execution profile is approved once, with exactly the profile the person saw on it; one this client
     // does not know, or a malformed one, is never approved. A decline names none.
     const named = approvalProfileOf(item.data);
@@ -1167,9 +1203,6 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     const extendedScope = decision === "approve_machine" ? "machine" :
       decision === "trust_server_readonly" ? "server_readonly" : undefined;
     const scope = options.scope ?? extendedScope ?? (decision === "approve_session" ? "session" : "once");
-    const action = item.data.action as Record<string, unknown> | undefined;
-    const mcp = item.data.type === "tool" && isMcpId(action?.registration) && isMcpRisk(action?.risk);
-    const feedback = mcp && decision === "decline" ? options.feedback : undefined;
     if ((extendedScope && scope !== extendedScope) || (!mcp && scope === "server_readonly")) {
       throw new ProtocolError("scope_not_offered", "Extended scope requires a registered MCP tool");
     }
@@ -1193,14 +1226,18 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.declineQuestion(await this.writer(threadId), threadId, item.item, binding(item));
   }
 
-  async resolveSubtaskThread(threadId: string, itemId: string): Promise<string | undefined> {
+  async resolveSubtaskThread(threadId: string, itemId: string, { hydrate = false } = {}): Promise<string | undefined> {
     const task = await this.records.record(threadId, itemId);
     if (task?.kind !== "task") return;
-    const target = await this.verifiedChild(threadId, task, { allowMissingAttempt: true }).catch(error => {
+    const target = await this.verifiedChild(threadId, task, { allowMissingAttempt: true, hydrate }).catch(error => {
       if (!(error instanceof ProtocolError) || error.code !== "revoked_device") throw error;
     });
-    if (!target || JSON.stringify(await this.records.record(threadId, itemId)) !== JSON.stringify(task)) return;
-    return target.child;
+    if (!target) return;
+    const current = await this.records.record(threadId, itemId);
+    if (current?.kind === "task" && openableTaskState(current.data.state)
+        && current.data.task === task.data.task && current.data.attempt === task.data.attempt
+        && current.data.childThread === target.child
+        && object(current.data.target).machine === target.writer) return target.child;
   }
 
   async subtaskActivity(threadId: string, itemId: string) {
@@ -1467,18 +1504,19 @@ export class SignedCommandDataSource implements DataSource, CommandActions {
     await this.client.resolveSecret(writer, threadId, item.item, binding(item), "delete");
   }
 
-  private async verifiedChild(threadId: string, task: RecordBody, { allowMissingAttempt = false } = {}) {
+  private async verifiedChild(threadId: string, task: RecordBody, { allowMissingAttempt = false, hydrate = false } = {}) {
     const { childThread: child, task: taskId, attempt } = task.data;
     const expectedMachine = object(task.data.target).machine;
     if (typeof child !== "string" || !child || child === threadId || typeof taskId !== "string" || !taskId ||
         typeof expectedMachine !== "string" || !expectedMachine) return;
-    if (task.data.state === "blocked" || task.data.state === "blocked_failed" || task.data.state === "pending_policy") return;
+    if (!openableTaskState(task.data.state)) return;
     const validAttempt = taskAttempt(taskId, attempt);
     // Early records may omit the attempt on both sides. They can be opened; replies require an exact attempt.
     if (!validAttempt && (!allowMissingAttempt || attempt !== undefined)) return;
 
     // The parent authored the pointer. Only the child's own authenticated thread record can confirm it.
-    const header = await this.records.record(child, "itm_thread");
+    const header = await this.records.record(child, "itm_thread") ??
+      (hydrate ? await this.records.waitForChildHeader?.(child, expectedMachine) : undefined);
     const parent = object(header?.data.parent);
     if (header?.kind !== "thread" || header.status !== "completed" || parent.thread !== threadId || parent.task !== taskId || parent.attempt !== attempt) {
       return;

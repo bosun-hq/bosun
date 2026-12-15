@@ -92,6 +92,7 @@ export interface CommandActions {
   removeUsageSource?(target: string, sourceId: string): Promise<void>;
   addUsageSource?(target: string, source: {url: string; key: string; header: string; runtime: string; fields: Record<string,string>}): Promise<void>;
   setRuntimeEnabled?(target: string, runtime: string, enabled: boolean, revision: number): Promise<void>;
+  setUsageConsent?(target: string, allowedRuntimes: string[], revision: number): Promise<void>;
   renameMachine?(machineId: string, name: string, ifRevision: number): Promise<void>;
   setMachineTaskPolicy?(machineId: string, patch: MachineTaskPolicyPatch, ifRevision: number): Promise<void>;
   workspaceCleanupSettings?(machineId: string, after: WorkspaceCleanupAfter): Promise<void>;

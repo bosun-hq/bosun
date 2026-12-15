@@ -26,12 +26,14 @@ test("Claude: lines without usage, bad JSON and synthetic messages are ignored",
   expect(parseClaudeLine(synthetic, { account: null })).toEqual({});
 });
 
-test("Claude: only recognized public model families leave the local usage store", () => {
+test("Claude: recognized public model families (including unpriced models) leave the local usage store", () => {
   const usage = { input_tokens: 10, output_tokens: 2 };
   for (const [model, publicModel] of [
     ["claude-sonnet-4-6", "claude-sonnet-4-6"],
     ["anthropic/claude-sonnet-4-6-20260217", "claude-sonnet-4-6"],
-    ["claude-sonnet-4-6-3141", null],
+    ["claude-sonnet-4-6-3141", "claude-sonnet-4-6-3141"],
+    ["claude-opus-4-1", "claude-opus-4-1"],
+    ["claude-private-4-6", null],
     ["tenant.anthropic.claude-sonnet-4-6", null],
   ]) {
     const line = assistant(usage, { message: { id: "m", model, usage } });
@@ -92,8 +94,13 @@ test("Codex: OpenAI attribution requires a recognized canonical model and honors
   expect(parseCodexLine(count(10, 10), ctx).usage).toMatchObject({
     model: "gpt-6.2-sol", publicModel: "gpt-6.2-sol", input: 10,
   });
-  turn("gpt-6.2.3141-sol");
-  expect(parseCodexLine(count(20, 10), ctx).usage).toMatchObject({ input: 10, publicModel: null });
+  // Unpriced public OpenAI models still appear in modelBreakdown.
+  turn("gpt-5.4");
+  expect(parseCodexLine(count(15, 5), ctx).usage).toMatchObject({
+    model: "gpt-5.4", publicModel: "gpt-5.4", input: 5,
+  });
+  turn("private-internal-model");
+  expect(parseCodexLine(count(20, 5), ctx).usage).toMatchObject({ input: 5, publicModel: null });
   turn("gpt-6.2-sol", "custom");
   expect(parseCodexLine(count(30, 10), ctx).usage).toMatchObject({ input: 10, publicModel: null });
   const unverified: CodexFileContext = { account: null, model: "gpt-6.2-sol", cwd: "/p", total: null };

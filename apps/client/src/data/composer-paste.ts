@@ -1,6 +1,6 @@
 import { attachmentExport } from "bosun/attachment-export";
 import { MAX_COMMAND_TEXT_UNITS } from "@bosun/protocol";
-import { cleanup, effect, signal } from "nsh";
+import { cleanup, effect, platform, signal } from "nsh";
 import type { Store } from "../store";
 import { localUrl } from "./attachments";
 import { MAX_ATTACHMENTS, pastedFileEntries, pendingFromPickedFiles, type PickedFileEntry } from "./attachment-storage";
@@ -54,13 +54,14 @@ async function localEntry(uri: string): Promise<PickedFileEntry> {
 
 let lastStamp = 0;
 type Input = { insertText(text: string): void };
-type PasteRead = { current(): boolean; draft: string; begin(): () => void };
+type PasteRead = { current(): boolean; draft: string; begin(): () => void; insertText?: (text: string) => void };
 
 /** Cover the gap between the paste event and registration of the upload.
  * A read belongs to this composer instance and destination, even if a user
  * switches to another project on the same machine and then comes back. */
 export function createComposerPaste(store: PasteStore, options: {
   draft: () => string; machine?: () => string | undefined; identity: () => string | null;
+  insertText?: (text: string) => void;
 }) {
   const reads = signal(0);
   const destination = () => JSON.stringify([options.identity(), options.machine?.()]);
@@ -82,6 +83,7 @@ export function createComposerPaste(store: PasteStore, options: {
     const current = () => !disposed && owner === generation && origin === destination();
     return handleComposerPaste(event, input, store, options.machine, {
       current, draft: options.draft(),
+      insertText: options.insertText,
       begin() {
         reads.update(n => n + 1);
         return () => { if (current()) reads.update(n => n - 1); };
@@ -92,7 +94,9 @@ export function createComposerPaste(store: PasteStore, options: {
 }
 
 /** Pair with pasteBehavior="report". insertText preserves the native selection,
- * input history and IME. File URLs can also carry the Finder filename as text. */
+ * input history and IME. On macOS where native `InputRef.insertText` is unsupported,
+ * splice through the controlled `read.insertText` callback instead. File URLs can also
+ * carry the Finder filename as text. */
 export async function handleComposerPaste(
   event: Payload, input: Input | undefined, store: PasteStore,
   newThreadMachine?: () => string | undefined, read?: PasteRead,
@@ -103,7 +107,8 @@ export async function handleComposerPaste(
   if (plain && !text) return;
   if (plain && text.length + (read?.draft.length ?? 0) <= MAX_COMMAND_TEXT_UNITS &&
       new TextEncoder().encode(text).byteLength <= PASTE_TEXT_LIMIT) {
-    input?.insertText(text);
+    if (read?.insertText) read.insertText(text);
+    else input?.insertText(text);
     return;
   }
 

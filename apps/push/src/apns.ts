@@ -56,43 +56,58 @@ function sendNotification(
   authorization: string,
 ): Promise<ApnsResult> {
   return new Promise((resolve, reject) => {
-    const stream = connection.request({
-      ":method": "POST",
-      ":path": `/3/device/${token}`,
-      authorization,
-      "apns-topic": topic,
-      "apns-push-type": type,
-      "apns-priority": String(priority),
-      "apns-expiration": "0",
-      "content-type": "application/json",
-      [sensitiveHeaders]: [":path", "authorization"],
-    });
+    let stream: ReturnType<ClientHttp2Session["request"]>;
+    try {
+      stream = connection.request({
+        ":method": "POST",
+        ":path": `/3/device/${token}`,
+        authorization,
+        "apns-topic": topic,
+        "apns-push-type": type,
+        "apns-priority": String(priority),
+        "apns-expiration": "0",
+        "content-type": "application/json",
+        [sensitiveHeaders]: [":path", "authorization"],
+      });
+    } catch {
+      reject(new Error("APNs request failed"));
+      return;
+    }
     let status: number | undefined;
     let length = 0;
     const chunks: Buffer[] = [];
-    const fail = () => reject(new Error("APNs request failed"));
+    let settled = false;
+    const finishResolve = (result: ApnsResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(result);
+    };
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error("APNs request failed"));
+    };
     const timeout = setTimeout(() => {
       fail();
-      connection.destroy();
+      if (!stream.destroyed) stream.destroy();
     }, APNS_TIMEOUT_MS);
     stream.on("error", fail);
-    stream.once("close", () => {
-      clearTimeout(timeout);
-      fail();
-    });
+    stream.once("close", fail);
     stream.once("response", (headers) => {
       status = headers[":status"];
     });
     stream.on("data", (chunk: Buffer) => {
       length += chunk.byteLength;
       if (length > MAX_APNS_RESPONSE_BYTES) {
-        stream.destroy(new Error("APNs response too large"));
+        fail();
+        if (!stream.destroyed) stream.destroy();
         return;
       }
       chunks.push(chunk);
     });
     stream.once("end", () => {
-      clearTimeout(timeout);
       if (status === undefined) {
         fail();
         return;
@@ -103,19 +118,20 @@ function sendNotification(
         try {
           const result = JSON.parse(Buffer.concat(chunks, length).toString("utf8"));
           if (result?.reason === "BadDeviceToken" || result?.reason === "DeviceTokenNotForTopic") {
-            resolve({ status, reason: result.reason });
+            finishResolve({ status, reason: result.reason });
             return;
           }
         } catch {
           // Treat malformed upstream responses as delivery failures.
         }
       }
-      resolve({ status });
+      finishResolve({ status });
     });
     try {
       stream.end(body);
     } catch {
-      stream.destroy(new Error("APNs request failed"));
+      fail();
+      if (!stream.destroyed) stream.destroy();
     }
   });
 }
@@ -140,46 +156,110 @@ export async function createApnsTransport(
   );
   const authorization = createAuthorization(teamId, keyId, key, now);
   const host = APNS_HOSTS[environment];
-  let session: ClientHttp2Session | undefined;
-  async function deliver(notification: ApnsNotification) {
-    const bearer = await authorization();
-    if (!session || session.closed || session.destroyed) {
+
+  type SessionState = {
+    connection: ClientHttp2Session;
+    inFlight: number;
+    maxStreams: number;
+    active: boolean;
+  };
+  let current: SessionState | undefined;
+
+  type QueuedRequest = {
+    notification: ApnsNotification;
+    bearer: string;
+    deadline: number;
+    resolve: (result: ApnsResult) => void;
+    reject: (error: Error) => void;
+  };
+  const queue: QueuedRequest[] = [];
+  let pendingCount = 0;
+
+  function ensureSession(): SessionState {
+    if (!current || !current.active || current.connection.closed || current.connection.destroyed) {
       const connection = openSession(host);
-      session = connection;
-      const clearSession = () => { if (session === connection) session = undefined; };
-      connection.on("error", () => {
-        clearSession();
-        connection.destroy();
+      // Start at 1 concurrent stream until remote HTTP/2 SETTINGS advertises higher concurrency
+      // (APNs may advertise maxConcurrentStreams=1 until token authentication completes).
+      const state: SessionState = { connection, inFlight: 0, maxStreams: 1, active: true };
+      current = state;
+      const deactivate = () => {
+        state.active = false;
+        if (current === state) current = undefined;
+      };
+      connection.on("remoteSettings", (settings) => {
+        if (!state.active) return;
+        const limit = settings.maxConcurrentStreams;
+        if (typeof limit === "number" && Number.isFinite(limit) && limit >= 1) {
+          state.maxStreams = Math.min(MAX_PENDING_APNS_REQUESTS, Math.floor(limit));
+          pump();
+        }
       });
-      connection.once("close", clearSession);
+      connection.on("error", () => {
+        deactivate();
+        connection.destroy();
+        pump();
+      });
+      connection.once("close", () => {
+        deactivate();
+        pump();
+      });
       connection.once("goaway", () => {
-        clearSession();
+        deactivate();
         connection.close();
+        pump();
       });
     }
-    const connection = session;
-    try {
-      return await sendNotification(connection, notification, bearer);
-    } catch (error) {
-      if (session === connection) session = undefined;
-      connection.destroy();
-      throw error;
+    return current;
+  }
+
+  function pump() {
+    while (queue.length > 0) {
+      if (performance.now() >= queue[0]!.deadline) {
+        const expired = queue.shift()!;
+        pendingCount--;
+        expired.reject(new Error("APNs queue deadline exceeded"));
+        continue;
+      }
+      const state = ensureSession();
+      if (state.inFlight >= state.maxStreams) break;
+      const next = queue.shift()!;
+      state.inFlight++;
+      void sendNotification(state.connection, next.notification, next.bearer)
+        .then(next.resolve, (error) => {
+          if (state.connection.closed || state.connection.destroyed) {
+            state.active = false;
+            if (current === state) current = undefined;
+          }
+          next.reject(error);
+        })
+        .finally(() => {
+          state.inFlight--;
+          pendingCount--;
+          pump();
+        });
     }
   }
 
-  // APNs may advertise one concurrent stream until token authentication completes.
-  // Queue sends and enforce a deadline while waiting to use the shared connection.
-  let pending = 0;
-  let tail = Promise.resolve();
-  return (notification) => {
-    if (pending >= MAX_PENDING_APNS_REQUESTS) return Promise.reject(new Error("APNs queue full"));
-    pending++;
+  return async (notification) => {
+    if (pendingCount >= MAX_PENDING_APNS_REQUESTS) {
+      throw new Error("APNs queue full");
+    }
+    pendingCount++;
     const deadline = performance.now() + APNS_TIMEOUT_MS;
-    const task = tail.then(() => {
-      if (performance.now() >= deadline) throw new Error("APNs queue deadline exceeded");
-      return deliver(notification);
-    }).finally(() => { pending--; });
-    tail = task.then(() => {}, () => {});
-    return task;
+    let bearer: string;
+    try {
+      bearer = await authorization();
+    } catch (error) {
+      pendingCount--;
+      throw error;
+    }
+    if (performance.now() >= deadline) {
+      pendingCount--;
+      throw new Error("APNs queue deadline exceeded");
+    }
+    return await new Promise<ApnsResult>((resolve, reject) => {
+      queue.push({ notification, bearer, deadline, resolve, reject });
+      pump();
+    });
   };
 }

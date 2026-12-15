@@ -369,7 +369,7 @@ mount(() => {
           command: "git status",
           cwd: ".",
           reason: "",
-          who: "Codex · dev-vm",
+          who: params.deferred === "1" ? "LegacyRuntime · dev-vm" : "Codex · dev-vm",
           request: "req_mx_1",
           approvalBind: "bind_mx_1",
           scopes: [],
@@ -387,6 +387,14 @@ mount(() => {
     permissions,
     timelineFixture: fixtureFor,
   });
+
+  if (scene === "mode-codex-pending" && params.deferred === "1") {
+    const fake = source as unknown as {
+      get: (id: string) => { summary: { location: { runtime: string } } };
+    };
+    const sync = fake.get("t-sync");
+    sync.summary = { ...sync.summary, location: { ...sync.summary.location, runtime: "LegacyRuntime" } };
+  }
 
   // Override machines & thread location for home-dir + dirty git testing on full-access-flow.
   const origMachines = source.machines.bind(source);

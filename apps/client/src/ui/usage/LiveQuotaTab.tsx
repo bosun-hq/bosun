@@ -2,19 +2,22 @@
 // Each window is a block on the panel: its name and the remaining share on the left, a labelled
 // bar per account on the right, hairline dividers, no cards. A machine whose figures are missing says
 // so in one line in the same rhythm.
-import { computed, effect, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { USAGE_STALE_MS } from "@bosun/identity";
 import { pct, windowLabel } from "../../data/limits";
 import { quotaGapMessage } from "../../data/loading-copy";
 import { resetText } from "../settings/machine-model";
 import { quotaUpdatedText } from "../../data/status";
+import { isLowRemaining } from "../../data/quota-view-model";
+import { canonicalAccountNumbers } from "../../data/usage-history";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
-import { accountNumbers, leastRemaining, LOW_REMAINING, quotaGroups, quotaPriority, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
-import { RUNTIMES } from "../../data/runtime-registry";
-import { visibleRuntimes } from "../../models";
+import { leastRemaining, quotaGroups, type QuotaBarRow, type QuotaWindow } from "../../data/usage-quota-groups";
+import { VISIBLE_RUNTIMES } from "../../data/runtime-registry";
+import { usageQuotaRuntimes } from "../../models";
 import type { Store } from "../../store";
 import type { FishToken } from "../charts/fish/palette";
 import { RuntimeLogo } from "../RuntimeLogo";
+import { recheckRuntimes } from "../RuntimeRetry";
 import { runtimeToken } from "../charts/fish/runtimes";
 import { Button } from "../kit";
 import { createLoadPhase, SkeletonBar, SkeletonRows } from "../loadState";
@@ -33,14 +36,15 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
     return limited ? `已达上限 · ${left}` : left;
   };
   const reset = () => {
+    if (limit().notStarted) return "未开始";
     const at = limit().resetAt;
     return at === null ? "重置时间未知" : resetText(at, props.now());
   };
-  const low = () => quotaPriority(limit()) <= LOW_REMAINING;
+  const low = () => isLowRemaining(limit().remaining, limit().limited);
   // The board has no observation line; one appears only when the figure is old or its age is unknown.
   const stale = () => limit().observedAt == null || props.now() - limit().observedAt! > USAGE_STALE_MS;
   const fillPct = () => Math.round(Math.max(0, Math.min(1, limit().remaining ?? 0)) * 100);
-  const paceRatio = () => pace(limit(), props.now());
+  const paceRatio = () => limit().notStarted ? null : pace(limit(), props.now());
   return (
     <View testID={props.row.key.startsWith("machine:") ? `quota-window:${props.row.window}` : `quota-account:${props.row.key}:${props.row.window}`} class="gap-2">
       <View class="flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -61,14 +65,18 @@ function QuotaBar(props: { row: QuotaBarRow; token: FishToken; now: () => number
 
 /** One window of the runtime: its name and the mean remaining share on the left, a bar per account on the right. */
 function WindowBlock(props: { block: QuotaWindow; token: FishToken; now: () => number; first: boolean }) {
-  const label = () => windowLabel(props.block.key as Parameters<typeof windowLabel>[0]);
+  const windowKind = () => props.block.window ?? (props.block.key as Parameters<typeof windowLabel>[0]);
+  const label = () => {
+    const base = windowLabel(windowKind());
+    return props.block.groupLabel ? `${props.block.groupLabel} · ${base}` : base;
+  };
   return (
     <View class="flex-row flex-wrap gap-x-8 gap-y-4 py-5" classList={{ "border-t border-hairline": !props.first }}>
       <View class="w-[200px] max-w-full shrink-0 gap-0.5">
         <Text class="text-sm font-semibold text-title" style={num}>{label()}</Text>
         <If when={props.block.remaining !== null}>
           <View class="flex-row items-baseline gap-1.5">
-            <Text class={`text-[30px] font-semibold leading-9 ${props.block.limited || (props.block.remaining ?? 1) <= LOW_REMAINING ? "text-warning-fg" : "text-title"}`} style={num}>{pct(props.block.remaining ?? 0)}</Text>
+            <Text class={`text-[30px] font-semibold leading-9 ${isLowRemaining(props.block.remaining, props.block.limited) ? "text-warning-fg" : "text-title"}`} style={num}>{pct(props.block.remaining ?? 0)}</Text>
             <Text class="text-xs text-description">剩余</Text>
           </View>
         </If>
@@ -87,11 +95,27 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
   const store = props.store;
   const sections = props.sections ?? (() => []);
   const limits = store.limits;
-  const active = computed(() => store.machines().map(m => m.runtimes ? { ...m, runtimes: visibleRuntimes(m) } : m));
+  const active = computed(() => store.usageConsent.machinesForUsage().map(m =>
+    m.runtimes ? { ...m, runtimes: usageQuotaRuntimes(m, store.verifiedLogins()) } : m));
+  const rechecking = signal<ReadonlySet<string>>(new Set());
+  const recheckFailed = signal<ReadonlySet<string>>(new Set());
+  const recheckMachine = async (machineId: string) => {
+    if (!store.usageConsent.canReadUsage() || !machineId || store.connection() !== "connected" || rechecking().has(machineId) ||
+      !active().some(machine => machine.id === machineId && machine.runtimes?.length)) return;
+    recheckFailed.update(prev => { const next = new Set(prev); next.delete(machineId); return next; });
+    rechecking.update(prev => new Set([...prev, machineId]));
+    try {
+      await recheckRuntimes(store, machineId);
+    } catch {
+      recheckFailed.update(prev => new Set([...prev, machineId]));
+    } finally {
+      rechecking.update(prev => { const next = new Set(prev); next.delete(machineId); return next; });
+    }
+  };
   // Opening the Usage limits view triggers a live quota probe only when an online logged-in runtime lacks current quota.
   let autoTriggered = false;
   effect(() => {
-    if (store.connection() !== "connected") {
+    if (store.connection() !== "connected" || !store.usageConsent.canReadUsage()) {
       autoTriggered = false;
       return;
     }
@@ -111,11 +135,16 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     runtime: limits.usageRuntime(),
     account: props.account(),
   }, now()));
-  const numbers = computed(() => accountNumbers(store.machines()));
-  const groups = computed(() => quotaGroups(machines(), RUNTIMES.map(row => row.label), numbers()));
+  const numbers = computed(() => canonicalAccountNumbers(store.usageConsent.machinesForUsage(), {
+    now: now(),
+    range: limits.usageRange(),
+    machineId: limits.usageMachine(),
+    tab: "limits",
+  }));
+  const groups = computed(() => quotaGroups(machines(), VISIBLE_RUNTIMES.map(row => row.label), numbers()));
   // Split mixed sections by severity so healthy windows never displace another source's warning.
   const rows = computed(() => {
-    const tier = (remaining: number) => remaining < 0 ? 0 : remaining <= LOW_REMAINING ? 1 : 2;
+    const tier = (remaining: number) => remaining < 0 ? 0 : remaining !== Infinity && isLowRemaining(remaining) ? 1 : 2;
     const live = groups().flatMap(group => [0, 1, 2].flatMap(level => {
       const windows = group.windows.filter(window => tier(leastRemaining(window)) === level);
       const gaps = level === 2 ? group.gaps : [];
@@ -135,13 +164,14 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
     return [...live, ...reported].sort((a, b) => a.priority - b.priority);
   });
   const paced = () => sections().some(s => s.blocks.some(b => b.lines.some(line => line.marker != null))) ||
-    groups().some(group => group.windows.some(row => row.bars.some(bar => pace(bar.limit, now()) !== null)));
+    groups().some(group => group.windows.some(row => row.bars.some(bar => !bar.limit.notStarted && pace(bar.limit, now()) !== null)));
   const line = "text-sm text-description";
   const unreachable = () => machines().filter(machine => machine.state !== "reported");
   const refresh = () => store.quotaRefresh();
   const discoveryPhase = createLoadPhase(() => store.discoveryPending() && machines().some(m => m.state === "inventory_unknown"));
   const showQuotaSkeleton = () => refresh().loading && (refresh().phase === "loading" || refresh().phase === "slow");
   const retryQuota = () => {
+    if (!store.usageConsent.canReadUsage()) return;
     limits.refreshUsage();
     void store.refreshQuota({ manual: true });
   };
@@ -178,17 +208,33 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
             <Each of={group().windows} key={row => row.key}>
               {(row, index) => <WindowBlock block={row()} token={runtimeToken(group().runtime)} now={now} first={index() === 0} />}
             </Each>
-            <Each of={group().gaps} key={entry => entry.machine}>
+            <Each of={group().gaps} key={entry => entry.machineId ?? entry.machine}>
               {entry => {
-                const gap = () => quotaGapMessage(entry().state, refresh(), now());
+                const loginUnknown = () => entry().state === "login_unknown";
+                const targetId = () => entry().machineId ?? "";
+                const busy = () => loginUnknown() && !!targetId() && rechecking().has(targetId());
+                const failed = () => loginUnknown() && !!targetId() && recheckFailed().has(targetId());
+                const gap = () => quotaGapMessage(entry().state, loginUnknown() ? undefined : refresh(), now());
                 return (
                   <View testID={`quota-gap:${group().runtime}:${entry().machine}`} class="flex-row flex-wrap items-center gap-2 px-1 py-2">
                     <Text class={line}>{entry().machine}</Text>
-                    <If when={gap().loading && showQuotaSkeleton()}>
+                    <If when={!loginUnknown() && gap().loading && showQuotaSkeleton()}>
                       <SkeletonBar testID={`quota-gap-skeleton:${group().runtime}:${entry().machine}`} width={96} height={8} />
                     </If>
-                    <Text class={gap().retryable && refresh().error ? "text-sm text-danger" : line}>{gap().text}</Text>
-                    <If when={gap().retryable && store.connection() === "connected"}>
+                    <Text class={(failed() || (!loginUnknown() && gap().retryable && refresh().error)) ? "text-sm text-danger" : line}>
+                      {busy() ? "正在检测登录状态…" : failed() ? "检测失败，请重试" : gap().text}
+                    </Text>
+                    <If when={loginUnknown() && store.connection() === "connected" && !!targetId()}>
+                      <Button
+                        testID={`quota-recheck:${group().runtime}:${targetId()}`}
+                        label={busy() ? "检测中…" : "重新检测"}
+                        compact
+                        variant="secondary"
+                        disabled={busy()}
+                        onPress={() => void recheckMachine(targetId())}
+                      />
+                    </If>
+                    <If when={!loginUnknown() && gap().retryable && store.connection() === "connected"}>
                       <Button
                         testID={`quota-retry:${group().runtime}:${entry().machine}`}
                         label="重试"

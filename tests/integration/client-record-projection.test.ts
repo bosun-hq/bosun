@@ -9,10 +9,12 @@ import { runtimeAdapterFactory } from "../../apps/bosund/src/adapters/factory";
 import { secretBind } from "../../apps/bosund/src/secrets/index";
 import { fixture as bosunFixture } from "../../apps/bosund/src/testing/e2e";
 import { CachedDataSource } from "../../apps/client/src/data/cached";
+import { attention } from "../../apps/client/src/data/pending-approvals";
 import { diffReplyText, reviewableChange } from "../../apps/client/src/data/live-diff-notes";
 import { PR_SNAPSHOT_ITEM, pullRequestLink } from "../../apps/client/src/data/pull-requests";
 import { RecordProjection, type ProjectionStore } from "../../apps/client/src/data/record-projection";
 import { firstPoint, labelAt, type RunLabel } from "../../apps/client/src/data/run-labels";
+import { taskBoard } from "../../apps/client/src/data/task-board";
 import { timelineItem } from "../../apps/client/src/data/record-view";
 import { isImported, resolveT3Resume, type NativeImportHeader, type T3ThreadHeader } from "../../apps/client/src/data/t3";
 import { comparePosition, type DataEvent, type Position } from "../../apps/client/src/data/types";
@@ -416,6 +418,38 @@ test("every person-blocking record kind has a live surface", async () => {
   expect((await projection.thread(f.id)).summary.waiting.toSorted()).toEqual(["approval", "plan", "question", "secret"]);
 });
 
+test("a verified tool image does not wait behind unrelated startup work, or bypass revocation", async () => {
+  const f = fixture();
+  let revoked = false;
+  const disk = new Store();
+  const projection = new RecordProjection(disk, undefined, () => revoked ? { cutoff: undefined } : undefined);
+  const apply = (row: RecordBody) => projection.applyRecord(f.rec(row).envelope, f.context);
+  await apply(f.header);
+  const image = body("itm_preview", "tool_call", "completed", {
+    server: "codex", name: "imageGeneration", input: {}, output: "[image]",
+    attachments: [{ id: "att_poster", name: "poster.png", mime: "image/png",
+      size: 100, blob: "A".repeat(43), fileKey: "B".repeat(43) }],
+  });
+  await apply(image);
+  const blocked = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const list = disk.listThreads.bind(disk);
+  disk.listThreads = async () => { started.resolve(); await blocked.promise; return list(); };
+  const task = projection.refreshRevocations();
+  await started.promise;
+  try {
+    const fast = await Promise.race([projection.attachmentRecord(f.id, image.item, "att_poster"), Promise.resolve("stalled")]);
+    expect(fast).toMatchObject({ item: image.item, kind: "tool_call" });
+    const other = await Promise.race([projection.attachmentRecord(f.id, image.item, "att_wrong"), Promise.resolve("queued")]);
+    expect(other).toBe("queued");
+  } finally {
+    blocked.resolve();
+    await task;
+  }
+  revoked = true;
+  expect(await projection.attachmentRecord(f.id, image.item, "att_poster")).toBeUndefined();
+});
+
 test("an attachment record is thread state, not a timeline row", async () => {
   const f = fixture();
   const projection = new RecordProjection(new Store());
@@ -621,6 +655,53 @@ test("an upgraded cache recovers the runtime boundary after a same-epoch header 
   expect((await new RecordProjection(disk).thread(f.id)).summary.writerSettings?.current).toEqual(expected);
 });
 
+test("task admission streams never become chats, even after a legacy misdirected message, eviction and cold restart", async () => {
+  const inbox = fixture(vm), chat = fixture();
+  const disk = new Store();
+  const projection = new RecordProjection(disk, undefined, undefined, { maxHotThreads: 1 });
+  const events: DataEvent[] = [];
+  projection.subscribe(event => events.push(event));
+  const write = (record: RecordBody) => projection.applyRecord(inbox.rec(record).envelope, inbox.context);
+  await write(body("itm_thread", "thread", "completed", {
+    machine: vm.device, purpose: "incoming_tasks", runtime: "bosun", mode: "read_only", project: { id: "incoming_tasks", path: "" },
+  }));
+  const request = { request: "req_1", source: mini.device, task: "tsk_1", attempt: "tsk_1.a1",
+    spawnDigest: "A".repeat(43), project: "prj_1", runtime: "codex", mode: "approval_required",
+    textPreview: "Review the diff", expiresAt: Date.now() + 60_000, policyRevision: 0 };
+  await write(body("req_1", "task_request", "pending", request));
+  expect(await projection.incomingTasks(inbox.id)).toMatchObject([{ state: "pending", request: { thread: inbox.id } }]);
+  await write(body("req_1", "task_request", "completed", { ...request, decision: "accept", decidedBy: phone.device, at: Date.now() }));
+  await write(body("msg_misrouted", "user_message", "completed", { text: "compare" }));
+  await write(body("run_1", "run", "running", { runtime: "codex" }));
+  expect(projection.status().running).toEqual([]);
+  await write(body("run_1", "run", "failed", { runtime: "codex", error: "os error 2" }));
+  expect(events).toEqual([]);
+  expect(await projection.threads()).toEqual([]);
+  // A real project with the same display name must still work.
+  await projection.applyRecord(chat.rec(body("itm_thread", "thread", "completed", {
+    ...chat.header.data, project: { id: "prj_real", title: "incoming_tasks", path: "/fixture" },
+  })).envelope, chat.context);
+  await projection.applyRecord(chat.rec(body("msg_ok", "user_message", "completed", { text: "compare" })).envelope, chat.context);
+  expect(events.some(e => e.type === "thread" && e.summary.id === chat.id)).toBe(true);
+  expect(projection.isThreadHot(inbox.id)).toBe(false);
+  const hits = [...disk.records.values()].filter(r => r.item.kind === "user_message");
+  Object.assign(disk, { search: async () => hits, searchThread: async () => hits.slice(0, 1) });
+  for (const source of [projection, new RecordProjection(disk), await CachedDataSource.open(disk)]) {
+    expect(await source.timeline(inbox.id, 10)).toEqual([]);
+    expect(await source.around(inbox.id, "msg_misrouted", 1)).toBeNull();
+    expect((await source.threads()).map(t => t.id)).toEqual([chat.id]);
+    expect((await source.searchMessages("compare", null, 20)).map(h => h.threadId)).toEqual([chat.id]);
+    expect(await source.searchMessages("compare", inbox.id, 20)).toEqual([]);
+    await expect(source.thread(inbox.id)).rejects.toThrow();
+    expect((await source.thread(chat.id)).summary.location.runtime).toBe("Codex");
+  }
+  const cold = new RecordProjection(disk);
+  expect((await cold.recoveryThreadIds()).sort()).toEqual([inbox.id, chat.id].sort());
+  expect(await cold.incomingTasks(inbox.id)).toMatchObject([{ state: "resolved", decision: "accept" }]);
+  expect(await cold.cursor(inbox.id)).toMatchObject({ seq: 6 });
+  expect((await cold.record(inbox.id, "msg_misrouted"))?.data.text).toBe("compare");
+});
+
 test("a signed project-less header projects as 临时目录 on every read: event, list, hydration and a cold reopen (§5.2.1)", async () => {
   const f = fixture();
   const disk = new Store();
@@ -799,6 +880,41 @@ test("native resume requires a single exactly active session, matching binding a
   }
 });
 
+test("M04 signed desktop queue survives cold restart, edit, cancel, promotion and native steering", async () => {
+  const f = fixture();
+  const disk = new Store();
+  let projection = new RecordProjection(disk);
+  const send = (id: string, text: string, position: number) => body(id, "user_message", "pending",
+    { origin: "user", from: mac.device, text, delivery: "queue", queue: { position } });
+  const initial = [
+    f.header, body("q0", "user_message", "completed", { text: "Q0", delivery: "new" }),
+    body("run_0", "run", "running", { runtime: "codex" }), body("request", "approval_request", "waiting"),
+    send("q1", "Q1", 2), send("q2", "Q2", 3), send("q3", "Q3", 4),
+  ];
+  await projection.applyHistory(initial.map(b => f.rec(b).envelope), f.context);
+  const queue = async () => (await projection.thread(f.id)).queued;
+  const users = async () => (await projection.timeline(f.id, 40)).filter(row => row.item.kind === "user").map(row => row.item.id);
+  expect(await queue()).toEqual([{ id: "q1", text: "Q1" }, { id: "q2", text: "Q2" }, { id: "q3", text: "Q3" }]);
+  expect(await users()).toEqual(["q0"]);
+  projection = new RecordProjection(disk);
+  expect(await projection.activeRun(f.id)).toBe("run_0");
+  expect(await queue()).toHaveLength(3);
+  const apply = async (b: RecordBody) => projection.applyRecord(f.rec(b).envelope, f.context);
+  await apply(send("q1", "Q1 edited", 2));
+  await apply({ ...send("q2", "Q2", 3), status: "cancelled" });
+  expect(await queue()).toEqual([{ id: "q1", text: "Q1 edited" }, { id: "q3", text: "Q3" }]);
+  for (const id of ["q3", "q4"]) {
+    await apply({ ...body(id, "user_message", "completed", { text: id.toUpperCase(), delivery: "steer" }), run: "run_0" });
+  }
+  expect(await projection.activeRun(f.id)).toBe("run_0");
+  expect(await queue()).toEqual([{ id: "q1", text: "Q1 edited" }]);
+  await apply(body("run_0", "run", "completed"));
+  await apply(body("q1", "user_message", "completed", { text: "Q1 edited", delivery: "queue" }));
+  projection = new RecordProjection(disk);
+  expect(await queue()).toEqual([]);
+  expect((await users()).sort()).toEqual(["q0", "q1", "q3", "q4"]);
+});
+
 test("authenticated batches atomically index records and persist the resume head", async () => {
   const f = fixture();
   const disk = new Store();
@@ -939,7 +1055,9 @@ test("a thread not open after an upgrade is read again when an older build cache
   // A cache written by this build carries the marker and is trusted as it is, without reading the timeline.
   const current = new RecordProjection(disk);
   const reads = disk.timelineReads;
-  await current.threads();
+  const first = await current.threads();
+  expect(first[0]?.subtasks).toMatchObject([{ id: queued.item, state: "queued" }]);
+  expect((await current.threads())[0]?.subtasks).toEqual(first[0]?.subtasks);
   expect(current.status().running).toEqual([]);
   expect(disk.timelineReads).toBe(reads);
   // An older build cached the same subtask as running, named by its task id, without a breaker or the marker.
@@ -954,6 +1072,82 @@ test("a thread not open after an upgrade is read again when an older build cache
   await upgraded.threads();
   expect(upgraded.status().running).toEqual([]);
   expect(disk.timelineReads).toBeGreaterThan(reads);
+});
+
+test.each(["codex", "claude"] as const)("cold %s receipt and child project one completed card, despite a delayed parent", async runtime => {
+  const parent = fixture(mini), child = fixture(vm), inbox = fixture(vm);
+  const disk = new Store();
+  const projection = new RecordProjection(disk, undefined, undefined, { maxHotThreads: 1 });
+  const task = "tsk_1", attempt = task + ".a1", now = Date.now();
+  const request = { request: "req_1", source: mini.device, task, attempt, spawnDigest: "A".repeat(43),
+    project: "prj_1", runtime, mode: "approval_required", textPreview: "Review the diff", expiresAt: now + 60_000, policyRevision: 0 };
+  const apply = (f: ReturnType<typeof fixture>, record: RecordBody) =>
+    projection.applyRecord(f.rec(record).envelope, f.context);
+  await apply(inbox, body("itm_thread", "thread", "completed", {
+    machine: vm.device, purpose: "incoming_tasks", runtime: "bosun", mode: "read_only", project: { id: "incoming_tasks", path: "" },
+  }));
+  await apply(inbox, body("req_1", "task_request", "pending", request));
+  await apply(inbox, body("req_1", "task_request", "completed", { ...request, decision: "accept", decidedBy: phone.device, at: now }));
+  const coldBoard = async () => {
+    const cold = new RecordProjection(disk);
+    const threads = await cold.threads();
+    const incoming = (await cold.incomingTasks(inbox.id)).map(entry => ({
+      ...entry, availability: "ready" as const, canRemember: false,
+    }));
+    return taskBoard({ threads, incoming, now });
+  };
+  expect((await coldBoard()).ended).toMatchObject([{ label: "已接单", state: null }]);
+  await apply(child, body("itm_thread", "thread", "completed", {
+    ...child.header.data, runtime, parent: { thread: parent.id, task, attempt },
+  }));
+  await apply(child, body("itm_brief", "user_message", "completed", { origin: "agent", from: parent.id, text: "Review the diff" }));
+  await apply(child, body("run_1", "run", "running", { runtime }));
+  expect((await coldBoard()).active).toMatchObject([{ state: "running", childThreadId: child.id }]);
+  await apply(child, body("run_1", "run", "completed", { runtime }));
+  expect((await coldBoard()).ended).toMatchObject([{ state: "done", childThreadId: child.id }]);
+  await apply(parent, { ...parent.header, item: "itm_thread" });
+  const data = { task, attempt, target: { machine: vm.device, runtime, project: "prj_1" },
+    title: "Test dispatch", state: "accepted", childThread: child.id };
+  await apply(parent, body("itm_task", "task", "pending", data));
+  const delayed = await coldBoard();
+  await apply(parent, body("itm_task", "task", "completed", { ...data, state: "done" }));
+  const complete = await coldBoard();
+  expect(complete.pending).toEqual([]);
+  expect(complete.ended).toMatchObject([{ state: "done", childThreadId: child.id, parent: { threadId: parent.id } }]);
+  expect(delayed.pending).toEqual([]);
+  expect(delayed.ended).toMatchObject([{ state: "done", childThreadId: child.id, parent: { threadId: parent.id } }]);
+});
+
+test("a signed terminal child reaches the cold index across a legacy-cache restart", async () => {
+  const parent = fixture();
+  const child = fixture(vm);
+  const disk = new Store();
+  const projection = new RecordProjection(disk);
+  const parentRef = { thread: parent.id, task: "tsk_remote", attempt: "tsk_remote.a1" };
+  const childHeader = { ...child.header, item: "itm_thread", data: { ...child.header.data, parent: parentRef } };
+  const run = body("run_remote", "run", "completed", { runtime: "codex" });
+  const events: DataEvent[] = [];
+  projection.subscribe(event => events.push(event));
+  await projection.applyRecord(child.rec(childHeader).envelope, child.context);
+  await projection.applyRecord(child.rec(body("itm_brief", "user_message", "completed", {
+    origin: "agent", from: parent.id, text: "Read the fixture",
+  })).envelope, child.context);
+  await projection.applyRecord(child.rec(run).envelope, child.context);
+  expect(events).toContainEqual(expect.objectContaining({ type: "thread", summary: expect.objectContaining({
+    id: child.id, delegatedRun: { status: "completed", at: run.ts },
+  }) }));
+  const current = new RecordProjection(disk);
+  const [indexed] = await current.threads();
+  expect(indexed?.delegatedRun).toEqual({ status: "completed", at: run.ts });
+  const stored = disk.headers.get(child.id)!.header as { cachedIndex: { delegatedRun?: unknown; activityLastRun?: unknown } };
+  expect(stored.cachedIndex.activityLastRun).toBeNull(); // The Rust terminal record has no startedAt.
+  delete stored.cachedIndex.delegatedRun;
+  const restarted = new RecordProjection(disk);
+  const reads = disk.timelineReads;
+  const [cold] = await restarted.threads();
+  expect(cold).toMatchObject({ id: child.id, relationshipHeader: { parent: parentRef },
+    delegatedRun: { status: "completed", at: run.ts } });
+  expect(disk.timelineReads).toBe(reads + 1);
 });
 
 test("signed projection keeps card, task, child thread and parent identities distinct", async () => {
@@ -1871,3 +2065,148 @@ test("Stop this turn on an approval is a user stop live and offline, without hid
     expect((await source.timeline(f.id, 30)).some(row => row.item.id === "req_choice")).toBe(true);
   }
 });
+
+test("a withdrawn Bosun delegation replaces its waiting card in live and cached history", async () => {
+  const f = fixture();
+  const disk = new Store();
+  const live = new RecordProjection(disk);
+  const apply = (row: RecordBody) => live.applyRecord(f.rec(row).envelope, f.context);
+  await apply(f.header);
+  const cases = [
+    ["aborted", "委派工具调用已结束，审批请求已撤回"],
+    ["approval_timeout", "等待批准超时，请求已撤回"],
+    ["interrupted", "发起委派的运行已停止，审批请求已撤回"],
+  ] as const;
+  for (const [reason, cancellation] of cases) {
+    const id = `itm_bosun_${reason}`;
+    const data = {
+      type: "tool", native: null, tool: "spawn_task", request: `apr_${reason}`,
+      bind: `bind_${reason}`, scope: ["once"], choices: ["approve_once", "decline"],
+      action: { server: "bosun", name: "spawn_task", input: { text: "Read a fixture" } },
+    };
+    await apply(body(id, "approval_request", "waiting", data));
+    expect((await live.timeline(f.id, 30)).find(row => row.item.id === id)?.item)
+      .toMatchObject({ kind: "approval", state: "pending" });
+    await apply(body(id, "approval_request", "cancelled", { ...data, reason }));
+    for (const source of [live, new RecordProjection(disk), await CachedDataSource.open(disk)]) {
+      const rows = (await source.timeline(f.id, 30)).filter(row => row.item.id === id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.item).toMatchObject({ kind: "approval", state: "cancelled", cancellation });
+    }
+  }
+});
+
+test("old daemon delegation is withdrawn by the later signed terminal record for its own run", async () => {
+  const f = fixture();
+  const disk = new Store();
+  const live = new RecordProjection(disk);
+  const events: DataEvent[] = [];
+  const unsubscribe = live.subscribe(event => events.push(event));
+  const apply = (row: RecordBody) => live.applyRecord(f.rec(row).envelope, f.context);
+  const run = (id: string, status: RecordBody["status"]) => ({ ...body(id, "run", status, {}), run: id });
+  const parent = "run_legacy_bosun";
+  const approval: RecordBody = { ...body("itm_legacy_bosun", "approval_request", "waiting", {
+    type: "tool", tool: "spawn_task", request: "apr_legacy", bind: "fixture-bind", native: null,
+    scope: ["once"], choices: ["approve_once", "decline"],
+    action: { server: "bosun", name: "spawn_task", input: { text: "Read fixture" } },
+  }), run: parent };
+  const isApproval = (event: DataEvent) => event.type === "item" && event.item.id === approval.item;
+  await apply(f.header);
+  await apply(run(parent, "running"));
+  await apply(approval);
+  await apply(run("run_unrelated", "completed"));
+  expect((await live.thread(f.id)).summary.waiting).toEqual(["approval"]);
+  expect(events.findLast(isApproval)).toMatchObject({ item: { state: "pending" } });
+  await apply(run(parent, "completed"));
+
+  expect((await live.thread(f.id)).summary.waiting).toEqual([]);
+  expect(events.findLast(isApproval)).toMatchObject({
+    item: { state: "cancelled", cancellation: "发起审批的运行已结束，请求已撤回" },
+  });
+  expect(await live.record(f.id, approval.item)).toMatchObject({ status: "waiting" });
+  expect(await live.record(f.id, approval.item)).not.toHaveProperty("data.resolution");
+
+  for (const source of [live, new RecordProjection(disk), await CachedDataSource.open(disk)]) {
+    const page = await source.timeline(f.id, 1);
+    expect(page[0]?.item).toMatchObject({ id: approval.item, state: "cancelled" });
+    expect((await source.around(f.id, approval.item, 0))?.item.item).toMatchObject({ state: "cancelled" });
+  }
+
+  // A provider's own invocation and a request with a missing or earlier
+  // execution end have no evidence that their approval was withdrawn.
+  await apply({ ...approval, item: "itm_native_lookalike", native: { provider: "codex", item: "tool_fixture" } });
+  await apply({ ...approval, item: "itm_missing_parent", run: "run_missing" });
+  await apply({ ...approval, item: "itm_earlier_parent" });
+  const page = await live.timeline(f.id, 30);
+  for (const id of ["itm_native_lookalike", "itm_missing_parent", "itm_earlier_parent"]) {
+    expect(page.find(row => row.item.id === id)?.item).toMatchObject({ state: "pending" });
+  }
+  unsubscribe();
+});
+
+test.each(["only-ended", "with-question", "with-live-approval"] as const)(
+  "cold sidebar repairs an old Bosun approval index without opening the thread (%s)", async variant => {
+    const f = fixture();
+    const disk = new Store();
+    const writer = new RecordProjection(disk);
+    const parent = "run_legacy_badge";
+    const start = { ...body(parent, "run", "running", {}), run: parent };
+    const approval = { ...body("itm_legacy_badge", "approval_request", "waiting", {
+      type: "tool", tool: "spawn_task", native: null, request: "apr_legacy_badge", bind: "fixture",
+      choices: ["approve_once", "decline"], scope: ["once"],
+      action: { server: "bosun", name: "spawn_task", input: { text: "Read fixture" } },
+    }), run: parent };
+    const waiting = variant === "only-ended" ? [] : variant === "with-question" ? ["question"] : ["approval"];
+    const oldWaiting = variant === "with-question" ? ["approval", "question"] : ["approval"];
+    const cold = new RecordProjection(disk);
+    const write = (row: RecordBody) => writer.applyRecord(f.rec(row).envelope, f.context);
+
+    await writer.applyHistory([f.header, start, approval].map(row => f.rec(row).envelope), f.context);
+    expect(await cold.threads()).toMatchObject([{ id: f.id, waiting: ["approval"] }]);
+    expect(cold.status().waiting).toHaveLength(1);
+
+    // Old transport acknowledged completion but did not finish the daemon
+    // approval. Fill beyond one page so neither piece can be inferred from
+    // only the latest visible conversation entries.
+    const terminal = f.rec({ ...start, status: "completed" }).envelope;
+    await writer.applyRecord(terminal, f.context);
+    if (variant === "with-question") await write(body("q_still_open", "question", "waiting", {}));
+    if (variant === "with-live-approval") {
+      await write(body("itm_live_approval", "approval_request", "waiting", { type: "command" }));
+    }
+    const after = Array.from({ length: 205 }, (_, index) =>
+      f.rec(body(`msg_badge_${index}`, "user_message", "completed", { text: String(index) })).envelope);
+    await writer.applyHistory(after, f.context);
+
+    const header = disk.headers.get(f.id)!;
+    header.unread = 4;
+    const old = (header.header as { cachedIndex: { delegationApprovalView?: number; badge: string; status: {
+      badge: string; waiting: string[];
+    } } }).cachedIndex;
+    delete old.delegationApprovalView;
+    old.badge = old.status.badge = "waiting_approval";
+    old.status.waiting = oldWaiting;
+    // A reconnect whose signed head is already in the cache has no new
+    // records with which to refresh the old header.
+    const restarted = new RecordProjection(disk);
+    expect(await restarted.cursor(f.id)).toMatchObject({ epoch: 0, seq: after.at(-1)!.seq });
+    const before = disk.writes;
+    const reads = disk.timelineReads;
+
+    const rows = await restarted.threads();
+    const expectedBadge = waiting.length ? "waiting_approval" : null;
+    expect(rows).toMatchObject([{ id: f.id, badge: expectedBadge, waiting, unread: 4 }]);
+    expect(attention(rows, () => "Mini")).toHaveLength(waiting.length);
+    const [status] = restarted.status().waiting;
+    if (waiting.length) expect(status).toMatchObject({ threadId: f.id, waitingFor: waiting[0] });
+    else expect(status).toBeUndefined();
+    expect(await cold.threads()).toMatchObject([{ id: f.id, badge: expectedBadge, waiting }]);
+    expect(cold.status().waiting).toHaveLength(waiting.length);
+    expect(await (await CachedDataSource.open(disk)).threads()).toMatchObject([
+      { id: f.id, badge: expectedBadge, waiting, unread: 4 },
+    ]);
+    expect(disk.timelineReads - reads).toBeGreaterThanOrEqual(2);
+    expect(disk.writes).toBe(before);
+    expect(disk.records.get(`${f.id}/${approval.item}`)?.item.status).toBe("waiting");
+  },
+);

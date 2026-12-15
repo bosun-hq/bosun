@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { sha256 } from "./bosund-artifact";
 import { packageMacos } from "./package-macos";
-import { productionRelayEndpoint } from "./package-client-relay";
+import { productionRelayEndpoint, stagingBlobEndpoint } from "./package-client-relay";
 import { appId, checkNativeRunner, checkNsh, clientBuild, clientVersion, command, git, repo, stageOutput, stableTag } from "./release-tools";
 
 const identityName = "BOSUN_MACOS_SIGNING_IDENTITY";
@@ -13,6 +13,7 @@ const profileName = "BOSUN_MACOS_NOTARY_PROFILE";
 interface StagingRelease {
   account: string;
   live?: string;
+  blobOrigin?: string;
   build: number;
   commit: string;
 }
@@ -21,10 +22,18 @@ export function releaseInputs(argv: readonly string[], buildNumber: string | und
   output: string;
   staging?: StagingRelease;
 } {
-  const [output, mode, account, liveFlag, live] = argv;
+  const [output, mode, account] = argv;
   if (output && argv.length === 1) return { output };
-  if (!output || mode !== "--staging" || !account || (argv.length !== 3 && (argv.length !== 5 || liveFlag !== "--live-relay" || !live))) {
-    throw new Error("Usage: bun scripts/package-macos-release.ts <new-output-directory> [--staging <account-url> [--live-relay <origin>]]");
+  const usage = "Usage: bun scripts/package-macos-release.ts <new-output-directory> [--staging <account-url> [--live-relay <origin>] [--blob-origin <https-origin>]]";
+  if (!output || mode !== "--staging" || !account) throw new Error(usage);
+  let live: string | undefined;
+  let blobOrigin: string | undefined;
+  for (let i = 3; i < argv.length; i += 2) {
+    const [flag, value] = [argv[i], argv[i + 1]];
+    if (!value || value.startsWith("--")) throw new Error(usage);
+    if (flag === "--live-relay" && live === undefined) live = value;
+    else if (flag === "--blob-origin" && blobOrigin === undefined) blobOrigin = stagingBlobEndpoint(value).origin;
+    else throw new Error(usage);
   }
   const endpoint = stagingRelayEndpoints(account, live);
   buildNumber ??= String(clientBuild);
@@ -33,7 +42,16 @@ export function releaseInputs(argv: readonly string[], buildNumber: string | und
   if (readGit(["status", "--porcelain"])) throw new Error("Build the staging service from a clean checkout of the release commit.");
   const commit = readGit(["rev-parse", "HEAD"]);
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Could not verify the staging source commit.");
-  return { output, staging: { account: endpoint.account.href, ...(endpoint.live && { live: endpoint.live }), build, commit } };
+  return {
+    output,
+    staging: {
+      account: endpoint.account.href,
+      ...(endpoint.live && { live: endpoint.live }),
+      ...(blobOrigin && { blobOrigin }),
+      build,
+      commit,
+    },
+  };
 }
 
 export async function releaseRunner(contents: string, metadata: Record<string, unknown>, staging?: StagingRelease): Promise<string> {

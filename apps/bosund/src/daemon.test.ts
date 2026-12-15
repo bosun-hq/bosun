@@ -215,7 +215,7 @@ test("a paired relay receives the first checked CLI while a second CLI is blocke
       version: 1, machineName: "Test machine", taskApprovalCap: "read_only",
       device: { id: f.machine.device, placeholder: false }, relay: null,
     }));
-    writeFileSync(join(root, "dsh"), "#!/bin/sh\necho 1.0.0\n", { mode: 0o700 });
+    writeFileSync(join(root, "claude"), "#!/bin/sh\necho 1.0.0\n", { mode: 0o700 });
     writeFileSync(join(root, "codex"), `#!/bin/sh
 while [ -d "$HOME" ] && [ ! -e "$HOME/release-probe" ]; do sleep 0.05; done
 exit 1
@@ -227,7 +227,7 @@ exit 1
       return msg && openDiscovery(msg, { list, accountKeys: client.keyrings.get(f.account)! }).inventory;
     };
     const daemon = startDaemon({ PATH: root + ":/usr/bin:/bin" });
-    await until(() => latest()?.runtimes?.some(r => r.id === "dsh") === true, 6500, "partial discovery over relay");
+    await until(() => latest()?.runtimes?.some(r => r.id === "claude") === true, 6500, "partial discovery over relay");
     expect(latest()?.runtimeScanPending).toBeTrue();
     expect(latest()?.runtimes?.some(r => r.id === "codex")).toBeFalse();
     expect(latest()?.usageImport).toBeUndefined();

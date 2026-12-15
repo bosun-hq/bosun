@@ -1,8 +1,9 @@
 // UI view models only. The pending discovery/switch contract must be adapted here;
 // these types are never serialized as commands or treated as a server capability.
 import type { RuntimeSummary } from "@bosun/identity";
+import { runtimeProfile } from "@bosun/protocol";
 import type { Machine, Runtime } from "./data/types";
-import { LOGIN_PROBE_RUNTIME, runtimeById, runtimeNames } from "./data/runtime-registry";
+import { isVisibleRuntime, LOGIN_PROBE_RUNTIME, runtimeById, runtimeNames } from "./data/runtime-registry";
 import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
@@ -35,7 +36,7 @@ export function runnableRuntimes(machine: Inventory | null | undefined) {
   const host = { ...machine, name: machine.name ?? "" };
   const disabled = machine.machineSettings?.runtimePreferences?.disabled;
   // Signed summaries omit uninstalled entries. A richer local probe can also carry an explicit flag.
-  return machine.runtimes.filter(row => Object.hasOwn(runtimeNames, row.id) &&
+  return machine.runtimes.filter(row => Object.hasOwn(runtimeNames, row.id) && isVisibleRuntime(row.id) &&
     (!("installed" in row) || row.installed === true) && runtimeAuthenticated(row) && row.healthy !== false &&
     !disabled?.includes(row.id) && !runtimeRowBlock(row.id, row, host.name) &&
     profileOffer(host, row.id)?.offered !== false);
@@ -52,6 +53,95 @@ export function codexProbeFailed(machine: Machine | null | undefined): boolean {
 /** Account usage and quota need a verified subscription login. An API key alone is insufficient. */
 export function visibleRuntimes(machine: Inventory | null | undefined) {
   return runnableRuntimes(machine).filter(row => row.login === "logged_in");
+}
+
+/**
+ * Tracks which live-quota runtimes have been verified logged in per machine across discovery
+ * updates, preserving that knowledge while offline/presenceUnknown or across transient unknown
+ * probes, and clearing it on explicit sign-out, API-key auth, disablement, or removal.
+ */
+export function updateVerifiedLogins(
+  prev: ReadonlyMap<string, ReadonlySet<string>>,
+  machines: readonly Machine[],
+): Map<string, Set<string>> {
+  const next = new Map<string, Set<string>>();
+  for (const m of machines) {
+    if (!m.online || m.presenceUnknown || m.runtimes == null) {
+      const kept = prev.get(m.id);
+      if (kept?.size) next.set(m.id, new Set(kept));
+      continue;
+    }
+    const disabled = m.machineSettings?.runtimePreferences?.disabled;
+    const prevSet = prev.get(m.id);
+    const known = new Set<string>();
+    for (const row of m.runtimes) {
+      if (!isVisibleRuntime(row.id) || !runtimeById(row.id)?.usage.liveQuota) continue;
+      if (row.apiKeyAuth || row.login === "logged_out" || row.buildState !== undefined) continue;
+      if (("installed" in row && row.installed !== true) || disabled?.includes(row.id)) continue;
+      const neededProfile = runtimeProfile(row.id);
+      if (neededProfile && !row.profiles?.includes(neededProfile)) continue;
+      if (row.login === "logged_in" || prevSet?.has(row.id)) known.add(row.id);
+    }
+    if (known.size) next.set(m.id, known);
+  }
+  return next;
+}
+
+/**
+ * True when an installed, enabled, profile-eligible live-quota runtime is currently in an
+ * inconclusive/failed login probe state and must remain visible on Usage Limits & the runtime
+ * picker with an explicit unavailable/recheck affordance (never carrying stale balances).
+ */
+export function runtimeNeedsLoginRecheck(
+  machine: (Inventory & { id?: string }) | null | undefined,
+  row: RuntimeSummary,
+  verifiedLogins?: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  if (!machine) return false;
+  if (!isVisibleRuntime(row.id) || !runtimeById(row.id)?.usage.liveQuota) return false;
+  if (("installed" in row && row.installed !== true) || row.apiKeyAuth) return false;
+  if (machine.machineSettings?.runtimePreferences?.disabled.includes(row.id)) return false;
+  if (row.login === "logged_out" || row.buildState !== undefined) return false;
+  const neededProfile = runtimeProfile(row.id);
+  if (neededProfile && !row.profiles?.includes(neededProfile)) return false;
+  if (row.login === "logged_in" && row.healthy !== false) return false;
+  if (row.login === "unknown" && row.loginProbeFailed === true) return true;
+  if (row.login === "logged_in" && row.healthy === false) return true;
+  if (row.login === "unknown" && machine.id && verifiedLogins?.get(machine.id)?.has(row.id)) return true;
+  // Antigravity verifies login via official CLI probes rather than credential files on disk;
+  // when installed and profile-enabled with an inconclusive `unknown` probe, surface an explicit
+  // unavailable/recheck state rather than disappearing from Usage Limits and the runtime picker.
+  if (row.id === "agy" && row.login === "unknown") return true;
+  return false;
+}
+
+/**
+ * Runtimes eligible for the Usage Limits board and runtime picker: verified logged-in runtimes
+ * plus any installed live-quota runtime in a recoverable unknown-login state. Recheck rows are
+ * stripped of all limits, quotaGroups, nativeUsage and account counts so stale balances never
+ * pretend to be live.
+ */
+export function usageQuotaRuntimes(
+  machine: (Inventory & { id?: string }) | null | undefined,
+  verifiedLogins?: ReadonlyMap<string, ReadonlySet<string>>,
+): RuntimeSummary[] {
+  if (!machine?.runtimes) return [];
+  const visible = visibleRuntimes(machine);
+  const seen = new Set(visible.map(row => row.id));
+  const out: RuntimeSummary[] = [...visible];
+  for (const row of machine.runtimes) {
+    if (seen.has(row.id)) continue;
+    if (!runtimeNeedsLoginRecheck(machine, row, verifiedLogins)) continue;
+    seen.add(row.id);
+    const { quotaGroups: _quotaGroups, nativeUsage: _nativeUsage, ...rest } = row;
+    out.push({
+      ...rest,
+      login: "unknown",
+      accountCount: null,
+      limits: [],
+    });
+  }
+  return out;
 }
 
 export function installedRuntimes(machine: Inventory | null | undefined): Runtime[] {

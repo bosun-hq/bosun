@@ -2,11 +2,26 @@ import { insertThreadEvents } from "./data/thread-events";
 import { ProtocolError, runtimeProfile, type MetaDraft, type ProfileId, type TimelineSource, type WorkStatus } from "@bosun/protocol";
 import { adoptionConfirmation, adoptionOutcomeText, approvalForTask, machineRelaysQuestions, profileOffer, threadProfileChip, threadProfileExplainer } from "./data/native-profiles";
 import { runtimeLabel } from "./data/runtime-identity";
-import { LOGIN_PROBE_RUNTIME, runtimeByLabel } from "./data/runtime-registry";
+import { LOGIN_PROBE_RUNTIME, runtimeByLabel, type RuntimeId } from "./data/runtime-registry";
+import {
+  consentAgentsForMachines,
+  effectiveMachineConsent,
+  filterMachineForUsage,
+  isRuntimeUsageAllowedOnMachine,
+  normalizeAllowedRuntimes,
+  readUsageConsent,
+  resolveUsageConsent,
+  serializeUsageConsent,
+  USAGE_CONSENT_COPY,
+  USAGE_CONSENT_STORAGE_KEY,
+  type PendingMachineConsent,
+  type UsageConsentPreference,
+} from "./data/usage-consent";
 import { comparePosition } from "./data/types";
 import { durableDecision, onceOnly } from "./data/approval-confirm";
 import { approvalReadOnlyOf, readOnlyChildOf, threadReadOnly } from "./data/child-approvals";
 import { machineName, unnamedLabel } from "./data/machine-name";
+import { partitionMachines, type InactiveMachine } from "./data/machine-roster";
 import {
   IDLE_QUOTA_REFRESH,
   LOADING_DELAY_MS,
@@ -23,10 +38,10 @@ import { attention, pendingApprovalsInTree, waitingLabel, waitingThreadIds, type
 export { attention, waitingLabel, type Attention };
 import { ARCHIVE_ECHO_TIMEOUT_MS, ARCHIVE_SLOW, ARCHIVE_UNCERTAIN, archiveWaiting, shouldSendArchive, shouldSendPin, threadActionFailure, threadDeleteMessages, TITLE_TOO_LONG, titleEdit, type ThreadDeleteOutcome } from "./data/thread-actions";
 import { hasNewResult, markerPosition, readEdit, seesLatest, type ReadPosition } from "./data/read-position";
-import { newerSubtaskAttempt } from "./data/task-board";
+import { newerSubtaskAttempt, settleTaskItem, terminalTaskUpdates } from "./data/task-board";
 import { canRetryAgain, retryConfirmation, retryPressKey, subtaskRetryControl, taskRetryMessage, type RetryConfirmation, type RetryControl, type RetryPress, type SubtaskCardRef, type SubtaskRetryView, type TaskRetryOutcome } from "./data/subtask-retry";
 import { canRetryTaskCommand, livePress, pressKey, subtaskControls, TASK_PRESS_SETTLE_MS, taskActionLabels, taskCommandMessage, taskCommandUnconfirmed, type PressEntry, type SubtaskControl, type TaskAction, type TaskCommandOutcome } from "./data/subtask-actions";
-import { codexProbeFailed, type ModelChoice } from "./models";
+import { codexProbeFailed, updateVerifiedLogins, type ModelChoice } from "./models";
 // UI state over a DataSource: the snapshot of the open thread, kept current by the source's
 // events. Streaming deltas are merged once per frame (QuickJS has no JIT).
 import { batch, Clipboard, computed, effect, Image, lifecycle, platform, type Signal, signal, Storage, untracked } from "nsh";
@@ -77,6 +92,7 @@ import type { Mode } from "./data/modes";
 import { modeView, parseMode, shownModeLabel } from "./data/modePicker";
 import { MODE_LABEL, offers, type PermissionCaps, type PermissionMode } from "./data/permissions";
 import { hasFresherQuota, quotaObservationDigest, usageQuota } from "./data/usage-quota";
+import { LOW_REMAINING } from "./data/usage-quota-groups";
 import { runtimeNames } from "./data/runtime-labels";
 import { firstPoint, labelAt, type RunLabel } from "./data/run-labels";
 import { deletable, isOffered, sameSecretBinding } from "./data/secrets";
@@ -228,8 +244,8 @@ type Echo = {
 type Awaiting = { started: boolean; stop: boolean };
 
 const echoLabel: Record<Echo["status"], string> = {
-  sending: "正在发送…",
-  accepted: "已发送 · 正在同步…",
+  sending: "",
+  accepted: "",
   failed: "未能发送 · 文字已放回输入框",
 };
 
@@ -241,14 +257,16 @@ export type Reasoning = {
   streaming: boolean;
   /** How long it streamed, in ms, once it finished (measured here from its first frame). */
   ms?: number;
+  /** Client-observed start time (ms) when the reasoning stream began, preserved across list recycles. */
+  startedAt?: number;
   /** The timeline item the unrecorded row follows (null: the start), fixed when it first appears. */
   after?: string | null;
 };
 
 const firstMessageLabel: Record<FirstMessage["status"], string> = {
-  creating: "正在发送…",
-  accepted: "已发送 · 正在同步…",
-  unconfirmed: "尚未确认送达",
+  creating: "",
+  accepted: "",
+  unconfirmed: "连接中断，尚未确认送达",
   failed: "未能发送 · 文字已放回输入框",
 };
 
@@ -306,6 +324,16 @@ export { regresses } from "./data/ledger";
 const PAGE_SIZE = 80;
 const LOADING_NOTICE = "正在加载这个线程，消息没有发送，加载完成后再发送";
 export const TIMELINE_CAP = PAGE_SIZE * 4;
+const STREAM_FLUSH_MS = 50;
+const MAX_RECENT_THREAD_STATES = 20;
+const MAX_CARD_ENTRIES = 200;
+const MAX_TERMINAL_THREADS = 10;
+const MAX_DOWNLOAD_HISTORY = 100;
+const MAX_FIRST_MESSAGE_ALIASES = 64;
+const MAX_SEEDED_ATTACHMENTS = 100;
+const MAX_HISTORY_ENTRIES = 100;
+const MAX_HOT_PREVIEW_THREADS = 5;
+const INACTIVE_PREVIEW_PRESSURE_BYTES = 16 * 1024 * 1024;
 
 type TimelineWindow = { records: TimelineRecord[]; older: boolean; newer: boolean };
 const emptyWindow: TimelineWindow = { records: [], older: false, newer: false };
@@ -332,10 +360,52 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const projectListings = directory?.projectListings ?? createProjectListings(() => source.commandActions);
   const baseChoices = directory?.baseChoices ?? createBaseChoices(repository);
   const unavailableContinuations = directory?.unavailableContinuations ?? createContinueUnavailable(repository);
+  const retiredMachines = directory?.retiredMachines ?? createRetiredMachines(repository);
   const newThreadRequest = directory?.newThreadRequest ?? signal<{ machineId: string; projectId: string; attach: boolean } | null>(null);
   const connection = signal<ConnectionState>(source.connection());
   const metadataRecovery = signal<ReadonlySet<ThreadId>>(new Set());
-  const machines = directory?.machines ?? signal<Machine[]>([]);
+  const rawMachines = directory?.rawMachines ?? directory?.machines ?? signal<Machine[]>([]);
+  const verifiedLogins = directory?.verifiedLogins ?? signal<ReadonlyMap<MachineId, ReadonlySet<string>>>(new Map());
+  const recordVerifiedLogins = (next: readonly Machine[]) => {
+    verifiedLogins.set(updateVerifiedLogins(untracked(verifiedLogins), next));
+  };
+  const roster = computed(() => partitionMachines(rawMachines(), retiredMachines.ids()));
+  const activeMachines = computed(() => roster().active);
+  const allMachines = computed(() => roster().all);
+  const inactiveMachines = computed<InactiveMachine[]>(() => roster().inactive);
+  const machines: Signal<Machine[]> = Object.assign(
+    () => activeMachines(),
+    {
+      set(next: Machine[]) {
+        rawMachines.set(next);
+        recordVerifiedLogins(next);
+      },
+      update(fn: (value: Machine[]) => Machine[]) {
+        const next = fn(untracked(rawMachines));
+        rawMachines.set(next);
+        recordVerifiedLogins(next);
+      },
+    },
+  );
+  const usageConsent = directory?.usageConsent ?? createUsageConsent(
+    repository,
+    source,
+    machines,
+    allMachines,
+    connection,
+    async (allowed, syncedMachines) => {
+      if (syncedMachines) await reloadMachines().catch(() => {});
+      if (allowed.length > 0) {
+        limits.refreshUsage();
+        if (connection() === "connected" && source.refreshQuota) {
+          void refreshQuota({ manual: true });
+        }
+      } else {
+        clearQuotaTimers();
+        quotaRefresh.set(IDLE_QUOTA_REFRESH);
+      }
+    },
+  );
   const discoveryPending = signal(source.projectSource?.discoveryPending?.() ?? false);
   const threadIndex = directory?.threadIndex ?? signal<ThreadSummary[]>([]);
   const metadata = signal<ReadonlyMap<ThreadId, ThreadMetadata>>(new Map());
@@ -385,7 +455,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     void Storage.setItem(UNREAD_SINCE_KEY, String(now)).catch(() => {});
   }).catch(() => { unreadSince.set(Date.now()); });
   const unread = (thread: ThreadSummary): ThreadSummary => {
-    if (thread.badge !== null || thread.resultAt === undefined) return thread;
+    if (thread.badge !== null || thread.resultAt === undefined || thread.parentThreadId) return thread;
     const fresh = hasNewResult({
       resultAt: thread.resultAt, readUpTo: thread.readUpTo, open: !!onScreen()?.is(thread.id),
       imported: isImported(thread), readOnly: !readableMeta(thread),
@@ -397,6 +467,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const firstMessageAliases = new Map<string, string>();
   let nextFirstMessage = 0;
   let disposed = false;
+  const rememberFirstMessageAlias = (localId: string, threadId: string) => {
+    firstMessageAliases.delete(localId);
+    firstMessageAliases.set(localId, threadId);
+    if (firstMessageAliases.size <= MAX_FIRST_MESSAGE_ALIASES) return;
+    const activeEntries = untracked(firstMessages);
+    const activeAwait = untracked(awaiting);
+    for (const [aliasLocal, aliasThread] of [...firstMessageAliases]) {
+      if (firstMessageAliases.size <= MAX_FIRST_MESSAGE_ALIASES) break;
+      if (aliasLocal === localId || activeEntries.has(aliasLocal) || activeAwait.has(aliasLocal) || activeAwait.has(aliasThread)) continue;
+      firstMessageAliases.delete(aliasLocal);
+    }
+  };
   const resolveThread = (id: string) => firstMessageAliases.get(id) ?? id;
   const pendingFirstMessage = (id: string | null) => id === null ? undefined :
     [...firstMessages().values()].find(entry => (entry.threadId ?? entry.localId) === resolveThread(id));
@@ -447,7 +529,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
    * The map takes it when it shows (`takeTaskMapFocus`), so going back to the view later does not re-apply it. */
   const taskMapFocus = signal<{ root: ThreadId; node: string | null } | null>(null);
   const incomingFocus = signal<(IncomingTaskFocus) | null>(null);
-  const incomingSurfaceOpen = signal(false);
+  const incomingSurfaceFlag = signal(false);
+  const incomingSurfaceCount = signal(0);
+  const incomingSurfaceOpen = () => incomingSurfaceFlag() || incomingSurfaceCount() > 0;
+  const enterIncomingSurface = () => {
+    let active = true;
+    incomingSurfaceCount.update(count => count + 1);
+    return () => {
+      if (!active) return;
+      active = false;
+      incomingSurfaceCount.update(count => Math.max(0, count - 1));
+    };
+  };
   const replyCompletion = signal(0);
   const sidebarOpen = signal(true);
   const diffReview = signal<DiffReviewSource | null>(null);
@@ -569,33 +662,89 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const awaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Reasoning of the open thread by item id, current to the last frame. */
   const reasoning = signal<ReadonlyMap<string, Reasoning>>(new Map());
+  /** Structural reasoning metadata (key presence, non-empty flag, streaming, duration, anchor) so timeline
+   * selectors do not recompute on every streamed reasoning character. */
+  type ReasoningMeta = { hasText: boolean; streaming: boolean; ms?: number; after?: string | null };
+  const reasoningStructure = signal<ReadonlyMap<string, ReasoningMeta>>(new Map());
+  const syncReasoningStructure = (next: ReadonlyMap<string, Reasoning>) => {
+    const prev = untracked(reasoningStructure);
+    let changed = prev.size !== next.size;
+    if (!changed) {
+      for (const [id, entry] of next) {
+        const old = prev.get(id);
+        if (!old || old.hasText !== Boolean(entry.text.trim()) || old.streaming !== entry.streaming ||
+            old.ms !== entry.ms || old.after !== entry.after) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+    const struct = new Map<string, ReasoningMeta>();
+    for (const [id, entry] of next) {
+      struct.set(id, {
+        hasText: Boolean(entry.text.trim()),
+        streaming: entry.streaming,
+        ...(entry.ms !== undefined && { ms: entry.ms }),
+        ...(entry.after !== undefined && { after: entry.after }),
+      });
+    }
+    reasoningStructure.set(struct);
+  };
   /** The open thread's echoes at the end of its records (never beside the record that replaced them). */
   const withEchoes = (records: TimelineItem[]): TimelineItem[] => {
     const id = selectedId();
     if (id === null || windowState().newer) return records;
     const known = new Set(records.map(item => item.id));
     const rows = echoes().filter(echo => echo.thread === id && echo.mode !== "queue" && !(echo.item && known.has(echo.item)));
-    return rows.length ? [...records, ...rows.map((echo): TimelineItem => ({
-      kind: "user", id: echo.item ?? echo.id, md: echo.md, meta: echoLabel[echo.status],
-      deliveryStatus: echo.status,
-      ...(echo.status === "failed" && { failed: true }),
-      ...(echo.mode === "steer" && { steer: true }),
-      ...(echo.refs?.length && { refs: echo.refs }), ...(echo.attachments?.length && { attachments: echo.attachments }),
-    }))] : records;
+    return rows.length ? [...records, ...rows.map((echo): TimelineItem => {
+      const meta = echoLabel[echo.status] || undefined;
+      return {
+        kind: "user", id: echo.item ?? echo.id, md: echo.md, ...(meta !== undefined && { meta }),
+        deliveryStatus: echo.status,
+        ...(echo.status === "failed" && { failed: true }),
+        ...(echo.mode === "steer" && { steer: true }),
+        ...(echo.refs?.length && { refs: echo.refs }), ...(echo.attachments?.length && { attachments: echo.attachments }),
+      };
+    })] : records;
   };
+  const incomingTasks = source.incomingTasks && createIncomingTaskStore(source.incomingTasks, {
+    online: () => connection() === "connected" && source.connection() === "connected",
+    readOnly: () => source.readOnly === true,
+    focus: incomingFocus,
+    viewing: (request) => {
+      const focus = incomingFocus();
+      // The 任务 view shows every request of the inbox it decides (never one attempt's focus, which belongs to the inbox).
+      if (view() === "tasks" && !chatSettingsOpen()) return !focus;
+      return (view() === "machines" || incomingSurfaceOpen()) && (!focus || (currentIncomingFocus(focus) && matchesIncomingTaskScope(request, focus)));
+    },
+  });
+  // Read the verified index, not threads(): its display titles depend on items(). Rejoin on
+  // inbox/index changes (including cold replay), never on individual streamed text deltas.
+  const settledTasks = computed(() => {
+    const id = loadedId();
+    const index = threadIndex();
+    if (!id || !index.find(thread => thread.id === id)?.subtasks.length) return;
+    return terminalTaskUpdates({
+      threads: index.filter(thread => !deletedThreads().has(thread.id)),
+      incoming: incomingTasks?.entries() ?? [], now: Date.now(),
+    }).get(id);
+  });
   const projectedItems = computed<TimelineItem[]>(() => {
     const id = loadedId();
     const snapshot = snapshotSummary();
     const thread = snapshot?.id === id ? snapshot : threadIndex().find(entry => entry.id === id);
     let records = insertThreadEvents(windowState(), thread?.threadEvents ?? []);
+    const updates = settledTasks();
+    if (updates) records = records.map(item => item.kind === "subtask" ? settleTaskItem(item, updates.get(item.id)) : item);
     // Reasoning the runtime has not recorded yet gets a collapsed row where it began, so the reply
     // that follows lands after it and nothing moves when the reply ends or the item is recorded.
     const known = new Set(records.map(item => item.id));
     const inserted = new Set<string>();
-    for (const [id, { after, text, streaming, ms }] of reasoning()) {
+    for (const [id, { after, hasText, streaming, ms }] of reasoningStructure()) {
       // A thought still streaming with no text yet is not drawn; one that ended with none is a plain line only when its
       // duration was measured (data/thought-row.ts), and nothing otherwise.
-      if (known.has(id) || (!text.trim() && (streaming || !((ms ?? 0) > 0)))) continue;
+      if (known.has(id) || (!hasText && (streaming || !((ms ?? 0) > 0)))) continue;
       let at = after === null ? 0 : after === undefined ? records.length : records.findIndex(item => item.id === after) + 1 || records.length;
       while (at < records.length && inserted.has(records[at]!.id)) at++;
       records = [...records.slice(0, at), { kind: "worklog", id, summary: "思考", steps: [] }, ...records.slice(at)];
@@ -604,9 +753,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const entry = firstMessage();
     if (!entry) return withEchoes(records);
     if (records.some(item => item.id === entry.itemId)) return records;
+    const meta = (preparingWorktree() ? "正在准备新工作树…" : firstMessageLabel[entry.status]) || undefined;
     return [{ kind: "user", id: entry.itemId ?? `${entry.localId}:message`, md: entry.text,
       ...(entry.attachments?.length && { attachments: entry.attachments }),
-      meta: preparingWorktree() ? "正在准备新工作树…" : firstMessageLabel[entry.status],
+      ...(meta !== undefined && { meta }),
       deliveryStatus: entry.status === "creating" ? "sending" : entry.status === "failed" ? "failed" : "accepted",
       ...(entry.status === "failed" && { failed: true }) }, ...records];
   });
@@ -820,8 +970,29 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   type LiveText = { id: string; md: string };
   const live = signal<LiveText | null>(null);
   const liveItems = signal<ReadonlyMap<string, LiveText>>(new Map());
+  /** Active streaming assistant item ids only (changes on start/end, never on text deltas, keeping displayItems idle while streaming). */
+  const liveIds = signal<ReadonlySet<string>>(new Set());
+  const syncLiveIds = (rows: ReadonlyMap<string, LiveText>) => {
+    const prev = untracked(liveIds);
+    if (prev.size === rows.size) {
+      let same = true;
+      for (const id of rows.keys()) if (!prev.has(id)) { same = false; break; }
+      if (same) return;
+    }
+    liveIds.set(new Set(rows.keys()));
+  };
   const liveVersions = new Map<string, number>();
-  const liveFor = (id: string): LiveText | null => liveItems().get(id) ?? (live()?.id === id ? live() : null);
+  // Per-item signal slots so 20 Hz streaming deltas only wake the actively streaming row, not historical rows.
+  const liveSlots = new Map<string, ReturnType<typeof signal<LiveText | null>>>();
+  const liveSlot = (id: string) => {
+    let slot = liveSlots.get(id);
+    if (!slot) {
+      slot = signal<LiveText | null>(untracked(liveItems).get(id) ?? null);
+      liveSlots.set(id, slot);
+    }
+    return slot;
+  };
+  const liveFor = (id: string): LiveText | null => (liveIds().has(id) ? (liveSlot(id)() ?? null) : null);
   /** Work logs the user expanded, by item id (rows are recycled: no state in rows). */
   const expanded = signal<ReadonlySet<string>>(new Set());
   /** UI state of interaction cards (selected options, typed feedback, open menus), by item id:
@@ -832,21 +1003,129 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const cards = signal<Readonly<Record<string, CardState>>>(cardData);
   // One signal per card: a reader of one card's state is woken by changes to that card only, not by every card in the thread.
   const cardSlots = new Map<string, ReturnType<typeof signal<CardState | undefined>>>();
+  const cardThreads = new Map<string, ThreadId>();
+  const recentThreadStates = new Set<ThreadId>();
+  const hotPreviewThreads = new Set<ThreadId>();
   const cardSlot = (itemId: string) => {
     let slot = cardSlots.get(itemId);
-    if (!slot) cardSlots.set(itemId, slot = signal<CardState | undefined>(cardData[itemId]));
+    if (!slot) {
+      slot = signal<CardState | undefined>(cardData[itemId]);
+      cardSlots.set(itemId, slot);
+      const owner = untracked(selectedId);
+      if (owner && !cardThreads.has(itemId)) cardThreads.set(itemId, owner);
+    }
     return slot;
   };
   const commitCards = (next: Readonly<Record<string, CardState>>, changed: readonly string[]) => {
     cardData = next;
-    for (const id of changed) cardSlots.get(id)?.set(next[id]);
+    const owner = untracked(selectedId);
+    for (const id of changed) {
+      if (next[id] !== undefined) {
+        if (owner) cardThreads.set(id, owner);
+      } else {
+        cardThreads.delete(id);
+      }
+      cardSlots.get(id)?.set(next[id]);
+    }
     cards.set(next);
   };
-  const setCard = (itemId: string, patch: Record<string, unknown>) =>
+  const pruneCardsForThread = (threadId: ThreadId) => {
+    const stale: string[] = [];
+    for (const [itemId, owner] of cardThreads) {
+      if (owner === threadId) stale.push(itemId);
+    }
+    if (!stale.length) return;
+    let nextData = cardData;
+    let mutated = false;
+    for (const itemId of stale) {
+      cardThreads.delete(itemId);
+      cardSlots.delete(itemId);
+      if (itemId in nextData) {
+        if (!mutated) { nextData = { ...nextData }; mutated = true; }
+        delete (nextData as Record<string, CardState>)[itemId];
+      }
+    }
+    if (mutated) {
+      cardData = nextData;
+      cards.set(nextData);
+    }
+  };
+  const pruneCardOverflow = (activeThread: ThreadId | null) => {
+    if (cardSlots.size <= MAX_CARD_ENTRIES && Object.keys(cardData).length <= MAX_CARD_ENTRIES) return;
+    let nextData = cardData;
+    let mutated = false;
+    for (const itemId of [...cardSlots.keys()]) {
+      if (cardSlots.size <= MAX_CARD_ENTRIES) break;
+      if (cardThreads.get(itemId) === activeThread) continue;
+      cardSlots.delete(itemId);
+      cardThreads.delete(itemId);
+      if (itemId in nextData) {
+        if (!mutated) { nextData = { ...nextData }; mutated = true; }
+        delete (nextData as Record<string, CardState>)[itemId];
+      }
+    }
+    const keys = Object.keys(nextData);
+    if (keys.length > MAX_CARD_ENTRIES) {
+      for (const itemId of keys) {
+        if (Object.keys(nextData).length <= MAX_CARD_ENTRIES) break;
+        if (cardThreads.get(itemId) === activeThread) continue;
+        if (!mutated) { nextData = { ...nextData }; mutated = true; }
+        delete (nextData as Record<string, CardState>)[itemId];
+        cardThreads.delete(itemId);
+        cardSlots.delete(itemId);
+      }
+    }
+    if (mutated) {
+      cardData = nextData;
+      cards.set(nextData);
+    }
+  };
+  const setCard = (itemId: string, patch: Record<string, unknown>) => {
     commitCards({ ...cardData, [itemId]: { ...cardData[itemId], ...patch } }, [itemId]);
+    pruneCardOverflow(untracked(selectedId));
+  };
   const clearCard = (itemId: string) => {
     const { [itemId]: _, ...rest } = cardData;
     commitCards(rest, [itemId]);
+  };
+  const pruneTerminals = (activeThread: ThreadId | null, archivedThread?: ThreadId) => {
+    if (archivedThread && archivedThread !== activeThread) {
+      const tabs = terminals.get(archivedThread);
+      if (tabs && !tabs.getSnapshot().tabs.some((t) => t.state === "live" || t.state === "connecting" || t.state === "reconnecting")) {
+        tabs.dispose();
+        terminals.delete(archivedThread);
+      }
+    }
+    if (terminals.size <= MAX_TERMINAL_THREADS) return;
+    // Pass 1: dispose oldest non-selected terminals with no active tabs.
+    for (const [tid, tabs] of [...terminals]) {
+      if (terminals.size <= MAX_TERMINAL_THREADS) return;
+      if (tid === activeThread) continue;
+      if (tabs.getSnapshot().tabs.some((t) => t.state === "live" || t.state === "connecting" || t.state === "reconnecting")) continue;
+      tabs.dispose();
+      terminals.delete(tid);
+    }
+    // Pass 2: if still over cap, detach oldest non-selected terminal tabs gracefully.
+    for (const [tid, tabs] of [...terminals]) {
+      if (terminals.size <= MAX_TERMINAL_THREADS) return;
+      if (tid === activeThread) continue;
+      tabs.dispose();
+      terminals.delete(tid);
+    }
+  };
+  const noteVisitedThread = (threadId: ThreadId) => {
+    recentThreadStates.delete(threadId);
+    recentThreadStates.add(threadId);
+    if (recentThreadStates.size > MAX_RECENT_THREAD_STATES) {
+      for (const oldId of [...recentThreadStates]) {
+        if (recentThreadStates.size <= MAX_RECENT_THREAD_STATES) break;
+        if (oldId === threadId) continue;
+        recentThreadStates.delete(oldId);
+        pruneCardsForThread(oldId);
+      }
+    }
+    pruneCardOverflow(threadId);
+    pruneTerminals(threadId);
   };
   /** Forgets values typed into secret cards: all of them, or one card's. */
   const dropSecretValues = (itemId?: string) => {
@@ -903,14 +1182,23 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       storageWarning.set(null);
     }
   });
-  /** Requests the desktop/mobile shell to open a specific Settings section (e.g. "storage"). */
+  /** Requests the desktop/mobile shell to open a specific Settings section (e.g. "storage" or "machines"). */
   const requestedSettingsSection = directory?.requestedSettingsSection ?? signal<string | null>(null);
+  const requestedSettingsMachine = directory?.requestedSettingsMachine ?? signal<string | null>(null);
   /** A message sent while its attachments were still uploading: it goes once they are encrypted. */
   const waitingSend = signal<SendPlan | null>(null);
   /** Why a held message was not sent (it stays in the composer). */
   const heldNotice = signal<string | null>(null);
   /** Threads whose synced draft attachments were taken in already. */
   const seededAttachments = new Set<ThreadId>();
+  const rememberSeededAttachment = (id: ThreadId) => {
+    seededAttachments.delete(id);
+    seededAttachments.add(id);
+    if (seededAttachments.size > MAX_SEEDED_ATTACHMENTS) {
+      const oldest = seededAttachments.keys().next().value;
+      if (oldest !== undefined) seededAttachments.delete(oldest);
+    }
+  };
   const lightbox = signal<Lightbox | null>(null);
   let attachmentPreviewUrl: string | undefined;
   const closeLightbox = () => {
@@ -927,7 +1215,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const opened = signal<string[]>([]);
 
   /** Usage limits (#116): the composer strip, the queue gate, paused subtasks, the picker. */
-  const limits = createLimitStore(source.limits, { selectedId, threads, items, machines, connection, accountSettings: source.usageLimitSettings });
+  const limits = createLimitStore(source.limits, {
+    selectedId,
+    threads,
+    items,
+    machines,
+    usageMachines: usageConsent.machinesForUsage,
+    connection,
+    accountSettings: source.usageLimitSettings,
+  });
 
   const summary = computed(() => {
     const id = selectedId();
@@ -937,8 +1233,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const thread = indexed ?? (snapshot?.id === id ? snapshot : null)
       ?? (optimistic ? { ...optimistic.summary, id: optimistic.threadId ?? optimistic.localId } : null);
     if (!thread) return null;
+    const updates = id === loadedId() ? settledTasks() : undefined;
+    const current = updates ? { ...thread, subtasks: thread.subtasks.map(task => updates.get(task.id) ?? task) } : thread;
     const recorded = snapshot?.id === id ? snapshot?.reportedModels : undefined;
-    const shown = present(recorded && !thread.reportedModels ? { ...thread, reportedModels: recorded } : thread);
+    const shown = present(recorded && !current.reportedModels ? { ...current, reportedModels: recorded } : current);
     // A live summary can reach the thread before it has a title or a project name; the pending first
     // message knows both, so the page never shows a blank title or no project. A thread without a title
     // of its own is named by its first prompt, read from the records already loaded (nothing is fetched).
@@ -985,14 +1283,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const activity = source.status?.() ?? EMPTY_STATUS;
     limits.now();
     const now = limits.source.now();
-    const quota = projectQuotaStatus(usageQuota(machines(), connection(), {
+    const quota = projectQuotaStatus(usageQuota(usageConsent.machinesForUsage(), connection(), {
       machineId: null, runtime: null,
     }, now, true), now);
     const enabled = (id: string, runtime: string) => !machines().find(m => m.id === id)?.machineSettings?.runtimePreferences?.disabled.includes(runtimeByLabel(runtime)?.id ?? "");
+    const usageAllowed = (runtime: string) => {
+      const id = runtimeByLabel(runtime)?.id;
+      return id ? usageConsent.isRuntimeAllowed(id) : usageConsent.canReadUsage();
+    };
     return {
       running: activity.running.filter(row => enabled(row.machineId, row.runtime)),
       waiting: activity.waiting.filter(row => enabled(row.machineId, row.runtime)),
-      accounts: (quota.length ? quota : activity.accounts).filter(row => row.machines.some(id => enabled(id, row.runtime))),
+      accounts: (quota.length ? quota : activity.accounts).filter(row => usageAllowed(row.runtime) && row.machines.some(id => enabled(id, row.runtime))),
     };
   });
   const openThreadTab = (id: ThreadId, itemId?: string) => {
@@ -1000,21 +1302,27 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     view.set("thread");
     split.open({ kind: "thread", id }, itemId);
   };
-  const openSubtaskTab = async (parentId: ThreadId, itemId: string, expectedChild?: ThreadId) => {
+  const openSubtaskTab = async (parentId: ThreadId, itemId: string, expectedChild?: ThreadId,
+    present: (child: ThreadId) => void = openThreadTab) => {
     const request = split.beginNavigation();
     const owner = split.owner();
     const currentView = view();
     const openedGeneration = generation;
     if (!owner || !source.resolveSubtaskThread) return;
+    const current = () => split.isCurrentNavigation(request) && owner === split.owner() &&
+      currentView === view() && openedGeneration === generation;
+    const unavailable = "子会话暂不可用，请在同步完成后重试。";
     try {
-      const child = await source.resolveSubtaskThread(parentId, itemId);
-      if (child && (!expectedChild || child === expectedChild) &&
-          split.isCurrentNavigation(request) && owner === split.owner() && currentView === view() &&
-          openedGeneration === generation) {
-        openThreadTab(child);
+      const child = await source.resolveSubtaskThread(parentId, itemId, { hydrate: true });
+      if (!current()) return;
+      if (child && (!expectedChild || child === expectedChild)) {
+        if (heldNotice() === unavailable) heldNotice.set(null);
+        present(child);
+      } else {
+        heldNotice.set(unavailable);
       }
     } catch {
-      // The verified records may not be available while the client catches up.
+      if (current()) heldNotice.set(unavailable);
     }
   };
   /** Shows a subagent's own transcript in the right panel. An unknown item opens nothing, and only the
@@ -1031,12 +1339,12 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       return codexChildThread(parent, itemId, threads());
     }
   };
-  const openSubtaskLink = (url: string) => {
+  const openSubtaskLink = (url: string, present?: (child: ThreadId) => void) => {
     const child = /^bosun:\/\/thread\/([\w-]+)\/ref\/[A-Za-z0-9_-]{1,96}$/.exec(url)?.[1];
     if (!child) return;
     for (const parent of [summary(), ...threads()]) {
       const task = parent?.subtasks.find((task) => task.childThreadId === child);
-      if (parent && task) return openSubtaskTab(parent.id, task.id, child);
+      if (parent && task) return openSubtaskTab(parent.id, task.id, child, present);
     }
   };
   /** The pill above the composer: null while idle, or when the source states no start time. */
@@ -1047,9 +1355,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   // subagent); a thread opened mid-run starts from the record times it loads. All are wall-clock times read when they happen,
   // never a timer that adds up, so time asleep or in the background is counted.
   const progressMark = signal<{ thread: ThreadId; run: string; at: number } | null>(null);
-  const markProgress = (thread: ThreadId) => {
+  const markProgress = (thread: ThreadId, throttleMs = 0) => {
     const run = activeRun();
-    if (run && thread === selectedId() && thread === loadedId()) progressMark.set({ thread, run, at: Date.now() });
+    if (!run || thread !== selectedId() || thread !== loadedId()) return;
+    const now = Date.now();
+    if (throttleMs > 0) {
+      const prev = untracked(progressMark);
+      if (prev && prev.thread === thread && prev.run === run && now - prev.at < throttleMs) return;
+    }
+    progressMark.set({ thread, run, at: now });
   };
   /** Since when the active run has shown nothing new, or null while no run is active or it waits on something with a surface
    * of its own: the person (an approval, question, plan review or secret), a usage limit, or a lost connection (nothing can
@@ -1119,17 +1433,6 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const focus = incomingFocus();
     return !focus || (currentIncomingFocus(focus) && source.incomingTasks?.focusReady?.(focus) !== false);
   };
-  const incomingTasks = source.incomingTasks && createIncomingTaskStore(source.incomingTasks, {
-    online: () => connection() === "connected" && source.connection() === "connected",
-    readOnly: () => source.readOnly === true,
-    focus: incomingFocus,
-    viewing: (request) => {
-      const focus = incomingFocus();
-      // The 任务 view shows every request of the inbox it decides (never one attempt's focus, which belongs to the inbox).
-      if (view() === "tasks") return !focus;
-      return (view() === "machines" || incomingSurfaceOpen()) && (!focus || (currentIncomingFocus(focus) && matchesIncomingTaskScope(request, focus)));
-    },
-  });
   const openMachines = () => batch(() => {
     incomingFocus.set(null);
     view.set("machines");
@@ -1147,7 +1450,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const openIncomingTask = (item: SubtaskItem) => batch(() => {
     if (focusIncomingTask(item)) view.set("machines");
   });
-  const machine = (id: MachineId) => machines().find((m) => m.id === id) ?? null;
+  const machine = (id: MachineId) => allMachines().find((m) => m.id === id) ?? null;
   const serverThreadId = computed(() => {
     const thread = summary();
     return thread && thread.id === selectedId() && thread.id === loadedId() && settled() && view() === "thread"
@@ -1205,7 +1508,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     // A machine the directory does not list (removed, or not heard of yet) is told apart from the unnamed ones that it does list.
     let place = unlisted.indexOf(id);
     if (place < 0) place = unlisted.push(id) - 1;
-    return unnamedLabel(machines().filter(m => m.unnamed).length + place + 1);
+    return unnamedLabel(allMachines().filter(m => m.unnamed).length + place + 1);
   };
   const terminalAvailable = computed(() => {
     const thread = summary();
@@ -1221,7 +1524,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const transport = source.terminalTransport;
     if (!thread || !transport || disposed) return undefined;
     const existing = terminals.get(thread.id);
-    if (existing) return existing;
+    if (existing) {
+      terminals.delete(thread.id);
+      terminals.set(thread.id, existing);
+      return existing;
+    }
     if (!terminalAvailable()) return undefined;
     const machineId = thread.location.machineId;
     const limiter = terminalLimiters.get(machineId) ?? createTerminalRateLimiter();
@@ -1231,6 +1538,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       onWorktreeAccess: (refused) => noteAccess(thread.id, refused),
     });
     terminals.set(thread.id, created);
+    pruneTerminals(thread.id);
     return created;
   });
   /** The project tree's threads. A subtask's thread is not one of them while its parent's row carries it (the nested 子任务
@@ -1243,6 +1551,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   });
   /** Archived threads leave the project tree and wait in the sidebar's 已归档 section, newest first. */
   const workspaceSharing = directory?.workspaceSharing ?? computed(() => sharingIndex(threads()));
+  const threadById = computed(() => {
+    const map = new Map<ThreadId, ThreadSummary>();
+    for (const t of threads()) map.set(t.id, t);
+    return map;
+  });
   const archivedThreads = computed(() => threads().filter((t) => t.archived && !t.relationshipHeader?.codexChild)
     .sort((a, b) => sortTime(b) - sortTime(a)));
   const archivedOpen = signal(false);
@@ -1252,7 +1565,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
    * has one). A thread whose writer was revoked has nobody to sign for it, so it has no entry either. */
   const canDelete = (id: ThreadId): boolean => {
     if (!source.deleteThread || source.accountThreadDeletion?.() === false) return false;
-    const thread = threads().find((t) => t.id === id);
+    const thread = threadById().get(id);
     if (!thread || thread.writerRevoked) return false;
     return machines().find((machine) => machine.id === thread.location.machineId)?.threadDeletion === true;
   };
@@ -1260,7 +1573,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
    * that is writable (not imported, not revoked, not a read-only source), whose writer advertises `taskOrchestrationV1: true`
    * and is reachable, while the connection is up, and only where the source has the signed ports. */
   const subtaskControlsFor = (parent: ThreadId, subtask: Parameters<typeof pressKey>[0] & { task?: string | undefined }): SubtaskControl[] => {
-    const thread = threads().find((t) => t.id === parent) ?? (summary()?.id === parent ? summary() : undefined);
+    const thread = threadById().get(parent) ?? (summary()?.id === parent ? summary() : undefined);
     if (!thread) return [];
     const writer = machines().find((m) => m.id === thread.location.machineId);
     return subtaskControls({
@@ -1275,14 +1588,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
    * parent thread takes commands, the connection is up and the 任务 view is the one shown. The in-thread card's own gate is
    * `withCard`; this is the same check for a parent that is not the open thread. */
   const taskBoardApprovalReady = (parent: ThreadId): boolean => {
-    const thread = threads().find((t) => t.id === parent);
+    const thread = threadById().get(parent);
     return !!thread && !!source.subtaskApproval && !!source.decideSubtaskApproval && !threadReadOnly(source, thread) &&
       connection() === "connected" && view() === "tasks";
   };
   /** The 任务 view's decision on a child's approval: the card's signed command (`source.decideSubtaskApproval`, scope once),
    * for the parent's current verified record of that task and attempt. A press that was gated is not a decision. */
   const decideTaskBoardApproval = async (parent: ThreadId, itemId: string, approval: SubtaskApproval, decision: "approve_once" | "decline") => {
-    const subtask = threads().find((t) => t.id === parent)?.subtasks.find((t) => t.id === itemId);
+    const subtask = threadById().get(parent)?.subtasks.find((t) => t.id === itemId);
     if (!taskBoardApprovalReady(parent) || approval.kind !== "approval_request" ||
         subtask?.state !== "waiting_approval" || subtask.attempt !== approval.attempt) {
       throw Object.assign(new Error("not_sent"), { code: "not_sent" });
@@ -1490,17 +1803,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   /** The requested value of a thread's archive edit while it still waits for the relay, else undefined. */
   const archiveWaitingFor = (id: ThreadId): boolean | undefined => {
     const target = archivePending().get(id);
-    return archiveWaiting({ pending: target, current: threads().find((t) => t.id === id)?.archived }) ? target : undefined;
+    return archiveWaiting({ pending: target, current: threadById().get(id)?.archived }) ? target : undefined;
   };
   const settledArchives = () => {
+    const map = threadById();
     for (const [id, target] of archivePending()) {
-      if ((threads().find((t) => t.id === id)?.archived ?? false) === target) batch(() => { setPending(id, null); setFailure(id, null); });
+      if ((map.get(id)?.archived ?? false) === target) batch(() => { setPending(id, null); setFailure(id, null); });
     }
   };
   /** Archive or unarchive, once at a time per thread; resolves true when the signed edit was queued. */
   const setArchived = async (id: ThreadId, archived: boolean): Promise<boolean> => {
     const write = source.setThreadArchived;
-    const current = threads().find((t) => t.id === id)?.archived;
+    const current = threadById().get(id)?.archived;
     if (!write || !shouldSendArchive({ current, target: archived, busy: threadBusy().has(id), pending: archiveWaitingFor(id) })) return false;
     batch(() => { holdThread(id, true); setFailure(id, null); });
     try {
@@ -1521,7 +1835,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
    * source or a thread whose writer was revoked (nobody may publish its metadata), and a title not on imported history,
    * which keeps its original name. */
   const editable = (id: ThreadId) => {
-    const thread = threads().find((t) => t.id === id);
+    const thread = threadById().get(id);
     return thread && !source.readOnly && !thread.writerRevoked ? thread : undefined;
   };
   const canPin = (id: ThreadId) => !!source.setThreadPinned && !!editable(id);
@@ -1790,7 +2104,25 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         windowState.set(emptyWindow);
       }
       resources.clearThread(id);
-      ledger.clearItems(id);
+      ledger.retireThread(id);
+      pruneCardsForThread(id);
+      recentThreadStates.delete(id);
+      hotPreviewThreads.delete(id);
+      seededAttachments.delete(id);
+      readSent.delete(id);
+      const retiredTabs = terminals.get(id);
+      if (retiredTabs) {
+        retiredTabs.dispose();
+        terminals.delete(id);
+      }
+      for (const [aliasLocal, aliasThread] of [...firstMessageAliases]) {
+        if (aliasLocal === id || aliasThread === id) firstMessageAliases.delete(aliasLocal);
+      }
+      const nextHistory = history.filter((tid) => tid !== id);
+      if (nextHistory.length !== history.length) {
+        history = nextHistory;
+        historyAt.set(Math.min(historyAt(), history.length - 1));
+      }
       revokePendingList(drafts.get(id)?.attachments);
       drafts.delete(id);
       composerDrafts?.retire(id);
@@ -1854,17 +2186,37 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   });
   const lowLimit = computed(() => status().accounts.flatMap(account => account.windows.flatMap(window => window.used === null ? [] : [{
     runtime: account.runtime, window: windowLabel(window), remaining: 1 - window.used,
-  }])).filter(window => window.remaining < 0.15).sort((a, b) => a.remaining - b.remaining)[0] ?? null);
+  }])).filter(window => window.remaining <= LOW_REMAINING + 1e-9).sort((a, b) => a.remaining - b.remaining)[0] ?? null);
 
-  // Deltas and reasoning frames wait here and reach `live` and `reasoning` once per frame.
+  // Deltas and reasoning frames wait here and coalesce into `live` and `reasoning` (~50ms cadence on real RAF,
+  // with immediate flush on turn end and non-streaming records).
   // A frame may contain deltas from several assistant items. Never let one replace another.
+  const baseRequestAnimationFrame = typeof globalThis.requestAnimationFrame === "function"
+    ? globalThis.requestAnimationFrame : undefined;
   const pending = new Map<string, string>();
   let pendingReasoning = new Map<string, Reasoning>();
   let frameQueued = false;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastFlushAt = 0;
+  const usesCustomRaf = () => typeof globalThis.requestAnimationFrame === "function" &&
+    globalThis.requestAnimationFrame !== baseRequestAnimationFrame;
+  const cancelScheduledFlush = () => {
+    frameQueued = false;
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+  };
   const resetLive = () => {
     pending.clear();
+    if (pendingReasoning.size === 0) cancelScheduledFlush();
     liveVersions.clear();
-    liveItems.set(new Map());
+    const prev = untracked(liveItems);
+    const empty = new Map<string, LiveText>();
+    liveItems.set(empty);
+    for (const id of prev.keys()) liveSlots.get(id)?.set(null);
+    liveSlots.clear();
+    syncLiveIds(empty);
     live.set(null);
   };
   const syncLive = (preferred = live()?.id) => {
@@ -1875,14 +2227,26 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     pending.delete(item.id);
     liveVersions.set(item.id, seq);
     const next = new Map(liveItems());
-    if (item.streaming) next.set(item.id, { id: item.id, md: item.md });
-    else next.delete(item.id);
+    if (item.streaming) {
+      const entry = { id: item.id, md: item.md };
+      next.set(item.id, entry);
+      liveSlots.get(item.id)?.set(entry);
+    } else {
+      next.delete(item.id);
+      const slot = liveSlots.get(item.id);
+      if (slot) {
+        slot.set(null);
+        liveSlots.delete(item.id);
+      }
+    }
     liveItems.set(next);
+    syncLiveIds(next);
     syncLive(item.streaming ? item.id : undefined);
   };
   const flush = () => {
-    frameQueued = false;
+    cancelScheduledFlush();
     if (disposed) return;
+    lastFlushAt = Date.now();
     batch(() => {
       if (pendingReasoning.size) {
         const frames = pendingReasoning;
@@ -1891,8 +2255,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         reasoning.update(current => {
           const next = new Map(current);
           for (const [id, frame] of frames) {
-            next.set(id, { ...frame, after: current.get(id)?.after ?? last });
+            const existing = current.get(id);
+            next.set(id, {
+              ...frame,
+              startedAt: existing?.startedAt ?? frame.startedAt ?? Date.now(),
+              after: existing?.after ?? last,
+            });
           }
+          syncReasoningStructure(next);
           return next;
         });
       }
@@ -1900,21 +2270,46 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       const next = new Map(liveItems());
       for (const [id, text] of pending) {
         const current = next.get(id);
-        if (current) next.set(id, { id, md: current.md + text });
+        if (current) {
+          const updated = { id, md: current.md + text };
+          next.set(id, updated);
+          liveSlots.get(id)?.set(updated);
+        }
       }
       pending.clear();
       liveItems.set(next);
+      syncLiveIds(next);
       syncLive();
     });
   };
   const scheduleFlush = () => {
     if (frameQueued) return;
     frameQueued = true;
-    requestAnimationFrame(flush);
+    const raf = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame : undefined;
+    if (usesCustomRaf() && raf) {
+      raf(() => { if (frameQueued) flush(); });
+      return;
+    }
+    const elapsed = Date.now() - lastFlushAt;
+    if (elapsed >= STREAM_FLUSH_MS) {
+      if (raf) raf(() => { if (frameQueued) flush(); });
+      else flushTimer = setTimeout(() => { flushTimer = undefined; if (frameQueued) flush(); }, 0);
+      return;
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      if (!frameQueued || disposed) return;
+      const currentRaf = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame : undefined;
+      if (currentRaf) currentRaf(() => { if (frameQueued) flush(); });
+      else flush();
+    }, Math.max(1, STREAM_FLUSH_MS - elapsed));
   };
   const clearReasoning = () => {
     pendingReasoning = new Map();
-    reasoning.set(new Map());
+    if (pending.size === 0) cancelScheduledFlush();
+    const empty = new Map<string, Reasoning>();
+    reasoning.set(empty);
+    syncReasoningStructure(empty);
   };
 
   const reconcile = (entry: TimelineRecord): TimelineRecord => ({
@@ -1986,7 +2381,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     quotaRefresh.set(IDLE_QUOTA_REFRESH);
   };
   const applyMachines = (next: Machine[], discoveryPendingNext?: boolean) => {
-    const prev = machines();
+    const prev = untracked(rawMachines);
     const now = limits.source.now();
     const prevQuota = quotaObservationDigest(prev, now);
     const nextQuota = quotaObservationDigest(next, now);
@@ -1994,7 +2389,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const cameOnline = next.some((m) => m.online && prevOnline.get(m.id) === false) ||
       (!prev.some((m) => m.online) && next.some((m) => m.online));
     batch(() => {
-      machines.set(next);
+      rawMachines.set(next);
+      recordVerifiedLogins(next);
       if (discoveryPendingNext !== undefined) discoveryPending.set(discoveryPendingNext);
     });
     const qr = quotaRefresh();
@@ -2097,6 +2493,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
           else updated.delete(e.threadId);
           return updated;
         });
+        if (e.metadata?.archived && e.threadId !== selectedId()) {
+          pruneCardsForThread(e.threadId);
+          pruneTerminals(selectedId(), e.threadId);
+        }
         settledArchives();
         settledEdits(e.threadId);
         break;
@@ -2128,8 +2528,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         if (changed(referencePreview()?.source?.timeline)) closeReferencePreview();
         if (changed(messageSelection()?.source)) messageSelection.set(null);
         batch(() => {
+          if (pendingReasoning.size > 0 && !usesCustomRaf() && (accepted.kind !== "assistant" || !accepted.streaming)) {
+            flush();
+          }
           if (accepted.kind === "assistant") {
-            if (!accepted.streaming && liveFor(accepted.id) && e.replyCompleted && !opening && view() === "thread") {
+            if (!accepted.streaming && untracked(liveItems).has(accepted.id) && e.replyCompleted && !opening && view() === "thread") {
               replyCompletion.update(count => count + 1);
             }
             streamItem(accepted, e.seq);
@@ -2150,29 +2553,35 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       case "delta":
         endAwait(e.threadId);
         if (e.threadId !== selectedId() || !liveItems().has(e.itemId)) break;
-        markProgress(e.threadId);
+        markProgress(e.threadId, 10);
         pending.set(e.itemId, (pending.get(e.itemId) ?? "") + e.text);
         scheduleFlush();
         break;
       case "reasoning":
         endAwait(e.threadId);
         if (e.threadId !== selectedId()) break;
-        markProgress(e.threadId);
+        markProgress(e.threadId, 10);
         // Frames carry the whole text so far: the latest one in a frame wins.
         pendingReasoning.set(e.itemId, { text: e.text, streaming: e.streaming, ...(e.ms !== undefined && { ms: e.ms }) });
-        scheduleFlush();
+        if (!e.streaming && !usesCustomRaf()) flush();
+        else scheduleFlush();
         break;
       case "turn":
         if (e.run !== null) runStarted(e.threadId);
         else if (awaiting().get(awaitKey(e.threadId) ?? "")?.started) endAwait(e.threadId);
         if (ledger.updateMetadata(e.threadId, "run", e.run, e.seq) && e.threadId === selectedId()) {
           setActiveRun(e.threadId, e.run);
-          // A finished or interrupted turn leaves no reasoning running.
+          // A finished or interrupted turn flushes any buffered streaming text/reasoning and ends all reasoning.
           if (e.run === null) {
             batch(() => {
+              if (pending.size > 0 || pendingReasoning.size > 0) flush();
               const ended = (entry: Reasoning): Reasoning => ({ ...entry, streaming: false });
               for (const [id, entry] of pendingReasoning) pendingReasoning.set(id, ended(entry));
-              reasoning.update(current => new Map([...current].map(([id, entry]) => [id, ended(entry)])));
+              reasoning.update(current => {
+                const next = new Map([...current].map(([id, entry]) => [id, ended(entry)]));
+                syncReasoningStructure(next);
+                return next;
+              });
             });
           }
         }
@@ -2241,12 +2650,36 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     opening = buffered;
     if (!fromHistory && history[historyAt()] !== id) {
       history = [...history.slice(0, historyAt() + 1), id];
+      if (history.length > MAX_HISTORY_ENTRIES) {
+        history = history.slice(-MAX_HISTORY_ENTRIES);
+      }
       historyAt.set(history.length - 1);
     }
     const from = selectedId();
+    ledger.setActiveThread(id);
+    hotPreviewThreads.delete(id);
+    hotPreviewThreads.add(id);
+    while (hotPreviewThreads.size > MAX_HOT_PREVIEW_THREADS) {
+      const oldest = hotPreviewThreads.keys().next().value;
+      if (oldest === undefined || oldest === id) break;
+      hotPreviewThreads.delete(oldest);
+    }
+    if (from && from !== id) {
+      if (resources.liveHandleTotalBytes() > INACTIVE_PREVIEW_PRESSURE_BYTES) {
+        hotPreviewThreads.clear();
+        hotPreviewThreads.add(id);
+        resources.evictInactive(new Set([id]));
+      } else {
+        resources.evictInactive(hotPreviewThreads);
+      }
+      noteVisitedThread(id);
+    } else if (!from) {
+      noteVisitedThread(id);
+    }
     // Glancing at a thread with a fresh agent result clears its unread dot but keeps it in 待验收 until completed or continued.
+    // Delegated read-only child sessions belong to their parent thread and never enter standalone 待验收.
     const openingThread = threads().find((t) => t.id === id);
-    if (openingThread && !isImported(openingThread) && openingThread.badge === "new_result" && openingThread.workStatus !== "done") {
+    if (openingThread && !isImported(openingThread) && !openingThread.parentThreadId && openingThread.badge === "new_result" && openingThread.workStatus !== "done") {
       retainedReview.update((set) => set.has(id) ? set : new Set(set).add(id));
       if (canWorkStatus(id) && connection() === "connected" && openingThread.workStatus !== "review") {
         void setWorkStatus(id, "review").catch(() => {});
@@ -2330,7 +2763,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
         previewSources.set(snap.previewSources ?? []);
         // Attachments of a draft started on another device come with the snapshot, once.
         if (preferences.state().value.account.syncDrafts && snap.draftAttachments && !seededAttachments.has(id)) {
-          seededAttachments.add(id);
+          rememberSeededAttachment(id);
           if (attachments().length === 0) attachments.set(snap.draftAttachments);
         }
         for (const entry of windowState().records) {
@@ -2531,7 +2964,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     }, delay);
   };
   const refreshQuota = async (options?: { manual?: boolean; machineId?: MachineId }): Promise<boolean> => {
-    if (disposed || quotaInFlight) return false;
+    if (disposed || quotaInFlight || !usageConsent.canReadUsage()) return false;
     const now = limits.source.now();
     if (!source.refreshQuota) {
       if (options?.manual) await reloadMachines().catch(() => {});
@@ -3193,35 +3626,93 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     if (p.replyTo) return null;
     if (limits.gated()) return "queue";
     if (p.mode === "queue") return working() ? "queue" : "send";
-    if (p.mode === "steer") return p.expectedRun ? "steer" : null;
+    if (p.mode === "steer") return p.expectedRun ? "steer" : generating() ? "queue" : "send";
     return p.mode === "send" ? "send" : null;
   };
+  const isBusyRefusal = (error: unknown): boolean =>
+    (error instanceof CommandOutcomeError && error.result.outcome === "rejected" && error.code === "busy") ||
+    (error instanceof ProtocolError && !(error instanceof CommandNotSubmittedError) && error.code === "busy");
   /** Sends a planned message with these attachments, the way the plan says. */
-  const dispatch = (p: SendPlan, list: PendingAttachment[], onPrepared?: MessagePrepared, onAnswerPrepared?: AnswerPrepared) => {
+  const dispatch = async (
+    p: SendPlan,
+    list: PendingAttachment[],
+    wasWorking: boolean,
+    onPrepared?: MessagePrepared,
+    onAnswerPrepared?: AnswerPrepared,
+    onModeChange?: (mode: Echo["mode"]) => void,
+  ): Promise<void> => {
     const refs = p.quotes.flatMap(({ ref, label }) => ref ? [{ ref, label }] : []);
     const referenceLinks = refs.length ? refs : undefined;
     const reply = (target: ReplyTarget) => sendSubtaskReply(p.threadId, target.subtaskId,
       () => source.replyToSubtask(p.threadId, target.subtaskId, p.body, list, referenceLinks, onAnswerPrepared));
+    const sendQueue = () => p.replyTo
+      ? sendSubtaskReply(p.threadId, p.replyTo.subtaskId, () => source.queue(p.threadId, p.body, p.replyTo!, list, referenceLinks))
+      : source.queue(p.threadId, p.body, undefined, list, referenceLinks, onPrepared);
+    const sendWithBusyFallback = async () => {
+      try {
+        await source.sendMessage(p.threadId, p.body, list, referenceLinks, onPrepared);
+      } catch (error) {
+        if (!isBusyRefusal(error)) throw error;
+        // A run started concurrently on the daemon: retry once via queue so the message never bounces.
+        onModeChange?.("queue");
+        await sendQueue();
+      }
+    };
     // A limit can arrive while the message waits for its attachments.
     if (limits.gated()) {
-      return p.replyTo
-        ? sendSubtaskReply(p.threadId, p.replyTo.subtaskId, () => source.queue(p.threadId, p.body, p.replyTo!, list, referenceLinks))
-        : source.queue(p.threadId, p.body, undefined, list, referenceLinks, onPrepared);
+      onModeChange?.("queue");
+      await sendQueue();
+      return;
     }
     switch (p.mode) {
       case "reply":
-        return reply(p.replyTo!);
-      case "steer":
-        if (!p.expectedRun) throw new StaleRunError();
-        return source.steer(p.threadId, p.body, list, p.expectedRun, referenceLinks, onPrepared, p.duringRun);
+        await reply(p.replyTo!);
+        return;
+      case "steer": {
+        const recoverSteer = async () => {
+          const sameThread = selectedId() === p.threadId;
+          if (sameThread && generating()) {
+            onModeChange?.("queue");
+            await sendQueue();
+          } else {
+            onModeChange?.("send");
+            await sendWithBusyFallback();
+          }
+        };
+        if (!p.expectedRun) {
+          await recoverSteer();
+          return;
+        }
+        try {
+          await source.steer(p.threadId, p.body, list, p.expectedRun, referenceLinks, onPrepared, p.duringRun);
+        } catch (error) {
+          if (error instanceof StaleRunError) {
+            const currentRun = selectedId() === p.threadId ? activeRun() : null;
+            // If another run replaced the target turn, preserve the explicit stale-run refusal.
+            // If the turn simply ended or had no confirmed run id yet, recover smoothly.
+            const replacedByAnotherRun = currentRun !== null && currentRun !== p.expectedRun;
+            if (!replacedByAnotherRun) {
+              await recoverSteer();
+              return;
+            }
+          }
+          throw error;
+        }
+        return;
+      }
       case "queue":
         // The run it was to wait for has ended: it is due now, to the same place.
-        if (!working() && !limits.gated()) return p.replyTo ? reply(p.replyTo) : source.sendMessage(p.threadId, p.body, list, referenceLinks, onPrepared);
-        return p.replyTo
-          ? sendSubtaskReply(p.threadId, p.replyTo.subtaskId, () => source.queue(p.threadId, p.body, p.replyTo!, list, referenceLinks))
-          : source.queue(p.threadId, p.body, undefined, list, referenceLinks, onPrepared);
+        if (!wasWorking && !limits.gated()) {
+          if (p.replyTo) { await reply(p.replyTo); return; }
+          onModeChange?.("send");
+          await sendWithBusyFallback();
+          return;
+        }
+        await sendQueue();
+        return;
       case "send":
-        return source.sendMessage(p.threadId, p.body, list, referenceLinks, onPrepared);
+        await sendWithBusyFallback();
+        return;
     }
   };
 
@@ -3236,7 +3727,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const takenDetached = matchesDraft ? undefined : currentDraft?.stageDetached(p.rawDraft || p.text);
     const taken = takenTake ?? takenDetached;
     if (!currentDraft && matchesDraft) paneDraft.set("");
+    const wasWorking = working();
     const mode = routedAs(p);
+    let effectiveMode = mode;
+    const startedAwait = Boolean(mode !== null && mode !== "queue");
     const links = p.quotes.flatMap(({ ref, label }) => ref ? [{ ref, label }] : []);
     const echo: Echo | undefined = mode === null ? undefined : {
       id: `local:echo:${++nextEcho}`, thread: p.threadId, md: p.body, mode, status: "sending",
@@ -3249,11 +3743,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       batch(() => {
         // A failed row of an earlier try is replaced by this one.
         echoes.update(rows => [...rows.filter(row => !(row.thread === p.threadId && row.status === "failed")), echo]);
-        if (mode !== "queue") beginAwait(p.threadId);
+        if (startedAwait) beginAwait(p.threadId);
       });
     }
     try {
-      await dispatch(p, list, async (item, command) => {
+      await dispatch(p, list, wasWorking, async (item, command) => {
         if (echo) setEcho(echo.id, { item });
         if (!command) return;
         if (!taken || !source.composerDraftStorage?.stage) {
@@ -3266,19 +3760,22 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
             ...p.quotes.map(({ label }) => ({ kind: "reference" as const, label })),
           ],
         });
-      }, taken ? taken.prepare : undefined);
+      }, taken ? taken.prepare : undefined, (nextMode) => {
+        effectiveMode = nextMode;
+        if (echo) setEcho(echo.id, { mode: nextMode, item: undefined });
+      });
     } catch (error) {
       const staleRun = p.mode === "steer" && error instanceof StaleRunError;
       const rejected = !taken || !taken.staged() || staleRun ||
         (error instanceof CommandOutcomeError && error.result.outcome === "rejected") ||
         error instanceof CommandNotSubmittedError;
-      const keepEchoFailed = Boolean(echo && rejected && !staleRun && mode !== "queue");
+      const keepEchoFailed = Boolean(echo && rejected && !staleRun && effectiveMode !== "queue");
       let restoration: Promise<void> | undefined;
       batch(() => {
         if (echo) {
           if (!keepEchoFailed) dropEcho(echo.id);
           else setEcho(echo.id, { status: "failed" });
-          if (mode !== "queue") endAwait(p.threadId);
+          if (startedAwait) endAwait(p.threadId);
         }
         if (rejected) {
           restoration = takenTake
@@ -3306,12 +3803,15 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const clear = taken?.accepted();
     revokePendingList(list);
     if (echo && echoes().some(row => row.id === echo.id)) {
-      if (mode === "queue") {
+      if (effectiveMode === "queue") {
         // The queue update replaces it; if none comes the queued list is the truth.
         echoTimers.set(echo.id, setTimeout(() => dropEcho(echo.id), 10_000));
+        if (startedAwait) armAwait(p.threadId);
       } else {
         batch(() => { setEcho(echo.id, { status: "accepted" }); armAwait(p.threadId); });
       }
+    } else if (startedAwait && effectiveMode === "queue") {
+      armAwait(p.threadId);
     }
     await clear;
   };
@@ -3628,7 +4128,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const bind = ({ thread, item }: { thread: string; item?: string }) => {
       if (disposed) return;
       const currentId = firstMessageAliases.get(localId) ?? localId;
-      firstMessageAliases.set(localId, thread);
+      rememberFirstMessageAlias(localId, thread);
       history = history.map(id => id === currentId ? thread : id);
       const saved = drafts.get(currentId);
       if (saved && currentId !== thread) { drafts.set(thread, saved); drafts.delete(currentId); }
@@ -3822,9 +4322,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     switch (item.kind) {
       case "thread_event": case "user": case "plan": case "notice": case "warning_group": case "pull-request": return true;
       // A reply still being written, live or recorded, shows its own activity dot.
-      case "assistant": return !item.streaming && !liveFor(item.id);
+      case "assistant": return !item.streaming && !liveIds().has(item.id);
       case "worklog":
-        return !(reasoning().get(lastThoughtId(item))?.streaming) &&
+        return !(reasoningStructure().get(lastThoughtId(item))?.streaming) &&
           !(item.call?.status === "running" || item.calls?.some(call => call.status === "running"));
       case "tools": return !item.calls.some(call => call.status === "running");
       case "approval": return item.state !== "pending";
@@ -3833,11 +4333,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     }
   };
   /** The agent is thinking with no visible output: a run is active (or about to be) and the last row is
-   * finished. Not while the run waits on the person (an approval, question, plan or secret). */
+   * finished (never stacking a duplicate "• 思考中" beneath a live running ToolRun). */
   const thinking = (list: TimelineItem[]) => {
     if (!working() || preparingWorktree()) return false;
+    if (summary()?.waiting.length) return false;
     const last = list.at(-1);
-    return !!last && quiet(last) && !(summary()?.waiting.length);
+    if (!last || !quiet(last)) return false;
+    if ([...reasoningStructure().values()].some((r) => r.streaming && r.hasText)) return false;
+    return true;
   };
 
   // Consecutive commands, tool calls and reasoning are one 工作记录 line (Desktop-Thread).
@@ -3854,12 +4357,18 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     const revealed = match()?.itemId;
     const shown = linkReceipts(filterToolRows(items, preferences.state().value.account.toolDisplay,
       item => matchesTimelineItem(item, revealed)), highlight() ?? revealed);
-    const thoughts = reasoning();
+    const thoughts = reasoningStructure();
     // A thought with no text and no known duration has nothing to show: it is no row (neither a placeholder nor a record).
     // Consecutive thoughts are one row (data/work-groups.ts), so this asks about the row of the whole run: a part that is not
     // drawn on its own is invisible (it does not keep two thoughts apart) but leaves the row without a duration to trust.
     const hidden = (parts: WorkLogItem[]) =>
-      thoughtPartsRow(parts.map(part => ({ id: part.id, text: part.reasoning, ms: part.reasoningMs })), id => thoughts.get(id)).mode === "none";
+      thoughtPartsRow(
+        parts.map(part => ({ id: part.id, text: part.reasoning, ms: part.reasoningMs })),
+        id => {
+          const meta = thoughts.get(id);
+          return meta ? { text: meta.hasText ? "x" : "", streaming: meta.streaming, ms: meta.ms } : undefined;
+        },
+      ).mode === "none";
     // 显示执行位置 also governs the line under a reply (machine · runtime · time).
     const located = preferences.state().value.device.showExecutionLocation ? shown
       : shown.map(item => item.kind === "assistant" && item.meta ? { ...item, meta: undefined } : item);
@@ -3944,8 +4453,9 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
   const turnFooterOwners = computed(() => turnFooters(displayItems()));
   /** Whether the footer of this assistant message is drawn, and whether it is the turn still being written (blank until it ends). */
   const footerOf = (id: string): { shown: boolean; open: boolean } => {
-    const { owners, tail } = turnFooterOwners();
-    return { shown: owners.has(id), open: working() && tail === id };
+    const { owners, tail, tailIsLast } = turnFooterOwners();
+    const open = working() && tail === id;
+    return { shown: owners.has(id) && (!open || tailIsLast), open };
   };
 
   const findItemAttachments = (targetItemId: string): Attachment[] | undefined => {
@@ -4200,7 +4710,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
       for (const tabs of terminals.values()) tabs.dispose();
       terminals.clear();
       terminalLimiters.clear();
+      cancelScheduledFlush();
       resetLive();
+      clearReasoning();
+      cardData = {};
+      cardSlots.clear();
+      cardThreads.clear();
+      recentThreadStates.clear();
+      seededAttachments.clear();
       firstMessages.set(new Map());
       firstMessageAliases.clear();
       ++generation;
@@ -4229,6 +4746,14 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     openSubtaskLink,
     connection,
     machines,
+    usageConsent,
+    rawMachines,
+    allMachines,
+    inactiveMachines,
+    retiredMachines,
+    retireMachine: (id: MachineId) => retiredMachines.retire(id),
+    restoreMachine: (id: MachineId) => retiredMachines.restore(id),
+    verifiedLogins,
     discoveryPending,
     machine,
     deviceLabel,
@@ -4324,7 +4849,8 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     incomingTasks,
     incomingFocus,
     incomingFocusValid,
-    setIncomingSurfaceOpen: (open: boolean) => incomingSurfaceOpen.set(open),
+    setIncomingSurfaceOpen: (open: boolean) => incomingSurfaceFlag.set(open),
+    enterIncomingSurface,
     clearIncomingFocus: () => incomingFocus.set(null),
     focusIncomingTask,
     openMachines,
@@ -4389,6 +4915,7 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     match,
     revealMatch,
     generating,
+    activeRun,
     runProgress,
     quietRunSince,
     queued,
@@ -4912,7 +5439,11 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     storageWarning,
     clearStorageWarning: () => storageWarning.set(null),
     requestedSettingsSection,
-    openSettingsSection: (section: string) => requestedSettingsSection.set(section),
+    requestedSettingsMachine,
+    openSettingsSection: (section: string, machineId?: string) => batch(() => {
+      requestedSettingsMachine.set(machineId ?? null);
+      requestedSettingsSection.set(section);
+    }),
     attachmentStorageAvailability: (): AttachmentStorageAvailability =>
       source.attachmentStorageAvailability?.() ?? { available: true, backend: "server" },
     checkAttachmentStorage: async (): Promise<AttachmentStorageAvailability> => {
@@ -5145,7 +5676,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     /** Saves an attachment or project resource on explicit user click (never auto-opens). */
     downloads,
     download: async (itemId: string, fileId: string): Promise<"saved" | "cancelled" | "unavailable" | "save_failed"> => {
-      downloads.update((d) => [...d, `${itemId}/${fileId}`]);
+      downloads.update((d) => {
+        const entry = `${itemId}/${fileId}`;
+        return d.length >= MAX_DOWNLOAD_HISTORY ? [...d.slice(-(MAX_DOWNLOAD_HISTORY - 1)), entry] : [...d, entry];
+      });
       if (!attachmentExporter) return "unavailable";
       const thread = loadedId();
       if (!thread) return "unavailable";
@@ -5178,7 +5712,10 @@ export function createStore(source: DataSource, editors?: Editors, directory?: S
     /** Opens a file in the in-app viewer (never executes downloaded files automatically). */
     opened,
     openExternal: (itemId: string, fileId: string) => {
-      opened.update((d) => [...d, `${itemId}/${fileId}`]);
+      opened.update((d) => {
+        const entry = `${itemId}/${fileId}`;
+        return d.length >= MAX_DOWNLOAD_HISTORY ? [...d.slice(-(MAX_DOWNLOAD_HISTORY - 1)), entry] : [...d, entry];
+      });
       const thread = loadedId();
       if (!thread) return;
       const row = items().find((it) => it.id === itemId);
@@ -5320,15 +5857,205 @@ function createContinueUnavailable(repository?: ChatSettingsRepository) {
   };
 }
 
+/** Per-agent usage reading consent: gates reading local session history, sign-in accounts, and live quota
+ * until the user explicitly chooses which agents to allow (or declines). */
+function createUsageConsent(
+  repository: ChatSettingsRepository | undefined,
+  source: DataSource,
+  machines: Signal<Machine[]>,
+  allMachines: () => Machine[],
+  connection: Signal<ConnectionState>,
+  onSaved: (allowed: readonly RuntimeId[], syncedMachines: boolean) => Promise<void>,
+) {
+  const localPref = signal<UsageConsentPreference | null>(source.initialUsageConsent ?? null);
+  const loaded = signal<boolean>(source.initialUsageConsent !== undefined);
+  const saving = signal(false);
+  const error = signal<string | null>(null);
+  const pending = signal<ReadonlyMap<string, PendingMachineConsent>>(new Map());
+  let touched = false;
+
+  const ready = source.initialUsageConsent !== undefined
+    ? Promise.resolve()
+    : Promise.all([
+        Promise.resolve().then(() => repository?.readUsageConsent()).catch(() => null),
+        Storage.getItem(USAGE_CONSENT_STORAGE_KEY).then((raw) => readUsageConsent(raw)).catch(() => null),
+      ]).then(([fromRepo, fromStorage]) => {
+        if (!touched) {
+          const saved = fromRepo ?? fromStorage;
+          if (saved) localPref.set(saved);
+        }
+        loaded.set(true);
+      });
+  let writes = ready;
+
+  const resolved = computed(() => loaded()
+    ? resolveUsageConsent(machines(), localPref(), pending())
+    : { decided: false, allowedRuntimes: [] as RuntimeId[] });
+  const decided = () => resolved().decided;
+  const allowedRuntimes = () => resolved().allowedRuntimes;
+  const needsPrompt = () => loaded() && !resolved().decided;
+  const denied = () => loaded() && resolved().decided && resolved().allowedRuntimes.length === 0;
+  const canReadUsage = () => loaded() && resolved().decided && resolved().allowedRuntimes.length > 0;
+  const agents = computed(() => consentAgentsForMachines(machines()));
+  const authorizedMachines = (roster: () => Machine[]) => computed(() => {
+    const cur = resolved();
+    const overrides = pending();
+    return roster().map((m) => filterMachineForUsage(m, cur, overrides));
+  });
+  const machinesForUsage = authorizedMachines(machines);
+  const allMachinesForUsage = authorizedMachines(allMachines);
+  const isRuntimeAllowed = (id: RuntimeId) => {
+    const cur = resolved();
+    return cur.decided && cur.allowedRuntimes.includes(id);
+  };
+
+  const persistLocal = (pref: UsageConsentPreference) => {
+    localPref.set(pref);
+    const serialized = serializeUsageConsent(pref);
+    writes = writes
+      .then(async () => {
+        await Storage.setItem(USAGE_CONSENT_STORAGE_KEY, serialized).catch(() => {});
+        if (repository) await repository.writeUsageConsent(pref).catch(() => {});
+      })
+      .catch(() => {});
+  };
+
+  const sendToMachine = async (machine: Machine, allowed: readonly RuntimeId[]): Promise<number | null> => {
+    const setConsent = source.commandActions?.setUsageConsent;
+    const current = effectiveMachineConsent(machine, pending());
+    if (!setConsent || !current) return null;
+    try {
+      await setConsent(machine.id, [...allowed], current.revision);
+      return current.revision + 1;
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "stale_revision") {
+        const fresh = await source.machines().catch(() => []);
+        const latest = fresh.find((m) => m.id === machine.id)?.machineSettings?.usageConsent;
+        if (latest) {
+          await setConsent(machine.id, [...allowed], latest.revision);
+          return latest.revision + 1;
+        }
+      }
+      throw err;
+    }
+  };
+
+  const submit = async (allowed: readonly RuntimeId[]): Promise<boolean> => {
+    if (saving()) return false;
+    const normalized = normalizeAllowedRuntimes(allowed);
+    const next: UsageConsentPreference = { decided: true, allowedRuntimes: normalized };
+    saving.set(true);
+    error.set(null);
+    touched = true;
+    try {
+      const targets = source.commandActions?.setUsageConsent && connection() === "connected"
+        ? machines().filter((m) => m.online && !m.presenceUnknown && !!m.machineSettings?.usageConsent)
+        : [];
+      let succeeded = 0;
+      const nextPending = new Map(pending());
+      for (const machine of targets) {
+        try {
+          const minRevision = await sendToMachine(machine, normalized);
+          if (minRevision !== null) {
+            succeeded++;
+            nextPending.set(machine.id, { allowedRuntimes: normalized, minRevision });
+          }
+        } catch {
+          // Tracked below: fail only if no reachable target accepted the command.
+        }
+      }
+      if (targets.length > 0 && succeeded === 0) {
+        error.set(USAGE_CONSENT_COPY.saveFailed);
+        return false;
+      }
+      if (succeeded > 0) pending.set(nextPending);
+      persistLocal(next);
+      await onSaved(normalized, succeeded > 0);
+      return true;
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const deny = () => submit([]);
+
+  const setRuntimeAllowed = (id: RuntimeId, allowed: boolean) => {
+    const cur = new Set(resolved().allowedRuntimes);
+    if (allowed) cur.add(id);
+    else cur.delete(id);
+    return submit([...cur]);
+  };
+
+  return {
+    loaded,
+    ready,
+    settled: () => writes,
+    saving,
+    error,
+    resolved,
+    decided,
+    allowedRuntimes,
+    needsPrompt,
+    denied,
+    canReadUsage,
+    agents,
+    machinesForUsage,
+    allMachinesForUsage,
+    canImportFrom: (machine: Machine) => canReadUsage() && allowedRuntimes().some(
+      id => isRuntimeUsageAllowedOnMachine(machine, id, resolved(), pending()),
+    ),
+    isRuntimeAllowed,
+    submit,
+    deny,
+    setRuntimeAllowed,
+  };
+}
+
+function createRetiredMachines(repository?: ChatSettingsRepository) {
+  const saved = signal<ReadonlySet<MachineId>>(new Set());
+  const loaded = Promise.resolve().then(() => repository?.readRetiredMachines()).then(read => {
+    if (read?.length) saved.update(now => new Set([...read, ...now]));
+  }, () => {});
+  let writes = loaded;
+  const write = () => {
+    if (repository) writes = writes.then(() => repository.writeRetiredMachines([...untracked(saved)])).catch(() => {});
+  };
+  return {
+    ids: () => saved(),
+    has: (id: MachineId) => saved().has(id),
+    loaded,
+    settled: () => writes,
+    retire(id: MachineId) {
+      if (untracked(saved).has(id)) return;
+      saved.update(now => new Set([...now, id]));
+      write();
+    },
+    restore(id: MachineId) {
+      if (!untracked(saved).has(id)) return;
+      saved.update(now => {
+        const next = new Set(now);
+        next.delete(id);
+        return next;
+      });
+      write();
+    },
+  };
+}
+
 type StoreDirectory = {
   attachmentExporter?: AttachmentExporter | undefined;
   machines: Signal<Machine[]>;
+  usageConsent?: ReturnType<typeof createUsageConsent>;
+  rawMachines?: Signal<Machine[]>;
+  retiredMachines?: ReturnType<typeof createRetiredMachines>;
+  verifiedLogins?: Signal<ReadonlyMap<MachineId, ReadonlySet<string>>>;
   threadIndex: Signal<ThreadSummary[]>;
   split: ReturnType<typeof createSplit>;
   composerShortcut: Partial<Record<"main" | "right", { modEnter: () => void; modShiftEnter: () => void }>>;
   composerDrafts?: ReturnType<typeof createComposerDrafts> | undefined;
   chatSettingsOpen: Signal<boolean>;
   requestedSettingsSection: Signal<string | null>;
+  requestedSettingsMachine?: Signal<string | null>;
   preferences: ReturnType<typeof createPreferences>;
   modelChoices: ReturnType<typeof createModelChoices>;
   workspaceChoices?: ReturnType<typeof createWorkspaceChoices>;

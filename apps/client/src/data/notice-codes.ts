@@ -190,3 +190,23 @@ export function presentNotice(data: Data): NoticePresentation {
 export function noticeLineText(presentation: Pick<NoticePresentation, "title" | "body">): string {
   return [presentation.title, presentation.body].filter(part => typeof part === "string" && part.trim()).join(" · ");
 }
+
+/**
+ * Reconciles live-worded notices (such as `runtime_auth_retry` saying "正在重试") with whether
+ * their owning run is still active so historical notices alongside a final failure read in past tense.
+ */
+export function settledNoticeCopy(
+  item: Pick<NoticeItem, "code" | "title" | "body" | "run">,
+  opts: { activeRun: string | null | undefined; working: boolean },
+): { title: string; body: string } {
+  if (item.code === "runtime_auth_retry") {
+    const retrying = item.run ? opts.activeRun === item.run : opts.working;
+    if (!retrying) {
+      return {
+        title: "运行时认证失败（重试已结束）",
+        body: "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。",
+      };
+    }
+  }
+  return { title: item.title, body: item.body };
+}

@@ -21,6 +21,13 @@ export interface LocalUsageHistory {
   extended?: { from: string; hourFrom: number; hourThrough: number; rows: UsageHourRow[]; hoursIncomplete?: true };
 }
 
+function quotaSourceRank(source: RateLimitState["source"]): number {
+  if (source === "probe") return 3;
+  if (source === "event") return 2;
+  if (source === "session_log") return 1;
+  return 0;
+}
+
 export function summarizeWindows(
   scoped: RateLimitState[],
 ): UsageSummaryAccount["windows"] {
@@ -32,7 +39,18 @@ export function summarizeWindows(
       if (entry.runtime === CODEX.id) return /^(codex:)?(primary|secondary)$/.test(entry.native);
       return true;
     });
-    const measured = accountWide.length === 1 ? accountWide[0] : undefined;
+    // Codex live probes report `codex:primary` / `codex:secondary` while local session logs may report
+    // `primary` / `secondary`. Normalize and deduplicate by picking the freshest observation (preferring live probe on tie).
+    const dedupedByKey = new Map<string, RateLimitState>();
+    for (const entry of accountWide) {
+      const key = entry.runtime === CODEX.id ? entry.native.replace(/^codex:/, "") : entry.native;
+      const prev = dedupedByKey.get(key);
+      if (!prev || entry.at > prev.at || (entry.at === prev.at && quotaSourceRank(entry.source) > quotaSourceRank(prev.source))) {
+        dedupedByKey.set(key, entry);
+      }
+    }
+    const deduped = [...dedupedByKey.values()];
+    const measured = deduped.length === 1 ? deduped[0] : undefined;
     const limit = measured ?? entries.filter(entry => entry.limited)
       .reduce<RateLimitState | undefined>((latest, next) =>
         !latest || (next.resetAt ?? Infinity) > (latest.resetAt ?? Infinity) ? next : latest, undefined);

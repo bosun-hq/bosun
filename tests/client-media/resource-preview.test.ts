@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { ProtocolError, type CommandEnvelope } from "@bosun/protocol";
 import { FileCommandClient } from "../../apps/client/src/commands/file-client";
-import { sha256Hex } from "../../apps/client/src/data/attachments";
+import { localUrl, sha256Hex } from "../../apps/client/src/data/attachments";
 import {
   detectMagicFile,
   extensionOf,
@@ -10,12 +10,14 @@ import {
   validateRasterBytes,
 } from "../../apps/client/src/data/media-safety";
 import {
+  DEFAULT_PREVIEW_CACHE_MAX_BYTES,
   EncryptedPreviewCache,
   registerPreviewCache,
   wipeAllPreviewCaches,
 } from "../../apps/client/src/data/preview-cache";
 import {
   classifyResourceError,
+  DEFAULT_LIVE_HANDLE_MAX_BYTES,
   MachineReadScheduler,
   MAX_CONCURRENT_READS_PER_MACHINE,
   ResourcePreviewManager,
@@ -246,6 +248,36 @@ describe("P2.6-C unified ResourcePreviewManager (concurrency cap=2, 12-image cap
       warn.mockRestore();
       mgr.dispose();
     }
+  });
+
+  test.each(["second-ready", "both-stall", "sign-out"])("bounded generated preview handles %s", async mode => {
+    const signals: AbortSignal[] = [];
+    const mgr = new ResourcePreviewManager({
+      source: {
+        connection: () => "connected",
+        async readAttachment(_thread: string, _item: string, _id: string, scope: AbortSignal) {
+          signals.push(scope);
+          if (signals.length === 1 || mode === "both-stall") return new Promise<never>(() => {});
+          return { bytes: PNG_A, name: "poster.png", mime: "image/png" };
+        },
+      } as unknown as DataSource, isMachineOnline: () => true,
+    });
+    const image = { kind: "attachment" as const, threadId: "fixture", itemId: "tool", attachmentId: "att", name: "poster.png" };
+    try {
+      const pending = mgr.loadRasterImage(image, { previewDeadlineMs: 30 });
+      if (mode === "sign-out") mgr.wipeForAccount();
+      const result = await pending;
+      expect(signals[0]!.aborted).toBe(true);
+      expect(signals.length).toBe(mode === "sign-out" ? 1 : 2);
+      if (mode === "second-ready") {
+        expect(result).toMatchObject({ phase: "ready", bytes: PNG_A });
+        expect((await mgr.loadRasterImage(image)).phase).toBe("ready");
+        expect(signals).toHaveLength(2);
+      } else {
+        expect(result).toMatchObject({ phase: "error", retryable: true, code: mode === "sign-out" ? "cancelled" : "not_synced" });
+        expect(mgr.liveHandleCount()).toBe(0);
+      }
+    } finally { mgr.dispose(); }
   });
 
   test("sign-out during local preview creation revokes the late attachment URL", async () => {
@@ -812,5 +844,78 @@ describe("R3 Media Review Regressions (H2, H4, H5, H6, M1, M6, M7, L1-L3)", () =
       width: 1,
       height: 1,
     });
+  });
+
+  test("Memory diet: default cache & live Blob handle caps are 64 MiB and evictInactive/trimTo revoke ObjectURLs promptly", async () => {
+    expect(DEFAULT_PREVIEW_CACHE_MAX_BYTES).toBe(64 * 1024 * 1024);
+    expect(DEFAULT_LIVE_HANDLE_MAX_BYTES).toBe(64 * 1024 * 1024);
+
+    // EncryptedPreviewCache.trimTo evicts LRU entries down to target bytes
+    const cache = new EncryptedPreviewCache();
+    expect(cache.maxBytes).toBe(64 * 1024 * 1024);
+    const digests: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const payload = new Uint8Array(400).fill(i + 1);
+      const dig = await sha256Hex(payload);
+      digests.push(dig);
+      cache.put("t1", dig, payload, { name: `p${i}.bin`, mime: "application/octet-stream", bytes: payload.length }, { projectPath: `docs/p${i}.bin` });
+    }
+    const evictedCount = cache.trimTo(900);
+    expect(evictedCount).toBeGreaterThanOrEqual(2);
+    expect(cache.bytesUsed()).toBeLessThanOrEqual(900);
+    expect(cache.get("t1", digests[0]!)).toBeNull();
+    expect(cache.get("t1", digests[3]!)).not.toBeNull();
+    expect(cache.projectPathCount()).toBe(cache.entryCount());
+
+    // ResourcePreviewManager defaults to 64 MiB live handle cap and revokes URLs on evictInactive / trimTo
+    const revokedUrls: string[] = [];
+    const revokeSpy = spyOn(URL, "revokeObjectURL").mockImplementation((url: string) => {
+      revokedUrls.push(url);
+    });
+    const mgr = new ResourcePreviewManager({
+      source: {
+        connection: () => "connected",
+        readAttachment: async (threadId: string) => ({
+          bytes: threadId === "thr-a" ? PNG_A : PNG_B,
+          name: `${threadId}.png`,
+          mime: "image/png",
+        }),
+      } as unknown as DataSource,
+      isMachineOnline: () => true,
+    });
+    try {
+      expect(mgr.maxLiveHandleBytes).toBe(64 * 1024 * 1024);
+      const a = await mgr.loadRasterImage({ kind: "attachment", threadId: "thr-a", itemId: "i1", attachmentId: "a1", name: "thr-a.png" });
+      const b = await mgr.loadRasterImage({ kind: "attachment", threadId: "thr-b", itemId: "i2", attachmentId: "a2", name: "thr-b.png" });
+      expect(a.phase).toBe("ready");
+      expect(b.phase).toBe("ready");
+      expect(mgr.liveHandleCount()).toBe(2);
+      const urlA = a.phase === "ready" ? (localUrl(a.local) ?? "") : "";
+      const urlB = b.phase === "ready" ? (localUrl(b.local) ?? "") : "";
+      expect(urlA.startsWith("blob:")).toBe(true);
+      expect(urlB.startsWith("blob:")).toBe(true);
+
+      // Switching active thread to thr-b releases thr-a's ObjectURL while keeping encrypted cache intact
+      const evicted = mgr.evictInactive(new Set(["thr-b"]));
+      expect(evicted).toBe(1);
+      expect(mgr.liveHandleCount()).toBe(1);
+      expect(revokedUrls).toContain(urlA);
+      expect(revokedUrls).not.toContain(urlB);
+      expect(mgr.cache.entryCount()).toBe(2);
+
+      // trimTo(0) releases remaining active live handle
+      expect(mgr.trimTo(0)).toBe(1);
+      expect(mgr.liveHandleCount()).toBe(0);
+      expect(mgr.liveHandleTotalBytes()).toBe(0);
+      expect(revokedUrls).toContain(urlB);
+
+      // Re-opening thr-a rebuilds a fresh ObjectURL cleanly from the encrypted cache
+      const reloaded = await mgr.loadRasterImage({ kind: "attachment", threadId: "thr-a", itemId: "i1", attachmentId: "a1", name: "thr-a.png" });
+      expect(reloaded.phase).toBe("ready");
+      expect(mgr.liveHandleCount()).toBe(1);
+    } finally {
+      revokeSpy.mockRestore();
+      mgr.dispose();
+    }
   });
 });

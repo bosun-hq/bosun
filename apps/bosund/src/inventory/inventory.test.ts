@@ -81,20 +81,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-test("nothing installed: every runtime is runtime_unavailable", async () => {
+test("nothing installed: every active V1 runtime is runtime_unavailable", async () => {
   const { runtimes } = await probeRuntimes({ env: env(), ...hermetic });
   expect(runtimes.map((r) => [r.id, r.installed, r.health.failure?.class])).toEqual([
     ["claude", false, "runtime_unavailable"],
     ["codex", false, "runtime_unavailable"],
-    ["dsh", false, "runtime_unavailable"],
     ["agy", false, "runtime_unavailable"],
-    ["cursor", false, "runtime_unavailable"],
-    ["opencode", false, "runtime_unavailable"],
-    ["grok", false, "runtime_unavailable"],
-    ["kiro", false, "runtime_unavailable"],
-    ["pi", false, "runtime_unavailable"],
-    ["muse", false, "runtime_unavailable"],
-    ["fx", false, "runtime_unavailable"],
   ]);
 });
 
@@ -140,7 +132,13 @@ test("finds the CLIs, reads version, login and an opaque account id per runtime"
     version: "0.169.0-alpha.11.1", login: "logged_in",
     accounts: [{ id: accountId("codex", codexAccountKey("user-fixture", "acct-fixture")), plan: "pro", method: "chatgpt", label: EMAIL }],
   });
-  expect(byId.dsh).toMatchObject({ version: "0.2.2-rc.5", login: "logged_in", accounts: [], health: { ok: true } });
+  expect(byId.dsh).toBeUndefined();
+  const explicitDsh = await probeRuntimes({
+    env: { ...env({ CLAUDE_CONFIG_DIR: join(root, "inherited") }),
+      DEEPSEEK_BASE_URL: "fixture", DEEPSEEK_SEARCH_BASE_URL: "fixture", CUSTOM_GATEWAY_TOKEN: "fixture" },
+    ...hermetic, readCodexAccount: fakeReader,
+  }, undefined, "dsh");
+  expect(explicitDsh.runtimes[0]).toMatchObject({ id: "dsh", version: "0.2.2-rc.5", login: "logged_in", accounts: [], health: { ok: true } });
   expect(rateLimits).toEqual([
     expect.objectContaining({ native: "codex:primary", windowMinutes: 10_080, utilization: 0.13, source: "probe" }),
   ]);
@@ -223,7 +221,8 @@ test("health is the CLI running; login state never makes a runtime unhealthy", a
   const byId = Object.fromEntries(runtimes.map((r) => [r.id, r]));
   expect(byId.claude).toMatchObject({ login: "unknown", health: { ok: true, failure: null } });
   expect(byId.codex).toMatchObject({ login: "unknown", accounts: [], health: { ok: true, failure: null } });
-  expect(byId.dsh?.health.failure).toMatchObject({ class: "runtime_unavailable", message: "--version exited with 3" });
+  const explicitDsh = await probeRuntimes({ env: env(), ...hermetic, readCodexAccount: failingReader }, undefined, "dsh");
+  expect(explicitDsh.runtimes[0]?.health.failure).toMatchObject({ class: "runtime_unavailable", message: "--version exited with 3" });
 });
 
 test("a known login without verified identity does not produce an account or inherit another account’s quota", async () => {
@@ -910,8 +909,5 @@ test("usage roots include custom Claude history and match the Codex launch accou
   expect(defaultUsageSources(inherited)).toEqual({
     claudeProjects: [join(home, ".claude", "projects"), join(root, "secondary", "projects")],
     codexSessions: [join(launch.env.CODEX_HOME!, "sessions"), join(launch.env.CODEX_HOME!, "archived_sessions")],
-    agyConversations: ["antigravity", "antigravity-cli", "antigravity-ide"].map(name => join(home, ".gemini", name, "conversations")),
-    opencodeDb: join(home, ".local", "share", "opencode", "opencode.db"),
-    grokSessions: join(home, ".grok", "sessions"),
   });
 });

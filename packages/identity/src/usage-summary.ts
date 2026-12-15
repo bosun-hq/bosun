@@ -69,6 +69,8 @@ export interface UsageSummaryAccount {
 export interface UsageSummary {
   v: 1;
   accounts: UsageSummaryAccount[];
+  /** Account-key-scoped physical log-source identifiers (`logsrc_*`) per runtime. */
+  sources?: Partial<Record<UsageRuntime, string>>;
   history?: {
     at: number;
     from: string;
@@ -82,15 +84,15 @@ export interface UsageSummary {
   modelBreakdown?: UsageModelBreakdown;
 }
 
-const CODEX_MODEL_ID = /^(gpt-[0-9]{1,4}(\.[0-9]{1,4}){0,2}(-(codex(-(mini|spark|max))?|mini|nano|pro|astra|sol|terra|luna))?|o[0-9]{1,4}(-(mini|pro))?|codex-mini)$/;
+const CODEX_MODEL_ID = /^(gpt-[0-9]{1,4}(\.[0-9]{1,4}){0,2}(-(codex(-(mini|spark|max))?|mini|nano|pro|astra|sol|terra|luna))?|o[0-9]{1,4}(-(mini|pro))?|codex-mini|codex-auto-review)$/;
+const AGY_MODEL_ID = /^(?:gemini|claude|gpt)-[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
 
 export function isUsageModelId(runtime: UsageRuntime, value: unknown): value is string {
   if (typeof value !== "string" || value.length > 96) return false;
   if (runtime === "claude") return isPublicClaudeModelId(value);
   // Custom deployments can contain private names. Native history may publish
-  // only these public catalog labels. Other models still count in totals.
-  if (runtime === "agy") return ["gemini-4-neon", "gemini-4-hydrogen-tiered-high", "gemini-4-carbon",
-    "gemini-3.8-flash"].includes(value);
+  // only recognized public catalog labels. Other models still count in totals.
+  if (runtime === "agy") return AGY_MODEL_ID.test(value);
   if (runtime === "opencode") return ["deepseek-v4.1-flash-free", "minimaxai/minimax-m3.1-flash",
     "muse-ember-1.1-free"].includes(value);
   if (runtime === "grok") return value === "grok-4.7-build";
@@ -138,6 +140,22 @@ function knownRuntime(value: unknown): value is UsageRuntime {
 
 function alias(value: unknown): value is string {
   return typeof value === "string" && /^use_[a-z2-7]{26}$/.test(value);
+}
+
+export function isUsageLogSourceId(value: unknown): value is string {
+  return typeof value === "string" && /^logsrc_[a-z2-7]{26}$/.test(value);
+}
+
+function readSources(value: unknown): Partial<Record<UsageRuntime, string>> | undefined {
+  if (value === undefined) return undefined;
+  const raw = object(value);
+  if (!raw) return undefined;
+  const out: Partial<Record<UsageRuntime, string>> = {};
+  for (const [runtime, id] of Object.entries(raw)) {
+    if (!knownRuntime(runtime) || !isUsageLogSourceId(id)) return undefined;
+    out[runtime] = id;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function readBuckets<Key extends "day" | "hour", Start extends string | number>(
@@ -268,6 +286,17 @@ export function readUsageSummary(value: unknown, publishedAt: number): UsageSumm
         .sort((a, b) => b.hour - a.hour || compareUsageModelBuckets(a, b)).slice(0, USAGE_MODEL_HOUR_ROWS),
     };
   }
+  if (extra.sources) {
+    const nativeSources = Object.entries(extra.sources).filter(
+      ([rt]) => !USAGE_QUOTA_RUNTIMES.some(quotaRt => quotaRt === rt),
+    );
+    if (nativeSources.length) {
+      report.sources = {
+        ...report.sources,
+        ...Object.fromEntries(nativeSources),
+      };
+    }
+  }
   return report;
 }
 
@@ -302,7 +331,8 @@ function readReport(value: unknown, publishedAt: number): UsageSummary | null {
     accounts.push({ runtime: row.runtime, id: row.id, windows });
   }
 
-  if (body.history === undefined) return { v: 1, accounts };
+  const sources = readSources(body.sources);
+  if (body.history === undefined) return { v: 1, accounts, ...(sources && { sources }) };
   const history = object(body.history);
   if (!history) return null;
   const { at, from, through, foldedAccounts, days } = history;
@@ -327,7 +357,7 @@ function readReport(value: unknown, publishedAt: number): UsageSummary | null {
   const daysByModel = models && readModelBuckets<"day", string>(models.days, "day", USAGE_MODEL_DAY_ROWS, extended?.days ?? rows);
   const hoursByModel = models && readModelBuckets<"hour", number>(models.hours, "hour", USAGE_MODEL_HOUR_ROWS, extended?.hours ?? []);
   return {
-    v: 1, accounts, history: legacy, ...(extended && { extended }),
+    v: 1, accounts, ...(sources && { sources }), history: legacy, ...(extended && { extended }),
     ...(prior && { calendar: { from: earliest, days: prior } }),
     ...(daysByModel && hoursByModel && { modelBreakdown: { days: daysByModel, hours: hoursByModel } }),
   };

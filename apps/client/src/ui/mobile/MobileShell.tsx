@@ -67,7 +67,7 @@ export function MobileShell(props: {
     if (!section) return;
     untracked(() => {
       store.requestedSettingsSection.set(null);
-      if (section === "storage" || section === "privacy" || section === "account" || section === "chat" || section === "alerts" || section === "import") {
+      if (section === "storage" || section === "privacy" || section === "account" || section === "chat" || section === "alerts" || section === "import" || section === "usage-consent") {
         nav.dismiss();
         nav.push({ kind: "settings", page: section });
       }

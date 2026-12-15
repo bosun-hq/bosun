@@ -11,6 +11,7 @@ import { MOTION } from "./motion";
 import type { FishToken } from "./palette";
 import type { createReveal } from "./reveal";
 import { fishColor, fishText } from "./style";
+import { columnGroups } from "../../columnGroups";
 import { animateTo } from "../../motion";
 import { measured } from "../../measure";
 import { Legend, type LegendItem } from "./Legend";
@@ -319,16 +320,18 @@ export function FishPlot(props: FishPlotProps) {
             </Text>
           )}
         </Each>
-        <Each of={props.pointer === "move" ? [] : columns()} key={(i) => String(i)}>
-          {(i) => (
-            <View
-              testID={props.rowTestID?.(i())}
-              accessibilityLabel={props.rowLabel?.(i())}
-              onMouseEnter={() => state.hover.set(i())}
-              style={{ position: "absolute", left: geo().x0 + i() * geo().slot, top: geo().top, width: geo().slot, height: geo().height }}
-            />
-          )}
-        </Each>
+        <Each of={props.pointer === "move" ? [] : columnGroups(columns())} key="index">{group =>
+          <Each of={group()} key={(i) => String(i)}>
+            {(i) => (
+              <View
+                testID={props.rowTestID?.(i())}
+                accessibilityLabel={props.rowLabel?.(i())}
+                onMouseEnter={() => state.hover.set(i())}
+                style={{ position: "absolute", left: geo().x0 + i() * geo().slot, top: geo().top, width: geo().slot, height: geo().height }}
+              />
+            )}
+          </Each>
+        }</Each>
         <If when={props.missing && props.missingText && missingWidth() >= 64}>
           <Text
             testID={`${props.testID}-missing`}

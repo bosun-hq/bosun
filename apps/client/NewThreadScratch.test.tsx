@@ -4,6 +4,8 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { fixtureProjectRoute } from "./testing/project-route";
+import { threadCreateBody } from "./src/commands/thread-creation";
+import type { NewThread } from "./src/commands/types";
 
 const start = async (params: Record<string, string> = {}, width = 1440): Promise<App> => {
   const app = await open("./testing/NewThreadScratchApp.tsx", { platform: "macos", width, height: 900, clock: {}, host: { params } });
@@ -188,49 +190,84 @@ test("a machine that stops advertising scratch threads after the choice sends no
   expect(app.shows("id:project:none")).toBe(false);
 });
 
-test("desktop scratch creation sends the DSH profile only after consent", async () => {
-  const app = await start({ dsh: "1" });
+// The V1 picker only offers Claude Code, Codex and Antigravity. Legacy writers
+// can advertise DSH but must not make it selectable, even with its valid profile.
+for (const location of ["scratch", "project"] as const) {
+  test(`the ${location} picker hides legacy DSH and an Antigravity without its advertised profile`, async () => {
+    const app = await start({ dsh: "1", agy: "unavailable", ...(location === "project" && { projects: "1" }) });
+    if (location === "scratch") {
+      await app.press("id:location-pill");
+      await app.waitFor("id:project-picker");
+      await app.press("id:project:none");
+    }
+    await app.waitFor(location === "project" ? "id:topbar >> text:pay-gateway" : "id:topbar >> text:临时目录");
+    await app.press("id:runtime-pill");
+    await app.waitFor("id:model-runtime:Codex");
+    expect(app.shows("id:model-runtime:DSH")).toBe(false);
+    expect(app.shows("id:model-option:dsh-1")).toBe(false);
+    expect(app.shows("id:model-runtime:Antigravity")).toBe(false);
+    expect(app.shows("id:new-thread-profile-consent")).toBe(false);
+    expect(text(app)).not.toContain('"profile":"dsh_native_default"');
+  });
+}
+
+test("desktop scratch creation sends the Antigravity profile only after consent", async () => {
+  const app = await start({ agy: "1" });
   await app.press("id:location-pill");
   await app.waitFor("id:project-picker");
   await app.press("id:project:none");
   await app.press("id:runtime-pill");
-  await app.press("id:model-runtime:DSH");
-  await app.press("id:model-option:dsh-1");
+  await app.press("id:model-runtime:Antigravity");
+  await app.press("id:model-option:gemini-test");
   await app.type("id:new-thread-input", "profile scratch task");
   await app.press("id:start-project-thread");
   await app.waitFor("id:new-thread-profile-consent");
-  expect(text(app)).not.toContain('"profile":"dsh_native_default"');
+  expect(text(app)).not.toContain('"profile":"agy_native_default"');
+  expect(app.texts().some(line => line.includes('"machineId":'))).toBe(false);
+  expect(text(app)).toContain("在 Mac mini 上用 Antigravity 新建临时线程");
+  await app.press("id:new-thread-profile-cancel");
+  await app.waitFor("id:new-thread-profile-consent", { state: "gone" });
+  expect(app.value("id:new-thread-input")).toBe("profile scratch task");
+  expect(app.texts().some(line => line.includes('"machineId":'))).toBe(false);
+  await app.press("id:start-project-thread");
+  await app.waitFor("id:new-thread-profile-consent");
   await app.compose("id:new-thread-input", "ni");
   await app.press("id:new-thread-profile-confirm");
   expect(app.shows("id:new-thread-profile-consent")).toBe(true);
-  expect(text(app)).not.toContain('"profile":"dsh_native_default"');
+  expect(text(app)).not.toContain('"profile":"agy_native_default"');
+  expect(app.texts().some(line => line.includes('"machineId":'))).toBe(false);
   await app.compose("id:new-thread-input", "");
   await app.press("id:new-thread-profile-confirm");
   await app.waitFor("id:new-thread-view", { state: "gone" });
-  const route = app.texts().find(line => line.startsWith('{"machineId"'));
-  expect(JSON.parse(route ?? "{}")).toMatchObject({
-    machineId: "mini", projectId: null, runtime: "dsh", model: "dsh-1",
-    profile: "dsh_native_default", text: "profile scratch task",
+  const input = await fixtureProjectRoute(app) as NewThread;
+  expect(input).toMatchObject({
+    machineId: "mini", projectId: null, runtime: "agy", model: "gemini-test",
+    profile: "agy_native_default", text: "profile scratch task",
+  });
+  // Profile runtimes don't expose a mode picker. Verify the actual wire default.
+  expect(threadCreateBody(input, { thread: "thr_scratch", nonce: "nonce" })).toMatchObject({
+    op: "thread_create", project: null, runtime: "agy", profile: "agy_native_default", mode: "approval_required",
   });
 });
 
-for (const change of ["project", "machine", "runtime"] as const) {
-  test(`DSH consent closes when its ${change} changes before confirmation`, async () => {
-    const app = await start({ dsh: "1", change, ...(change === "project" && { projects: "1" }) });
+for (const change of ["project", "machine", "runtime", "profile"] as const) {
+  test(`Antigravity consent closes when its ${change} changes before confirmation`, async () => {
+    const app = await start({ agy: "1", change, ...(change === "project" && { projects: "1" }) });
     if (change !== "project") {
       await app.press("id:location-pill");
       await app.waitFor("id:project-picker");
       await app.press("id:project:none");
     }
     await app.press("id:runtime-pill");
-    await app.press("id:model-runtime:DSH");
-    await app.press("id:model-option:dsh-1");
+    await app.press("id:model-runtime:Antigravity");
+    await app.press("id:model-option:gemini-test");
     await app.type("id:new-thread-input", "profile task");
     await app.press("id:start-project-thread");
     await app.waitFor("id:new-thread-profile-consent");
     await app.keyboard.press("alt+v");
     await app.waitFor("id:new-thread-profile-consent", { state: "gone" });
     expect(app.value("id:new-thread-input")).toBe("profile task");
-    expect(text(app)).not.toContain('"runtime":"dsh"');
+    expect(text(app)).not.toContain('"runtime":"agy"');
+    expect(app.texts().some(line => line.includes('"machineId":'))).toBe(false);
   });
 }

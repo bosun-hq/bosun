@@ -43,3 +43,30 @@ test("sorting a collapsed table takes the first 10 of the sorted order; the choi
   expect(names(app).slice(0, 3)).toEqual(["item_1", "item_2", "item_3"]);
   expect(app.shows("label:收起")).toBe(true);
 });
+
+test("streaming checkpoint tables stay out of ScrollView while settled table cells expose link and cell context menus", async () => {
+  const app = await open("./testing/LongTableApp.tsx", {
+    platform: "macos",
+    width: 960,
+    height: 900,
+    clock: {},
+    host: { params: { mode: "stream" } },
+  });
+  await app.waitFor("id:snap-scroll-keys");
+  await app.waitFor("id:row:ltbl-settled");
+  await app.press("id:snap-scroll-keys");
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("keys:")));
+  const keys = app.texts().find((t) => t.startsWith("keys:")) ?? "";
+  expect(keys).toContain("bosun-table:ltbl-settled");
+  expect(keys).not.toContain("bosun-table:ltbl-ckpt");
+
+  await app.rightClick("id:row:ltbl-settled >> text:TK-101 >> nth=0");
+  expect(app.menu()?.map((item) => item.label)).toEqual(["打开链接", "复制链接", "复制文本", "复制表格（CSV）"]);
+  await app.chooseMenuItem("复制链接");
+  expect(app.clipboard()).toBe("https://example.com/tk/101");
+
+  await app.rightClick("id:row:ltbl-settled >> text:表格说明文本");
+  expect(app.menu()?.map((item) => item.label)).toEqual(["复制单元格", "复制表格（CSV）"]);
+  await app.chooseMenuItem("复制单元格");
+  expect(app.clipboard()).toBe("表格说明文本");
+});

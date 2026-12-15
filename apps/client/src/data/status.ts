@@ -6,7 +6,8 @@ import { clockText, pastClockText, resetText } from "./reset-time";
 import type { MachineQuota } from "./usage-quota";
 import { linkedChild } from "./pending-approvals";
 import type { Machine, MachineId, Runtime, ThreadId, ThreadSummary, WaitingKind } from "./types";
-import { RUNTIMES, runtimeByLabel, runtimeNames, USAGE_RUNTIMES } from "./runtime-registry";
+import { isVisibleRuntime, isVisibleRuntimeLabel, runtimeByLabel, runtimeNames, USAGE_RUNTIMES, VISIBLE_RUNTIMES } from "./runtime-registry";
+import { hasCurrentQuotaGroups, isLowRemaining, isWindowCurrent, shortWindowLabel } from "./quota-view-model";
 import { visibleRuntimes } from "../models";
 import { sourceBalance } from "./usageModel";
 import { compactNumber } from "../ui/charts/fish/scale";
@@ -147,12 +148,12 @@ export function quotaState(account: StatusAccount): "normal" | "warning" | "limi
   if (account.limited) return "limited";
   if ((account.billing === "window" && !account.windows.length) ||
     (account.billing === "metered" && !account.spentToday)) return "unknown";
-  return account.windows.some((w) => w.used !== null && w.used >= 0.85) ? "warning" : "normal";
+  return account.windows.some((w) => w.used !== null && isLowRemaining(1 - w.used)) ? "warning" : "normal";
 }
 
 /** The most urgent account for the compact summary. The popover shows every account. */
 export function runtimeAccounts(accounts: StatusAccount[]): StatusAccount[] {
-  return RUNTIMES.flatMap(({label: runtime}) => {
+  return VISIBLE_RUNTIMES.flatMap(({label: runtime}) => {
     const matching = accounts.filter((account) => account.runtime === runtime);
     const weight = (a: StatusAccount) => {
       if (quotaState(a) === "unknown") return -1;
@@ -305,13 +306,21 @@ export function runtimeRemaining(machine: Machine | null | undefined, runtime: R
   const row = visibleRuntimes(machine).find(rt => runtimeNames[rt.id] === runtime);
   if (!row || !machine?.online || machine.presenceUnknown) return null;
   if (row.limits.some(limit => limit.limited && limit.remaining === null && runtimeLimitIsCurrent(limit, now))) return null;
+  const groupWindows = (row.quotaGroups ?? []).flatMap(group => group.windows.filter(w => isWindowCurrent(w, now)));
+  if (groupWindows.some(w => w.limited && w.remaining === null)) return null;
+  const groupRem = groupWindows.flatMap(w => w.remaining !== null ? [w.remaining] : []);
+  const accountRem = (machine.usage?.accounts ?? [])
+    .filter(account => account.runtime === row.id)
+    .flatMap(account => account.windows.flatMap(w =>
+      w.observedAt <= now && runtimeLimitIsCurrent(w, now) && w.remaining !== null ? [w.remaining] : []));
   const limits = row.limits.flatMap(limit =>
     (limit.observedAt === undefined || limit.observedAt <= now) && runtimeLimitIsCurrent(limit, now) && limit.remaining !== null
       ? [limit.remaining] : []);
-  const native = (row.nativeUsage ?? []).flatMap(item =>
+  const native = groupRem.length ? [] : (row.nativeUsage ?? []).flatMap(item =>
     item.unit === "%" && item.at <= now && runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now)
       ? [item.value / 100] : []);
-  return limits.length || native.length ? clampShare(Math.min(...limits, ...native)) : null;
+  const all = [...groupRem, ...accountRem, ...limits, ...native];
+  return all.length ? clampShare(Math.min(...all)) : null;
 }
 
 export type StatusReading = {
@@ -330,7 +339,7 @@ export type StatusReading = {
 };
 
 export function lowRemaining(row: StatusReading) {
-  return !row.stale && (row.limited || (row.remaining != null && row.remaining <= 1 - 0.85));
+  return !row.stale && isLowRemaining(row.remaining ?? null, !!row.limited);
 }
 
 function accountReading(account: StatusAccount, now: number): StatusReading {
@@ -375,14 +384,29 @@ function machineReadings(summary: StatusReading, samples: NativeReading[]) {
  * A login on another machine never makes a hidden machine's account visible. */
 export function statusReadings(machines: readonly Machine[], all: readonly StatusAccount[], now: number,
   previousLogins?: ReadonlyMap<MachineId, ReadonlySet<string>>) {
-  const hosts = machines.map(machine => ({ machine, runtimes: visibleRuntimes(machine) }));
+  const hosts = machines
+    .filter(machine => machine.online && !machine.presenceUnknown)
+    .map(machine => ({ machine, runtimes: visibleRuntimes(machine) }));
+  const hasDirectQuota = (host: (typeof hosts)[number], runtime: Runtime) => {
+    const rt = host.runtimes.find(candidate => runtimeNames[candidate.id] === runtime);
+    if (!rt) return false;
+    if (hasCurrentQuotaGroups(rt, now)) return true;
+    const hasAccountWindows = (host.machine.usage?.accounts ?? []).some(acc =>
+      acc.runtime === rt.id && acc.windows.some(w => w.observedAt <= now && runtimeLimitIsCurrent(w, now)));
+    if (hasAccountWindows) return true;
+    return (rt.nativeUsage ?? []).some(item =>
+      item.unit === "%" && item.at <= now + USAGE_CLOCK_SKEW_MS &&
+      runtimeLimitIsCurrent({ resetAt: item.resetAt ?? null, observedAt: item.at }, now));
+  };
   const accounts = all.flatMap(account => {
+    if (!isVisibleRuntimeLabel(account.runtime)) return [];
+    const empty = !account.windows.length && !account.limited && !account.spentToday && !account.scheduledContinues?.length;
     // A login alone is not a quota measurement. Only live quota readers can retry
     // a missing window. Native usage and configured sources are collected below.
-    if (!runtimeByLabel(account.runtime)?.usage.liveQuota && !account.windows.length &&
-        !account.limited && !account.spentToday && !account.scheduledContinues?.length) return [];
+    if (!runtimeByLabel(account.runtime)?.usage.liveQuota && empty) return [];
     const ids = account.machines.filter(id => hosts.some(h => h.machine.id === id &&
-      h.runtimes.some(rt => runtimeNames[rt.id] === account.runtime)));
+      h.runtimes.some(rt => runtimeNames[rt.id] === account.runtime) &&
+      (!empty || !hasDirectQuota(h, account.runtime))));
     return ids.length ? [{ ...account, machines: ids }] : [];
   });
   const rows = new Map<Runtime, StatusReading>();
@@ -419,22 +443,48 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
     if (context && context.size > 0) {
       remember({ ...origin, at: context.at, value: percent(clampShare(context.used / context.size)), period: "上下文", description: "已用上下文" });
     }
-    for (const item of rt.nativeUsage ?? []) {
-      if (!item.label.trim() || !Number.isFinite(item.value) || item.value < 0 || (item.unit === "%" && item.value > 100) ||
-          !Number.isSafeInteger(item.at) || item.at <= 0 || item.at > now + USAGE_CLOCK_SKEW_MS ||
-          (item.resetAt != null && !runtimeLimitIsCurrent({ resetAt: item.resetAt }, now))) continue;
-      const shared = { ...origin, at: item.at, description: item.label };
-      const period = item.resetAt ? resetIn(item.resetAt, now) : shortPeriod(item.label);
-      let row: NativeReading["row"];
-      if (item.unit === "%") {
-        const remaining = clampShare(item.value / 100);
-        const stale = item.resetAt == null && staleObservation(item.at, now);
-        row = { ...shared, remaining, stale, value: percent(remaining), period: stale ? "上次" : period };
-      } else row = { ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") };
-      remember(row);
-      const samples = native.get(runtime) ?? [];
-      samples.push({ row, unit: item.unit, resetAt: item.resetAt });
-      native.set(runtime, samples);
+    const hasStructuredGroups = hasCurrentQuotaGroups(rt, now);
+    if (hasStructuredGroups) {
+      for (const group of rt.quotaGroups ?? []) {
+        for (const w of group.windows) {
+          if (!isWindowCurrent(w, now)) continue;
+          const remaining = w.remaining === null ? null : clampShare(w.remaining);
+          const stale = !w.limited && w.observedAt !== undefined && staleObservation(w.observedAt, now);
+          const period = stale ? "上次" : w.notStarted ? "未开始" : w.limited || w.resetAt != null ? resetIn(w.resetAt, now) :
+            w.window === "weekly" ? "周" : w.window === "five_hour" ? "5h" : "";
+          const description = [group.label, shortWindowLabel(w.window)].filter(Boolean).join(" · ");
+          remember({ ...origin, at: w.observedAt ?? 0, stale, limited: w.limited, remaining, value: percent(remaining), period, description });
+        }
+      }
+    } else {
+      for (const acc of machine.usage?.accounts ?? []) {
+        if (acc.runtime !== rt.id) continue;
+        for (const w of acc.windows) {
+          if (w.observedAt > now || !runtimeLimitIsCurrent(w, now)) continue;
+          const remaining = w.remaining === null ? null : clampShare(w.remaining);
+          const stale = !w.limited && staleObservation(w.observedAt, now);
+          const period = stale ? "上次" : w.limited || w.resetAt != null ? resetIn(w.resetAt, now) :
+            w.window === "weekly" ? "周" : w.window === "five_hour" ? "5h" : "";
+          remember({ ...origin, at: w.observedAt, stale, limited: w.limited, remaining, value: percent(remaining), period, description: shortWindowLabel(w.window) });
+        }
+      }
+      for (const item of rt.nativeUsage ?? []) {
+        if (!item.label.trim() || !Number.isFinite(item.value) || item.value < 0 || (item.unit === "%" && item.value > 100) ||
+            !Number.isSafeInteger(item.at) || item.at <= 0 || item.at > now + USAGE_CLOCK_SKEW_MS ||
+            (item.resetAt != null && !runtimeLimitIsCurrent({ resetAt: item.resetAt }, now))) continue;
+        const shared = { ...origin, at: item.at, description: item.label };
+        const period = item.resetAt ? resetIn(item.resetAt, now) : shortPeriod(item.label);
+        let row: NativeReading["row"];
+        if (item.unit === "%") {
+          const remaining = clampShare(item.value / 100);
+          const stale = item.resetAt == null && staleObservation(item.at, now);
+          row = { ...shared, remaining, stale, value: percent(remaining), period: stale ? "上次" : period };
+        } else row = { ...shared, value: compactCount(item.value), period: period || (item.unit === "次" ? "次" : "Token") };
+        remember(row);
+        const samples = native.get(runtime) ?? [];
+        samples.push({ row, unit: item.unit, resetAt: item.resetAt });
+        native.set(runtime, samples);
+      }
     }
     for (const source of machine.machineSettings?.usageSources ?? []) {
       const { at } = source;
@@ -462,9 +512,16 @@ export function statusReadings(machines: readonly Machine[], all: readonly Statu
   // Keep only the identity of verified runtime rows across an inconclusive probe.
   // Never carry a percentage, account or token counter across an unknown login.
   const logins = new Map<MachineId, Set<string>>();
+  for (const machine of machines) {
+    if (!machine.online || machine.presenceUnknown) {
+      const prev = previousLogins?.get(machine.id);
+      if (prev?.size) logins.set(machine.id, new Set(prev));
+    }
+  }
   for (const { machine, runtimes } of hosts) {
     const known = new Set<string>();
     for (const rt of machine.runtimes ?? []) {
+      if (!isVisibleRuntime(rt.id)) continue;
       const runtime = runtimeNames[rt.id];
       if (!runtimeByLabel(runtime)?.usage.liveQuota || rt.apiKeyAuth || rt.login === "logged_out" ||
           ("installed" in rt && rt.installed !== true) || machine.machineSettings?.runtimePreferences?.disabled.includes(rt.id)) continue;

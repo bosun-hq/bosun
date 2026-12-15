@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BLOB_CHUNK_SIZE, BLOB_LIMIT, listProjectTree, readProjectBlob, readProjectFile, TEXT_LIMIT } from "./index.ts";
+import {
+  BLOB_CHUNK_SIZE, BLOB_LIMIT, configureFileWorkerPool, FILE_WORKER_IDLE_MS, FILE_WORKER_POOL_MAX,
+  fileWorkerPoolStats, listProjectTree, readProjectBlob, readProjectFile, TEXT_LIMIT,
+} from "./index.ts";
 
 let workspace: string;
 let root: string;
@@ -116,4 +119,47 @@ test("marks the directory cut at maximum tree depth", async () => {
   let newest = tree.entries.find((entry) => entry.name === "deep");
   while (newest?.kind === "directory" && newest.children.length) newest = newest.children[0];
   expect(newest).toEqual({ kind: "directory", name: "deep", children: [], truncated: true });
+});
+
+test("reuses a bounded worker pool (max 2) across calls and shuts down idle workers", async () => {
+  expect(FILE_WORKER_POOL_MAX).toBe(2);
+  expect(FILE_WORKER_IDLE_MS).toBe(30_000);
+  configureFileWorkerPool({ shutdown: true, maxWorkers: FILE_WORKER_POOL_MAX, idleMs: 80 });
+  try {
+    await Bun.write(join(root, "src", "a.txt"), "hello a");
+    await Bun.write(join(root, "src", "b.txt"), "hello b");
+    // Run 8 concurrent operations: pool must spawn at most 2 workers total and reuse them.
+    const results = await Promise.all([
+      readProjectFile(root, "src/a.txt"),
+      readProjectFile(root, "src/b.txt"),
+      listProjectTree(root),
+      readProjectFile(root, "src/a.txt"),
+      readProjectFile(root, "src/b.txt"),
+      listProjectTree(root),
+      readProjectFile(root, "src/a.txt"),
+      readProjectFile(root, "src/b.txt"),
+    ]);
+    expect(results[0]).toEqual({ kind: "text", text: "hello a", truncated: false });
+    expect(results[1]).toEqual({ kind: "text", text: "hello b", truncated: false });
+    const afterBurst = fileWorkerPoolStats();
+    expect(afterBurst.spawnedTotal).toBeGreaterThanOrEqual(1);
+    expect(afterBurst.spawnedTotal).toBeLessThanOrEqual(FILE_WORKER_POOL_MAX);
+    expect(afterBurst.active).toBeLessThanOrEqual(FILE_WORKER_POOL_MAX);
+    expect(afterBurst.busy).toBe(0);
+
+    // Subsequent sequential reads reuse the already-warm pooled worker without spawning more.
+    await readProjectFile(root, "src/a.txt");
+    await readProjectFile(root, "src/b.txt");
+    expect(fileWorkerPoolStats().spawnedTotal).toBe(afterBurst.spawnedTotal);
+
+    // After the idle window expires, pooled workers terminate cleanly.
+    await Bun.sleep(150);
+    expect(fileWorkerPoolStats().active).toBe(0);
+
+    // Pool transparently spawns again after idle shutdown.
+    expect(await readProjectFile(root, "src/a.txt")).toEqual({ kind: "text", text: "hello a", truncated: false });
+    expect(fileWorkerPoolStats().active).toBe(1);
+  } finally {
+    configureFileWorkerPool({ shutdown: true, maxWorkers: FILE_WORKER_POOL_MAX, idleMs: FILE_WORKER_IDLE_MS });
+  }
 });

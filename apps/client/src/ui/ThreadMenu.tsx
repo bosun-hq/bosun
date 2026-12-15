@@ -1,35 +1,75 @@
-// The "…" menu of one thread, in a sidebar row and in the thread's top bar. 重命名 opens a small dialog; 置顶 / 取消置顶
-// and 归档 / 取消归档 are reversible signed edits and run at once (a pin shows at once and goes back if the edit fails);
-// 删除线程 is permanent, so it opens a confirmation that says so. Each entry exists only when
-// the source can perform it (no command, no menu item), and a thread with no entry has no "…" at all. A failed edit
-// stays visible in the menu, in words (`threadActionFailure`), never an id or a path. A queued edit shows as
+// The "…" menu and top-bar title menu of one thread: in-thread find, pin, complete, task status,
+// rename, fork, copy submenu (title / working dir / thread ID / full Markdown), project settings,
+// archive and permanent delete. Each entry exists only when backed by a real capability (no dead
+// controls), and a thread with no core edit entry has no menu at all. A failed edit stays visible
+// in the menu, in words (`threadActionFailure`), never an id or a path. A queued edit shows as
 // pending (正在归档…) until the relay returns it, and cannot be queued twice.
 //
 // The delete confirmation is NOT a child of the menu: a sidebar row hides its "…" when the pointer or focus leaves it,
 // and a dialog that belonged to it would vanish with it. `ThreadDeleteDialog` is mounted once by the app shell and
 // opened through `store.requestThreadDelete`.
-import { computed, type Signal, signal, Text, token, View } from "nsh";
+import { Clipboard, computed, type Signal, signal, Text, token, View } from "nsh";
 import { Input, Popover } from "nsh/base";
 import { ticketEdit } from "../data/sidebar-tasks";
+import { isImported } from "../data/t3";
 import {
-  archivedTarget, canRetryDelete, pinnedTarget, threadDeleteLines, threadDeleteMessages, threadMenuEntries, threadMenuProgress, TITLE_TOO_LONG,
-  titleCounter, titleEdit, type ThreadDeleteOutcome, type ThreadMenuEntry,
+  archivedTarget, canRetryDelete, formatThreadMarkdown, pinnedTarget, threadDeleteLines, threadDeleteMessages,
+  threadMenuEntries, threadMenuProgress, TITLE_TOO_LONG, titleCounter, titleEdit,
+  type ThreadDeleteOutcome, type ThreadMenuEntry,
 } from "../data/thread-actions";
 import type { Store } from "../store";
-import { Button } from "./kit";
+import { Glyph as MediaGlyph } from "./glyphs";
+import { Button, Icon, ink } from "./kit";
 import { compositionTracker } from "./ime";
 import { glidingHighlight } from "./glidingHighlight";
 import { popupMotion } from "./motion";
 import { Bullets, DangerButton, Glyph, Modal } from "./settings/AccountPage";
+import { shortcutHint } from "./shortcuts";
 
-export function Entry(props: { id: string; label: string; danger?: boolean; disabled?: boolean; onPress: () => void; highlight?: ReturnType<typeof glidingHighlight> }) {
+export function Entry(props: {
+  id: string;
+  label: string;
+  hint?: string;
+  danger?: boolean;
+  disabled?: boolean;
+  expanded?: boolean;
+  submenu?: boolean;
+  trash?: boolean;
+  onPress: () => void;
+  highlight?: ReturnType<typeof glidingHighlight>;
+}) {
   const hover = props.highlight?.item(!!props.danger, () => !!props.disabled);
-  return <View {...hover} testID={props.id} role="button" accessibilityLabel={props.label} disabled={props.disabled}
-    onPress={() => { if (!props.disabled) props.onPress(); }}
-    class="h-8 justify-center rounded-lg px-2.5" classList={{ "opacity-40": !!props.disabled,
-      "hover:bg-fill-weak": !hover, "active:bg-fill-weak": !props.danger, "active:bg-danger-bg": !!props.danger }}>
-    <Text class="text-sm" classList={{ "text-title": !props.danger, "text-danger": !!props.danger }}>{props.label}</Text>
-  </View>;
+  return (
+    <View
+      {...hover}
+      testID={props.id}
+      role="button"
+      accessibilityLabel={props.label}
+      accessibilityState={props.submenu ? { expanded: !!props.expanded } : undefined}
+      disabled={props.disabled}
+      onPress={() => { if (!props.disabled) props.onPress(); }}
+      class="h-8 flex-row items-center gap-2 rounded-lg px-2.5"
+      classList={{
+        "opacity-40": !!props.disabled,
+        "hover:bg-fill-weak": !hover,
+        "active:bg-fill-weak": !props.danger,
+        "active:bg-danger-bg": !!props.danger,
+      }}
+    >
+      <If when={props.trash}>
+        <MediaGlyph name="trash" size={14} color={ink.danger} />
+      </If>
+      <Text class="min-w-0 flex-1 truncate text-sm" classList={{ "text-title": !props.danger, "text-danger": !!props.danger }}>
+        {props.label}
+      </Text>
+      <If when={props.hint}>
+        {(hint) => <Text class="shrink-0 text-xs text-helper">{hint()}</Text>}
+      </If>
+      <If when={props.submenu}>
+        <Icon name={props.expanded ? "chevronDown" : "chevronRight"} size={14} color={ink.description} />
+      </If>
+    </View>
+  );
 }
 
 /** The one delete confirmation of the window. */
@@ -144,39 +184,113 @@ function RenameDialog(props: { store: Store; request: { id: string; title: strin
   </Modal>;
 }
 
-/** `variant`: "row" is the 24pt control of a sidebar row, "bar" the 28pt toggle of the top bar. `open` lets the host
- * keep the control shown while the menu is open, `onFocusChange` while the control itself has keyboard focus. */
+/** Whether `ThreadMenu` has at least one backed core operation for `id`. */
+export function hasThreadMenuActions(store: Store, id: string, archived: boolean): boolean {
+  const thread = store.threads().find((t) => t.id === id);
+  return threadMenuEntries({
+    archived,
+    canArchive: store.canArchive(),
+    canDelete: store.canDelete(id),
+    connected: store.connection() === "connected",
+    pinned: !!thread?.pinned,
+    canPin: store.canPin(id),
+    canRename: store.canRename(id),
+    canWorkStatus: store.canWorkStatus(id),
+    workStatus: thread?.workStatus,
+    taskStatus: thread ? store.taskStatusOf(thread) : undefined,
+  }).length > 0;
+}
+
+/** `variant`:
+ * - "row": the 24pt "…" control of a sidebar row
+ * - "bar": the 28pt "…" toggle of the top bar
+ * - "title": the clickable thread title + chevron dropdown in the top bar breadcrumb
+ * `open` lets the host keep the control shown while the menu is open, `onFocusChange` while the control itself has keyboard focus. */
 export function ThreadMenu(props: {
-  store: Store; id: string; archived: boolean; name: string; variant: "row" | "bar"; idPrefix: string; open?: Signal<boolean>;
+  store: Store; id: string; archived: boolean; name: string; variant: "row" | "bar" | "title"; idPrefix: string; open?: Signal<boolean>;
   onFocusChange?: (focused: boolean) => void;
 }) {
   const s = props.store;
   const menu = props.open ?? signal(false);
+  const copyOpen = signal(false);
   const thread = () => s.threads().find((t) => t.id === props.id);
   const pinned = () => !!thread()?.pinned;
+  const connected = () => s.connection() === "connected";
   const entries = () => threadMenuEntries({
-    archived: props.archived, canArchive: s.canArchive(), canDelete: s.canDelete(props.id), connected: s.connection() === "connected",
+    archived: props.archived, canArchive: s.canArchive(), canDelete: s.canDelete(props.id), connected: connected(),
     pinned: pinned(), canPin: s.canPin(props.id), canRename: s.canRename(props.id),
     canWorkStatus: s.canWorkStatus(props.id),
     workStatus: thread()?.workStatus,
     taskStatus: thread() ? s.taskStatusOf(thread()!) : undefined,
   });
+  const entryById = (id: ThreadMenuEntry["id"]) => entries().find((entry) => entry.id === id);
   const waiting = () => s.archiveWaitingFor(props.id) !== undefined;
   const busy = () => s.threadBusy().has(props.id);
   const failure = () => s.threadFailure().get(props.id);
-  const pressed = signal<ThreadMenuEntry["id"] | null>(null);
+  const pressed = signal<ThreadMenuEntry["id"] | "complete" | null>(null);
+  const isActiveThread = () => s.screen() === "thread" && s.selectedId() === props.id;
+  const canFind = () => isActiveThread();
+  const canComplete = () => !props.archived && s.canArchive() && !isImported(thread());
+  const forkTargetId = () => {
+    if (!isActiveThread() || s.loadedId() !== props.id) return undefined;
+    return s.items().findLast((item) => !("subagent" in item && item.subagent) && Boolean(s.forkKind(item.id)))?.id;
+  };
+  const copyPath = () => thread()?.location.path || "";
+  const conversationMarkdown = () => {
+    if (s.loadedId() !== props.id) return "";
+    return formatThreadMarkdown(props.name, s.items());
+  };
+  const canProjectSettings = () => !s.readOnly() && Boolean(thread()?.location.projectId || thread()?.workspace || thread()?.location.path);
+
+  const closeMenu = () => {
+    copyOpen.set(false);
+    menu.set(false);
+  };
+
   const run = async (entry: ThreadMenuEntry) => {
     pressed.set(entry.id);
-    if (entry.id === "delete") { menu.set(false); s.requestThreadDelete(props.id); return; }
-    if (entry.id === "rename") { menu.set(false); s.requestThreadRename(props.id); return; }
-    if (entry.id === "status_todo") { if (await s.setWorkStatus(props.id, "todo")) menu.set(false); return; }
-    if (entry.id === "status_review") { if (await s.setWorkStatus(props.id, "review")) menu.set(false); return; }
-    if (entry.id === "status_clear") { if (await s.setWorkStatus(props.id, null)) menu.set(false); return; }
+    if (entry.id === "delete") { closeMenu(); s.requestThreadDelete(props.id); return; }
+    if (entry.id === "rename") { closeMenu(); s.requestThreadRename(props.id); return; }
+    if (entry.id === "status_todo") { if (await s.setWorkStatus(props.id, "todo")) closeMenu(); return; }
+    if (entry.id === "status_review") { if (await s.setWorkStatus(props.id, "review")) closeMenu(); return; }
+    if (entry.id === "status_clear") { if (await s.setWorkStatus(props.id, null)) closeMenu(); return; }
     // A pin shows at once; a refusal puts it back and stays in the menu.
-    if (entry.id === "pin" || entry.id === "unpin") { if (await s.setPinned(props.id, pinnedTarget(entry.id))) menu.set(false); return; }
+    if (entry.id === "pin" || entry.id === "unpin") { if (await s.setPinned(props.id, pinnedTarget(entry.id))) closeMenu(); return; }
     // The edit is signed and queued; the row says 正在归档… until the relay returns it. A refusal stays in the menu.
-    if (await s.setArchived(props.id, archivedTarget(entry.id))) menu.set(false);
+    if (await s.setArchived(props.id, archivedTarget(entry.id))) closeMenu();
   };
+
+  const runComplete = async () => {
+    pressed.set("complete");
+    if (await s.completeThread(props.id)) closeMenu();
+  };
+
+  const runFind = () => {
+    closeMenu();
+    s.split.restoreMain();
+    s.search.set("");
+    s.searchOpen.set(false);
+    s.findOpen.set(true);
+  };
+
+  const runFork = () => {
+    const target = forkTargetId();
+    if (!target) return;
+    closeMenu();
+    void s.openFork(target, false);
+  };
+
+  const runCopy = (text: string) => {
+    if (!text) return;
+    void Clipboard.writeText(text).catch(() => {});
+    closeMenu();
+  };
+
+  const runProjectSettings = () => {
+    closeMenu();
+    s.openSettingsSection("projects");
+  };
+
   const label = (entry: ThreadMenuEntry) => {
     if (entry.danger || entry.id === "rename") return entry.label;
     // A pin is drawn at once (the row moves), so its entry has no progress words; it is only held while the edit is signed.
@@ -185,27 +299,166 @@ export function ThreadMenu(props: {
     const archiving = busy() && (pressed() === "archive" || pressed() === "unarchive");
     return archiving || target !== undefined ? threadMenuProgress(target === false ? "unarchive" : entry.id) : entry.label;
   };
-  const motion = computed(() => popupMotion("bottom", "end"));
+
+  const align = props.variant === "title" ? "start" : "end";
+  const motion = computed(() => popupMotion("bottom", align));
+  const pinEntry = () => entryById("pin") ?? entryById("unpin");
+  const statusEntries = () => entries().filter((e) => e.id === "status_todo" || e.id === "status_review" || e.id === "status_clear");
+  const renameEntry = () => entryById("rename");
+  const archiveEntry = () => entryById("archive") ?? entryById("unarchive");
+  const deleteEntry = () => entryById("delete");
+
+  const hasGroup1 = () => canFind() || !!pinEntry() || canComplete() || statusEntries().length > 0;
+  const hasGroup2 = () => !!renameEntry() || !!forkTargetId();
+  const hasGroup3 = () => true; // Copy submenu is always available once menu exists
+  const hasGroup4 = () => !!archiveEntry() || !!deleteEntry();
+
+  const Divider = () => <View class="my-1 h-[1px] bg-hairline" />;
+
   const Rows = () => {
     const highlight = glidingHighlight();
-    return <View class="relative gap-0.5" onMouseLeave={highlight.hide}>
-      <View testID="thread-menu-highlight" class={highlight.class()} style={highlight.style()} />
-      <Each of={entries()} key={(entry) => entry.id}>{(entry) =>
-        <Entry highlight={highlight} id={`${props.idPrefix}-${entry().id}:${props.id}`} danger={!!entry().danger}
-          disabled={!!entry().disabled || (!entry().danger && (busy() || waiting()))}
-          label={label(entry())} onPress={() => void run(entry())} />}</Each>
-    </View>;
+    const editDisabled = (entry: ThreadMenuEntry) => !!entry.disabled || (!entry.danger && (busy() || waiting()));
+    return (
+      <View class="relative gap-0.5" onMouseLeave={highlight.hide}>
+        <View testID="thread-menu-highlight" class={highlight.class()} style={highlight.style()} />
+
+        {/* Group 1: Find, Pin, Complete, Workflow Status */}
+        <If when={canFind()}>
+          <Entry highlight={highlight} id={`${props.idPrefix}-find:${props.id}`} label="在会话中查找" hint={shortcutHint("find")} onPress={runFind} />
+        </If>
+        <If when={pinEntry()}>
+          {(entry) => (
+            <Entry highlight={highlight} id={`${props.idPrefix}-${entry().id}:${props.id}`}
+              disabled={editDisabled(entry())} label={label(entry())} onPress={() => void run(entry())} />
+          )}
+        </If>
+        <If when={canComplete()}>
+          <Entry highlight={highlight} id={`${props.idPrefix}-complete:${props.id}`} label="搞定"
+            disabled={!connected() || busy() || waiting()} onPress={() => void runComplete()} />
+        </If>
+        <Each of={statusEntries()} key={(entry) => entry.id}>
+          {(entry) => (
+            <Entry highlight={highlight} id={`${props.idPrefix}-${entry().id}:${props.id}`}
+              disabled={editDisabled(entry())} label={label(entry())} onPress={() => void run(entry())} />
+          )}
+        </Each>
+
+        {/* Group 2: Rename, Fork */}
+        <If when={hasGroup1() && hasGroup2()}><Divider /></If>
+        <If when={renameEntry()}>
+          {(entry) => (
+            <Entry highlight={highlight} id={`${props.idPrefix}-rename:${props.id}`}
+              disabled={editDisabled(entry())} label={label(entry())} onPress={() => void run(entry())} />
+          )}
+        </If>
+        <If when={forkTargetId()}>
+          <Entry highlight={highlight} id={`${props.idPrefix}-fork:${props.id}`} label="从此会话分叉" onPress={runFork} />
+        </If>
+
+        {/* Group 3: Copy submenu & Project Settings */}
+        <If when={(hasGroup1() || hasGroup2()) && hasGroup3()}><Divider /></If>
+        <Entry
+          highlight={highlight}
+          id={`${props.idPrefix}-copy:${props.id}`}
+          label="复制"
+          submenu
+          expanded={copyOpen()}
+          onPress={() => copyOpen.update((open) => !open)}
+        />
+        <If when={copyOpen()}>
+          <View class="ml-2 border-l border-hairline pl-1">
+            <Entry highlight={highlight} id={`${props.idPrefix}-copy-title:${props.id}`} label="复制标题" onPress={() => runCopy(props.name)} />
+            <If when={copyPath()}>
+              {(path) => <Entry highlight={highlight} id={`${props.idPrefix}-copy-path:${props.id}`} label="复制工作目录" onPress={() => runCopy(path())} />}
+            </If>
+            <Entry highlight={highlight} id={`${props.idPrefix}-copy-id:${props.id}`} label="复制线程 ID" onPress={() => runCopy(props.id)} />
+            <If when={conversationMarkdown()}>
+              {(md) => <Entry highlight={highlight} id={`${props.idPrefix}-copy-md:${props.id}`} label="复制对话 Markdown" onPress={() => runCopy(md())} />}
+            </If>
+          </View>
+        </If>
+        <If when={canProjectSettings()}>
+          <Entry highlight={highlight} id={`${props.idPrefix}-project-settings:${props.id}`} label="项目设置" onPress={runProjectSettings} />
+        </If>
+
+        {/* Group 4: Archive & Delete */}
+        <If when={(hasGroup1() || hasGroup2() || hasGroup3()) && hasGroup4()}><Divider /></If>
+        <If when={archiveEntry()}>
+          {(entry) => (
+            <Entry highlight={highlight} id={`${props.idPrefix}-${entry().id}:${props.id}`}
+              disabled={editDisabled(entry())} label={label(entry())} onPress={() => void run(entry())} />
+          )}
+        </If>
+        <If when={deleteEntry()}>
+          {(entry) => (
+            <Entry highlight={highlight} id={`${props.idPrefix}-delete:${props.id}`} danger trash
+              disabled={editDisabled(entry())} label={label(entry())} onPress={() => void run(entry())} />
+          )}
+        </If>
+      </View>
+    );
   };
-  return <If when={entries().length > 0}>
-    <Popover open={menu()} onOpenChange={({ open }) => menu.set(open)} placement="bottom" align="end"
-      popupStyle={motion().style} popupStartingStyle={motion().start} popupEndingStyle={motion().end}
-      trigger={<View testID={`${props.idPrefix}:${props.id}`} role="button" accessibilityLabel={`${props.name} 的更多操作`} focusable
-        onFocus={() => props.onFocusChange?.(true)} onBlur={() => props.onFocusChange?.(false)}
+
+  const trigger = () => {
+    if (props.variant === "title") {
+      return (
+        <View
+          desktop={{ windowDrag: false }}
+          testID={`${props.idPrefix}:${props.id}`}
+          role="button"
+          accessibilityLabel={`${props.name} 的更多操作`}
+          focusable
+          onFocus={() => props.onFocusChange?.(true)}
+          onBlur={() => props.onFocusChange?.(false)}
+          class="min-w-0 shrink flex-row items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-fill-weak active:bg-fill"
+          classList={{ "bg-fill-weak": menu() }}
+        >
+          <Text testID="thread-title" class="min-w-0 shrink truncate text-sm font-semibold text-title">
+            {props.name}
+          </Text>
+          <View class="shrink-0">
+            <Icon name="chevronDown" size={14} color={ink.description} />
+          </View>
+        </View>
+      );
+    }
+    return (
+      <View
+        testID={`${props.idPrefix}:${props.id}`}
+        role="button"
+        accessibilityLabel={`${props.name} 的更多操作`}
+        focusable
+        onFocus={() => props.onFocusChange?.(true)}
+        onBlur={() => props.onFocusChange?.(false)}
         class={`shrink-0 items-center justify-center hover:bg-fill-weak active:bg-fill ${props.variant === "row" ? "h-6 w-6 rounded-md" : "h-7 w-7 rounded-lg"}`}
-        classList={{ "bg-fill": menu() }}><Glyph name="more" size={props.variant === "row" ? 16 : 18} tint="subtitle" /></View>}
-      popupClass="w-[220px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md">
-      <Rows />
-      <If when={failure()}>{message => <Text testID={`${props.idPrefix}-error:${props.id}`} class="px-2.5 pb-1.5 pt-1 text-xs text-danger">{message()}</Text>}</If>
-    </Popover>
-  </If>;
+        classList={{ "bg-fill": menu() }}
+      >
+        <Glyph name="more" size={props.variant === "row" ? 16 : 18} tint="subtitle" />
+      </View>
+    );
+  };
+
+  return (
+    <If when={entries().length > 0}>
+      <Popover
+        open={menu()}
+        onOpenChange={({ open }) => {
+          menu.set(open);
+          if (!open) copyOpen.set(false);
+        }}
+        placement="bottom"
+        align={align}
+        popupStyle={motion().style}
+        popupStartingStyle={motion().start}
+        popupEndingStyle={motion().end}
+        trigger={trigger()}
+        popupClass="w-[236px] gap-0.5 rounded-xl border border-hairline bg-popover p-1 shadow-md"
+      >
+        <Rows />
+        <If when={failure()}>
+          {(message) => <Text testID={`${props.idPrefix}-error:${props.id}`} class="px-2.5 pb-1.5 pt-1 text-xs text-danger">{message()}</Text>}
+        </If>
+      </Popover>
+    </If>
+  );
 }

@@ -1,9 +1,9 @@
 // Thread metadata (§6) uses the same encryption and signature construction as records.
 import {
-  canonicalBytes, canonicalize, ed25519Sign, ed25519Verify, isStorageId, recordSigningHash,
+  canonicalBytes, canonicalize, ed25519Sign, ed25519Verify, isStorageId, sha256,
   xchacha20poly1305Open, xchacha20poly1305Seal,
 } from "@bosun/crypto";
-import { b64u, fromB64u } from "./b64.ts";
+import { b64u, canonicalBase64urlByteLength, fromB64u } from "./b64.ts";
 import { envelopeBytes, MAX_ENVELOPE_BYTES } from "./envelopes.ts";
 import type { Hlc } from "./hlc.ts";
 import type { MetaEnvelope } from "./types.ts";
@@ -83,8 +83,8 @@ function string(value: unknown, max: number, units: "characters" | "bytes"): str
 
 function bin(value: unknown, size: number, max = size): string {
   if (typeof value !== "string" || value.length > Math.ceil(max * 4 / 3)) invalid("Invalid metadata binary field");
-  let length: number;
-  try { length = fromB64u(value).length; } catch { invalid("Metadata binary field must be canonical base64url"); }
+  const length = canonicalBase64urlByteLength(value);
+  if (length < 0) invalid("Metadata binary field must be canonical base64url");
   if (length < size || length > max) invalid("Invalid metadata binary field length");
   return value;
 }
@@ -173,9 +173,12 @@ export function buildMeta(input: {
   };
   const body = parseMetaBody(input.update, header.author);
   if (!body) invalid("Unknown metadata field");
-  const ct = xchacha20poly1305Seal(input.key.key, nonce, canonicalBytes(body), canonicalBytes(header));
-  const sig = ed25519Sign(input.author.signingSeed, recordSigningHash(header, ct));
-  return parseMetaEnvelope({ ...header, ct: b64u(ct), sig: b64u(sig) });
+  const headerBytes = canonicalBytes(header);
+  const ct = xchacha20poly1305Seal(input.key.key, nonce, canonicalBytes(body), headerBytes);
+  const sig = ed25519Sign(input.author.signingSeed, sha256(headerBytes, ct));
+  const envelope: MetaEnvelope = { ...header, ct: b64u(ct), sig: b64u(sig) };
+  if (envelopeBytes(envelope) > MAX_ENVELOPE_BYTES) throw new ProtocolError("too_large", "Metadata envelope exceeds its limit");
+  return envelope;
 }
 
 /** Authenticate before consulting the thread key. The resolver must use the verified active client list. */
@@ -186,8 +189,9 @@ export function authenticateMeta(raw: unknown, ctx: {
   if (envelope.thread !== ctx.thread) throw new ProtocolError("wrong_thread", "Metadata belongs to another thread");
   const sign = ctx.activeClientKey(envelope.author);
   const { ct: _ct, sig: _sig, ...header } = envelope;
+  const headerBytes = canonicalBytes(header);
   const cipher = fromB64u(envelope.ct);
-  if (!ed25519Verify(sign, recordSigningHash(header, cipher), fromB64u(envelope.sig))) {
+  if (!ed25519Verify(sign, sha256(headerBytes, cipher), fromB64u(envelope.sig))) {
     throw new ProtocolError("bad_signature", "Metadata signature does not verify");
   }
   return {
@@ -195,7 +199,7 @@ export function authenticateMeta(raw: unknown, ctx: {
     open(key) {
       let plain: Uint8Array;
       try {
-        plain = xchacha20poly1305Open(key, fromB64u(envelope.nonce), cipher, canonicalBytes(header));
+        plain = xchacha20poly1305Open(key, fromB64u(envelope.nonce), cipher, headerBytes);
       } catch {
         throw new ProtocolError("decrypt_failed", "Metadata does not decrypt");
       }

@@ -180,7 +180,7 @@ mod unix {
     };
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, HashMap},
         env, fs,
         io::{ErrorKind, Read, Write},
         net::Shutdown,
@@ -190,7 +190,7 @@ mod unix {
             net::UnixStream,
         },
         path::{Component, Path, PathBuf},
-        sync::Mutex,
+        sync::{Mutex, OnceLock},
         time::{Duration, Instant},
     };
 
@@ -204,12 +204,17 @@ mod unix {
     const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
     static SOCKET: Mutex<(i32, BTreeMap<i32, Peer>)> = Mutex::new((0, BTreeMap::new()));
 
+    const PATH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
     pub struct Peer {
         stream: UnixStream,
         path: PathBuf,
         inode: (u64, u64),
         uid: u32,
         buffer: Vec<u8>,
+        read_pos: usize,
+        scan_offset: usize,
+        last_path_check: Instant,
         sent: u32,
         received: u32,
         max_bytes: usize,
@@ -284,26 +289,31 @@ mod unix {
         team.len() == 10 && team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
     }
 
+    /// Returns `Ok(Some(team))` when signed with a valid Apple team ID, `Ok(None)` when
+    /// `/usr/bin/codesign` ran cleanly on an unsigned/ad-hoc binary, and `Err(())` on transient spawn errors.
     #[cfg(target_os = "macos")]
-    fn codesign_team_id(path: &Path) -> Option<String> {
+    fn codesign_team_id_checked(path: &Path) -> Result<Option<String>, ()> {
         let out = Command::new("/usr/bin/codesign")
             .args(["--display", "--verbose=4", "--"])
             .arg(path)
             .stdin(Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|_| ())?;
         if !out.status.success() {
-            return None;
+            return Ok(None);
         }
         let text = String::from_utf8_lossy(&out.stderr);
-        let team = text
+        let Some(team) = text
             .lines()
-            .find_map(|line| line.strip_prefix("TeamIdentifier="))?
-            .trim();
+            .find_map(|line| line.strip_prefix("TeamIdentifier="))
+            .map(str::trim)
+        else {
+            return Ok(None);
+        };
         if is_valid_team_id(team) {
-            Some(team.to_owned())
+            Ok(Some(team.to_owned()))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -404,8 +414,63 @@ mod unix {
             return Err(fail());
         }
         let peer_exe = pid_executable(pid)?;
-        let own_exe = env::current_exe().ok();
-        let own_team = own_exe.as_deref().and_then(codesign_team_id);
+        // Memoize own identity only after codesign succeeds/exits cleanly (never cache transient spawn failures).
+        static OWN_IDENTITY: OnceLock<Mutex<Option<(Option<PathBuf>, Option<String>)>>> = OnceLock::new();
+        let (own_exe, own_team) = {
+            let lock = OWN_IDENTITY.get_or_init(|| Mutex::new(None));
+            let cached = lock.lock().ok().and_then(|g| g.clone());
+            if let Some(pair) = cached {
+                pair
+            } else {
+                let exe = env::current_exe().ok();
+                let (team, cacheable) = match exe.as_deref() {
+                    Some(path) => match codesign_team_id_checked(path) {
+                        Ok(t) => (t, true),
+                        Err(()) => (None, false),
+                    },
+                    None => (None, false),
+                };
+                if cacheable {
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = Some((exe.clone(), team.clone()));
+                    }
+                }
+                (exe, team)
+            }
+        };
+        // Cache verified peer codesign by (exe path, dev, ino, mtime, mtime_nsec, ctime, ctime_nsec, size, uid, mode, expected_uid).
+        // Including ctime prevents same-UID mtime forgery via utimensat; re-stating after verification eliminates TOCTOU.
+        type PeerCacheKey = (PathBuf, u64, u64, i64, i64, i64, i64, u64, u32, u32, u32);
+        static PEER_VERIFY_CACHE: OnceLock<Mutex<HashMap<PeerCacheKey, Instant>>> = OnceLock::new();
+        let stat_key = |path: &Path| -> Option<PeerCacheKey> {
+            fs::metadata(path).ok().map(|meta| {
+                (
+                    path.to_path_buf(),
+                    meta.dev(),
+                    meta.ino(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    meta.size(),
+                    meta.uid(),
+                    meta.mode(),
+                    expected,
+                )
+            })
+        };
+        let cache_key = stat_key(&peer_exe);
+        if let Some(ref key) = cache_key {
+            let cache = PEER_VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = cache.lock() {
+                if guard
+                    .get(key)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+                {
+                    return Ok(());
+                }
+            }
+        }
         verify_peer_executable_with(
             &peer_exe,
             expected,
@@ -414,7 +479,19 @@ mod unix {
             own_exe.as_deref(),
             own_team.as_deref(),
             codesign_verify_daemon,
-        )
+        )?;
+        if let (Some(before), Some(after)) = (cache_key, stat_key(&peer_exe)) {
+            if before == after {
+                let cache = PEER_VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= 16 {
+                        guard.clear();
+                    }
+                    guard.insert(after, Instant::now());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -937,6 +1014,9 @@ mod unix {
             inode,
             uid,
             buffer: Vec::new(),
+            read_pos: 0,
+            scan_offset: 0,
+            last_path_check: Instant::now(),
             sent: 0,
             received: 0,
             max_bytes: if persistent { LOCAL_RELAY_MAX_BYTES } else if project_add { 16 * 1024 } else { MAX_BYTES },
@@ -1016,27 +1096,58 @@ mod unix {
             if self.poisoned {
                 return Err(fail());
             }
-            self.check_path()?;
-            let mut bytes = [0; 4096];
+            if !self.persistent || self.last_path_check.elapsed() >= PATH_CHECK_INTERVAL {
+                self.check_path()?;
+                self.last_path_check = Instant::now();
+            }
+            let mut bytes = [0; 16 * 1024];
             loop {
-                if let Some(end) = self.buffer.iter().position(|&byte| byte == b'\n') {
-                    if end > self.max_bytes || (!self.persistent && self.received >= self.max_received) {
+                if let Some(rel) = self.buffer[self.scan_offset..].iter().position(|&byte| byte == b'\n') {
+                    let end = self.scan_offset + rel;
+                    let line_len = end - self.read_pos;
+                    if line_len > self.max_bytes || (!self.persistent && self.received >= self.max_received) {
+                        self.poisoned = true;
+                        let _ = self.stream.shutdown(Shutdown::Both);
                         return Err(fail());
                     }
+                    let Ok(line) = String::from_utf8(self.buffer[self.read_pos..end].to_vec()) else {
+                        self.poisoned = true;
+                        let _ = self.stream.shutdown(Shutdown::Both);
+                        return Err(fail());
+                    };
                     self.received = self.received.saturating_add(1);
-                    let mut line: Vec<_> = self.buffer.drain(..=end).collect();
-                    line.pop();
-                    return String::from_utf8(line).map(Some).map_err(|_| fail());
+                    self.read_pos = end + 1;
+                    self.scan_offset = self.read_pos;
+                    if self.read_pos == self.buffer.len() {
+                        self.buffer.clear();
+                        self.read_pos = 0;
+                        self.scan_offset = 0;
+                    } else if self.read_pos >= 64 * 1024 && self.read_pos * 2 >= self.buffer.len() {
+                        self.buffer.drain(..self.read_pos);
+                        self.scan_offset -= self.read_pos;
+                        self.read_pos = 0;
+                    }
+                    return Ok(Some(line));
                 }
-                if self.buffer.len() > self.max_bytes {
+                self.scan_offset = self.buffer.len();
+                if self.buffer.len() - self.read_pos > self.max_bytes {
+                    self.poisoned = true;
+                    let _ = self.stream.shutdown(Shutdown::Both);
                     return Err(fail());
                 }
                 match self.stream.read(&mut bytes) {
-                    Ok(0) => return Err(fail()),
+                    Ok(0) => {
+                        self.poisoned = true;
+                        return Err(fail());
+                    }
                     Ok(read) => self.buffer.extend_from_slice(&bytes[..read]),
                     Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return Err(fail()),
+                    Err(_) => {
+                        self.poisoned = true;
+                        let _ = self.stream.shutdown(Shutdown::Both);
+                        return Err(fail());
+                    }
                 }
             }
         }

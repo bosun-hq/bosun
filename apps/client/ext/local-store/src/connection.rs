@@ -365,13 +365,63 @@ pub(crate) fn verify_recovery_failure(
         return Ok(());
     };
 
-    // Immutable SQLite must not mistake an unrecovered journal for unreadable data.
-    // Refuse to reset if a sidecar could change the result of the probe.
-    for name in ["client.sqlite-journal", "client.sqlite-wal", "client.sqlite-shm"] {
+    // Reject reset if a rollback journal exists (an unrecovered rollback journal could make
+    // an immutable probe misclassify readable data).
+    match fs::symlink_metadata(directory.join("client.sqlite-journal")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(NOT_ALLOWED.into()),
+    }
+
+    // WAL sidecars (`-wal`/`-shm`) are expected after a crash or force-quit in WAL mode.
+    // Validate readability against a temporary copy when WAL sidecars exist so the real
+    // store directory is never mutated while still confirming genuine unreadability.
+    let mut has_wal_sidecar = false;
+    for name in ["client.sqlite-wal", "client.sqlite-shm"] {
         match fs::symlink_metadata(directory.join(name)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Ok(meta) if meta.is_file() => has_wal_sidecar = true,
             _ => return Err(NOT_ALLOWED.into()),
         }
+    }
+    if has_wal_sidecar {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| NOT_ALLOWED)?;
+        let probe_dir = std::env::temp_dir().join(format!(
+            "bosun-store-probe-{}-{}",
+            std::process::id(),
+            u64::from_le_bytes(nonce),
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&probe_dir)
+            .map_err(|_| NOT_ALLOWED)?;
+        let probe_dir = fs::canonicalize(&probe_dir).map_err(|_| NOT_ALLOWED)?;
+        let _guard = TempDirGuard(probe_dir.clone());
+        let probe_db_path = probe_dir.join("client.sqlite");
+        fs::copy(&path, &probe_db_path).map_err(|_| NOT_ALLOWED)?;
+        // Copy only `-wal` (never `-shm`): SQLite reconstructs `-shm` from `-wal`
+        // for the temporary copy, whereas copying a live `-shm` file from another
+        // inode/connection causes spurious WAL-index mismatches.
+        let wal_src = directory.join("client.sqlite-wal");
+        if wal_src.exists() {
+            fs::copy(&wal_src, probe_dir.join("client.sqlite-wal")).map_err(|_| NOT_ALLOWED)?;
+        }
+        let db = Connection::open_with_flags(
+            &probe_db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| NOT_ALLOWED)?;
+        attach_key(&db, key).map_err(|_| NOT_ALLOWED)?;
+        return match authenticate_store(&db) {
+            Err(OpenError::Unreadable) => Ok(()),
+            _ => Err(NOT_ALLOWED.into()),
+        };
     }
 
     use std::fmt::Write;
@@ -407,10 +457,40 @@ pub(crate) fn open(path: &Path, key: &[u8]) -> Result<Connection, OpenError> {
     attach_key(&db, key)?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|_| "Could not configure the store")?;
+
+    // Authenticate before running any PRAGMA that reads page 1 or starts a write
+    // transaction so wrong-key / corrupt-page errors always map to `OpenError::Unreadable`.
+    authenticate_store(&db)?;
+
     db.execute_batch(
-        "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;",
+        "PRAGMA cache_size = -8000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA secure_delete = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA journal_size_limit = 33554432;",
     )
     .map_err(|_| "Could not configure the store")?;
+
+    db.create_scalar_function(
+        "bosun_record_visible",
+        2,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let item_id = context
+                .get_raw(0)
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let item = context
+                .get_raw(1)
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Ok(crate::projection::is_visible_record(item_id, item))
+        },
+    )
+    .map_err(|_| "Could not configure timeline visibility")?;
 
     db.create_scalar_function(
         "bosun_short_grams",
@@ -427,10 +507,6 @@ pub(crate) fn open(path: &Path, key: &[u8]) -> Result<Connection, OpenError> {
         },
     )
     .map_err(|_| "Could not configure short search")?;
-
-    // Authenticate before starting a write transaction so only SQLCipher
-    // read failures can authorize recovery; busy and I/O errors cannot.
-    authenticate_store(&db)?;
 
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

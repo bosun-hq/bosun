@@ -6,7 +6,7 @@ import { ProtocolError } from "./validate.ts";
 
 export const MACHINE_SETTINGS_NETWORK_OPS: ReadonlySet<string> = new Set([
   "machine_status_get", "machine_usage_source_add", "machine_usage_source_refresh", "machine_usage_source_remove",
-  "machine_runtime_set", "machine_rename", "machine_task_policy_set",
+  "machine_runtime_set", "machine_usage_consent_set", "machine_rename", "machine_task_policy_set",
 ]);
 export const MACHINE_SETTINGS_TTL_MS = 300_000;
 export const MAX_MACHINE_TASK_POLICY_BYTES = 64 * 1024;
@@ -48,9 +48,16 @@ export interface UsageSourceReport {
   id: string; runtime: string; host: string; values: Record<string, number>; at?: number; error?: string;
 }
 
+export interface UsageConsentState {
+  decided: boolean;
+  allowedRuntimes: string[];
+  revision: number;
+}
+
 export interface MachineSettings {
   usageSources?: UsageSourceReport[];
   usageSourceActions?: true;
+  usageConsent?: UsageConsentState;
   runtimePreferences?: { revision: number; disabled: string[] };
   daemonVersion: string;
   registeredProjects: number;
@@ -75,6 +82,7 @@ export type MachineSettingsCommand =
   | { op: "machine_usage_source_refresh"; sourceId: string; expiresAt: number }
   | { op: "machine_usage_source_remove"; sourceId: string; expiresAt: number }
   | ({ op: "machine_runtime_set"; runtime: string; enabled: boolean } & Revisioned)
+  | ({ op: "machine_usage_consent_set"; allowedRuntimes: string[] } & Revisioned)
   | ({ op: "machine_rename"; name: string } & Revisioned)
   | ({ op: "machine_task_policy_set"; patch: MachineTaskPolicyPatch } & Revisioned)
   | { op: "machine_remove"; machine: string; expiresAt: number };
@@ -122,6 +130,11 @@ export function parseMachineSettingsCommand(body: Record<string, unknown>, optio
       policyId(body.runtime) && typeof body.enabled === "boolean") {
     return { op, runtime: body.runtime, enabled: body.enabled, ifRevision, expiresAt };
   }
+  if (op === "machine_usage_consent_set" && only(body, ...common, "ifRevision", "allowedRuntimes") &&
+      Array.isArray(body.allowedRuntimes) && body.allowedRuntimes.length <= 16 &&
+      body.allowedRuntimes.every(policyId) && new Set(body.allowedRuntimes).size === body.allowedRuntimes.length) {
+    return { op, allowedRuntimes: [...body.allowedRuntimes], ifRevision, expiresAt };
+  }
   if (op === "machine_rename" && only(body, ...common, "ifRevision", "name")) {
     const name = typeof body.name === "string" ? body.name.trim() : undefined;
     if (text(name)) return { op, name, ifRevision, expiresAt };
@@ -153,7 +166,7 @@ function readTaskPolicy(value: unknown): MachineTaskPolicy | undefined {
 }
 
 export function readMachineSettings(value: unknown): MachineSettings | undefined {
-  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "usageSourceActions", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
+  if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "usageSourceActions", "usageConsent", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
   const { daemonVersion, registeredProjects, labelRevision, nativeImportConsent } = value;
   if (!text(daemonVersion) || !isPolicyRevision(registeredProjects) || !isPolicyRevision(labelRevision)) return;
   const taskPolicy = readTaskPolicy(value.taskPolicy);
@@ -161,10 +174,18 @@ export function readMachineSettings(value: unknown): MachineSettings | undefined
     object(v) && policyId(v.id) && policyId(v.runtime) && typeof v.host === "string" && v.host.length <= 260 && object(v.values) &&
     Object.entries(v.values).every(([k,n]) => ["used","limit","reset","tokens","balance"].includes(k) && typeof n === "number" && Number.isFinite(n)) &&
     (v.error === undefined || typeof v.error === "string" && v.error.length <= 128) && (v.at === undefined || isPolicyRevision(v.at))) : undefined;
+  const rawConsent = value.usageConsent;
+  const usageConsent = object(rawConsent) && only(rawConsent, "decided", "allowedRuntimes", "revision") &&
+    typeof rawConsent.decided === "boolean" && isPolicyRevision(rawConsent.revision) &&
+    Array.isArray(rawConsent.allowedRuntimes) && rawConsent.allowedRuntimes.length <= 16 &&
+    rawConsent.allowedRuntimes.every(policyId) && new Set(rawConsent.allowedRuntimes).size === rawConsent.allowedRuntimes.length
+    ? { decided: rawConsent.decided, allowedRuntimes: [...rawConsent.allowedRuntimes], revision: rawConsent.revision }
+    : undefined;
   const prefs = value.runtimePreferences;
   const runtimePreferences = object(prefs) && isPolicyRevision(prefs.revision) && Array.isArray(prefs.disabled) &&
     prefs.disabled.length <= 64 && prefs.disabled.every(policyId) ? { revision: prefs.revision, disabled: prefs.disabled } : undefined;
   return { daemonVersion, registeredProjects, labelRevision, ...(usageSources && { usageSources }),
-    ...(value.usageSourceActions === true && { usageSourceActions: true }), ...(runtimePreferences && { runtimePreferences }),
+    ...(value.usageSourceActions === true && { usageSourceActions: true }), ...(usageConsent && { usageConsent }),
+    ...(runtimePreferences && { runtimePreferences }),
     ...(typeof nativeImportConsent === "boolean" && { nativeImportConsent }), ...(taskPolicy && { taskPolicy }) };
 }

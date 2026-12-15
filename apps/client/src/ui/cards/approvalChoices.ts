@@ -176,6 +176,13 @@ export function approveOnceStrict(s: Store, item: ApprovalItem, reviewed?: Revie
 // Demo fixtures without a signed record retain their original decline action.
 export const rejectDecision = (item: ApprovalItem) => item.rejectDecision === undefined ? "decline" : item.rejectDecision;
 
+/** Only native requests that explicitly offer a queued user message can submit feedback. */
+const nativeMcpConsent = (item: ApprovalItem) => item.recordTool?.startsWith("mcp:") === true;
+export function canDeclineWithFeedback(item: ApprovalItem): boolean {
+  return rejectDecision(item) === "decline"
+    && (item.declineFeedbackAsMessage === true || (item.type === "tool" && !nativeMcpConsent(item)));
+}
+
 export function rejectApproval(s: Store, item: ApprovalItem, reviewed?: Reviewed): Promise<void> {
   return rejectDecision(item) === "decline" ? sendRejection(s, item, "decline", reviewed) : Promise.resolve();
 }
@@ -193,10 +200,10 @@ function sendRejection(s: Store, item: ApprovalItem, decision: "decline" | "canc
   });
 }
 
-/** 拒绝 with the person's own words (an MCP tool's feedback): the agent gets them as the user's reply. */
+/** Sends feedback as part of a supported one-time decline. */
 export function rejectWithFeedback(s: Store, item: ApprovalItem, text: string, reviewed?: Reviewed): Promise<void> {
   const feedback = text.trim();
-  if (!feedback || rejectDecision(item) !== "decline") return Promise.resolve();
+  if (!feedback || !canDeclineWithFeedback(item)) return Promise.resolve();
   return latched(s, item, "feedback", async () => {
     if (!unchanged(item, reviewed)) throw stale();
     await s.approveWith(item.id, "decline", { feedback, ...expectedOf(item, reviewed) });

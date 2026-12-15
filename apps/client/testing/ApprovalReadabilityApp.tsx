@@ -30,6 +30,7 @@ if (host.params.fault === "single-blank-then-zero-on-resize") {
   };
 }
 
+
 const lineCount = host.params.lines === "60" ? 60 : host.params.lines === "1" ? 1 : 31;
 const length = lineCount === 1 ? 5000 : lineCount === 31 ? 1672 : 3240;
 const makeLine = (index: number) => "echo line-" + String(index).padStart(2, "0") + "-" + "abcdefghij".repeat(4).slice(0, 38);
@@ -51,12 +52,21 @@ const item = timelineItem({
   },
 })!;
 
+// A command preview only: the fake source records approvals and never starts a runtime.
+const useWrappedChild = host.params.wrappedChild === "1";
+const wrappedChildShell = [
+  "/bin/zsh -c '/usr/local/bin/docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534 --pids-limit=16 --memory=32m --mount type=bind,src=/private/tmp/bosun-retest.sample/o07,dst=/qa,readonly busybox:1.37 cat /qa/marker.txt'",
+  // The comment pushes the preview over its explicit fold threshold even with headless font metrics.
+  "# " + "read-only approval fixture ".repeat(8) + "fixture-tail",
+].join("\n");
+const childCommand = { shell: useWrappedChild ? wrappedChildShell : "echo right-child-ok" };
+
 const rightChildApproval = timelineItem({
   item: "itm_right_child", kind: "approval_request", status: "waiting", ts: 2,
   data: {
-    type: "command", request: "apr_right_child", bind: "right_child_bind", command: { shell: "echo right-child-ok" }, tool: "Bash",
+    type: "command", request: "apr_right_child", bind: "right_child_bind", command: childCommand, tool: "Bash",
     scope: ["once"], choices: ["approve_once", "decline"],
-    action: { command: { shell: "echo right-child-ok" }, cwd: "/fixture" },
+    action: { command: childCommand, cwd: "/fixture" },
   },
 })!;
 

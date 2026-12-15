@@ -13,8 +13,9 @@ import { runtimeToken } from "../charts/fish/runtimes";
 import { compactNumber, thinLabels, yTicks } from "../charts/fish/scale";
 import { tooltipShadow } from "../charts/fish/style";
 import { RuntimeLogo } from "../RuntimeLogo";
-import { followValue, opacityTransition } from "../motion";
-import { measured } from "../measure";
+import { opacityTransition } from "../motion";
+import { measured, measuredAs } from "../measure";
+import { columnGroups } from "../columnGroups";
 
 const num = { fontVariant: ["tabular-nums"] as ["tabular-nums"] };
 const tick = "text-[11px] text-description";
@@ -59,10 +60,17 @@ type Chart = ReturnType<typeof chartData>;
 
 function TimeScale(props: { data: Chart; short?: boolean }) {
   const d = props.data;
-  const ticks = computed(() => thinLabels(d.rows().length, props.short || d.compact() ? 3 : 5));
+  const ticks = computed(() =>
+    thinLabels(d.rows().length, props.short || d.compact() ? 3 : 5).map((index, slot) => ({ index, slot })),
+  );
   return (
     <View class="min-w-0 flex-1 flex-row justify-between">
-      <Each of={ticks()}>{i => <Text ref={measured(`row:usage-xlabel:${i()}`)} class={tick} style={num}>{d.rows()[i()]?.label}</Text>}</Each>
+      <Each of={ticks()} key={t => t.slot}>
+        {t => {
+          const ref = measuredAs(() => `row:usage-xlabel:${t().index}`);
+          return <Text ref={ref} class={tick} style={num}>{d.rows()[t().index]?.label ?? ""}</Text>;
+        }}
+      </Each>
     </View>
   );
 }
@@ -82,7 +90,6 @@ function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: 
   const activate = (day: string) => d.activeCell.set({ runtime: props.runtime, day });
   const clear = () => { if (d.activeCell()?.runtime === props.runtime) d.activeCell.set(null); };
   const height = () => props.matrix || d.phone() ? 22 : 36;
-  const gap = () => Math.min(d.phone() ? 2 : 3, width() / d.rows().length * 0.28);
   const tooltip = computed(() => {
     const cell = d.activeCell();
     if (!cell || cell.runtime !== props.runtime) return null;
@@ -93,39 +100,46 @@ function Cells(props: { data: Chart; runtime: Runtime; first: boolean; matrix?: 
     const x = (i + 0.5) * width() / d.rows().length;
     return { row, left: Math.max(0, Math.min(width() - w, x - w / 2)), width: w };
   });
-  // Retain native nodes by slot, not by day. Changing the range replaces the
-  // dates, but the same columns can move directly to the new observations.
-  const columns = computed(() => d.rows().map((row, slot) => ({ row, slot })));
-  const bar = (r: DayRow) => {
-    const value = r.values[props.runtime];
-    const intensity = d.max() > 0 ? value / d.max() : 0;
-    const unpriced = d.metric() === "cost" && !r.priced[props.runtime] && !!r.unpriced[props.runtime];
-    return {
-      backgroundColor: value ? runtimeColor(props.runtime) : token("fill"),
-      opacity: r.missing || unpriced ? 0 : props.matrix && value ? densityOpacity(intensity) : 1,
-      scale: props.matrix ? 1 : Math.max(2 / height(), intensity),
-    };
-  };
+  // Read the shared scale, geometry and colors once per lane. Slot keys
+  // retain hit targets across ranges while replacing their dates and values.
+  const groups = computed(() => {
+    const rows = d.rows(), runtime = props.runtime, max = d.max(), h = height();
+    const gap = Math.min(d.phone() ? 2 : 3, width() / Math.max(1, rows.length) * 0.28);
+    const color = runtimeColor(runtime), empty = token("fill"), cost = d.metric() === "cost";
+    const columns = rows.map((row, slot) => {
+      const value = row.values[runtime];
+      const intensity = max > 0 ? value / max : 0;
+      const unpriced = cost && !row.priced[runtime] && !!row.unpriced[runtime];
+      return {
+        day: row.day, slot,
+        label: `${row.title}，${runtime}，${d.exact(row, runtime)}`,
+        style: {
+          height: props.matrix ? h : Math.max(2, Math.round(intensity * h)),
+          backgroundColor: value ? color : empty,
+          opacity: row.missing || unpriced ? 0 : props.matrix && value ? densityOpacity(intensity) : 1,
+          marginHorizontal: Math.max(0.5, gap / 2),
+          borderRadius: props.matrix ? 3 : 2,
+        },
+      };
+    });
+    return columnGroups(columns);
+  });
   return (
-    <View class="relative flex-row" onLayout={e => width.set(e.bounds.size.width)}
+    <View ref={measured(`lane:${props.runtime}`)} class="relative flex-row" onLayout={e => width.set(e.bounds.size.width)}
       style={{ height: height() }} onMouseLeave={clear}>
-      <Each of={columns()} key={c => c.slot}>
-        {(column, i) => {
-          const r = () => column().row;
-          const target = computed(() => bar(r()));
-          const scaleY = followValue(() => target().scale, chartDuration);
-          return <View class="min-w-0 flex-1 justify-end hover:bg-fill-weak"
-            testID={props.matrix ? `usage-cell:${props.runtime}:${i()}` : props.first ? `usage-col:${i()}` : `usage-col:${props.runtime}:${i()}`}
-            accessibilityLabel={`${r().title}，${props.runtime}，${d.exact(r(), props.runtime)}`}
-            onMouseEnter={() => activate(r().day)}
-            onPress={d.phone() ? () => tooltip()?.row.day === r().day ? clear() : activate(r().day) : undefined}>
-            <View testID={`usage-bar:${i()}:${props.runtime}`} class="h-full"
-              style={{ backgroundColor: target().backgroundColor, opacity: target().opacity,
-                ...opacityTransition(chartDuration), marginHorizontal: gap() / 2,
-                borderRadius: props.matrix ? 3 : 2, transformOrigin: "center bottom", transform: [{ scaleY }] }} />
+      <Each of={groups()} key="index">{group =>
+        <Each of={group()} key="index">{column => {
+          const slot = column().slot;
+          return <View ref={slot === 0 ? measured(`lane:${props.runtime}:first`) : undefined}
+            class="min-w-0 flex-1 justify-end hover:bg-fill-weak"
+            testID={props.matrix ? `usage-cell:${props.runtime}:${slot}` : props.first ? `usage-col:${slot}` : `usage-col:${props.runtime}:${slot}`}
+            accessibilityLabel={column().label}
+            onMouseEnter={() => activate(column().day)}
+            onPress={() => { if (d.phone()) { if (tooltip()?.row.day === column().day) clear(); else activate(column().day); } }}>
+            <View testID={`usage-bar:${slot}:${props.runtime}`} style={column().style} />
           </View>;
-        }}
-      </Each>
+        }}</Each>
+      }</Each>
       <If when={tooltip()}>{tip =>
         <View testID="usage-tooltip" class="absolute gap-1 rounded-[10px] bg-popover px-3 py-2"
           style={{ left: tip().left, width: tip().width, bottom: height() + 4, boxShadow: tooltipShadow(), pointerEvents: "none" }}>

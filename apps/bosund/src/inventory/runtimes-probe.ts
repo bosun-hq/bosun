@@ -20,7 +20,7 @@ import { probeCatalog } from "../adapters/managed-acp/catalog-probe.ts";
 import { type Env, userHome } from "../config.ts";
 import { type Runner, runArgv } from "../exec.ts";
 import { defaultExtraCandidates, defaultExtraDirs, findBinary, parseVersion } from "../runtimes.ts";
-import { descriptors, type LoginState, type RuntimeId } from "../runtimes/registry.ts";
+import { activeDescriptors, descriptor, type LoginState, type RuntimeDescriptor, type RuntimeId } from "../runtimes/registry.ts";
 import { CLAUDE } from "../runtimes/claude.ts";
 import { CODEX } from "../runtimes/codex.ts";
 import { AGY } from "../runtimes/agy.ts";
@@ -623,7 +623,10 @@ export async function probeRuntimes(options: ProbeOptions = {}, onProbed?: (row:
   const rateLimits: RateLimitObservation[] = [];
   const runtimeQuota: NativeRuntimeQuota = {};
 
-  const probes = descriptors().filter(spec => !only || spec.id === only).map(async (spec): Promise<ProbedRuntime> => {
+  const selected = only !== undefined
+    ? [descriptor(only)].filter((spec): spec is RuntimeDescriptor => spec !== undefined)
+    : activeDescriptors();
+  const probes = selected.map(async (spec): Promise<ProbedRuntime> => {
     const env = spec.loginShellEnv ? options.nativeEnv ?? inheritedEnv : inheritedEnv;
     const at = now();
     const base = { id: spec.id, name: spec.name };

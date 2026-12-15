@@ -17,7 +17,15 @@ class BoardSource extends FakeDataSource {
     const machines = usageBoardMachines(await super.machines(), this.limits.now());
     if (this.probeFailed) return machines.map(m => m.id === "mbp" ? { ...m, online: true,
       runtimes: m.runtimes?.map(row => row.id === "codex" ? { ...row, login: "unknown" as const, loginProbeFailed: true as const } : row) } : m);
-    return machines.map(machine => machine.id === "mbp" ? { ...machine, name: LONG_NAME, ...(host.params.history && { online: true, usageImport: "idle" as const }) } : machine);
+    return machines.map(machine => {
+      const history = host.params.history;
+      const { usage: _usage, ...withoutUsage } = machine;
+      const initial = history === "idle" ? withoutUsage : machine;
+      if (machine.id === "mac-mini" && history === "idle") return { ...initial, online: true, usageImport: "idle" as const };
+      if (machine.id !== "mbp") return initial;
+      const usageImport = history === "complete" ? "complete" : history === "idle" ? "idle" : undefined;
+      return { ...initial, name: LONG_NAME, ...(usageImport && { online: true, usageImport }) };
+    });
   }
 }
 

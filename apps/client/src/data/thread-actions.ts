@@ -209,3 +209,21 @@ export function canRetryDelete(kind: ThreadDeleteOutcome["kind"]): boolean {
   return kind === "busy" || kind === "offline" || kind === "expired" || kind === "invalid" || kind === "unavailable" || kind === "unknown" ||
     kind === "not_sent" || kind === "behind" || kind === "failed";
 }
+
+/** Formats the user and assistant messages of a thread into clean Markdown for "复制对话内容". */
+export function formatThreadMarkdown(
+  title: string,
+  items: readonly { kind: string; md?: string; subagent?: string }[],
+): string {
+  const parts: string[] = [];
+  const heading = title.trim();
+  if (heading) parts.push(`# ${heading}`);
+  for (const item of items) {
+    if (item.subagent) continue;
+    if (item.kind !== "user" && item.kind !== "assistant") continue;
+    const body = (item.md ?? "").trim();
+    if (!body) continue;
+    parts.push(`## ${item.kind === "user" ? "用户" : "助手"}\n\n${body}`);
+  }
+  return parts.join("\n\n");
+}

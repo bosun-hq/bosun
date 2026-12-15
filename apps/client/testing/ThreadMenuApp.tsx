@@ -49,7 +49,11 @@ class Source extends FakeDataSource {
   }
   override async machines() {
     const cap = String(host.params.cap ?? "all");
-    return (await super.machines()).map(machine => cap === "all" || cap === machine.id ? { ...machine, threadDeletion: true as const } : machine);
+    const fork = host.params.fork === "1";
+    return (await super.machines()).map(machine => ({
+      ...(cap === "all" || cap === machine.id ? { ...machine, threadDeletion: true as const } : machine),
+      ...(fork ? { threadFork: true as const } : {}),
+    }));
   }
   override subscribe(listener: (event: DataEvent) => void) {
     this.observers.add(listener);
@@ -74,7 +78,20 @@ class Source extends FakeDataSource {
 mount(() => {
   const calls = signal<string[]>([]);
   const record = (line: string) => calls.set([...calls(), line]);
-  const fake = new Source({ connectDelayMs: 0 });
+  const fake = new Source({
+    connectDelayMs: 0,
+    ...(host.params.fork === "1" ? {
+      timelineFixture: (thread, items) => {
+        if (thread !== "t-sign") return items;
+        const withRun = items.map((it) =>
+          (it.kind === "user" || it.kind === "assistant") && !it.run ? { ...it, run: "run-forkable" } : it,
+        );
+        return host.params.forkTail === "1"
+          ? [...withRun, { id: "tail-failed", kind: "user" as const, md: "未发送的尾消息", failed: true }]
+          : withRun;
+      },
+    } : {}),
+  });
   let deletes = 0;
   const source = Object.assign(fake, {
     ...(host.params.noarchive ? {} : {
@@ -102,6 +119,13 @@ mount(() => {
       record(`read ${thread} ${position.epoch}:${position.seq}`);
       setTimeout(() => fake.echoMeta(thread, { readUpTo: position }), 20);
     },
+    ...(host.params.fork === "1" ? {
+      threadFork: {
+        preview: async (_thread: string, itemId: string) => ({ kept: 2, excerpt: `preview:${itemId}`, reattach: [], draft: "" }),
+        fork: async () => ({ ok: true as const, threadId: "t-forked" }),
+        settle: async () => ({ ok: true as const }),
+      },
+    } : {}),
     ...(host.params.delete ? {
       async deleteThread(thread: string): Promise<ThreadDeleteOutcome> {
         record(`delete ${thread}`);

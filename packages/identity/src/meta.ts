@@ -110,25 +110,156 @@ export interface ReadProofAdmission {
   remember(signature: string): void;
 }
 
+import { equalBytes } from "./wire.ts";
+
+type VerifiedMetaCacheEntry = {
+  thread: string;
+  author: string;
+  key: string;
+  nonce: string;
+  ct: string;
+  authorSign: Uint8Array;
+  keyCommit: string;
+  update: MetaUpdate | null;
+  approxBytes: number;
+};
+
+const VERIFIED_META_CACHE_MAX = 4096;
+const VERIFIED_META_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const verifiedMetaCache = new Map<string, VerifiedMetaCacheEntry>();
+let verifiedMetaCacheBytes = 0;
+
+/** Clears cached verified metadata updates (call on account sign-out / reset). */
+export function clearVerifiedMetaCache(): void {
+  verifiedMetaCache.clear();
+  verifiedMetaCacheBytes = 0;
+}
+
+function cloneMetaUpdate(update: MetaUpdate | null): MetaUpdate | null {
+  if (!update) return null;
+  const hlc = { ...update.hlc };
+  if (update.field === "readUpTo") {
+    return { ...update, hlc, value: { ...update.value } };
+  }
+  if (update.field.startsWith("draft:")) {
+    const draft = update.value as MetaDraft | null;
+    return {
+      field: update.field as `draft:${string}`,
+      hlc,
+      value: draft
+        ? {
+            text: draft.text,
+            refs: draft.refs.map(r => ({ ...r })),
+            attachments: draft.attachments.map(a => ({ ...a })),
+          }
+        : null,
+    };
+  }
+  return { ...update, hlc };
+}
+
+function isExactCachedMetaEnvelope(raw: unknown, sig: string, entry: VerifiedMetaCacheEntry): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  if (
+    o.v !== 0 || o.t !== "meta" || o.sig !== sig ||
+    o.thread !== entry.thread || o.author !== entry.author ||
+    o.key !== entry.key || o.nonce !== entry.nonce || o.ct !== entry.ct
+  ) return false;
+  const proto = Object.getPrototypeOf(o);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return Object.keys(o).length === 8;
+}
+
+function cacheVerifiedMeta(sig: string, entry: VerifiedMetaCacheEntry): void {
+  if (entry.approxBytes > VERIFIED_META_CACHE_MAX_BYTES / 4) return;
+  const prev = verifiedMetaCache.get(sig);
+  if (prev) {
+    verifiedMetaCacheBytes -= prev.approxBytes;
+    verifiedMetaCache.delete(sig);
+  }
+  while (
+    verifiedMetaCache.size >= VERIFIED_META_CACHE_MAX ||
+    (verifiedMetaCacheBytes + entry.approxBytes > VERIFIED_META_CACHE_MAX_BYTES && verifiedMetaCache.size > 0)
+  ) {
+    const oldest = verifiedMetaCache.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = verifiedMetaCache.get(oldest);
+    if (removed) verifiedMetaCacheBytes -= removed.approxBytes;
+    verifiedMetaCache.delete(oldest);
+  }
+  verifiedMetaCache.set(sig, entry);
+  verifiedMetaCacheBytes += entry.approxBytes;
+}
+
 /** Fold independently verified source envelopes from live traffic, storage, or a snapshot. */
 export function projectThreadMeta(raws: Iterable<unknown>, ctx: ThreadMetaContext, headEpoch: number,
   now = Date.now(), readProofs?: ReadProofAdmission): ThreadMetaView {
   ctx.list.requireOpen();
   let fields: MetaState = {};
   let retryAt: number | null = null;
+  const writer = ctx.keyring.writer;
+  const writerInfo = writer ? ctx.list.get(writer) : undefined;
+  const writerCutoff = writer && writerInfo?.revokedSeq !== undefined ? ctx.list.cutoff(writer, ctx.keyring.scope) : undefined;
   for (const raw of raws) {
     try {
-      const proof = authenticateThreadMeta(raw, ctx);
-      const update = proof.open(headEpoch);
+      let sig: string | undefined;
+      let update: MetaUpdate | null | undefined;
+      const rawSig = (typeof raw === "object" && raw !== null && typeof (raw as { sig?: unknown }).sig === "string")
+        ? (raw as { sig: string }).sig : undefined;
+      const cached = rawSig ? verifiedMetaCache.get(rawSig) : undefined;
+      if (cached && rawSig && isExactCachedMetaEnvelope(raw, rawSig, cached) && cached.thread === ctx.keyring.scope) {
+        // Re-verify mutable list/keyring/revocation/epoch constraints in O(1).
+        const author = ctx.list.requireActive(cached.author, "client");
+        if (equalBytes(author.sign, cached.authorSign)) {
+          if (!writer) continue;
+          const authority = ctx.list.requireKnown(writer, "machine");
+          const key = ctx.keyring.get(cached.key);
+          let effectiveHead = headEpoch;
+          if (authority.revokedSeq !== undefined) {
+            const kept = writerCutoff?.keys.find(entry => entry.key === cached.key);
+            if (!writerCutoff || !kept || (key && (key.commit !== kept.commit || key.fromEpoch !== kept.fromEpoch))) {
+              throw new ProtocolError("revoked_device", "Metadata key is outside the revoked writer's cutoff");
+            }
+            effectiveHead = Math.min(effectiveHead, writerCutoff.epoch);
+          }
+          if (key && key.fromEpoch <= effectiveHead && key.commit === cached.keyCommit) {
+            sig = rawSig;
+            update = cloneMetaUpdate(cached.update);
+          }
+        }
+      }
+      if (sig === undefined) {
+        const proof = authenticateThreadMeta(raw, ctx);
+        sig = proof.envelope.sig;
+        update = proof.open(headEpoch);
+        if (update !== undefined) {
+          const author = ctx.list.get(proof.envelope.author);
+          const key = ctx.keyring.get(proof.envelope.key);
+          if (author && key) {
+            cacheVerifiedMeta(sig, {
+              thread: proof.envelope.thread,
+              author: proof.envelope.author,
+              key: proof.envelope.key,
+              nonce: proof.envelope.nonce,
+              ct: proof.envelope.ct,
+              authorSign: author.sign,
+              keyCommit: key.commit,
+              update: cloneMetaUpdate(update),
+              approxBytes: proof.envelope.ct.length * 2 + 256,
+            });
+          }
+        }
+      }
       if (!update) continue;
       const eligibleAt = update.hlc.wall - META_FUTURE_MS;
       const admission = update.field === "readUpTo" ? readProofs : undefined;
-      const admitted = admission?.admitted.has(proof.envelope.sig);
+      const admitted = admission?.admitted.has(sig);
       if (eligibleAt > now && !admitted) {
         retryAt = Math.min(retryAt ?? eligibleAt, eligibleAt);
         continue;
       }
-      if (!admitted) admission?.remember(proof.envelope.sig);
+      if (!admitted) admission?.remember(sig);
       fields = mergeMeta(fields, update);
     } catch (error) {
       if (!(error instanceof ProtocolError)) throw error;

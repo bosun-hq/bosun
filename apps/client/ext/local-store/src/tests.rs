@@ -1960,3 +1960,117 @@ fn thread_deletion_retires_only_its_cache_and_survives_restart() {
     assert_eq!(db.query_row("SELECT value FROM settings WHERE owner='different'", [], |row| projection::value(row, 0)).unwrap(),
         json!("other namespace"));
 }
+
+#[test]
+fn wal_wrong_key_maps_to_unreadable_and_verifies_recovery_with_wal_sidecars() {
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("client.sqlite");
+    let mut db = connection::open(&db_path, &[42; 32]).unwrap();
+    projection::apply(&mut db, batch(snapshot()), false).unwrap();
+    // Leave live -wal / -shm sidecars on disk while verifying wrong-key open and recovery check.
+    let wal_path = directory.path().join("client.sqlite-wal");
+    assert!(wal_path.exists());
+    let wrong = [99u8; 32];
+    let err = connection::open(&db_path, &wrong).unwrap_err();
+    assert!(matches!(err, connection::OpenError::Unreadable), "got: {err:?}");
+    #[cfg(target_os = "macos")]
+    {
+        let res = connection::verify_recovery_failure(directory.path(), || {
+            Ok(Some(bosun_credentials::Zeroizing::new(wrong.to_vec())))
+        });
+        assert!(res.is_ok(), "expected Ok, got: {res:?}");
+        // Correct key must NOT be allowed to reset/recover the store!
+        assert!(
+            connection::verify_recovery_failure(directory.path(), || {
+                Ok(Some(bosun_credentials::Zeroizing::new(vec![42u8; 32])))
+            })
+            .is_err()
+        );
+    }
+    // Correct key still opens without error or corruption after recovery verification.
+    drop(db);
+    let reopened = connection::open(&db_path, &[42; 32]).unwrap();
+    assert_eq!(projection::search(&reopened, "old secret", None, 10, true).unwrap().len(), 1);
+}
+
+#[test]
+fn visible_probe_matches_sqlite_json_extract_for_escaped_and_non_object_shapes() {
+    let (_directory, mut db) = fixture();
+    projection::apply(&mut db, batch(snapshot()), false).unwrap();
+    // Escaped strings (\u0072un -> "run"), non-string status (42 != "completed" -> hidden),
+    // null status (COALESCE(null, 'completed') == 'completed' -> visible), non-object data ([]),
+    // and codex empty-wait subagent with escaped key/value vs non-empty nativeChildren.
+    let raw_rows = [
+        ("esc-run", r#"{"kind":"\u0072un","status":"running","data":{}}"#, false),
+        ("non-str-status", r#"{"kind":"user_message","status":42,"data":{}}"#, false),
+        ("null-status", r#"{"kind":"user_message","status":null,"data":{}}"#, true),
+        ("non-obj-data", r#"{"kind":"user_message","status":"completed","data":["x"]}"#, true),
+        (
+            "codex-empty-wait",
+            r#"{"kind":"subagent","native":{"provider":"\u0063odex"},"data":{"origin":"native","tool":"wait","nativeChild":null,"nativeChildren":[]}}"#,
+            false,
+        ),
+        (
+            "codex-nonempty-wait",
+            r#"{"kind":"subagent","native":{"provider":"codex"},"data":{"origin":"native","tool":"wait","nativeChild":null,"nativeChildren":["c1"]}}"#,
+            true,
+        ),
+    ];
+    for (idx, (id, raw_json, expected)) in raw_rows.iter().enumerate() {
+        let seq = (idx as i64) + 20;
+        let item_val: JsonValue = serde_json::from_str(raw_json).unwrap();
+        projection::apply(
+            &mut db,
+            batch(json!({
+                "records": [{
+                    "threadId": "thread",
+                    "epoch": 2,
+                    "seq": seq,
+                    "itemId": id,
+                    "item": item_val,
+                }]
+            })),
+            false,
+        )
+        .unwrap();
+        let sql_vis: i64 = db
+            .query_row(
+                "SELECT CASE WHEN
+                    COALESCE(json_extract(item, '$.kind'), '') NOT IN ('thread', 'run', 'snapshot', 'run_progress')
+                    AND NOT (item_id = 'itm_pr_snapshot' AND COALESCE(json_extract(item, '$.kind'), '') = 'notice')
+                    AND NOT (COALESCE(json_extract(item, '$.kind'), '') = 'user_message'
+                        AND COALESCE(json_extract(item, '$.status'), 'completed') != 'completed')
+                    AND NOT (COALESCE(json_extract(item, '$.kind'), '') = 'subagent'
+                        AND COALESCE(json_extract(item, '$.native.provider'), '') = 'codex'
+                        AND COALESCE(json_extract(item, '$.data.origin'), '') = 'native'
+                        AND COALESCE(json_extract(item, '$.data.tool'), '') = 'wait'
+                        AND json_type(item, '$.data.nativeChild') = 'null'
+                        AND json_type(item, '$.data.nativeChildren') = 'array'
+                        AND json_array_length(item, '$.data.nativeChildren') = 0)
+                 THEN 1 ELSE 0 END FROM records WHERE item_id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sql_vis == 1, *expected, "sql expectation for {id}");
+        let fn_visible: i64 = db
+            .query_row(
+                "SELECT bosun_record_visible(item_id, item) FROM records WHERE thread_id = 'thread' AND item_id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fn_visible == 1, *expected, "probe parity for {id}");
+    }
+    let visible_ids: Vec<String> = projection::timeline(&db, "thread", None, 50, true)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row["itemId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(visible_ids.contains(&"null-status".to_owned()));
+    assert!(visible_ids.contains(&"non-obj-data".to_owned()));
+    assert!(visible_ids.contains(&"codex-nonempty-wait".to_owned()));
+    assert!(!visible_ids.contains(&"esc-run".to_owned()));
+    assert!(!visible_ids.contains(&"non-str-status".to_owned()));
+    assert!(!visible_ids.contains(&"codex-empty-wait".to_owned()));
+}

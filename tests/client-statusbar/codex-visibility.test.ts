@@ -37,10 +37,8 @@ function expectRecoverable(data: ReturnType<typeof read>, recheckLogin = false) 
   expect(codex?.remaining == null).toBe(true);
   expect(!!codex?.recheckLogin).toBe(recheckLogin);
   if (recheckLogin) expect(strip[1]).toBe(codex);
-  expect(strip.some(r => r.runtime === "OpenCode")).toBe(true);
-  expect(data.rows.map(r => r.runtime).sort()).toEqual(["Antigravity", "Codex", "Grok", "OpenCode"]);
-  expect(data.rows.find(r => r.runtime === "OpenCode")?.value).toBe("30.2k");
-  expect(data.rows.find(r => r.runtime === "Grok")?.value).toBe("7.2k");
+  // Hidden V1 runtimes (OpenCode, Grok) are excluded from status readings.
+  expect(data.rows.map(r => r.runtime).sort()).toEqual(["Antigravity", "Codex"]);
   // The popover must have a machine row or an account to render, with no old share.
   const accounts = data.accounts.filter(a => a.runtime === "Codex");
   const details = data.details("Codex");
@@ -67,10 +65,15 @@ test("Codex remains reachable through a quota reset and a missing refresh, then 
   expect(recovered.accounts.filter(a => a.runtime === "Codex")).toHaveLength(1);
 });
 
-test("relay loss and offline presence never show the earlier live percentage as current", () => {
+test("relay loss and offline presence never leak live percentages or readings from unavailable machines", () => {
   const host = machine();
-  expectRecoverable(read({ ...host, online: false, presenceUnknown: true }, now, "reconnecting"));
-  expectRecoverable(read({ ...host, online: false }));
+  const reconnecting = read({ ...host, online: false, presenceUnknown: true }, now, "reconnecting");
+  expect(reconnecting.rows).toEqual([]);
+  expect(reconnecting.accounts).toEqual([]);
+  expect(reconnecting.logins.get("mac")?.has("codex")).toBe(true);
+  const offline = read({ ...host, online: false });
+  expect(offline.rows).toEqual([]);
+  expect(offline.accounts).toEqual([]);
   expect(read(host).rows.find(r => r.runtime === "Codex")?.value).toBe("87%");
 });
 
@@ -123,7 +126,7 @@ test("a different machine, first unknown probe, API key, sign-out or disabled Co
     read(disabled),
     read(removed),
   ]) {
-    expect(data.rows.map(r => r.runtime).sort()).toEqual(["Antigravity", "Grok", "OpenCode"]);
+    expect(data.rows.map(r => r.runtime).sort()).toEqual(["Antigravity"]);
     expect(data.accounts.some(a => a.runtime === "Codex")).toBe(false);
     expect(data.details("Codex")).toEqual([]);
     expect(data.logins.get("mac")?.has("codex")).not.toBe(true);

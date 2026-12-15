@@ -74,6 +74,26 @@ test("a press on a card opens its parent thread at the task's card", async () =>
   expect(app.shows("id:task-board")).toBe(false);
 });
 
+test("cold remote completion stays settled when navigating from the board to its parent", async () => {
+  const app = await start({ receipt: "1" });
+  expect(app.shows("id:task-status:t-pay:tsk_remote >> text:完成")).toBe(true);
+  expect(app.shows("id:task-cancel:t-pay:tsk_remote")).toBe(false);
+  expect(app.shows("id:task-row:t-pay:tsk_remote >> text:Waiting for target machine")).toBe(false);
+  await app.press("id:task-open:t-pay:tsk_remote");
+  await app.waitFor("id:subtask:b_remote");
+  expect(app.shows("id:subtask-state:b_remote >> text:完成")).toBe(true);
+  expect(app.shows("id:subtask:b_remote >> text:Waiting for target machine")).toBe(false);
+});
+
+test("a previous remote completion cannot settle a retry on the same target and item", async () => {
+  const app = await start({ receipt: "retry" });
+  expect(app.shows("id:task-status:t-pay:tsk_remote >> text:发送中")).toBe(true);
+  await app.press("id:task-open:t-pay:tsk_remote");
+  await app.waitFor("id:subtask:b_remote");
+  expect(app.shows("id:subtask-state:b_remote >> text:发送中")).toBe(true);
+  expect(app.shows("id:subtask:b_remote >> text:Waiting for target machine")).toBe(true);
+});
+
 test("stop and cancel appear only where the signed command exists, and the card waits for the record", async () => {
   const app = await start();
   expect(app.shows("id:task-stop:t-pay:tsk_running")).toBe(true);
@@ -176,6 +196,19 @@ test("a child's tool approval is approved once on its card after the same review
   await app.wait(2000);
   await app.press(`id:approve:task:${APPROVAL}`);
   await app.waitFor("text:approve_once t-pay b_approval itm_ap bind_ap");
+});
+
+test("an awaiting newer attempt opens its verified child without offering the earlier parent's approval", async () => {
+  const app = await start({ ahead: "1" });
+  await app.waitFor(`id:task-status:${APPROVAL} >> text:等你批准`);
+  await app.waitFor(`id:task-child:${APPROVAL}`);
+  expect(app.shows(`id:task-approval:${APPROVAL}`)).toBe(false);
+  expect(app.shows(`id:approve:task:${APPROVAL}`)).toBe(false);
+  expect(app.shows("text:/pytest .*test_board/")).toBe(false);
+  expect(fixtureCalls(app)).toBe("");
+  await app.press(`id:task-open:${APPROVAL}`);
+  await app.waitFor("text:thread:pay-st1");
+  expect(app.shows("id:task-board")).toBe(false);
 });
 
 test("a child's approval can be declined on its card", async () => {

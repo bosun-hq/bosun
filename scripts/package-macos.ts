@@ -5,7 +5,7 @@ import { appId, clientBuild } from "./release-tools";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { sha256 } from "./bosund-artifact";
 import { codesign, identityVariable, signingIdentity } from "./macos-signing";
-import { productionRelayEndpoint, withProductionClient } from "./package-client-relay";
+import { productionRelayEndpoint, stagingBlobEndpoint, withProductionClient } from "./package-client-relay";
 
 const plutil = "/usr/bin/plutil";
 
@@ -30,13 +30,15 @@ export async function packageMacos(
   run = runCommand,
   stagingRelay?: string,
   stagingLiveRelay?: string,
-  stagingService?: { build: number; commit: string },
+  stagingService?: { build: number; commit: string; blobOrigin?: string },
 ): Promise<string> {
   if (process.env.NSH_RUNTIME) throw new Error("Unset NSH_RUNTIME to build the Bosun native runner.");
   if (fixture && stagingRelay !== undefined) throw new Error("Choose either the scripted fixture or staging.");
   if (stagingLiveRelay !== undefined && stagingRelay === undefined) throw new Error("--live-relay requires --staging.");
   const relay = stagingRelay === undefined ? undefined : stagingRelayEndpoints(stagingRelay, stagingLiveRelay);
   const endpoint = relay?.account;
+  if (stagingService?.blobOrigin !== undefined && !endpoint) throw new Error("--blob-origin requires --staging.");
+  const blobHost = stagingService?.blobOrigin === undefined ? undefined : stagingBlobEndpoint(stagingService.blobOrigin).hostname;
   const identity = fixture ? null : await signingIdentity(pin, run);
   if (endpoint && !identity?.developerId) throw new Error("Bosun Staging requires a Developer ID Application identity.");
   if (stagingService && (!endpoint || !identity?.developerId || !/^[a-f0-9]{40}$/.test(stagingService.commit) ||
@@ -83,7 +85,7 @@ export async function packageMacos(
       delete manifest.schemes;
       if (endpoint) {
         const stagingCapabilities = {
-          network: { hosts: [endpoint.hostname] },
+          network: { hosts: [endpoint.hostname, ...(blobHost && blobHost !== endpoint.hostname ? [blobHost] : [])] },
           process: { env: [] },
         };
         // NSH loads the runtime grant from the sidecar beside bundle.nshc.
@@ -147,26 +149,69 @@ export async function packageMacos(
   }
 }
 
+export interface MacosCliArgs {
+  fixture: boolean;
+  stagingRelay?: string;
+  stagingLiveRelay?: string;
+  allowDirty: boolean;
+}
+
+const cliUsage = "Usage: bun run package:macos [--fixture | --staging <relay-url> [--live-relay <origin>] [--allow-dirty]]";
+
+export function parseMacosArgs(args: readonly string[]): MacosCliArgs {
+  if (args.length === 0) return { fixture: false, allowDirty: false };
+  if (args.length === 1 && args[0] === "--fixture") return { fixture: true, allowDirty: false };
+  const stagingRelay = args[1];
+  if (args[0] !== "--staging" || args.length < 2 || !stagingRelay || stagingRelay.startsWith("--")) {
+    throw new Error(cliUsage);
+  }
+  let stagingLiveRelay: string | undefined;
+  let allowDirty = false;
+  for (let i = 2; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--allow-dirty") {
+      if (allowDirty) throw new Error(cliUsage);
+      allowDirty = true;
+    } else if (token === "--live-relay") {
+      const value = args[++i];
+      if (stagingLiveRelay !== undefined || !value || value.startsWith("--")) throw new Error(cliUsage);
+      stagingLiveRelay = value;
+    } else {
+      throw new Error(cliUsage);
+    }
+  }
+  return {
+    fixture: false,
+    stagingRelay,
+    ...(stagingLiveRelay !== undefined ? { stagingLiveRelay } : {}),
+    allowDirty,
+  };
+}
+
+export async function resolveStagingService(
+  repo: string,
+  requestedBuild: string | undefined,
+  allowDirty: boolean,
+  run = runCommand,
+): Promise<{ build: number; commit: string } | undefined> {
+  if (requestedBuild === undefined) return undefined;
+  if (!allowDirty && (await run(["git", "-C", repo, "status", "--porcelain"])).trim()) {
+    throw new Error("Build the staging service from a clean checkout of the release commit.");
+  }
+  return {
+    build: /^[1-9][0-9]*$/.test(requestedBuild) ? Number(requestedBuild) : NaN,
+    commit: (await run(["git", "-C", repo, "rev-parse", "HEAD"])).trim(),
+  };
+}
+
 if (import.meta.main) {
   try {
     if (process.platform !== "darwin") throw new Error("The Bosun app must be packaged on macOS.");
-    const args = process.argv.slice(2);
-    const fixture = args.length === 1 && args[0] === "--fixture";
-    const staging = args[0] === "--staging" && (args.length === 2 || args.length === 4 && args[2] === "--live-relay");
-    if (args.length && !fixture && !staging) {
-      throw new Error("Usage: bun run package:macos [--fixture | --staging <relay-url> [--live-relay <origin>]]");
-    }
-    const stagingRelay = staging ? args[1] : undefined;
+    const { fixture, stagingRelay, stagingLiveRelay, allowDirty } = parseMacosArgs(process.argv.slice(2));
     const repo = join(import.meta.dir, "..");
-    const requestedBuild = staging ? process.env.BOSUN_STAGING_BUILD_NUMBER ?? String(clientBuild) : undefined;
-    if (requestedBuild !== undefined && (await runCommand(["git", "-C", repo, "status", "--porcelain"])).trim()) {
-      throw new Error("Build the staging service from a clean checkout of the release commit.");
-    }
-    const stagingService = requestedBuild === undefined ? undefined : {
-      build: /^[1-9][0-9]*$/.test(requestedBuild) ? Number(requestedBuild) : NaN,
-      commit: (await runCommand(["git", "-C", repo, "rev-parse", "HEAD"])).trim(),
-    };
-    const app = await packageMacos(repo, fixture, process.env[identityVariable], runCommand, stagingRelay, staging ? args[3] : undefined, stagingService);
+    const requestedBuild = stagingRelay !== undefined ? process.env.BOSUN_STAGING_BUILD_NUMBER ?? String(clientBuild) : undefined;
+    const stagingService = await resolveStagingService(repo, requestedBuild, allowDirty, runCommand);
+    const app = await packageMacos(repo, fixture, process.env[identityVariable], runCommand, stagingRelay, stagingLiveRelay, stagingService);
     console.log(`${stagingRelay ? "Bosun Staging" : fixture ? "Bosun fixture" : "Bosun app"}: ${app}`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

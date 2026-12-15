@@ -117,7 +117,10 @@ export function ApprovalReceipt(props: {
           <DisclosureArrow open={open()} />
         </View>
       </View>
-      <If when={props.item().feedback}>{(f) => <Text class="pl-5 text-[13px] text-subtitle">{`你的回复：${f()}`}</Text>}</If>
+      <If when={props.item().expired && cancellation()}>
+        <Text testID={`receipt-expired:${id()}`} class="pl-5 text-xs text-helper">{cancellation()}</Text>
+      </If>
+      <If when={props.item().feedback}>{(f) => <Text class="pl-5 text-[13px] text-subtitle">{`${props.item().declineFeedbackAsMessage ? "拒绝说明" : "你的回复"}：${f()}`}</Text>}</If>
       <If when={open()}>
         <View style={{ opacity: details.opacity }} testID={`receipt-details:${id()}`} class="gap-1.5 pl-5">
           <Text testID={`${ids().result}:${id()}`} class="text-xs text-helper">{approvalResult(s, props.item())}</Text>

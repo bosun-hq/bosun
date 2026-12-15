@@ -77,3 +77,28 @@ test("oversize plain text is a failed attachment without pasted-text affordances
   expect(!!example.attachments[0]?.pastedText).toBe(false);
   expect(example.inserted()).toBe("");
 });
+
+test("macOS controlled paste inserts bilingual multiline text via read.insertText without calling native insertText", async () => {
+  const store = {
+    checkAttachmentStorage: async () => ({ available: true, backend: "local" } as const),
+    selectedId: signal<string | null>("thread"),
+    attachments: signal<PendingAttachment[]>([]),
+    newThreadAttachments: signal<PendingAttachment[]>([]),
+    storageWarning: signal<{ message: string; settingsAction?: boolean } | null>(null),
+    addAttachments: async () => {},
+    addNewThreadAttachments: async () => {},
+  };
+  let nativeCalled = false;
+  let controlled = "";
+  const input = { insertText(_v: string) { nativeCalled = true; } };
+  const bilingual = "第一行：清理只读盘点\nSecond line: build a webpage with GPT-6.3 Astra";
+  await handleComposerPaste(
+    { text: bilingual, files: [], uris: [] },
+    input,
+    store,
+    () => "machine",
+    { current: () => true, draft: "", begin: () => () => {}, insertText: (v) => { controlled += v; } },
+  );
+  expect(controlled).toBe(bilingual);
+  expect(nativeCalled).toBe(false);
+});

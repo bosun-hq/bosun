@@ -78,6 +78,7 @@ test("a thought that streams has no row until it has text, then is 思考中 and
   await app.press("id:probe-live-text");
   await app.waitFor("id:worklog:th_live");
   expect(text(app)).toContain("思考中");
+  expect(text(app)).toContain("先对一下签名规则。");
   await app.press("id:worklog:th_live");
   await app.waitFor("id:reasoning:th_live");
   expect(text(app)).toContain("先对一下签名规则。");
@@ -88,6 +89,13 @@ test("a thought that streams has no row until it has text, then is 思考中 and
   expect(text(app)).not.toContain("思考中");
   expect(app.shows("id:fade-top:th_live")).toBe(false);
   expect(app.shows("id:fade-bottom:th_live")).toBe(false);
+  await app.press("id:probe-record");
+  await app.waitFor("text:思考了 4 秒");
+  await app.press("id:worklog:th_live");
+  expect(app.shows("id:reasoning:th_live")).toBe(false);
+  await app.press("id:worklog:th_live");
+  await app.waitFor("id:reasoning:th_live");
+  expect(text(app)).toContain("先对一下签名规则。");
 });
 
 test("a thought that streamed and ended with no text is plain 已思考 N 秒, never an empty row that opens to nothing", async () => {

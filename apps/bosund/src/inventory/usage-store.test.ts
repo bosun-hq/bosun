@@ -5,7 +5,7 @@ import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountId, claudeAccountKey, codexAccountKey } from "./accounts.ts";
-import { type UsageSources, UsageStore } from "./usage-store.ts";
+import { MAX_USAGE_LINE_BYTES, type UsageSources, UsageStore } from "./usage-store.ts";
 import { summarizeUsage, usageForDiscovery } from "./usage-summary.ts";
 
 // Fixtures are synthetic: they copy the shape of real Claude Code / Codex session logs (keys, nesting,
@@ -163,50 +163,19 @@ test("compressed Codex rollouts deduplicate a live copy and independent token co
   } finally { store.close(); }
 });
 
-test("native history counts each request once, without publishing unknown labels or manufacturing quota accounts", async () => {
+test("NativeUsage never scrapes Antigravity private SQLite databases or hidden runtimes", async () => {
   const dir = join(root, "native");
   mkdirSync(dir);
   const agy = new Database(join(dir, "conversation.db"));
   agy.run("CREATE TABLE steps(metadata BLOB)");
-  // timestamp 60, usage (10 input + 5 cached, 2 output), request 'A', repeated in two steps.
   const step = Uint8Array.of(10, 2, 8, 60, 74, 9, 16, 10, 24, 2, 40, 5, 58, 1, 65);
-  agy.run("INSERT INTO steps VALUES (?), (?), (?)", [step, step, step.slice(0, -1)]);
+  agy.run("INSERT INTO steps VALUES (?)", [step]);
   agy.close();
-  const opencodeDb = join(root, "opencode.db");
-  const oc = new Database(opencodeDb);
-  const tokens = { input: 10, output: 3, reasoning: 2, cache: { read: 12, write: 3 } };
-  for (const table of ["session_message", "message"]) {
-    oc.run("CREATE TABLE " + table + "(id TEXT, time_created INTEGER, type TEXT, data TEXT)");
-    oc.run("INSERT INTO " + table + " VALUES ('m', 60000, 'assistant', ?)",
-      [JSON.stringify({ role: "assistant", tokens, model: { id: "deepseek-v4.1-flash-free" }, modelID: "private-deployment", cost: 0 })]);
-  }
-  oc.close();
-  const turn = { turnNumber: 1, endedAt: new Date(60000).toISOString(), inputTokens: 20, cachedReadTokens: 5,
-    outputTokens: 4, primaryModelId: "private-deployment", modelCalls: 2 };
-  writeFileSync(join(dir, "usage.json"), JSON.stringify({ sessionId: "S", inputTokens: 20, turns: [turn, turn] }));
   const store = open();
   try {
-    for (let n = 0; n < 2; n++) {
-      await store.scan({ agyConversations: [dir], opencodeDb, grokSessions: dir });
-      const rows = store.rows();
-      expect(rows).toMatchObject([
-        { runtime: "agy", requests: 1, input: 10, cacheRead: 5, output: 2 },
-        { runtime: "grok", requests: 2, input: 15, cacheRead: 5, output: 4, model: "unknown" },
-        { runtime: "opencode", requests: 1, input: 10, cacheRead: 12, cacheWrite: 3, output: 5, reasoning: 2, unpricedRequests: 0 },
-      ]);
-      expect(store.hourlyRows({ sinceHour: 0, untilHour: 0 })).toHaveLength(3);
-      expect(store.hourlyRows({ sinceHour: USAGE_HOUR_MS })).toHaveLength(0);
-      expect(store.rows({ publicModels: true }).map(r => r.model)).toEqual(["deepseek-v4.1-flash-free"]);
-      const at = 60000, through = "1970-01-01", from = shiftUsageDay(through, -13);
-      const summary = summarizeUsage({ at, from, through, rows }, [], [], at, new Uint8Array(32));
-      expect(JSON.stringify(summary)).not.toContain("private-deployment");
-      const wire = usageForDiscovery(summary);
-      expect(wire.history?.days).toEqual([]);
-      const parsed = readUsageSummary(wire, at);
-      expect(parsed).toEqual(summary);
-      expect(parsed?.accounts).toEqual([]);
-      expect(parsed?.history?.days.map(r => r.input + r.output).sort((a, b) => a - b)).toEqual([17, 24, 30]);
-    }
+    await store.scan({ agyConversations: [dir], opencodeDb: join(root, "opencode.db"), grokSessions: dir } as UsageSources);
+    expect(store.rows()).toEqual([]);
+    expect(store.hourlyRows()).toEqual([]);
   } finally { store.close(); }
 });
 
@@ -1060,4 +1029,42 @@ test("sealed model buckets require public provenance while legacy totals and pri
   expect(readUsageSummary(updated, at)).toEqual(updated);
   expect(await store.scan(logs)).toMatchObject({ bytesRead: 0, events: 0 });
   store.close();
+});
+
+test("enforces SQLite memory PRAGMAs and skips oversized JSONL lines without unbounded buffering", async () => {
+  expect(MAX_USAGE_LINE_BYTES).toBe(16 * 1024 * 1024);
+  const dir = join(root, "oversized");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "session.jsonl");
+  const validBefore = JSON.stringify({
+    type: "assistant", sessionId: "s-over", timestamp: "2026-11-25T10:00:00Z",
+    message: { id: "msg-before", model: "claude-sonnet-4-6", usage: { input_tokens: 11, output_tokens: 2 } },
+  });
+  const garbageLine = `{"type":"user","blob":"${"x".repeat(4_096)}"}`;
+  const validAfter = JSON.stringify({
+    type: "assistant", sessionId: "s-over", timestamp: "2026-11-25T10:01:00Z",
+    message: { id: "msg-after", model: "claude-sonnet-4-6", usage: { input_tokens: 19, output_tokens: 3 } },
+  });
+  writeFileSync(file, `${validBefore}\n${garbageLine}\n${validAfter}\n`);
+
+  const dbPath = join(root, "bounded.db");
+  const store = new UsageStore(dbPath, { timeZone: "UTC", chunkBytes: 128, maxLineBytes: 512 });
+  try {
+    const db = (store as unknown as { db: Database }).db;
+    expect(db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size).toBe(-8000);
+    expect(db.query<{ journal_size_limit: number }, []>("PRAGMA journal_size_limit").get()?.journal_size_limit).toBe(33554432);
+    expect(db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store).toBe(2);
+
+    const first = await store.scan({ claudeProjects: [dir] });
+    expect(first.events).toBe(2);
+    const rows = store.rows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ input: 30, output: 5, requests: 2 });
+
+    // Rescanning must not re-read the skipped oversized line.
+    const second = await store.scan({ claudeProjects: [dir] });
+    expect(second).toMatchObject({ bytesRead: 0, events: 0 });
+  } finally {
+    store.close();
+  }
 });

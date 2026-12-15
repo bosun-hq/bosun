@@ -10,9 +10,19 @@ export type UsageFilter = { machineId: string | null; runtime: string | null; ac
 export type Metric = "cost" | "tokens";
 export type UsageTab = Metric | "limits";
 
-/** Stack order of the charts: Claude, Codex, DSH (fixed, never by rank). The colours are the theme's
+/** Stack order of the charts: visible series runtimes first, hidden/legacy runtimes after in registry order. The colours are the theme's
  * `series-*` tokens (see `seriesColor` in the kit), never values written here. */
 export const SERIES: { runtime: Runtime }[] = USAGE_RUNTIMES.map(runtime => ({ runtime }));
+const SERIES_ORDER: readonly string[] = SERIES.map((s) => s.runtime);
+const ALL_RUNTIME_ORDER: readonly string[] = RUNTIMES.map((runtime) => runtime.label);
+const runtimeRank = (order: readonly string[], runtime: string): number => {
+  const idx = order.indexOf(runtime);
+  return idx < 0 ? Number.MAX_SAFE_INTEGER : idx;
+};
+const compareRuntimeOrder = (a: string, b: string): number =>
+  runtimeRank(SERIES_ORDER, a) - runtimeRank(SERIES_ORDER, b) ||
+  runtimeRank(ALL_RUNTIME_ORDER, a) - runtimeRank(ALL_RUNTIME_ORDER, b) ||
+  a.localeCompare(b);
 
 /** A zero for every runtime: the shape a bucket or a share starts from. */
 const noUsage = () => Object.fromEntries(RUNTIMES.map(runtime => [runtime.label, 0])) as Record<Runtime, number>;
@@ -129,10 +139,8 @@ function shares(usage: UsageDay[], f: UsageFilter, m: Metric, by: (d: UsageDay) 
   return [...out.values()].map((s) => ({ ...s, share: total ? s.value / total : 0 })).sort((a, b) => b.value - a.value);
 }
 
-export const byRuntime = (u: UsageDay[], f: UsageFilter, m: Metric) => {
-  const order = SERIES.map((s) => s.runtime as string);
-  return shares(u, f, m, (d) => d.runtime, (k) => k).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
-};
+export const byRuntime = (u: UsageDay[], f: UsageFilter, m: Metric) =>
+  shares(u, f, m, (d) => d.runtime, (k) => k).sort((a, b) => compareRuntimeOrder(a.key, b.key));
 
 const usageDates = allDays;
 
@@ -324,8 +332,7 @@ export function detailRows(usage: UsageDay[], f: UsageFilter, mode: DetailMode, 
     if (!row.runtimes.includes(r.runtime)) row.runtimes.push(r.runtime);
     out.set(key, row);
   }
-  const order = SERIES.map((s) => s.runtime);
-  const rows = [...out.values()].map((r) => ({ ...r, runtimes: r.runtimes.sort((a, b) => order.indexOf(a) - order.indexOf(b)) }));
+  const rows = [...out.values()].map((r) => ({ ...r, runtimes: r.runtimes.sort(compareRuntimeOrder) }));
   const pick = (r: DetailRow) => (m === "cost" ? r.cost : r.tokens);
   const total = rows.reduce((s, r) => s + (pick(r) ?? 0), 0);
   const shared = rows.map((r) => {

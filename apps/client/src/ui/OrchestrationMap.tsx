@@ -22,7 +22,8 @@ import { ACTIVITY_TEXT } from "../data/sidebar-rows";
 import type { TaskBoard, TaskDot } from "../data/task-board";
 import { taskResultNote } from "../data/task-result-delivery";
 import type { Store } from "../store";
-import { Badge, Button, Dot } from "./kit";
+import { Badge, Button, Dot, Icon, ink } from "./kit";
+import { RuntimeLogo } from "./RuntimeLogo";
 import type { LoadPhase } from "./loadState";
 import { SkeletonRows } from "./loadState";
 import { openTaskCard, TaskActions, taskRowId } from "./TaskActions";
@@ -52,7 +53,10 @@ export const nodeHandle = (node: MapNode) => node.kind === "task" ? taskRowId(no
 const stateText = (node: MapNode) => node.kind === "task" ? node.card.label : node.activity ? ACTIVITY_TEXT[node.activity] : "";
 const dotClass = (node: MapNode) => node.kind === "task" ? DOT_CLASS[node.card.dot] : node.activity ? LEAD_DOT[node.activity] : "bg-fill-strong";
 
-export function OrchestrationMapView(props: { store: Store; now: () => number; board: () => TaskBoard; loading: () => LoadPhase; offline: () => boolean }) {
+export function OrchestrationMapView(props: {
+  store: Store; now: () => number; board: () => TaskBoard; loading: () => LoadPhase; offline: () => boolean;
+  canOrchestrate?: () => boolean; onOrchestrate?: () => void;
+}) {
   const s = props.store;
   // The map reads the board's own signals: the summaries, the inbox, the machines, and the board's deadline recompute.
   const input = computed<MapInput>(() => {
@@ -120,6 +124,16 @@ export function OrchestrationMapView(props: { store: Store; now: () => number; b
       <View class="gap-3 px-6 pb-4 pt-10">
         <View class="flex-row items-center gap-3">
           <Text class="min-w-0 flex-1 text-2xl font-medium text-title">任务</Text>
+          <If when={props.onOrchestrate}>
+            <Button
+              testID="task-map-orchestrate"
+              label="编排任务"
+              variant="primary"
+              leading={<Icon name="plus" size={14} color={token("primary-foreground")} />}
+              disabled={!props.canOrchestrate?.()}
+              onPress={props.onOrchestrate}
+            />
+          </If>
           <TaskViewSwitch store={s} />
         </View>
         <If when={graph()}>
@@ -350,7 +364,19 @@ function Tile(props: {
           <Badge testID={`task-map-node-needs:${nodeHandle(node())}`} text="需要你" tone="warning" />
         </If>
       </View>
-      <Text class="min-w-0 truncate text-xs text-description">{meta()}</Text>
+      <View class="min-w-0 flex-row items-center gap-1.5">
+        <View testID={`task-map-node-machine:${nodeHandle(node())}`}
+          class="max-w-[116px] shrink-0 flex-row items-center gap-1 rounded-full bg-fill px-1.5 py-[1px]">
+          <Icon name={s.machine(node().machineId)?.os === "Linux" ? "server" : "monitor"} size={10} color={ink.subtitle} decorative />
+          <Text class="min-w-0 shrink truncate text-[11px] font-medium text-subtitle">{machine()}</Text>
+        </View>
+        <If when={node().runtime}>
+          <View class="min-w-0 flex-1 flex-row items-center gap-1">
+            <RuntimeLogo runtime={node().runtime} size={11} />
+            <Text class="min-w-0 shrink truncate text-[11px] text-description">{node().runtime}</Text>
+          </View>
+        </If>
+      </View>
       <View testID={`task-map-node-state:${nodeHandle(node())}`} class="min-w-0 flex-row items-center gap-1.5">
         <Dot color={dotClass(node())} size={6} />
         <Text class="min-w-0 shrink truncate text-xs text-body">{[stateText(node()), attempt()].filter(Boolean).join(" · ")}</Text>

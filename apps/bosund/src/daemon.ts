@@ -76,8 +76,6 @@ export async function readInventory(paths: BosunPaths): Promise<Inventory | null
   }
 }
 
-const INVENTORY_INTERVAL_MS = 10 * 60 * 1000;
-
 /**
  * Legacy development relay settings. Paired machines use the trusted relay saved alongside their account.
  * URL from `BOSUN_RELAY_URL` (else config.json `relay`), token from `BOSUN_RELAY_TOKEN`
@@ -175,7 +173,6 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   }, error => logLine(`local daemon activation failed code=${startupFailureCode(error)}`));
   let stopping = false;
   let editor: ReturnType<typeof serveEditor> | undefined;
-  let timer: ReturnType<typeof setInterval> | undefined;
   let bosund: Bosund | null = null;
   let inventoryService: InventoryService | undefined;
   let agyState: AgyState | undefined;
@@ -192,7 +189,6 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     if (stopping) return;
     stopping = true;
     clearInterval(wipeWatch);
-    clearInterval(timer);
     await activation.stop();
     const signingOut = wipePending(paths);
     const drain = signingOut || revoked ? bosund?.stop(true, !!revoked).then(
@@ -336,18 +332,11 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   logLine(
     `bosund ${VERSION} started pid=${process.pid} device=${machine.device} account=${account ?? "none"} threads=${stats.threads} records=${stats.records} relay=${relay ? "on" : "off"}`,
   );
-  const reportInventoryError = (error: unknown) => logLine(`local inventory refresh failed code=${inventoryFailureCode(error)}`);
   const nativeEnv = await loginShell;
   // Shared by every Antigravity CLI process, the inventory and the writer gate, so a quarantine reaches all at once.
   const runtimeCache = join(paths.home, "runtime-cache");
   agyState = openAgyState({ cacheDirectory: runtimeCache, log: logLine, questions: config.agyQuestions });
   managedAcpStates = openManagedAcpStates({ cacheDirectory: runtimeCache, log: logLine });
-  const startLocalInventory = () => {
-    if (timer || stopping) return;
-    timer = setInterval(() => void refreshInventory(paths, nativeEnv).catch(reportInventoryError), INVENTORY_INTERVAL_MS);
-    void refreshInventory(paths, nativeEnv).catch(reportInventoryError);
-  };
-  if (!relay) startLocalInventory();
 
   function createCore(
     scopePaths: BosunPaths,
@@ -467,7 +456,6 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
       developmentPorts, terminalSupported,
       ...(localOnly && localRelay && { blobFetch: localRelay.blobs.createBlobFetch() }),
       ...(consent && { nativeHistoryEnv: env, nativeHistoryEnabled: consent.enabled }),
-      onRelayReady: startLocalInventory,
       onEnrollmentRevoked: verified => {
         const scope = { account: identity.account, device: machine.device };
         try {

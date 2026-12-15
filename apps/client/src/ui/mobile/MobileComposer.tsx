@@ -417,6 +417,7 @@ export function MobileComposer(props: { env: MobileEnv; thread: string; onSent?:
               testID="composer"
               accessibilityLabel="消息"
               multiline
+              autoCorrect={false}
               submitBehavior="newline"
               returnKeyType="default"
               placeholder={placeholder()}

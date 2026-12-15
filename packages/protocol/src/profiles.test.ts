@@ -12,7 +12,7 @@ import {
 import { parseTaskRequest } from "./task-policy.ts";
 
 describe("profile ids", () => {
-  test("each profile belongs to one runtime; native runtimes are implemented, only DSH is child-capable", () => {
+  test("each profile belongs to one runtime; native runtimes are implemented, DSH and Antigravity are child-capable", () => {
     expect(PROFILE_IDS).toEqual([
       "dsh_native_default", "agy_native_default",
       "cursor_native_default", "opencode_native_default", "grok_native_default",
@@ -38,7 +38,7 @@ describe("profile ids", () => {
     expect(implementedProfileRuntime("pi")).toBe(true);
     expect(IMPLEMENTED_PROFILES).toEqual([...PROFILE_IDS]);
     expect(runtimeProfile("agy")).toBe("agy_native_default");
-    expect(CHILD_PROFILES).toEqual(["dsh_native_default"]);
+    expect(CHILD_PROFILES).toEqual(["dsh_native_default", "agy_native_default"]);
   });
 });
 
@@ -70,7 +70,8 @@ describe("profile lists", () => {
     expect(parsePolicyProfiles(undefined)).toEqual([]);
     expect(parsePolicyProfiles([])).toEqual([]);
     expect(parsePolicyProfiles(["dsh_native_default"])).toEqual(["dsh_native_default"]);
-    for (const bad of ["all", ["all"], ["agy_native_default"], ["dsh_native_default", "dsh_native_default"], [1], null]) {
+    expect(parsePolicyProfiles(["dsh_native_default", "agy_native_default"])).toEqual(["dsh_native_default", "agy_native_default"]);
+    for (const bad of ["all", ["all"], ["cursor_native_default"], ["dsh_native_default", "dsh_native_default"], [1], null]) {
       expect(() => parsePolicyProfiles(bad)).toThrow();
     }
     expect(() => parseProfileList(Array(17).fill(0).map((_, i) => "p" + i))).toThrow();
@@ -91,7 +92,8 @@ describe("profile lists", () => {
     expect(readTaskProfilePolicy({ ...policy, peers: [policy.peers[0], policy.peers[0]] })).toBeUndefined();
     expect(readTaskProfilePolicy({ ...policy, extra: 1 })).toBeUndefined();
     expect(readTaskProfilePolicy({ ...policy, default: "all" })).toBeUndefined();
-    expect(readTaskProfilePolicy({ ...policy, default: ["agy_native_default"] })).toBeUndefined();
+    expect(readTaskProfilePolicy({ ...policy, default: ["agy_native_default"] })).toEqual({ ...policy, default: ["agy_native_default"] } as never);
+    expect(readTaskProfilePolicy({ ...policy, default: ["cursor_native_default"] })).toBeUndefined();
     expect(readTaskProfilePolicy({ ...policy, revision: -1 })).toBeUndefined();
     expect(readTaskProfilePolicy({ ...policy, peers: [{ source: "dev_a", profiles: [], more: 1 }] })).toBeUndefined();
   });
@@ -109,7 +111,9 @@ describe("task request profile", () => {
     expect(() => parseTaskRequest(record({}))).not.toThrow();
     expect(() => parseTaskRequest(record({ profile: "dsh_native_default" }))).toThrow();
     expect(parseTaskRequest(record({ profile: "dsh_native_default" }), { profiles: true }).data.profile).toBe("dsh_native_default");
+    expect(parseTaskRequest(record({ runtime: "agy", profile: "agy_native_default" }), { profiles: true }).data.profile).toBe("agy_native_default");
     expect(() => parseTaskRequest(record({ profile: "agy_native_default" }), { profiles: true })).toThrow();
+    expect(() => parseTaskRequest(record({ runtime: "cursor", profile: "cursor_native_default" }), { profiles: true })).toThrow();
     expect(() => parseTaskRequest(record({ runtime: "codex", profile: "dsh_native_default" }), { profiles: true })).toThrow();
     expect(() => parseTaskRequestProfile("dsh", undefined)).toThrow();
   });
@@ -169,7 +173,7 @@ describe("retry action version 2", () => {
     ["version 1 with orchestration version 2", { v: 1, orchestrationVersion: 2 }],
     ["version 1 throughout", { v: 1, orchestrationVersion: 1 }],
     ["a profile for another runtime", { runtime: "claude" }],
-    ["a reserved profile that is not a subtask profile", { runtime: "agy", profile: "agy_native_default" }],
+    ["a reserved profile that is not a subtask profile", { runtime: "cursor", profile: "cursor_native_default" }],
     ["an unknown profile", { profile: "dsh_other" }],
     ["a null profile", { profile: null }],
     ["a non-empty input list", { refs: [{ ref: "ref_1" }] }],

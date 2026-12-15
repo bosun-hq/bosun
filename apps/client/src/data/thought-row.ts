@@ -42,6 +42,22 @@ export function thoughtRow(input: { text?: string | undefined; streaming?: boole
 /** Whether the row has text to open. */
 export const opens = (row: ThoughtRow): row is Extract<ThoughtRow, { text: string }> => (row.mode === "text" || row.mode === "streaming") && row.text !== "";
 
+/** A one-line preview of the provider's live summary, even when it has no heading. */
+export function liveThoughtPreview(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  let last: string | undefined;
+  const re = /\*\*([^\n*]{2,80})\*\*/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const clean = m[1]!.trim();
+    if (clean) last = clean;
+  }
+  if (last) return last;
+  const line = text.split("\n").findLast(value => value.trim() !== "")?.trim();
+  if (!line) return undefined;
+  const chars = Array.from(line.slice(0, 161)).slice(0, 81);
+  return chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : line;
+}
+
 // --- consecutive thoughts are one row ---------------------------------------------------------------------------------------
 // A runtime writes its thinking as several reasoning items in a row (Codex: four parts of one turn). With nothing visible
 // between them they read as one thought: one row that keeps the first part's id, opens to all the texts, and says how long

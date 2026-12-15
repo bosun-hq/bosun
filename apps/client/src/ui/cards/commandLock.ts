@@ -49,17 +49,16 @@ export function createCommandLock(options: {
 
   const locked = () => {
     if (!options.active()) return false;
-    if (options.covered?.()) return true;
-    const text = options.text();
-    if (!text) return true;
+    if (options.covered?.() || !options.text()) return true;
     if (clamped() && !options.unfolded()) return true;
     return renderedKey() !== stateKey();
   };
 
-  const onRenderedFor = (expectedKey: string) => (verified: string | null) => {
-    if (verified !== null && verified === options.text() && expectedKey === stateKey()) {
+  const onRenderedFor = (expectedKey: string) => (verified: string | null, _reason?: "failed" | "clamped" | "verifying") => {
+    // Null verification also arrives during teardown, when the item may be gone.
+    if (verified !== null && expectedKey === stateKey() && verified === options.text()) {
       renderedKey.set(expectedKey);
-    } else if (verified === null && renderedKey() === expectedKey) {
+    } else if (renderedKey() === expectedKey) {
       renderedKey.set(null);
     }
   };

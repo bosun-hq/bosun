@@ -106,20 +106,12 @@ test("adapter discovery shares successful probes, retries failures and notices a
   expect(checks).toBe(5);
 });
 
-test("reports nothing installed on an empty PATH", async () => {
+test("reports nothing installed on an empty PATH (V1 3 active runtimes)", async () => {
   const result = await discoverRuntimes({ env: env(), ...hermetic });
   expect(result.map((r) => [r.id, r.installed, r.path])).toEqual([
     ["claude", false, null],
     ["codex", false, null],
-    ["dsh", false, null],
     ["agy", false, null],
-    ["cursor", false, null],
-    ["opencode", false, null],
-    ["grok", false, null],
-    ["kiro", false, null],
-    ["pi", false, null],
-    ["muse", false, null],
-    ["fx", false, null],
   ]);
 });
 
@@ -152,8 +144,10 @@ esac`,
     error: null,
   });
   expect(byId.codex).toMatchObject({ version: "0.171.0", login: { state: "logged_in", method: "auth.json" } });
-  // DSH ran with telemetry disabled (the fake exits 9 otherwise).
-  expect(byId.dsh).toMatchObject({
+  // Hidden runtimes are skipped by default, and still reachable when explicitly requested via `only`.
+  expect(byId.dsh).toBeUndefined();
+  const explicitDsh = (await discoverRuntimes({ env: env(), ...hermetic, only: "dsh" }))[0];
+  expect(explicitDsh).toMatchObject({
     version: "0.2.2-rc.5",
     login: { state: "logged_out", detail: "configured, no credentials file" },
   });
@@ -184,7 +178,7 @@ test("version and login probes keep the supplied home and strip launch overrides
   }) });
   // Bosun never runs a runtime's own login command (T3 Code / Orca, #126).
   expect(runs.some(argv => argv.includes("auth"))).toBe(false);
-  expect(runs).toContainEqual([join(bin, "dsh"), "--version"]);
+  expect(runs).toContainEqual([join(bin, "claude"), "--version"]);
   expect(result.find(({ id }) => id === "claude")?.login).toMatchObject({ state: "unknown" });
 });
 
@@ -201,8 +195,9 @@ test("login states: logged out, credential files, env overrides", async () => {
   const byId = Object.fromEntries(result.map((r) => [r.id, r.login.state]));
   // No recorded claude.ai sign-in and no credentials file: unknown, never a Bosun-made "logged out".
   // The Antigravity CLI's sign-in is never read from files: discovery leaves it unknown for the inventory's ACP check.
-  expect(byId).toEqual({ claude: "unknown", codex: "logged_out", dsh: "logged_in", agy: "unknown",
-    cursor: "unknown", opencode: "unknown", grok: "unknown", kiro: "unknown", pi: "unknown", muse: "unknown", fx: "unknown" });
+  expect(byId).toEqual({ claude: "unknown", codex: "logged_out", agy: "unknown" });
+  const dshOnly = await discoverRuntimes({ env: env({ CODEX_HOME: codexHome, DSH_HOME: dshHome }), ...hermetic, only: "dsh" });
+  expect(dshOnly[0]?.login.state).toBe("logged_in");
 });
 
 test("claude without `auth status` falls back to the credentials file", async () => {
@@ -244,20 +239,20 @@ test("claude's sign-in is read from the one home the launch uses, with no fall-t
 
 test("a failing or hanging --version is reported, not thrown", async () => {
   fakeBinary(bin, "codex", "exit 3");
-  fakeBinary(bin, "dsh", "/bin/sleep 5");
+  fakeBinary(bin, "claude", "/bin/sleep 5");
   const result = await discoverRuntimes({ env: env(), ...hermetic, timeoutMs: 300 });
   const byId = Object.fromEntries(result.map((r) => [r.id, r]));
   expect(byId.codex).toMatchObject({ installed: true, version: null, error: "--version exited with 3" });
-  expect(byId.dsh).toMatchObject({ installed: true, version: null, error: "--version timed out" });
+  expect(byId.claude).toMatchObject({ installed: true, version: null, error: "--version timed out" });
 });
 
 test("searches PATH first, then extra dirs, then app candidates", async () => {
   const extra = join(root, "extra");
-  const app = join(root, "DeepSeek Harness.app", "Contents", "Resources", "runtime", "cli", "bin");
-  fakeBinary(extra, "codex", "echo 9.9.9");
-  const dshPath = fakeBinary(app, "dsh", "echo 0.2.2");
+  const app = join(root, "Codex.app", "Contents", "Resources");
+  fakeBinary(extra, "claude", "echo 9.9.9");
+  const codexAppPath = fakeBinary(app, "codex", "echo 0.2.2");
   // A non-executable file on PATH is skipped.
-  writeFileSync(join(bin, "codex"), "not executable");
+  writeFileSync(join(bin, "claude"), "not executable");
 
   const seen: string[][] = [];
   const recording: Runner = async (argv) => {
@@ -268,12 +263,12 @@ test("searches PATH first, then extra dirs, then app candidates", async () => {
     env: env(),
     run: recording,
     extraDirs: [extra],
-    extraCandidates: { dsh: [dshPath] },
+    extraCandidates: { codex: [codexAppPath] },
   });
-  expect(result.find((r) => r.id === "codex")?.path).toBe(join(extra, "codex"));
-  expect(result.find((r) => r.id === "dsh")?.path).toBe(dshPath);
+  expect(result.find((r) => r.id === "claude")?.path).toBe(join(extra, "claude"));
+  expect(result.find((r) => r.id === "codex")?.path).toBe(codexAppPath);
   // Every spawn is an argv array whose first element is the absolute binary.
-  expect(seen).toContainEqual([dshPath, "--version"]);
+  expect(seen).toContainEqual([codexAppPath, "--version"]);
   expect(seen.every((argv) => argv[0]!.startsWith("/"))).toBe(true);
 });
 

@@ -211,13 +211,18 @@ async function loadBatch(part: BlobReference, budget: AbortSignal, blobs?: Pick<
   return corrupt("Snapshot part is not a canonical JSON array");
 }
 
-function planBatches(rows: readonly unknown[], limit: number, maxParts: number, totalLimit: number): Batch[] | undefined {
+type PlannedBatches = { batches: Batch[]; encoded: Uint8Array[] };
+
+function planBatches(rows: readonly unknown[], limit: number, maxParts: number, totalLimit: number): PlannedBatches | undefined {
   const batches: Batch[] = [];
+  const encoded: Uint8Array[] = new Array(rows.length);
   let start = 0;
   let bytes = 2;
   let total = 0;
   for (let index = 0; index < rows.length; index++) {
-    const itemBytes = canonicalBytes(rows[index]).byteLength;
+    const itemBytesBuf = canonicalBytes(rows[index]);
+    encoded[index] = itemBytesBuf;
+    const itemBytes = itemBytesBuf.byteLength;
     if (itemBytes + 2 > limit) return;
     if (bytes + 1 + itemBytes > limit && index > start) {
       batches.push({ start, end: index, bytes });
@@ -230,7 +235,7 @@ function planBatches(rows: readonly unknown[], limit: number, maxParts: number, 
     if (total + bytes > totalLimit) return;
   }
   if (rows.length > 0) batches.push({ start, end: rows.length, bytes });
-  return batches;
+  return { batches, encoded };
 }
 
 function batchBytes(batches: readonly Batch[]): number {
@@ -238,13 +243,13 @@ function batchBytes(batches: readonly Batch[]): number {
 }
 
 /** One independently parseable JCS array. It uses only the planned part's memory during upload. */
-function encodeBatch(rows: readonly unknown[], { start, end, bytes }: Batch): Uint8Array {
+function encodeBatch(encoded: readonly Uint8Array[], { start, end, bytes }: Batch): Uint8Array {
   const result = new Uint8Array(bytes);
   result[0] = 0x5b;
   let offset = 1;
   for (let index = start; index < end; index++) {
     if (index > start) result[offset++] = 0x2c;
-    const item = canonicalBytes(rows[index]);
+    const item = encoded[index]!;
     result.set(item, offset);
     offset += item.length;
   }
@@ -259,6 +264,44 @@ function sizedReferences(batches: readonly Batch[]): BlobReference[] {
 export function isSnapshotFallback(error: unknown): boolean {
   return error instanceof ProtocolError &&
     (error.code === "snapshot_unavailable" || error.code === "snapshot_corrupt" || error.code === "snapshot_carry");
+}
+
+const SNAPSHOT_DOWNLOAD_CONCURRENCY = 3;
+
+async function loadBatchesBounded(
+  parts: readonly BlobReference[],
+  budget: AbortSignal,
+  blobs?: Pick<SnapshotBlobs, "download">,
+): Promise<unknown[][]> {
+  if (parts.length <= 1) {
+    return parts.length === 1 ? [await loadBatch(parts[0]!, budget, blobs)] : [];
+  }
+  const results = new Array<unknown[]>(parts.length);
+  const cancel = new AbortController();
+  const signal = AbortSignal.any([budget, cancel.signal]);
+  let next = 0;
+  let firstError: unknown = null;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && !signal.aborted) {
+      const idx = next++;
+      if (idx >= parts.length) break;
+      try {
+        results[idx] = await loadBatch(parts[idx]!, signal, blobs);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+          cancel.abort(err);
+        }
+        break;
+      }
+    }
+  };
+  const count = Math.min(SNAPSHOT_DOWNLOAD_CONCURRENCY, parts.length);
+  await Promise.all(Array.from({ length: count }, worker));
+  if (failed) throw firstError;
+  return results;
 }
 
 async function stageSnapshotData(
@@ -277,7 +320,10 @@ async function stageSnapshotData(
   }
   const rows = new Map<string, Entry>();
   if ("inline" in state) addItems(rows, state.inline, data.items, record.envelope);
-  else for (const part of state.parts) addItems(rows, await loadBatch(part, budget, blobs), data.items, record.envelope);
+  else {
+    const downloaded = await loadBatchesBounded(state.parts, budget, blobs);
+    for (const batch of downloaded) addItems(rows, batch, data.items, record.envelope);
+  }
   if (rows.size !== data.items) corrupt("Snapshot item count does not match its state");
 
   const rawProofs: MetaEnvelope[] = [];
@@ -285,7 +331,10 @@ async function stageSnapshotData(
     for (const proof of batch) rawProofs.push(metaEnvelope(proof, record.envelope.thread));
   };
   if ("inline" in meta) addProofs(meta.inline);
-  else for (const part of meta.parts) addProofs(await loadBatch(part, budget, blobs));
+  else {
+    const downloaded = await loadBatchesBounded(meta.parts, budget, blobs);
+    for (const batch of downloaded) addProofs(batch);
+  }
   if (!rawProofs.length) return { rows, proofs: [] };
   if (!verifyMeta) unavailable("The thread meta verifier is unavailable");
   const proofs = await verifyMeta(rawProofs, record.envelope.epoch);
@@ -410,9 +459,11 @@ export class SnapshotProjection {
     }
     const items = Array.from(this.rows.values(), row => row.body);
     const proofs = (input.meta ?? []).map(proof => metaEnvelope(proof, this.thread));
-    const stateBatches = planBatches(items, partBudget, MAX_STATE_PARTS, stateBudget);
-    const metaBatches = planBatches(proofs, partBudget, MAX_META_PARTS, MAX_META_PARTS * MAX_BLOB_PLAINTEXT_BYTES);
-    if (!stateBatches || !metaBatches) return carry(true);
+    const statePlan = planBatches(items, partBudget, MAX_STATE_PARTS, stateBudget);
+    const metaPlan = planBatches(proofs, partBudget, MAX_META_PARTS, MAX_META_PARTS * MAX_BLOB_PLAINTEXT_BYTES);
+    if (!statePlan || !metaPlan) return carry(true);
+    const stateBatches = statePlan.batches;
+    const metaBatches = metaPlan.batches;
     const bytes = batchBytes(stateBatches);
     const stateInline = Math.max(2, bytes - stateBatches.length + 1) <= budget;
     const metaInline = Math.max(2, batchBytes(metaBatches) - metaBatches.length + 1) <= budget;
@@ -420,19 +471,38 @@ export class SnapshotProjection {
     const plannedState = stateParts(sizedReferences(stateBatches));
     const plannedMeta: SnapshotMeta = { parts: sizedReferences(metaBatches) };
 
+    const trialEnvelopeSize = (state: SnapshotState, meta: SnapshotMeta): number => {
+      const bodyBytes = canonicalBytes({
+        item: `snapshot:${epoch}`, kind: "snapshot", status: "completed", ts: input.now,
+        data: { fromEpoch: current.epoch, upToSeq: current.lastAppliedSeq, headHash: b64u(current.headHash), items: count, state, meta },
+      }).byteLength;
+      const ctB64Len = Math.ceil((bodyBytes + WIDTH.tag) * 4 / 3);
+      const overhead = envelopeBytes({
+        v: 0, t: "rec", thread: this.thread, epoch, seq: 1, key: input.threadKey.id,
+        prev: b64u(current.headHash), author: input.writer.deviceId,
+        nonce: "0".repeat(32), ct: "", sig: "0".repeat(86),
+      });
+      return overhead + ctB64Len;
+    };
+
     for (const [inlineState, inlineMeta] of [[true, true], [true, false], [false, true], [false, false]]) {
       if ((inlineState ? !stateInline : !items.length) || (inlineMeta ? !metaInline : !proofs.length)) continue;
-      const trial = build(inlineState ? { inline: items } : plannedState, inlineMeta ? { inline: proofs } : plannedMeta);
-      if (envelopeBytes(trial.envelope) > budget) continue;
-      if (inlineState && inlineMeta) return trial;
+      const candState = inlineState ? { inline: items } : plannedState;
+      const candMeta = inlineMeta ? { inline: proofs } : plannedMeta;
+      if (trialEnvelopeSize(candState, candMeta) > budget) continue;
+      if (inlineState && inlineMeta) {
+        const built = build(candState, candMeta);
+        if (envelopeBytes(built.envelope) <= budget) return built;
+        continue;
+      }
       const blobs = input.blobs;
       if (!blobs) unavailable("Snapshot blob store is unavailable");
-      const upload = async (rows: readonly unknown[], batches: readonly Batch[]) => {
+      const upload = async (encoded: readonly Uint8Array[], batches: readonly Batch[]) => {
         const refs: BlobReference[] = [];
         for (const batch of batches) {
           let reference: BlobReference;
           try {
-            reference = await blobs.upload(encodeBatch(rows, batch));
+            reference = await blobs.upload(encodeBatch(encoded, batch));
           } catch {
             unavailable("Snapshot part upload failed");
           }
@@ -442,9 +512,10 @@ export class SnapshotProjection {
         }
         return refs;
       };
-      const state = inlineState ? { inline: items } : stateParts(await upload(items, stateBatches));
-      const meta = inlineMeta ? { inline: proofs } : { parts: await upload(proofs, metaBatches) };
-      return build(state, meta);
+      const state = inlineState ? { inline: items } : stateParts(await upload(statePlan.encoded, stateBatches));
+      const meta = inlineMeta ? { inline: proofs } : { parts: await upload(metaPlan.encoded, metaBatches) };
+      const built = build(state, meta);
+      if (envelopeBytes(built.envelope) <= budget) return built;
     }
     return carry(true);
   }

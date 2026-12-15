@@ -1,7 +1,7 @@
 import { projectSecret } from "./secrets";
 import { isProjectId } from "@bosun/identity";
 import { sha256 } from "@bosun/crypto";
-import { b64u, LIMIT_ITEM, normalizePermissionMode, parseTaskRecord, readMessageVia, reasoningDuration, RUN_PROGRESS_BLOCKERS, type PermissionApprovalScope, type RecordBody, type WorkspaceView } from "@bosun/protocol";
+import { b64u, LIMIT_ITEM, normalizePermissionMode, parseTaskRecord, progressTerminal, readMessageVia, reasoningDuration, RUN_PROGRESS_BLOCKERS, type PermissionApprovalScope, type RecordBody, type WorkspaceView } from "@bosun/protocol";
 import { projectArtifactRecord } from "./artifacts";
 import { type ActionTarget, argvText } from "./approval-confirm";
 import { formatApprovalCommandDisplay, visibleApprovalText } from "./approval-display";
@@ -10,7 +10,7 @@ import { attemptPause, limitResumedDivider, threadPause, usageLimitNotice } from
 import { taskAttempt, wireTaskId } from "./incoming-tasks";
 import { currentDiffAttempt, reviewableChanges } from "./live-diff-notes";
 import { digestText } from "./approval-batch";
-import { exactArgs, exactToolSections, exactTypedSections, type ExactView } from "./exact-display";
+import { exactArgs, exactFields, exactToolSections, exactTypedSections, type ExactView } from "./exact-display";
 import { isMcpId, isMcpRisk } from "./mcp-inventory";
 import { projectNetworkApproval } from "./network-approval";
 import { PR_SNAPSHOT_ITEM } from "./pull-requests";
@@ -44,6 +44,18 @@ export const object = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown) => typeof value === "string" ? value : "";
 export const parentThreadId = (data: Record<string, unknown>) => text(object(data.parent).thread) || undefined;
 const runtime = (value: unknown): Runtime => runtimeLabel(value);
+export function nativeDeclineFeedbackOffered(body: RecordBody): boolean {
+  const { data, native } = body;
+  const action = object(data.action);
+  if (native?.provider !== "codex" || action.declineFeedback !== "next_turn"
+    || !Array.isArray(data.choices) || !data.choices.includes("decline")
+    || !Array.isArray(data.scope) || !data.scope.includes("once")) return false;
+  return data.type === "command" || (data.type === "tool"
+    && typeof action.server === "string" && typeof action.name === "string"
+    && data.tool === `mcp:${action.server}.${action.name}`
+    && /^[A-Za-z0-9_-]{43}$/.test(text(action.inputDigest)));
+}
+
 export const active = (item: RecordBody) => ["pending", "running", "waiting"].includes(item.status);
 const command = (value: unknown) => Array.isArray(value) ? value.filter(s => typeof s === "string").join(" ") : text(object(value).shell);
 
@@ -219,6 +231,27 @@ function editNotes(data: Record<string, unknown>, sentences: Readonly<Record<str
   return Object.keys(sentences).filter(kind => kinds.has(kind)).map(kind => sentences[kind]!);
 }
 
+/** Older daemon-origin Bosun delegation requests could outlive their HTTP call. */
+export function legacyDelegationRun(body: RecordBody): string | undefined {
+  if (body.kind !== "approval_request" || body.status !== "waiting" || body.native !== undefined
+    || body.data.native !== null || body.data.type !== "tool" || !body.run) return;
+  const { server, name } = object(body.data.action);
+  if (server === "bosun" && (name === "spawn_task" || name === "spawn_tasks") && body.data.tool === name) {
+    return body.run;
+  }
+}
+
+type DelegationHistoryPoint = { threadId: string; item: RecordBody; epoch: number; seq: number; seedOrder?: number };
+
+/** A view of the old card after its exact, later signed parent run ended. Does not manufacture a decision or receipt. */
+export function withdrawnDelegation(approval: DelegationHistoryPoint, parent: DelegationHistoryPoint | undefined): RecordBody | undefined {
+  if (!parent || approval.threadId !== parent.threadId || approval.epoch !== parent.epoch
+    || approval.seq < 1 || parent.seq <= approval.seq || approval.seedOrder !== undefined || parent.seedOrder !== undefined
+    || parent.item.kind !== "run" || parent.item.item !== legacyDelegationRun(approval.item)
+    || parent.item.run !== parent.item.item || !progressTerminal(parent.item.status)) return;
+  return { ...approval.item, status: "cancelled", data: { ...approval.item.data, reason: "turn_ended" } };
+}
+
 /** An `approval_request` as its card. The runtime names no machine; the card takes it from the thread. */
 function approvalCard(body: RecordBody): ApprovalItem {
   const { item: id, data, status } = body;
@@ -226,12 +259,15 @@ function approvalCard(body: RecordBody): ApprovalItem {
   const action = object(data.action);
   const state: ApprovalState = active(body) ? "pending" : status === "completed" ? "approved"
     : status === "cancelled" ? "cancelled" : "declined";
+  const expired = state === "cancelled" && (data.expired === true || data.reason === "daemon_restarted" || data.reason === "runtime_lost" || data.reason === "orphaned");
   let cancellation: string | undefined;
   if (state === "cancelled") {
-    if (data.reason === "turn_ended") cancellation = "发起审批的运行已结束，请求已撤回";
-    // Older broker records share one reason for turn, session and transport aborts.
-    else if (data.reason === "aborted" && action.server === "bosun" && data.native === null) {
-      cancellation = "委派工具调用已结束，审批请求已撤回";
+    if (expired) cancellation = "守护进程或运行时已重启，原审批请求已失效（历史记录已保留）";
+    else if (data.reason === "turn_ended") cancellation = "发起审批的运行已结束，请求已撤回";
+    else if (action.server === "bosun" && data.native === null) {
+      if (data.reason === "approval_timeout") cancellation = "等待批准超时，请求已撤回";
+      else if (data.reason === "interrupted" || data.reason === "turn_failed") cancellation = "发起委派的运行已停止，审批请求已撤回";
+      else if (data.reason === "aborted") cancellation = "委派工具调用已结束，审批请求已撤回";
     }
   }
   const request = text(data.request);
@@ -242,9 +278,13 @@ function approvalCard(body: RecordBody): ApprovalItem {
   const rule = text(decision.rule ?? decision.ruleId);
   const managed = isMcpId(action.registration) && isMcpRisk(action.risk)
     ? { registration: action.registration, risk: action.risk } : undefined;
+  const browserConsent = data.type === "tool" && action.server === "chrome-devtools"
+    && (action.name === "new_page" || action.name === "take_snapshot")
+    && data.tool === `mcp:chrome-devtools.${action.name}`
+    && /^[A-Za-z0-9_-]{43}$/.test(text(action.inputDigest));
   // Some runtimes' requests are allowed once or not at all (§10.5): nothing wider is offered, whatever the record lists.
   const mediators = mediatorsOf(body);
-  const onceOnly = mediators.some(mediator => mediator.approvals!.onceOnly);
+  const onceOnly = browserConsent || mediators.some(mediator => mediator.approvals!.onceOnly);
   const mediated = mediators.length > 0;
   // A remembered scope is only offered for an action the writer can derive an exact rule from.
   const offered = offeredScopes(data, managed).filter(scope => onceOnly ? scope === "once"
@@ -265,12 +305,18 @@ function approvalCard(body: RecordBody): ApprovalItem {
   const line = formatApprovalCommandDisplay(data.command, action.command);
   const network = recordType === "network" ? projectNetworkApproval(action) : undefined;
   const approvalBind = text(data.bind);
+  const declineFeedbackAsMessage = nativeDeclineFeedbackOffered(body);
+  const feedback = state === "declined" && declineFeedbackAsMessage && decision.feedbackDelivery === "queued"
+    ? text(decision.feedback) : "";
   const profile = approvalProfileOf(data);
   const base = { kind: "approval" as const, id, state, who: "", ...(request && { request }), ...(profile && { profile }),
     ...(onceOnly && { onceOnly: true as const }), ...(mediated && { mediated: true as const }),
     ...(approvalBind && { approvalBind }),
+    ...(declineFeedbackAsMessage && { declineFeedbackAsMessage: true as const }),
+    ...(feedback && { feedback }),
     ...(recordType === "tool" && typeof body.native?.item === "string" && body.native.item && { toolUse: body.native.item }),
     ...(cancellation && { cancellation }),
+    ...(expired && { expired: true as const }),
     ...(status === "waiting" && (network ? network.endpoint !== undefined : line.trim().length > 0) && { batchDetails: true as const }),
     ...(recordType && { recordType }), ...(recordTool && { recordTool }),
     ...(by && state !== "pending" && { decision: { by, decision: text(decision.decision), ...(typeof decision.at === "number" && { at: decision.at }),
@@ -319,6 +365,12 @@ function approvalCard(body: RecordBody): ApprovalItem {
       raw: JSON.stringify(input, null, 2), toolInput: input,
       ...(toolTarget(action.server, name, input) && { target: toolTarget(action.server, name, input)! }),
     };
+    if (browserConsent) {
+      const note = action.name === "take_snapshot" ? "仅此一次 · 读取指定页面当前的可访问内容" : "仅此一次";
+      const sections = [{ title: "调用输入", rows: Object.entries(input).flatMap(([name, value]) => exactFields(name, value)) }];
+      const exact: ExactView = { title: generic.command, note, sections };
+      return { ...generic, reason: "", exact, tool: { ...generic.tool, scopeNote: note, args: exactArgs(exact) } };
+    }
     if (!mediated) return generic;
     // A mediated runtime's call with no card of its own is shown whole and exactly too; its title line stays as it was.
     const exact: ExactView = { title: generic.tool.label ?? generic.command, note: generic.tool.scopeNote, sections: exactToolSections(action) };
@@ -609,8 +661,20 @@ function latestLine(summary: string): string {
 /** `labelOf` says which runtime, model and effort wrote a record (data/run-labels.ts), for the parts of the summary that name one
  * per record (a subagent's runtime, the runtime that dispatched a task). Without it, which is only for callers that have no
  * log positions, the thread's own runtime stands in. */
+const blockerLabels = {
+  approval_request: "approval", question: "question", plan_review: "plan", secret_request: "secret",
+} as const satisfies Record<keyof typeof RUN_PROGRESS_BLOCKERS, WaitingKind>;
+
+export function waitingBlocker({ kind, status }: { kind: unknown; status: unknown }): WaitingKind | undefined {
+  if ((status === "pending" || status === "running" || status === "waiting")
+    && typeof kind === "string" && Object.hasOwn(blockerLabels, kind)) {
+    return blockerLabels[kind as keyof typeof blockerLabels];
+  }
+}
+
 export function summarize(id: string, writer: string, items: readonly RecordBody[],
-  inRuntime = (_item: RecordBody) => true, labelOf?: (body: RecordBody) => RunLabel): ThreadSummary {
+  inRuntime = (_item: RecordBody) => true, labelOf?: (body: RecordBody) => RunLabel,
+  approvalWithdrawn?: (body: RecordBody) => boolean): ThreadSummary {
   const canonical = items.find(r => r.item === "itm_thread");
   const header = canonical?.kind === "thread" ? canonical : items.find(r => r.kind === "thread");
   const data = header?.data ?? {};
@@ -651,13 +715,14 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
       ...(state === "blocked" && awaitingSourceApproval(body.data) && { awaitingApproval: true as const }),
     };
   });
-  const blockerLabels = {
-    approval_request: "approval", question: "question", plan_review: "plan", secret_request: "secret",
-  } as const satisfies Record<keyof typeof RUN_PROGRESS_BLOCKERS, WaitingKind>;
   // Subagent requests count toward the parent thread's pending decisions.
-  const waiting = [...new Set(items.flatMap(record => Object.hasOwn(blockerLabels, record.kind) && active(record)
-    ? [blockerLabels[record.kind as keyof typeof blockerLabels]] : []))];
+  const waiting = [...new Set(items.flatMap(record => {
+    const blocker = waitingBlocker(record);
+    return blocker && (blocker !== "approval" || !approvalWithdrawn?.(record)) ? [blocker] : [];
+  }))];
   const running = items.findLast(r => r.kind === "run" && active(r))?.item;
+  const latestRun = items.findLast(r => r.kind === "run");
+  const lastRunFailed = !running && latestRun?.status === "failed";
   const parentId = parentThreadId(data);
   const locationRuntime = runtime(data.runtime);
   const settingsChanges = items.filter(row => row.kind === "notice" && row.status === "completed" &&
@@ -680,6 +745,9 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
   const limit = items.find(row => row.item === LIMIT_ITEM);
   const usagePause = limit && threadPause(limit);
   const lineage = relationshipHeader(canonical);
+  const delegatedRun = latestRun && lineage?.parent?.task && lineage.parent.attempt &&
+    (latestRun.status === "running" || latestRun.status === "waiting" || progressTerminal(latestRun.status))
+    ? { status: latestRun.status, at: latestRun.ts } : undefined;
   const childRelationships = [
     ...items.flatMap(body => body.kind === "task" ? [taskRelationship(body, taskItem(body).state)] : []),
     ...nativeRelationships(items, writer, labelOf ? body => labelOf(body).runtime ?? "" : locationRuntime),
@@ -704,8 +772,8 @@ export function summarize(id: string, writer: string, items: readonly RecordBody
     updatedAt: items.reduce((time, r) => r.kind === "workspace" || r.kind === "workspace_attachment" ? time : Math.max(time, r.ts),
       provenance.imported?.data.importedFrom.updatedAt ?? 0),
     badge: waiting.length ? "waiting_approval" : running ? "running" : null,
-    messageCount: messages.length, waiting, subtasks,
-    ...(lineage && { relationshipHeader: lineage }), childRelationships,
+    messageCount: messages.length, waiting, ...(lastRunFailed && { lastRunFailed: true as const }), subtasks,
+    ...(lineage && { relationshipHeader: lineage }), ...(delegatedRun && { delegatedRun }), childRelationships,
   };
 }
 

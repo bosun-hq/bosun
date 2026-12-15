@@ -197,13 +197,13 @@ function RelayDialog(props: { change: (address: string) => Promise<void>; close:
 
 function RenameDialog(props: { device: SettingsDevice; rename: (name: string) => Promise<void>; close: () => void }) {
   // The stand-in word for a machine with no name is not a name anybody chose: the field starts empty and says it as a placeholder.
-  const start = isPlaceholderName(props.device.name) ? "" : props.device.name;
+  const start = isPlaceholderName(props.device.name) ? "" : (props.device.rawName ?? props.device.name);
   const value = signal(start);
   const failed = signal(false);
   const busy = signal(false);
   let active = true;
   cleanup(() => { active = false; });
-  const canSave = () => { const name = value().trim(); return !busy() && name !== "" && name !== props.device.name; };
+  const canSave = () => { const name = value().trim(); return !busy() && name !== "" && name !== start; };
   const save = async () => {
     if (!canSave()) return;
     busy.set(true);

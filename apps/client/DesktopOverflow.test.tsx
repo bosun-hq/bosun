@@ -45,7 +45,7 @@ for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1
   test(`status bar at ${width}pt keeps ${visible} readings inside one 32pt row`, async () => {
     const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height: 600,
       host: { params: { scene: "status", mode: "bar", conn: "reconnecting" } } });
-    await app.waitFor("id:status-quota-more");
+    await app.waitFor("id:quota:Codex");
     const f = await readFrames(app, "desk:status-quota");
     const bar = f["desk:statusbar"]!;
     const quota = f["desk:status-quota"]!;
@@ -53,7 +53,8 @@ for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1
     const rows = Object.entries(f).filter(([key]) => key.startsWith("desk:quota:"));
     expect(bar.h).toBe(32);
     expect(rows.length).toBe(visible);
-    expect(app.shows(`id:status-quota-more >> text:+${5 - visible}`)).toBe(true);
+    if (visible < 3) expect(app.shows(`id:status-quota-more >> text:+${3 - visible}`)).toBe(true);
+    else expect(app.shows("id:status-quota-more")).toBe(false);
     expect(app.shows("id:quota:Codex >> text:0%")).toBe(true);
     for (const item of [quota, conn, f["desk:status-relay"]!, ...rows.map(([, rect]) => rect)]) {
       expect(inside(item, bar)).toBe(true);
@@ -66,19 +67,15 @@ for (const [width, visible] of [[1280, 3], [960, 3], [959, 2], [720, 2], [719, 1
       expect(app.shows("id:quota:Antigravity >> text:27%")).toBe(true);
       expect(app.shows("id:quota:Antigravity >> text:周")).toBe(true);
       await app.press("id:status-quota");
-      await app.waitFor("id:quota-block:OpenCode");
-      expect(app.shows("id:quota-block:OpenCode >> text:72.5k")).toBe(true);
-      for (const machine of ["mac-mini", "dev-vm", "mbp"]) {
-        expect(app.shows(`id:quota-host:OpenCode:${machine} >> text:今日输入`)).toBe(true);
-      }
-      expect(app.shows("id:quota-machine")).toBe(false);
+      await app.waitFor("id:quota-block:Codex");
+      expect(app.shows("id:quota-block:OpenCode")).toBe(false);
       expect(app.shows("id:quota-block:Cursor")).toBe(false);
-      expect(app.texts().join(" ")).not.toContain("72513tokens");
+      expect(app.shows("id:quota-machine")).toBe(false);
     }
   });
 }
 
-test("Codex stays in an open four-agent panel during a probe failure and recovers on retry", async () => {
+test("Codex stays in an open V1 panel during a probe failure and recovers on retry", async () => {
   const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width: 1440, height: 900,
     host: { params: { scene: "status", mode: "bar", conn: "connected", quota: "single" } } });
   await app.waitFor("id:quota-logo:Codex");
@@ -87,9 +84,11 @@ test("Codex stays in an open four-agent panel during a probe failure and recover
   await app.keyboard.press("f7");
   await app.waitFor("id:quota-retry:Codex");
   expect(app.shows("id:quota-block:Codex >> text:86%")).toBe(false);
-  for (const name of ["Antigravity", "Codex", "OpenCode", "Grok"]) {
+  for (const name of ["Antigravity", "Codex"]) {
     expect(app.shows(`id:quota-heading-logo:${name}`)).toBe(true);
   }
+  expect(app.shows("id:quota-heading-logo:OpenCode")).toBe(false);
+  expect(app.shows("id:quota-heading-logo:Grok")).toBe(false);
   await app.press("id:quota-retry:Codex");
   await app.waitFor("id:quota-block:Codex >> text:86%");
   await app.keyboard.press("f8");
@@ -100,31 +99,25 @@ test("Codex stays in an open four-agent panel during a probe failure and recover
 });
 
 for (const [width, height] of [[360, 411], [1280, 900]]) {
-  test(`status bar quota at ${width}pt names a single machine once and preserves every model and counter`, async () => {
+  test(`status bar quota at ${width}pt names a single machine once and renders unified V1 progress bars`, async () => {
     const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height,
       host: { params: { scene: "status", mode: "bar", conn: "connected", quota: "single" } } });
     await app.waitFor("id:status-quota");
     await app.press("id:status-quota");
     await app.waitFor("id:quota-machine");
-    for (const label of ["qa-staging-MacBook-Pro.local", "Gemini Models · weekly 剩余", "今日输入", "今日输出", "今日缓存读取", "今日缓存写入"]) {
-      expect(app.texts().filter(text => text === label).length).toBe(1);
-    }
+    expect(app.texts().filter(text => text === "qa-staging-MacBook-Pro.local").length).toBe(1);
     expect(app.shows("id:quota-block:Antigravity >> text:22%")).toBe(true);
-    expect(app.shows("id:quota-block:Antigravity >> text:20h30m")).toBe(true);
+    expect(app.shows("id:quota-block:Antigravity >> text:20h30m 重置")).toBe(true);
     expect(app.shows("id:quota-block:Antigravity >> text:55%")).toBe(true);
     expect(app.shows("id:quota-block:Codex >> text:86%")).toBe(true);
-    for (const name of ["Antigravity", "Codex", "OpenCode", "Grok"]) expect(app.shows(`id:quota-heading-logo:${name}`)).toBe(true);
-    expect(app.shows("id:quota-block:OpenCode >> text:105k")).toBe(true);
-    expect(app.shows("id:quota-block:OpenCode >> text:今日")).toBe(false);
+    for (const name of ["Antigravity", "Codex"]) expect(app.shows(`id:quota-heading-logo:${name}`)).toBe(true);
+    expect(app.shows("id:quota-block:OpenCode")).toBe(false);
+    expect(app.shows("id:quota-block:Grok")).toBe(false);
     expect(app.shows("text:Expired")).toBe(false);
     const f = await readFrames(app, "desk:quota-machine", true);
     const panel = f["desk:quota-details"]!;
     expect(panel.h).toBeLessThan(height);
     expect(inside(f["desk:quota-machine"]!, panel)).toBe(true);
-    const long = f["desk:quota-label:Antigravity:mac-mini:1"]!;
-    expect(inside(long, panel)).toBe(true);
-    expect(long.h).toBeGreaterThan(16);
-    if (width === 360) await app.scroll("id:quota-scroll", 1500);
     await app.keyboard.press("escape");
     await app.waitFor("id:quota-details", { state: "gone" });
   });
@@ -134,7 +127,7 @@ for (const width of [360, 720, 960, 1280]) for (const wideReset of ["weekly", "u
   test(`reconnecting status bar at ${width}pt reserves the entire system group with ${wideReset} Antigravity resets`, async () => {
     const app = await open("./testing/DesktopOverflowApp.tsx", { platform: "macos", width, height: 600,
       host: { params: { scene: "status", mode: "bar", conn: "reconnecting", wideReset } } });
-    await app.waitFor("id:status-quota-more");
+    await app.waitFor("id:status-quota");
     const f = await readFrames(app, "desk:status-quota");
     const bar = f["desk:statusbar"]!;
     const quota = f["desk:status-quota"]!;
@@ -153,10 +146,12 @@ for (const width of [360, 720, 960, 1280]) for (const wideReset of ["weekly", "u
       expect(bottom(rect)).toBeLessThanOrEqual(bottom(bar));
     }
     const readings = Object.entries(f).filter(([key]) => key.startsWith("desk:quota:"));
-    for (const rect of [...readings.map(([, r]) => r), f["desk:status-quota-more"]!]) {
+    const moreRect = f["desk:status-quota-more"];
+    for (const rect of [...readings.map(([, r]) => r), ...(moreRect ? [moreRect] : [])]) {
       expect(inside(rect, quota)).toBe(true);
     }
-    expect(app.shows(`id:status-quota-more >> text:+${5 - readings.length}`)).toBe(true);
+    if (readings.length < 3) expect(app.shows(`id:status-quota-more >> text:+${3 - readings.length}`)).toBe(true);
+    else expect(app.shows("id:status-quota-more")).toBe(false);
     // The 10th running task pushes two long reset labels over the 720pt
     // budget. The shorter weekly labels still fit without a needless fold.
     if (width === 720) expect(readings.length).toBe(wideReset === "unknown" ? 1 : 2);
@@ -167,7 +162,8 @@ for (const width of [360, 720, 960, 1280]) for (const wideReset of ["weekly", "u
     }
     await app.press("id:status-quota");
     await app.waitFor("id:quota-block:Antigravity");
-    expect(app.texts().some(t => t === `每周 · ${wideReset === "unknown" ? "重置时间未知" : "6d19h"}`)).toBe(true);
+    expect(app.shows("id:quota-block:Antigravity >> text:每周")).toBe(true);
+    expect(app.shows(`id:quota-block:Antigravity >> text:${wideReset === "unknown" ? "已达上限 · 重置时间未知" : "6d19h 重置"}`)).toBe(true);
     app.dispose();
   });
 }

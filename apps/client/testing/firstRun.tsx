@@ -39,7 +39,7 @@ type Mode = "normal" | "empty" | "failed" | "pending" | "partial" | "hold";
 /** `refuse`: the writer answers a project-less creation `unsupported_op` (a writer older than §5.2.1). */
 export function FirstRun(props: { machines: Machine[]; projects?: Project[]; refuse?: boolean; sharers?: boolean;
   localDevice?: string;
-  profileChange?: "project" | "machine" | "runtime";
+  profileChange?: "project" | "machine" | "runtime" | "profile";
   /** Candidates of other machines, listed with the first machine's. */
   moreFound?: DiscoveredProject[];
   /** The machine refuses every `project_add` with this reason. */
@@ -146,9 +146,14 @@ export function FirstRun(props: { machines: Machine[]; projects?: Project[]; ref
       case "machine":
         store.machines.set([]);
         break;
+      case "profile":
+        store.machines.update(list => list.map(machine => ({
+          ...machine, runtimes: machine.runtimes?.map(row => row.id === "agy" ? { ...row, profiles: [] } : row) ?? [],
+        })));
+        break;
       case "runtime":
         store.machines.update(list => list.map(machine => ({
-          ...machine, runtimes: machine.runtimes?.filter(runtime => runtime.id !== "dsh") ?? [],
+          ...machine, runtimes: machine.runtimes?.filter(runtime => runtime.id !== "agy") ?? [],
         })));
         break;
     }

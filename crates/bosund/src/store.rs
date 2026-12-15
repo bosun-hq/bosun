@@ -1,0 +1,1914 @@
+//! SQLite WAL persistence with strict low-RSS memory caps for `eventlog.sqlite`,
+//! `queue.sqlite`, and `usage.sqlite`.
+//!
+//! Every connection enforces:
+//! - `PRAGMA journal_mode = WAL`
+//! - `PRAGMA cache_size = -8000` (8 MiB cap)
+//! - `PRAGMA journal_size_limit = 33554432` (32 MiB WAL cap)
+//! - Explicit `wal_checkpoint(TRUNCATE)` support
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use thiserror::Error;
+
+use crate::config::BosunPaths;
+use crate::crypto::{base32_encode, random_bytes};
+use crate::protocol::{
+    QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
+    RuntimeQuotaGroup,
+};
+
+pub const SQLITE_CACHE_SIZE_KIB: i64 = -8000;
+pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 33_554_432;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("append conflict on {thread}: expected {expected}, got {actual}")]
+    AppendConflict {
+        thread: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("queue item not found: {0}")]
+    QueueItemNotFound(String),
+    #[error("queue item is not editable in status {0}")]
+    QueueItemBusy(String),
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = {SQLITE_CACHE_SIZE_KIB};
+         PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES};
+         PRAGMA temp_store = MEMORY;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;"
+    ))?;
+    Ok(())
+}
+
+fn checkpoint_truncate_conn(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+    let row = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    Ok(row)
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn gen_queue_id() -> String {
+    let rnd = random_bytes::<10>();
+    format!("q_{}", base32_encode(&rnd))
+}
+
+// ---------------------------------------------------------------------------
+// 1. EventStore (`eventlog.sqlite`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHead {
+    pub thread_id: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub record_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRecord {
+    pub thread_id: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub record_hash: String,
+    pub payload_json: String,
+    pub appended_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRow {
+    pub thread_id: String,
+    pub runtime: RuntimeId,
+    pub native_session_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct EventStore {
+    conn: Mutex<Connection>,
+}
+
+impl EventStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        configure_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS threads (
+               thread_id         TEXT PRIMARY KEY,
+               runtime           TEXT NOT NULL,
+               native_session_id TEXT,
+               created_at        INTEGER NOT NULL,
+               updated_at        INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS records (
+               thread_id    TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch        INTEGER NOT NULL CHECK (epoch >= 0),
+               seq          INTEGER NOT NULL CHECK (seq >= 1),
+               record_hash  TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               appended_at  INTEGER NOT NULL,
+               PRIMARY KEY (thread_id, epoch, seq)
+             ) WITHOUT ROWID;",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn ensure_thread(
+        &self,
+        thread_id: &str,
+        runtime: RuntimeId,
+        native_session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO threads (thread_id, runtime, native_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               native_session_id = COALESCE(excluded.native_session_id, threads.native_session_id),
+               updated_at = excluded.updated_at",
+            params![thread_id, runtime.as_str(), native_session_id, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRow>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT thread_id, runtime, native_session_id, created_at, updated_at
+                 FROM threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| {
+                    let rt_str: String = r.get(1)?;
+                    let runtime = rt_str.parse::<RuntimeId>().unwrap_or(RuntimeId::Claude);
+                    Ok(ThreadRow {
+                        thread_id: r.get(0)?,
+                        runtime,
+                        native_session_id: r.get(2)?,
+                        created_at: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_threads(&self) -> Result<Vec<ThreadRow>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, runtime, native_session_id, created_at, updated_at
+             FROM threads ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let rt_str: String = r.get(1)?;
+                let runtime = rt_str.parse::<RuntimeId>().unwrap_or(RuntimeId::Claude);
+                Ok(ThreadRow {
+                    thread_id: r.get(0)?,
+                    runtime,
+                    native_session_id: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Appends a record, enforcing monotonic `(epoch, seq)` ordering per thread.
+    pub fn append_record(
+        &self,
+        thread_id: &str,
+        runtime: RuntimeId,
+        epoch: u64,
+        seq: u64,
+        record_hash: &str,
+        payload_json: &str,
+    ) -> Result<ThreadHead, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO threads (thread_id, runtime, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               native_session_id = CASE WHEN threads.runtime = excluded.runtime
+                                        THEN threads.native_session_id ELSE NULL END,
+               runtime = excluded.runtime,
+               updated_at = excluded.updated_at",
+            params![thread_id, runtime.as_str(), ts],
+        )?;
+
+        let current_head: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT epoch, seq FROM records
+                 WHERE thread_id = ?1
+                 ORDER BY epoch DESC, seq DESC
+                 LIMIT 1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let valid = match current_head {
+            None => seq == 1,
+            Some((cur_epoch, cur_seq)) => {
+                let ce = cur_epoch as u64;
+                let cs = cur_seq as u64;
+                (epoch == ce && seq == cs + 1) || (epoch == ce + 1 && seq == 1)
+            }
+        };
+        if !valid {
+            let expected = match current_head {
+                None => "0/1".to_owned(),
+                Some((ce, cs)) => format!("{ce}/{} or {}/1", cs + 1, ce + 1),
+            };
+            return Err(StoreError::AppendConflict {
+                thread: thread_id.to_owned(),
+                expected,
+                actual: format!("{epoch}/{seq}"),
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO records (thread_id, epoch, seq, record_hash, payload_json, appended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![thread_id, epoch as i64, seq as i64, record_hash, payload_json, ts],
+        )?;
+        tx.commit()?;
+
+        Ok(ThreadHead {
+            thread_id: thread_id.to_owned(),
+            epoch,
+            seq,
+            record_hash: record_hash.to_owned(),
+        })
+    }
+
+    /// Use the first header for this runtime epoch as a durable cut. Settings
+    /// edits repeat the epoch. The new user message and any queued inputs after
+    /// the cut must never be copied into the history prefix. Older writers sent
+    /// a "context" notice at switch time without ever delivering the context.
+    pub(crate) fn pending_runtime_context(
+        &self,
+        thread: &str,
+        epoch: u64,
+        target: RuntimeId,
+    ) -> Result<Option<(String, Vec<crate::protocol::RecordBody>)>, StoreError> {
+        if epoch == 0 {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let delivered: bool = conn.query_row(
+            "SELECT 1 FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json,'$.kind') = 'notice'
+             AND json_extract(payload_json,'$.data.code') = 'runtime_handoff'
+             AND json_extract(payload_json,'$.data.runtimeEpoch') = ?2
+             AND json_extract(payload_json,'$.data.method') IN ('tagged_prefix','native')
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, epoch], |r| r.get(0),
+        ).optional()?.unwrap_or(false);
+        if delivered {
+            return Ok(None);
+        }
+        let (log_epoch, seq): (i64, i64) = conn.query_row(
+            "SELECT epoch, seq FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json,'$.kind') = 'thread'
+             AND json_extract(payload_json,'$.item') = 'itm_thread'
+             AND json_extract(payload_json,'$.data.runtimeEpoch') = ?2
+             AND json_extract(payload_json,'$.data.runtime') = ?3
+             ORDER BY epoch, seq LIMIT 1",
+            params![thread, epoch, target.as_str()], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let source: String = conn.query_row(
+            "SELECT json_extract(payload_json,'$.data.runtime') FROM records
+             WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+             AND json_extract(payload_json,'$.kind') = 'thread'
+             AND json_extract(payload_json,'$.item') = 'itm_thread'
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, log_epoch, seq], |r| r.get(0),
+        ).optional()?.unwrap_or_else(|| "unknown".to_owned());
+        // Pre-fix builds could already have successful turns in the new
+        // runtime but no real handoff. Preserve those replies when recovering
+        // into a fresh adapter. Never include the current unsent request.
+        let (log_epoch, seq) = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1
+             AND (epoch,seq) > (?2,?3) AND json_extract(payload_json,'$.kind') = 'run'
+             AND json_extract(payload_json,'$.status') = 'completed'
+             AND coalesce(json_extract(payload_json,'$.data.interrupted'),0) = 0
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, log_epoch, seq], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)),
+        ).optional()?.unwrap_or((log_epoch, seq));
+        // Never allow the record/byte limits below to hide a secret request.
+        // Even later assistant messages may quote its unlabelled value.
+        let secret: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
+             AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
+            params![thread, log_epoch, seq], |r| r.get(0),
+        )?;
+        if secret {
+            return Ok(Some((source, Vec::new())));
+        }
+        // Limit memory independently of thread length. Load interaction binds
+        // for masking only. No reasoning, native payloads or tool output on wire.
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM records WHERE thread_id = ?1
+             AND (epoch,seq) < (?2,?3)
+             AND json_extract(payload_json,'$.kind') IN
+                 ('user_message','assistant_message','command','tool_call','file_change','plan',
+                  'approval_request','question','plan_review')
+             ORDER BY epoch DESC, seq DESC LIMIT 512",
+        )?;
+        let mut rows = stmt.query(params![thread, log_epoch, seq])?;
+        let mut history = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            bytes += raw.len();
+            if bytes > 2 * 1024 * 1024 {
+                break;
+            }
+            history.push(serde_json::from_str(&raw)?);
+        }
+        history.reverse();
+        // Older/large interactions can lie outside that window. Read just their
+        // binding keys. Fail closed on an unusually large key set.
+        let mut binds = conn.prepare(
+            "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
+             WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+             AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
+        )?;
+        let mut keys = binds.query(params![thread, log_epoch, seq])?;
+        let mut count = 0;
+        while let Some(row) = keys.next()? {
+            let key: String = row.get(0)?;
+            count += 1;
+            if count > 1024 || key.len() > 1024 {
+                return Ok(Some((source, Vec::new())));
+            }
+            history.push(crate::protocol::RecordBody {
+                kind: "approval_request".into(), item: String::new(), run: None,
+                ts: 0, status: "completed".into(), native: None,
+                data: serde_json::json!({"bind":key}),
+            });
+        }
+        Ok(Some((source, history)))
+    }
+
+    pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT epoch, seq, record_hash FROM records
+                 WHERE thread_id = ?1
+                 ORDER BY epoch DESC, seq DESC
+                 LIMIT 1",
+                params![thread_id],
+                |r| {
+                    Ok(ThreadHead {
+                        thread_id: thread_id.to_owned(),
+                        epoch: r.get::<_, i64>(0)? as u64,
+                        seq: r.get::<_, i64>(1)? as u64,
+                        record_hash: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn read_records(
+        &self,
+        thread_id: &str,
+        epoch: u64,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, epoch, seq, record_hash, payload_json, appended_at
+             FROM records
+             WHERE thread_id = ?1 AND epoch = ?2 AND seq > ?3
+             ORDER BY seq ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![thread_id, epoch as i64, after_seq as i64, limit as i64],
+                |r| {
+                    Ok(StoredRecord {
+                        thread_id: r.get(0)?,
+                        epoch: r.get::<_, i64>(1)? as u64,
+                        seq: r.get::<_, i64>(2)? as u64,
+                        record_hash: r.get(3)?,
+                        payload_json: r.get(4)?,
+                        appended_at: r.get(5)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Returns the stored `record_hash` for a specific `(thread_id, epoch, seq)` row.
+    pub fn get_record_hash(
+        &self,
+        thread_id: &str,
+        epoch: u64,
+        seq: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT record_hash FROM records
+                 WHERE thread_id = ?1 AND epoch = ?2 AND seq = ?3",
+                params![thread_id, epoch as i64, seq as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Updates `record_hash` (and optionally `payload_json`) for an existing `(thread_id, epoch, seq)`
+    /// row when startup reconciliation re-seals an unsynced eventlog tail onto `local-relay.db`'s head.
+    pub fn update_record_envelope_fields(
+        &self,
+        thread_id: &str,
+        epoch: u64,
+        seq: u64,
+        record_hash: &str,
+        payload_json: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(payload) = payload_json {
+            conn.execute(
+                "UPDATE records SET record_hash = ?1, payload_json = ?2
+                 WHERE thread_id = ?3 AND epoch = ?4 AND seq = ?5",
+                params![record_hash, payload, thread_id, epoch as i64, seq as i64],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE records SET record_hash = ?1
+                 WHERE thread_id = ?2 AND epoch = ?3 AND seq = ?4",
+                params![record_hash, thread_id, epoch as i64, seq as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        checkpoint_truncate_conn(&conn)
+    }
+
+    /// Truncates the WAL and instructs SQLite to release cached pages back to the allocator.
+    pub fn shrink_memory(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. QueueStore (`queue.sqlite`) — durable always-sendable per-thread queue
+// ---------------------------------------------------------------------------
+
+pub struct QueueStore {
+    conn: Mutex<Connection>,
+}
+
+impl QueueStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        configure_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS queue_meta (
+               thread_id TEXT PRIMARY KEY,
+               next_seq  INTEGER NOT NULL DEFAULT 1,
+               rev       INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS message_queue (
+               id           TEXT PRIMARY KEY,
+               thread_id    TEXT NOT NULL,
+               queue_seq    INTEGER NOT NULL,
+               sort_order   INTEGER NOT NULL,
+               payload_json TEXT NOT NULL,
+               status       TEXT NOT NULL,
+               via          TEXT NOT NULL DEFAULT 'user',
+               held         INTEGER NOT NULL DEFAULT 0,
+               created_at   INTEGER NOT NULL,
+               updated_at   INTEGER NOT NULL,
+               UNIQUE (thread_id, queue_seq)
+             );
+             CREATE INDEX IF NOT EXISTS idx_message_queue_thread_status
+               ON message_queue (thread_id, status, sort_order, queue_seq);",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Persists a message immediately and returns an instant ACK (`queue_seq`, `queue_depth`, `rev`).
+    pub fn enqueue(
+        &self,
+        thread_id: &str,
+        payload_json: &str,
+        via: QueueVia,
+    ) -> Result<QueueAck, StoreError> {
+        self.enqueue_with_hold(thread_id, payload_json, via, false)
+    }
+
+    pub(crate) fn enqueue_with_hold(
+        &self,
+        thread_id: &str,
+        payload_json: &str,
+        via: QueueVia,
+        held: bool,
+    ) -> Result<QueueAck, StoreError> {
+        let ts = now_ms();
+        let id = gen_queue_id();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let (seq, rev) = Self::bump_meta_tx(&tx, thread_id, true)?;
+        let sort_order = seq as i64 * 1000;
+
+        tx.execute(
+            "INSERT INTO message_queue
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held],
+        )?;
+
+        let depth: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM message_queue
+             WHERE thread_id = ?1 AND status IN ('queued', 'delivering')",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+
+        tx.commit()?;
+
+        Ok(QueueAck {
+            id,
+            thread_id: thread_id.to_owned(),
+            queue_seq: seq,
+            queue_depth: depth as usize,
+            rev,
+            accepted_at: ts,
+        })
+    }
+
+    /// Inserts a brand-new message directly at the head of the queue (for `steer` with fresh text).
+    pub fn enqueue_at_head(
+        &self,
+        thread_id: &str,
+        payload_json: &str,
+        via: QueueVia,
+    ) -> Result<QueueAck, StoreError> {
+        let ts = now_ms();
+        let id = gen_queue_id();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let (seq, rev) = Self::bump_meta_tx(&tx, thread_id, true)?;
+        let min_sort: Option<i64> = tx.query_row(
+            "SELECT MIN(sort_order) FROM message_queue WHERE thread_id = ?1 AND status = 'queued'",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        let sort_order = min_sort.map(|m| m - 1).unwrap_or(0);
+
+        tx.execute(
+            "INSERT INTO message_queue
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts],
+        )?;
+
+        let depth: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM message_queue
+             WHERE thread_id = ?1 AND status IN ('queued', 'delivering')",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+
+        Ok(QueueAck {
+            id,
+            thread_id: thread_id.to_owned(),
+            queue_seq: seq,
+            queue_depth: depth as usize,
+            rev,
+            accepted_at: ts,
+        })
+    }
+
+    /// Moves an existing queued item to the head of the thread's queue (`send_now` / `to_head`).
+    pub fn move_to_head(&self, thread_id: &str, item_id: &str) -> Result<QueueItem, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM message_queue WHERE id = ?1 AND thread_id = ?2",
+                params![item_id, thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => return Err(StoreError::QueueItemNotFound(item_id.to_owned())),
+            Some("queued") => {}
+            Some(other) => return Err(StoreError::QueueItemBusy(other.to_owned())),
+        }
+
+        let min_sort: i64 = tx.query_row(
+            "SELECT COALESCE(MIN(sort_order), 0) FROM message_queue
+             WHERE thread_id = ?1 AND status = 'queued'",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+
+        tx.execute(
+            "UPDATE message_queue SET sort_order = ?1, held = 0, updated_at = ?2
+             WHERE id = ?3 AND thread_id = ?4",
+            params![min_sort - 1, ts, item_id, thread_id],
+        )?;
+        Self::bump_meta_tx(&tx, thread_id, false)?;
+
+        let item = Self::get_row_tx(&tx, thread_id, item_id)?
+            .ok_or_else(|| StoreError::QueueItemNotFound(item_id.to_owned()))?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Edits the payload of a still-queued item.
+    pub fn edit(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        new_payload_json: &str,
+    ) -> Result<QueueItem, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM message_queue WHERE id = ?1 AND thread_id = ?2",
+                params![item_id, thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => return Err(StoreError::QueueItemNotFound(item_id.to_owned())),
+            Some("queued") => {}
+            Some(other) => return Err(StoreError::QueueItemBusy(other.to_owned())),
+        }
+
+        tx.execute(
+            "UPDATE message_queue SET payload_json = ?1, updated_at = ?2
+             WHERE id = ?3 AND thread_id = ?4",
+            params![new_payload_json, ts, item_id, thread_id],
+        )?;
+        Self::bump_meta_tx(&tx, thread_id, false)?;
+        let item = Self::get_row_tx(&tx, thread_id, item_id)?
+            .ok_or_else(|| StoreError::QueueItemNotFound(item_id.to_owned()))?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// A native steer may have reached the model even if the RPC reply was lost.
+    /// A held row survives restart but is never claimed without an explicit retry.
+    pub(crate) fn set_held(&self, thread: &str, id: &str, held: bool) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "UPDATE message_queue SET held = ?1, updated_at = ?2
+             WHERE thread_id = ?3 AND id = ?4 AND status = 'queued'",
+            params![held, now_ms(), thread, id],
+        )? == 0 {
+            return Err(StoreError::QueueItemNotFound(id.to_owned()));
+        }
+        Self::bump_meta_tx(&tx, thread, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes (cancels) a queued item before delivery.
+    pub fn remove(&self, thread_id: &str, item_id: &str) -> Result<QueueItem, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let item = Self::get_row_tx(&tx, thread_id, item_id)?
+            .ok_or_else(|| StoreError::QueueItemNotFound(item_id.to_owned()))?;
+        if item.status != QueueStatus::Queued {
+            return Err(StoreError::QueueItemBusy(item.status.as_str().to_owned()));
+        }
+
+        tx.execute(
+            "UPDATE message_queue SET status = 'cancelled', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3",
+            params![ts, item_id, thread_id],
+        )?;
+        Self::bump_meta_tx(&tx, thread_id, false)?;
+        let updated = Self::get_row_tx(&tx, thread_id, item_id)?.unwrap();
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Cancels all queued items for `thread_id`, returning the count cleared.
+    pub fn clear(&self, thread_id: &str) -> Result<usize, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE message_queue SET status = 'cancelled', updated_at = ?1
+             WHERE thread_id = ?2 AND status = 'queued'",
+            params![ts, thread_id],
+        )?;
+        if changed > 0 {
+            Self::bump_meta_tx(&tx, thread_id, false)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Atomically claims the next unheld queued item in FIFO `(sort_order, queue_seq)` order.
+    pub fn claim_next_queued(&self, thread_id: &str) -> Result<Option<QueueItem>, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let next_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM message_queue
+                 WHERE thread_id = ?1 AND status = 'queued' AND held = 0
+                 ORDER BY sort_order ASC, queue_seq ASC
+                 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(id) = next_id else {
+            return Ok(None);
+        };
+
+        tx.execute(
+            "UPDATE message_queue SET status = 'delivering', updated_at = ?1
+             WHERE id = ?2",
+            params![ts, id],
+        )?;
+        let item = Self::get_row_tx(&tx, thread_id, &id)?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    pub fn mark_delivered(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE message_queue SET status = 'delivered', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3",
+            params![ts, item_id, thread_id],
+        )?;
+        Self::bump_meta_tx(&tx, thread_id, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_failed(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE message_queue SET status = 'failed', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3",
+            params![ts, item_id, thread_id],
+        )?;
+        Self::bump_meta_tx(&tx, thread_id, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-queues an item that could not be handed off due to a transient error.
+    pub fn requeue(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE message_queue SET status = 'queued', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3 AND status = 'delivering'",
+            params![ts, item_id, thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Crash recovery on startup: resets any `'delivering'` rows left by an unclean exit
+    /// back to `'queued'`, and returns the distinct thread IDs that have pending queued items.
+    pub fn recover_in_flight(&self) -> Result<(usize, Vec<String>), StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let reset = tx.execute(
+            "UPDATE message_queue SET status = 'queued', updated_at = ?1
+             WHERE status = 'delivering'",
+            params![ts],
+        )?;
+        let threads = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT thread_id FROM message_queue
+                 WHERE status = 'queued' AND held = 0
+                 ORDER BY thread_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        tx.commit()?;
+        Ok((reset, threads))
+    }
+
+    /// Lists active (`queued` + `delivering`) items in FIFO delivery order, along with `rev`.
+    pub fn list_pending(&self, thread_id: &str) -> Result<(u64, Vec<QueueItem>), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rev: u64 = conn
+            .query_row(
+                "SELECT rev FROM queue_meta WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+             FROM message_queue
+             WHERE thread_id = ?1 AND status IN ('queued', 'delivering')
+             ORDER BY sort_order ASC, queue_seq ASC",
+        )?;
+        let items = stmt
+            .query_map(params![thread_id], Self::map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rev, items))
+    }
+
+    pub fn depth(&self, thread_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM message_queue
+             WHERE thread_id = ?1 AND status IN ('queued', 'delivering')",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        checkpoint_truncate_conn(&conn)
+    }
+
+    fn bump_meta_tx(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        alloc_seq: bool,
+    ) -> Result<(u64, u64), StoreError> {
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT next_seq, rev FROM queue_meta WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (seq, next_seq, rev) = match existing {
+            None => {
+                let s = 1i64;
+                let ns = if alloc_seq { 2 } else { 1 };
+                let r = 1i64;
+                tx.execute(
+                    "INSERT INTO queue_meta (thread_id, next_seq, rev) VALUES (?1, ?2, ?3)",
+                    params![thread_id, ns, r],
+                )?;
+                (s as u64, ns as u64, r as u64)
+            }
+            Some((cur_next, cur_rev)) => {
+                let s = cur_next;
+                let ns = if alloc_seq { cur_next + 1 } else { cur_next };
+                let r = cur_rev + 1;
+                tx.execute(
+                    "UPDATE queue_meta SET next_seq = ?1, rev = ?2 WHERE thread_id = ?3",
+                    params![ns, r, thread_id],
+                )?;
+                (s as u64, ns as u64, r as u64)
+            }
+        };
+        let _ = next_seq;
+        Ok((seq, rev))
+    }
+
+    fn get_row_tx(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<Option<QueueItem>, StoreError> {
+        let row = tx
+            .query_row(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue WHERE id = ?1 AND thread_id = ?2",
+                params![item_id, thread_id],
+                Self::map_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
+        let status_s: String = r.get(5)?;
+        let via_s: String = r.get(6)?;
+        Ok(QueueItem {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            queue_seq: r.get::<_, i64>(2)? as u64,
+            sort_order: r.get(3)?,
+            payload_json: r.get(4)?,
+            status: status_s.parse().unwrap_or(QueueStatus::Queued),
+            via: via_s.parse().unwrap_or(QueueVia::Other),
+            held: r.get::<_, i64>(7)? != 0,
+            created_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. UsageStore (`usage.sqlite`) — quota cache, cooldowns, agy circuit breaker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedQuota {
+    pub runtime: RuntimeId,
+    pub account_key: String,
+    pub quota_groups: Vec<RuntimeQuotaGroup>,
+    pub observed_at: i64,
+    pub updated_at: i64,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyCircuitBreakerEntry {
+    pub agy_version: String,
+    pub tripped_at: i64,
+    pub counters_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTurnUsage {
+    pub runtime: RuntimeId,
+    pub thread_id: String,
+    pub native_session_id: Option<String>,
+    pub model: Option<String>,
+    pub ts_ms: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub input_includes_cached: bool,
+}
+
+static NEXT_USAGE_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct UsageStore {
+    conn: Mutex<Connection>,
+    store_id: u64,
+    usage_cache_gen: AtomicU64,
+}
+
+impl UsageStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        configure_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS quota_cache (
+               runtime           TEXT PRIMARY KEY,
+               account_key       TEXT NOT NULL,
+               quota_groups_json TEXT NOT NULL,
+               observed_at       INTEGER NOT NULL,
+               updated_at        INTEGER NOT NULL,
+               last_error        TEXT,
+               last_error_at     INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS agy_circuit_breaker (
+               agy_version   TEXT PRIMARY KEY,
+               tripped_at    INTEGER NOT NULL,
+               counters_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS quota_cooldown (
+               runtime        TEXT PRIMARY KEY,
+               last_manual_at INTEGER NOT NULL DEFAULT 0,
+               last_auto_at   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS model_catalog_cache (
+               runtime     TEXT PRIMARY KEY,
+               version     TEXT NOT NULL,
+               models_json TEXT NOT NULL,
+               updated_at  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS limits_cache (
+               runtime     TEXT PRIMARY KEY,
+               limits_json TEXT NOT NULL,
+               observed_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS usage_file_cache (
+               path         TEXT PRIMARY KEY,
+               runtime      TEXT NOT NULL,
+               mtime_ns     INTEGER NOT NULL,
+               size         INTEGER NOT NULL,
+               zone_key     TEXT NOT NULL,
+               summary_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS recorded_turn_usage (
+               id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+               runtime               TEXT NOT NULL,
+               thread_id             TEXT NOT NULL,
+               native_session_id     TEXT,
+               model                 TEXT,
+               ts_ms                 INTEGER NOT NULL,
+               input_tokens          INTEGER NOT NULL,
+               output_tokens         INTEGER NOT NULL,
+               cached_tokens         INTEGER NOT NULL,
+               cache_write_tokens    INTEGER NOT NULL DEFAULT 0,
+               input_includes_cached INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_recorded_turn_usage_rt_ts
+               ON recorded_turn_usage(runtime, ts_ms);
+             CREATE INDEX IF NOT EXISTS idx_usage_file_cache_zone
+               ON usage_file_cache(zone_key, path);
+             CREATE INDEX IF NOT EXISTS idx_recorded_turn_usage_ts
+               ON recorded_turn_usage(ts_ms, id);",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            store_id: NEXT_USAGE_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            usage_cache_gen: AtomicU64::new(0),
+        })
+    }
+
+    /// Monotonic `(store_id, generation)` for `usage_file_cache` mutations in this process.
+    pub fn usage_file_cache_version(&self) -> (u64, u64) {
+        (self.store_id, self.usage_cache_gen.load(Ordering::Acquire))
+    }
+
+    /// Saves a successful quota reading, clearing any previous transient error.
+    pub fn save_quota_good(
+        &self,
+        runtime: RuntimeId,
+        account_key: &str,
+        quota_groups: &[RuntimeQuotaGroup],
+        observed_at: i64,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(quota_groups)?;
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO quota_cache
+               (runtime, account_key, quota_groups_json, observed_at, updated_at, last_error, last_error_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+             ON CONFLICT(runtime) DO UPDATE SET
+               account_key = excluded.account_key,
+               quota_groups_json = excluded.quota_groups_json,
+               observed_at = excluded.observed_at,
+               updated_at = excluded.updated_at,
+               last_error = NULL,
+               last_error_at = NULL",
+            params![runtime.as_str(), account_key, json, observed_at, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Records a transient CLI failure WITHOUT overwriting the last good `quotaGroups`.
+    pub fn record_quota_error(
+        &self,
+        runtime: RuntimeId,
+        error: &str,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE quota_cache SET last_error = ?1, last_error_at = ?2 WHERE runtime = ?3",
+            params![error, at_ms, runtime.as_str()],
+        )?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO quota_cache
+                   (runtime, account_key, quota_groups_json, observed_at, updated_at, last_error, last_error_at)
+                 VALUES (?1, 'unknown', '[]', 0, ?2, ?3, ?2)",
+                params![runtime.as_str(), at_ms, error],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_quota(&self, runtime: RuntimeId) -> Result<Option<CachedQuota>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT account_key, quota_groups_json, observed_at, updated_at, last_error, last_error_at
+                 FROM quota_cache WHERE runtime = ?1",
+                params![runtime.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((account_key, json, observed_at, updated_at, last_error, last_error_at)) = row
+        else {
+            return Ok(None);
+        };
+        let quota_groups: Vec<RuntimeQuotaGroup> = serde_json::from_str(&json)?;
+        Ok(Some(CachedQuota {
+            runtime,
+            account_key,
+            quota_groups,
+            observed_at,
+            updated_at,
+            last_error,
+            last_error_at,
+        }))
+    }
+
+    /// Trips the zero-turn `usage_turned` circuit breaker for a specific `agy` version.
+    pub fn trip_agy_circuit_breaker(
+        &self,
+        agy_version: &str,
+        counters_json: &str,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agy_circuit_breaker (agy_version, tripped_at, counters_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(agy_version) DO UPDATE SET
+               tripped_at = excluded.tripped_at,
+               counters_json = excluded.counters_json",
+            params![agy_version, at_ms, counters_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn agy_circuit_breaker(
+        &self,
+        agy_version: &str,
+    ) -> Result<Option<AgyCircuitBreakerEntry>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT agy_version, tripped_at, counters_json
+                 FROM agy_circuit_breaker WHERE agy_version = ?1",
+                params![agy_version],
+                |r| {
+                    Ok(AgyCircuitBreakerEntry {
+                        agy_version: r.get(0)?,
+                        tripped_at: r.get(1)?,
+                        counters_json: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn last_manual_refresh_ms(&self, runtime: RuntimeId) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let ts = conn
+            .query_row(
+                "SELECT last_manual_at FROM quota_cooldown WHERE runtime = ?1",
+                params![runtime.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .filter(|&v| v > 0);
+        Ok(ts)
+    }
+
+    pub fn record_manual_refresh_ms(&self, runtime: RuntimeId, at_ms: i64) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO quota_cooldown (runtime, last_manual_at, last_auto_at)
+             VALUES (?1, ?2, 0)
+             ON CONFLICT(runtime) DO UPDATE SET last_manual_at = excluded.last_manual_at",
+            params![runtime.as_str(), at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_models(
+        &self,
+        runtime: RuntimeId,
+        version: &str,
+        models: &[RuntimeModel],
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(models)?;
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO model_catalog_cache (runtime, version, models_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(runtime) DO UPDATE SET
+               version = excluded.version,
+               models_json = excluded.models_json,
+               updated_at = excluded.updated_at",
+            params![runtime.as_str(), version, json, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_models(
+        &self,
+        runtime: RuntimeId,
+        expected_version: Option<&str>,
+    ) -> Result<Option<Vec<RuntimeModel>>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT version, models_json FROM model_catalog_cache WHERE runtime = ?1",
+                params![runtime.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((ver, json)) = row else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_version {
+            if ver != exp {
+                return Ok(None);
+            }
+        }
+        let models: Vec<RuntimeModel> = serde_json::from_str(&json)?;
+        if models.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(models))
+        }
+    }
+
+    pub fn save_limits(
+        &self,
+        runtime: RuntimeId,
+        limits: &[RuntimeLimitSummary],
+        observed_at: i64,
+    ) -> Result<(), StoreError> {
+        self.save_bound_limits(runtime, None, limits, observed_at)
+    }
+
+    /// Saves rate limits bound strictly to the provider `account_id` (`acct_*`) that issued them.
+    /// Legacy array payloads remain readable with `account_id: None` so unattributed cached rows
+    /// are never silently stamped onto a different active account.
+    pub fn save_bound_limits(
+        &self,
+        runtime: RuntimeId,
+        account_id: Option<&str>,
+        limits: &[RuntimeLimitSummary],
+        observed_at: i64,
+    ) -> Result<(), StoreError> {
+        let verified_account = account_id.filter(|id| crate::usage_history::is_local_account_id(id));
+        let payload = serde_json::json!({
+            "v": 1,
+            "accountId": verified_account,
+            "limits": limits,
+        });
+        let json = serde_json::to_string(&payload)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO limits_cache (runtime, limits_json, observed_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(runtime) DO UPDATE SET
+               limits_json = excluded.limits_json,
+               observed_at = excluded.observed_at",
+            params![runtime.as_str(), json, observed_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_bound_limits(
+        &self,
+        runtime: RuntimeId,
+    ) -> Result<crate::usage_history::BoundLiveLimits, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT limits_json FROM limits_cache WHERE runtime = ?1",
+                params![runtime.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = row else {
+            return Ok(crate::usage_history::BoundLiveLimits::default());
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(crate::usage_history::BoundLiveLimits::default());
+        };
+        if let Some(obj) = val.as_object() {
+            let account_id = obj
+                .get("accountId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| crate::usage_history::is_local_account_id(id))
+                .map(str::to_owned);
+            let limits: Vec<RuntimeLimitSummary> = obj
+                .get("limits")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            return Ok(crate::usage_history::BoundLiveLimits { account_id, limits });
+        }
+        // Legacy pre-Build-47 array format: preserve limits with `account_id: None` (unattributed).
+        let limits: Vec<RuntimeLimitSummary> = serde_json::from_value(val).unwrap_or_default();
+        Ok(crate::usage_history::BoundLiveLimits {
+            account_id: None,
+            limits,
+        })
+    }
+
+    pub fn load_limits(&self, runtime: RuntimeId) -> Result<Vec<RuntimeLimitSummary>, StoreError> {
+        Ok(self.load_bound_limits(runtime)?.limits)
+    }
+
+    /// Loads cached `(mtime_ns, size)` metadata for all usage log files matching `zone_key`.
+    pub fn load_usage_file_cache_meta(
+        &self,
+        zone_key: &str,
+    ) -> Result<HashMap<String, (i64, u64)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT path, mtime_ns, size FROM usage_file_cache WHERE zone_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![zone_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows.flatten() {
+            out.insert(row.0, (row.1, row.2));
+        }
+        Ok(out)
+    }
+
+    /// Upserts a batch of compact per-file usage summaries in a single SQLite transaction.
+    pub fn upsert_usage_file_cache_batch(
+        &self,
+        entries: &[(String, RuntimeId, i64, u64, &str, String)],
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO usage_file_cache (path, runtime, mtime_ns, size, zone_key, summary_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(path) DO UPDATE SET
+                   runtime = excluded.runtime,
+                   mtime_ns = excluded.mtime_ns,
+                   size = excluded.size,
+                   zone_key = excluded.zone_key,
+                   summary_json = excluded.summary_json",
+            )?;
+            for (path, runtime, mtime_ns, size, zone_key, summary_json) in entries {
+                stmt.execute(params![
+                    path,
+                    runtime.as_str(),
+                    mtime_ns,
+                    *size as i64,
+                    zone_key,
+                    summary_json
+                ])?;
+            }
+        }
+        tx.commit()?;
+        self.usage_cache_gen.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Streams all cached per-file summaries for `zone_key` directly from SQLite without holding
+    /// the full JSON map in RAM.
+    pub fn for_each_usage_file_cache<F>(
+        &self,
+        zone_key: &str,
+        mut on_row: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(&str, RuntimeId, &str),
+    {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT path, runtime, summary_json FROM usage_file_cache WHERE zone_key = ?1",
+        )?;
+        let mut rows = stmt.query(params![zone_key])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let rt_str: String = row.get(1)?;
+            let summary_json: String = row.get(2)?;
+            if let Ok(rt) = rt_str.parse::<RuntimeId>() {
+                on_row(&path, rt, &summary_json);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes cached entries for deleted/rotated log files belonging to `enabled_runtimes`.
+    pub fn prune_usage_file_cache(
+        &self,
+        active_paths: &HashSet<String>,
+        enabled_runtimes: &[RuntimeId],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let stale: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT path, runtime FROM usage_file_cache")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                if let Ok(rt) = row.1.parse::<RuntimeId>() {
+                    if enabled_runtimes.contains(&rt) && !active_paths.contains(&row.0) {
+                        out.push(row.0);
+                    }
+                }
+            }
+            out
+        };
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM usage_file_cache WHERE path = ?1")?;
+            for path in &stale {
+                stmt.execute(params![path])?;
+            }
+        }
+        tx.commit()?;
+        self.usage_cache_gen.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Persists one recorded ACP/live turn usage row so it survives daemon restarts.
+    pub fn append_recorded_turn_usage(&self, row: &PersistedTurnUsage) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO recorded_turn_usage (
+               runtime, thread_id, native_session_id, model, ts_ms,
+               input_tokens, output_tokens, cached_tokens, cache_write_tokens, input_includes_cached
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.runtime.as_str(),
+                row.thread_id,
+                row.native_session_id,
+                row.model,
+                row.ts_ms,
+                row.input_tokens as i64,
+                row.output_tokens as i64,
+                row.cached_tokens as i64,
+                row.cache_write_tokens as i64,
+                if row.input_includes_cached { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads persisted turn usage rows at or after `since_ms` in chronological order.
+    pub fn load_recorded_turn_usage(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<PersistedTurnUsage>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT runtime, thread_id, native_session_id, model, ts_ms,
+                    input_tokens, output_tokens, cached_tokens, cache_write_tokens, input_includes_cached
+             FROM recorded_turn_usage
+             WHERE ts_ms >= ?1
+             ORDER BY ts_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![since_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let Ok(runtime) = row.0.parse::<RuntimeId>() else {
+                continue;
+            };
+            if row.5 < 0 || row.6 < 0 || row.7 < 0 || row.8 < 0 {
+                continue;
+            }
+            out.push(PersistedTurnUsage {
+                runtime,
+                thread_id: row.1,
+                native_session_id: row.2,
+                model: row.3,
+                ts_ms: row.4,
+                input_tokens: row.5 as u64,
+                output_tokens: row.6 as u64,
+                cached_tokens: row.7 as u64,
+                cache_write_tokens: row.8 as u64,
+                input_includes_cached: row.9 != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Drops persisted turn usage rows strictly older than `before_ms`.
+    pub fn prune_recorded_turn_usage(&self, before_ms: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let removed = conn.execute(
+            "DELETE FROM recorded_turn_usage WHERE ts_ms < ?1",
+            params![before_ms],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        checkpoint_truncate_conn(&conn)
+    }
+
+    /// Truncates the WAL and instructs SQLite to release cached pages back to the allocator.
+    pub fn shrink_memory(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+}
+
+/// All 3 SQLite stores owned by `bosund`.
+pub struct DaemonStores {
+    pub events: EventStore,
+    pub queue: QueueStore,
+    pub usage: UsageStore,
+}
+
+impl DaemonStores {
+    pub fn open(paths: &BosunPaths) -> Result<Self, StoreError> {
+        Ok(Self {
+            events: EventStore::open(&paths.eventlog_db)?,
+            queue: QueueStore::open(&paths.queue_db)?,
+            usage: UsageStore::open(&paths.usage_db)?,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Ok(Self {
+            events: EventStore::open_in_memory()?,
+            queue: QueueStore::open_in_memory()?,
+            usage: UsageStore::open_in_memory()?,
+        })
+    }
+
+    pub fn checkpoint_all(&self) -> Result<(), StoreError> {
+        let _ = self.events.checkpoint_truncate()?;
+        let _ = self.queue.checkpoint_truncate()?;
+        let _ = self.usage.checkpoint_truncate()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{LimitWindowKind, RuntimeQuotaWindow};
+    use tempfile::tempdir;
+
+    #[test]
+    fn sqlite_wal_pragmas_and_checkpoint_work_on_disk() {
+        let dir = tempdir().unwrap();
+        let paths = BosunPaths::new(dir.path());
+        paths.ensure_dirs().unwrap();
+        let stores = DaemonStores::open(&paths).unwrap();
+
+        let conn = stores.events.conn.lock().unwrap();
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        let limit: i64 = conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(cache, SQLITE_CACHE_SIZE_KIB);
+        assert_eq!(limit, SQLITE_JOURNAL_SIZE_LIMIT_BYTES);
+
+        stores.checkpoint_all().unwrap();
+    }
+
+    #[test]
+    fn runtime_handoff_survives_restart_and_only_a_matching_receipt_consumes_it() {
+        use serde_json::json;
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("test.sqlite");
+        let thread = "thr_test";
+        let write = |store: &EventStore, seq: u64, runtime, kind: &str, data| {
+            let body = crate::protocol::RecordBody {
+                kind: kind.into(),
+                item: if kind == "thread" { "itm_thread".into() } else { format!("itm_{seq}") },
+                ts: 0, run: None, native: None, status: "completed".into(), data,
+            };
+            store.append_record(thread, runtime, 0, seq, &format!("h{seq}"),
+                &serde_json::to_string(&body).unwrap()).unwrap();
+        };
+        let c = RuntimeId::Codex;
+        let a = RuntimeId::Agy;
+        let store = EventStore::open(&db).unwrap();
+        store.ensure_thread(thread, c, Some("codex-native")).unwrap();
+        write(&store, 1, c, "thread", json!({"runtime":"codex","runtimeEpoch":0}));
+        write(&store, 2, c, "approval_request", json!({"bind":"opaque-value"}));
+        write(&store, 3, c, "assistant_message", json!({"text":"MARKER-7\nopaque-value"}));
+        assert_eq!(store.get_thread(thread).unwrap().unwrap().native_session_id.as_deref(), Some("codex-native"));
+        write(&store, 4, a, "thread", json!({"runtime":"agy","runtimeEpoch":1}));
+        write(&store, 5, a, "notice", json!({"code":"runtime_handoff","runtimeEpoch":1,"method":"context"}));
+        write(&store, 6, a, "user_message", json!({"text":"CURRENT-INPUT"}));
+        write(&store, 7, a, "thread", json!({"runtime":"agy","runtimeEpoch":1,"effort":"high"}));
+        write(&store, 8, a, "notice", json!({"code":"runtime_handoff","runtimeEpoch":0,"method":"native"}));
+        drop(store);
+        let store = EventStore::open(&db).unwrap();
+        let row = store.get_thread(thread).unwrap().unwrap();
+        assert_eq!(row.runtime, a);
+        assert!(row.native_session_id.is_none());
+        let (source, history) = store.pending_runtime_context(thread, 1, a).unwrap().unwrap();
+        assert_eq!(source, "codex");
+        let prefix = crate::runtime_handoff::excerpt(&history, &source, "agy", true);
+        assert!(prefix.contains("MARKER-7"));
+        assert!(!prefix.contains("opaque-value") && !prefix.contains("CURRENT-INPUT"));
+        write(&store, 9, a, "assistant_message", json!({"text":"AGY-RESPONSE"}));
+        write(&store, 10, a, "notice", json!({"code":"runtime_handoff","runtimeEpoch":1,"method":"tagged_prefix"}));
+        assert!(store.pending_runtime_context(thread, 1, a).unwrap().is_none());
+        store.ensure_thread(thread, a, Some("agy-native")).unwrap();
+        write(&store, 11, c, "thread", json!({"runtime":"codex","runtimeEpoch":2}));
+        assert!(store.get_thread(thread).unwrap().unwrap().native_session_id.is_none());
+        let (source, history) = store.pending_runtime_context(thread, 2, c).unwrap().unwrap();
+        assert_eq!(source, "agy");
+        assert!(crate::runtime_handoff::excerpt(&history, &source, "codex", true).contains("AGY-RESPONSE"));
+        write(&store, 12, c, "assistant_message", json!({"text":"LEGACY-RESPONSE"}));
+        write(&store, 13, c, "run", json!({"runtime":"codex"}));
+        write(&store, 14, c, "user_message", json!({"text":"QUEUED-TEXT"}));
+        let (source, history) = store.pending_runtime_context(thread, 2, c).unwrap().unwrap();
+        let recovered = crate::runtime_handoff::excerpt(&history, &source, "codex", true);
+        assert!(recovered.contains("LEGACY-RESPONSE") && !recovered.contains("QUEUED-TEXT"));
+        write(&store, 15, c, "secret_request", json!({"bind":"private-bind"}));
+        write(&store, 16, c, "assistant_message", json!({"text":"unlabelled-value"}));
+        write(&store, 17, a, "thread", json!({"runtime":"agy","runtimeEpoch":3}));
+        assert!(store.pending_runtime_context(thread, 3, a).unwrap().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn event_store_enforces_monotonic_epoch_seq() {
+        let store = EventStore::open_in_memory().unwrap();
+        let h1 = store
+            .append_record("thr_1", RuntimeId::Claude, 0, 1, "hash1", r#"{"k":"a"}"#)
+            .unwrap();
+        assert_eq!(h1.seq, 1);
+
+        let h2 = store
+            .append_record("thr_1", RuntimeId::Claude, 0, 2, "hash2", r#"{"k":"b"}"#)
+            .unwrap();
+        assert_eq!(h2.seq, 2);
+
+        // Skipping seq 3 fails
+        assert!(matches!(
+            store.append_record("thr_1", RuntimeId::Claude, 0, 4, "hash4", "{}"),
+            Err(StoreError::AppendConflict { .. })
+        ));
+
+        // Next epoch starts at seq 1
+        let h3 = store
+            .append_record("thr_1", RuntimeId::Claude, 1, 1, "hash3", r#"{"k":"c"}"#)
+            .unwrap();
+        assert_eq!(h3.epoch, 1);
+        assert_eq!(h3.seq, 1);
+    }
+
+    #[test]
+    fn quota_cache_retains_last_good_across_transient_errors() {
+        let usage = UsageStore::open_in_memory().unwrap();
+        let groups = vec![RuntimeQuotaGroup {
+            key: "gemini".into(),
+            label: Some("Gemini 模型".into()),
+            windows: vec![RuntimeQuotaWindow {
+                window: LimitWindowKind::FiveHour,
+                remaining: Some(0.85),
+                reset_at: Some(1_734_018_000_000),
+                observed_at: Some(1_734_000_000_000),
+                limited: false,
+                not_started: None,
+            }],
+        }];
+        usage
+            .save_quota_good(RuntimeId::Agy, "acct_1", &groups, 1_734_000_000_000)
+            .unwrap();
+
+        usage
+            .record_quota_error(RuntimeId::Agy, "timeout", 1_734_000_060_000)
+            .unwrap();
+
+        let cached = usage.load_quota(RuntimeId::Agy).unwrap().unwrap();
+        assert_eq!(cached.quota_groups, groups);
+        assert_eq!(cached.last_error.as_deref(), Some("timeout"));
+        assert_eq!(cached.last_error_at, Some(1_734_000_060_000));
+    }
+
+    #[test]
+    fn queue_store_survives_restart_and_recovers_in_flight() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("queue.sqlite");
+        {
+            let q = QueueStore::open(&db_path).unwrap();
+            let ack1 = q.enqueue("thr_a", r#"{"text":"first"}"#, QueueVia::User).unwrap();
+            let ack2 = q.enqueue("thr_a", r#"{"text":"second"}"#, QueueVia::User).unwrap();
+            assert_eq!(ack1.queue_seq, 1);
+            assert_eq!(ack2.queue_seq, 2);
+            assert_eq!(ack2.queue_depth, 2);
+
+            // Simulate process dying mid-delivery of first item.
+            let claimed = q.claim_next_queued("thr_a").unwrap().unwrap();
+            assert_eq!(claimed.id, ack1.id);
+            assert_eq!(claimed.status, QueueStatus::Delivering);
+        }
+
+        // Re-open after simulated crash.
+        let q2 = QueueStore::open(&db_path).unwrap();
+        let (reset, pending_threads) = q2.recover_in_flight().unwrap();
+        assert_eq!(reset, 1);
+        assert_eq!(pending_threads, vec!["thr_a".to_owned()]);
+
+        let (_, items) = q2.list_pending("thr_a").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, QueueStatus::Queued);
+        assert_eq!(items[0].payload_json, r#"{"text":"first"}"#);
+        assert_eq!(items[1].payload_json, r#"{"text":"second"}"#);
+    }
+
+    #[test]
+    fn recorded_turn_usage_persists_across_restart_and_prunes_old_rows() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("usage.sqlite");
+        let old_row = PersistedTurnUsage {
+            runtime: RuntimeId::Agy,
+            thread_id: "thr_old".into(),
+            native_session_id: Some("sess_old".into()),
+            model: Some("gemini-4-neon".into()),
+            ts_ms: 1_700_000_000_000,
+            input_tokens: 1_000,
+            output_tokens: 50,
+            cached_tokens: 200,
+            cache_write_tokens: 0,
+            input_includes_cached: true,
+        };
+        let recent_row = PersistedTurnUsage {
+            runtime: RuntimeId::Agy,
+            thread_id: "thr_new".into(),
+            native_session_id: Some("sess_new".into()),
+            model: Some("claude-opus-5-5-high".into()),
+            ts_ms: 1_797_200_000_000,
+            input_tokens: 12_780,
+            output_tokens: 230,
+            cached_tokens: 10_000,
+            cache_write_tokens: 0,
+            input_includes_cached: true,
+        };
+        {
+            let store = UsageStore::open(&db_path).unwrap();
+            store.append_recorded_turn_usage(&old_row).unwrap();
+            store.append_recorded_turn_usage(&recent_row).unwrap();
+        }
+        let reopened = UsageStore::open(&db_path).unwrap();
+        assert_eq!(reopened.load_recorded_turn_usage(0).unwrap(), vec![old_row, recent_row.clone()]);
+        assert_eq!(
+            reopened.prune_recorded_turn_usage(1_750_000_000_000).unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened.load_recorded_turn_usage(0).unwrap(),
+            vec![recent_row]
+        );
+    }
+
+    #[test]
+    fn bound_limits_cache_persists_account_id_and_preserves_legacy_unattributed_rows() {
+        let store = UsageStore::open_in_memory().unwrap();
+        let acct_a = crate::usage_history::account_id(
+            RuntimeId::Codex,
+            &crate::usage_history::codex_account_key("u_alpha", "ws_alpha"),
+        );
+        let lim = vec![RuntimeLimitSummary {
+            window: LimitWindowKind::Weekly,
+            remaining: Some(0.58),
+            reset_at: Some(1_800_500_000_000),
+            observed_at: Some(1_799_000_000_000),
+            limited: false,
+        }];
+
+        // 1. Valid local account ID round-trips cleanly.
+        store
+            .save_bound_limits(RuntimeId::Codex, Some(&acct_a), &lim, 1_799_000_000_000)
+            .unwrap();
+        let loaded = store.load_bound_limits(RuntimeId::Codex).unwrap();
+        assert_eq!(loaded.account_id.as_deref(), Some(acct_a.as_str()));
+        assert_eq!(loaded.limits, lim);
+        assert_eq!(store.load_limits(RuntimeId::Codex).unwrap(), lim);
+
+        // 2. Non-canonical raw ID is stripped to None so unverified strings are never persisted.
+        store
+            .save_bound_limits(RuntimeId::Claude, Some("raw_invalid"), &lim, 1_799_000_000_000)
+            .unwrap();
+        let loaded_invalid = store.load_bound_limits(RuntimeId::Claude).unwrap();
+        assert_eq!(loaded_invalid.account_id, None);
+        assert_eq!(loaded_invalid.limits, lim);
+
+        // 3. Legacy pre-Build-47 JSON array row loads with `account_id: None` (unattributed).
+        store.save_limits(RuntimeId::Codex, &lim, 1_799_000_000_000).unwrap();
+        let loaded_legacy = store.load_bound_limits(RuntimeId::Codex).unwrap();
+        assert_eq!(loaded_legacy.account_id, None);
+        assert_eq!(loaded_legacy.limits, lim);
+    }
+}

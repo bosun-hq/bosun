@@ -9,26 +9,160 @@ export { ProjectFileError, type FilePreview, type ProjectTree, type TreeEntry } 
 export const TEXT_LIMIT = 1024 * 1024;
 export const BLOB_LIMIT = 32 * 1024 * 1024;
 export const BLOB_CHUNK_SIZE = 64 * 1024;
+export const FILE_WORKER_POOL_MAX = 2;
+export const FILE_WORKER_IDLE_MS = 30_000;
 
-async function run(job: FileJob): Promise<Exclude<FileJobResult, { error: unknown }>> {
-  // scripts/build-bosund.ts compiles both entries relative to their common src/
-  // directory. The CLI lives at the BunFS root and the worker at files/worker.js.
-  const entry = import.meta.dir.startsWith("/$bunfs/") ? "./files/worker.js" : "./worker.ts";
-  const worker = new Worker(new URL(entry, import.meta.url));
-  try {
-    return await new Promise((resolve, reject) => {
-      worker.addEventListener("message", ({ data }: MessageEvent<FileJobResult>) => {
-        if ("error" in data) reject(new ProjectFileError(data.error));
-        else resolve(data);
-      }, { once: true });
-      const failed = () => reject(new ProjectFileError("unavailable"));
-      worker.addEventListener("error", failed, { once: true });
-      worker.addEventListener("close", failed, { once: true });
-      worker.postMessage(job);
-    });
-  } finally {
-    worker.terminate();
+type FileJobSuccess = Exclude<FileJobResult, { error: unknown }>;
+type WorkerResponse = FileJobResult | { id: number; result: FileJobResult };
+type RefableWorker = Worker & { ref?: () => void; unref?: () => void };
+
+interface QueuedJob {
+  job: FileJob;
+  resolve: (value: FileJobSuccess) => void;
+  reject: (reason: unknown) => void;
+}
+
+interface PooledWorker {
+  worker: RefableWorker;
+  busy: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+  current: {
+    id: number;
+    resolve: (value: FileJobSuccess) => void;
+    reject: (reason: unknown) => void;
+  } | undefined;
+}
+
+class FileWorkerPool {
+  private readonly workers = new Set<PooledWorker>();
+  private readonly queue: QueuedJob[] = [];
+  private maxWorkers = FILE_WORKER_POOL_MAX;
+  private idleMs = FILE_WORKER_IDLE_MS;
+  private nextId = 1;
+  private spawnedTotal = 0;
+
+  stats(): { active: number; busy: number; queued: number; spawnedTotal: number } {
+    let busy = 0;
+    for (const slot of this.workers) if (slot.busy) busy++;
+    return { active: this.workers.size, busy, queued: this.queue.length, spawnedTotal: this.spawnedTotal };
   }
+
+  configure(options: { maxWorkers?: number; idleMs?: number; shutdown?: boolean } = {}): void {
+    if (options.shutdown) this.shutdown();
+    if (options.maxWorkers !== undefined) this.maxWorkers = Math.max(1, options.maxWorkers);
+    if (options.idleMs !== undefined) this.idleMs = Math.max(0, options.idleMs);
+  }
+
+  shutdown(): void {
+    for (const slot of [...this.workers]) this.destroy(slot);
+    this.spawnedTotal = 0;
+  }
+
+  run(job: FileJob): Promise<FileJobSuccess> {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ job, resolve, reject });
+      this.drain();
+    });
+  }
+
+  private spawn(): PooledWorker {
+    // scripts/build-bosund.ts compiles both entries relative to their common src/
+    // directory. The CLI lives at the BunFS root and the worker at files/worker.js.
+    const entry = import.meta.dir.startsWith("/$bunfs/") ? "./files/worker.js" : "./worker.ts";
+    const worker = new Worker(new URL(entry, import.meta.url), { ref: false }) as RefableWorker;
+    const slot: PooledWorker = { worker, busy: false, idleTimer: undefined, current: undefined };
+    this.workers.add(slot);
+    this.spawnedTotal++;
+
+    worker.addEventListener("message", ({ data }: MessageEvent<WorkerResponse>) => {
+      const wrapped = "result" in data;
+      const result = wrapped ? data.result : data;
+      const current = slot.current;
+      if (!current || (wrapped && data.id !== current.id)) {
+        if ("file" in result) close(result.file.fd, () => {});
+        return;
+      }
+      slot.current = undefined;
+      slot.busy = false;
+      if ("error" in result) current.reject(new ProjectFileError(result.error));
+      else current.resolve(result);
+      if (this.queue.length > 0) {
+        this.drain();
+      } else {
+        worker.unref?.();
+        this.scheduleIdle(slot);
+      }
+    });
+
+    const failed = () => this.destroy(slot);
+    worker.addEventListener("error", failed, { once: true });
+    worker.addEventListener("close", failed, { once: true });
+    return slot;
+  }
+
+  private scheduleIdle(slot: PooledWorker): void {
+    clearTimeout(slot.idleTimer);
+    if (slot.busy || !this.workers.has(slot)) return;
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (!slot.busy && this.workers.has(slot)) this.destroy(slot);
+    }, this.idleMs);
+    slot.idleTimer.unref?.();
+  }
+
+  private destroy(slot: PooledWorker): void {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
+    if (!this.workers.delete(slot)) return;
+    const pending = slot.current;
+    slot.current = undefined;
+    slot.busy = false;
+    try { slot.worker.terminate(); } catch { /* Already terminated. */ }
+    if (pending) pending.reject(new ProjectFileError("unavailable"));
+    if (this.queue.length > 0) this.drain();
+  }
+
+  private drain(): void {
+    while (this.queue.length > 0) {
+      let slot: PooledWorker | undefined;
+      for (const candidate of this.workers) {
+        if (!candidate.busy) {
+          slot = candidate;
+          break;
+        }
+      }
+      if (!slot) {
+        if (this.workers.size >= this.maxWorkers) return;
+        slot = this.spawn();
+      }
+      const next = this.queue.shift()!;
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = undefined;
+      const id = this.nextId++;
+      slot.busy = true;
+      slot.current = { id, resolve: next.resolve, reject: next.reject };
+      slot.worker.ref?.();
+      try {
+        slot.worker.postMessage({ id, job: next.job });
+      } catch {
+        this.destroy(slot);
+      }
+    }
+  }
+}
+
+const pool = new FileWorkerPool();
+
+export function fileWorkerPoolStats() {
+  return pool.stats();
+}
+
+export function configureFileWorkerPool(options?: { maxWorkers?: number; idleMs?: number; shutdown?: boolean }): void {
+  pool.configure(options);
+}
+
+function run(job: FileJob): Promise<FileJobSuccess> {
+  return pool.run(job);
 }
 
 export async function listProjectTree(root: string, path = "", identity?: DirectoryIdentity): Promise<ProjectTree> {

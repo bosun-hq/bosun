@@ -23,11 +23,15 @@ export type RelayIdentity = Pick<ClientIdentityPort,
 
 /** Adapt Part C by supplying its verified list and thread keyring to each apply call. */
 export interface RelayProjection extends RelayReads {
+  /** Verified history includes non-chat streams such as the task inbox. */
+  recoveryThreadIds?(): Promise<string[]>;
   cursor(thread: string): Awaitable<RelayCursor>;
   /** Verify an envelope against the signed device list and thread key without committing it. */
   verifyRecord(record: RelayRecord): Awaitable<void>;
   /** Authenticate, apply and return the committed cursor. Reject if the record cannot be applied. */
   applyRecord(record: RelayRecord): Awaitable<RelayCursor>;
+  /** Optional batched catch-up apply returning one committed cursor per record in order. */
+  applyRecords?(records: readonly RelayRecord[]): Awaitable<RelayCursor[]>;
   applyFrame(frame: RelayFrame): Awaitable<void>;
   applyMeta?(message: RelayMessage & { thread: string }): Awaitable<void>;
   clearFrames(): Awaitable<void>;
@@ -45,6 +49,8 @@ export interface RelayConnectionOptions {
   allowInsecureLoopback?: boolean;
   identity: RelayIdentity;
   projection: RelayProjection;
+  /** Scheduling hint only. The thread must already have a verified subscription grant. */
+  activeThread?: () => string | null;
   /** Mailbox, presence, grants and other relay traffic after identity sync, in wire order.
    * Verify authenticated envelopes at the consumer. Complete without waiting for another relay message.
    */
@@ -120,6 +126,7 @@ type Session = {
   deadline?: ReturnType<typeof setTimeout>;
   deviceFetch?: DeviceFetch;
   subs: Map<string, ThreadPages>;
+  catchupBatches: Map<string, { records: RelayRecord[]; chars: number }>;
   cutoffReads: Map<string, CutoffRead>;
   cutoffAttempted: Set<string>;
   drainingForReplay: boolean;
@@ -251,7 +258,8 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
     try {
       // Also repairs a previous failure to persist the freeze before opening a socket.
       await this.opts.recovery.remember();
-      for (const { id } of await this.opts.projection.threads()) {
+      const ids = await this.opts.projection.recoveryThreadIds?.() ?? (await this.opts.projection.threads()).map(t => t.id);
+      for (const id of ids) {
         if ((await this.opts.projection.cursor(id)).seq > 0) pending.add(id);
       }
       if (this.recoveryCheck !== pending) return;
@@ -330,7 +338,13 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
     if (this.followed.has(thread) || this.opts.deletions?.isDeleted(thread)) return;
     this.followed.add(thread);
     const session = this.session;
-    if (session?.phase === "ready") this.enqueue(session, () => this.subscribeThread(session, thread));
+    if (session?.phase === "ready") this.enqueue(session, async () => {
+      const active = this.opts.activeThread?.();
+      if (active && thread !== active && this.followed.has(active) && !session.metaCatchup) {
+        await this.subscribeThread(session, active);
+      }
+      if (this.session === session) await this.subscribeThread(session, thread);
+    });
   }
 
   /** A historical key grant may make a previously unavailable cutoff readable. */
@@ -462,7 +476,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       return;
     }
     const session: Session = {
-      socket, phase: "hello", subs: new Map(), metaPages: new Map(), deferred: [], deferredChars: 0, pendingChars: 0, pendingRecords: new Map(),
+      socket, phase: "hello", subs: new Map(), catchupBatches: new Map(), metaPages: new Map(), deferred: [], deferredChars: 0, pendingChars: 0, pendingRecords: new Map(),
       cutoffReads: new Map(), cutoffAttempted: new Set(), drainingForReplay: false, pendingSnapshotOpeners: 0,
     };
     this.session = session;
@@ -649,6 +663,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
           const revoke = this.opts.projection.writerRevocation?.(thread);
           if (!revoke) continue;
           session.subs.delete(thread);
+          this.dropCatchupBatch(session, thread);
           session.metaPages.delete(thread);
           if (session.metaCatchup === thread) {
             delete session.metaCatchup;
@@ -694,7 +709,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       if (this.opts.projection.writerRevocation?.(message.thread)) return;
       if (session.metaPages.get(message.thread)?.hasRows) throw new RelayIssue("invalid_message", message.thread);
       const page = session.subs.get(message.thread);
-      if (page) await this.receiveRecord(session, page, message);
+      if (page) await this.receiveRecord(session, page, message, chars);
     } else if (message.t === "page_end") {
       if (!isId(message.thread)) throw new RelayIssue("invalid_message");
       const cutoffRead = session.cutoffReads.get(message.thread);
@@ -705,6 +720,9 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       if (this.opts.projection.writerRevocation?.(message.thread)) return;
       if (session.metaPages.get(message.thread)?.hasRows) throw new RelayIssue("invalid_message", message.thread);
       const page = session.subs.get(message.thread);
+      if (page) {
+        await this.flushCatchupBatch(session, message.thread, page);
+      }
       const wasLive = page?.live;
       page?.end(message);
       if (page?.live) {
@@ -721,6 +739,10 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       if (this.opts.projection.writerRevocation?.(message.thread)) return;
       const meta = session.metaPages.get(message.thread);
       const records = session.subs.get(message.thread);
+      if (records && session.catchupBatches.has(message.thread)) {
+        await this.flushCatchupBatch(session, message.thread, records);
+        if (this.session !== session) return;
+      }
       if (meta) {
         if (!records?.recordsComplete) throw new RelayIssue("invalid_message", message.thread);
         meta.push(message);
@@ -729,6 +751,13 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       }
     } else if (message.t === "meta_page_end" || message.t === "meta_live" || message.t === "meta_stored" ||
         message.t === "meta_reset_required" || message.t === "meta_rejected") {
+      if (isId(message.thread) && session.catchupBatches.has(message.thread)) {
+        const sub = session.subs.get(message.thread);
+        if (sub) {
+          await this.flushCatchupBatch(session, message.thread, sub);
+          if (this.session !== session) return;
+        }
+      }
       if (!this.recoveryCheck) await this.receiveMetadataControl(session, message);
     } else if (message.t === "error" && isId(message.thread) && session.metaCatchup === message.thread &&
         (message.code === "wrong_account" || (message.code === "subscription_limit" && message.request === "sub"))) {
@@ -1005,16 +1034,105 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
     }
   }
 
+  // Metadata catch-up is deliberately serial. Give the visible conversation
+  // the next free slot without interrupting or duplicating an in-flight page.
+  private *subscriptionOrder(): Iterable<string> {
+    const active = this.opts.activeThread?.();
+    if (active && this.followed.has(active)) yield active;
+    for (const id of this.followed) if (id !== active) yield id;
+  }
+
   private async followNextMetadataThread(session: Session): Promise<void> {
     if (this.session !== session || session.metaCatchup) return;
-    for (const thread of this.followed) {
+    for (const thread of this.subscriptionOrder()) {
       if (session.subs.has(thread) || session.cutoffAttempted.has(thread) || this.blockedMeta.has(thread)) continue;
       await this.subscribeThread(session, thread);
       if (this.session !== session || session.metaCatchup) return;
     }
   }
 
-  private async receiveRecord(session: Session, page: ThreadPages, record: RelayRecord): Promise<void> {
+  private dropCatchupBatch(session: Session, thread: string): void {
+    const entry = session.catchupBatches.get(thread);
+    if (!entry) return;
+    session.deferredChars -= entry.chars;
+    session.catchupBatches.delete(thread);
+  }
+
+  private async flushCatchupBatch(session: Session, thread: string, page: ThreadPages): Promise<void> {
+    const entry = session.catchupBatches.get(thread);
+    if (!entry?.records.length) return;
+    session.catchupBatches.delete(thread);
+    session.deferredChars -= entry.chars;
+    if (this.session !== session) return;
+    const batch = entry.records;
+    if (batch.length === 1 || !this.opts.projection.applyRecords) {
+      for (const rec of batch) {
+        if (this.session !== session) return;
+        await this.receiveRecordSingle(session, page, rec);
+      }
+      return;
+    }
+    let cursors: RelayCursor[];
+    try {
+      cursors = await this.opts.projection.applyRecords(batch);
+    } catch (error) {
+      // Only fall back to per-record replay if the batch transaction rolled back (cursor unchanged).
+      const current = await this.opts.projection.cursor(thread);
+      if (this.session !== session) return;
+      if (current && current.epoch === batch[0]!.epoch && current.seq >= batch[0]!.seq) {
+        throw this.applyIssue(error, thread);
+      }
+      for (const rec of batch) {
+        if (this.session !== session) return;
+        await this.receiveRecordSingle(session, page, rec);
+      }
+      return;
+    }
+    if (this.session !== session) return;
+    if (cursors.length !== batch.length) throw new RelayIssue("apply_failed", thread);
+    for (let i = 0; i < batch.length; i++) {
+      const rec = batch[i]!;
+      const cursor = cursors[i]!;
+      if (!page.accept(rec)) continue;
+      page.applied(rec, cursor);
+    }
+    this.fallbackEpochs.delete(thread);
+  }
+
+  private async receiveRecord(session: Session, page: ThreadPages, record: RelayRecord, chars: number): Promise<void> {
+    const hasBatchApply = Boolean(this.opts.projection.applyRecords);
+    const existing = session.catchupBatches.get(record.thread);
+    if (hasBatchApply) {
+      if (!existing) {
+        if (page.canBatchNext(record, 0, page.committedSeq + 1)) {
+          session.catchupBatches.set(record.thread, { records: [record], chars });
+          session.deferredChars += chars;
+          return;
+        }
+      } else {
+        const last = existing.records[existing.records.length - 1]!;
+        if (existing.records.length < 64 && page.canBatchNext(record, existing.records.length, last.seq + 1)) {
+          existing.records.push(record);
+          existing.chars += chars;
+          session.deferredChars += chars;
+          return;
+        }
+        await this.flushCatchupBatch(session, record.thread, page);
+        if (this.session !== session) return;
+        if (page.canBatchNext(record, 0, page.committedSeq + 1)) {
+          session.catchupBatches.set(record.thread, { records: [record], chars });
+          session.deferredChars += chars;
+          return;
+        }
+      }
+    } else if (existing) {
+      await this.flushCatchupBatch(session, record.thread, page);
+      if (this.session !== session) return;
+    }
+    await this.receiveRecordSingle(session, page, record);
+  }
+
+  private async receiveRecordSingle(session: Session, page: ThreadPages, record: RelayRecord): Promise<void> {
     const repeatedHead = !page.awaitingRecoveryAnchor && page.atHead(record);
     try {
       if (!repeatedHead && !page.accept(record)) return;
@@ -1149,6 +1267,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
       this.fallbackEpochs.delete(thread);
       this.cutoffFallbacks.delete(thread);
       session.subs.delete(thread);
+      this.dropCatchupBatch(session, thread);
       session.cutoffReads.delete(thread);
       this.cutoffStages.delete(thread); // The durable retirement transaction removed its staged data.
       session.metaPages.delete(thread);
@@ -1175,7 +1294,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
     session.deferred = [];
     session.deferredChars = 0;
     await this.opts.projection.refreshRevocations?.();
-    for (const thread of this.followed) {
+    for (const thread of this.subscriptionOrder()) {
       if (this.session !== session) return;
       await this.subscribeThread(session, thread);
     }
@@ -1268,6 +1387,7 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
     if (issue.code === "meta_recovery" && issue.thread) {
       this.blockedMeta.add(issue.thread);
       session.subs.delete(issue.thread);
+      this.dropCatchupBatch(session, issue.thread);
       session.metaPages.delete(issue.thread);
       this.report({ code: issue.code, thread: issue.thread });
       if (session.metaCatchup === issue.thread) delete session.metaCatchup;

@@ -36,10 +36,12 @@ const shot = async (app: App, name: string) => {
   }
 };
 
-test("blank single-text layout automatically falls back to plain non-Scroll lines and unlocks only once verified", async () => {
+test("blank single-text layout automatically falls back to plain non-Scroll lines before full command approval", async () => {
   const app = await start({ scene: "single-long", fault: "single-blank", watchdog: "50" });
   await app.waitFor("id:approve:p0-long");
   await app.wait(2000);
+  // The folded preview stays locked until the user expands it.
+  expect(app.shows("id:command-toggle:p0-long")).toBe(true);
   await expect(app.press("id:approve:p0-long")).rejects.toMatchObject(LOCKED);
 
   await app.press("id:command-toggle:p0-long");
@@ -78,12 +80,12 @@ test("even a short command stays fail-closed when text cannot be verified visibl
   await expect(clipped.press("id:approve:p0-long")).rejects.toMatchObject(LOCKED);
 });
 
-test("main subagent card and split pane unify folding/locking, show handoff row when split is open, sync immediately, and restore on close/launcher", async () => {
-  const app = await start({ scene: "subagent7" }, { splitWidth: 440 });
+test("main subagent card and split pane require full commands before approval, show handoff row when split is open, sync immediately, and restore on close/launcher", async () => {
+  const app = await start({ scene: "subagent7" }, { splitWidth: 440, height: 1400 });
   await app.waitFor("id:subagent:sa-review");
   await app.wait(2000);
 
-  // Split closed: inline CompactApprovals on the left MUST fold and lock long commands just like OpenApproval.
+  // Split closed: inline CompactApprovals on the left show a locked preview.
   expect(app.shows("id:command-toggle:sa-ap-1")).toBe(true);
   await expect(app.press("id:subagent-approve:sa-ap-1")).rejects.toMatchObject(LOCKED);
   await shot(app, "closed-split-folded-light");
@@ -94,7 +96,7 @@ test("main subagent card and split pane unify folding/locking, show handoff row 
   expect(app.shows("id:subagent-approvals-in-split:sa-review >> text:7 条等你批准 → 在右侧处理")).toBe(true);
   expect(app.count("id:subagent:sa-review >> id:subagent-approve:sa-ap-1")).toBe(0);
 
-  // Right pane shows folded, locked ApprovalCard (no nested Scroll when unfolded).
+  // Right pane requires expanding the full command and uses no nested scroll.
   await app.waitFor("id:split-pane >> id:approve:sa-ap-1");
   await app.wait(2000);
   await expect(app.press("id:split-pane >> id:approve:sa-ap-1")).rejects.toMatchObject(LOCKED);
@@ -113,14 +115,15 @@ test("main subagent card and split pane unify folding/locking, show handoff row 
   await app.waitFor("id:subagent:sa-review >> id:subagent-approve:sa-ap-2");
   expect(app.count("id:subagent-approvals-in-split:sa-review")).toBe(0);
 
-  // Closing the split pane keeps inline approvals restored, still folded & locked.
+  // The newly shown inline approval starts folded and locked when the split closes.
   await app.press("id:split-hide");
   await app.waitFor("id:split-pane", { state: "gone" });
   await app.wait(2000);
+  expect(app.shows("id:command-toggle:sa-ap-2")).toBe(true);
   await expect(app.press("id:subagent-approve:sa-ap-2")).rejects.toMatchObject(LOCKED);
   await app.press("id:command-toggle:sa-ap-2");
   await app.waitFor("id:full-command:sa-ap-2");
-  await app.wait(2000);
+  await app.waitUntil(() => app.enabled("id:subagent-approve:sa-ap-2"));
   await app.press("id:subagent-approve:sa-ap-2");
   await app.waitFor("id:subagent-approval:sa-ap-2 >> text:你批准了");
 });
@@ -167,17 +170,20 @@ test("legacy \\u{a} multiline commands display real newlines while preserving li
   await app.waitFor("id:receipt-toggle:p0-multi");
 });
 
-test("mobile compact subagent and subtask approvals fold & lock long commands until expanded", async () => {
+test("mobile compact subagent and subtask approvals require verified full commands before approval", async () => {
   const app = await start({ scene: "mobile-compact" }, { phone: true });
   await app.waitFor("id:p0-mobile-list");
   await app.waitFor("id:subagent-approve:m-sa-ap1");
   await app.waitFor("id:approve:m-st-long");
   await app.wait(2000);
 
+  expect(app.shows("id:fold:m-sa-ap1")).toBe(true);
+  expect(app.shows("id:fold:m-st-long")).toBe(true);
   await expect(app.press("id:subagent-approve:m-sa-ap1")).rejects.toMatchObject(LOCKED);
   await expect(app.press("id:approve:m-st-long")).rejects.toMatchObject(LOCKED);
   await shot(app, "mobile-compact-folded-light");
 
+  // Expanding the command allows the subagent approval after verification.
   await app.press("id:fold:m-sa-ap1");
   await app.waitFor("id:full-command:m-sa-ap1");
   await app.wait(2000);
@@ -185,9 +191,13 @@ test("mobile compact subagent and subtask approvals fold & lock long commands un
   await app.press("id:subagent-approve:m-sa-ap1");
   await app.waitFor("id:subagent-approval:m-sa-ap1 >> text:/已由.*批准|已批准|你批准了/");
 
+  // Approving the subagent above does not unlock the still folded subtask.
+  await app.wait(2000);
+  await expect(app.press("id:approve:m-st-long")).rejects.toMatchObject(LOCKED);
   await app.press("id:fold:m-st-long");
   await app.waitFor("id:full-command:m-st-long");
   await app.wait(2000);
+  await app.waitUntil(() => app.enabled("id:approve:m-st-long"));
   await app.press("id:approve:m-st-long");
   await app.waitFor("id:subtask-state:m-st-long >> text:运行中");
 });
@@ -207,7 +217,7 @@ for (const theme of ["light", "dark"] as const) {
 }
 
 test("dark mode 440pt split pane visual check", async () => {
-  const app = await start({ scene: "subagent7" }, { colorScheme: "dark", splitWidth: 440 });
+  const app = await start({ scene: "subagent7" }, { colorScheme: "dark", splitWidth: 440, height: 1400 });
   await app.waitFor("id:open:sa-review");
   await app.press("id:open:sa-review");
   await app.waitFor("id:split-pane >> id:command-toggle:sa-ap-1");
@@ -217,27 +227,32 @@ test("dark mode 440pt split pane visual check", async () => {
   await shot(app, "split-440-unfolded-dark");
 });
 
-test("R2-H1: narrowing a clamped command or fallback lines never unlocks from stale pre-resize metrics", async () => {
-  // 1. Clamped single mode: start wide (680pt) -> unlocks; narrow to 220pt -> MUST stay locked (never reuse stale prev.metrics!).
+test("R2-H1: narrowing locks clamped commands until expanded and broken fallback lines stay locked", async () => {
+  // 1. Narrowing a visible command creates a clamp and requires expansion.
   const app = await start({ scene: "resize-clamp", watchdog: "5000" }, { width: 1100, height: 900 });
   await app.waitFor("id:approve:p0-resize");
   await app.wait(2000);
   expect(app.enabled("id:approve:p0-resize")).toBe(true);
 
   await app.press("id:probe-narrow");
-  await app.wait(100);
-  expect(app.enabled("id:approve:p0-resize")).toBe(false);
+  await app.waitFor("id:command-toggle:p0-resize");
+  expect(app.shows("id:command-hidden:p0-resize")).toBe(true);
+  expect(app.texts()).toContain("内容较长，未完全显示");
+  await expect(app.press("id:approve:p0-resize")).rejects.toMatchObject(LOCKED);
+  await app.press("id:command-toggle:p0-resize");
+  // This fixture deliberately truncates both layout paths after resize.
+  await app.waitFor("id:full-command:p0-resize:unverified");
   await expect(app.press("id:approve:p0-resize")).rejects.toMatchObject(LOCKED);
 
   // 2. Fallback "lines" mode: start in single-blank -> enters fallback lines and unlocks;
-  // narrowing width clears chunkMetrics so stale pre-resize metrics cannot immediately unlock before fresh onTextLayout.
+  // narrowing into truncated/failed fallback text fails closed and locks 批准一次!
   const fb = await start({ scene: "resize-clamp", fault: "single-blank", watchdog: "2000" }, { width: 1100, height: 900 });
   await fb.waitFor("id:full-command:p0-resize:fallback");
   await fb.wait(2000);
   expect(fb.enabled("id:approve:p0-resize")).toBe(true);
 
   await fb.press("id:probe-narrow");
-  await fb.wait(100);
+  await fb.waitFor("id:full-command:p0-resize:unverified");
   expect(fb.enabled("id:approve:p0-resize")).toBe(false);
   await expect(fb.press("id:approve:p0-resize")).rejects.toMatchObject(LOCKED);
 });

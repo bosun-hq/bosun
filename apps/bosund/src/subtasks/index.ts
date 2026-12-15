@@ -306,17 +306,14 @@ export class Subtasks {
   private nextSession = 0;
   private readonly presence = new Map<string, boolean>();
   private readonly answering = new Set<string>();
+  private readonly hasPolicyContext: boolean;
+  private readonly policyContext: PolicyContext;
 
   constructor(
     private readonly machine: string,
     readonly journal: SubtaskJournal,
     private readonly now = Date.now,
-    private readonly policyContext: PolicyContext = {
-      activeMachine: () => false,
-      activeClient: () => false,
-      projectDirectory: () => undefined,
-      supportedRuntime: () => false,
-    },
+    policyContext?: PolicyContext,
     private readonly outbound?: {
       /** `sealed` is the outbox entry a user retry checked before its first mutation; it is persisted unchanged. */
       stage(spawn: Spawn, commandId: string, sealed?: SealedSpawn): void;
@@ -338,7 +335,20 @@ export class Subtasks {
       /** The device-list sequence that revoked a machine, in this writer's verified list. */
       revokedSeq?(device: string): number | undefined;
     } = {},
-  ) {}
+  ) {
+    this.hasPolicyContext = policyContext !== undefined;
+    this.policyContext = policyContext ?? {
+      activeMachine: () => false,
+      activeClient: () => false,
+      projectDirectory: () => undefined,
+      supportedRuntime: () => false,
+    };
+  }
+
+  private peerTargetActive(device: string): boolean {
+    if (this.orchestration.revokedSeq?.(device) !== undefined) return false;
+    return !this.hasPolicyContext || this.policyContext.activeMachine(device);
+  }
 
   parent(task: string): ParentAttempt | null { return this.journal.current(task); }
   /** This writer enforces native execution profiles: it sends, receives and fences profile attempts. */
@@ -669,8 +679,8 @@ export class Subtasks {
     if (!validId(commandId) || this.journal.parent(spawn.attempt)) invalid("attempt exists or command id is invalid");
     const peers = delegation?.peers;
     if (peers?.length) {
-      if (spawn.target !== this.machine) {
-        throw new ProtocolError("unsupported_target", "peer messaging requires the local machine");
+      if (!this.peerTargetActive(spawn.target)) {
+        throw new ProtocolError("unsupported_target", "peer messaging requires an active machine");
       }
       if (peers.length > MAX_PEER_WHITELIST || new Set(peers).size !== peers.length || peers.includes(spawn.task)) {
         invalid("invalid peer whitelist");
@@ -678,15 +688,15 @@ export class Subtasks {
       for (const peer of peers) {
         const batchTarget = batchTargets?.get(peer);
         if (batchTarget !== undefined) {
-          if (batchTarget !== this.machine) {
-            throw new ProtocolError("unsupported_target", "peer messaging requires local peer targets");
+          if (!this.peerTargetActive(batchTarget)) {
+            throw new ProtocolError("unsupported_target", "peer messaging requires active peer targets");
           }
           continue;
         }
         const existing = this.journal.current(peer);
         if (!existing || existing.parentThread !== spawn.parentThread) invalid("invalid peer whitelist");
-        if (existing.target !== this.machine) {
-          throw new ProtocolError("unsupported_target", "peer messaging requires local peer targets");
+        if (!this.peerTargetActive(existing.target)) {
+          throw new ProtocolError("unsupported_target", "peer messaging requires active peer targets");
         }
       }
     }
@@ -1000,9 +1010,18 @@ export class Subtasks {
       }
       this.writeParent(row);
       if (row.current && isTerminal(ack.state) && (row.orchestrationVersion === 1 || ack.state === "done")) this.emitOutcome(row);
-      if (row.current && ack.state === "done" && this.peerFollowupsOpen(row)) {
+      const shouldDrainPeers = row.current && (
+        (ack.state === "done" && this.peerFollowupsOpen(row)) ||
+        (row.target !== this.machine && ack.state === "running")
+      );
+      if (shouldDrainPeers) {
+        const existingEffects = new Set(
+          this.journal.effects(1024).flatMap(({ effect }) =>
+            effect.kind === "peer_message" && effect.to.attempt === row.attempt ? [effect.messageId] : []),
+        );
         const pending = this.journal.peerInbox(row.task, row.attempt, { undeliveredOnly: true, limit: 256 });
         for (const next of pending) {
+          if (existingEffects.has(next.id)) continue;
           this.journal.emit({
             kind: "peer_message",
             messageId: next.id,
@@ -1010,7 +1029,7 @@ export class Subtasks {
             from: { task: next.fromTask, attempt: next.fromAttempt },
             to: idOf(row),
             childThread: row.childThread,
-            wake: true,
+            wake: ack.state === "done",
           });
         }
       }
@@ -1064,6 +1083,15 @@ export class Subtasks {
     return true;
   }
 
+  /** Whether the parent orchestrator can currently deliver a queued peer message via `task_send`. */
+  canDeliverPeer(row: ParentAttempt): boolean {
+    if (!row.current || row.cancelReason !== undefined || row.abandoned ||
+        row.outcome?.followupsClosed === true || row.outcome?.destroyed === true) return false;
+    if (row.target === this.machine) return this.peerFollowupsOpen(row);
+    return row.state === "running" || row.state === "waiting_input" || row.state === "waiting_approval" ||
+      row.state === "paused" || this.peerFollowupsOpen(row);
+  }
+
   /** Verify whether a local target attempt can currently issue peer tool calls for (run, runtimeGen). */
   targetPeerCallerState(attempt: string, run: string, runtimeGen: string): "ok" | "closed" | "stale_attempt" {
     const target = this.journal.target(attempt);
@@ -1100,7 +1128,7 @@ export class Subtasks {
       const fromRow = this.journal.parent(from.attempt);
       if (!fromRow || fromRow.task !== from.task) throw new ProtocolError("denied", "unknown sender attempt");
       if (!fromRow.current) throw new ProtocolError("stale_attempt", "sender attempt is stale");
-      if (!this.canAcceptPeerMessage(fromRow)) {
+      if (!this.canAcceptPeerMessage(fromRow) || !this.peerTargetActive(fromRow.target)) {
         throw new ProtocolError("closed", "sender attempt is closed");
       }
       if (!fromRow.peers?.includes(toTask)) {
@@ -1110,7 +1138,7 @@ export class Subtasks {
       if (!toRow || toRow.parentThread !== fromRow.parentThread) {
         throw new ProtocolError("peer_denied", "recipient unavailable in parent thread");
       }
-      if (!this.canAcceptPeerMessage(toRow)) {
+      if (!this.canAcceptPeerMessage(toRow) || !this.peerTargetActive(toRow.target)) {
         throw new ProtocolError("closed", "recipient attempt is closed");
       }
       if (this.orchestration.deletionFenced?.(fromRow.parentThread) ||
@@ -1140,8 +1168,9 @@ export class Subtasks {
       };
       this.journal.insertPeerMessage(message);
       const idle = this.peerFollowupsOpen(toRow);
+      const remote = toRow.target !== this.machine;
       const status: "queued" | "woken" = options?.hasWaiter || idle ? "woken" : "queued";
-      if (idle && !options?.hasWaiter) {
+      if ((remote && this.canDeliverPeer(toRow)) || (idle && !options?.hasWaiter)) {
         this.journal.emit({
           kind: "peer_message",
           messageId: message.id,
@@ -1149,7 +1178,7 @@ export class Subtasks {
           from: idOf(fromRow),
           to: idOf(toRow),
           childThread: toRow.childThread,
-          wake: true,
+          wake: idle,
         });
       }
       this.journal.emit({
@@ -2150,6 +2179,11 @@ export class Subtasks {
     if ("cap" in patch) {
       this.journal.setAccountPolicyCap(patch.cap);
       this.journal.setPolicy("default", { revision, rule: { ...defaults, maxMode: patch.cap } });
+      for (const source of this.journal.policySources()) {
+        if (source === "default" || source === this.machine) continue;
+        const stored = this.journal.policy(source);
+        if (stored) this.journal.setPolicy(source, { revision, rule: { ...stored, maxMode: patch.cap } });
+      }
     } else if ("profiles" in patch) {
       const { source, profiles } = patch.profiles;
       if (!this.profiles || (source !== "default" && (source === this.machine || !this.policyContext.activeMachine(source)))) {

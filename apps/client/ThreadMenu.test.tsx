@@ -214,3 +214,32 @@ test("a verified tombstone from another client removes the thread and its open v
   await app.press("id:send-tombstone");
   expect(app.shows("id:thread:t-sign")).toBe(false);
 });
+
+test("top-bar title dropdown opens the grouped single-thread menu with find, complete, copy submenu and archive", async () => {
+  const app = await start({ delete: "deleted" });
+  await app.press("id:thread:t-sign");
+  await app.waitFor("id:thread-title-menu:t-sign");
+  await app.press("id:thread-title-menu:t-sign");
+  await app.waitFor("id:thread-title-menu-find:t-sign");
+  expect(app.shows("id:thread-title-menu-complete:t-sign")).toBe(true);
+  expect(app.shows("id:thread-title-menu-copy:t-sign")).toBe(true);
+  expect(app.shows("id:thread-title-menu-delete:t-sign")).toBe(true);
+  // Expanding the Copy submenu reveals real copy targets.
+  await app.press("id:thread-title-menu-copy:t-sign");
+  await app.waitFor("id:thread-title-menu-copy-title:t-sign");
+  expect(app.shows("id:thread-title-menu-copy-id:t-sign")).toBe(true);
+  // Triggering 在会话中查找 closes the menu and opens the in-thread find bar.
+  await app.press("id:thread-title-menu-find:t-sign");
+  await app.waitUntil(() => !app.shows("id:thread-title-menu-find:t-sign"));
+  await app.waitFor("id:thread-find");
+});
+
+test("top-bar title menu keeps 从此会话分叉 available when earlier turns are forkable behind a non-forkable tail item", async () => {
+  const app = await start({ fork: "1", forkTail: "1" });
+  await app.press("id:thread:t-sign");
+  await app.waitFor("id:thread-title-menu:t-sign");
+  await app.press("id:thread-title-menu:t-sign");
+  await app.waitFor("id:thread-title-menu-fork:t-sign");
+  await app.press("id:thread-title-menu-fork:t-sign");
+  await app.waitFor("id:fork-sheet");
+});

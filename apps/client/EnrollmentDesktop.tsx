@@ -1,4 +1,5 @@
 import { cleanup, effect, platform, signal, Text, untracked, View } from "nsh";
+import { titleBar } from "nsh/desktop";
 import type { SignOutOptions } from "./src/enrollment/account";
 import type { EnrollmentAdapter, VerifiedEnrollment } from "./src/enrollment/adapter";
 import type { LinuxDaemonInstall } from "./src/enrollment/linuxServer";
@@ -98,7 +99,11 @@ function VerifiedDesktop(props: { account: VerifiedEnrollment; store: Store; loc
   return (
     <View class="flex-1">
       <If when={props.onboarding.localAttachmentError()}>{reason => (
-        <View testID="local-account-attachment-error" class="flex-row items-center gap-2 border-b border-hairline px-4 py-2">
+        <View
+          testID="local-account-attachment-error"
+          class="flex-row items-center gap-2 border-b border-hairline px-4 py-2"
+          style={platform.os === "macos" ? { paddingLeft: Math.max(80, titleBar().left + 8) } : undefined}
+        >
           <Text class="min-w-0 flex-1 text-xs text-warning-fg">{`未能将这台 Mac 加入账号。${reason()}`}</Text>
           <Button testID="local-account-attachment-retry" compact variant="secondary" label="重试" onPress={props.onboarding.attachLocalAccount} />
         </View>

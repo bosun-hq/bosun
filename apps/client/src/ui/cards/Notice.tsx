@@ -7,6 +7,7 @@ import type { Store } from "../../store";
 import { Glyph } from "../glyphs";
 import { Button, Icon, ink } from "../kit";
 import { noticeIcon } from "./noticeIcon";
+import { settledNoticeCopy } from "../../data/notice-codes";
 import { forkCard } from "../../data/thread-fork";
 import { ForkedCard, ForkUncertainCard } from "./ForkNotice";
 
@@ -66,6 +67,7 @@ export function Notice(props: { item: () => NoticeItem; store: Store; phone?: bo
 function NoticeCard(props: { item: () => NoticeItem; store: Store }) {
   const s = props.store;
   const t = () => tone[props.item().tone];
+  const copy = () => settledNoticeCopy(props.item(), { activeRun: s.activeRun?.() ?? null, working: s.working() });
   // The queue belongs to the selected thread; a read-only view cannot change it.
   const action = () => {
     const a = props.item().action;
@@ -81,9 +83,9 @@ function NoticeCard(props: { item: () => NoticeItem; store: Store }) {
         <NoticeGlyph kind={props.item().icon} color={t().ink} />
       </View>
       <View class="min-w-0 flex-1 gap-0.5">
-        <Text class="text-[13px] font-semibold leading-5 text-title">{props.item().title}</Text>
-        <If when={props.item().body}>
-          <Text class="text-[13px] leading-5 text-subtitle">{props.item().body}</Text>
+        <Text class="text-[13px] font-semibold leading-5 text-title">{copy().title}</Text>
+        <If when={copy().body}>
+          <Text class="text-[13px] leading-5 text-subtitle">{copy().body}</Text>
         </If>
       </View>
       <If when={action()}>

@@ -79,6 +79,28 @@ test("distinct network actions with the same displayed endpoint stay individual"
   expect(batchGroups(entries(staged("a"), staged("b"), deployed("c")), new Set(["c"]))).toEqual([]);
 });
 
+test("browser consent shows the complete bound URL and excludes each call from batch approval", () => {
+  const common = `https://example.com/${"folder/".repeat(50)}`;
+  const browser = (item: string, url: string) => approval(item, "waiting", {
+    type: "tool", tool: "mcp:chrome-devtools.new_page", actionKind: "mcp",
+    action: {
+      server: "chrome-devtools", name: "new_page",
+      inputDigest: "a".repeat(43), input: { url, isolatedContext: "qa-preview" },
+    },
+    ...ONCE,
+  });
+  const first = browser("a", common + "a");
+  const second = browser("b", common + "b");
+  expect(first.onceOnly).toBe(true);
+  expect(first.tool?.args).toContainEqual(["url", JSON.stringify(common + "a")]);
+  expect(first.tool?.args).toContainEqual(["isolatedContext", JSON.stringify("qa-preview")]);
+  expect(second.tool?.args).toContainEqual(["url", JSON.stringify(common + "b")]);
+  expect(first.exact?.note).toBe("仅此一次");
+  expect(first.offeredScopes).toEqual(["once"]);
+  expect(ids(first, second)).toEqual([]);
+  expect(batchKey(first)).toBeNull();
+});
+
 test("a group's label states the exact scope it shares", () => {
   const [command_, read_, edit_, network_] = [
     batchGroups(entries(command("a", "git status"), command("b", "git status"))),

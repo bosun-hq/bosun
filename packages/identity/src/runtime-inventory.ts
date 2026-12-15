@@ -30,6 +30,19 @@ export interface RuntimeLimitSummary {
   limited: boolean;
 }
 
+export interface RuntimeQuotaWindow extends RuntimeLimitSummary {
+  /** True when the window has not started consuming yet (100% left and resetAt ≈ observedAt + windowLength). */
+  notStarted?: true;
+}
+
+export interface RuntimeQuotaGroup {
+  /** Stable group key, e.g. "gemini", "3p", "default". */
+  key: string;
+  /** Human-readable group heading (e.g. "Gemini 模型", "Claude & GPT 模型"). Omit for single default group. */
+  label?: string;
+  windows: RuntimeQuotaWindow[];
+}
+
 export interface RuntimeSummary {
   id: typeof RUNTIME_IDS[number];
   version: string | null;
@@ -52,6 +65,8 @@ export interface RuntimeSummary {
   privacy?: { sessionLogUpload?: boolean; telemetry?: boolean };
   /** Windows observed for this runtime's active account on this machine. */
   limits: RuntimeLimitSummary[];
+  /** Structured per-model-group quota windows (e.g. Antigravity Gemini vs Claude & GPT). */
+  quotaGroups?: RuntimeQuotaGroup[];
   models?: RuntimeModel[];
   /** Native-mediated profiles (§5.3) the writer executes for this runtime now; only ids known for the runtime are kept. */
   profiles?: ProfileId[];
@@ -153,9 +168,38 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       if (threadId !== undefined && (typeof threadId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(threadId))) return;
       return {used: context.used, size: context.size, at: context.at, ...(threadId && {threadId})};
     };
+    const quotaGroups = Array.isArray(row.quotaGroups) && login !== "logged_out"
+      ? row.quotaGroups.slice(0, 16).flatMap<RuntimeQuotaGroup>(entry => {
+          const group = object(entry);
+          if (!group || typeof group.key !== "string" || !group.key.trim() || group.key.length > 64 || !Array.isArray(group.windows)) return [];
+          const label = typeof group.label === "string" && group.label.trim() ? group.label.trim().slice(0, 64) : undefined;
+          const seenWindows = new Set<string>();
+          const windows = group.windows.slice(0, 16).flatMap<RuntimeQuotaWindow>(wEntry => {
+            const w = object(wEntry);
+            if (!w || typeof w.window !== "string" || !(LIMIT_WINDOWS as readonly string[]).includes(w.window)) return [];
+            if (seenWindows.has(w.window)) return [];
+            const { remaining, resetAt, limited, observedAt, notStarted } = w;
+            const ratio = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1 ? remaining : null;
+            const reset = typeof resetAt === "number" && Number.isSafeInteger(resetAt) && resetAt > 0 && resetAt <= 8.64e15 ? resetAt : null;
+            const observed = typeof observedAt === "number" && Number.isSafeInteger(observedAt) && observedAt > 0 && observedAt <= 8.64e15;
+            if (ratio === null && limited !== true) return [];
+            seenWindows.add(w.window);
+            return [{
+              window: w.window as RuntimeLimitSummary["window"],
+              remaining: ratio,
+              resetAt: reset,
+              limited: limited === true,
+              ...(observed && { observedAt }),
+              ...(notStarted === true && { notStarted: true as const }),
+            }];
+          });
+          return windows.length > 0 ? [{ key: group.key.trim(), ...(label && { label }), windows }] : [];
+        })
+      : undefined;
     const contextUsage = readContext(row.contextUsage);
     const update = readRuntimeUpdate(row.update, { id, version }, at);
     return [{ id, version, login, accountCount: count, limits,
+      ...(quotaGroups && quotaGroups.length > 0 && { quotaGroups }),
       ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
       ...(id === "codex" && row.login === "unknown" && row.apiKeyAuth !== true && row.loginProbeFailed === true &&
         { loginProbeFailed: true as const }),

@@ -7,7 +7,7 @@ import { ProtocolError, type RuntimeUpdateChecksSnapshot } from "@bosun/protocol
 import type { QuarantineState } from "../adapters/agy/quarantine.ts";
 import { type BosunPaths, type Env, userHome } from "../config.ts";
 import { defaultExtraCandidates, defaultExtraDirs } from "../runtimes.ts";
-import { descriptor, descriptors, type RuntimeId } from "../runtimes/registry.ts";
+import { descriptor, descriptors, isActiveRuntime, type RuntimeId } from "../runtimes/registry.ts";
 import type { BrokerFetch } from "../secrets/public-https.ts";
 import { type ArtifactKey, UpdateChecks } from "./checks.ts";
 import {
@@ -145,10 +145,11 @@ export class RuntimeUpdates {
     };
   }
 
-  /** Every installed runtime with its classification as of now. */
+  /** Every installed active V1 runtime with its classification as of now. */
   private installations(): { id: RuntimeId; version: string | null; cli: InstalledCli; host: DetectHost; detection: Detection }[] {
     const projectRoots = this.options.projectRoots();
     return this.options.runtimes().flatMap(runtime => {
+      if (!isActiveRuntime(runtime.id)) return [];
       const command = descriptor(runtime.id)?.binary.command;
       if (!runtime.installed || !runtime.path || !command) return [];
       try {

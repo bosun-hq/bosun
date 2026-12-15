@@ -592,13 +592,34 @@ mod tests {
             )
         }));
 
-        // A journal makes the outcome of an immutable probe ambiguous.
-        fs::write(directory.join("client.sqlite-wal"), "preserve").unwrap();
+        // A rollback journal makes the outcome of an immutable probe ambiguous.
+        fs::write(directory.join("client.sqlite-journal"), "preserve").unwrap();
         assert_eq!(
             verify_recovery_failure(&directory, wrong)
                 .unwrap_err()
                 .code(),
             "STORE_RESET_NOT_ALLOWED"
+        );
+        fs::remove_file(directory.join("client.sqlite-journal")).unwrap();
+
+        // WAL sidecars are validated via an isolated temporary copy without mutating `directory`:
+        // a readable store with the repaired key still refuses reset, while a wrong key allows recovery.
+        fs::write(directory.join("client.sqlite-wal"), "preserve").unwrap();
+        assert_eq!(
+            verify_recovery_failure(&directory, || {
+                Ok(Some(bosun_credentials::Zeroizing::new(
+                    repaired_key.to_vec(),
+                )))
+            })
+            .unwrap_err()
+            .code(),
+            "STORE_RESET_NOT_ALLOWED"
+        );
+        assert!(verify_recovery_failure(&directory, wrong).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            fs::read(directory.join("client.sqlite-wal")).unwrap(),
+            b"preserve"
         );
     }
 

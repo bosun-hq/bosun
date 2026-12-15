@@ -8,7 +8,7 @@
 // tool approval is approved once or declined with the subtask card's own review (the approval shown in full, the dwell and the
 // press guard: `createSubtaskApprovalReview`). A question or a plan is answered in its thread: one button to it.
 import { PausedSubtaskControls } from "./PausedActions";
-import { signal, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { currentIncomingTask, incomingReviewKey, type IncomingTask, type TaskDecision } from "../data/incoming-tasks";
 import { taskActionProgress, type SubtaskControl } from "../data/subtask-actions";
 import { hasSubtaskFilePatch } from "../data/subtask-records";
@@ -31,17 +31,38 @@ export const taskRowId = (card: TaskCard) => {
   return card.task === undefined ? `${card.parent.threadId}:item:${card.parent.itemId}` : `${card.parent.threadId}:${card.task}`;
 };
 
-/** Opens the task's card in its parent thread; a request without its parent here opens the inbox. */
+/** An inbox can be ahead of its parent. Keep that older card out of this attempt's commands. */
+function currentParent(card: TaskCard) {
+  const parent = card.parent;
+  return parent?.subtask.attempt === card.attempt ? parent : undefined;
+}
+
+/** Opens the parent card or its verified child; an intake receipt alone opens the inbox. */
 export function openTaskCard(s: Store, c: TaskCard) {
-  if (c.parent) void s.revealMatch({ threadId: c.parent.threadId, itemId: c.parent.itemId, snippet: "" });
+  const parent = currentParent(c);
+  if (parent) void s.revealMatch({ threadId: parent.threadId, itemId: parent.itemId, snippet: "" });
+  else if (c.childThreadId) void s.select(c.childThreadId);
   else if (c.incoming) s.openMachines();
+}
+
+function taskChildToOpen(card: TaskCard): ThreadId | undefined {
+  if (card.childThreadId) return card.childThreadId;
+  const task = currentParent(card)?.subtask;
+  if (task && card.state === task.state
+      && (task.state === "running" || task.state === "done" || task.state === "failed")) return task.childThreadId;
 }
 
 /** Opens the task's card in its parent thread, then its verified child thread beside it. */
 export async function openTaskChild(s: Store, c: TaskCard) {
-  if (!c.parent || !c.childThreadId) return;
-  await s.revealMatch({ threadId: c.parent.threadId, itemId: c.parent.itemId, snippet: "" });
-  await s.openSubtaskTab(c.parent.threadId, c.parent.itemId, c.childThreadId);
+  const child = taskChildToOpen(c);
+  if (!child) return;
+  const parent = currentParent(c);
+  if (!parent) {
+    await s.select(child);
+    return;
+  }
+  await s.revealMatch({ threadId: parent.threadId, itemId: parent.itemId, snippet: "" });
+  await s.openSubtaskTab(parent.threadId, parent.itemId, child);
 }
 
 /**
@@ -55,8 +76,15 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
   const card = props.card;
   const id = () => taskRowId(card());
   const machine = () => s.machineLabel(card().machineId);
-  const controls = (): SubtaskControl[] => card().parent ? s.subtaskControls(card().parent!.threadId, card().parent!.subtask) : [];
-  const press = () => card().parent ? s.subtaskPress(card().parent!.threadId, card().parent!.subtask) : undefined;
+  const parent = () => currentParent(card());
+  const controls = (): SubtaskControl[] => {
+    const current = parent();
+    return current ? s.subtaskControls(current.threadId, current.subtask) : [];
+  };
+  const press = () => {
+    const current = parent();
+    return current ? s.subtaskPress(current.threadId, current.subtask) : undefined;
+  };
   const held = () => press()?.phase === "busy" || press()?.phase === "applied";
   const shownControls = () => press()?.phase === "failed" && press()?.retry === false ? [] : controls();
   /** What this card lets you do about a card that waits for you, where the signed command exists and the session can send it. */
@@ -64,21 +92,22 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
     const c = card();
     if (!c.needsYou || s.source.readOnly || s.connection() !== "connected") return null;
     if (c.offer === "waiting" && c.incoming && s.incomingTasks) return "offer";
-    if (!c.parent || c.state === null) return null;
+    const current = parent();
+    if (!current || c.state === null) return null;
     if (c.state === "waiting_input") return "question";
-    if (c.state === "waiting_approval" && s.taskBoardApprovalReady(c.parent.threadId)) return "approval";
+    if (c.state === "waiting_approval" && s.taskBoardApprovalReady(current.threadId)) return "approval";
     return null;
   };
   return (
     <>
-      <If when={card().targetOffline || card().childThreadId || shownControls().length > 0 || press()?.phase === "failed"}>
+      <If when={card().targetOffline || taskChildToOpen(card()) || shownControls().length > 0 || press()?.phase === "failed"}>
         <View class="gap-1">
           <View class="flex-row flex-wrap items-center gap-2">
             <If when={card().targetOffline}>
               <Badge testID={`task-offline:${id()}`} text={`${machine()} 离线`} tone="muted" />
             </If>
             <View class="flex-1" />
-            <If when={card().childThreadId}>
+            <If when={taskChildToOpen(card())}>
               <Button testID={`task-child:${id()}`} label="打开子会话" variant="tertiary" compact
                 onPress={() => void openTaskChild(s, card()).then(() => props.after?.())} />
             </If>
@@ -86,8 +115,8 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
               {(control) => <Button testID={`task-${control().action}:${id()}`} variant="secondary" compact
                 label={held() ? taskActionProgress[control().action] : control().label} disabled={held()}
                 onPress={() => {
-                  const c = card();
-                  if (c.parent) void s.runSubtaskControl(c.parent.threadId, c.parent.subtask, control().action);
+                  const current = parent();
+                  if (current) void s.runSubtaskControl(current.threadId, current.subtask, control().action);
                   props.after?.();
                 }} />}
             </Each>
@@ -97,12 +126,12 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
           </If>
         </View>
       </If>
-      <If when={card().parent}>
-        {(parent) => <>
-          <SubtaskRetryControl store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
-          <SubtaskApprovalLink store={s} parent={() => parent().threadId} subtask={() => card().parent?.subtask ?? parent().subtask} compact />
-          <PausedSubtaskControls store={s} parent={() => parent().threadId} item={() => (card().parent?.subtask ?? parent().subtask).id}
-            state={() => (card().parent?.subtask ?? parent().subtask).state} />
+      <If when={parent()}>
+        {(current) => <>
+          <SubtaskRetryControl store={s} parent={() => current().threadId} subtask={() => current().subtask} compact />
+          <SubtaskApprovalLink store={s} parent={() => current().threadId} subtask={() => current().subtask} compact />
+          <PausedSubtaskControls store={s} parent={() => current().threadId} item={() => current().subtask.id}
+            state={() => current().subtask.state} />
         </>}
       </If>
       <If when={decision() === "offer" ? card().incoming : undefined}>
@@ -112,10 +141,17 @@ export function TaskActions(props: { card: () => TaskCard; store: Store; now: ()
           </Each>
         )}
       </If>
-      <If when={decision() === "approval" ? card().parent : undefined}>
-        {(parent) => (
-          <Each of={[parent()]} key={(p) => JSON.stringify([p.threadId, p.itemId])}>
-            {(p) => <ApprovalDecision id={id()} parent={p().threadId} subtask={() => card().parent?.subtask ?? p().subtask} store={s} open={props.open} />}
+      <If when={decision() === "approval" ? parent() : undefined}>
+        {(current) => (
+          <Each of={[current()]} key={parentDecisionKey}>
+            {(p) => {
+              const key = parentDecisionKey(p());
+              return <ApprovalDecision id={id()} parent={p().threadId} subtask={() => p().subtask} store={s} open={props.open}
+                available={() => {
+                  const latest = parent();
+                  return latest !== undefined && parentDecisionKey(latest) === key && decision() === "approval";
+                }} />;
+            }}
           </Each>
         )}
       </If>
@@ -134,11 +170,12 @@ function OfferDecision(props: { id: string; request: IncomingTask; runtime: stri
   const s = props.store;
   const inbox = s.incomingTasks!;
   const request = props.request;
-  const entry = () => currentIncomingTask(inbox.entries(), request, props.now());
-  const ready = () => !!entry() && inbox.availability(request).ready;
+  const entry = computed(() => currentIncomingTask(inbox.entries(), request, props.now()));
+  const ready = computed(() => !!entry() && inbox.availability(request).ready);
   const status = () => inbox.status(request);
   const sendingPhase = createLoadPhase(() => status() === "sending");
-  const decide = decisionGuard({ key: () => `${incomingReviewKey(request)}|${!!entry()}|${ready()}` });
+  // Scope the guard key to this card row so it never collides with IncomingBanner or Settings' IncomingTasks card.
+  const decide = decisionGuard({ key: () => `task-row|${props.id}|${incomingReviewKey(request)}|${!!entry()}|${ready()}` });
   const disabled = () => decide.locked() || !ready();
   const press = (decision: TaskDecision) =>
     decide.press(decision, () => { if (ready()) void inbox.decide(request, decision, false); }, decision === "decline" ? { narrow: true } : undefined);
@@ -184,13 +221,21 @@ function OfferDecision(props: { id: string; request: IncomingTask; runtime: stri
 /** 批准一次 / 拒绝 on a child's tool approval: the subtask card's review (`createSubtaskApprovalReview`) over the parent's
  * current record, the approval shown in full (`SubtaskApprovalToolView`, its command lock included) and signed through
  * `store.decideTaskBoardApproval` — the card's command, scope once. A plan review has one button to its card instead. */
-function ApprovalDecision(props: { id: string; parent: ThreadId; subtask: () => SubtaskSummary; store: Store; open: () => void }) {
+function parentDecisionKey(parent: NonNullable<TaskCard["parent"]>): string {
+  return JSON.stringify([parent.threadId, parent.itemId, parent.subtask.attempt]);
+}
+
+function ApprovalDecision(props: { id: string; parent: ThreadId; subtask: () => SubtaskSummary; store: Store; open: () => void;
+  available: () => boolean }) {
   const s = props.store;
   const unfolded = signal(false);
   const review = createSubtaskApprovalReview({
     item: props.subtask, parent: () => props.parent, store: s, covered: () => false,
-    readOnly: () => !s.taskBoardApprovalReady(props.parent),
-    send: (itemId, reviewed, decision) => s.decideTaskBoardApproval(props.parent, itemId, reviewed, decision),
+    readOnly: () => !props.available(),
+    send: async (itemId, reviewed, decision) => {
+      if (!props.available()) throw Object.assign(new Error("not_sent"), { code: "not_sent" });
+      await s.decideTaskBoardApproval(props.parent, itemId, reviewed, decision);
+    },
   });
   const tool = () => {
     const value = review.currentApproval();

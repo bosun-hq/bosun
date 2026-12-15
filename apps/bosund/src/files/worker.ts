@@ -113,12 +113,15 @@ function run({ root, path, operation, identity }: FileJob): FileJobResult {
   }
 }
 
-self.addEventListener("message", ({ data }: MessageEvent<FileJob>) => {
-  const result = run(data);
+type WorkerRequest = FileJob | { id: number; job: FileJob };
+
+self.addEventListener("message", ({ data }: MessageEvent<WorkerRequest>) => {
+  const wrapped = "job" in data;
+  const result = run(wrapped ? data.job : data);
   try {
-    self.postMessage(result);
+    self.postMessage(wrapped ? { id: data.id, result } : result);
   } catch (error) {
     if ("file" in result) closeSync(result.file.fd);
     throw error;
   }
-}, { once: true });
+});

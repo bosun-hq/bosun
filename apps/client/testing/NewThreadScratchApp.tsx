@@ -14,12 +14,20 @@ if (host.params.dsh) {
     profiles: ["dsh_native_default"], models: [{ id: "dsh-1", label: "DSH 1", default: true }],
   }];
 }
+if (host.params.agy) {
+  scratch.runtimes = [...(scratch.runtimes ?? []), {
+    id: "agy", version: "1.5.25", login: "logged_in", healthy: true, accountCount: 1, limits: [],
+    profiles: host.params.agy === "unavailable" ? [] : ["agy_native_default"],
+    models: [{ id: "gemini-test", label: "Gemini Test", default: true }],
+  }];
+}
 const kind = String(host.params.machines ?? "scratch");
 const machines = kind === "plain" ? [healthyMachine] : kind === "two" ? [healthyMachine, { ...scratch, id: "dev", name: "dev-vm" }] : [scratch];
 const projects: Project[] = host.params.projects
-  ? [{ id: "prj_pay", machineId: "mini", name: "pay-gateway", remote: null, branch: null, runtimes: ["Claude Code", "Codex", ...(host.params.dsh ? ["DSH" as const] : [])], lastUsedAt: 1 }]
+  ? [{ id: "prj_pay", machineId: "mini", name: "pay-gateway", remote: null, branch: null, lastUsedAt: 1,
+      runtimes: ["Claude Code", "Codex", ...(host.params.dsh ? ["DSH" as const] : []), ...(host.params.agy ? ["Antigravity" as const] : [])] }]
   : [];
 
 const change = host.params.change;
 mount(() => <FirstRun sharers={!!host.params.sharers} machines={machines} projects={projects} refuse={!!host.params.refuse}
-  {...((change === "project" || change === "machine" || change === "runtime") && { profileChange: change })} />);
+  {...((change === "project" || change === "machine" || change === "runtime" || change === "profile") && { profileChange: change })} />);

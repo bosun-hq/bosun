@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import manifest from "../apps/client/nsh.json" with { type: "json" };
-import { packageMacos } from "./package-macos";
+import { packageMacos, parseMacosArgs, resolveStagingService } from "./package-macos";
 import { productionRelayEndpoint } from "./package-client-relay";
 import { signMacosBosund } from "./macos-signing";
 import { releaseInputs, releaseRunner } from "./package-macos-release";
@@ -314,6 +314,72 @@ test("the notarization wrapper accepts a combined endpoint and requires a clean 
     .toThrow("staging");
 });
 
+const blobOrigin = "https://s3-bosun-staging-production.6ah33l.apps.douni.one";
+const blobHost = new URL(blobOrigin).hostname;
+const stagingAccount = "wss://relay-staging.example.test/ws";
+const stagingCommit = "a".repeat(40);
+const stagingGit = (argv: string[]) => argv[0] === "status" ? "" : stagingCommit;
+
+test("the optional signed staging grant adds exactly the selected blob host", async () => {
+  const release = releaseInputs([
+    "out", "--staging", stagingAccount, "--blob-origin", blobOrigin, "--live-relay", "wss://relay-staging.example.test:8443",
+  ], "52", stagingGit);
+  expect(release.staging).toMatchObject({ account: stagingAccount, blobOrigin, build: 52, commit: stagingCommit });
+
+  const pack = async (staging: NonNullable<typeof release.staging>) => packageMacos(repo, false, pin, async (argv, cwd, env) => {
+    if (argv[1] === "scripts/build-bosund.ts") {
+      await Bun.write(argv[3]!, "signed fixture");
+      await Bun.write(`${argv[3]}.build.json`, "{}");
+      return "";
+    }
+    if (argv[0] === "nsh") expect(argv.join(" ")).not.toContain(staging.blobOrigin ?? blobOrigin);
+    const output = await mockRun(argv, cwd, env);
+    return argv[1] === "--display" ? `designated => ${requirement.replace(appId, `${appId}.staging`)}\n` : output;
+  }, staging.account, staging.live, staging);
+  const hosts = async (app: string) => {
+    const resources = join(app, "Contents", "Resources", "nsh");
+    const sidecar = await Bun.file(join(resources, "capabilities.json")).json();
+    const manifest = await Bun.file(join(resources, "app.json")).json();
+    expect(manifest.capabilities.network).toEqual(sidecar.network);
+    expect(sidecar.process).toEqual({ env: [] });
+    expect(manifest.capabilities.process).toEqual({ env: [] });
+    return sidecar.network;
+  };
+
+  expect(await hosts(await pack(release.staging!))).toEqual({ hosts: ["relay-staging.example.test", blobHost] });
+  const noBlob = releaseInputs(["out", "--staging", stagingAccount], "52", stagingGit).staging!;
+  expect(await hosts(await pack(noBlob))).toEqual({ hosts: ["relay-staging.example.test"] });
+  expect(await Bun.file(join(repo, "apps", "client", "nsh.json")).json()).toEqual(manifest);
+});
+
+test.each([
+  "http://storage.example.test", "https://*.example.test", "https://storage.example.test:443",
+  "https://storage.example.test:8443", "https://storage.example.test/", "https://storage.example.test/anything",
+  "https://storage.example.test/?query=1", "https://storage.example.test#fragment",
+  "https://staging.example.test@storage.example.test", "https://%73torage.example.test",
+  "https://storage.example.test.", "https://localhost", "https://store.localhost", "https://127.1", "https://[::1]",
+  "https://-storage.example.test", "https://storage.example.test\n",
+])("rejects invalid staging blob origin %s before using signing inputs", (origin) => {
+  expect(() => releaseInputs(["out", "--staging", stagingAccount, "--blob-origin", origin], "52", () => {
+    throw new Error("should not check git");
+  })).toThrow("--blob-origin requires a canonical HTTPS DNS origin");
+});
+
+test("rejects the blob grant outside staging and rejects missing or duplicate staging inputs", async () => {
+  for (const input of [
+    ["out", "--blob-origin", blobOrigin],
+    ["out", "--staging", stagingAccount, "--blob-origin"],
+    ["out", "--staging", stagingAccount, "--blob-origin", blobOrigin, "--blob-origin", blobOrigin],
+  ]) expect(() => releaseInputs(input, "52", stagingGit)).toThrow("Usage:");
+
+  const release = { build: 52, commit: stagingCommit, blobOrigin };
+  await expect(packageMacos(repo, false, pin, mockRun, undefined, undefined, release))
+    .rejects.toThrow("--blob-origin requires --staging");
+  await expect(packageMacos(repo, false, pin, mockRun, stagingAccount, undefined, { ...release, blobOrigin: "https://*" }))
+    .rejects.toThrow("--blob-origin requires a canonical HTTPS DNS origin");
+  expect(calls).toEqual([]);
+});
+
 test("the notarization wrapper rejects a changed helper or release metadata", async () => {
   const account = "wss://relay-staging.example.test/ws";
   const live = "wss://relay-staging.example.test:8443";
@@ -340,4 +406,65 @@ test("the signed staging packager rejects loopback accounts and mismatched live 
   await expect(packageMacos(repo, false, pin, mockRun, "wss://relay-staging.example.test/ws",
     "wss://other-staging.example.test:8443")).rejects.toThrow("staging live relay");
   expect(calls).toEqual([]);
+});
+
+test("CLI arg parsing defaults to strict clean staging builds and accepts opt-in --allow-dirty", () => {
+  const relay = "wss://relay-staging.example.test/ws";
+  const live = "wss://relay-staging.example.test:8443";
+  expect(parseMacosArgs([])).toEqual({ fixture: false, allowDirty: false });
+  expect(parseMacosArgs(["--fixture"])).toEqual({ fixture: true, allowDirty: false });
+  expect(parseMacosArgs(["--staging", relay])).toEqual({ fixture: false, stagingRelay: relay, allowDirty: false });
+  expect(parseMacosArgs(["--staging", relay, "--allow-dirty"])).toEqual({
+    fixture: false, stagingRelay: relay, allowDirty: true,
+  });
+  expect(parseMacosArgs(["--staging", relay, "--live-relay", live])).toEqual({
+    fixture: false, stagingRelay: relay, stagingLiveRelay: live, allowDirty: false,
+  });
+  expect(parseMacosArgs(["--staging", relay, "--live-relay", live, "--allow-dirty"])).toEqual({
+    fixture: false, stagingRelay: relay, stagingLiveRelay: live, allowDirty: true,
+  });
+  expect(parseMacosArgs(["--staging", relay, "--allow-dirty", "--live-relay", live])).toEqual({
+    fixture: false, stagingRelay: relay, stagingLiveRelay: live, allowDirty: true,
+  });
+  for (const invalid of [
+    ["--allow-dirty"],
+    ["--fixture", "--allow-dirty"],
+    ["--staging"],
+    ["--staging", "--allow-dirty"],
+    ["--staging", relay, "--live-relay"],
+    ["--staging", relay, "--live-relay", "--allow-dirty"],
+    ["--staging", relay, "--allow-dirty", "--allow-dirty"],
+    ["--staging", relay, "--live-relay", live, "--live-relay", live],
+    ["--staging", relay, "--unknown"],
+  ]) {
+    expect(() => parseMacosArgs(invalid)).toThrow("Usage: bun run package:macos");
+  }
+});
+
+test("staging service resolution enforces a clean checkout by default and allows dirty only with --allow-dirty", async () => {
+  const commit = "c".repeat(40);
+  const gitCalls: string[][] = [];
+  const fakeGit = (dirty: boolean) => async (argv: string[]) => {
+    gitCalls.push(argv);
+    if (argv.includes("status")) return dirty ? " M scripts/package-macos.ts\n" : "";
+    if (argv.includes("rev-parse")) return `${commit}\n`;
+    throw new Error(`Unexpected command: ${argv.join(" ")}`);
+  };
+
+  expect(await resolveStagingService(repo, undefined, false, fakeGit(true))).toBeUndefined();
+  expect(gitCalls).toEqual([]);
+
+  await expect(resolveStagingService(repo, "14", false, fakeGit(true))).rejects.toThrow("clean checkout");
+  expect(gitCalls).toEqual([["git", "-C", repo, "status", "--porcelain"]]);
+
+  gitCalls.length = 0;
+  expect(await resolveStagingService(repo, "14", false, fakeGit(false))).toEqual({ build: 14, commit });
+  expect(gitCalls).toEqual([
+    ["git", "-C", repo, "status", "--porcelain"],
+    ["git", "-C", repo, "rev-parse", "HEAD"],
+  ]);
+
+  gitCalls.length = 0;
+  expect(await resolveStagingService(repo, "14", true, fakeGit(true))).toEqual({ build: 14, commit });
+  expect(gitCalls).toEqual([["git", "-C", repo, "rev-parse", "HEAD"]]);
 });

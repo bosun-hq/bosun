@@ -35,7 +35,8 @@ export { localTerminalChallenge, localTerminalProof, openLocalTerminalProof } fr
 export { openRevokedRecordForStaging, openThreadFrame, openThreadHistory, openThreadRecord, recordContext } from "./records.ts";
 export { accountIdOf, base32, deviceIdOf, isAccountId, isDeviceId, isKeyId, keyIdOf, keyNumber } from "./ids.ts";
 export {
-  authenticateThreadMeta, buildThreadMeta, projectThreadMeta, requireThreadMetaKey, stageThreadMetaProofs, type SourcedDraft, type ThreadMetaContext, type ThreadMetaView,
+  authenticateThreadMeta, buildThreadMeta, clearVerifiedMetaCache, projectThreadMeta, requireThreadMetaKey,
+  stageThreadMetaProofs, type SourcedDraft, type ThreadMetaContext, type ThreadMetaView,
 } from "./meta.ts";
 export { verifyMetadataCheckpoint } from "./meta-checkpoint.ts";
 export {
@@ -57,7 +58,7 @@ export {
   validateRecoveryPassphrase, VAULT_ARGON2_DEFAULT, verifyRecoveryVaultEnvelope,
   type RecoveryVaultEnvelope, type RecoveryVaultKdf, type RecoveryVaultSummary,
 } from "./recovery-vault.ts";
-export { AGY_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type AgyBuildState, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeSummary } from "./runtime-inventory.ts";
+export { AGY_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type AgyBuildState, readRuntimeModels, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeQuotaGroup, type RuntimeQuotaWindow, type RuntimeSummary } from "./runtime-inventory.ts";
 export {
   AGY_UPDATE_MINIMUM_VERSION, CANONICAL_VERSION, canonicalRuntimeVersion, compareCanonical, MAX_RUNTIME_UPDATE_BYTES,
   readRuntimeUpdate, RUNTIME_UPDATE_DOCS_RUNTIMES, RUNTIME_UPDATE_KINDS, RUNTIME_UPDATE_REASONS, RUNTIME_UPDATE_SKEW_MS,
@@ -73,7 +74,7 @@ export { parseMachineDirectSet } from "./commands.ts";
 export { runtimeQuotaAccountAlias, runtimeQuotaWindowId } from "./runtime-quota.ts";
 
 export {
-  compareUsageModelBuckets, isUsageModelId, readUsageSummary, shiftUsageDay, USAGE_ACCOUNTS_PER_RUNTIME, USAGE_CLOCK_SKEW_MS, USAGE_DAYS,
+  compareUsageModelBuckets, isUsageLogSourceId, isUsageModelId, readUsageSummary, shiftUsageDay, USAGE_ACCOUNTS_PER_RUNTIME, USAGE_CLOCK_SKEW_MS, USAGE_DAYS,
   USAGE_CALENDAR_DAYS, USAGE_CALENDAR_WEEKS, USAGE_EXTENDED_DAYS, USAGE_HOURS, USAGE_HOUR_MS, USAGE_QUOTA_RUNTIMES, USAGE_RUNTIMES, USAGE_STALE_MS,
   USAGE_MODEL_DAY_ROWS, USAGE_MODEL_HOUR_ROWS, type UsageModelBucket, type UsageModelBreakdown,
   type UsageRuntime, type UsageSummary, type UsageSummaryAccount, type UsageSummaryDay,

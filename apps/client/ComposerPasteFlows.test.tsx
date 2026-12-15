@@ -81,4 +81,25 @@ for (const home of [true, false]) {
     expect(app.value(input)).toBe("原稿");
     app.dispose();
   });
+
+  test(`${home ? "new thread" : "thread"} code composer preserves literal double hyphens and straight quotes`, async () => {
+    const app = await open(home ? "./testing/NewThreadPaletteApp.tsx" : "./DemoApp.tsx", {
+      platform: "macos", width: 1440, height: 900, clock: {},
+    });
+    if (home) {
+      await app.waitFor("id:new-thread");
+      await app.press("id:new-thread");
+      await app.waitFor("id:project-picker");
+      await app.keyboard.press("mod+1");
+    } else {
+      await app.waitFor("id:timeline");
+      await app.press("id:thread:t-media");
+    }
+    const input = home ? "id:new-thread-input" : "id:composer";
+    await app.waitFor(input);
+    const literal = `git rev-parse --show-toplevel && printf '%s' "ok"`;
+    await app.type(input, literal);
+    expect(app.value(input)).toBe(literal);
+    app.dispose();
+  });
 }

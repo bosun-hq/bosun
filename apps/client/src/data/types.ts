@@ -39,6 +39,8 @@ export type Machine = {
   id: MachineId;
   /** What a person reads: the inventory's name, else 另一台机器 (data/machine-name), never the id. */
   name: string;
+  /** Original unadorned name when `name` has been disambiguated among distinct same-name hosts. */
+  rawName?: string;
   /** `name` is that stand-in word because the machine has no name of its own: a rename field starts empty, never with it. */
   unnamed?: true;
   os?: "macOS" | "Linux";
@@ -218,6 +220,10 @@ export type ThreadSummary = {
   unread?: number;
   /** The thread's own items waiting for the user (approvals, questions, plans, secrets). */
   waiting: WaitingKind[];
+  /** True when the thread's latest run ended in `failed` (keeps recent failures visible in sidebar). */
+  lastRunFailed?: true;
+  /** Latest run evidence in an authenticated delegated child thread. */
+  delegatedRun?: { status: NonNullable<RunProgress["status"]>; at: number };
   subtasks: SubtaskSummary[];
   relationshipHeader?: RelationshipHeader;
   childRelationships?: ChildRelationship[];
@@ -492,6 +498,8 @@ export type ApprovalItem = {
   offeredScopes?: PermissionApprovalScope[];
   /** Per-action refusal offered by the signed record. */
   rejectDecision?: "decline" | null;
+  /** The signed native approval can queue explicitly submitted decline feedback on the same thread. */
+  declineFeedbackAsMessage?: true;
   /** The signed approval separately offers an explicit turn stop. */
   canStopTurn?: boolean;
   rule?: string;
@@ -536,6 +544,8 @@ export type ApprovalItem = {
   /** Who decided and how, once decided (`by` is a device id, "policy" or a name; the card shows a name). */
   decision?: { by: string; decision: string; at?: number; remembered?: true };
   cancellation?: string;
+  /** True when an orphaned waiting approval expired after daemon/runtime restart (non-actionable, history preserved). */
+  expired?: true;
   /** file_change: lines added and removed over every change of the request. */
   counts?: { added: number; removed: number };
   /** "Claude Code · Mac mini" */
@@ -685,6 +695,8 @@ export type ToolCallsItem = {
 export type NoticeItem = {
   kind: "notice";
   id: string;
+  /** The run that emitted this notice, when present on the record. */
+  run?: string;
   tone: "danger" | "warning" | "neutral" | "info";
   icon: "alert" | "offline" | "stop" | "spinner";
   title: string;

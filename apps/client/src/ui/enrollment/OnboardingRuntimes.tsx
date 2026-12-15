@@ -3,7 +3,7 @@ import { Switch } from "nsh/base";
 import type { RuntimeSummary } from "@bosun/identity";
 import { machineReachable } from "../../data/machine-settings";
 import { profileOffer, runtimeRowBlock } from "../../data/native-profiles";
-import { RUNTIMES, runtimeById, type ClientRuntime, type RuntimeId } from "../../data/runtime-registry";
+import { isVisibleRuntime, runtimeById, VISIBLE_RUNTIMES, type ClientRuntime, type RuntimeId } from "../../data/runtime-registry";
 import { signInCommands } from "../../data/sign-in-commands";
 import { runnableRuntimes, runtimeAuthenticated } from "../../models";
 import type { Store } from "../../store";
@@ -22,7 +22,7 @@ export function runtimeSetup(store: Store, service: LocalService, next: () => vo
   const machine = computed(() => store.machines().find(item => item.id === service.device()));
   const inventory = computed(() => machine()?.installedRuntimes ?? machine()?.runtimes);
   const rows = computed(() => (inventory() ?? []).filter(row =>
-    runtimeById(row.id) && (!("installed" in row) || row.installed === true)));
+    isVisibleRuntime(row.id) && (!("installed" in row) || row.installed === true)));
   const saving = signal(false);
   const failed = signal<RuntimeId | null>(null);
   const refreshing = signal(false);
@@ -269,11 +269,11 @@ function InstallHelp() {
         focusVisibleStyle={{ outlineWidth: 2, outlineOffset: 2, outlineColor: token("ring") }}
         class="h-6 flex-row items-center gap-1 rounded-lg hover:bg-fill-weak active:bg-fill">
         <Icon name={open() ? "chevronDown" : "chevronRight"} size={14} color={ink.description} decorative />
-        <Text class="text-xs font-medium tabular-nums text-description">{open() ? "收起安装说明" : `查看全部支持的 ${RUNTIMES.length} 个运行时`}</Text>
+        <Text class="text-xs font-medium tabular-nums text-description">{open() ? "收起安装说明" : `查看全部支持的 ${VISIBLE_RUNTIMES.length} 个运行时`}</Text>
       </View>
     </View>
     <If when={open()}>
-      <Each of={RUNTIMES}>{entry =>
+      <Each of={VISIBLE_RUNTIMES}>{entry =>
         <View class="gap-2 border-t border-hairline py-2">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-sm font-medium text-title">{entry().label}</Text>
@@ -290,7 +290,7 @@ function InstallHelp() {
 
 export function OnboardingRuntimes(props: { model: Setup }) {
   const { model } = props;
-  const missing = () => RUNTIMES.length - model.rows().length;
+  const missing = () => VISIBLE_RUNTIMES.length - model.rows().length;
   return <>
     <If when={model.localError()}>{error =>
       <Text role="alert" class="mt-6 text-sm leading-5 text-danger">{error()}</Text>
@@ -306,7 +306,7 @@ export function OnboardingRuntimes(props: { model: Setup }) {
             <Text class="text-[15px] font-medium text-title">本机暂未检测到已安装的 Agent CLI</Text>
             <Text class="text-[13px] leading-5 text-description">先安装至少一个受支持的 CLI，再点击重新检测。</Text>
           </View>
-          <Each of={RUNTIMES.filter(rt => !experimental(rt))}>{entry =>
+          <Each of={VISIBLE_RUNTIMES.filter(rt => !experimental(rt))}>{entry =>
             <If when={installCommand(entry())}>{command => <InstallCommand command={command()} />}</If>
           }</Each>
           <View class="items-start">

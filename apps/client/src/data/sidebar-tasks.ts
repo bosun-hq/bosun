@@ -6,7 +6,7 @@ import { machineName } from "./machine-name";
 import type { Project } from "./projects";
 import { threadActivity } from "./sidebar-rows";
 import { importedAt, isImported } from "./t3";
-import { topLevelThreads } from "./thread-tree";
+import { nestedChildIds, topLevelThreads } from "./thread-tree";
 import type { Machine, MachineId, ThreadId, ThreadSummary } from "./types";
 import { disambiguatedName } from "../projects/label";
 import { SCRATCH_LABEL, scratchGroupKey } from "../projects/scratch";
@@ -301,7 +301,7 @@ function foldGroupThreads(
   const priority = new Set<ThreadId>();
   for (const thread of threads) {
     const status = statusOf(thread);
-    if (thread.id === opts.selectedId || thread.pinned || status !== "idle") {
+    if (thread.id === opts.selectedId || thread.pinned || thread.lastRunFailed || status !== "idle") {
       priority.add(thread.id);
     }
   }
@@ -341,7 +341,11 @@ export function buildSidebarGroups(input: {
   const hasQuery = !!filter.query.trim();
   const hasFilter = hasQuery || filter.machineId !== null || filter.status !== "all";
 
+  // Verified child threads stay hidden under their parent across default view and status tabs
+  // (e.g. 待处理/待验收/运行中), even if parent and child hold different statuses.
+  const hiddenChildren = !hasQuery && !filter.machineId ? nestedChildIds(input.threads) : null;
   const filtered = topLevelThreads(input.threads.filter((thread) => {
+    if (hiddenChildren?.has(thread.id)) return false;
     if (filter.machineId && thread.location.machineId !== filter.machineId) return false;
     const status = statusOf(thread);
     if (!matchesStatusFilter(status, filter.status)) return false;

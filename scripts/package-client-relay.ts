@@ -14,6 +14,17 @@ export function productionRelayEndpoint(value = process.env.BOSUN_PRODUCTION_REL
   return url;
 }
 
+/** Accept only a canonical HTTPS DNS origin for the host-scoped package grant. */
+export function stagingBlobEndpoint(value: string): URL {
+  const url = URL.parse(value);
+  const dnsName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  if (!url || url.protocol !== "https:" || url.origin !== value || url.port ||
+      url.hostname.length > 253 || !dnsName.test(url.hostname) || url.hostname.endsWith(".localhost")) {
+    throw new Error("--blob-origin requires a canonical HTTPS DNS origin with no port, path or credentials.");
+  }
+  return url;
+}
+
 const buildDirectories = new Set([".nsh", "dist", "node_modules", "screenshots", "target"]);
 
 /** The development manifest's network hosts without the loopback entries it carries for local account services

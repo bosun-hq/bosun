@@ -6,7 +6,8 @@
 import { expect, open, test } from "nsh/test";
 import manifest from "./nsh.json";
 import { createStore } from "./src/store";
-import { externalLinkUrl, openMessageLink } from "./src/ui/links";
+import { linkContextMenuItems, tableCellContextMenuItems } from "./src/ui/context-menus";
+import { canOpenMessageLink, externalLinkUrl, openMessageLink } from "./src/ui/links";
 import { FakeDataSource } from "./testing/fixtures/fake";
 import { LINKS } from "./testing/LinksApp";
 
@@ -62,4 +63,49 @@ test("in the app: a path that leaves the project, a file: URL out of it and a su
     const store = await link(url);
     expect(store.split.active() ?? null).toBeNull();
   }
+});
+
+test("desktop link and table cell context menus include open/copy actions only for allowed links", async () => {
+  const store = createStore(new FakeDataSource());
+  await store.load();
+  await store.select("t-pay");
+
+  expect(canOpenMessageLink(store, "https://linear.app/team/issue/FA-1030")).toBe(true);
+  expect(canOpenMessageLink(store, "src/pay_core/sign.py:88")).toBe(true);
+  expect(canOpenMessageLink(store, "javascript:alert(1)")).toBe(false);
+  expect(canOpenMessageLink(store, "/etc/passwd")).toBe(false);
+
+  const webLabels = linkContextMenuItems({
+    store,
+    url: "https://linear.app/team/issue/FA-1030",
+    label: "FA-1030",
+    extra: [{ label: "复制整条消息", onSelect: () => {} }],
+  }).map((item) => ("type" in item ? "---" : item.label));
+  expect(webLabels).toEqual(["打开链接", "复制链接", "复制文本", "---", "复制整条消息"]);
+
+  const bareLabels = linkContextMenuItems({
+    store,
+    url: "https://linear.app/team/issue/FA-1030",
+    label: "https://linear.app/team/issue/FA-1030",
+  }).map((item) => ("type" in item ? "---" : item.label));
+  expect(bareLabels).toEqual(["打开链接", "复制链接"]);
+
+  const unsafeLabels = linkContextMenuItems({
+    store,
+    url: "javascript:alert(1)",
+    label: "脚本",
+  }).map((item) => ("type" in item ? "---" : item.label));
+  expect(unsafeLabels).toEqual(["复制链接", "复制文本"]);
+
+  const cellLabels = tableCellContextMenuItems({ text: "FA-1030", csv: () => "a,b\n1,2" }).map((item) => ("type" in item ? "---" : item.label));
+  expect(cellLabels).toEqual(["复制单元格", "复制表格（CSV）"]);
+});
+
+test("desktop right-click on an inline Markdown link shows open/copy actions and copies the URL", async () => {
+  const app = await open("./testing/LinksApp.tsx", { platform: "macos", width: 700, height: 700, clock: {} });
+  await app.waitFor("text:https站");
+  await app.rightClick("text:https站");
+  expect(app.menu()?.map((item) => item.label)).toEqual(["打开链接", "复制链接", "复制文本"]);
+  await app.chooseMenuItem("复制链接");
+  expect(app.clipboard()).toBe("https://example.com/a?b=1#c");
 });

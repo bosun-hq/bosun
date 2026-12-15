@@ -2,7 +2,7 @@ import { hsalsa, xsalsa20poly1305 } from "@noble/ciphers/salsa.js";
 import { u32 } from "@noble/ciphers/utils.js";
 import { blake2b } from "@noble/hashes/blake2.js";
 import { concatBytes, randomBytes } from "@noble/hashes/utils.js";
-import { x25519PublicKey, x25519SharedSecret } from "./primitives.ts";
+import { getNativeCrypto, x25519PublicKey, x25519SharedSecret } from "./primitives.ts";
 
 const sigma = u32(new TextEncoder().encode("expand 32-byte k"));
 const zero = new Uint32Array(4);
@@ -42,6 +42,8 @@ export function sealBoxWithEphemeralKey(
 
 /** libsodium crypto_box_seal wire format. Sender authenticity is provided separately. */
 export function sealBox(recipientPublicKey: Uint8Array, plaintext: Uint8Array): Uint8Array {
+  const native = getNativeCrypto();
+  if (native?.sealBox) return native.sealBox(recipientPublicKey, plaintext);
   const ephemeralSecret = randomBytes(32);
   try {
     return sealBoxWithEphemeralKey(recipientPublicKey, plaintext, ephemeralSecret);
@@ -53,6 +55,8 @@ export function sealBox(recipientPublicKey: Uint8Array, plaintext: Uint8Array): 
 /** Opens a libsodium sealed box with the recipient's raw X25519 secret key. */
 export function openSealedBox(recipientSecretKey: Uint8Array, sealed: Uint8Array): Uint8Array {
   if (sealed.length < boxOverhead) throw new RangeError("Sealed box is truncated");
+  const native = getNativeCrypto();
+  if (native?.openSealedBox) return native.openSealedBox(recipientSecretKey, sealed);
   const ephemeralPublicKey = sealed.subarray(0, publicKeyBytes);
   const recipientPublicKey = x25519PublicKey(recipientSecretKey);
   const key = boxKey(recipientSecretKey, ephemeralPublicKey);

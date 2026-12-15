@@ -1,3 +1,4 @@
+import type { BlobReference } from "@bosun/crypto";
 import {
   BlobIntegrityError,
   BlobNetworkError,
@@ -27,6 +28,7 @@ export type AttachmentStorageAvailability =
 export type AttachmentReadErrorCode =
   | "attachment_expired"
   | "attachment_not_synced"
+  | "attachment_writer_local"
   | "attachment_corrupted"
   | "unsupported_storage"
   | "storage_unavailable";
@@ -37,7 +39,14 @@ export interface AttachmentReadErrorInfo {
   retryable: boolean;
 }
 
-export type AttachmentReadStage = "record" | "session" | "external_s3" | BlobReadStage;
+export type AttachmentReadStage = "record" | "session" | "external_s3" | "writer_local" | BlobReadStage;
+
+export type WriterLocalAttachmentReader = (input: {
+  account: string;
+  relay: string;
+  writer: string;
+  reference: BlobReference;
+}, signal: AbortSignal) => Promise<Uint8Array | null>;
 
 /** The closed diagnostic fields are safe to log. Never wrap a storage URL or error message. */
 export class AttachmentReadFailure extends ProtocolError {
@@ -89,6 +98,8 @@ export function classifyUploadError(error: unknown): string {
 export function classifyReadAttachmentError(error: unknown): AttachmentReadErrorInfo {
   if (error instanceof ProtocolError) {
     switch (error.code) {
+      case "attachment_writer_local":
+        return { code: "attachment_writer_local", message: "仅保存在生成它的设备上", retryable: false };
       case "unsupported_storage":
         return { code: "unsupported_storage", message: "需要更新 Bosun", retryable: false };
       case "attachment_expired":

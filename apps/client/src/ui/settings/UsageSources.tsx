@@ -5,6 +5,7 @@ import { runtimeById, runtimeNames } from "../../data/runtime-registry";
 import { updateAgo } from "../../data/runtime-updates";
 import { sourceBalance } from "../../data/usageModel";
 import { chartStyle } from "../../data/chatSettings";
+import { USAGE_CONSENT_COPY } from "../../data/usage-consent";
 import { usageChartStyles } from "../../data/usageChartStyle";
 import { visibleRuntimes } from "../../models";
 import type { Store } from "../../store";
@@ -12,8 +13,9 @@ import { compactNumber } from "../charts/fish/scale";
 import { SecretField } from "../enrollment/parts";
 import { Button, Icon, ink, RuntimeTile } from "../kit";
 import { holdModal } from "../modalGuard";
+import { canImportHistory, HistoryImport } from "../usage/HistoryImport";
 import { Modal } from "./AccountPage";
-import { Choice, MachineTabs, Section, Segments, SettingRow, Unavailable } from "./parts";
+import { Choice, MachineTabs, Section, Segments, SettingRow, Toggle, Unavailable } from "./parts";
 
 type Context = { machine: Machine; store: Store };
 type Kind = "relay" | "http";
@@ -188,9 +190,43 @@ export function UsageSources(props: Context) {
 export function UsageSourcesPage(props: { store: Store; machine: string; selectMachine: (id: string) => void }) {
   const { state, actions } = props.store.preferences;
   const scope = actions?.hasAccount ? "account" : "device";
+  const consent = props.store.usageConsent;
   const machines = () => props.store.machines().filter(m => m.machineSettings?.usageSources || visibleRuntimes(m).length);
   const current = () => machines().find(m => m.id === props.machine) ?? machines()[0];
+  const importMachines = () => props.store.machines().filter(machine => canImportHistory(props.store, machine));
   return <View testID="settings-usage-sources-page" class="gap-8">
+    <Section title={USAGE_CONSENT_COPY.settingsSectionTitle}>
+      <View testID="settings-usage-consent" class="gap-1">
+        <Text class="pb-1 text-[12.5px] leading-[18px] text-description">{USAGE_CONSENT_COPY.settingsSectionDescription}</Text>
+        <Each of={consent.agents()} key={(agent) => agent.id}>
+          {(agent, index) => (
+            <View
+              testID={`settings-usage-consent-row:${agent().id}`}
+              class="min-h-[60px] flex-row items-center gap-3 py-3"
+              classList={{ "border-b border-hairline": index() < consent.agents().length - 1 }}
+            >
+              <RuntimeTile runtime={agent().label} size={28} brand />
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class="text-sm font-medium leading-5 text-title">{agent().label}</Text>
+                <Text class="text-[12.5px] leading-[18px] text-description">{agent().subtitle}</Text>
+              </View>
+              <View class="shrink-0">
+                <Toggle
+                  id={`settings-usage-consent-toggle:${agent().id}`}
+                  label={agent().label}
+                  value={consent.isRuntimeAllowed(agent().id)}
+                  disabled={consent.saving()}
+                  onChange={(checked) => void consent.setRuntimeAllowed(agent().id, checked)}
+                />
+              </View>
+            </View>
+          )}
+        </Each>
+        <If when={consent.error()}>
+          {(msg) => <Text testID="settings-usage-consent-error" class="pt-1 text-xs text-danger">{msg()}</Text>}
+        </If>
+      </View>
+    </Section>
     <Section title="显示偏好">
       <SettingRow label="用量图表样式" last>
         <Segments id="usage-chart-style" label="用量图表样式" value={chartStyle(state().value)}
@@ -200,6 +236,13 @@ export function UsageSourcesPage(props: { store: Store; machine: string; selectM
       </SettingRow>
       <If when={state().error}><Text class="text-xs text-danger">无法读取或保存图表偏好，请重试。</Text></If>
     </Section>
+    <If when={importMachines().length > 0}>
+      <Section title="历史用量">
+        <Each of={importMachines()} key={machine => machine.id}>
+          {(machine, index) => <HistoryImport machine={machine()} store={props.store} last={index() === importMachines().length - 1} />}
+        </Each>
+      </Section>
+    </If>
     <If when={current()} else={<Unavailable>连接支持用量上报的机器后，可在这里管理来源。</Unavailable>}>
       {machine => <>
         <If when={machines().length > 1}>

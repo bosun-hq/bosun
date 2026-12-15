@@ -222,10 +222,11 @@ export function onboarding(adapter: EnrollmentAdapter, options: OnboardingOption
     recoveryRequired.set(false);
     settle("finished");
     dialogOpen.set(false);
+    // Register the same-host session before the verified timeline can request a writer-local image.
+    attachLocalAccount();
     screen.set({ kind: "verified", account, offerLocalMachine: local && account.pairing.canPairLocal !== false });
     setup.set(false);
     checkingLaunch.set(false);
-    attachLocalAccount();
   }
 
   function resumeLocal() {

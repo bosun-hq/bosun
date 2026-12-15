@@ -251,14 +251,16 @@ test("native readings on a dark phone follow the segment and enabled runtimes", 
 });
 
 
-test("a quota at exactly 15% leads healthy windows, native counters and relay balance", async () => {
+test("a 15% quota leads healthy windows and relay balance while native counters stay on the token tab", async () => {
   const app = await start({ variant: "mixed" });
   await app.waitFor("id:limit:Codex:weekly:headline:low");
   const body = text(app);
   expect(body.indexOf("Codex · 每周")).toBeLessThan(body.indexOf("Claude Code · 会话"));
-  expect(body).toContain("72.5k");
+  expect(body).not.toContain("72.5k");
   expect(body).not.toContain("72513");
-  expect(body).toContain("18.4k token");
+  expect(body).not.toContain("18.4k");
+  expect(body).not.toContain("今日输入");
+  expect(body).not.toContain("隐藏运行时计数");
   expect(body).toContain("27%");
   expect(body).toContain("relay.example");
   expect(body).toContain("$42.80");
@@ -266,10 +268,24 @@ test("a quota at exactly 15% leads healthy windows, native counters and relay ba
   expect(app.shows("id:usage-readings:所有运行时:0 >> text:已用")).toBe(true);
   expect(app.shows("id:usage-readings:所有运行时:0 >> text:$17.20")).toBe(true);
   expect(app.shows("text:Antigravity · 每周")).toBe(true);
-  expect(app.shows("text:OpenCode · 今日输入")).toBe(true);
-  expect(app.shows("id:usage-readings:OpenCode:0 >> text:/更新于/")).toBe(true);
+  expect(app.shows("id:usage-readings:OpenCode:0")).toBe(false);
   expect(app.shows("id:usage-readings:Antigravity:0 >> text:/更新于/")).toBe(true);
   expect(app.shows("id:limit-silent:OpenCode:Mac mini")).toBe(false);
+  await app.press("id:usage-tab:1");
+  await app.waitFor("id:usage-readings:Antigravity >> text:72.5k token");
+  expect(app.shows("id:usage-readings:Antigravity >> text:今日输入")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> text:今日输出")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> text:18.4k token")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> label:72,513 token")).toBe(true);
+  expect(app.shows("id:usage-readings:Antigravity >> label:18,401 token")).toBe(true);
+  expect(text(app)).not.toContain("72513");
+  expect(text(app)).not.toContain("27%");
+  expect(text(app)).not.toContain("隐藏运行时计数");
+  expect(app.shows("id:usage-readings:OpenCode")).toBe(false);
+  await app.press("id:usage-tab:2");
+  await app.waitFor("id:limit:Codex:weekly:headline:low");
+  expect(text(app)).toContain("27%");
+  expect(text(app)).not.toContain("72.5k");
 });
 
 test("Codex probe retry respects provider and machine filters and recovers the actual quota", async () => {

@@ -4,16 +4,39 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
-test("history is opt-in and stays in the background across ordinary refreshes", async () => {
-  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { history: "1" } } });
-  await app.waitFor("id:usage-import-start");
-  await app.press("id:usage-refresh");
-  await app.waitFor("text:导入历史用量");
-  await app.press("id:usage-import-start");
+test("first-use guidance opens Settings and history import stays out of Usage", async () => {
+  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { history: "idle" } } });
+  await app.waitFor("id:usage-import-intro-settings");
+  expect(app.shows("id:usage-import-start:mbp")).toBe(false);
+  await app.press("id:usage-import-intro-settings");
+  await app.waitFor("id:settings-usage-sources-page");
+  expect(app.enabled("id:usage-import-start:mac-mini")).toBe(true);
+  await app.press("id:usage-import-start:mbp");
   await app.waitFor("text:正在后台导入历史用量，可以离开此页。");
-  expect(app.enabled("id:usage-import-start")).toBe(false);
-  await app.press("id:usage-refresh");
-  await app.waitFor("text:导入中…");
+  expect(app.enabled("id:usage-import-start:mbp")).toBe(false);
+  expect(app.enabled("id:usage-import-start:mac-mini")).toBe(true);
+  await app.press("id:chat-settings-close");
+  await app.press("id:usage-close");
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-view");
+  expect(app.shows("id:usage-import-intro-settings")).toBe(false);
+  expect(app.shows("id:usage-import-start:mbp")).toBe(false);
+});
+
+test("a completed automatic scan does not skip the guide, and dismissing it is remembered", async () => {
+  const app = await open("./testing/UsageDetailsApp.tsx", { platform: "macos", width: 1000, height: 800, clock: {}, host: { params: { history: "complete" } } });
+  await app.waitFor("id:usage-import-intro-later");
+  await app.press("id:usage-import-intro-later");
+  await app.waitFor("id:usage-import-intro-later", { state: "gone" });
+  await app.press("id:usage-close");
+  await app.press("id:nav-usage");
+  await app.waitFor("id:usage-detail");
+  expect(app.shows("id:usage-import-intro-settings")).toBe(false);
+  expect(app.shows("id:usage-import-start:mbp")).toBe(false);
+  await app.press("id:settings");
+  await app.press("id:settings-nav:usage-sources");
+  await app.waitFor("id:usage-import-start:mbp");
+  expect(app.enabled("id:usage-import-start:mbp")).toBe(true);
 });
 
 test("usage shows a machine-scoped retry until Codex is verified", async () => {

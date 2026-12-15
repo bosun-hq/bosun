@@ -31,7 +31,6 @@ const MAX_HTML_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_CHUNK: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL: Duration = Duration::from_millis(20);
 
 const SANDBOX_CSP: &str =
     "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads";
@@ -458,6 +457,108 @@ struct ThemeState {
     color_scheme: String,
 }
 
+#[cfg(unix)]
+struct WakeRead(std::os::fd::RawFd);
+#[cfg(unix)]
+struct WakeWrite(std::os::fd::RawFd);
+
+#[cfg(unix)]
+impl WakeRead {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0
+    }
+    fn drain(&self) {
+        let mut buf = [0u8; 32];
+        loop {
+            let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WakeWrite {
+    fn wake(&mut self) {
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.0, b.as_ptr().cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeRead {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeWrite {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> io::Result<(WakeRead, WakeWrite)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for &fd in &fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok((WakeRead(fds[0]), WakeWrite(fds[1])))
+}
+
+#[cfg(unix)]
+fn wait_listener_or_wake(listener: &TcpListener, wake: &WakeRead) {
+    use std::os::fd::AsRawFd;
+    let mut fds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+    if (fds[1].revents & libc::POLLIN) != 0 {
+        wake.drain();
+    }
+}
+
+#[cfg(not(unix))]
+struct WakeRead;
+#[cfg(not(unix))]
+struct WakeWrite;
+#[cfg(not(unix))]
+impl WakeWrite {
+    fn wake(&mut self) {}
+}
+#[cfg(not(unix))]
+fn create_wake_pipe() -> io::Result<(WakeRead, WakeWrite)> {
+    Ok((WakeRead, WakeWrite))
+}
+#[cfg(not(unix))]
+fn wait_listener_or_wake(_listener: &TcpListener, _wake: &WakeRead) {
+    thread::sleep(Duration::from_millis(5));
+}
+
 struct Session {
     authority: String,
     /// Secret path capability exclusively for `/shell/<shell_token>` (never revealed to iframe content).
@@ -473,6 +574,7 @@ struct Session {
     stopped: AtomicBool,
     active_conns: AtomicU32,
     active_streams: Mutex<HashMap<u64, TcpStream>>,
+    wake_write: Mutex<WakeWrite>,
     listener_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -542,9 +644,6 @@ impl Session {
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| "Could not bind artifact loopback listener")?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| "Could not configure listener")?;
         let authority = listener
             .local_addr()
             .map_err(|_| "Could not inspect listener address")?
@@ -554,6 +653,11 @@ impl Session {
             json!({ "v": 1, "id": opts.artifact_id, "local": {}, "session": {} }).to_string()
         });
 
+        let (wake_read, wake_write) = create_wake_pipe()
+            .map_err(|_| "Could not create artifact listener wake pipe")?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| "Could not configure artifact listener")?;
         let session = Arc::new(Self {
             authority,
             shell_token,
@@ -574,13 +678,14 @@ impl Session {
             stopped: AtomicBool::new(false),
             active_conns: AtomicU32::new(0),
             active_streams: Mutex::new(HashMap::new()),
+            wake_write: Mutex::new(wake_write),
             listener_thread: Mutex::new(None),
         });
 
         let bg = session.clone();
         let handle = thread::Builder::new()
             .name("bosun-artifact-listen".into())
-            .spawn(move || bg.accept_loop(listener))
+            .spawn(move || bg.accept_loop(listener, wake_read))
             .map_err(|_| "Could not spawn artifact listener thread")?;
         *session
             .listener_thread
@@ -591,6 +696,19 @@ impl Session {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        // Signal the wake pipe so `poll()` returns immediately without opening a new socket.
+        if let Ok(mut guard) = self.wake_write.lock() {
+            guard.wake();
+        }
+        // Join the listener thread first so no new stream can be inserted after draining `active_streams`.
+        if let Some(handle) = self
+            .listener_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
         let streams: Vec<TcpStream> = self
             .active_streams
             .lock()
@@ -601,20 +719,16 @@ impl Session {
         for s in streams {
             let _ = s.shutdown(Shutdown::Both);
         }
-        if let Some(handle) = self
-            .listener_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = handle.join();
-        }
     }
 
-    fn accept_loop(self: Arc<Self>, listener: TcpListener) {
-        while !self.stopped.load(Ordering::Relaxed) {
+    fn accept_loop(self: Arc<Self>, listener: TcpListener, wake_read: WakeRead) {
+        while !self.stopped.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if self.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_nonblocking(false);
                     if self.active_conns.load(Ordering::Relaxed) as usize >= MAX_CONNECTIONS {
                         let _ = stream.set_nonblocking(true);
                         let _ = write_simple(&stream, 503, "Service Unavailable", b"Busy", false);
@@ -647,7 +761,9 @@ impl Session {
                         self.active_conns.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    wait_listener_or_wake(&listener, &wake_read);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
