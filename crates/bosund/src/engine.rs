@@ -1073,6 +1073,24 @@ pub(crate) struct AgyProbeState {
     pub(crate) last_probe_failed_at: Option<i64>,
 }
 
+impl AgyProbeState {
+    fn resolve_version(&mut self, probed: Option<String>, now_ms: i64) -> Option<String> {
+        if probed.is_some() {
+            self.last_good_version = probed;
+        }
+        if self.last_good_version.is_none() {
+            self.last_probe_failed = true;
+            self.last_probe_failed_at = Some(now_ms);
+        }
+        self.last_good_version.clone()
+    }
+
+    fn record_verified_login(&mut self, at: i64) {
+        self.last_verified_login_at = Some(at);
+        self.last_probe_failed = false;
+    }
+}
+
 /// Reconciles an installed Antigravity `DiscoveredRuntime` summary against cached quota/models and
 /// live probe state. Pure helper (zero I/O) so unit tests verify every flapping & stale-balance case.
 pub(crate) fn reconcile_agy_discovery_summary(
@@ -7872,18 +7890,13 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
                 Some(v) => Some(v),
                 None => probe_cli_version(RuntimeId::Agy, &bin).await,
             };
-            let ver = if let Some(v) = probed_ver {
-                shared.agy_probe_state.lock().unwrap().last_good_version = Some(v.clone());
-                v
-            } else if let Some(last) = shared.agy_probe_state.lock().unwrap().last_good_version.clone() {
-                last
-            } else {
-                let fail_at = Utc::now().timestamp_millis();
-                {
-                    let mut st = shared.agy_probe_state.lock().unwrap();
-                    st.last_probe_failed = true;
-                    st.last_probe_failed_at = Some(fail_at);
-                }
+            // On a cold miss, Rust 2021 keeps an `if let` scrutinee guard alive through
+            // the else branch. Resolve the fallback and record the miss under one lock.
+            let version = {
+                let mut state = shared.agy_probe_state.lock().unwrap();
+                state.resolve_version(probed_ver, Utc::now().timestamp_millis())
+            };
+            let Some(ver) = version else {
                 warn!(runtime = "agy", "agy --version probe returned no version");
                 shared.discovery_notify.notify_one();
                 return;
@@ -7906,9 +7919,7 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
                 if res.logged_in {
                     catalog_verified = true;
                     let ok_at = Utc::now().timestamp_millis();
-                    let mut st = shared.agy_probe_state.lock().unwrap();
-                    st.last_verified_login_at = Some(ok_at);
-                    st.last_probe_failed = false;
+                    shared.agy_probe_state.lock().unwrap().record_verified_login(ok_at);
                 }
                 if let Some(ref models) = res.models {
                     if !models.is_empty()
@@ -7931,11 +7942,7 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
             let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
             match outcome {
                 AgyQuotaOutcome::Fresh { observed_at, .. } => {
-                    {
-                        let mut st = shared.agy_probe_state.lock().unwrap();
-                        st.last_verified_login_at = Some(observed_at);
-                        st.last_probe_failed = false;
-                    }
+                    shared.agy_probe_state.lock().unwrap().record_verified_login(observed_at);
                     info!(runtime = "agy", version = %ver, "cached agy quota groups");
                     shared.discovery_notify.notify_one();
                 }
@@ -19104,6 +19111,27 @@ done
         );
 
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn agy_cold_version_failure_recovers_after_verified_probe() {
+        let mut state = AgyProbeState::default();
+        assert_eq!(state.resolve_version(None, 100), None);
+        assert!(state.last_probe_failed);
+        assert_eq!(state.last_probe_failed_at, Some(100));
+        assert_eq!(state.last_verified_login_at, None);
+
+        let version = "1.5.25";
+        let recovered = state.resolve_version(Some(version.to_owned()), 200);
+        assert_eq!(recovered.as_deref(), Some(version));
+        // Version alone does not establish login.
+        assert!(state.last_probe_failed);
+        state.record_verified_login(210);
+        assert!(!state.last_probe_failed);
+        assert_eq!(state.last_verified_login_at, Some(210));
+        assert_eq!(state.resolve_version(None, 300).as_deref(), Some(version));
+        assert!(!state.last_probe_failed);
+        assert_eq!(state.last_probe_failed_at, Some(100));
     }
 
     #[test]

@@ -1,7 +1,8 @@
-// Parity recordings for the four runtimes, over every function the runtime registry replaces: discovery rows and
+// Parity recordings for the runtime registry: discovery rows and
 // binary lookup, login probes against fixture homes, version and launch environments, the adapter factory's gates and
 // the daemon's per-runtime gates in thread creation, runtime switch, local route change, settings, subtask targets,
-// task policy and the published inventory. The recordings in `parity/` were made before the registry existed.
+// task policy and the published inventory. The historical discovery and probe recordings cover all known runtimes.
+// Defaults are tested before the explicit compatibility lookups supply the hidden rows to the byte-for-byte replay.
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,12 +14,12 @@ import { codexLaunch } from "../../adapters/codex/launch.ts";
 import { codexPolicy, runtimeAdapterFactory } from "../../adapters/factory.ts";
 import type { ApprovalPolicyRule } from "../../approval-policy.ts";
 import type { DiscoveryInventory } from "../../inventory/discovery.ts";
-import { currentAgyRow, probeRuntimes } from "../../inventory/runtimes-probe.ts";
+import { currentAgyRow, probeRuntimes, type ProbeOptions } from "../../inventory/runtimes-probe.ts";
 import type { RuntimeInventory } from "../../inventory/types.ts";
 import { NATIVE_PROFILE_ENFORCEMENT, setProfileEnforcement } from "../../profiles.ts";
 import { dshRuntimeLaunchEnv, scrubRuntimeLaunchEnv } from "../../runtime-launch-env.ts";
-import { defaultExtraCandidates, defaultExtraDirs, discoverRuntimes, runtimeEnv } from "../../runtimes.ts";
-import { descriptors } from "../../runtimes/registry.ts";
+import { defaultExtraCandidates, defaultExtraDirs, discoverRuntimes, runtimeEnv, type DiscoveryOptions } from "../../runtimes.ts";
+import { descriptors, type RuntimeId } from "../../runtimes/registry.ts";
 import { fixture, type Fixture } from "../e2e.ts";
 import { RUNTIME_ROWS, ScriptedNative } from "../profile-harness.ts";
 import { matchRecording, scrub } from "./record.ts";
@@ -27,6 +28,9 @@ import { matchRecording, scrub } from "./record.ts";
 const ROOT = mkdtempSync(join(realpathSync(tmpdir()), "bosun-runtime-parity-"));
 const RECORDINGS = join(import.meta.dir, "parity");
 const IDS = ["claude", "codex", "dsh", "agy"] as const;
+const V1_IDS: RuntimeId[] = ["claude", "codex", "agy"];
+const COMPAT_IDS = ["dsh", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx"] as const;
+const RECORDING_IDS: readonly string[] = [...IDS, ...COMPAT_IDS.slice(1)];
 const PROFILE = { claude: undefined, codex: undefined, dsh: "dsh_native_default", agy: "agy_native_default" } as const;
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -45,6 +49,35 @@ const fresh = (name: string) => {
 };
 const save = (name: string, value: unknown) =>
   matchRecording(join(RECORDINGS, `${name}.json`), scrub(value, { [ROOT]: "<root>", [process.execPath]: "<bun>" }));
+
+function inRecordingOrder<Row extends { id: string }>(defaults: Row[], compatibility: Row[][]): Row[] {
+  return [...defaults, ...compatibility.flat()]
+    .sort((a, b) => RECORDING_IDS.indexOf(a.id) - RECORDING_IDS.indexOf(b.id));
+}
+
+async function discoverForReplay(options: DiscoveryOptions) {
+  const defaults = await discoverRuntimes(options);
+  expect(defaults.map(row => row.id)).toEqual(V1_IDS);
+  const compatibility = await Promise.all(COMPAT_IDS.map(async only => {
+    const rows = await discoverRuntimes({ ...options, only });
+    expect(rows.map(row => row.id)).toEqual([only]);
+    return rows;
+  }));
+  return inRecordingOrder(defaults, compatibility);
+}
+
+async function probeForReplay(options: ProbeOptions) {
+  const defaults = await probeRuntimes(options);
+  expect(defaults.runtimes.map(row => row.id)).toEqual(V1_IDS);
+  const compatibility = await Promise.all(COMPAT_IDS.map(async only => {
+    const result = await probeRuntimes(options, undefined, only);
+    expect(result.runtimes.map(row => row.id)).toEqual([only]);
+    expect(result.rateLimits).toEqual([]);
+    expect(result.runtimeQuota).toEqual({});
+    return result.runtimes;
+  }));
+  return { ...defaults, runtimes: inRecordingOrder(defaults.runtimes, compatibility) };
+}
 
 /** The inherited environment: kept, scrubbed and wrapper variables of every runtime. */
 const inherited = (home: string, path: string): Record<string, string> => ({
@@ -108,21 +141,21 @@ test("parity: discovery, binary lookup and login probes", async () => {
   const results: Record<string, unknown> = {};
   for (const [name, home] of Object.entries(fixtures)) {
     const env = { ...inherited(home, bin), ...(name !== "signedIn" && { DSH_HOME: "", CODEX_HOME: "" }) };
-    results[name] = await discoverRuntimes({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
+    results[name] = await discoverForReplay({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
   }
   // Discovery's native environment applies to every runtime but DSH.
   const native = { ...inherited(fixtures.empty, bin), MARKER: "native" };
-  results.nativeEnv = await discoverRuntimes({ env: inherited(fixtures.signedIn, bin), nativeEnv: native, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
+  results.nativeEnv = await discoverForReplay({ env: inherited(fixtures.signedIn, bin), nativeEnv: native, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
   // Failed and missing binaries.
   const broken = join(root, "broken");
   const brokenLaunches = binaries(broken, { claude: { printed: "", exit: 3 }, codex: { printed: "\n\n" }, dsh: { printed: "x".repeat(100) + "\n" } });
-  results.broken = await discoverRuntimes({ env: inherited(fixtures.empty, broken), extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
+  results.broken = await discoverForReplay({ env: inherited(fixtures.empty, broken), extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
   // Lookup order: PATH, then extra directories, then each runtime's own candidates.
   const extra = join(root, "extra");
   binaries(extra, { claude: { printed: "9.9.9\n" }, codex: { printed: "9.9.9\n" }, dsh: { printed: "9.9.9\n" }, agy: { printed: "9.9.9\n" } });
-  results.extraDirs = (await discoverRuntimes({ env: inherited(fixtures.empty, "/nonexistent"), extraDirs: [extra], extraCandidates: {}, timeoutMs: 5_000 }))
+  results.extraDirs = (await discoverForReplay({ env: inherited(fixtures.empty, "/nonexistent"), extraDirs: [extra], extraCandidates: {}, timeoutMs: 5_000 }))
     .map(status => [status.id, status.path]);
-  results.candidates = (await discoverRuntimes({
+  results.candidates = (await discoverForReplay({
     env: inherited(fixtures.empty, "/nonexistent"), extraDirs: [],
     extraCandidates: { claude: [join(bin, "missing"), join(extra, "claude")], codex: [join(extra, "codex")], dsh: [join(extra, "dsh")], agy: [join(extra, "agy")] },
     timeoutMs: 5_000,
@@ -149,7 +182,7 @@ test("parity: inventory probe rows", async () => {
     const agy = openAgyState({ cacheDirectory: null, now: () => 1 });
     const seen: Record<string, unknown> = reads[name] = {};
     const env = { ...inherited(home, bin), ...(name !== "signedIn" && { DSH_HOME: "", CODEX_HOME: "" }) };
-    const result = await probeRuntimes({
+    const result = await probeForReplay({
       env, extraDirs: [], extraCandidates: {}, skipQuota: true, timeoutMs: 5_000, now: () => 42, agy,
       readCodexAccount: async (binary, readEnv, _timeout, mode) => {
         seen.codex = { binary, mode, env: readEnv };
@@ -246,6 +279,7 @@ async function daemon(enforced: boolean) {
   fx = await fixture();
   const state = openAgyState({ cacheDirectory: null });
   const native = new ScriptedNative();
+  // Inject a legacy DSH row here to replay signed compatibility gates independently of default discovery.
   const rows = () => [...RUNTIME_ROWS, agyRow(state)];
   const inventory: DiscoveryInventory = {
     refreshRuntimes: async () => rows(), inventory: rows, rateLimits: () => [], quotaSink: () => () => {}, accountFor: () => "test-account",
@@ -260,7 +294,11 @@ const outcome = (reply: Record<string, unknown>) => reply.outcome === "accepted"
 for (const enforced of [true, false]) {
   test(`parity: daemon gates with profiles ${enforced ? "enforced" : "dormant"}`, async () => {
     const d = await daemon(enforced);
-    const call = async (body: Record<string, unknown>) => outcome(await d.fx.client.call(body) as unknown as Record<string, unknown>);
+    const call = async (body: Record<string, unknown>) => {
+      // Each case exchanges several frames with the relay. Pace the matrix under the shared development message budget.
+      await Bun.sleep(30);
+      return outcome(await d.fx.client.call(body, { failOnDisconnect: true }) as unknown as Record<string, unknown>);
+    };
     const results: Record<string, unknown> = {};
 
     const create: unknown[] = [];

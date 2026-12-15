@@ -43,8 +43,10 @@ function makeEnv(id: NewRuntimeId, extra: Record<string, string> = {}): Record<s
 describe("discovery and inventory probe for all seven runtimes", () => {
   test("discovers all seven installed runtimes with logged_in and logged_out states", async () => {
     const loggedInEnv = { PATH: BIN, HOME: join(ROOT, "home-all"), TMPDIR: ROOT };
-    const found = await discoverRuntimes({ env: loggedInEnv, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 });
+    // These compatibility adapters are outside the default V1 discovery set.
+    const options = { env: loggedInEnv, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 };
     for (const id of NEW_RUNTIME_IDS) {
+      const found = await discoverRuntimes({ ...options, only: id });
       const row = found.find(entry => entry.id === id);
       expect(row?.installed).toBe(true);
       expect(row?.path).toBe(CLI_PATHS[id]);
@@ -52,8 +54,8 @@ describe("discovery and inventory probe for all seven runtimes", () => {
       expect(row?.error).toBeNull();
     }
 
-    const probedIn = await probeRuntimes({ env: loggedInEnv, extraDirs: [], extraCandidates: {}, skipQuota: true, timeoutMs: 5_000 });
     for (const id of NEW_RUNTIME_IDS) {
+      const probedIn = await probeRuntimes({ ...options, skipQuota: true }, undefined, id);
       const row = probedIn.runtimes.find(entry => entry.id === id);
       expect(row?.installed).toBe(true);
       expect(row?.health.ok).toBe(true);
@@ -64,8 +66,8 @@ describe("discovery and inventory probe for all seven runtimes", () => {
     }
 
     const loggedOutEnv = { ...loggedInEnv, BOSUN_FAKE_LOGGED_OUT: "1" };
-    const probedOut = await probeRuntimes({ env: loggedOutEnv, extraDirs: [], extraCandidates: {}, skipQuota: true, timeoutMs: 5_000 });
     for (const id of NEW_RUNTIME_IDS) {
+      const probedOut = await probeRuntimes({ ...options, env: loggedOutEnv, skipQuota: true }, undefined, id);
       const row = probedOut.runtimes.find(entry => entry.id === id);
       expect(row?.installed).toBe(true);
       expect(row?.health.ok).toBe(true);
@@ -80,7 +82,7 @@ describe.each(NEW_RUNTIME_IDS)("runtime replay: %s", id => {
     const env = makeEnv(id, { BOSUN_FAKE_ARGV_LOG: argvLog, ...options.envExtra });
     const states = openManagedAcpStates({ cacheDirectory: null });
     const factory = runtimeAdapterFactory({
-      discover: () => discoverRuntimes({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
+      discover: only => discoverRuntimes({ only, env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
       managedAcp: Object.fromEntries(Object.entries(states).map(([key, state]) => [key, { state, env }])),
       opencode: { env },
       pi: { env, sessionDir: join(ROOT, "pi-sessions", id) },
@@ -217,7 +219,7 @@ describe("runtime-specific protocol hardening", () => {
     const env = makeEnv("kiro");
     const states = openManagedAcpStates({ cacheDirectory: null });
     const factory = runtimeAdapterFactory({
-      discover: () => discoverRuntimes({ env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
+      discover: only => discoverRuntimes({ only, env, extraDirs: [], extraCandidates: {}, timeoutMs: 5_000 }),
       managedAcp: { kiro: { ...(states.kiro && { state: states.kiro }), env } },
     });
     const adapter = await factory(

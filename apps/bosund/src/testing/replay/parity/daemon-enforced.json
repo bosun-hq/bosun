@@ -637,7 +637,8 @@
   [
    {"id":"codex","loggedIn":true,"models":["model-one","model-two"],"limited":false},
    {"id":"claude","loggedIn":true,"models":["other-model"],"limited":false},
-   {"id":"dsh","loggedIn":true,"models":["dsh-model","dsh-other"],"limited":false,"profiles":["dsh_native_default"]}
+   {"id":"dsh","loggedIn":true,"models":["dsh-model","dsh-other"],"limited":false,"profiles":["dsh_native_default"]},
+   {"id":"agy","loggedIn":true,"models":["gemini-4-neon","gemini-pro-orchestrator"],"limited":false,"profiles":["agy_native_default"]}
   ]
  ],
  "policyRuntime": [
@@ -655,7 +656,7 @@
   ],
   [
    "agy",
-   false
+   true
   ],
   [
    "other",

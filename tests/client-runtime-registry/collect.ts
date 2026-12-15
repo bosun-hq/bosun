@@ -491,9 +491,13 @@ export async function collect(NOW: number): Promise<Record<string, unknown>> {
 }
 
 const privacyStore = (host: Any) => ({ machines: () => [host], connection: () => "connected", previewCacheBytes: () => 0, previewCacheMaxBytes: 1, source: {} });
-const machineStore = (host: Any) => ({ machine: () => host, machines: () => [host], source: { commandActions: {} }, connection: () => "connected" });
+const machineStore = (host: Any) => ({
+  machine: () => host, machines: () => [host], inactiveMachines: () => [],
+  source: { commandActions: {} }, connection: () => "connected",
+});
 const statusBarStore = (accounts: Any[], host: Any) => ({
   status: () => ({ accounts, running: [], waiting: [] }), machines: () => [host], connection: () => "connected", source: {},
+  usageConsent: { machinesForUsage: () => [host] },
   quotaRefresh: () => ({ loading: false, nextRetryAt: null }), limits: { }, view: () => "thread",
   machineLabel: (id: string) => id,
 });

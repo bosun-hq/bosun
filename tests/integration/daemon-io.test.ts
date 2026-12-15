@@ -142,9 +142,11 @@ if (releaseTarget) describe("Rust release", () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
   test("the compiled daemon lists and previews registered project files", () => verifyCompiledDaemon(binary), 20_000);
+  test("an unsuccessful cold agy probe cannot block the only worker or prevent a clean exit",
+    () => verifyCompiledDaemon(binary, true), 20_000);
 });
 
-async function verifyCompiledDaemon(binary: string) {
+async function verifyCompiledDaemon(binary: string, singleWorker = false) {
   const f = await fixture({ signedRelay: true });
   try {
     const paths = bosunPaths(join(f.dir, "state"));
@@ -173,6 +175,7 @@ async function verifyCompiledDaemon(binary: string) {
     for (const runtime of ["claude", "codex", "dsh", "agy"]) symlinkSync("/usr/bin/false", join(bin, runtime));
     const env = {
       HOME: f.dir, BOSUN_HOME: paths.home, BOSUN_LOCAL_SOCKET_DIR: join(f.dir, "run"),
+      ...(singleWorker && { TOKIO_WORKER_THREADS: "1" }),
       PATH: `${bin}:/usr/bin:/bin`,
     };
     const register = Bun.spawnSync([binary, "project", "add", project, "--json"], { cwd: f.dir, env });
@@ -199,8 +202,14 @@ async function verifyCompiledDaemon(binary: string) {
       expect(file.file).toEqual({ truncated: false });
       expect(file.bytes.toString()).toBe(text);
       expect(f.client.alerts).toEqual([]);
+
+      // An unavailable CLI must not strand a probe on its own mutex. Checking only
+      // the file reply can miss a wedged worker if another worker handles the relay.
+      daemon.kill("SIGTERM");
+      await until(() => daemon.exitCode !== null || daemon.signalCode !== null, 5000, "compiled daemon shutdown");
+      expect(await daemon.exited).toBe(0);
     } finally {
-      daemon.kill("SIGKILL");
+      if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGKILL");
       await daemon.exited;
     }
   } finally {
