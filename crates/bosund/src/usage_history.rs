@@ -838,9 +838,7 @@ pub fn measured_request_cost(
     }
 }
 
-/// API-equivalent USD at standard short-context rates for a bucket that may store inclusive
-/// (`input >= cache_read + cache_write`) or disjoint (`input < cache_read + cache_write`) input.
-/// Never double-subtracts cached tokens and never produces negative USD.
+/// Verified model buckets use inclusive input, even when handling a malformed counter.
 pub fn estimate_usage_bucket_usd(
     model: &str,
     input: f64,
@@ -848,17 +846,40 @@ pub fn estimate_usage_bucket_usd(
     cache_read: f64,
     cache_write: f64,
 ) -> Option<f64> {
+    estimate_usage_bucket_usd_with_input(
+        model,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        BucketInput::Inclusive,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum BucketInput {
+    Inclusive,
+    Uncached,
+}
+
+/// The counter convention must come from the source, never the cache ratio.
+pub fn estimate_usage_bucket_usd_with_input(
+    model: &str,
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+    input_kind: BucketInput,
+) -> Option<f64> {
     let price = price_for(model)?;
     let clamp = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let input = clamp(input);
     let output = clamp(output);
     let cache_read = clamp(cache_read);
     let cache_write = clamp(cache_write);
-    let cached_total = cache_read + cache_write;
-    let uncached_input = if input >= cached_total {
-        input - cached_total
-    } else {
-        input
+    let uncached_input = match input_kind {
+        BucketInput::Inclusive => (input - cache_read - cache_write).max(0.0),
+        BucketInput::Uncached => input,
     };
     let per_token = uncached_input * price.tier.input
         + cache_read * price.tier.cache_read
@@ -8463,15 +8484,30 @@ mod tests {
         .unwrap();
         assert!((inclusive - (4.0 + 20.0 + 0.2 + 5.0)).abs() < 1e-10);
 
-        let disjoint = estimate_usage_bucket_usd(
+        let disjoint = estimate_usage_bucket_usd_with_input(
             "claude-opus-5-5",
             MILLION as f64,
             0.0,
             (2 * MILLION) as f64,
             MILLION as f64,
+            BucketInput::Uncached,
         )
         .unwrap();
         assert!((disjoint - (4.0 + 0.4 + 5.0)).abs() < 1e-10);
+        let disjoint_large = estimate_usage_bucket_usd_with_input(
+            "claude-opus-5-5",
+            (3 * MILLION) as f64,
+            0.0,
+            MILLION as f64,
+            MILLION as f64,
+            BucketInput::Uncached,
+        )
+        .unwrap();
+        assert!((disjoint_large - (12.0 + 0.2 + 5.0)).abs() < 1e-10);
+        assert_eq!(
+            estimate_usage_bucket_usd("gpt-6-astra", 1.0, 0.0, 2_000_000.0, 0.0),
+            Some(2.0)
+        );
 
         // Negative / NaN clamps cleanly to 0.
         assert_eq!(

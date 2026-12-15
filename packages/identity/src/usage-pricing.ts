@@ -226,16 +226,15 @@ export function requestCost(model: string, tokens: RequestTokens): number | null
  */
 export function estimateUsageBucketUsd(
   model: string, bucket: { input: number; output: number; cacheRead: number; cacheWrite: number },
+  inputKind: "inclusive" | "uncached" = "inclusive",
 ): number | null {
   const input = Math.max(0, Number.isFinite(bucket.input) ? bucket.input : 0);
   const output = Math.max(0, Number.isFinite(bucket.output) ? bucket.output : 0);
   const cacheRead = Math.max(0, Number.isFinite(bucket.cacheRead) ? bucket.cacheRead : 0);
   const cacheWrite = Math.max(0, Number.isFinite(bucket.cacheWrite) ? bucket.cacheWrite : 0);
-  const cachedTotal = cacheRead + cacheWrite;
-  // Verified UsageModelBucket rows store inclusive input (`input >= cacheRead + cacheWrite`).
-  // If a caller passes disjoint uncached input (`input < cacheRead + cacheWrite`), preserve
-  // `input` directly rather than clamping `input - cacheRead - cacheWrite` to zero.
-  const uncachedInput = input >= cachedTotal ? input - cachedTotal : input;
+  // The verified wire format is inclusive. Only a caller with explicit knowledge
+  // of disjoint counters can opt out of subtracting the cached tokens.
+  const uncachedInput = inputKind === "uncached" ? input : Math.max(0, input - cacheRead - cacheWrite);
   return tierCost(model, false, {
     input: uncachedInput,
     output,

@@ -47,10 +47,16 @@ describe("usage-pricing", () => {
       input: 3 * MILLION, output: MILLION, cacheRead: MILLION, cacheWrite: MILLION,
     })).toBeCloseTo(4 + 20 + 0.2 + 5, 10);
 
-    // Disjoint input (`input < cacheRead + cacheWrite`): keep 1M uncached input intact rather than zeroing it.
+    // Disjoint counters are possible on both sides of the cache boundary.
     expect(estimateUsageBucketUsd("claude-opus-5-5", {
       input: MILLION, output: 0, cacheRead: 2 * MILLION, cacheWrite: MILLION,
-    })).toBeCloseTo(4 + 0.4 + 5, 10);
+    }, "uncached")).toBeCloseTo(4 + 0.4 + 5, 10);
+    expect(estimateUsageBucketUsd("claude-opus-5-5", {
+      input: 3 * MILLION, output: 0, cacheRead: MILLION, cacheWrite: MILLION,
+    }, "uncached")).toBeCloseTo(12 + 0.2 + 5, 10);
+    const overflow = { input: 1, output: 0, cacheRead: 2 * MILLION, cacheWrite: 0 };
+    expect(estimateUsageBucketUsd("gpt-6-astra", overflow)).toBe(2);
+    expect(estimateUsageBucketUsd("gpt-6-astra", overflow, "uncached")).toBeCloseTo(2.00001, 10);
 
     // Negative / NaN values clamp cleanly to 0 and never produce negative USD.
     expect(estimateUsageBucketUsd("claude-opus-5-5", {
