@@ -12,19 +12,22 @@ const details = "\n\n修复分两步：\n\n1. 读取**原始请求体**计算 HM
 const full = intro + details;
 
 mount(() => {
-  const store = createStore(new FakeDataSource());
+  const source = new FakeDataSource({ connectDelayMs: 0 });
+  const store = createStore(source);
+  const thread = "t-sync";
   const item = signal<AssistantItem>({ kind: "assistant", id: "presentation-reply", md: intro, streaming: true });
-  store.live.set({ id: item().id, md: intro });
+  // Use the real item subscription so the per-message live slot drives the row.
+  void store.load().then(() => store.select(thread)).then(() => source.deliver(thread, item()));
   const stage = signal("streaming");
   const recordHeight = (height: number) => void Storage.setItem("presentation:height", String(height));
   const append = () => {
     stage.set("appended");
-    store.live.set({ id: item().id, md: full });
+    source.deliver(thread, { ...item(), md: full });
   };
   const finish = () => batch(() => {
     stage.set("complete");
     item.set({ ...item(), md: full, streaming: false });
-    store.live.set(null);
+    source.deliver(thread, item());
   });
   const tools: TimelineItem = {
     kind: "tools", id: "presentation-tools", calls: [

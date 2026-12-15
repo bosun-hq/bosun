@@ -920,8 +920,10 @@ fn snapshot_private_interfaces() -> InterfaceSnapshot {
             }
             libc::AF_INET6 => {
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                let mut octets = sin6.sin6_addr.s6_addr;
+                let octets = sin6.sin6_addr.s6_addr;
                 // On Darwin/BSD, KAME embeds the zone/interface index into bytes 2..4 of link-local IPv6 addresses.
+                #[cfg(target_os = "macos")]
+                let mut octets = octets;
                 #[cfg(target_os = "macos")]
                 if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
                     octets[2] = 0;

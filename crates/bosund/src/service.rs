@@ -340,6 +340,16 @@ pub struct FileLockGuard {
     _file: File,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        // Linux flock is tied to the open file description. A concurrent fork
+        // can retain it until exec even with O_CLOEXEC. Release the lock at
+        // the operation boundary, before closing our descriptor.
+        let _ = self._file.unlock();
+    }
+}
+
 #[cfg(unix)]
 pub fn try_private_file_lock(path: &Path) -> Result<Option<FileLockGuard>, ServiceError> {
     use std::os::fd::AsRawFd;
@@ -1752,6 +1762,23 @@ fn run_systemctl(args: &[&str]) -> Result<(), ServiceError> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_lock_releases_even_if_a_child_still_holds_the_descriptor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".operator.lock");
+        let guard = try_private_file_lock(&path).unwrap().unwrap();
+        // A fork in another thread can retain the same open file description until exec.
+        let inherited = guard._file.try_clone().unwrap();
+        assert!(try_private_file_lock(&path).unwrap().is_none());
+        drop(guard);
+        let next = try_private_file_lock(&path).unwrap().expect("operation has finished");
+        drop(inherited);
+        assert!(try_private_file_lock(&path).unwrap().is_none());
+        drop(next);
+        assert!(try_private_file_lock(&path).unwrap().is_some());
+    }
 
     #[test]
     fn service_path_includes_fish_user_paths_standard_dirs_and_deduplicates() {

@@ -143,7 +143,10 @@ test("right composer keeps drafts and routes Enter, command-Enter and Stop to th
   expect(app.shows("id:timeline >> text:/只发给集成测试/")).toBe(false);
   await app.type(right, "子草稿");
   await app.press("id:subtask-row:berth-st2");
-  await app.waitFor("id:split-composer >> text:DeepSeek");
+  // A legacy DSH child retains its historical model, but it cannot be
+  // offered as a runnable model when it is absent from this machine.
+  await app.waitFor("id:split-breadcrumb >> text:dev-vm · ~/src/berth · DeepSeek");
+  await app.waitFor("id:split-composer >> id:runtime >> text:启用或登录运行时 →");
   expect(app.value(right)).toBe("");
   await app.press("id:split-tab:berth-st1");
   await app.waitUntil(() => app.value(right) === "子草稿");

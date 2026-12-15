@@ -562,6 +562,7 @@ async fn read_codesign_info(exe: &Path) -> Option<(Option<String>, Option<String
     Some((identifier, team_id, true))
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 struct CodesignCacheEntry {
     key: (i32, String, PathBuf),
@@ -569,16 +570,24 @@ struct CodesignCacheEntry {
     expires_at: i64,
 }
 
-/// Default macOS/Linux peer executable verifier with 60s bounded LRU cache (max 128 entries).
+/// Both platforms verify the peer executable. Only macOS caches code signatures.
 pub struct DefaultLocalPeerVerifier {
+    #[cfg(target_os = "macos")]
     channel: RelayChannel,
+    #[cfg(target_os = "macos")]
     allow_unsigned_dev: bool,
     own_uid: u32,
+    #[cfg(target_os = "macos")]
     own_exe: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
     cache_ttl_ms: i64,
+    #[cfg(target_os = "macos")]
     cache_max_entries: usize,
+    #[cfg(target_os = "macos")]
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    #[cfg(target_os = "macos")]
     team_id_cache: Mutex<Option<Option<String>>>,
+    #[cfg(target_os = "macos")]
     verified_cache: Mutex<VecDeque<CodesignCacheEntry>>,
 }
 
@@ -589,15 +598,25 @@ impl DefaultLocalPeerVerifier {
         expected_team_id: Option<String>,
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Arc<Self> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = (channel, allow_unsigned_dev, expected_team_id, now);
         Arc::new(Self {
+            #[cfg(target_os = "macos")]
             channel,
+            #[cfg(target_os = "macos")]
             allow_unsigned_dev,
             own_uid: current_uid(),
+            #[cfg(target_os = "macos")]
             own_exe: std::env::current_exe().ok(),
+            #[cfg(target_os = "macos")]
             cache_ttl_ms: PEER_CODESIGN_CACHE_TTL_MS,
+            #[cfg(target_os = "macos")]
             cache_max_entries: PEER_CODESIGN_CACHE_MAX,
+            #[cfg(target_os = "macos")]
             now,
+            #[cfg(target_os = "macos")]
             team_id_cache: Mutex::new(expected_team_id.map(Some)),
+            #[cfg(target_os = "macos")]
             verified_cache: Mutex::new(VecDeque::new()),
         })
     }
@@ -609,6 +628,7 @@ impl DefaultLocalPeerVerifier {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn cache_get(&self, key: &(i32, String, PathBuf), now: i64) -> Option<bool> {
         if self.cache_ttl_ms <= 0 || self.cache_max_entries == 0 {
             return None;
@@ -625,6 +645,7 @@ impl DefaultLocalPeerVerifier {
         None
     }
 
+    #[cfg(target_os = "macos")]
     fn cache_put(&self, key: (i32, String, PathBuf), allowed: bool, now: i64) {
         if self.cache_ttl_ms <= 0 || self.cache_max_entries == 0 {
             return;
@@ -741,8 +762,6 @@ impl DefaultLocalPeerVerifier {
 
         #[cfg(target_os = "linux")]
         {
-            let _ = (&self.channel, &self.allow_unsigned_dev, &self.own_exe, &self.team_id_cache);
-            let _ = (self.cache_get(&(0, String::new(), PathBuf::new()), 0), self.cache_put((0, String::new(), PathBuf::new()), false, 0));
             return self.check_unsigned_file(&identity.exe);
         }
 

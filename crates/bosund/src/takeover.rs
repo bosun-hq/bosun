@@ -16,13 +16,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{read_config, user_home, BosunPaths};
+#[cfg(target_os = "macos")]
+use crate::service::verify_macos_codesign;
 use crate::service::{
     atomic_write_private, create_private_dir, current_process_identity, current_uid,
     existing_file_lock_held, is_account_id, is_device_id, is_hex_lowercase,
     is_valid_staging_relay, is_valid_team_id, launchctl_bootout, launchctl_bootstrap,
     launchctl_is_loaded, launchctl_kickstart, prepare_daemon_log, read_pid_record,
     read_process_uid, render_managed_launchd_plist, service_path, sha256_file_hex,
-    signal_process, try_private_file_lock, uuid_v4, verify_macos_codesign, is_process_alive,
+    signal_process, try_private_file_lock, uuid_v4, is_process_alive,
     AppReadyRecord, LaunchdJobStatus, LaunchdPlistSpec, STAGING_LAUNCHD_LABEL,
 };
 

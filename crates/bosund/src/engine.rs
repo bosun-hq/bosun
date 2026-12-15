@@ -18190,28 +18190,28 @@ done
             client_thread_key(&child2_tid).is_none(),
             "declined task must NOT provision a child thread on target"
         );
-        assert!(
+        // The wait API reports the target decision before the relay delivers the
+        // parent receipt. Use the existing deadline for both observable effects.
+        let received_decline = || {
             read_decrypted_thread_records(&parent_tid, &parent_id)
                 .iter()
                 .any(|r| {
                     r.kind == "user_message"
                         && r.item == format!("itm_task_result_{attempt2_id}")
                         && r.data["text"].as_str().is_some_and(|t| t.contains("(failed)"))
-                }),
-            "parent thread must receive visible failure receipt for declined task"
-        );
-        // Let parent's decline-receipt turn finish before opening turn 3.
+                })
+        };
+        let resumed_parent = || {
+            parent_seen_prompts.lock().unwrap().iter().any(|p| p.contains(&task2_id))
+        };
         for _ in 0..60 {
-            if parent_seen_prompts
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|p| p.contains(&task2_id))
-            {
+            if received_decline() && resumed_parent() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+        assert!(received_decline(), "parent thread must receive visible failure receipt for declined task");
+        assert!(resumed_parent(), "parent must consume the decline receipt before the next turn");
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(_turn_guard2);
 
