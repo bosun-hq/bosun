@@ -24,6 +24,7 @@ import type { ApprovalItem, Machine } from "../../apps/client/src/data/types";
 import { offerBadge, offerMetaLine, offerNotes } from "../../apps/client/src/ui/incomingTasksModel";
 
 const DSH = "dsh_native_default";
+const AGY = "agy_native_default";
 const runtime = (id: RuntimeSummary["id"], extra: Partial<RuntimeSummary> = {}): RuntimeSummary =>
   ({ id, version: "1.0.0", login: "logged_in", accountCount: 1, healthy: true, limits: [], ...extra });
 const machine = (id: string, name: string, extra: Partial<Machine> = {}): Machine =>
@@ -48,14 +49,18 @@ describe("offering DSH for a new thread or a switch", () => {
     expect(profileOffer(machine("dev_a", "Mac mini"), "claude")).toBeUndefined();
   });
 
-  test("the model catalogs hide DSH until the verified inventory offers its profile", () => {
-    const host = machine("dev_a", "Mac mini");
-    const catalogs = withProfileOffers(runtimeCatalogs(host, ["Claude Code", "DSH"]), host);
-    expect(catalogs.find(c => c.runtime === "DSH")).toBeUndefined();
-    expect(catalogs.find(c => c.runtime === "Claude Code")?.disabled).toBe(false);
-    expect(withProfileOffers([{ runtime: "DSH", models: [] }], host)).toEqual([]);
-    const offered = machine("dev_a", "Mac mini", { runtimes: [runtime("claude"), runtime("dsh", { profiles: [DSH] })] });
-    expect(withProfileOffers(runtimeCatalogs(offered, ["Claude Code", "DSH"]), offered).find(c => c.runtime === "DSH")?.disabled).toBe(false);
+  test("new model catalogs hide DSH even if the writer advertises its legacy profile", () => {
+    const host = machine("dev_a", "Mac mini", { runtimes: [
+      runtime("claude"), runtime("codex"), runtime("agy", { profiles: [AGY] }),
+      runtime("dsh", { profiles: [DSH] }), runtime("cursor", { profiles: ["cursor_native_default"] }),
+    ] });
+    expect(profileOffer(host, "dsh")).toEqual({ offered: true, profile: DSH });
+    const catalogs = runtimeCatalogs(host, ["Claude Code", "Codex", "Antigravity", "DSH", "Cursor"]);
+    expect(catalogs.map(catalog => [catalog.runtime, catalog.disabled])).toEqual([
+      ["Claude Code", false], ["Codex", false], ["Antigravity", false],
+    ]);
+    expect(withProfileOffers([...catalogs, { runtime: "DSH", models: [] }, { runtime: "Cursor", models: [] }], host))
+      .toEqual(catalogs);
   });
 
   test("the consent sheet names where and what, states the profile in full, and says it is shown every time", () => {
@@ -186,7 +191,7 @@ describe("the source approval card", () => {
 
   test.each([
     ["a profile id this client does not know", single({ profile: "xyz_profile" }, { profile: "xyz_profile" }), "unknown"],
-    ["a profile it cannot run", single({ profile: "agy_native_default", runtime: "agy" }, { profile: "agy_native_default" }), "unknown"],
+    ["a known profile that cannot run as a child", single({ profile: "cursor_native_default", runtime: "cursor" }, { profile: "cursor_native_default" }), "unknown"],
     ["the two places disagree", single({ profile: DSH }, { profile: "agy_native_default" }), "malformed"],
     ["only the action names it", single({}, { profile: undefined }), "malformed"],
     ["a profile for another runtime", single({ runtime: "codex" }), "malformed"],
@@ -195,6 +200,17 @@ describe("the source approval card", () => {
     ["a batch DSH entry without a profile", batch([entry("tsk_1"), { ...entry("tsk_2"), profile: undefined }].map(e => JSON.parse(JSON.stringify(e)))), "malformed"],
   ])("%s: no approve control", (_name, data, state) => {
     expect(approvalProfileOf(data as Record<string, unknown>)).toEqual({ state } as never);
+  });
+
+  test("a visible Antigravity child still requires one exact profile approval", () => {
+    const data = single({ runtime: "agy", profile: AGY }, { profile: AGY });
+    const record: RecordBody = { item: "itm_approval", kind: "approval_request", status: "waiting", ts: 1, data };
+    const item = timelineItem(record) as ApprovalItem;
+    expect(item.profile).toEqual({ state: "bound", profile: AGY, batch: false,
+      entries: [{ target: "dev_b", runtime: "agy", project: "prj_x", title: "Run the tests", covered: true }] });
+    expect(item.offeredScopes).toEqual(["once"]);
+    expect(batchKey(item)).toBeNull();
+    expect(reviewEligible(item)).toBe(false);
   });
 
   test("a card without any profile reads as before", () => {
@@ -351,8 +367,9 @@ describe("task cards", () => {
     expect(subtaskRetryOf(ended(1), "thr_p")?.action.v).toBe(1);
     expect(retryConfirmation({ retry: { ...subtaskRetryOf(ended(1), "thr_p")!, turnsSince: 0 }, machine: "b", project: "p", runtime: "Codex" }).statement)
       .toBeUndefined();
-    // A profile this client does not know, or a crossed version pair, is no offer: the card keeps everything but 重试.
-    expect(subtaskRetryOf(ended(2, { profile: "agy_native_default", runtime: "agy" }), "thr_p")).toBeUndefined();
+    // Invalid profiles and mismatched lineage or wire versions keep the card without 重试.
+    expect(subtaskRetryOf(ended(2, { profile: "cursor_native_default", runtime: "cursor" }), "thr_p")).toBeUndefined();
+    expect(subtaskRetryOf(ended(2, { profile: AGY, runtime: "agy" }), "thr_p")).toBeUndefined();
     expect(subtaskRetryOf(ended(2, { orchestrationVersion: 1 }), "thr_p")).toBeUndefined();
   });
 });
@@ -360,25 +377,48 @@ describe("task cards", () => {
 describe("the delegation picker", () => {
   const source = machine("dev_a", "Source", { taskProfileChildren: true });
   const target = (extra: Partial<Machine> = {}) => machine("dev_b", "Build box", {
-    taskProfileChildren: true, runtimes: [runtime("claude"), runtime("dsh", { profiles: [DSH] })], ...extra,
+    taskProfileChildren: true, runtimes: [
+      runtime("claude"), runtime("codex"), runtime("agy", { profiles: [AGY] }), runtime("dsh", { profiles: [DSH] }),
+    ], ...extra,
   });
   const projects = [{ id: "prj_x", machineId: "dev_b", name: "pay-core" }];
 
-  test("DSH is offered with the each-time note, and says when the target will ask too", () => {
-    const dsh = (m: Machine) => dispatchTargets({ source: "dev_a", writer: source, machines: [m], projects })[0]!.runtimes.find(r => r.id === "dsh");
-    expect(dsh(target())).toEqual({ id: "dsh", name: "DSH", note: dispatchProfileNotes.eachTime });
-    expect(dsh(target({ machineSettings: settings(policy()), taskProfilePolicy: profilePolicy() }))?.note)
-      .toBe(`${dispatchProfileNotes.eachTime}；${dispatchProfileNotes.targetAsks}`);
-    expect(dsh(target({ machineSettings: settings(policy()), taskProfilePolicy: profilePolicy({ default: [DSH] }) }))?.note).toBe(dispatchProfileNotes.eachTime);
+  const dispatch = (m: Machine, writer: Pick<Machine, "taskProfileChildren"> = source) =>
+    dispatchTargets({ source: "dev_a", writer, machines: [m], projects })[0]!;
+  const agy = (m: Machine, writer?: Pick<Machine, "taskProfileChildren">) =>
+    dispatch(m, writer).runtimes.find(r => r.id === "agy");
+  const eachTime = "派给 Antigravity 的任务每次都需要你在本线程批准执行配置";
+
+  test("the V1 picker hides DSH and offers Antigravity with an each-time profile approval", () => {
+    expect(dispatch(target()).runtimes.map(r => r.id)).toEqual(["claude", "codex", "agy"]);
+    expect(dispatch(target({ runtimes: [runtime("dsh", { profiles: [DSH] })] }))).toMatchObject({
+      runtimes: [], disabledReason: "没有可用的运行器",
+    });
+    expect(agy(target())).toEqual({ id: "agy", name: "Antigravity", note: eachTime });
+    expect(agy(target({ machineSettings: settings(policy()), taskProfilePolicy: profilePolicy() }))?.note)
+      .toBe(`${eachTime}；${dispatchProfileNotes.targetAsks}`);
+    expect(agy(target({ machineSettings: settings(policy()), taskProfilePolicy: profilePolicy({ default: [AGY] }) }))?.note)
+      .toBe(eachTime);
   });
 
-  test("otherwise unavailable with the reason", () => {
+  test("Antigravity dispatch is disabled without both capabilities, its profile, or policy permission", () => {
+    expect(agy(target(), {})?.disabledReason).toBe("当前机器的 Bosun 版本不支持派发 Antigravity 子任务");
+    const legacyTarget = target();
+    delete legacyTarget.taskProfileChildren;
+    expect(agy(legacyTarget)?.disabledReason).toBe("目标机器的 Bosun 版本不支持 Antigravity 子任务");
+    expect(agy(target({ runtimes: [runtime("agy")] }))?.disabledReason).toBe("目标机器已关闭 Antigravity 执行配置");
+    expect(agy(target({ machineSettings: settings(policy({
+      default: { ...policy().default, runtimes: ["claude"] },
+    })) }))?.disabledReason).toBe("这台机器不接受这个运行器的任务");
+    expect(agy(target({ runtimes: [runtime("agy", { profiles: [AGY], healthy: false })] }))?.disabledReason)
+      .toBe("健康检查未通过");
+    expect(dispatch(target(), {}).disabledReason).toBeUndefined();
+  });
+
+  test("legacy DSH profile diagnostics still distinguish missing capabilities and profile", () => {
     expect(dispatchProfileBlock({}, target())).toBe(dispatchProfileReasons.sourceNoProfileChildren);
     expect(dispatchProfileBlock(source, target({ taskProfileChildren: undefined } as unknown as Partial<Machine>))).toBe(dispatchProfileReasons.targetNoProfileChildren);
     expect(dispatchProfileBlock(source, target({ runtimes: [runtime("dsh")] }))).toBe(dispatchProfileReasons.profileDisabled);
-    const list = dispatchTargets({ source: "dev_a", writer: {}, machines: [target()], projects });
-    expect(list[0]!.runtimes.find(r => r.id === "dsh")?.disabledReason).toBe(dispatchProfileReasons.sourceNoProfileChildren);
-    expect(list[0]!.disabledReason).toBeUndefined();
   });
 
   test("the instruction for DSH says the approval is needed in this thread", () => {

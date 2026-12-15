@@ -1,13 +1,13 @@
-import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { addEntry, buildCommand, createDevice, deviceSigner, exportDevice, joinRequest } from "@bosun/identity";
 import { b64u, commandDigest, fromB64u, openRecord, resultCommandId } from "@bosun/protocol";
 import { bosunPaths, ensureHome } from "../../apps/bosund/src/config.ts";
-import { SqliteEventLog } from "../../apps/bosund/src/eventlog.ts";
 import { BLOB_CHUNK_SIZE, BLOB_LIMIT, TEXT_LIMIT } from "../../apps/bosund/src/files/index.ts";
 import { FRAME_TTL_MS, resultFrameId } from "../../apps/bosund/src/files/results.ts";
-import { machineKeyPath, persistMachinePair } from "../../apps/bosund/src/identity.ts";
+import { LocalRelayBroker } from "../../apps/bosund/src/local-relay.ts";
 import { PR_ITEM } from "../../apps/bosund/src/prs/watchers.ts";
 import { createReference } from "../../apps/bosund/src/refs/index.ts";
 import { TestClient, fixture, relayUrl, until } from "../../apps/bosund/src/testing/e2e.ts";
@@ -111,24 +111,57 @@ const releaseTarget = process.platform === "darwin" && process.arch === "arm64" 
   : process.platform === "linux" && process.arch === "x64" ? "linux-x64"
   : null;
 
-if (releaseTarget) test("the compiled daemon lists and previews registered project files", async () => {
+if (releaseTarget) describe("Rust release", () => {
+  let dir: string | undefined;
+  let binary: string;
+  // Cold release builds can take minutes. Keep their budget separate from the live relay and file checks.
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "bosun-compiled-"));
+    binary = join(dir, "bosun");
+    const build = join(import.meta.dir, "../../scripts/build-bosund.ts");
+    // Build with the host Rust toolchain, without leaking signing or runtime settings to the fixture.
+    const cargoHome = process.env.CARGO_HOME ?? join(homedir(), ".cargo");
+    const buildEnv = {
+      HOME: dir,
+      PATH: [process.env.PATH, join(cargoHome, "bin"), "/usr/bin:/bin"].filter(Boolean).join(":"),
+      CARGO_HOME: cargoHome,
+      RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(homedir(), ".rustup"),
+      RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN,
+      CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR,
+      CARGO_NET_OFFLINE: process.env.CARGO_NET_OFFLINE,
+      TMPDIR: dir,
+    };
+    const compiled = Bun.spawn([process.execPath, build, releaseTarget, binary], {
+      env: buildEnv, stdout: "ignore", stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([compiled.exited, new Response(compiled.stderr).text()]);
+    if (code !== 0) throw new Error(stderr);
+    expect(await Bun.file(`${binary}.build.json`).json()).toMatchObject({ runtime: "rust", target: releaseTarget });
+  }, 15 * 60_000);
+  afterAll(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+  test("the compiled daemon lists and previews registered project files", () => verifyCompiledDaemon(binary), 20_000);
+});
+
+async function verifyCompiledDaemon(binary: string) {
   const f = await fixture({ signedRelay: true });
   try {
-    const binary = join(f.dir, "bosun");
-    const build = join(import.meta.dir, "../../scripts/build-bosund.ts");
-    const buildEnv = { HOME: f.dir, PATH: "/usr/bin:/bin" };
-    const compiled = Bun.spawnSync([process.execPath, build, releaseTarget, binary], { env: buildEnv });
-    if (compiled.exitCode !== 0) throw new Error(compiled.stderr.toString());
-
     const paths = bosunPaths(join(f.dir, "state"));
     ensureHome(paths);
-    writeFileSync(machineKeyPath(paths), JSON.stringify(exportDevice(f.machine)), { mode: 0o600 });
-    const log = new SqliteEventLog(paths.stateDb);
+    // Seed the signed roster in the local broker before the paired Rust daemon starts processing commands.
+    writeFileSync(join(paths.home, "identity"), JSON.stringify(exportDevice(f.machine)), { mode: 0o600 });
+    writeFileSync(paths.config, JSON.stringify({
+      version: 1, machineName: "QA fixture", accountId: f.account,
+      device: { id: f.machine.device, placeholder: false }, relay: relayUrl(f.relay.port!),
+      runtimeUpdateChecks: false,
+    }), { mode: 0o600 });
+
+    const broker = new LocalRelayBroker({ home: paths.home, daemon: f.machine });
     try {
-      const list = f.client.list;
-      persistMachinePair(log.db, { account: f.account, ckpt: list.checkpoint(), list, relay: relayUrl(f.relay.port!) });
+      broker.syncAccountDeviceList(f.account, f.client.list.entriesAfter(0));
     } finally {
-      log.close();
+      await broker.stop();
     }
 
     const project = join(f.dir, "project");
@@ -137,10 +170,17 @@ if (releaseTarget) test("the compiled daemon lists and previews registered proje
     await Bun.write(join(project, "README.md"), text);
     const bin = join(f.dir, "bin");
     mkdirSync(bin);
-    for (const runtime of ["claude", "codex", "dsh"]) symlinkSync("/usr/bin/false", join(bin, runtime));
-    const env = { ...buildEnv, BOSUN_HOME: paths.home, PATH: `${bin}:${buildEnv.PATH}` };
-    const register = Bun.spawnSync([binary, "project", "add", project, "--id", f.project.id], { cwd: f.dir, env });
+    for (const runtime of ["claude", "codex", "dsh", "agy"]) symlinkSync("/usr/bin/false", join(bin, runtime));
+    const env = {
+      HOME: f.dir, BOSUN_HOME: paths.home, BOSUN_LOCAL_SOCKET_DIR: join(f.dir, "run"),
+      PATH: `${bin}:/usr/bin:/bin`,
+    };
+    const register = Bun.spawnSync([binary, "project", "add", project, "--json"], { cwd: f.dir, env });
     if (register.exitCode !== 0) throw new Error(register.stderr.toString());
+
+    const registered = JSON.parse(register.stdout.toString());
+    expect(registered).toMatchObject({ duplicate: false, project: { path: project } });
+    expect(registered.project.id).toMatch(/^prj_/);
 
     const daemon = Bun.spawn([binary, "daemon"], { cwd: f.dir, env, stdout: "ignore", stderr: "pipe" });
     try {
@@ -148,7 +188,7 @@ if (releaseTarget) test("the compiled daemon lists and previews registered proje
         message.t === "presence" && message.device === f.machine.device && message.online === true),
       5000, "compiled daemon connection");
       if (daemon.exitCode !== null) throw new Error(await new Response(daemon.stderr).text());
-      const thread = await f.createThread("codex");
+      const thread = await f.createThread("codex", { project: registered.project.id });
       const listing = await f.client.call({ op: "fs.listTree", thread, epoch: 0, path: "" });
       const preview = await f.client.call({ op: "fs.readFile", thread, epoch: 0, path: "README.md" });
       const tree = verifyFile(f.client.replies.get(listing.id)!);
@@ -158,6 +198,7 @@ if (releaseTarget) test("the compiled daemon lists and previews registered proje
       expect(file.manifest.format).toBe("utf8");
       expect(file.file).toEqual({ truncated: false });
       expect(file.bytes.toString()).toBe(text);
+      expect(f.client.alerts).toEqual([]);
     } finally {
       daemon.kill("SIGKILL");
       await daemon.exited;
@@ -165,7 +206,7 @@ if (releaseTarget) test("the compiled daemon lists and previews registered proje
   } finally {
     await f.cleanup();
   }
-}, 20_000);
+}
 
 test("retains the exact framed result across restart and expires frames without changing the terminal", async () => {
   const f = await fixture();

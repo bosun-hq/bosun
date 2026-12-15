@@ -22,7 +22,7 @@ export interface RuntimeStatus {
 }
 
 export interface DiscoveryOptions {
-  /** Adapter opens probe just their runtime. Inventory and CLI status still scan all descriptors. */
+  /** Adapter opens probe just their runtime. Default discovery probes the V1 runtimes. */
   only?: RuntimeId;
   env?: Env;
   /** Claude and Codex launches and probes share the writer login shell PATH. */

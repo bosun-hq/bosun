@@ -199,6 +199,10 @@ export class RelayConnection implements Pick<DataSource, "connection" | "threads
   }
 
   connection(): ConnectionState { return this.state; }
+  /** Also true while saving or verifying history, when the UI can say connecting or offline. */
+  recoveryPending(): boolean {
+    return this.recovery !== "none" || this.recoveryCheck !== undefined || this.state === "needs_recovery";
+  }
   threadLive(thread: string): boolean {
     const session = this.session;
     return session?.subs.get(thread)?.live === true && !session.drainingForReplay && !session.pendingRecords.has(thread);

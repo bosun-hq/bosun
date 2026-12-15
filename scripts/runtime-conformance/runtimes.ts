@@ -68,6 +68,7 @@ export async function runRuntimeConformance(options: {
     }
 
     const discovered = await discoverRuntimes({
+      only: options.runtime,
       env,
       ...(options.dry ? { extraDirs: [], extraCandidates: {} } : {}),
       timeoutMs: 10_000,

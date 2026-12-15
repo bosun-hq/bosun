@@ -3,7 +3,7 @@
 import type { RuntimeSummary } from "@bosun/identity";
 import { runtimeProfile } from "@bosun/protocol";
 import type { Machine, Runtime } from "./data/types";
-import { isVisibleRuntime, LOGIN_PROBE_RUNTIME, runtimeById, runtimeNames } from "./data/runtime-registry";
+import { ANTIGRAVITY, isVisibleRuntime, LOGIN_PROBE_RUNTIME, runtimeById, runtimeNames } from "./data/runtime-registry";
 import { profileOffer, runtimeRowBlock } from "./data/native-profiles";
 
 export type ModelChoice = { runtime: Runtime; model?: string; effort?: string; fast?: boolean };
@@ -111,7 +111,7 @@ export function runtimeNeedsLoginRecheck(
   // Antigravity verifies login via official CLI probes rather than credential files on disk;
   // when installed and profile-enabled with an inconclusive `unknown` probe, surface an explicit
   // unavailable/recheck state rather than disappearing from Usage Limits and the runtime picker.
-  if (row.id === "agy" && row.login === "unknown") return true;
+  if (row.id === ANTIGRAVITY.id && row.login === "unknown") return true;
   return false;
 }
 

@@ -1441,6 +1441,23 @@ describe("signed client commands", () => {
     expect(submitted).toHaveLength(1);
   });
 
+  test("a verified history conflict stops a pending cold send before another signing attempt", async () => {
+    for (const initial of [true, false]) {
+      const f = fixture();
+      let blocked = initial;
+      let signatures = 0;
+      f.connection.recoveryPending = () => blocked;
+      f.identity.signCommand = () => {
+        signatures++;
+        blocked = true;
+        throw new ProtocolError("list_behind", "startup");
+      };
+      await expect(f.source.sendMessage(THREAD, "No replay")).rejects.toMatchObject({ code: "needs_recovery" });
+      expect(signatures).toBe(initial ? 0 : 1);
+      expect(f.sent).toHaveLength(0);
+    }
+  });
+
   test("a closed session or a device fork during cold sync never sends", async () => {
     for (const code of ["closed", "fork"] as const) {
       const f = fixture();

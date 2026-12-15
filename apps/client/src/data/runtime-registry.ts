@@ -36,6 +36,8 @@ export type RuntimeSeries = {
 
 /** How the records of one provider differ from the common reading. */
 export type RecordTraits = {
+  /** A declined command or MCP approval can carry feedback into the next turn. */
+  declineFeedbackNextTurn?: true;
   /** An added file's diff is the file's content, not a patch. */
   addDiffIsContent?: true;
   /** Collaboration calls name the children they act on: a missing child reads as unknown, and a call that names none draws nothing. */
@@ -259,6 +261,7 @@ const ENTRIES = {
       updatedBy: "由 Codex 桌面应用更新",
     },
     records: {
+      declineFeedbackNextTurn: true,
       addDiffIsContent: true,
       namesNativeChildren: true,
       imageTool: "imageGeneration",

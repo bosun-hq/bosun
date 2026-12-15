@@ -29,7 +29,7 @@ function executable(path: string, script: string): string {
   return path;
 }
 
-test("uses the login-shell Claude and Codex binaries for discovery and inventory", async () => {
+test("V1 discovery and inventory use the login-shell Claude and Codex binaries without probing DSH", async () => {
   const shell = executable(join(home, "fixture-shell"), `
     [ "$#" -eq 4 ] && [ "$1" = -i ] && [ "$2" = -l ] && [ "$3" = -c ] || exit 40
     [ "$(/bin/pwd -P)" = "$HOME" ] || exit 41
@@ -74,7 +74,7 @@ test("uses the login-shell Claude and Codex binaries for discovery and inventory
   });
   expect(discovered.find(runtime => runtime.id === "codex")).toMatchObject({ path: codex, version: "0.172.0" });
 
-  expect(discovered.find(runtime => runtime.id === "dsh")).toMatchObject({ path: dsh, version: "2.0.0" });
+  expect(discovered.map(runtime => runtime.id)).toEqual(["claude", "codex", "agy"]);
 
   let accountProbe: { binary: string; env: Env } | undefined;
   const { runtimes } = await probeRuntimes({
@@ -90,7 +90,15 @@ test("uses the login-shell Claude and Codex binaries for discovery and inventory
     path: loginClaude, version: "2.1.326", login: "unknown",
   });
   expect(runtimes.find(runtime => runtime.id === "codex")).toMatchObject({ path: codex, version: "0.172.0", login: "logged_out" });
-  expect(runtimes.find(runtime => runtime.id === "dsh")).toMatchObject({ path: dsh, version: "2.0.0" });
+  expect(runtimes.map(runtime => runtime.id)).toEqual(["claude", "codex", "agy"]);
+
+  // A legacy DSH-specific lookup retains both the inherited path and ACP privacy policy.
+  expect(await discoverRuntimes({ ...options, only: "dsh" })).toMatchObject([{
+    id: "dsh", path: dsh, version: "2.0.0", privacy: { sessionLogUpload: false, telemetry: false },
+  }]);
+  expect((await probeRuntimes(options, undefined, "dsh")).runtimes).toMatchObject([
+    { id: "dsh", path: dsh, version: "2.0.0" },
+  ]);
 });
 
 test("keeps the inherited environment if the account shell is unavailable", async () => {

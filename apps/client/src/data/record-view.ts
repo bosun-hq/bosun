@@ -47,7 +47,7 @@ const runtime = (value: unknown): Runtime => runtimeLabel(value);
 export function nativeDeclineFeedbackOffered(body: RecordBody): boolean {
   const { data, native } = body;
   const action = object(data.action);
-  if (native?.provider !== "codex" || action.declineFeedback !== "next_turn"
+  if (!recordTraits(native?.provider).declineFeedbackNextTurn || action.declineFeedback !== "next_turn"
     || !Array.isArray(data.choices) || !data.choices.includes("decline")
     || !Array.isArray(data.scope) || !data.scope.includes("once")) return false;
   return data.type === "command" || (data.type === "tool"

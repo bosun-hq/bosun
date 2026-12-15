@@ -52,6 +52,7 @@ export interface CommandIdentity {
 /** Part A sends the compact command and routes incoming mailbox envelopes to receiveResult. */
 export interface CommandConnection {
   send(envelope: CommandEnvelope & Record<string, unknown>): boolean;
+  recoveryPending?(): boolean;
 }
 
 /** Either final disposition can be ACKed. The mailbox router owns other envelopes. */
@@ -1211,6 +1212,11 @@ export class CommandClient {
    * original recipient, membership, thread lifetime and client shutdown. */
   private sealForDelivery(target: string, body: OutgoingBody, id = commandId(), attempt = 0,
     until = Date.now() + 20_000): CommandEnvelope | Promise<CommandEnvelope> {
+    // A verified history conflict is a durable stop. It must never be treated
+    // as a temporary device-list write or retried across an explicit recovery.
+    if (this.connection.recoveryPending?.()) {
+      throw new ProtocolError("needs_recovery", "History verification required before sending");
+    }
     try { return this.seal(target, body, id); }
     catch (error) {
       if (!(error instanceof ProtocolError) || error.code !== "list_behind") throw error;

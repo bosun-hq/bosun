@@ -8,6 +8,25 @@ import { cliQuotaGroups, cliReadings, REPORTED_USAGE_MANUAL_COOLDOWN_MS, Reporte
 import type { RuntimeInventory } from "./types.ts";
 import { HttpUsage } from "./http-usage.ts";
 
+test("opening a pre-quota cache twice preserves every account's readings and starts with no fabricated quota", () => {
+  const db = new Database(":memory:");
+  try {
+    db.run(ITEMS_SCHEMA);
+    db.run(`CREATE TABLE runtime_usage_cli (scope TEXT NOT NULL, runtime TEXT NOT NULL, next INTEGER NOT NULL,
+      readings TEXT NOT NULL, PRIMARY KEY(scope, runtime)) STRICT`);
+    const rows = ["a", "b"].map((scope, i) => ({
+      scope, runtime: "claude", next: 300 + i, readings: JSON.stringify([{ count: 7 + i }]),
+      quota_groups: "[]", last_manual_at: 0, last_attempt_at: 0, last_error: null,
+    }));
+    for (const row of rows) db.query("INSERT INTO runtime_usage_cli VALUES (?,?,?,?)")
+      .run(row.scope, row.runtime, row.next, row.readings);
+    for (const scope of ["a", "b"]) {
+      new ReportedUsage(db, scope, 600000);
+      expect(db.query("SELECT * FROM runtime_usage_cli ORDER BY scope").all()).toEqual(rows);
+    }
+  } finally { db.close(); }
+});
+
 test("a switched thread keeps its per-runtime counts, context compaction and day boundaries", () => {
   const db = new Database(":memory:");
   try {

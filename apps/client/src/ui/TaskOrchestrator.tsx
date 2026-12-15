@@ -5,6 +5,8 @@ import { computed, effect, signal, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import type { ProfileId } from "@bosun/protocol";
 import type { NewThread } from "../commands/types";
+import { machineName } from "../data/machine-name";
+import { projectLabel } from "../projects/label";
 import { newThreadMode } from "../data/modePicker";
 import { consentSheet, machineRelaysQuestions, profileOffer, type ProfileConsentSheet } from "../data/native-profiles";
 import { MODE_LABEL } from "../data/permissions";
@@ -72,12 +74,25 @@ export function availableRuntimesForMachine(machine: Machine | undefined, projec
   return [];
 }
 
+function routeNames(route: OrchestrationPlan["lead"]) {
+  return {
+    machine: machineName({ id: route.machineId, name: route.machineName }),
+    project: projectLabel({ machineId: route.machineId, project: route.projectName, path: "" }, []) || "未命名项目",
+  };
+}
+
+// Only the worker's spawn arguments need the exact wire values. Display names can repeat.
+function spawnArgument(key: "target" | "project" | "runtime", value: string): string {
+  return `(${key}: \`${value}\`)`;
+}
+
 /**
  * Pure prompt builder for the lead coordinator thread.
  * Instructs the lead agent to dispatch every configured worker using Bosun's `spawn_tasks` / `spawn_task` tools
  * with exact target machine IDs, project IDs, runtime IDs, prompts, and optional `peers` links.
  */
 export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
+  const lead = routeNames(plan.lead);
   const goal = plan.goal.trim();
   const firstLine = goal.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "多机协同任务";
   const workers = plan.workers.map((worker, index) => ({
@@ -91,7 +106,7 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
   const lines: string[] = [
     `跨机编排：${firstLine}`,
     "",
-    `你是本次多机协同编排的主控 Agent（运行在 ${plan.lead.machineName} [${plan.lead.machineId}] · 项目 ${plan.lead.projectName} [${plan.lead.projectId}] · 运行时 ${plan.lead.runtimeLabel} [${plan.lead.runtimeId}]）。`,
+    `你是本次多机协同编排的主控 Agent（运行在 ${lead.machine} · 项目 ${lead.project} · 运行时 ${plan.lead.runtimeLabel}）。`,
     "",
     "## 总体目标",
     goal || firstLine,
@@ -110,9 +125,10 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
   workers.forEach((worker, index) => {
     const peerKeys = enablePeers ? workers.filter((other) => other.key !== worker.key).map((other) => other.key) : [];
     lines.push(`${index + 1}. clientKey: \`${worker.key}\``);
-    lines.push(`   - 目标机器: ${worker.machineName} (target: \`${worker.machineId}\`)`);
-    lines.push(`   - 目标项目: ${worker.projectName} (project: \`${worker.projectId}\`)`);
-    lines.push(`   - 目标运行时: ${worker.runtimeLabel} (runtime: \`${worker.runtimeId}\`)`);
+    const names = routeNames(worker);
+    lines.push(`   - 目标机器: ${names.machine} ${spawnArgument("target", worker.machineId)}`);
+    lines.push(`   - 目标项目: ${names.project} ${spawnArgument("project", worker.projectId)}`);
+    lines.push(`   - 目标运行时: ${worker.runtimeLabel} ${spawnArgument("runtime", worker.runtimeId)}`);
     if (enablePeers) {
       lines.push(`   - 互联协作 peers: [${peerKeys.map((key) => `\`${key}\``).join(", ")}]`);
     }
@@ -597,7 +613,7 @@ export function TaskOrchestrator(props: {
             />
           </View>
 
-          <Each of={workers()} key={(worker) => String(worker.id)}>
+          <Each of={workers()} key={(worker) => worker.id}>
             {(worker, index) => {
               const targetMachine = () => onlineMachines().find((item) => item.id === worker().machineId);
               const targetProjects = () => projectsFor(worker().machineId);

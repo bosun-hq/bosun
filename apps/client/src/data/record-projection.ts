@@ -1423,7 +1423,8 @@ export class RecordProjection extends CachedHistory implements Pick<DataSource, 
         this.emit({ type: "pull-requests", threadId: id, pullRequests: pr ? [pr] : [] });
       }
       const parent = legacyDelegationRun(row.item);
-      const presented = (parent && withdrawnDelegation(row, state.rows.get(parent))) || row.item;
+      let presented = row.item;
+      if (parent) presented = withdrawnDelegation(row, state.rows.get(parent)) ?? presented;
       const item = state.brief?.id === row.itemId ? state.brief : timelineItem(presented, needsRecordWriter(row.item.kind) ? {
         writer: header.machineId, runtime: labelAt(labels, firstPoint(row)).runtime ?? summary.location.runtime,
         delegated: !!summary.relationshipHeader?.parent?.task,

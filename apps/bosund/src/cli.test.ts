@@ -146,7 +146,8 @@ test("status creates ~/.bosun with config, device id placeholder and a WAL state
   expect(stdout).toContain("(wal)");
   expect(stdout).toMatch(/Claude Code\s+2\.1\.325\s+logged in \(claude\.ai\)/);
   expect(stdout).toMatch(/Codex\s+-\s+-\s+not installed/);
-  expect(stdout).toMatch(/DeepSeek Harness\s+-\s+-\s+not installed/);
+  expect(stdout).toMatch(/Antigravity\s+-\s+-\s+not installed/);
+  expect(stdout).not.toContain("DeepSeek Harness");
   expect(stdout).toContain("launchd: not installed");
 
   // A second run keeps the same device id.
@@ -161,36 +162,27 @@ test("status --json", async () => {
   expect(parsed.runtimes.map((r: { id: string; installed: boolean }) => [r.id, r.installed])).toEqual([
     ["claude", true],
     ["codex", false],
-    ["dsh", false],
     ["agy", false],
-    ["cursor", false],
-    ["opencode", false],
-    ["grok", false],
-    ["kiro", false],
-    ["pi", false],
-    ["muse", false],
-    ["fx", false],
   ]);
   expect(parsed.daemon).toEqual({ running: false, pid: null });
   expect(parsed.eventLog).toEqual({ threads: 0, records: 0, journalMode: "wal" });
   expect(parsed.service.platform).toBe("systemd");
 });
 
-test("installed DSH shows its ACP privacy settings in text and JSON", async () => {
+test("status hides an installed DSH from text and JSON without running its executable", async () => {
   const dsh = join(root, "bin", "dsh");
-  writeFileSync(dsh, '#!/bin/sh\n[ "$1" = "--version" ] && echo "dsh 1.2.3"\n');
+  const invoked = join(root, "dsh-invoked");
+  writeFileSync(dsh, '#!/bin/sh\n: > "${0%/*}/../dsh-invoked"\n[ "$1" = "--version" ] && echo "dsh 1.2.3"\n');
   chmodSync(dsh, 0o755);
 
   expect(await main(["status"], io())).toBe(0);
-  expect(stdout).toMatch(/DeepSeek Harness[^\n]+\[Bosun ACP: session log upload off, telemetry off\]/);
+  expect(stdout).not.toContain("DeepSeek Harness");
+  expect(stdout).not.toContain(dsh);
 
   stdout = "";
   expect(await main(["status", "--json"], io())).toBe(0);
-  expect(JSON.parse(stdout).runtimes.find((runtime: { id: string }) => runtime.id === "dsh")).toMatchObject({
-    installed: true,
-    version: "1.2.3",
-    privacy: { sessionLogUpload: false, telemetry: false },
-  });
+  expect(JSON.parse(stdout).runtimes.map((runtime: { id: string }) => runtime.id)).toEqual(["claude", "codex", "agy"]);
+  expect(existsSync(invoked)).toBe(false);
 });
 
 test("status reads a Codex sign-in as the inventory does: an API key is not a sign-in", async () => {

@@ -5,10 +5,11 @@ import { describe, expect, test } from "bun:test";
 import type { RuntimeSummary } from "@bosun/identity";
 import type { RecordBody } from "@bosun/protocol";
 import {
-  adoptionConfirmation, adoptionOutcomeText, agyRowBlock, agyStatement, consentSheet, dispatchProfileBlock, profileName, profileOffer,
+  adoptionConfirmation, adoptionOutcomeText, agyRowBlock, agyStatement, consentSheet, profileName, profileOffer,
   runtimeWireId, switchProfile, threadProfileChip, threadProfileExplainer, threadProfileOf,
 } from "../../apps/client/src/data/native-profiles";
 import { threadCreateBody } from "../../apps/client/src/commands/thread-creation";
+import { dispatchTargets } from "../../apps/client/src/data/dispatch-targets";
 import { runtimeCatalogs, withProfileOffers } from "../../apps/client/src/models";
 import { levelTwo, threadPicker } from "../../apps/client/src/threadPicker";
 import { runtimeNames, runtimeTitle } from "../../apps/client/src/data/runtime-labels";
@@ -29,11 +30,11 @@ const ready = () => machine([runtime("claude"), runtime("agy", { profiles: [AGY]
 const state = (value: string) => ({ buildState: value }) as unknown as Partial<RuntimeSummary>;
 
 describe("labels", () => {
-  test("agy is Antigravity everywhere a runtime is named, and is marked experimental", () => {
+  test("agy uses the Antigravity name on V1 choices and retains its execution profile", () => {
     expect(runtimeNames.agy).toBe("Antigravity");
     expect(runtimeLabel("agy")).toBe("Antigravity");
     expect(runtimeWireId("Antigravity")).toBe("agy");
-    expect(runtimeTitle("Antigravity")).toBe("Antigravity · 实验性");
+    expect(runtimeTitle("Antigravity")).toBe("Antigravity");
     expect(runtimeTitle("DSH")).toBe("DSH");
     expect(profileName(AGY)).toBe("Antigravity 执行配置");
   });
@@ -74,18 +75,25 @@ describe("offering Antigravity", () => {
     expect(withProfileOffers(runtimeCatalogs(bare, ["Claude Code"]), bare).map(c => c.runtime)).toEqual(["Claude Code"]);
   });
 
-  test("the phone's runtime group is titled with the experimental tag", () => {
+  test("the phone lists Antigravity under its V1 name", () => {
     const picker = threadPicker({
       machine: ready(), location: { machineId: "dev_a", runtime: "Claude Code" }, settings: { current: { runtime: "Claude Code" } },
       canChange: true, canSwitchRuntime: true, running: false,
     } as never);
-    expect(levelTwo(picker).map(group => group.label)).toContain("Antigravity · 实验性");
+    expect(levelTwo(picker).map(group => group.label)).toEqual(["Claude", "Antigravity"]);
   });
 
-  test("Antigravity is never a subtask target", () => {
-    const target = machine([runtime("agy", { profiles: [AGY] })], { taskProfileChildren: true });
-    // The delegation picker knows DSH only; Antigravity is not among its runtimes.
-    expect(dispatchProfileBlock({ taskProfileChildren: true }, target)).toBe("目标机器已关闭 DSH 执行配置");
+  test("a quarantined Antigravity stays disabled as a subtask target even if its profile is reported", () => {
+    const row = runtime("agy", { profiles: [AGY], ...state("quarantined") });
+    const target = machine([row], { taskProfileChildren: true });
+    const [offer] = dispatchTargets({
+      source: "dev_source", writer: { taskProfileChildren: true }, machines: [target],
+      projects: [{ id: "prj_fixture", machineId: target.id, name: "Preview" }],
+    });
+    expect(offer).toMatchObject({ disabledReason: "没有可用的运行器",
+      runtimes: [{ id: "agy", disabledReason: agyRowBlock(row, target.name) }] });
+    expect(offer?.runtimes[0]?.disabledReason).toContain("已停用这个版本");
+    expect(offer?.runtimes[0]).not.toHaveProperty("note");
   });
 });
 
@@ -101,7 +109,7 @@ describe("consent", () => {
       "Antigravity 是实验性的。",
     ]);
     const sheet = consentSheet(AGY, "Mac mini", { kind: "create", project: "pay-core" });
-    expect(sheet).toMatchObject({ title: "使用 Antigravity（实验性）", confirm: "使用 Antigravity", cancel: "取消", lines });
+    expect(sheet).toMatchObject({ title: "使用 Antigravity", confirm: "使用 Antigravity", cancel: "取消", lines });
     expect(sheet.intro).toBe("在 Mac mini 上用 Antigravity 新建线程（项目：pay-core），线程会记录 Antigravity 执行配置。");
     expect(sheet.footer).toContain("每次选择 Antigravity 时");
     expect(consentSheet(AGY, "Mac mini", { kind: "scratch" }).intro).toBe("在 Mac mini 上用 Antigravity 新建临时线程，线程会记录 Antigravity 执行配置。");
@@ -153,12 +161,15 @@ describe("a thread's profile", () => {
 });
 
 describe("settings rows", () => {
-  test("Antigravity is listed only where a machine reports it, tagged experimental, with why it cannot run", () => {
-    expect(runtimeSection(machine([runtime("claude")]), 0).map(row => row.id)).toEqual(["claude", "dsh", "codex"]);
+  test("settings show only the three V1 runtimes, including missing and quarantined Antigravity", () => {
+    const missing = runtimeSection(machine([runtime("claude"), runtime("dsh", { profiles: ["dsh_native_default"] })]), 0);
+    expect(missing.map(row => row.id)).toEqual(["claude", "codex", "agy"]);
+    expect(missing[2]).toMatchObject({ name: "Antigravity", installed: false });
     const rows = runtimeSection(machine([runtime("agy", { healthy: false, ...state("quarantined") })]), 0);
-    expect(rows.map(row => row.id)).toEqual(["claude", "dsh", "codex", "agy"]);
-    expect(rows[3]).toMatchObject({ name: "Antigravity", tag: "实验性", installed: true });
-    expect(rows[3]!.blocked).toBe("Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。");
+    expect(rows.map(row => row.id)).toEqual(["claude", "codex", "agy"]);
+    expect(rows[2]).toMatchObject({ name: "Antigravity", installed: true });
+    expect(rows[2]).not.toHaveProperty("tag");
+    expect(rows[2]!.blocked).toBe("Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。");
     expect(agyRowBlock(runtime("agy"), "")).toBeUndefined();
   });
 });

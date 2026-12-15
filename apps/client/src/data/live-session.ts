@@ -1166,6 +1166,12 @@ export class LiveSession {
   }
 
   private async prepareStartupFollowPlan(): Promise<void> {
+    // Reverify every saved anchor before consulting metadata or limiting idle subscriptions.
+    if (this.relay.recoveryPending()) {
+      this.startupHeaders = null;
+      this.startupEagerThreads = null;
+      return;
+    }
     const raw = await this.store.listThreads().catch(() => []) as CachedThreadHeader[];
     const headers = new Map<string, CachedThreadHeader>();
     const eager = new Set<string>();

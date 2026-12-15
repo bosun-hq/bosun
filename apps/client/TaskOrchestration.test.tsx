@@ -81,6 +81,10 @@ test("buildOrchestrationPrompt emits spawn_tasks with exact targets, projects, r
     peersEnabled: true,
   });
 
+  const lead = prompt.split("\n").find(line => line.includes("主控 Agent"));
+  expect(lead).toContain("Mac mini · 项目 bosun-web · 运行时 Claude Code");
+  expect(lead).not.toContain("mac-mini");
+  expect(lead).not.toContain("prj_web");
   expect(prompt.startsWith("跨机编排：并行改造后端接口与前端视图并完成联调")).toBe(true);
   expect(prompt).toContain("`spawn_tasks`");
   expect(prompt).toContain("clientKey: `worker_1`");

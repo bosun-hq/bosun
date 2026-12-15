@@ -1179,6 +1179,8 @@ export class TaskTools {
           (input.delivery === "steer" && !["running", "stalled"].includes(row.state))) throw new TaskToolError("declined");
       delivery = this.host.send(row, input, caller.signal);
     });
-    return { task: previous.task, attempt: previous.attempt, ...await delivery! };
+    // The queue's internal message id belongs to the target. Expose only the MCP result fields.
+    const { outcome, run: dispatchedRun } = await delivery!;
+    return { task: previous.task, attempt: previous.attempt, outcome, ...(dispatchedRun !== undefined && { run: dispatchedRun }) };
   }
 }

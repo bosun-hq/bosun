@@ -92,8 +92,7 @@ export function runtimeFacts(machine: Pick<Machine, "runtimes">, id: RuntimeSumm
   };
 }
 
-/** All three runtimes in the board's order and Antigravity where the machine reports it, or none while the machine has reported
- * no inventory at all (data/runtime-registry.ts). */
+/** The three V1 runtimes in board order, or none until the machine reports inventory. */
 export function runtimeSection(machine: Pick<Machine, "runtimes">, now: number): RuntimeFacts[] {
   const runtimes = machine.runtimes;
   if (!runtimes) return [];
